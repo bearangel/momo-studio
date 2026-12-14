@@ -52,7 +52,6 @@ import { MoveToGroupDialog } from './MoveToGroupDialog';
 import { SessionGroupColorPopover } from './SessionGroupColorPopover';
 import { BatchSessionContextMenu, GroupContextMenu, SessionContextMenu } from './SessionContextMenu';
 import { DefaultAgentPickerDialog } from './DefaultAgentPickerDialog';
-import { CollabSessionDialog } from './CollabSessionDialog';
 import type { SessionAttention, SessionGroupRow, SessionSummary } from '../../ipc/types';
 import {
   ChevronDown,
@@ -540,9 +539,9 @@ export function RoomList() {
     x: number;
     y: number;
   } | null>(null);
-  // 分组菜单建会（建后归组）：pending 目标写 store；无默认 agent 先弹 Picker
+  // 分组菜单建会（建后归组）：快速会话走 pendingCreateGroupId + 无默认先弹 Picker；
+  // 统一发起器经 ui.store 透传 targetGroupId / targetGroupName，建完自动归组。
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
-  const [collabOpen, setCollabOpen] = useState(false);
 
   const handleGroupQuickCreate = (group: SessionGroupRow): void => {
     setPendingCreateGroupId(group.id);
@@ -554,9 +553,11 @@ export function RoomList() {
   };
 
   const handleGroupCollabCreate = (group: SessionGroupRow): void => {
-    setPendingCreateGroupId(group.id);
-    setCollabOpen(true);
-            useUiStore.getState().setPendingCollabDraft(null); // D9：手动入口弃在途草稿;
+    useUiStore.getState().openSessionLauncher({
+      targetGroupId: group.id,
+      targetGroupName: group.name,
+      anchorRect: null,
+    });
   };
   // 右键菜单态：会话行/组头两类目标 + 弹出坐标（动作复用既有 handler）
   const [menu, setMenu] = useState<
@@ -1239,14 +1240,6 @@ export function RoomList() {
           }}
           onClose={() => {
             setQuickPickerOpen(false);
-            setPendingCreateGroupId(null);
-          }}
-        />
-      )}
-      {collabOpen && (
-        <CollabSessionDialog
-          onClose={() => {
-            setCollabOpen(false);
             setPendingCreateGroupId(null);
           }}
         />

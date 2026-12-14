@@ -13,6 +13,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { SessionAttention, SessionGroupRow, SessionMemberInfo, SessionSummary } from '../../ipc/types';
 
+import { useUiStore } from '../../stores/ui.store';
+
 // react-colorful 桩：取色器交互面收敛为一个可驱动按钮（onChange 注入预览色）
 vi.mock('react-colorful', () => ({
   HexColorPicker: ({ onChange }: { onChange: (hex: string) => void }) => (
@@ -23,9 +25,6 @@ vi.mock('react-colorful', () => ({
 }));
 
 // 建会弹窗轻桩（分组菜单建会入口测试）：只锁「打开/继续/关闭」编排，弹窗内部交互由各自测试文件覆盖
-vi.mock('./CollabSessionDialog', () => ({
-  CollabSessionDialog: () => <div role="dialog" aria-label="协作会话创建" />,
-}));
 vi.mock('./DefaultAgentPickerDialog', () => ({
   DefaultAgentPickerDialog: ({ onContinue, onClose }: { onContinue: () => void; onClose: () => void }) => (
     <div role="dialog" aria-label="选择默认 agent">
@@ -173,6 +172,7 @@ function resetState(): void {
 
 beforeEach(() => {
   resetState();
+  useUiStore.getState().closeSessionLauncher();
   // RoomList 的重命名/解散/置顶/归组/分组 CRUD 走 ipc（本文件既有用例不触发
   // sessionGroup 写面，防误炸兜底注入）。合并进 jsdom 现有 window（整体替换
   // 会丢 document 导致 react-dom 崩溃）。
@@ -1151,13 +1151,18 @@ describe('RoomList — 分组菜单建会入口（建后归组）', () => {
     expect(sessionState.setPendingCreateGroupId).toHaveBeenCalledWith(null);
   });
 
-  it('点新建协作会话 → 打开协作会话弹窗 + pending 归组', async () => {
+  it('点新建协作会话 → 经 ui.store 打开统一发起器并透传目标分组（不残留 pendingCreateGroupId）', async () => {
     setupGroup();
     render(<RoomList />);
     await openGroupMenu();
     fireEvent.click(screen.getByText('新建协作会话'));
-    expect(sessionState.setPendingCreateGroupId).toHaveBeenCalledWith('g1');
-    expect(screen.getByRole('dialog', { name: '协作会话创建' })).toBeInTheDocument();
+    expect(sessionState.setPendingCreateGroupId).not.toHaveBeenCalled();
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      targetGroupId: 'g1',
+      targetGroupName: '项目 A',
+      anchorRect: null,
+    });
   });
 });
 
