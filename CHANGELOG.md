@@ -6,6 +6,17 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 模型供应商流空闲超时可配置
+
+依据 spec `docs/specs/2026-12-14-provider-stream-idle-timeout-design.md` 与 `docs/plans/2026-12-14-provider-stream-idle-timeout.md`。分支 `feat/provider-stream-idle-timeout`（基线 `main@6bfc80d3`）；消费面矩阵 `.omo/feature-matrices/2026-12-14-provider-stream-idle-timeout.md`（gitignored，W1–W5 已完成）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.97`）。** 背景：大模型生成视频或超大回复时服务端静默等待常超 2 分钟，此前 `STREAM_IDLE_TIMEOUT_MS` 硬编码 120s 直接判失败，且响应头阶段藏有 300s/600s 固定上限与超时重发 5 次；回合内自动压缩 IPC 也受 10s 硬编码门控频繁失效。
+
+### 改动
+
+- **数据与校验（迁移 096 + `provider-crud.ts`）**：`model_providers` 新增可空列 `stream_idle_timeout_sec`（`NULL` = 默认 **600 秒**、`0` = 对话回合不限制、`30–3600` 秒整数为自定义，存量供应商升级即由 120s 抬升至 600s）；`parseStreamIdleTimeoutSec` 为写侧唯一校验点；读侧拆无界解析（`resolveStreamIdleTimeoutMsOverride`，供可手动停止的 agent 回合支持 `0` 不限制）与有界解析（`resolveBoundedStreamIdleTimeoutMsOverride`，供无取消入口的主进程调用在 `0` 时回落 600s 兜底，防手动 `/compact` 遇死连接永久锁死发送框）。
+- **LLM 传输层与跨进程透传（`llm-provider.ts` / `spawn-helpers.ts` / `runtime-config.ts` / `runtime-entry.ts`）**：`STREAM_IDLE_TIMEOUT_MS` 与 `LLM_REQUEST_TIMEOUT_MS` 默认均抬至 600s；`llmFetchAgent` 取消 `headersTimeout` 硬顶（`{ bodyTimeout: 0, headersTimeout: 0 }`）；`fetchWithRetry` 响应头超时与所配阈值统一且超时直接抛 `StreamIdleTimeout` **零重试**（`callerSignal` 优先于超时含同拍竞争）；SSE 读循环 `0` 时不挂看门狗、手动停止即时生效，报错文案附「设置 → 模型服务」调参指引；`buildSpawnOpts → AGENT_CONFIG → runChatLoop` 全链透传，改配置走既有 `provider:update → reconfigureAllRunningMembers()` 池内换芯下一轮生效。
+- **后台调用、并发看门狗与自动压缩（`extraction.ts` / `session-naming.ts` / `runtime-entry.ts` / `compaction-ipc.ts`）**：记忆提取（含 `/compact`）与自动命名接入有界解析（引导向导保持独立 60s 不变）；常驻子进程 `activeStandbyWatchdog` 改为按活跃回合引用计数（`activeTaskTurnCount`，仅归零时 `arm()`），封堵并发短回合收尾在 15 分钟误杀并发慢回合的漏洞；`COMPACTION_REQUEST_TIMEOUT_MS` 由 10s 放宽至 **30s**。
+- **界面（`ProviderSettings.tsx` / `ProviderDialog.tsx` / `provider-timeout.ts`）**：供应商配置卡（「并发上限」下方独立失焦保存行）与新建供应商弹窗新增「流空闲超时（秒）」输入（占位 `'600（默认）'`，宽 `w-28` 防截断，纯空白归 `null` 绝不误落 `0`，跨端文案契约锁 `toBe` 绑定），过 P1 明暗双主题静态预览门禁与隔离真机验收。
+
 ## [未发布] — CI 三平台安装包构建（build.yml 重写 + package-linux）
 
 依据 spec `docs/specs/2026-12-12-ci-packaging-design.md`（附录 A 独立评审裁定）与 `docs/plans/2026-12-12-ci-packaging.md`。分支 `feat/ci-packaging`（基线 `main@331f3e08`，最终代码 `662e3970`）。**本批未动版本号（基建类，三处 `package.json` 仍为 `2.1.0-alpha.95`）。**背景：Build workflow 自 2026-07 创建以来 30 连败、Release 列表为空——CI 从未产出过安装包；两个已记录的 electron-builder 陷阱（`--` 传参失效、npmRebuild 扫全 workspace 触发 canvas 编译失败）都在老 build.yml 里。

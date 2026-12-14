@@ -1,8 +1,8 @@
 # 2026-12-14 模型供应商流空闲超时可配置设计
 
-> 状态：待评审（设计稿，已完成独立工程评审修订，未实现）
-> 关联既有设计：`docs/specs/2026-10-31-execution-trust-package-design.md` §3.2（本设计取代其「120s 硬编码、不做设置项」裁定；实施时在该节就地加注）、`docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`（复用供应商级设置交互与契约先例）、`docs/specs/2026-12-02-warm-pool-config-generation-design.md`（复用池内配置代际热生效机制）
-> 消费面矩阵：`.omo/feature-matrices/2026-12-14-provider-stream-idle-timeout.md`（W1–W4 已完成并随评审修订同步）
+> 状态：**已实施**（2026-12-14，分支 `feat/provider-stream-idle-timeout`；实施期微调与预览定值见附录 A）
+> 关联既有设计：`docs/specs/2026-10-31-execution-trust-package-design.md` §3.2（已就地加注，本设计取代其「120s 硬编码、不做设置项」裁定）、`docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`（复用供应商级设置交互与契约先例）、`docs/specs/2026-12-02-warm-pool-config-generation-design.md`（复用池内配置代际热生效机制）
+> 消费面矩阵：`.omo/feature-matrices/2026-12-14-provider-stream-idle-timeout.md`（W1–W5 已完成）
 > 文中「用户裁定」= 用户在对话里明确决定的；「设计者裁定」= 设计者补齐的细节，用户可在评审时调整。
 
 ---
@@ -279,3 +279,11 @@
 - 预览阶段确定 `ProviderSettings` / `ProviderDialog` 输入框的精确宽度（`w-24` vs `w-28`）与两行失焦字段间的间距（共用一个 `border-t` 容器内纵向排列 vs 各自 `border-t`）。
 - `DEFAULT_STREAM_IDLE_TIMEOUT_SEC` 与 `STREAM_IDLE_TIMEOUT_MS` 的单源组织方式（可由 `llm-provider.ts` 或无依赖常量定义导出，避免引入模块循环依赖）。
 - 已有 `llm-provider.test.ts` 中 120s 看门狗用例的升级写法（改为默认 600s 断言并补充自定义阈值与 0 禁用用例）。
+
+---
+
+## 附录 A：实施期修订与预览定值（2026-12-14）
+
+- **单源常量零新增依赖边（预检裁定 R1）**：`provider-crud.ts` 直接定义并导出 `DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 600`，不反向 import `llm-provider.ts`（避免把 `undici` 引入 `spawn-helpers` 的 CRUD 叶子依赖链）；跨模块一致性由 `electron/tests/agent/provider-stream-idle-timeout-contract.test.ts` 精确锁定（`provider-crud.DEFAULT_STREAM_IDLE_TIMEOUT_SEC === llm-provider.DEFAULT_STREAM_IDLE_TIMEOUT_SEC`、`STREAM_IDLE_TIMEOUT_MS === DEFAULT * 1000`、`STREAM_IDLE_TIMEOUT_PLACEHOLDER === "${DEFAULT}（默认）"`）。
+- **流式 AbortSignal 监听清理加固（Task 2）**：将原 `buildAbortPromise` 升级为带 `dispose()` 且预挂 `.catch(() => {})` 的 `createAbortWatcher`，在 OpenAI / Anthropic 两条流式路径 `finally` 中同步移除 `abort` 监听并清计时器，避免长连接复跑泄漏监听器。
+- **P1 预览定值确认（T1–T9，用户 2026-12-14 批准）**：无头 Chrome 实测占位 `'600（默认）'` 在 `13px` 下宽 `76.44px`，`w-24` 内容区 `70px` 会截断末尾括号，因此新增「流空闲超时（秒）」输入框定值 `w-28`（`112px`，内容区 `86px`），存量「并发上限」保持 `w-24` 不动；配置卡两行各自独立 `border-t border-subtle pt-3`，弹窗维持 `420px` 宽。真机隔离实例实测全部 T1–T9 定值、明暗双主题截图、DB 持久化与空白归 `NULL` 均通过。
