@@ -200,6 +200,39 @@ export function listSessionMembers(sessionId: string): Array<{ instanceId: strin
   return rows.map((r) => ({ instanceId: r.instance_id, isLeader: r.is_leader === 1, addedAt: r.added_at }));
 }
 
+/**
+ * 原地替换会话成员并同步更新 session_type / team_id（空会话换目标，spec 2026-12-14 §4.2）。
+ * 清旧成员 → 批量写入新成员 → 更新 sessions 元数据，单事务提交（嵌套调用自动走 SAVEPOINT）。
+ */
+export function replaceSessionMembersAndMeta(
+  sessionId: string,
+  input: {
+    members: Array<{ instanceId: string; isLeader: boolean }>;
+    sessionType: 'quick' | 'collab';
+    teamId: string | null;
+  },
+): SessionRow {
+  const db = getDb();
+  const tx = db.transaction(() => {
+    const now = Date.now();
+    db.prepare('DELETE FROM session_members WHERE session_id = ?').run(sessionId);
+    const insertMember = db.prepare(
+      'INSERT INTO session_members (session_id, instance_id, is_leader, added_at) VALUES (?, ?, ?, ?)',
+    );
+    for (const m of input.members) {
+      insertMember.run(sessionId, m.instanceId, m.isLeader ? 1 : 0, now);
+    }
+    db.prepare('UPDATE sessions SET session_type = ?, team_id = ?, updated_at = ? WHERE id = ?').run(
+      input.sessionType,
+      input.teamId,
+      now,
+      sessionId,
+    );
+    return getSession(sessionId)!;
+  });
+  return tx();
+}
+
 // ─── 分组与置顶（spec 2026-10-22 §4.1）──────────────────────────────────────
 
 /**

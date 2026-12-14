@@ -19,13 +19,16 @@ import {
   getSessionsForWorkspace,
   createQuickSession,
   createCollabSession,
+  updateEmptySessionTarget,
   renameSession,
   deleteSessionOp,
   getSessionMembersInfo,
   lookupTeamName,
+  lookupGroupName,
   type SessionSummary,
   type CollabTarget,
 } from './session-ops';
+import { reconfigureScopeRuntime } from '../agent/runtime-registry';
 import {
   sendUserMessage,
   handleSessionCommand,
@@ -169,11 +172,10 @@ function toSummary(row: SessionRow): SessionSummary {
     titleAuto: row.titleAuto,
     kind: row.kind,
     lastMessageAt: row.lastMessageAt,
-    // 建会时刻未置顶、未分组，groupName 恒 null；session_type 由建会路径定型
-    // （quick / collab，spec 2026-10-22 §3.1）
+    // 建会时刻未置顶、未分组；updateTarget 场景下可能已归组，groupId 非空时点查 groupName 保留
     pinnedAt: row.pinnedAt,
     groupId: row.groupId,
-    groupName: null,
+    groupName: row.groupId ? lookupGroupName(row.groupId) : null,
     sessionType: row.sessionType,
     // 建会时刻无活跃任务关联（execution_session_id 刚生成的会话 id 不可能被
     // 既有任务引用）→ 生命周期三字段恒中性；后续绑定经 session:list 重新派生
@@ -210,6 +212,25 @@ function alignVisibleEntries(rows: MessageRow[], topLevel: boolean): MessageRow[
   return entries;
 }
 
+/**
+ * 无团多成员会话建会/换目标后的基础作用域 leader 重配（spec 2026-12-14 §4.3）：
+ * 若 leader 的基础作用域（teamId: null）常驻池已热起，其旧 AGENT_CONFIG.subAgents 可能不含
+ * 刚选入的新子成员；fire-and-forget 触发配置代际刷新，不停机、不阻塞 IPC、失败仅 warn。
+ * 团队会话（teamId !== null）走独立团队作用域懒拉起，单人会话无派发需求，均跳过。
+ */
+function maybeReconfigureBaseLeader(summary: SessionSummary): void {
+  if (summary.teamId !== null || summary.members.length <= 1) return;
+  const leader = summary.members.find((m) => m.isLeader);
+  if (!leader) return;
+  void reconfigureScopeRuntime({ instanceId: leader.instanceId, teamId: null }).catch((err) => {
+    logger.warn('无团多人会话 leader 基础作用域重配失败（不影响建会/换目标）', {
+      sessionId: summary.id,
+      leaderInstanceId: leader.instanceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}
+
 /** 注册全部 session: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
 export function registerSessionIpcHandlers(): void {
   // 会话列表（含成员）。workspaceId 缺省 → 全部 workspace（仅迁移/调试用）。
@@ -240,15 +261,29 @@ export function registerSessionIpcHandlers(): void {
     return toSummary(row);
   });
 
-  // 协作会话（spec §4.4）：单 agent 直建；团队目标在 session-ops 展开当前成员
-  // 快照（leader 成员 is_leader=1）。title 留空 → 占位标题 + title_auto=1
-  // （Task 8 命名服务接管，spec D4）；用户命名 → title_auto=0。
+  // 协作会话（spec §4.4；2026-12-14 §4.1/§4.3）：单 agent 落 quick；团队与 ≥2 人落 collab；
+  // 落成无团多人会话时 fire-and-forget 重配 leader 基础作用域以刷新 subAgents 快照。
   ipcMain.handle(
     'session:createCollab',
     async (_evt, workspaceId: string, title: string | undefined, target: CollabTarget) => {
       const row = createCollabSession(workspaceId, title ?? null, target);
       logger.info('协作会话已创建', { sessionId: row.id, workspaceId, targetType: target.type });
-      return toSummary(row);
+      const summary = toSummary(row);
+      maybeReconfigureBaseLeader(summary);
+      return summary;
+    },
+  );
+
+  // 空会话原地换目标（spec 2026-12-14 §4.2/§4.3）：单事务五道守卫校验 + 原子替换成员与类型，
+  // 落成无团多人会话时触发 leader 基础作用域重配。
+  ipcMain.handle(
+    'session:updateTarget',
+    async (_evt, sessionId: string, target: CollabTarget) => {
+      const row = updateEmptySessionTarget(sessionId, target);
+      logger.info('空会话目标已更新', { sessionId: row.id, targetType: target.type });
+      const summary = toSummary(row);
+      maybeReconfigureBaseLeader(summary);
+      return summary;
     },
   );
 

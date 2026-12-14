@@ -25,9 +25,11 @@
 import { getDb } from '../storage/db';
 import {
   insertSession,
+  getSession,
   renameSession as repoRenameSession,
   deleteSession,
   addSessionMember,
+  replaceSessionMembersAndMeta,
   listAllSessions,
   listSessionsWithGroup,
   type SessionRow,
@@ -237,35 +239,17 @@ function unavailableCollabMemberMessage(name: string): string {
 }
 
 /**
- * 协作会话（spec §4.4）：
- * - target 单 agent → 单成员 is_leader=1
- * - target 团队 → listTeams 取当前成员快照展开写入；leader 成员 is_leader=1
- *   （建会后团队变更不影响本会话，spec §7「团队编辑」行）
- * - target members → 建会临时组队（spec 2026-10-22 §5.1）：多选 + 主 agent，
- *   去重后校验成员集合法性并按 is_leader 快照写入
- * - title 留空（null/空白）→ 占位标题 + title_auto=1；用户命名 → title_auto=0
- * - opts.kind：会话 kind 覆写（缺省 'chat'）——M5.3 外派团队执行会话用
- *   'task_execution'（与本地任务执行会话同 kind 口径）
- * - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3，R11）：所属插件在本工作空间已
- *   停用的插件智能体不能成为会话成员——agent 目标不可用 → 拒绝；members 目标里有不可用成员
- *   （不论是否主 agent）→ 整笔拒绝（不悄悄剔除：用户明确选了这几个）；team 目标队长不可用 →
- *   拒绝，非队长成员不可用 → 剔除后再建（团队的成员关系跨启停长期存在，不剔除就没法给
- *   「含一个停用插件智能体的团队」建会话）。拒绝都发生在 insertSessionWithMembers 之前
+ * 解析并校验会话目标成员、团队归属与会话类型（createCollabSession 与 updateEmptySessionTarget 单源复用，
+ * 避免两处校验与插件总闸逻辑漂移；spec 2026-12-14 §4.1/§4.2）：
+ * - target.type === 'team' 或去重后 members.length > 1 → sessionType = 'collab'
+ * - 否则（单 agent 或去重后 1 人的 members）→ sessionType = 'quick'
  */
-export function createCollabSession(
+function resolveTargetMembers(
   workspaceId: string,
-  title: string | null,
   target: CollabTarget,
-  opts?: { kind?: SessionRow['kind'] },
-): SessionRow {
-  const ws = getWorkspace(workspaceId);
-  if (!ws) throw new Error(`未找到 workspace: ${workspaceId}`);
-
-  // 留空语义（null/undefined/空串/全空白）统一归一为 null → 占位标题 + title_auto=1
-  const userTitle = title?.trim() || null;
-
+): { members: MemberWrite[]; teamId: string | null; sessionType: 'quick' | 'collab' } {
   let members: MemberWrite[];
-  // 团队归属（2026-12-01 团队作用域设计）：只有从团队建的会话挂团队，其余为 NULL。
+  // 团队归属（2026-12-01 团队作用域设计）：只有从团队建/切的会话挂团队，其余为 NULL。
   let teamId: string | null = null;
   if (target.type === 'agent') {
     // 按实例查成员：这条分支既有的存在性由外键兜底（不校验所属工作空间），成员行不在
@@ -313,15 +297,84 @@ export function createCollabSession(
     teamId = team.id;
   }
 
+  const sessionType: 'quick' | 'collab' =
+    target.type === 'team' || members.length > 1 ? 'collab' : 'quick';
+  return { members, teamId, sessionType };
+}
+
+/**
+ * 协作会话（spec §4.4；2026-12-14 §4.1 收口单成员类型为 'quick'）：
+ * - target 单 agent → 单成员 is_leader=1，落 session_type='quick'
+ * - target 团队 → listTeams 取当前成员快照展开写入；leader 成员 is_leader=1，落 'collab'
+ *   （建会后团队变更不影响本会话，spec §7「团队编辑」行）
+ * - target members → 建会临时组队（spec 2026-10-22 §5.1）：多选 + 主 agent，
+ *   去重后校验成员集合法性并按 is_leader 快照写入（1 人落 'quick'，≥2 人落 'collab'）
+ * - title 留空（null/空白）→ 占位标题 + title_auto=1；用户命名 → title_auto=0
+ * - opts.kind：会话 kind 覆写（缺省 'chat'）——M5.3 外派团队执行会话用
+ *   'task_execution'（与本地任务执行会话同 kind 口径）
+ * - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3，R11）：所属插件在本工作空间已
+ *   停用的插件智能体不能成为会话成员——agent 目标不可用 → 拒绝；members 目标里有不可用成员
+ *   （不论是否主 agent）→ 整笔拒绝（不悄悄剔除：用户明确选了这几个）；team 目标队长不可用 →
+ *   拒绝，非队长成员不可用 → 剔除后再建（团队的成员关系跨启停长期存在，不剔除就没法给
+ *   「含一个停用插件智能体的团队」建会话）。拒绝都发生在 insertSessionWithMembers 之前
+ */
+export function createCollabSession(
+  workspaceId: string,
+  title: string | null,
+  target: CollabTarget,
+  opts?: { kind?: SessionRow['kind'] },
+): SessionRow {
+  const ws = getWorkspace(workspaceId);
+  if (!ws) throw new Error(`未找到 workspace: ${workspaceId}`);
+
+  // 留空语义（null/undefined/空串/全空白）统一归一为 null → 占位标题 + title_auto=1
+  const userTitle = title?.trim() || null;
+  const { members, teamId, sessionType } = resolveTargetMembers(workspaceId, target);
+
   return insertSessionWithMembers({
     workspaceId,
     title: userTitle ?? PLACEHOLDER_TITLE,
     titleAuto: userTitle === null,
     kind: opts?.kind ?? 'chat',
     members,
-    sessionType: 'collab',
+    sessionType,
     teamId,
   });
+}
+
+/**
+ * 空会话原地更换目标（spec 2026-12-14 §4.2）：
+ * 全部五道前置守卫与替换写操作在单一 SQLite 事务内原子执行，防止与并发发送消息产生竞态：
+ *   1. 会话存在
+ *   2. kind === 'chat'（拒绝 task_execution）
+ *   3. messages 表中该会话无任何消息
+ *   4. tasks 表中无 execution_session_id 指向该会话的任务
+ *   5. resolveTargetMembers 全部合法性与插件总闸校验通过
+ */
+export function updateEmptySessionTarget(sessionId: string, target: CollabTarget): SessionRow {
+  const db = getDb();
+  const tx = db.transaction((): SessionRow => {
+    const session = getSession(sessionId);
+    if (!session) throw new Error(`会话不存在: ${sessionId}`);
+    if (session.kind !== 'chat') {
+      throw new Error('任务执行会话不支持更换成员');
+    }
+    const hasMessage = db
+      .prepare('SELECT 1 FROM messages WHERE session_id = ? LIMIT 1')
+      .get(sessionId);
+    if (hasMessage) {
+      throw new Error('已有消息的会话不支持更换成员，请使用「用相同成员新开会话」');
+    }
+    const hasTask = db
+      .prepare('SELECT 1 FROM tasks WHERE execution_session_id = ? LIMIT 1')
+      .get(sessionId);
+    if (hasTask) {
+      throw new Error('已关联任务的会话不支持更换成员');
+    }
+    const { members, teamId, sessionType } = resolveTargetMembers(session.workspaceId, target);
+    return replaceSessionMembersAndMeta(sessionId, { members, sessionType, teamId });
+  });
+  return tx();
 }
 
 /**
@@ -353,6 +406,19 @@ export function lookupTeamName(teamId: string | null): string | null {
   const row = getDb()
     .prepare('SELECT name FROM teams WHERE id = ?')
     .get(teamId) as { name: string } | undefined;
+  return row?.name ?? null;
+}
+
+/**
+ * 分组名点查：单个 groupId 查 session_groups.name；未分组或分组不存在 → null。
+ * 供 session:updateTarget 的 toSummary 保留既有分组的 groupName（避免空会话已归组并置顶时
+ * 换目标把 groupName 刷成 null）。
+ */
+export function lookupGroupName(groupId: string | null): string | null {
+  if (!groupId) return null;
+  const row = getDb()
+    .prepare('SELECT name FROM session_groups WHERE id = ?')
+    .get(groupId) as { name: string } | undefined;
   return row?.name ?? null;
 }
 
