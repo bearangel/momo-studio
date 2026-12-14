@@ -472,7 +472,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     };
   }
 
-  function makeWatchdogContext(): RuntimeContext {
+  function makeWatchdogContext(streamSessionId = 'watchdog-session'): RuntimeContext {
     const mockWsFs = {
       readFile: vi.fn().mockResolvedValue(Buffer.from('')),
       writeFile: vi.fn().mockResolvedValue(undefined),
@@ -491,7 +491,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
       workspaceDir: '/tmp/test',
       creatorUserId: '@o',
       roomId: '!r:home',
-      streamSessionId: 'watchdog-session',
+      streamSessionId,
       sendStreamChunk: () => {},
       toolModules: buildToolRegistry({
         wsFs: mockWsFs,
@@ -499,7 +499,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
         workspaceDir: '/tmp/test',
         creatorUserId: '@o',
         skillRegistry: mockSkillRegistry,
-        streamSessionId: 'watchdog-session',
+        streamSessionId,
         roomId: '!r:home',
         sendStreamChunk: () => {},
         permissionConfig: { allowedTools: [], deniedTools: [] },
@@ -557,7 +557,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
             streamSessionId: 'ss-watchdog',
           } as TaskConfig,
           makeWatchdogConfig(),
-          makeWatchdogContext(),
+          makeWatchdogContext('ss-watchdog'),
         );
 
         // 快进 15min+（远超阈值）：回合进行中——watchdog 已在回合入口解除，不退出
@@ -565,7 +565,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
         await sleepMs(50);
         expect(exits).toEqual([]);
 
-        // 回合收尾 → sendTaskEndFlushed 重新武装转 standby → 快进超阈值 → 自杀 exit(0)
+        // 回合收尾 → 计数归零重新武装转 standby → 快进超阈值 → 自杀 exit(0)
         releaseRound();
         await roundPromise;
         clockNow += 2_000;
@@ -577,6 +577,219 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
         __resetMemoryProviderForTest();
         process.send = originalSend;
         exitSpy.mockRestore();
+      }
+    });
+
+    it('并发双回合（spec §5.4，Review Focus #5）：回合 A 挂起期间回合 B 结束不误重装看门狗；待回合 A 也结束后才武装并超阈值退出', async () => {
+      let clockNow = 1_000_000;
+      const exits: number[] = [];
+      let watchdogRef: StandbyWatchdogController | null = null;
+      const watchdog = createStandbyWatchdog({
+        now: () => clockNow,
+        suicideMs: 1_000,
+        intervalMs: 5,
+        exit: (code) => {
+          exits.push(code);
+          watchdogRef?.disarm();
+          return undefined as never;
+        },
+      });
+      watchdogRef = watchdog;
+      const originalSend = process.send;
+      process.send = ((_msg: unknown, callback?: (err: Error | null) => void): boolean => {
+        if (callback) callback(null);
+        return true;
+      }) as NonNullable<typeof process.send>;
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+      __setActiveStandbyWatchdogForTest(watchdog);
+      __setMemoryProviderForTest(watchdogMemoryProvider);
+      watchdog.arm();
+      try {
+        let releaseA!: () => void;
+        const hangA = new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+        let markAStarted!: () => void;
+        const aStarted = new Promise<void>((resolve) => {
+          markAStarted = resolve;
+        });
+
+        vi.mocked(createLLMProvider)
+          .mockReturnValueOnce({
+            chat: vi.fn(),
+            chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+              markAStarted();
+              await hangA;
+              yield { type: 'done', finishReason: 'stop' as const };
+            }),
+          })
+          .mockReturnValueOnce({
+            chat: vi.fn(),
+            chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+              yield { type: 'done', finishReason: 'stop' as const };
+            }),
+          });
+
+        // 回合 A 启动并进入慢流挂起态
+        const roundA = runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: 'task-watchdog-a',
+            executionSessionId: '!r:home',
+            body: 'a',
+            streamSessionId: 'ss-watchdog-a',
+          } as TaskConfig,
+          makeWatchdogConfig(),
+          makeWatchdogContext('ss-watchdog-a'),
+        );
+        await aStarted;
+
+        // 并发回合 B 启动并正常结束——此时回合 A 仍活跃，不得提前 arm()
+        const roundB = runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: 'task-watchdog-b',
+            executionSessionId: '!r:home',
+            body: 'b',
+            streamSessionId: 'ss-watchdog-b',
+          } as TaskConfig,
+          makeWatchdogConfig(),
+          makeWatchdogContext('ss-watchdog-b'),
+        );
+        await roundB;
+
+        // 快进超阈值：回合 A 仍在跑，不得触发 exit(0)
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([]);
+
+        // 待回合 A 也结束 → 引用计数归零重新武装 → 快进超阈值正常触发 exit(0)
+        releaseA();
+        await roundA;
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([0]);
+      } finally {
+        __setActiveStandbyWatchdogForTest(null);
+        watchdog.disarm();
+        __resetMemoryProviderForTest();
+        process.send = originalSend;
+        exitSpy.mockRestore();
+      }
+    });
+
+    it('并发回合异常早退（spec §5.4，Review Focus #5）：回合 A 挂起期间回合 B 抛错走异常退出不误重装、不泄漏计数；回合 A 结束后归零武装并退出', async () => {
+      let clockNow = 1_000_000;
+      const exits: number[] = [];
+      let watchdogRef: StandbyWatchdogController | null = null;
+      const watchdog = createStandbyWatchdog({
+        now: () => clockNow,
+        suicideMs: 1_000,
+        intervalMs: 5,
+        exit: (code) => {
+          exits.push(code);
+          watchdogRef?.disarm();
+          return undefined as never;
+        },
+      });
+      watchdogRef = watchdog;
+      const originalSend = process.send;
+      process.send = ((_msg: unknown, callback?: (err: Error | null) => void): boolean => {
+        if (callback) callback(null);
+        return true;
+      }) as NonNullable<typeof process.send>;
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+      // 捕获并静音回合 B 预期的 stderr 异常日志（无关 stderr 原样放行）
+      const originalStderrWrite = process.stderr.write.bind(process.stderr);
+      const stderrLines: string[] = [];
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(((
+        chunk: unknown,
+        ...rest: unknown[]
+      ) => {
+        const text = String(chunk);
+        if (text.includes('runTaskChatLoop 异常:')) {
+          stderrLines.push(text);
+          return true;
+        }
+        return (originalStderrWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof process.stderr.write);
+      __setActiveStandbyWatchdogForTest(watchdog);
+      __setMemoryProviderForTest(watchdogMemoryProvider);
+      watchdog.arm();
+      try {
+        let releaseA!: () => void;
+        const hangA = new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+        let markAStarted!: () => void;
+        const aStarted = new Promise<void>((resolve) => {
+          markAStarted = resolve;
+        });
+
+        vi.mocked(createLLMProvider)
+          .mockReturnValueOnce({
+            chat: vi.fn(),
+            chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+              markAStarted();
+              await hangA;
+              yield { type: 'done', finishReason: 'stop' as const };
+            }),
+          })
+          .mockReturnValueOnce({
+            chat: vi.fn(),
+            chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+              yield { type: 'text', content: '半截输出' };
+              throw new Error('模拟并发回合 B 流异常');
+            }),
+          });
+
+        // 回合 A 启动并进入挂起态
+        const roundA = runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: 'task-watchdog-err-a',
+            executionSessionId: '!r:home',
+            body: 'a',
+            streamSessionId: 'ss-watchdog-err-a',
+          } as TaskConfig,
+          makeWatchdogConfig(),
+          makeWatchdogContext('ss-watchdog-err-a'),
+        );
+        await aStarted;
+
+        // 回合 B 启动后 chatStream 抛错走异常退出分支（跳过 sendTaskEndFlushed）
+        const roundB = runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: 'task-watchdog-err-b',
+            executionSessionId: '!r:home',
+            body: 'b',
+            streamSessionId: 'ss-watchdog-err-b',
+          } as TaskConfig,
+          makeWatchdogConfig(),
+          makeWatchdogContext('ss-watchdog-err-b'),
+        );
+        await roundB;
+        expect(stderrLines.some((line) => line.includes('模拟并发回合 B 流异常'))).toBe(true);
+
+        // 回合 B 异常退出后回合 A 仍挂起：不得误重装看门狗
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([]);
+
+        // 随后回合 A 正常结束：引用计数准确归零（未因回合 B 早退而泄漏），重新武装并超阈值退出
+        releaseA();
+        await roundA;
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([0]);
+      } finally {
+        __setActiveStandbyWatchdogForTest(null);
+        watchdog.disarm();
+        __resetMemoryProviderForTest();
+        process.send = originalSend;
+        exitSpy.mockRestore();
+        stderrSpy.mockRestore();
       }
     });
   });

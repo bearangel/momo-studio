@@ -8,7 +8,7 @@
 //     + upsertSessionCompaction 参数 + 回写 { type:'compaction:result', streamSessionId,
 //     ok, summary|error }
 //   - 子进程接收（runtime-entry.handleCompactionResultIpc）→ 按 streamSessionId 配对
-//     resolve/reject；10s 超时；未知 id 迟到结果不崩
+//     resolve/reject；30s 超时；未知 id 迟到结果不崩
 //
 // 配对保真：请求侧捕获真实生成的 streamSessionId（randomUUID，非手写占位）直接
 // 回喂结果侧——生产者真实产出 → 消费者直接消费，不经手写中间数据。
@@ -197,11 +197,12 @@ describe('handleCompactionResultIpc（子进程结果消费）', () => {
     await expect(p).rejects.toThrow('压缩摘要生成为空，请重试');
   });
 
-  it('10s 超时 → reject（pending 清理，迟到结果不崩）', async () => {
+  it('30s 超时 → reject（pending 清理，迟到结果不崩）', async () => {
+    expect(COMPACTION_REQUEST_TIMEOUT_MS).toBe(30_000);
     vi.useFakeTimers();
     const p = requestCompaction('s-ipc-1', '对话', 1);
     const id = sentRequests[0]!.streamSessionId as string;
-    const assertion = expect(p).rejects.toThrow('超时');
+    const assertion = expect(p).rejects.toThrow('超时（30s）');
     await vi.advanceTimersByTimeAsync(COMPACTION_REQUEST_TIMEOUT_MS);
     await assertion;
     // 超时后迟到的同 id 结果：静默忽略（pending 已删）

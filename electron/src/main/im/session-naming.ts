@@ -15,7 +15,7 @@ import { getDb } from '../storage/db';
 import { getSession } from '../storage/sessions/repo';
 import { getMessage, listMessagesBySession } from '../storage/messages/repo';
 import { getAgentDefinition } from '../agent/crud';
-import { getProvider } from '../agent/provider-crud';
+import { getProvider, resolveBoundedStreamIdleTimeoutMsOverride } from '../agent/provider-crud';
 import { resolveApiKey } from '../agent/spawn-helpers';
 import { createLLMProvider, type LLMMessage } from '../agent/llm-provider';
 import { logger } from '../logger';
@@ -135,12 +135,19 @@ async function generateLlmTitle(sessionId: string): Promise<void> {
   // 接待成员的模型链：def(modelName) → model_providers(platform/baseUrl)；
   // key 解析复用生产 resolveApiKey（override ?? provider key）
   const apiKey = await resolveApiKey(reception.instanceId, def.modelProviderId);
+  // 后台标题生成无前端取消入口，按有界解析：30–3600s 透传，0 / null / 脏值回落 600s 兜底（spec §5.2）
+  const streamIdleTimeoutMs = resolveBoundedStreamIdleTimeoutMsOverride(
+    provider.streamIdleTimeoutSec,
+  );
   const llm = createLLMProvider(
     { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
     apiKey,
     // 内网「仅流式」网关只接受 stream:true（非流式 400/11101），标题生成
     // 属后台调用，强制流式后由 provider 聚合为一次性响应
-    { forceStreaming: true },
+    {
+      forceStreaming: true,
+      ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+    },
   );
   const res = await llm.chat(buildTitleMessages(firstUser.body, firstReply?.body ?? null));
 

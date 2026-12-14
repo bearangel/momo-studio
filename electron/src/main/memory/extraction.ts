@@ -17,7 +17,7 @@
 import { getDb } from '../storage/db';
 import { getSession } from '../storage/sessions/repo';
 import { getAgentDefinition } from '../agent/crud';
-import { getProvider } from '../agent/provider-crud';
+import { getProvider, resolveBoundedStreamIdleTimeoutMsOverride } from '../agent/provider-crud';
 import { resolveApiKey } from '../agent/spawn-helpers';
 import { createLLMProvider, type LLMMessage, type LLMProvider } from '../agent/llm-provider';
 import { getGlobalSettings } from '../settings/crud';
@@ -260,12 +260,20 @@ export async function resolveSessionLlm(sessionId: string): Promise<LLMProvider 
   }
   try {
     const apiKey = await resolveApiKey(reception.instanceId, def.modelProviderId);
+    // 主进程后台/命令调用（记忆提取与 /compact 压缩）无前端取消入口，按有界解析：
+    // 30–3600s 透传，0 / null / 脏值回落 600s 兜底（spec §5.2，防死连接锁死）
+    const streamIdleTimeoutMs = resolveBoundedStreamIdleTimeoutMsOverride(
+      provider.streamIdleTimeoutSec,
+    );
     return createLLMProvider(
       { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
       apiKey,
       // 内网「仅流式」网关只接受 stream:true（非流式 400/11101）；本链同时
       // 服务记忆提取与 /compact 压缩，统一强制流式
-      { forceStreaming: true },
+      {
+        forceStreaming: true,
+        ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+      },
     );
   } catch (err) {
     logger.warn('记忆提取：解析 API key 失败，跳过', {

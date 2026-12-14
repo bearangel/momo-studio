@@ -6,13 +6,13 @@
 // 该边界注入（momo-test-rules 铁律 5：只 mock 进程边界，业务逻辑走真实实现）。
 //
 // requestCompaction：把头部序列化对话发给主进程 CompactionService，等待按
-// streamSessionId 配对的 compaction:result（10s 超时）。配对键在请求侧单点
+// streamSessionId 配对的 compaction:result（30s 超时）。配对键在请求侧单点
 // 生成（randomUUID）并由主进程原样回传——禁止任一跳回收再生成。
 
 import { randomUUID } from 'node:crypto';
 
-/** 单次压缩请求的等待超时（spec §9：IPC 超时 10s 视为失败） */
-export const COMPACTION_REQUEST_TIMEOUT_MS = 10_000;
+/** 单次压缩请求的等待超时（2026-12-14 由 10s 放宽至 30s，spec §5.2 / G7：缓解慢模型回合内自动压缩误超时） */
+export const COMPACTION_REQUEST_TIMEOUT_MS = 30_000;
 
 interface PendingCompaction {
   resolve: (summary: string) => void;

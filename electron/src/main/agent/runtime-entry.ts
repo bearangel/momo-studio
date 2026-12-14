@@ -534,12 +534,20 @@ export interface StandbyWatchdogController {
  * runTaskChatLoop 直调的单测经可选链 no-op，不产生任何计时器。
  */
 let activeStandbyWatchdog: StandbyWatchdogController | null = null;
+/**
+ * 活跃的 task-config 回合引用计数（spec §5.4 / G6）：
+ * 常驻子进程允许经 WarmPool borrowCount 并发执行多回合，仅当全部活跃回合
+ * 退出、计数归零时才重新武装 standby 看门狗，防止短回合收尾提前 arm() 在
+ * 15min 处误杀仍在等待慢流的并发回合。
+ */
+let activeTaskTurnCount = 0;
 
-/** 测试注入/复位活跃控制器（WarmPool setResidentIdleMs 先例）。 */
+/** 测试注入/复位活跃控制器（WarmPool setResidentIdleMs 先例；同步清零活跃回合计数防用例串态）。 */
 export function __setActiveStandbyWatchdogForTest(
   ctl: StandbyWatchdogController | null,
 ): void {
   activeStandbyWatchdog = ctl;
+  activeTaskTurnCount = 0;
 }
 
 /**
@@ -710,8 +718,8 @@ async function main(): Promise<void> {
   // spec §4.1 常驻 standby 自杀兜底（评审 Important 修正：按回合解/装）。
   // 「零入站 IPC」≠「空闲」——活跃回合（长 bash / 长 LLM，无 steer/回执/op
   // 入站）自 task-config 起入站为零，恒定 wall-clock 阈值会误杀健康回合。
-  // 故 task-config 回合入口（runTaskChatLoop 首句）disarm，回合收尾转
-  // standby（sendTaskEndFlushed）arm；standby 段（等下一回合 / 等人工答复）
+  // 故 task-config 回合入口（runTaskChatLoop 首句）递增计数并 disarm，所有并发
+  // 活跃回合退出（runTaskChatLoop finally 计数归零边沿）才重新 arm；standby 段（等下一回合 / 等人工答复）
   // 维持 15min 自杀兜底。任何入站 IPC 消息同样刷新活动时间戳。15min >
   // 父进程 WarmPool 10min 常驻空闲回收：父进程存活时父侧先收；父进程崩溃
   // 成孤儿时父侧计时不可达，本兜底保证孤儿最终退出（回合中孤儿由回合收尾
@@ -2739,13 +2747,10 @@ function sendTaskEndAndExit(msg: Record<string, unknown>, exitCode: number): voi
  * 进程存活本身保证写队列冲刷——I3 的「exit 抢先丢消息」竞态随 exit 一并
  * 消失，无需 2s 兜底等待，也不阻塞回合返回。回调仅吞异步写失败（通道
  * 半关——父进程已死/已 kill 时本进程由 standby 自杀兜底收尾）。
- * 本函数同时是回合→standby 边界：重新武装自杀兜底（评审 Important）。
+ * 注：standby 看门狗重装已统一收口到 runTaskChatLoop 的 finally 归零边沿
+ * （spec §5.4 并发引用计数），此处不再无条件 arm()。
  */
 function sendTaskEndFlushed(msg: Record<string, unknown>): void {
-  // 回合收尾转 standby——重新武装自杀兜底。置于哨兵/发送检查之前：父进程
-  // 已死时 IPC 发不出去，恰是兜底要接管的时候（arm 重置的活动起点即本回合
-  // 收尾时刻，阈值后孤儿退出）。
-  activeStandbyWatchdog?.arm();
   // 哨兵门：宿主/测试进程不发（MOMO_RUNTIME_CHILD 见 spawnForAgent）
   if (process.env.MOMO_RUNTIME_CHILD !== '1') {
     return;
@@ -2946,247 +2951,255 @@ export async function runTaskChatLoop(
   config: RuntimeConfig,
   ctx: RuntimeContext,
 ): Promise<void> {
-  // 评审 Important：回合入口解除 standby 自杀兜底——活跃回合零入站 IPC ≠
-  // 空闲（长 bash / 长 LLM 回合），wall-clock 阈值不得中途击杀健康回合；
-  // 收尾转 standby（sendTaskEndFlushed）重新武装。
+  // 评审 Important + 2026-12-14 并发引用计数（spec §5.4）：回合入口递增计数并
+  // 解除 standby 自杀兜底——活跃回合零入站 IPC ≠ 空闲（长 bash / 长 LLM 回合），
+  // wall-clock 阈值不得中途击杀健康回合；所有并发活跃回合退出、finally 计数
+  // 归零边沿才重新武装。
+  activeTaskTurnCount += 1;
   activeStandbyWatchdog?.disarm();
-  await ensureSandboxProbed();
-  ensureBrowserToolsBridged();
-  const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context, turnKind } = cfg;
-
-  // P1 Task 8（设计 §6.7）：新回合周期语境应用——必须在首次 LLM 请求前
-  //（runChatLoop 内部发起全部 LLM 请求）：周期语境表先立，本回合 dispatch 的
-  // 等待注册即刻免 stage 超时；非在途链回执先入缓存，wait_chains 命中即返。
-  // 无 cycleCtx：顶层回合清本会话的在途标记（AL-R41），子任务派发回合 no-op。
-  // 接线锁：
-  // tests/agent/cycle-turn-start.test.ts「runTaskChatLoop 接线锁」两用例——
-  // 应用点晚于首次 LLM 请求则红。
-  applyCycleCtxFromTaskConfig(cfg);
-
-  // 2026-12-09 mcp-session-recovery ·乙（设计 R9 / R10 / R12 / R16 / R17）：回合起点
-  // 补做启动时失败的 MCP 工具发现——恢复出来的工具并入启动时的 config / ctx。
-  // 必须早于下方 taskConfig / runCtx 的浅拷贝，本回合才用得上；接线锁：
-  // tests/agent/mcp-turn-start-refresh.test.ts「B7」——晚于浅拷贝则红。
-  // 等待期间装停止闩（R16）：这段等待最长 30 秒（服务器挂起不响应），而处理
-  // abort 的监听器在 runChatLoop 内部才注册——不装闩，等待期间点停止的消息会
-  // 丢、落到主进程 5 秒强杀，常驻进程上并发的其它回合一起被杀。闩命中即打断
-  // 等待，信号随后经 runChatLoop 第 7 参走既有「已中断」路径；等待结束摘闩。
-  const abortLatch = createTurnAbortLatch(streamSessionId);
   try {
-    await refreshFailedMcpDiscovery(config, ctx, abortLatch.signal);
-  } finally {
-    abortLatch.detach();
-  }
+    await ensureSandboxProbed();
+    ensureBrowserToolsBridged();
+    const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context, turnKind } = cfg;
 
-  // 1. 构造 task-driven 专用的 RuntimeConfig：
-  //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）
-  //    - hostTaskId：kickoff 委派回合的宿主任务标记（turn reconciliation spec
-  //      §6——与 currentTaskId 语义分立见 runtime-config 字段注释），收尾对账
-  //      门禁与 sweep 门控的唯一任务开态数据源
-  //    - chainTaskId：dispatchContext 设置时织入链 ID（Task 5 链路打标——start chunk 据此
-  //      把 dispatch 链 ID 落到该流全部消息行的 task_id；与 currentTaskId 语义分立，见
-  //      runtime-config 字段注释）
-  //    - maxToolCalls：一律 cfg.maxToolCalls（主进程按 executionSessionId 解析的
-  //      会话/全局预算，v2.2 接线；2026-11-22 起子任务预算跟随用户预设，不再被
-  //      dispatchContext.tool_budget 覆盖——该字段废弃仅兼容），缺省时沿用
-  //      config（AGENT_CONFIG 默认）
-  const taskConfig: RuntimeConfig = {
-    ...config,
-    ...(taskId ? { currentTaskId: taskId } : {}),
-    ...(hostTaskId ? { hostTaskId } : {}),
-    ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
-    ...(dispatchContext?.adjudicationClosed === true ? { adjudicationClosed: true } : {}),
-    ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
-    // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
-    // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
-    ...(cfg.vision !== undefined ? { vision: cfg.vision } : {}),
-  };
+    // P1 Task 8（设计 §6.7）：新回合周期语境应用——必须在首次 LLM 请求前
+    //（runChatLoop 内部发起全部 LLM 请求）：周期语境表先立，本回合 dispatch 的
+    // 等待注册即刻免 stage 超时；非在途链回执先入缓存，wait_chains 命中即返。
+    // 无 cycleCtx：顶层回合清本会话的在途标记（AL-R41），子任务派发回合 no-op。
+    // 接线锁：
+    // tests/agent/cycle-turn-start.test.ts「runTaskChatLoop 接线锁」两用例——
+    // 应用点晚于首次 LLM 请求则红。
+    applyCycleCtxFromTaskConfig(cfg);
 
-  // 2. parentStreamSessionId：dispatchContext 设置时为 PM 的 streamSessionId，
-  //    用于 renderer 把子 agent 流嵌套渲染到 PM 气泡内对应 dispatch chip 下方；
-  //    sub-agent 自身用 cfg.streamSessionId（两者解耦）。
-  const parentStreamSessionId = dispatchContext?.tool_stream_session_id;
+    // 2026-12-09 mcp-session-recovery ·乙（设计 R9 / R10 / R12 / R16 / R17）：回合起点
+    // 补做启动时失败的 MCP 工具发现——恢复出来的工具并入启动时的 config / ctx。
+    // 必须早于下方 taskConfig / runCtx 的浅拷贝，本回合才用得上；接线锁：
+    // tests/agent/mcp-turn-start-refresh.test.ts「B7」——晚于浅拷贝则红。
+    // 等待期间装停止闩（R16）：这段等待最长 30 秒（服务器挂起不响应），而处理
+    // abort 的监听器在 runChatLoop 内部才注册——不装闩，等待期间点停止的消息会
+    // 丢、落到主进程 5 秒强杀，常驻进程上并发的其它回合一起被杀。闩命中即打断
+    // 等待，信号随后经 runChatLoop 第 7 参走既有「已中断」路径；等待结束摘闩。
+    const abortLatch = createTurnAbortLatch(streamSessionId);
+    try {
+      await refreshFailedMcpDiscovery(config, ctx, abortLatch.signal);
+    } finally {
+      abortLatch.detach();
+    }
 
-  // 3. per-run ctx 变体（v2.5 终审 C1）：boot ctx 的 streamSessionId/roomId 是
-  //    WarmPool 预 spawn 期占位空串（真实值经 task-config IPC 后置注入）——不回写
-  //    则 doExecuteTool 组装的 toolCtx 恒空串，账本 streamSessionId/session_id 记
-  //    空值，chip 查询永不命中。只织入变体不改 boot ctx；runChatLoop 对
-  //    ctx.abortSignal 的赋值落在本变体上，与工具链共享同对象，中断语义不变。
-  //    P2 裁决协议（spec §5.2）：dispatch 场景注入 signalAdjudication——工具
-  //    request_adjudication 经它置位回合局部 state（roundAdjudication），回合
-  //    收尾据此把 task_reply 翻成 needs_input。非 dispatch 场景不注入（工具
-  //    侧据此人话报错引导 request_human，见 task-tools gating）。
-  //    失败回执信号（设计稿 D12）：同形态注入 signalTaskFailure——工具 fail_task
-  //    经它置位 roundTaskFailed，回合收尾据此把 task_reply 判为 failed（此前
-  //    该路径回执错报 completed）。非 dispatch 场景不注入（fail_task 落账
-  //    不受影响）。
-  let roundAdjudication: AdjudicationSignalPayload | null = null;
-  let roundTaskFailed = false;
-  const runCtx: RuntimeContext = {
-    ...ctx,
-    streamSessionId,
-    roomId,
-    ...(dispatchContext
-      ? {
-          // 裁决通道已关闭的回合（配额续跑轮）不注入 signalAdjudication：注入了，
-          // request_adjudication 就会把链落成 needs_input / waiting_human，而队长侧的
-          // 链早已落定、不会被叫起——链静默挂起（执行体对幻觉调用给人话说明）
-          ...(dispatchContext.adjudicationClosed === true
-            ? {}
-            : {
-                signalAdjudication: (payload: AdjudicationSignalPayload): void => {
-                  roundAdjudication = payload;
-                },
-              }),
-          signalTaskFailure: (): void => {
-            roundTaskFailed = true;
-          },
-        }
-      : {}),
-  };
+    // 1. 构造 task-driven 专用的 RuntimeConfig：
+    //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）
+    //    - hostTaskId：kickoff 委派回合的宿主任务标记（turn reconciliation spec
+    //      §6——与 currentTaskId 语义分立见 runtime-config 字段注释），收尾对账
+    //      门禁与 sweep 门控的唯一任务开态数据源
+    //    - chainTaskId：dispatchContext 设置时织入链 ID（Task 5 链路打标——start chunk 据此
+    //      把 dispatch 链 ID 落到该流全部消息行的 task_id；与 currentTaskId 语义分立，见
+    //      runtime-config 字段注释）
+    //    - maxToolCalls：一律 cfg.maxToolCalls（主进程按 executionSessionId 解析的
+    //      会话/全局预算，v2.2 接线；2026-11-22 起子任务预算跟随用户预设，不再被
+    //      dispatchContext.tool_budget 覆盖——该字段废弃仅兼容），缺省时沿用
+    //      config（AGENT_CONFIG 默认）
+    const taskConfig: RuntimeConfig = {
+      ...config,
+      ...(taskId ? { currentTaskId: taskId } : {}),
+      ...(hostTaskId ? { hostTaskId } : {}),
+      ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
+      ...(dispatchContext?.adjudicationClosed === true ? { adjudicationClosed: true } : {}),
+      ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
+      // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
+      // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
+      ...(cfg.vision !== undefined ? { vision: cfg.vision } : {}),
+    };
 
-  // 4. 跑 chat loop——runChatLoop 内部完成 system prompt 构造 / MemoryProvider 拉 / 工具循环 / abort 处理。
-  //    stats 用于在 task-end IPC 里上报工具调用次数。
-  const stats: RunChatLoopStats = { toolCallsUsed: 0 };
+    // 2. parentStreamSessionId：dispatchContext 设置时为 PM 的 streamSessionId，
+    //    用于 renderer 把子 agent 流嵌套渲染到 PM 气泡内对应 dispatch chip 下方；
+    //    sub-agent 自身用 cfg.streamSessionId（两者解耦）。
+    const parentStreamSessionId = dispatchContext?.tool_stream_session_id;
 
-  // v2.9 事件驱动 dispatch：dispatch 任务心跳上报（emitDispatchHeartbeat 首拍
-  // 立即发送 + 60s 周期；终态回执前停止——见 runChatLoop 返回后清理）
-  const stopHeartbeat = dispatchContext
-    ? startDispatchHeartbeat(roomId, config, dispatchContext, stats, taskConfig.maxToolCalls)
-    : undefined;
-
-  try {
-    const finalText = await runChatLoop(
+    // 3. per-run ctx 变体（v2.5 终审 C1）：boot ctx 的 streamSessionId/roomId 是
+    //    WarmPool 预 spawn 期占位空串（真实值经 task-config IPC 后置注入）——不回写
+    //    则 doExecuteTool 组装的 toolCtx 恒空串，账本 streamSessionId/session_id 记
+    //    空值，chip 查询永不命中。只织入变体不改 boot ctx；runChatLoop 对
+    //    ctx.abortSignal 的赋值落在本变体上，与工具链共享同对象，中断语义不变。
+    //    P2 裁决协议（spec §5.2）：dispatch 场景注入 signalAdjudication——工具
+    //    request_adjudication 经它置位回合局部 state（roundAdjudication），回合
+    //    收尾据此把 task_reply 翻成 needs_input。非 dispatch 场景不注入（工具
+    //    侧据此人话报错引导 request_human，见 task-tools gating）。
+    //    失败回执信号（设计稿 D12）：同形态注入 signalTaskFailure——工具 fail_task
+    //    经它置位 roundTaskFailed，回合收尾据此把 task_reply 判为 failed（此前
+    //    该路径回执错报 completed）。非 dispatch 场景不注入（fail_task 落账
+    //    不受影响）。
+    let roundAdjudication: AdjudicationSignalPayload | null = null;
+    let roundTaskFailed = false;
+    const runCtx: RuntimeContext = {
+      ...ctx,
+      streamSessionId,
       roomId,
-      // v2.11 输入框上下文（spec 2026-09-16 §5.5）：context 包装进本轮用户正文
-      //（一次性注入——DB body 保持原文，后续轮次会话重建不含 skill/文件展开，token 经济）
-      renderTurnBody(body, context),
-      taskConfig,
-      runCtx,
-      stats,
-      parentStreamSessionId,
-      // R16：等待期间已收到的停止——信号已中止时 runChatLoop 走既有「已中断」
-      // 路径；未中止时这个信号永不触发（闩已摘），回合进行中行为与现在逐字相同
-      abortLatch.signal,
-      streamSessionId, // AgentRunner 预分配的 streamSessionId，覆盖 randomUUID
-      // v2.6.0 断点续跑（plan Task 4/Task 5 第 10 参接线）：resume 载荷
-      // 经 cfg.resume 解构透传到 runChatLoop.resumeTurn；runChatLoop 据此接续
-      // messages / 续扣预算 / 重放 steers。缺省 undefined 时既有行为零改动
-      // （spec §5.4 「最小侵入，不动既有 11 个调用点」）。
-      // 消费侧接线锁：tests/agent/runtime-task-driven.test.ts「v2.6.0 接线锁」
-      // 用例——摘掉本解构/传参该锁必红（resume 静默丢失不报错）。
-      resume,
-      // v2.8.0 Orchestration 元语（Task 2）：followup 续聊前缀经 cfg.historyPrefix
-      // 透传到 runChatLoop 第 11 参（与 resume 互斥由派发侧保证，runChatLoop 内
-      // 防御兜底）。接线锁：tests/agent/runtime-history-prefix.test.ts「接线锁」
-      // 用例——摘掉本解构/传参该锁必红（前缀静默丢失不报错）。
-      historyPrefix,
-      // 多模态（Task 8，spec 2026-09-26 §7/§8）：当前轮图片载荷。宽进归一——
-      // 旧线协议载荷可能缺 images/droppedImages 字段，?? 空数组兜底；全空且无
-      // visionHint 时传 undefined（无图消息零变化）。
-      buildImageTurnPayload(cfg),
-      // 叫起回合标记（设计 2026-11-26 §6.7）：cfg.turnKind 透传——wake 回合
-      // 安静收工（终文空串兜底）+ 历史重建带最新回执行（不剔时序末位用户轮）。
-      // 缺省 undefined = 普通回合，既有行为零变化。
-      turnKind,
-    );
-    // 心跳先停再发终态回执——防终态 reply 后 timer 再发 in_progress 翻活主进程链
-    stopHeartbeat?.();
-    // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回队长
-    // 会话；RouterService routeTaskReply → 注册表翻转 + 投递队列统一送达：忙
-    // 注入 / 闲叫起 + 回合启动重放。旧「notifyTaskReply 直推 → PM 子进程
-    // handleTaskReply resolve dispatch」链路已退役）
-    if (dispatchContext) {
-      // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
-      // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
-      // 在后续任务接线）。
-      // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
-      // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
-      // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
-      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted/
-      // terminated → failed（含 minor-6 的 abort → failed 语义与 2026-12-09 的
-      // 循环检测终止 → failed 语义）、finalText → completed、空终文兜底 failed。
-      // stats.aborted / stats.loopTerminated 为可选 boolean，`=== true` 归一
-      //（undefined → 未命中，语义同旧三元的 falsy 分支）。
-      const replyStatus = resolveDispatchReplyStatus({
-        adjudication: roundAdjudication !== null,
-        failed: roundTaskFailed,
-        aborted: stats.aborted === true,
-        terminated: stats.loopTerminated === true,
-        hasFinalText: finalText.length > 0,
-      });
-      const replyBody = roundAdjudication
-        ? JSON.stringify({ adjudication: roundAdjudication })
-        : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
-      const reply = buildTaskReply({
-        // P0-2：超长回执落盘 + 摘要引用（单点收口——同步等待 / v2.9
-        // 注入送达两种消费路径拿到同一形态）
-        body: replyBody,
-        taskId: dispatchContext.task_id,
-        status: replyStatus,
-        toolCallsUsed: stats.toolCallsUsed,
-        // R3：本轮 provider 真实 token 用量随终态回执上报（无 usage 时字段缺席）
-        ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
-        replyTo: dispatchContext.fromAssignmentId,
-      });
-      sendTaskReplyEvent(roomId, config.agentUserId, { ...reply.content });
+      ...(dispatchContext
+        ? {
+            // 裁决通道已关闭的回合（配额续跑轮）不注入 signalAdjudication：注入了，
+            // request_adjudication 就会把链落成 needs_input / waiting_human，而队长侧的
+            // 链早已落定、不会被叫起——链静默挂起（执行体对幻觉调用给人话说明）
+            ...(dispatchContext.adjudicationClosed === true
+              ? {}
+              : {
+                  signalAdjudication: (payload: AdjudicationSignalPayload): void => {
+                    roundAdjudication = payload;
+                  },
+                }),
+            signalTaskFailure: (): void => {
+              roundTaskFailed = true;
+            },
+          }
+        : {}),
+    };
+
+    // 4. 跑 chat loop——runChatLoop 内部完成 system prompt 构造 / MemoryProvider 拉 / 工具循环 / abort 处理。
+    //    stats 用于在 task-end IPC 里上报工具调用次数。
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
+
+    // v2.9 事件驱动 dispatch：dispatch 任务心跳上报（emitDispatchHeartbeat 首拍
+    // 立即发送 + 60s 周期；终态回执前停止——见 runChatLoop 返回后清理）
+    const stopHeartbeat = dispatchContext
+      ? startDispatchHeartbeat(roomId, config, dispatchContext, stats, taskConfig.maxToolCalls)
+      : undefined;
+
+    try {
+      const finalText = await runChatLoop(
+        roomId,
+        // v2.11 输入框上下文（spec 2026-09-16 §5.5）：context 包装进本轮用户正文
+        //（一次性注入——DB body 保持原文，后续轮次会话重建不含 skill/文件展开，token 经济）
+        renderTurnBody(body, context),
+        taskConfig,
+        runCtx,
+        stats,
+        parentStreamSessionId,
+        // R16：等待期间已收到的停止——信号已中止时 runChatLoop 走既有「已中断」
+        // 路径；未中止时这个信号永不触发（闩已摘），回合进行中行为与现在逐字相同
+        abortLatch.signal,
+        streamSessionId, // AgentRunner 预分配的 streamSessionId，覆盖 randomUUID
+        // v2.6.0 断点续跑（plan Task 4/Task 5 第 10 参接线）：resume 载荷
+        // 经 cfg.resume 解构透传到 runChatLoop.resumeTurn；runChatLoop 据此接续
+        // messages / 续扣预算 / 重放 steers。缺省 undefined 时既有行为零改动
+        // （spec §5.4 「最小侵入，不动既有 11 个调用点」）。
+        // 消费侧接线锁：tests/agent/runtime-task-driven.test.ts「v2.6.0 接线锁」
+        // 用例——摘掉本解构/传参该锁必红（resume 静默丢失不报错）。
+        resume,
+        // v2.8.0 Orchestration 元语（Task 2）：followup 续聊前缀经 cfg.historyPrefix
+        // 透传到 runChatLoop 第 11 参（与 resume 互斥由派发侧保证，runChatLoop 内
+        // 防御兜底）。接线锁：tests/agent/runtime-history-prefix.test.ts「接线锁」
+        // 用例——摘掉本解构/传参该锁必红（前缀静默丢失不报错）。
+        historyPrefix,
+        // 多模态（Task 8，spec 2026-09-26 §7/§8）：当前轮图片载荷。宽进归一——
+        // 旧线协议载荷可能缺 images/droppedImages 字段，?? 空数组兜底；全空且无
+        // visionHint 时传 undefined（无图消息零变化）。
+        buildImageTurnPayload(cfg),
+        // 叫起回合标记（设计 2026-11-26 §6.7）：cfg.turnKind 透传——wake 回合
+        // 安静收工（终文空串兜底）+ 历史重建带最新回执行（不剔时序末位用户轮）。
+        // 缺省 undefined = 普通回合，既有行为零变化。
+        turnKind,
+      );
+      // 心跳先停再发终态回执——防终态 reply 后 timer 再发 in_progress 翻活主进程链
+      stopHeartbeat?.();
+      // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回队长
+      // 会话；RouterService routeTaskReply → 注册表翻转 + 投递队列统一送达：忙
+      // 注入 / 闲叫起 + 回合启动重放。旧「notifyTaskReply 直推 → PM 子进程
+      // handleTaskReply resolve dispatch」链路已退役）
+      if (dispatchContext) {
+        // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
+        // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
+        // 在后续任务接线）。
+        // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
+        // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
+        // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
+        // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted/
+        // terminated → failed（含 minor-6 的 abort → failed 语义与 2026-12-09 的
+        // 循环检测终止 → failed 语义）、finalText → completed、空终文兜底 failed。
+        // stats.aborted / stats.loopTerminated 为可选 boolean，`=== true` 归一
+        //（undefined → 未命中，语义同旧三元的 falsy 分支）。
+        const replyStatus = resolveDispatchReplyStatus({
+          adjudication: roundAdjudication !== null,
+          failed: roundTaskFailed,
+          aborted: stats.aborted === true,
+          terminated: stats.loopTerminated === true,
+          hasFinalText: finalText.length > 0,
+        });
+        const replyBody = roundAdjudication
+          ? JSON.stringify({ adjudication: roundAdjudication })
+          : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
+        const reply = buildTaskReply({
+          // P0-2：超长回执落盘 + 摘要引用（单点收口——同步等待 / v2.9
+          // 注入送达两种消费路径拿到同一形态）
+          body: replyBody,
+          taskId: dispatchContext.task_id,
+          status: replyStatus,
+          toolCallsUsed: stats.toolCallsUsed,
+          // R3：本轮 provider 真实 token 用量随终态回执上报（无 usage 时字段缺席）
+          ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
+          replyTo: dispatchContext.fromAssignmentId,
+        });
+        sendTaskReplyEvent(roomId, config.agentUserId, { ...reply.content });
+      }
+    } catch (err) {
+      // 心跳与终态失败回执同纪律——先停再发
+      stopHeartbeat?.();
+      // runChatLoop 抛错：仅当本轮未发过 end 时补一条 end(error)（minor-7 防重），
+      // 再 task-end + exit(1)。runChatLoop 的内部 try/catch 在大多数错误路径
+      // 已 sendEndChunk(error) 后才 throw（endChunkSent=true）；某些早期抛错
+      // （如 memory provider 取数失败）未经此处理则兜底发 end。
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`runTaskChatLoop 异常: ${msg}\n`);
+      if (!stats.endChunkSent) {
+        sendStreamChunk({
+          type: 'end',
+          streamSessionId,
+          finishReason: 'error',
+          error: msg,
+        });
+      }
+      // dispatch 任务失败也要回执（status=failed）——否则 PM 的 dispatch promise
+      // 挂到渐进式超时才 reject，主子调度不可用
+      if (dispatchContext) {
+        const reply = buildTaskReply({
+          body: msg,
+          taskId: dispatchContext.task_id,
+          status: 'failed',
+          toolCallsUsed: stats.toolCallsUsed,
+          // R3：失败回执同样上报已发生消耗（主进程 failed 终态照常累积写）
+          ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
+          replyTo: dispatchContext.fromAssignmentId,
+        });
+        sendTaskReplyEvent(roomId, config.agentUserId, { ...reply.content });
+      }
+      sendTaskEndAndExit(
+        {
+          type: 'task-end',
+          streamSessionId,
+          taskId,
+          error: msg,
+          ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
+        },
+        1,
+      );
+      return;
     }
-  } catch (err) {
-    // 心跳与终态失败回执同纪律——先停再发
-    stopHeartbeat?.();
-    // runChatLoop 抛错：仅当本轮未发过 end 时补一条 end(error)（minor-7 防重），
-    // 再 task-end + exit(1)。runChatLoop 的内部 try/catch 在大多数错误路径
-    // 已 sendEndChunk(error) 后才 throw（endChunkSent=true）；某些早期抛错
-    // （如 memory provider 取数失败）未经此处理则兜底发 end。
-    const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`runTaskChatLoop 异常: ${msg}\n`);
-    if (!stats.endChunkSent) {
-      sendStreamChunk({
-        type: 'end',
-        streamSessionId,
-        finishReason: 'error',
-        error: msg,
-      });
-    }
-    // dispatch 任务失败也要回执（status=failed）——否则 PM 的 dispatch promise
-    // 挂到渐进式超时才 reject，主子调度不可用
-    if (dispatchContext) {
-      const reply = buildTaskReply({
-        body: msg,
-        taskId: dispatchContext.task_id,
-        status: 'failed',
-        toolCallsUsed: stats.toolCallsUsed,
-        // R3：失败回执同样上报已发生消耗（主进程 failed 终态照常累积写）
-        ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
-        replyTo: dispatchContext.fromAssignmentId,
-      });
-      sendTaskReplyEvent(roomId, config.agentUserId, { ...reply.content });
-    }
-    sendTaskEndAndExit(
+
+    // spec §4.1 常驻 standby：成功回合只发 task-end 不退出——回到 task-config
+    // 消息等待（监听器常驻注册，天然支持多回合）；进程存活保证 flush。退出留给
+    // shutdown IPC / 致命错误（exit 1）/ 15min 自杀兜底三条路径。
+    sendTaskEndFlushed(
       {
         type: 'task-end',
         streamSessionId,
         taskId,
-        error: msg,
+        toolCallsUsed: stats.toolCallsUsed,
         ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
       },
-      1,
     );
-    return;
+  } finally {
+    // 仅在最后一个活跃回合退出、引用计数归零时重新武装 standby 看门狗（spec §5.4）
+    activeTaskTurnCount = Math.max(0, activeTaskTurnCount - 1);
+    if (activeTaskTurnCount === 0) activeStandbyWatchdog?.arm();
   }
-
-  // spec §4.1 常驻 standby：成功回合只发 task-end 不退出——回到 task-config
-  // 消息等待（监听器常驻注册，天然支持多回合）；进程存活保证 flush。退出留给
-  // shutdown IPC / 致命错误（exit 1）/ 15min 自杀兜底三条路径。
-  sendTaskEndFlushed(
-    {
-      type: 'task-end',
-      streamSessionId,
-      taskId,
-      toolCallsUsed: stats.toolCallsUsed,
-      ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
-    },
-  );
 }
 
 /**
