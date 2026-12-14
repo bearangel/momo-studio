@@ -52,6 +52,7 @@ vi.mock('./AgentStreamBubble', () => ({
 const mockApi = {
   file: {
     read: vi.fn(),
+    list: vi.fn(),
   },
   asset: {
     readDataUrl: vi.fn(),
@@ -60,6 +61,9 @@ const mockApi = {
 
 import { MessageBubble } from './MessageBubble';
 import { useEditorStore } from '../../stores/editor.store';
+import { useFileStore } from '../../stores/file.store';
+import { useUiStore } from '../../stores/ui.store';
+import { useWorkspaceStore } from '../../stores/workspace.store';
 
 function makeMsg(id: string, overrides: Partial<ImMessage> = {}): ImMessage {
   return {
@@ -595,5 +599,204 @@ describe('MessageBubble 周期内送达标记（C3 T3）', () => {
       />,
     );
     expect(screen.queryByTestId('cycle-delivered-marker')).not.toBeInTheDocument();
+  });
+});
+
+// ═══ 文件夹引用芯片（2026-12-13 spec §4.4.4 & Task 9 已批准预览定值）═══
+
+describe('MessageBubble 文件夹引用 chip', () => {
+  beforeEach(() => {
+    mockStreams.clear();
+    (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
+    mockApi.file.read.mockReset();
+    mockApi.file.list.mockReset();
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+    useUiStore.setState({ activeView: 'im' });
+    useFileStore.setState({
+      tree: new Map(),
+      expandedDirs: new Set(['.']),
+      selectedDir: '.',
+      selectedFile: null,
+      error: null,
+      workspaceId: null,
+    });
+  });
+
+  it('owner 消息带 folders → 渲染文件夹芯片（Folder 图标 + erp-order/ + title/aria-label 完整路径 + 预览定值类）', () => {
+    render(
+      <MessageBubble
+        message={makeMsg('m1', {
+          sender: 'owner',
+          body: '分析这个模块',
+          workspaceId: 'ws-1',
+          contextJson: JSON.stringify({
+            skills: [],
+            files: [],
+            folders: [{ path: 'backend/erp-order' }],
+          }),
+        })}
+        isSelf={true}
+      />,
+    );
+    expect(screen.getByTestId('message-context-chips')).toBeInTheDocument();
+    const btn = screen.getByRole('button', { name: 'backend/erp-order' });
+    expect(btn).toHaveAttribute('title', 'backend/erp-order');
+    expect(btn).toHaveTextContent('erp-order/');
+    expect(btn).not.toBeDisabled();
+    expect(btn.className).toContain('bg-surface-active');
+    expect(btn.className).toContain('text-secondary');
+    expect(btn.className).toContain('max-w-[240px]');
+    expect(btn.className).toContain('disabled:opacity-50');
+    const icon = btn.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute('class')).toContain('shrink-0');
+    expect(icon!.getAttribute('class')).toContain('text-icon-folder');
+    const labelSpan = btn.querySelector('span');
+    expect(labelSpan).not.toBeNull();
+    expect(labelSpan!.className).toContain('truncate');
+    expect(labelSpan!.textContent).toBe('erp-order/');
+  });
+
+  it('agent 消息带 folders 不渲染 chip（回归锁）', () => {
+    render(
+      <MessageBubble
+        message={makeMsg('m1', {
+          sender: 'agent-x',
+          body: '好的',
+          workspaceId: 'ws-1',
+          contextJson: JSON.stringify({
+            skills: [],
+            files: [],
+            folders: [{ path: 'backend/erp-order' }],
+          }),
+        })}
+        isSelf={false}
+      />,
+    );
+    expect(screen.queryByTestId('message-context-chips')).not.toBeInTheDocument();
+  });
+
+  it('同 workspace 点击：调用 revealDir 并切换 activeView 为 files', async () => {
+    const revealSpy = vi
+      .spyOn(useFileStore.getState(), 'revealDir')
+      .mockResolvedValue(undefined);
+    try {
+      render(
+        <MessageBubble
+          message={makeMsg('m1', {
+            sender: 'owner',
+            body: '查看目录',
+            workspaceId: 'ws-1',
+            contextJson: JSON.stringify({
+              skills: [],
+              files: [],
+              folders: [{ path: 'backend/erp-order' }],
+            }),
+          })}
+          isSelf={true}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'backend/erp-order' }));
+      await waitFor(() => {
+        expect(useUiStore.getState().activeView).toBe('files');
+      });
+      expect(revealSpy).toHaveBeenCalledWith('ws-1', 'backend/erp-order');
+    } finally {
+      revealSpy.mockRestore();
+    }
+  });
+
+  it('跨 workspace 时按钮置 disabled，点击不调 revealDir、不切视图、不崩溃', () => {
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-2' });
+    const revealSpy = vi
+      .spyOn(useFileStore.getState(), 'revealDir')
+      .mockResolvedValue(undefined);
+    try {
+      render(
+        <MessageBubble
+          message={makeMsg('m1', {
+            sender: 'owner',
+            body: '查看目录',
+            workspaceId: 'ws-1',
+            contextJson: JSON.stringify({
+              skills: [],
+              files: [],
+              folders: [{ path: 'backend/erp-order' }],
+            }),
+          })}
+          isSelf={true}
+        />,
+      );
+      const btn = screen.getByRole('button', { name: 'backend/erp-order' });
+      expect(btn).toBeDisabled();
+      fireEvent.click(btn);
+      expect(revealSpy).not.toHaveBeenCalled();
+      expect(useUiStore.getState().activeView).toBe('im');
+    } finally {
+      revealSpy.mockRestore();
+    }
+  });
+
+  it('workspaceId 缺失时按钮置 disabled，不调 revealDir、不切视图', () => {
+    const revealSpy = vi
+      .spyOn(useFileStore.getState(), 'revealDir')
+      .mockResolvedValue(undefined);
+    try {
+      render(
+        <MessageBubble
+          message={makeMsg('m1', {
+            sender: 'owner',
+            body: '查看目录',
+            workspaceId: null,
+            contextJson: JSON.stringify({
+              skills: [],
+              files: [],
+              folders: [{ path: 'backend/erp-order' }],
+            }),
+          })}
+          isSelf={true}
+        />,
+      );
+      const btn = screen.getByRole('button', { name: 'backend/erp-order' });
+      expect(btn).toBeDisabled();
+      fireEvent.click(btn);
+      expect(revealSpy).not.toHaveBeenCalled();
+      expect(useUiStore.getState().activeView).toBe('im');
+    } finally {
+      revealSpy.mockRestore();
+    }
+  });
+
+  it('revealDir 失败（目录不存在）时按钮置 disabled、不切视图、不崩溃', async () => {
+    const revealSpy = vi
+      .spyOn(useFileStore.getState(), 'revealDir')
+      .mockRejectedValue(new Error('ENOENT'));
+    try {
+      render(
+        <MessageBubble
+          message={makeMsg('m1', {
+            sender: 'owner',
+            body: '查看目录',
+            workspaceId: 'ws-1',
+            contextJson: JSON.stringify({
+              skills: [],
+              files: [],
+              folders: [{ path: 'backend/deleted' }],
+            }),
+          })}
+          isSelf={true}
+        />,
+      );
+      const btn = screen.getByRole('button', { name: 'backend/deleted' });
+      expect(btn).not.toBeDisabled();
+      fireEvent.click(btn);
+      await waitFor(() => {
+        expect(btn).toBeDisabled();
+      });
+      expect(revealSpy).toHaveBeenCalledWith('ws-1', 'backend/deleted');
+      expect(useUiStore.getState().activeView).toBe('im');
+    } finally {
+      revealSpy.mockRestore();
+    }
   });
 });

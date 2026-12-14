@@ -456,6 +456,78 @@ describe('RichComposer session pill 视觉默认值', () => {
   });
 });
 
+// === folder pill（2026-12-13 文件夹引用 spec §4.4.1 & Task 9 已批准预览定值）===
+describe('RichComposer folder pill 渲染与原子编辑', () => {
+  const folderPill: PillSeg = {
+    type: 'pill',
+    kind: 'folder',
+    id: 'backend/erp-order',
+    label: 'backend/erp-order',
+  };
+
+  it('folder pill DOM：图标 svg（text-icon-folder）+ path/ 文本 + 中性语义类名（预览定值）', () => {
+    const h = mount();
+    h!.setSegments([folderPill]);
+    const pills = pillNodes();
+    expect(pills).toHaveLength(1);
+    const p = pills[0]!;
+    expect(p.getAttribute('contenteditable')).toBe('false');
+    expect(p.dataset.kind).toBe('folder');
+    expect(p.dataset.id).toBe('backend/erp-order');
+    expect(p.dataset.label).toBe('backend/erp-order');
+    // 预览定值：显示 `${stripTrailingSlashes(label)}/`（与 file pill 对称，不含 @）
+    expect(p.textContent).toBe('backend/erp-order/');
+    expect(p.className).toContain('bg-surface-active');
+    expect(p.className).toContain('text-secondary');
+    expect(p.className).toContain('align-middle');
+    expect(p.className).toContain('select-none');
+    const iconWrap = p.querySelector('span');
+    expect(iconWrap).not.toBeNull();
+    expect(iconWrap!.className).toContain('inline-flex');
+    expect(iconWrap!.className).toContain('shrink-0');
+    expect(iconWrap!.className).toContain('mr-0.5');
+    expect(iconWrap!.className).toContain('text-icon-folder');
+    expect(iconWrap!.querySelector('svg')).not.toBeNull();
+  });
+
+  it('folder pill label 自带尾斜杠时不叠双斜杠', () => {
+    const h = mount();
+    h!.setSegments([
+      { type: 'pill', kind: 'folder', id: 'backend/erp-order', label: 'backend/erp-order///' },
+    ]);
+    expect(pillNodes()[0]!.textContent).toBe('backend/erp-order/');
+  });
+
+  it('insertPill 插入 folder pill 并经 getSegments 精确还原 kind="folder"', () => {
+    const h = mount();
+    h!.setSegments([{ type: 'text', text: '看 @erp' }]);
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, '看 @erp'.length);
+    h!.insertPill(folderPill, 4);
+    expect(h!.getSegments()).toEqual([{ type: 'text', text: '看 ' }, folderPill]);
+    expect(pillNodes()[0]!.dataset.kind).toBe('folder');
+  });
+
+  it('Backspace 两段式原子删除 folder pill（第一次高亮，第二次整块删并补发 onInputText）', () => {
+    const onInputText = vi.fn();
+    const h = mount({ onInputText });
+    h!.setSegments([folderPill]);
+    onInputText.mockClear();
+    const pill = pillNodes()[0]!;
+    const zwsp = pill.nextSibling as Text;
+    expect(zwsp.textContent).toBe('\u200b');
+    setCaret(zwsp, 0);
+    fireEvent.keyDown(editor(), { key: 'Backspace' });
+    expect(pill.dataset.selected).toBe('1');
+    expect(pillNodes()).toHaveLength(1);
+    expect(onInputText).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor(), { key: 'Backspace' });
+    expect(pillNodes()).toHaveLength(0);
+    expect(h!.getSegments()).toEqual([]);
+    expect(onInputText).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('RichComposer 粘贴/拖入图片拦截（spec §10 paste/drop）', () => {
   function imageFile(name = 'shot.png'): File {
     return new File([new Uint8Array([1, 2, 3])], name, { type: 'image/png' });

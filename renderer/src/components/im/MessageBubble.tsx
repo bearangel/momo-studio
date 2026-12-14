@@ -27,11 +27,21 @@
 //   - context_json.images 缩略图行：经 ipc.asset.readDataUrl 读 data URL，
 //     纯展示无点击；读取失败 / img 解码失败 → ImageOff「图片不可用」占位
 import { useEffect, useState } from 'react';
-import { Zap, FileText, ImageOff, MessagesSquare } from 'lucide-react';
-import type { ImMessage, SkillContextItem, FileContextItem, ImageContextItem, SessionContextItem } from '../../ipc/types';
+import { Zap, FileText, Folder, ImageOff, MessagesSquare } from 'lucide-react';
+import type {
+  ImMessage,
+  SkillContextItem,
+  FileContextItem,
+  FolderContextItem,
+  ImageContextItem,
+  SessionContextItem,
+} from '../../ipc/types';
 import { ipc } from '../../ipc/client';
 import { useStreamStore } from '../../stores/stream.store';
 import { useEditorStore } from '../../stores/editor.store';
+import { useFileStore } from '../../stores/file.store';
+import { useUiStore } from '../../stores/ui.store';
+import { useWorkspaceStore } from '../../stores/workspace.store';
 import { parseMessageContext } from '../../lib/message-context';
 import { loadAssetDataUrl } from '../../lib/asset-data-url';
 import { isSystemSender } from '../../lib/sender';
@@ -56,6 +66,20 @@ function isRenderableSkill(s: SkillContextItem): boolean {
 
 function isRenderableFile(f: FileContextItem): boolean {
   return typeof f?.path === 'string' && f.path.length > 0;
+}
+
+// 2026-12-13 文件夹引用 Task 10：文件夹芯片渲染守卫（信任边界守恒）
+function isRenderableFolder(f: FolderContextItem): boolean {
+  if (typeof f?.path !== 'string') return false;
+  const normalized = f.path.trim().replace(/\/+$/, '');
+  return normalized !== '' && normalized !== '.';
+}
+
+/** 文件夹芯片短标签：展示相对路径末段名 + '/'，完整路径保留在 title / aria-label */
+function folderChipLabel(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/\/+$/, '');
+  const last = normalized.split('/').pop() ?? normalized;
+  return `${last}/`;
 }
 
 function isRenderableImage(i: ImageContextItem): boolean {
@@ -165,8 +189,12 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
   // A 子系统：按 message.id 查 stream。streaming 或已完成带富信息时用 AgentStreamBubble
   // 渲染（thinking/工具调用/dispatches 从 message_events 聚合），否则渲染静态消息。
   const stream = useStreamStore((s) => s.streams.get(message.id));
+  // 文件夹芯片需核对是否属于当前激活工作空间（跨空间直接置禁用，防止跳转污染当前文件树）
+  const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   // v2.11 Task 11：文件 chip 读取失败降级记录（失败一次即置 disabled，不崩不弹窗）
   const [failedPaths, setFailedPaths] = useState<string[]>([]);
+  // 2026-12-13 Task 10：文件夹 chip 定位失败降级记录（目录已删 / 不可访问 → 置 disabled 不切视图）
+  const [failedFolderPaths, setFailedFolderPaths] = useState<string[]>([]);
 
   /** 文件 chip 点击：读 workspace 文件后打开编辑器 tab；失败记入 failedPaths 置 disabled */
   async function openInEditor(filePath: string): Promise<void> {
@@ -190,16 +218,42 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
     setFailedPaths((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
   }
 
+  function markFolderFailed(folderPath: string): void {
+    setFailedFolderPaths((prev) => (prev.includes(folderPath) ? prev : [...prev, folderPath]));
+  }
+
+  /** 文件夹 chip 点击：校验同工作空间后调 revealDir 展开定位，成功再切 files 视图；失败置 disabled 不切视图 */
+  async function openFolderInTree(folderPath: string): Promise<void> {
+    const wsId = message.workspaceId;
+    if (wsId === null || useWorkspaceStore.getState().activeWorkspaceId !== wsId) {
+      markFolderFailed(folderPath);
+      return;
+    }
+    try {
+      await useFileStore.getState().revealDir(wsId, folderPath);
+      // 异步返回后再次核对激活工作空间未切走，避免切到别的空间的文件树
+      if (useWorkspaceStore.getState().activeWorkspaceId === wsId) {
+        useUiStore.getState().setActiveView('files');
+      }
+    } catch {
+      markFolderFailed(folderPath);
+    }
+  }
+
   // v2.11 Task 11：owner 消息的输入上下文 chips。agent 消息不渲染（上下文只随
   // 用户输入产生）；解析失败 / 项全非法 / 均空数组 → 无 chip 行。
   const ctx = message.sender === 'owner' ? parseMessageContext(message.contextJson) : null;
   const ctxSkills = ctx?.skills.filter(isRenderableSkill) ?? [];
+  const ctxFolders = ctx?.folders?.filter(isRenderableFolder) ?? [];
   const ctxFiles = ctx?.files.filter(isRenderableFile) ?? [];
   // images 已由 parseMessageContext 做过整体形状校验（元素均含 path/w/h），此处只滤 path
   const ctxImages = ctx?.images?.filter(isRenderableImage) ?? [];
   // 2026-09-30 Task 10：会话引用 chip（指针级；agent 端用 read_session 按需读取完整内容）
   const ctxSessions = ctx?.sessions?.filter(isRenderableSession) ?? [];
-  const hasContextChips = ctxSkills.length > 0 || ctxFiles.length > 0 || ctxSessions.length > 0;
+  const isFolderCrossWorkspace =
+    message.workspaceId === null || activeWorkspaceId !== message.workspaceId;
+  const hasContextChips =
+    ctxSkills.length > 0 || ctxFolders.length > 0 || ctxFiles.length > 0 || ctxSessions.length > 0;
 
   if (message.eventType === 'io.momo-studio.dispatch') {
     return <DispatchCard message={message} isSelf={isSelf} senderName={senderName} />;
@@ -255,6 +309,20 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
               <Zap size={11} strokeWidth={1.75} aria-hidden />
               {s.name}
             </span>
+          ))}
+          {ctxFolders.map((f) => (
+            <button
+              key={`folder-${f.path}`}
+              type="button"
+              aria-label={f.path}
+              title={f.path}
+              disabled={isFolderCrossWorkspace || failedFolderPaths.includes(f.path)}
+              onClick={() => void openFolderInTree(f.path)}
+              className="inline-flex items-center gap-1 rounded bg-surface-active px-2 py-0.5 text-xs text-secondary hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50 max-w-[240px]"
+            >
+              <Folder size={11} strokeWidth={1.75} aria-hidden className="shrink-0 text-icon-folder" />
+              <span className="truncate">{folderChipLabel(f.path)}</span>
+            </button>
           ))}
           {ctxFiles.map((f) => (
             <button

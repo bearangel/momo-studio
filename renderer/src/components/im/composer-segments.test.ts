@@ -260,3 +260,76 @@ describe('session pill 序列化（跨会话引用）', () => {
     ]);
   });
 });
+
+// === folder pill（2026-12-13 文件夹引用 spec §4.4.1）===
+describe('folder pill 序列化与草稿往返（spec §4.4.1）', () => {
+  const folder = (path: string): PillSeg => ({ type: 'pill', kind: 'folder', id: path, label: path });
+
+  it('body 锚点 @path/ + context.folders（去尾斜杠），混排保持标记分隔', () => {
+    const out = serializeSegments([
+      { type: 'text', text: '分析' },
+      folder('backend/erp-order/'),
+      { type: 'text', text: '事务边界' },
+    ]);
+    expect(out.body).toBe('分析 @backend/erp-order/ 事务边界');
+    expect(out.context).toEqual({
+      skills: [],
+      files: [],
+      folders: [{ path: 'backend/erp-order' }],
+    });
+  });
+
+  it('重复 folder pill（含尾斜杠差异）：body 保留全部出现，context.folders 按归一化路径去重保序', () => {
+    const out = serializeSegments([
+      folder('backend/erp-order'),
+      folder('docs/'),
+      folder('backend/erp-order///'),
+      folder(' backend/erp-order/ '),
+    ]);
+    expect(out.body).toBe('@backend/erp-order/ @docs/ @backend/erp-order/ @backend/erp-order/ ');
+    expect(out.context?.folders).toEqual([
+      { path: 'backend/erp-order' },
+      { path: 'docs' },
+    ]);
+  });
+
+  it('仅含 folder pill 空正文合法：context 携带 folders；无 folder 时不产生 folders 键', () => {
+    const onlyFolder = serializeSegments([folder('backend/erp-order')]);
+    expect(onlyFolder.body).toBe('@backend/erp-order/ ');
+    expect(onlyFolder.context).toEqual({
+      skills: [],
+      files: [],
+      folders: [{ path: 'backend/erp-order' }],
+    });
+    expect(onlyFolder.mentions).toBeUndefined();
+
+    const withoutFolder = serializeSegments([file('src/a.ts')]);
+    expect(withoutFolder.context).toEqual({ skills: [], files: [{ path: 'src/a.ts' }] });
+    expect('folders' in (withoutFolder.context ?? {})).toBe(false);
+  });
+
+  it('无效空路径或 "." 的 folder pill 跳过，不污染 body 与 context', () => {
+    const out = serializeSegments([
+      { type: 'text', text: '你好' },
+      folder(''),
+      folder('///'),
+      folder('.'),
+      folder('./'),
+    ]);
+    expect(out).toEqual({ body: '你好' });
+  });
+
+  it('草稿往返：folder pill 保真且兼容旧草稿', () => {
+    const segs = [folder('backend/erp-order'), { type: 'text' as const, text: ' 请审查' }];
+    expect(draftToSegments(segmentsToDraft(segs))).toEqual(segs);
+
+    const legacy = JSON.stringify([
+      { type: 'pill', kind: 'file', id: 'src/a.ts', label: 'src/a.ts' },
+      { type: 'pill', kind: 'session', id: 's1', label: '旧会话' },
+    ]);
+    expect(draftToSegments(legacy)).toEqual([
+      { type: 'pill', kind: 'file', id: 'src/a.ts', label: 'src/a.ts' },
+      { type: 'pill', kind: 'session', id: 's1', label: '旧会话' },
+    ]);
+  });
+});

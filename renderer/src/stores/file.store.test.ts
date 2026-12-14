@@ -347,3 +347,95 @@ describe('file.store refreshAllCached', () => {
     expect(mockApi.file.list).not.toHaveBeenCalled();
   });
 });
+
+describe('file.store revealDir（文件夹芯片点击定位，spec §4.4.4）', () => {
+  const BACKEND_ENTRIES: DirEntry[] = [{ name: 'erp-order', isDirectory: true, size: 0 }];
+  const ERP_ENTRIES: DirEntry[] = [{ name: 'src', isDirectory: true, size: 0 }];
+  const SRC_ENTRIES: DirEntry[] = [{ name: 'OrderService.java', isDirectory: false, size: 120 }];
+
+  it('验证目标目录存在、展开全部祖先与自身、仅加载未缓存祖先并设 selectedDir 与清空 selectedFile', async () => {
+    // 预置 '.' 与 'backend' 已缓存，验证不重复拉取已缓存祖先；selectedFile 应被清空
+    useFileStore.setState({
+      workspaceId: 'ws-1',
+      selectedFile: 'a.ts',
+      selectedDir: '.',
+      tree: new Map([
+        ['.', ROOT_ENTRIES],
+        ['backend', BACKEND_ENTRIES],
+      ]),
+    });
+    mockApi.file.list.mockImplementation(async (_ws: string, dir: string) => {
+      if (dir === 'backend/erp-order/src') return SRC_ENTRIES;
+      if (dir === 'backend/erp-order') return ERP_ENTRIES;
+      return ROOT_ENTRIES;
+    });
+
+    await useFileStore.getState().revealDir('ws-1', 'backend/erp-order/src');
+
+    // 验证目标目录 + 唯一未缓存祖先 'backend/erp-order' 被拉取（'.' 与 'backend' 命中缓存跳过）
+    expect(mockApi.file.list).toHaveBeenCalledTimes(2);
+    expect(mockApi.file.list).toHaveBeenNthCalledWith(1, 'ws-1', 'backend/erp-order/src');
+    expect(mockApi.file.list).toHaveBeenCalledWith('ws-1', 'backend/erp-order');
+
+    const st = useFileStore.getState();
+    expect(st.expandedDirs.has('.')).toBe(true);
+    expect(st.expandedDirs.has('backend')).toBe(true);
+    expect(st.expandedDirs.has('backend/erp-order')).toBe(true);
+    expect(st.expandedDirs.has('backend/erp-order/src')).toBe(true);
+    expect(st.tree.get('backend/erp-order')).toEqual(ERP_ENTRIES);
+    expect(st.tree.get('backend/erp-order/src')).toEqual(SRC_ENTRIES);
+    expect(st.selectedDir).toBe('backend/erp-order/src');
+    expect(st.selectedFile).toBeNull();
+    // 展开态持久化到对应 workspace 专属 key
+    const persisted = JSON.parse(localStorage.getItem('fileTree.expanded.ws-1') ?? '[]') as string[];
+    expect(persisted).toEqual(
+      expect.arrayContaining(['.', 'backend', 'backend/erp-order', 'backend/erp-order/src']),
+    );
+  });
+
+  it('未初始化 workspace 时自动绑定 workspaceId 并保留展开与选中状态（切到 files 视图时不被 initWorkspace 覆盖）', async () => {
+    localStorage.setItem('fileTree.expanded.ws-1', '[".","docs"]');
+    mockApi.file.list.mockResolvedValue(SRC_ENTRIES);
+
+    await useFileStore.getState().revealDir('ws-1', 'backend/erp-order/');
+
+    const st = useFileStore.getState();
+    expect(st.workspaceId).toBe('ws-1');
+    expect(st.selectedDir).toBe('backend/erp-order');
+    expect(st.selectedFile).toBeNull();
+    expect(st.expandedDirs.has('docs')).toBe(true);
+    expect(st.expandedDirs.has('backend')).toBe(true);
+    expect(st.expandedDirs.has('backend/erp-order')).toBe(true);
+
+    // 模拟随后 FileTree 挂载调用 initWorkspace('ws-1')：不得重置 selectedDir
+    useFileStore.getState().initWorkspace('ws-1');
+    expect(useFileStore.getState().selectedDir).toBe('backend/erp-order');
+  });
+
+  it('目标目录不存在时 reject，且不污染 expandedDirs / selectedDir / selectedFile 且不拉祖先', async () => {
+    const err = new Error('ENOENT');
+    mockApi.file.list.mockRejectedValue(err);
+    useFileStore.setState({
+      workspaceId: 'ws-1',
+      expandedDirs: new Set(['.']),
+      selectedDir: 'docs',
+      selectedFile: 'docs/a.md',
+    });
+
+    await expect(
+      useFileStore.getState().revealDir('ws-1', 'backend/deleted/src'),
+    ).rejects.toBe(err);
+
+    expect(mockApi.file.list).toHaveBeenCalledTimes(1);
+    expect(mockApi.file.list).toHaveBeenCalledWith('ws-1', 'backend/deleted/src');
+    const st = useFileStore.getState();
+    expect([...st.expandedDirs]).toEqual(['.']);
+    expect(st.selectedDir).toBe('docs');
+    expect(st.selectedFile).toBe('docs/a.md');
+  });
+
+  it('空目录路径直接 reject 且不发 IPC', async () => {
+    await expect(useFileStore.getState().revealDir('ws-1', '   ')).rejects.toThrow();
+    expect(mockApi.file.list).not.toHaveBeenCalled();
+  });
+});

@@ -8,7 +8,7 @@
 //   本组件独立交付（Task 3 才接入 MentionInput）；序列化纯函数层在 composer-segments.ts。
 import { forwardRef, useImperativeHandle, useRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Image as ImageIcon } from 'lucide-react';
+import { Folder, Image as ImageIcon } from 'lucide-react';
 import type { ComposerSegment, PillKind, PillSeg } from './composer-segments';
 
 /** pill 后随的零宽空格——光标落点；getSegments / 光标前文本一律剥离 */
@@ -23,7 +23,9 @@ const PILL_BASE_CLASS =
   'rounded px-1.5 text-xs leading-5 inline-flex items-center align-middle select-none';
 
 /**
- * 七类 pill 语义底色（全语义 token，spec D-2 填充底色式）。
+ * 八类 pill 语义底色（全语义 token，spec D-2 填充底色式）。
+ * folder 与 file 同底色（bg-surface-active text-secondary），前缀 Folder 图标使用
+ * text-icon-folder（2026-12-13 文件夹引用 Task 9 已批准预览定值）。
  * image 与 file 同底色（bg-surface-active——图片本质也是 workspace 文件引用），
  * 区分度交给 text-accent + 前缀 Image 图标：四种 status tint 已被
  * skill/command/task 占用，剩 error-tint 语义是「错误」不适用（spec §10 缩略图
@@ -33,6 +35,7 @@ const PILL_BASE_CLASS =
 const PILL_CLASS: Record<PillKind, string> = {
   agent: 'bg-accent-600/10 text-accent-600 dark:text-accent-300',
   file: 'bg-surface-active text-secondary',
+  folder: 'bg-surface-active text-secondary',
   skill: 'bg-status-violet-tint text-status-violet',
   command: 'bg-status-warning-tint text-status-warning',
   task: 'bg-status-success-tint text-status-success',
@@ -58,6 +61,21 @@ const IMAGE_PILL_ICON = renderToStaticMarkup(
   </span>,
 );
 
+/**
+ * folder pill 的内联静态图标（与 IMAGE_PILL_ICON 同机制，Task 9 已批准预览定值）：
+ * 文件夹图标着色使用语义 token text-icon-folder，文本展示去尾斜杠相对路径 + '/'。
+ */
+const FOLDER_PILL_ICON = renderToStaticMarkup(
+  <span className="inline-flex shrink-0 mr-0.5 text-icon-folder">
+    <Folder size={12} strokeWidth={1.75} aria-hidden />
+  </span>,
+);
+
+/** 剥除首尾空白与多余尾斜杠（folder pill 显示文本防叠双斜杠） */
+function stripTrailingSlashes(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
 /** pill 显示文本：命令无前缀图标（D-3——斜杠本身即前缀标识），无 emoji 图标 */
 function pillDisplayText(pill: PillSeg): string {
   switch (pill.kind) {
@@ -65,6 +83,10 @@ function pillDisplayText(pill: PillSeg): string {
       return `@${pill.label}`;
     case 'file':
       return pill.label; // label = 文件路径
+    case 'folder': {
+      const stripped = stripTrailingSlashes(pill.label);
+      return stripped === '' ? '' : `${stripped}/`; // 预览定值：与 file pill 不带 @ 对称，尾补单一 '/'
+    }
     case 'task':
       return `#${pill.id} ${pill.label}`;
     case 'skill':
@@ -94,6 +116,9 @@ function buildPillNode(pill: PillSeg): HTMLSpanElement {
   span.className = `${PILL_BASE_CLASS} ${PILL_CLASS[pill.kind]}`;
   if (pill.kind === 'image') {
     span.innerHTML = IMAGE_PILL_ICON;
+    span.append(document.createTextNode(pillDisplayText(pill)));
+  } else if (pill.kind === 'folder') {
+    span.innerHTML = FOLDER_PILL_ICON;
     span.append(document.createTextNode(pillDisplayText(pill)));
   } else {
     span.textContent = pillDisplayText(pill);
