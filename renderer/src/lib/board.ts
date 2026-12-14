@@ -2,6 +2,7 @@
 // 看板列组装纯函数（看板重构 Task 9）：排序 / 泳道切分 / 过滤 / 组色映射。
 // 全部无副作用——调用方先 sortColumn 再按列 filter，列分组是渲染层 BoardColumn 的职责。
 import type { GroupRow, TaskOrigin, TaskRow, TaskStatus } from '../ipc/types';
+import { scoreRecordMatch } from './fuzzy-match';
 
 /**
  * 终态集合（看板 done/closed 两列合并的底层状态；与 electron state-machine
@@ -131,21 +132,29 @@ export function splitLanes(
 
 /** 看板过滤条件：文本 AND 指派人（字段空值表示该维度不过滤） */
 export interface BoardTaskFilter {
-  /** 不区分大小写包含 title 或 description；空串不过滤 */
+  /** 匹配 id/title（跳词模糊）或 description（连续子串多词）；空串不过滤 */
   text: string;
   /** 匹配 assigneeAgentId；null 不过滤 */
   assigneeId: string | null;
 }
 
 /**
- * 看板任务过滤：text 命中 title/description（不区分大小写包含）AND assigneeId 匹配。
+ * 看板任务过滤（spec 2026-12-13 §4.5.2）：text 经 scoreRecordMatch 命中 id(fuzzy) /
+ * title(fuzzy) / description(substring) AND assigneeId 匹配；保持输入相对顺序，
+ * 列内序由调用方 sortColumn 决定。
  */
 export function filterBoardTasks(tasks: TaskRow[], filter: BoardTaskFilter): TaskRow[] {
-  const needle = filter.text.trim().toLowerCase();
+  const query = filter.text.trim();
   return tasks.filter((t) => {
     if (filter.assigneeId !== null && t.assigneeAgentId !== filter.assigneeId) return false;
-    if (needle === '') return true;
-    return t.title.toLowerCase().includes(needle) || t.description.toLowerCase().includes(needle);
+    if (query === '') return true;
+    return (
+      scoreRecordMatch(query, [
+        { text: t.id, weight: 3, mode: 'fuzzy' },
+        { text: t.title, weight: 2, mode: 'fuzzy' },
+        { text: t.description, weight: 1, mode: 'substring' },
+      ]) !== null
+    );
   });
 }
 

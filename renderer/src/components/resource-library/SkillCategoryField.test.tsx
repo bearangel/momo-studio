@@ -163,6 +163,22 @@ describe('SkillCategoryField', () => {
     expect(labels).not.toContain('Office Pro');
   });
 
+  it('输入支持跳词与无序多词过滤候选，并按相关度排序（空输入保原序）', () => {
+    const { input } = renderField({
+      candidates: ['数据库迁移工具', 'Office Pro 文档', '数具'],
+    });
+    fireEvent.focus(input);
+    expect(options().map((o) => o.textContent)).toEqual(['数据库迁移工具', 'Office Pro 文档', '数具']);
+
+    // 跳词：「数具」精确命中「数具」排在跳词命中「数据库迁移工具」之前
+    fireEvent.change(input, { target: { value: '数具' } });
+    expect(options().map((o) => o.textContent)).toEqual(['数具', '数据库迁移工具']);
+
+    // 无序多词：「pro office」命中「Office Pro 文档」（首项为新建项）
+    fireEvent.change(input, { target: { value: 'pro office' } });
+    expect(options().map((o) => o.textContent)).toEqual(['新建「pro office」', 'Office Pro 文档']);
+  });
+
   it('首项「新建「<输入>」」仅当输入非空且不在候选里；输入恰为候选名时不出现', () => {
     const { input } = renderField({});
     fireEvent.focus(input);

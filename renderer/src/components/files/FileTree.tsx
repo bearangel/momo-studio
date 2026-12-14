@@ -3,7 +3,7 @@
 // 工具栏新建按钮的落点跟随 selectedDir；切回 files 视图时刷新已缓存目录。
 // 点击空白区选中根目录；右键空白区弹出根级操作菜单（VS Code 风格）。
 import { useState, useEffect, useRef } from 'react';
-import { RefreshCw, FilePlus, FolderPlus, Search, X } from 'lucide-react';
+import { RefreshCw, FilePlus, FolderPlus, Loader2, Search, X } from 'lucide-react';
 import { FileTreeView } from './FileTreeView';
 import { FileContextMenu } from './FileContextMenu';
 import { PromptDialog } from '../common/PromptDialog';
@@ -11,14 +11,11 @@ import { useFileStore } from '../../stores/file.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useUiStore } from '../../stores/ui.store';
 import { ipc } from '../../ipc/client';
-import type { SearchHit } from '../../ipc/types';
-import { sortSearchHits } from './sort-entries';
+import type { FileSearchOptions, SearchHit } from '../../ipc/types';
 import { FileTypeIcon, FolderTypeIcon } from './file-icon';
 
 /** 搜索防抖间隔（毫秒） */
 const SEARCH_DEBOUNCE_MS = 200;
-/** 与主进程 WorkspaceFS.searchNames 默认 limit 对齐（到达即显示截断提示） */
-const SEARCH_RESULT_LIMIT = 200;
 
 interface Props {
   // 选中文件时触发的外部回调（全路径相对 workspace 根）
@@ -36,52 +33,109 @@ export function FileTree({ onSelectFile }: Props) {
   // 空白区右键菜单位置
   const [emptyMenu, setEmptyMenu] = useState<{ x: number; y: number } | null>(null);
 
-  // 搜索态（瞬态本地态，不进 store；spec §5.3）
+  // 搜索态（瞬态本地态，不进 store；spec §5.3 + 2026-12-13 §4.5.2）
   const [query, setQuery] = useState('');
+  // 点击目录钻入时记录的目录前缀（不含尾斜杠，R4）；用户退格删掉 `${drilledDir}/` 时自动清空
+  const [drilledDir, setDrilledDir] = useState<string | null>(null);
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [totalMatched, setTotalMatched] = useState(0);
   // 主进程遍历预算提前结束（2026-11-11 方案 C）：结果可能不完整
   const [truncated, setTruncated] = useState(false);
+  // 首次文件索引冷启动构建中（spec §4.2.4）：显示非阻塞提示并监听 file:indexReady 自动补刷
+  const [indexing, setIndexing] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [indexReadyTick, setIndexReadyTick] = useState(0);
+  const prevIndexReadyTickRef = useRef(0);
+  const workspaceId = workspace?.id;
   // 竞态守卫：响应返回时序号不匹配则丢弃（旧响应不覆盖新结果）
   const seqRef = useRef(0);
+  const prevSearchWorkspaceIdRef = useRef<string | undefined>(workspaceId);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const activeDrilledDir =
+    drilledDir !== null && query.startsWith(`${drilledDir}/`) ? drilledDir : null;
+  const searching = query.trim() !== '';
 
   // spec §6：切 workspace 时清空搜索（组件常驻不卸载，需显式复位）
   useEffect(() => {
     setQuery('');
-  }, [workspace?.id]);
+    setDrilledDir(null);
+    setResults([]);
+    setTotalMatched(0);
+    setTruncated(false);
+    setIndexing(false);
+    setSearchError(null);
+  }, [workspaceId]);
 
-  // 防抖 200ms 调 IPC；trim 后为空直接清空恢复树（不发 IPC）
+  // 防抖 200ms 调 IPC；trim 后为空直接清空恢复树（不发 IPC）；
+  // 钻入目录后自动拆分 { dirPrefix, channel: 'fileTree' } 与目录内剩余查询词；
+  // 收到同空间 file:indexReady 时立即静默重查一次补齐结果。
   useEffect(() => {
+    const isIndexRefresh = indexReadyTick !== prevIndexReadyTickRef.current;
+    prevIndexReadyTickRef.current = indexReadyTick;
+    const workspaceChanged = prevSearchWorkspaceIdRef.current !== workspaceId;
+    prevSearchWorkspaceIdRef.current = workspaceId;
     const trimmed = query.trim();
-    if (!workspace || trimmed === '') {
+    if (workspaceChanged || !workspaceId || trimmed === '') {
       seqRef.current++;
       setResults([]);
+      setTotalMatched(0);
       setTruncated(false);
+      setIndexing(false);
       setSearchError(null);
       return;
     }
-    const timer = setTimeout(() => {
+
+    const searchQuery =
+      activeDrilledDir !== null ? query.slice(activeDrilledDir.length + 1).trim() : trimmed;
+    const opts: FileSearchOptions =
+      activeDrilledDir !== null
+        ? { dirPrefix: activeDrilledDir, channel: 'fileTree' }
+        : { channel: 'fileTree' };
+
+    const runSearch = (): void => {
       const seq = ++seqRef.current;
       ipc.file
-        .searchNames(workspace.id, trimmed)
+        .searchNames(workspaceId, searchQuery, opts)
         .then((res) => {
           if (seqRef.current !== seq) return;
           setResults(res.hits);
+          setTotalMatched(res.totalMatched ?? res.hits.length);
           setTruncated(res.truncated);
+          setIndexing(res.indexing === true);
           setSearchError(null);
         })
         .catch((err: unknown) => {
           if (seqRef.current !== seq) return;
           setResults([]);
+          setTotalMatched(0);
           setTruncated(false);
+          setIndexing(false);
           setSearchError(`搜索失败：${err instanceof Error ? err.message : String(err)}`);
         });
-    }, SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [query, workspace]);
+    };
 
-  const searching = query.trim() !== '';
+    if (isIndexRefresh || (activeDrilledDir !== null && searchQuery === '')) {
+      runSearch();
+      return;
+    }
+    // 进入防抖窗即作废更早在途请求，防旧响应在防抖期间返回覆写结果
+    seqRef.current++;
+    const timer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query, workspaceId, activeDrilledDir, indexReadyTick]);
+
+  // 文件索引冷启动自动补刷（spec §4.2.4 / Review Focus #3）：
+  // 仅当搜索开启且 indexing=true 时订阅，严格按 workspaceId 过滤。
+  useEffect(() => {
+    if (!searching || !indexing || !workspaceId) return;
+    const unsubscribe = ipc.file.onIndexReady?.((e) => {
+      if (e.workspaceId !== workspaceId) return;
+      setIndexReadyTick((n) => n + 1);
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [searching, indexing, workspaceId]);
 
   // workspace 切换时加载该 workspace 的展开态（按 workspace 隔离持久化）
   useEffect(() => {
@@ -134,6 +188,7 @@ export function FileTree({ onSelectFile }: Props) {
 
   // tooltip 文案：选中根目录时不显示「（到 .）」，子目录显示「（到 {dir}）」
   const targetLabel = selectedDir && selectedDir !== '.' ? `（到 ${selectedDir}）` : '';
+  const remaining = !truncated && totalMatched > results.length ? totalMatched - results.length : 0;
 
   return (
     <div className="flex flex-col h-full">
@@ -179,7 +234,13 @@ export function FileTree({ onSelectFile }: Props) {
         <input
           ref={searchInputRef}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setQuery(val);
+            if (drilledDir !== null && !val.startsWith(`${drilledDir}/`)) {
+              setDrilledDir(null);
+            }
+          }}
           placeholder="搜索文件"
           aria-label="搜索文件"
           className="flex-1 min-w-0 bg-transparent text-sm text-primary placeholder:text-tertiary outline-none"
@@ -189,7 +250,10 @@ export function FileTree({ onSelectFile }: Props) {
             type="button"
             aria-label="清除搜索"
             title="清除搜索"
-            onClick={() => setQuery('')}
+            onClick={() => {
+              setQuery('');
+              setDrilledDir(null);
+            }}
             className="text-tertiary hover:text-primary shrink-0"
           >
             <X size={14} strokeWidth={1.75} aria-hidden />
@@ -201,13 +265,14 @@ export function FileTree({ onSelectFile }: Props) {
       )}
       {searching ? (
         <div className="flex-1 overflow-auto px-2 py-1">
-          {results.length === 0 && !searchError ? (
+          {results.length === 0 && !searchError && !indexing ? (
             <div className="flex items-center justify-center h-full text-tertiary text-sm">
               {truncated ? '未在已扫描范围内找到匹配文件' : '无匹配文件'}
             </div>
           ) : (
             <>
-              {sortSearchHits(results).map((hit) => {
+              {/* 保留后端相关度排序（spec 2026-12-13 §4.5.2：移除 sortSearchHits 二次字母重排） */}
+              {results.map((hit) => {
                 const name = hit.path.slice(hit.path.lastIndexOf('/') + 1);
                 const parentDir = hit.path.includes('/')
                   ? hit.path.slice(0, hit.path.lastIndexOf('/'))
@@ -218,7 +283,10 @@ export function FileTree({ onSelectFile }: Props) {
                     type="button"
                     title={`${hit.path}（点击展开目录内容）`}
                     onClick={() => {
-                      setQuery(`${hit.path}/`);
+                      const clean = hit.path.replace(/\/+$/, '');
+                      if (clean === '') return;
+                      setDrilledDir(clean);
+                      setQuery(`${clean}/`);
                       searchInputRef.current?.focus();
                     }}
                     className="w-full flex items-center gap-1.5 px-1 py-1 text-sm text-secondary hover:bg-surface-3 text-left"
@@ -245,16 +313,28 @@ export function FileTree({ onSelectFile }: Props) {
                   </button>
                 );
               })}
-              {truncated ? (
-                <div className="px-1 py-1 text-xs text-status-warning">
-                  扫描已达上限，结果可能不完整——请用更具体的关键词
+              {/* 底部状态行（Task 9 已批准预览定值） */}
+              {remaining > 0 && (
+                <div className="px-3 py-1 text-xs text-tertiary border-t border-subtle">
+                  还有 {remaining} 条匹配，继续输入可缩小范围
                 </div>
-              ) : (
-                results.length >= SEARCH_RESULT_LIMIT && (
-                  <div className="px-1 py-1 text-xs text-tertiary">
-                    已显示前 {SEARCH_RESULT_LIMIT} 条匹配
-                  </div>
-                )
+              )}
+              {truncated && (
+                <div className="px-3 py-1 text-xs text-status-warning border-t border-subtle">
+                  扫描已达上限，结果可能不完整——输入更具体的关键词
+                </div>
+              )}
+              {indexing && (
+                <div
+                  className={`px-3 py-1 text-xs text-tertiary flex items-center gap-1.5${
+                    results.length > 0 || remaining > 0 || truncated
+                      ? ' border-t border-subtle'
+                      : ''
+                  }`}
+                >
+                  <Loader2 size={12} strokeWidth={1.75} className="shrink-0 animate-spin" aria-hidden />
+                  <span>正在建立文件索引…</span>
+                </div>
               )}
             </>
           )}

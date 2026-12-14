@@ -22,6 +22,7 @@ const mockApi = {
     read: vi.fn(),
     write: vi.fn(),
     searchNames: vi.fn().mockResolvedValue({ hits: [], truncated: false }),
+    onIndexReady: vi.fn((_cb: (e: { workspaceId: string }) => void) => () => {}),
     absolutePath: vi.fn().mockResolvedValue('/tmp/ws/abs'),
     revealInFolder: vi.fn().mockResolvedValue({ ok: true }),
     openWithDefaultApp: vi.fn().mockResolvedValue({ ok: true }),
@@ -66,8 +67,10 @@ beforeEach(() => {
   mockApi.file.create.mockClear();
   mockApi.file.list.mockClear();
   mockApi.file.list.mockResolvedValue(ROOT_ENTRIES);
-  mockApi.file.searchNames.mockClear();
+  mockApi.file.searchNames.mockReset();
   mockApi.file.searchNames.mockResolvedValue({ hits: [], truncated: false });
+  mockApi.file.onIndexReady.mockReset();
+  mockApi.file.onIndexReady.mockImplementation(() => () => {});
   mockApi.file.absolutePath.mockClear();
   mockApi.file.absolutePath.mockResolvedValue('/tmp/ws/abs');
 });
@@ -158,7 +161,7 @@ describe('FileTree 文件名搜索', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
-    expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'found');
+    expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'found', { channel: 'fileTree' });
     expect(screen.getByText('found.ts')).toBeInTheDocument();
     expect(screen.getByText('src')).toBeInTheDocument();
   });
@@ -174,7 +177,7 @@ describe('FileTree 文件名搜索', () => {
     expect(screen.getByText('无匹配文件')).toBeInTheDocument();
   });
 
-  it('点击文件行 → onSelectFile(相对路径)；目录行 → 钻入（查询改写为 dir/）', async () => {
+  it('点击文件行 → onSelectFile(相对路径)；目录行 → 钻入记录 drilledDir 并传 dirPrefix', async () => {
     vi.useFakeTimers();
     mockApi.file.searchNames.mockResolvedValue({
       hits: [
@@ -194,14 +197,61 @@ describe('FileTree 文件名搜索', () => {
     expect(onSelect).toHaveBeenCalledWith('src/found.ts');
     expect(onSelect).not.toHaveBeenCalledWith('docs');
 
-    // 目录行：不选文件，把搜索词改成 dir/ 就地展开（2026-11-11 B 方案）
+    // 目录行：不选文件，把搜索词改成 dir/ 并记录 drilledDir，发 dirPrefix + channel:'fileTree'
     fireEvent.click(screen.getByText('docs'));
     expect((search as HTMLInputElement).value).toBe('docs/');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
-    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', 'docs/');
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', '', {
+      dirPrefix: 'docs',
+      channel: 'fileTree',
+    });
     expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it('钻入含空格目录后支持目录内多词；退格删掉前缀斜杠自动清空 drilledDir 回到全局搜索', async () => {
+    vi.useFakeTimers();
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: '需求文档/ERP 二期', isDirectory: true }],
+      truncated: false,
+    });
+    render(<FileTree onSelectFile={() => {}} />);
+    const search = screen.getByLabelText('搜索文件') as HTMLInputElement;
+    fireEvent.change(search, { target: { value: 'ERP' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    // 点击目录钻入
+    fireEvent.click(screen.getByText('ERP 二期'));
+    expect(search.value).toBe('需求文档/ERP 二期/');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', '', {
+      dirPrefix: '需求文档/ERP 二期',
+      channel: 'fileTree',
+    });
+
+    // 在钻入目录内输入空格分隔多词 → 拆分 dirPrefix + 剩余查询
+    fireEvent.change(search, { target: { value: '需求文档/ERP 二期/采购 审批' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', '采购 审批', {
+      dirPrefix: '需求文档/ERP 二期',
+      channel: 'fileTree',
+    });
+
+    // 退格删掉 `${drilledDir}/` → drilledDir 清空，不再携带 dirPrefix
+    fireEvent.change(search, { target: { value: '需求文档/ERP 二期' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', '需求文档/ERP 二期', {
+      channel: 'fileTree',
+    });
   });
 
   it('清除搜索 → 恢复树视图（搜索结果消失、不再发 IPC）', async () => {
@@ -267,34 +317,142 @@ describe('FileTree 文件名搜索', () => {
     expect(screen.getByText('fresh.ts')).toBeInTheDocument();
   });
 
-  it('结果达 200 条上限 → 显示截断提示', async () => {
+  it('totalMatched > results.length（且 !truncated）→ 显示「还有 N 条匹配，继续输入可缩小范围」', async () => {
     vi.useFakeTimers();
-    const many = Array.from({ length: 200 }, (_, i) => ({
-      path: `hit${i}.ts`,
-      isDirectory: false,
-    }));
-    mockApi.file.searchNames.mockResolvedValue({ hits: many, truncated: false });
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [
+        { path: 'src/a.ts', isDirectory: false },
+        { path: 'src/b.ts', isDirectory: false },
+      ],
+      truncated: false,
+      totalMatched: 37,
+    });
     render(<FileTree onSelectFile={() => {}} />);
-    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: 'hit' } });
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: 'a' } });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
-    expect(screen.getByText('已显示前 200 条匹配')).toBeInTheDocument();
+    const row = screen.getByText('还有 35 条匹配，继续输入可缩小范围');
+    expect(row).toBeInTheDocument();
+    expect(row).toHaveClass('px-3', 'py-1', 'text-xs', 'text-tertiary', 'border-t', 'border-subtle');
   });
 
-  it('遍历预算截断（truncated=true）→ 显示「扫描已达上限」示警，不冒充结果上限提示', async () => {
+  it('遍历预算截断（truncated=true）→ 显示「扫描已达上限」示警（按预览定值），压制「还有 N 条匹配」', async () => {
     vi.useFakeTimers();
     mockApi.file.searchNames.mockResolvedValue({
       hits: [{ path: 'src/hit.ts', isDirectory: false }],
       truncated: true,
+      totalMatched: 50,
     });
     render(<FileTree onSelectFile={() => {}} />);
     fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: 'hit' } });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
-    expect(screen.getByText(/扫描已达上限，结果可能不完整/)).toBeInTheDocument();
-    expect(screen.queryByText(/已显示前/)).toBeNull();
+    const warn = screen.getByText('扫描已达上限，结果可能不完整——输入更具体的关键词');
+    expect(warn).toBeInTheDocument();
+    expect(warn).toHaveClass('px-3', 'py-1', 'text-xs', 'text-status-warning', 'border-t', 'border-subtle');
+    expect(screen.queryByText(/还有 .* 条匹配/)).toBeNull();
+  });
+
+  it('indexing=true 展示「正在建立文件索引…」并仅在同 workspaceId 的 file:indexReady 时自动重查（Review Focus #3）', async () => {
+    vi.useFakeTimers();
+    let emitIndexReady: ((e: { workspaceId: string }) => void) | null = null;
+    const unsubscribe = vi.fn();
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      emitIndexReady = cb;
+      return unsubscribe;
+    });
+    mockApi.file.searchNames
+      .mockResolvedValueOnce({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      })
+      .mockResolvedValueOnce({
+        hits: [{ path: 'docs/订单设计.md', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    render(<FileTree onSelectFile={() => {}} />);
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: '订单' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    // 索引中：显示非阻塞提示且不误报「无匹配文件」，首行无 border-t
+    const indexingLabel = screen.getByText('正在建立文件索引…');
+    expect(indexingLabel).toBeInTheDocument();
+    expect(indexingLabel.parentElement).not.toHaveClass('border-t');
+    expect(screen.queryByText('无匹配文件')).toBeNull();
+    expect(mockApi.file.onIndexReady).toHaveBeenCalledTimes(1);
+
+    // 其他工作空间的 indexReady 事件必须忽略
+    await act(async () => {
+      emitIndexReady?.({ workspaceId: 'ws-other' });
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在建立文件索引…')).toBeInTheDocument();
+
+    // 同工作空间的 indexReady 事件立即自动补刷并解除索引提示与订阅
+    await act(async () => {
+      emitIndexReady?.({ workspaceId: 'ws-1' });
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', '订单', {
+      channel: 'fileTree',
+    });
+    expect(screen.getByText('订单设计.md')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('防抖窗竞态：旧响应在下一词的 200ms 防抖窗内到达 → 被 seqRef 丢弃不覆写结果', async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (v: SearchResponse) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise<SearchResponse>((r) => {
+            resolveFirst = r;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'src/fresh.ts', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+      });
+
+    render(<FileTree onSelectFile={() => {}} />);
+    const search = screen.getByLabelText('搜索文件');
+    fireEvent.change(search, { target: { value: 'old' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+
+    // 输入新词进入 200ms 防抖窗，旧响应此时才到达 → 应被丢弃
+    fireEvent.change(search, { target: { value: 'fresh' } });
+    await act(async () => {
+      resolveFirst({
+        hits: [{ path: 'src/stale.ts', isDirectory: false }],
+        truncated: false,
+        indexing: true,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('stale.ts')).toBeNull();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(screen.getByText('fresh.ts')).toBeInTheDocument();
   });
 
   it('零命中 + truncated=true → 空态改口「未在已扫描范围内找到」', async () => {
@@ -331,6 +489,34 @@ describe('FileTree 文件名搜索', () => {
     });
     expect(screen.queryByText('search-hit.ts')).not.toBeInTheDocument();
   });
+
+  it('钻入目录态下切换 workspace：清空搜索且绝不用旧空间 drilledDir 误查新空间', async () => {
+    vi.useFakeTimers();
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'docs', isDirectory: true }],
+      truncated: false,
+    });
+    render(<FileTree onSelectFile={() => {}} />);
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: 'docs' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    fireEvent.click(screen.getByText('docs'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const callsBeforeSwitch = mockApi.file.searchNames.mock.calls.length;
+
+    useWorkspaceStore.setState({
+      workspaces: [buildWorkspace('ws-2', 'ws-2')],
+      activeWorkspaceId: 'ws-2',
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(callsBeforeSwitch);
+    expect((screen.getByLabelText('搜索文件') as HTMLInputElement).value).toBe('');
+  });
 });
 
 describe('FileTree 排序（功能优化 2026-10-11：目录优先 + 自然排序）', () => {
@@ -356,13 +542,14 @@ describe('FileTree 排序（功能优化 2026-10-11：目录优先 + 自然排�
     }
   });
 
-  it('搜索结果渲染：目录命中排在文件命中之前', async () => {
+  it('搜索结果渲染：移除 sortSearchHits 后严格保持后端相关度顺序（不再按目录/字母二次重排）', async () => {
     vi.useFakeTimers();
-    // 主进程返回乱序（文件在前）——渲染层排序兜底
+    // 主进程按相关度排：高相关文件在前、目录居中、低相关文件在后
     mockApi.file.searchNames.mockResolvedValue({
       hits: [
-        { path: 'src/found.ts', isDirectory: false },
+        { path: 'src/order.ts', isDirectory: false },
         { path: 'docs', isDirectory: true },
+        { path: 'alpha/other.ts', isDirectory: false },
       ],
       truncated: false,
     });
@@ -371,9 +558,12 @@ describe('FileTree 排序（功能优化 2026-10-11：目录优先 + 自然排�
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
-    const docs = screen.getByText('docs');
-    const found = screen.getByText('found.ts');
-    expect(docs.compareDocumentPosition(found)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    const order = ['order.ts', 'docs', 'other.ts'].map((n) => screen.getByText(n));
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1]!.compareDocumentPosition(order[i]!)).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    }
   });
 });
 

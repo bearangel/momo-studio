@@ -146,6 +146,16 @@ describe('matchesQuery', () => {
     expect(matchesQuery('zzz', ['读取文件', 'read_file'])).toBe(false);
     expect(matchesQuery('zzz', [])).toBe(false);
   });
+
+  it('名称/标识字段支持跳词与无序多词；可选描述字段走连续子串多词防跳字误报', () => {
+    expect(matchesQuery('读文件', ['读取文件', 'read_file'])).toBe(true);
+    expect(matchesQuery('rf', ['读取文件', 'read_file'])).toBe(true);
+    expect(matchesQuery('文件 读取', ['读取文件', 'read_file'])).toBe(true);
+    expect(matchesQuery('read 文件', ['读取文件', 'read_file'])).toBe(true);
+    // 可选第 3 参为描述字段（substring 模式）：支持无序多词、拒绝跳字噪音
+    expect(matchesQuery('符号 检索', ['alpha'], ['检索代码图谱中的符号调用关系'])).toBe(true);
+    expect(matchesQuery('检关', ['alpha'], ['检索代码图谱中的符号调用关系'])).toBe(false);
+  });
 });
 
 describe('buildToolGroups', () => {
@@ -263,9 +273,10 @@ describe('searchToolGroups', () => {
     expect(outline(searchToolGroups(groups, 'p/be'))).toEqual([['plugin:p', ['plugin:p/beta']]]);
   });
 
-  it('内置行的 description 不参与搜索（旧面板也不搜）：搜内置说明无命中', () => {
+  it('内置行的 description 不参与搜索（旧面板也不搜）：搜内置说明独有词无命中', () => {
     expect(searchToolGroups(groups, '执行命令')).toEqual([]);
-    expect(searchToolGroups(groups, '读文件')).toEqual([]);
+    // 「列成员」仅在伴随工具 description，不出现在任何展示名/标识里
+    expect(searchToolGroups(groups, '列成员')).toEqual([]);
   });
 
   it('插件行的描述可搜（R-P13，保留旧锁「搜索命中插件工具短名与描述」）：描述独有片段命中该行', () => {
@@ -273,6 +284,28 @@ describe('searchToolGroups', () => {
     expect(outline(searchToolGroups(groups, '工具C'))).toEqual([['plugin:q', ['plugin:q/gamma']]]);
     // 组内按行命中：工具B 只命中 beta，不是整组
     expect(outline(searchToolGroups(groups, '工具B'))).toEqual([['plugin:p', ['plugin:p/beta']]]);
+  });
+
+  it('支持展示名/标识跳词与无序多词；插件长描述走 substring 多词防跳字误报', () => {
+    // 中文展示名跳词：「读文件」命中「读取文件」；「建任务」命中「在看板上建任务」
+    expect(outline(searchToolGroups(groups, '读文件'))).toEqual([['文件', ['read_file']]]);
+    expect(outline(searchToolGroups(groups, '看板 任务'))).toEqual([['任务', ['create_task']]]);
+    // 伴随工具别名无序多词
+    expect(outline(searchToolGroups(groups, '成员 派发'))).toEqual([['任务', ['create_task']]]);
+    // 插件描述 substring 语义：多词命中、跳字噪音拒绝
+    const richPluginGroups = buildToolGroups(null, [
+      {
+        pluginId: 'cg',
+        pluginName: '代码图谱',
+        toolName: 'explore',
+        fullName: 'plugin:cg/explore',
+        description: '检索仓库符号与跨文件调用链',
+      },
+    ]);
+    expect(outline(searchToolGroups(richPluginGroups, '调用 符号'))).toEqual([
+      ['plugin:cg', ['plugin:cg/explore']],
+    ]);
+    expect(searchToolGroups(richPluginGroups, '检链')).toEqual([]);
   });
 
   it('无命中 → []；未命中的组不出现，命中组保持原序', () => {

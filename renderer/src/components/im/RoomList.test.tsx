@@ -415,6 +415,39 @@ describe('RoomList — 标题搜索过滤', () => {
     expect(screen.getByText('会话A')).toBeInTheDocument();
     expect(screen.getByText('会话B')).toBeInTheDocument();
   });
+
+  it('支持跳词（订单联调）与无序多词（联调 订单），非空按相关度排、空搜索维持原序', () => {
+    sessionState.sessions = [
+      makeSession({ id: 's1', title: '采购订单接口前后端联调排查' }),
+      makeSession({ id: 's2', title: '日常闲聊' }),
+      makeSession({ id: 's3', title: '订单联调' }),
+    ];
+    render(<RoomList />);
+    const input = screen.getByLabelText('搜索会话');
+
+    // 跳词：精准命中「订单联调」排在跳词命中「采购订单接口前后端联调排查」之前
+    fireEvent.change(input, { target: { value: '订单联调' } });
+    expect(screen.queryByText('日常闲聊')).not.toBeInTheDocument();
+    const exactEl = screen.getByText('订单联调');
+    const skipEl = screen.getByText('采购订单接口前后端联调排查');
+    expect(exactEl.compareDocumentPosition(skipEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 无序多词：「联调 订单」两项均命中且更紧凑的「订单联调」仍居前
+    fireEvent.change(input, { target: { value: '联调 订单' } });
+    expect(screen.queryByText('日常闲聊')).not.toBeInTheDocument();
+    expect(
+      screen.getByText('订单联调').compareDocumentPosition(screen.getByText('采购订单接口前后端联调排查')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // 清空搜索 → 恢复 sessions 原序（s1 在 s3 前）
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.getByText('日常闲聊')).toBeInTheDocument();
+    expect(
+      screen.getByText('采购订单接口前后端联调排查').compareDocumentPosition(screen.getByText('订单联调')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });
 
 describe('RoomList — 分桶渲染与类型图标（spec 2026-10-22 §4，预览 A 定值）', () => {

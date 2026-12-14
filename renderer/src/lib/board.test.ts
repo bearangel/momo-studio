@@ -176,6 +176,51 @@ describe('filterBoardTasks', () => {
   it('空条件不过滤（全量返回）', () => {
     expect(filterBoardTasks(tasks, { text: '', assigneeId: null })).toHaveLength(3);
   });
+
+  it('支持 id 模糊（T-12）、title 跳词与无序多词、description 多词且防长文跳字误报，同时保留输入原序', () => {
+    const rich = [
+      mkTask('T-0012', {
+        title: '采购订单列表页开发',
+        description: '接入新分页接口并校验页面样式渲染错误',
+        assigneeAgentId: 'agent-1',
+      }),
+      mkTask('T-0034', {
+        title: '订单开发',
+        description: '处理历史数据归档与定期清理',
+        assigneeAgentId: 'agent-2',
+      }),
+    ];
+
+    // id 模糊：T-12 命中 T-0012，不命中 T-0034
+    expect(filterBoardTasks(rich, { text: 'T-12', assigneeId: null }).map((t) => t.id)).toEqual([
+      'T-0012',
+    ]);
+
+    // title 跳词 + 保留输入原序（T-0012 虽为跳词但在输入中靠前，纯过滤不重排，列序交由 sortColumn）
+    expect(filterBoardTasks(rich, { text: '订单开发', assigneeId: null }).map((t) => t.id)).toEqual([
+      'T-0012',
+      'T-0034',
+    ]);
+
+    // title 无序多词
+    expect(filterBoardTasks(rich, { text: '开发 订单', assigneeId: null }).map((t) => t.id)).toEqual([
+      'T-0012',
+      'T-0034',
+    ]);
+
+    // description 无序多词（连续子串）
+    expect(filterBoardTasks(rich, { text: '错误 分页', assigneeId: null }).map((t) => t.id)).toEqual([
+      'T-0012',
+    ]);
+
+    // description 防跳字误报：「分错」在「分页...错误」里是跳字子序列，substring 模式必须拒绝
+    expect(filterBoardTasks(rich, { text: '分错', assigneeId: null })).toEqual([]);
+
+    // 跨字段多词 AND（title 词 + description 词）
+    expect(filterBoardTasks(rich, { text: '采购 分页', assigneeId: null }).map((t) => t.id)).toEqual([
+      'T-0012',
+    ]);
+  });
 });
 
 describe('groupColorStyle', () => {
