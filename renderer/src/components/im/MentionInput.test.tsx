@@ -3351,6 +3351,212 @@ describe('MentionInput 任务直查（ipc.task.search 加载态 / 截断提示 /
     expect(screen.getByText('#T-200 · 新查询命中')).toBeInTheDocument();
   });
 
+  // 评审 Important 修复回归锁：序号只在 runSearch 内递增时，旧查询响应若在新查询的
+  // 防抖等待窗内返回，会穿过 seq 守卫覆写结果并提前结束加载态（空响应误闪「无匹配」、
+  // 非空响应闪现旧列表）。防抖分支与 !workspaceId 分支必须先行递增序号作废旧响应。
+  it('防抖窗竞态（任务）：首查在新词的 100ms 防抖窗内返回空 → 被丢弃，加载态保持且不误报「无匹配」', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // 立即输入新词 → 进入 100ms 防抖窗（新请求尚未发出）
+    fireEvent.change(input, { target: { value: '订单' } });
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+
+    // 旧查询（空查询）在防抖窗内先返回空 → 必须被丢弃
+    await act(async () => {
+      resolveFirst({ items: [], totalMatched: 0 });
+    });
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+    expect(screen.queryByText('无匹配「订单」')).toBeNull();
+    expect(screen.queryByText('暂无可引用的任务')).toBeNull();
+
+    // 新查询发出并返回 → 加载态结束、结果呈现
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(2));
+    expect(mockApi.task.search).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: '订单' }),
+    );
+    await waitFor(() => expect(screen.queryByText('正在搜索任务…')).toBeNull());
+    expect(screen.getByText(/任务/)).toBeInTheDocument();
+  });
+
+  it('防抖窗竞态（任务）：首查在防抖窗内返回旧项 → 被丢弃，不闪现旧列表、加载态保持', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(input, { target: { value: '订单' } });
+    await act(async () => {
+      resolveFirst({
+        items: [makeTaskHit({ id: 'T-100', title: '旧查询残留' })],
+        totalMatched: 1,
+      });
+    });
+
+    // 旧列表不闪现、加载提示不提前消失
+    expect(screen.queryByText('#T-100 · 旧查询残留')).toBeNull();
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+  });
+
+  it('防抖窗竞态（文件）：空 @ 的 rootOnly 响应在 @e 的 200ms 防抖窗内返回 → 被丢弃，不覆写新查询结果', async () => {
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched?: number;
+      indexing?: boolean;
+    }) => void;
+    mockApi.file.searchNames.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    // 空 @ → rootOnly 请求立即发出并挂起
+    typeInEditor(el, '@');
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+      limit: 8,
+      channel: 'mention',
+      rootOnly: true,
+    });
+
+    // 立即输入 @e → 进入 200ms 防抖窗
+    typeInEditor(el, '@e');
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+
+    // 旧 rootOnly 响应在防抖窗内返回（根目录条目 + indexing=true）→ 必须被丢弃
+    await act(async () => {
+      resolveFirst({
+        hits: [{ path: 'backend', isDirectory: true }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: true,
+      });
+    });
+    expect(screen.queryByText('backend')).toBeNull();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+
+    // 新查询发出：非空查询不再带 rootOnly
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', 'e', {
+      limit: 8,
+      channel: 'mention',
+    });
+  });
+
+  it('防抖窗竞态（任务）：手动 # 模式首查在防抖窗内返回 → 被丢弃（手动路径同样受 seq 守卫保护）', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    // 手动 # 空查询 → 立即发出并挂起
+    typeInEditor(el, '#');
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // 立即续敲关键字 → 进入 100ms 防抖窗
+    typeInEditor(el, '#登');
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({ items: [makeTaskHit({ id: 'T-100', title: '旧查询残留' })], totalMatched: 1 });
+    });
+    expect(screen.queryByText('#T-100 · 旧查询残留')).toBeNull();
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(2));
+    expect(mockApi.task.search).toHaveBeenLastCalledWith(expect.objectContaining({ query: '登' }));
+  });
+
+  it('无活动工作空间守卫：请求在途时 workspace 置空，迟到响应被 seq 丢弃（任务与文件）', async () => {
+    let resolveTask!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveTask = r;
+        }),
+    );
+
+    const { rerender, unmount } = render(<MentionInput />);
+    typeInEditor(editor(), '#');
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // workspace 置空（触发 !workspaceId 分支）
+    workspaceState.getActive = () => undefined as unknown as { id: string; name: string };
+    rerender(<MentionInput />);
+
+    await act(async () => {
+      resolveTask({
+        items: [makeTaskHit({ id: 'T-999', title: '空空间幽灵任务' })],
+        totalMatched: 1,
+      });
+    });
+    expect(screen.queryByText('#T-999 · 空空间幽灵任务')).toBeNull();
+    unmount();
+
+    // 文件搜索同类守卫：空 @ 在途时 workspace 置空 → 迟到响应丢弃
+    workspaceState.getActive = () => ({ id: 'ws-1', name: 'ws' });
+    let resolveFile!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      indexing?: boolean;
+    }) => void;
+    mockApi.file.searchNames.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveFile = r;
+        }),
+    );
+    const view2 = render(<MentionInput />);
+    typeInEditor(editor(), '@');
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+
+    workspaceState.getActive = () => undefined as unknown as { id: string; name: string };
+    view2.rerender(<MentionInput />);
+
+    await act(async () => {
+      resolveFile({
+        hits: [{ path: 'ghost-dir', isDirectory: true }],
+        truncated: false,
+        indexing: true,
+      });
+    });
+    expect(screen.queryByText('ghost-dir')).toBeNull();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
   it('ipc.task.search 失败 → 加载态收敛且编辑器不崩', async () => {
     mockApi.task.search.mockRejectedValueOnce(new Error('sqlite busy'));
     sessionState.mentionTrigger = { kind: 'task', tick: 1 };

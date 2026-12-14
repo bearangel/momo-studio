@@ -472,6 +472,7 @@ export function MentionInput() {
       return;
     }
     if (!workspaceId) {
+      fileSearchSeqRef.current++;
       setFileIndexing(false);
       return;
     }
@@ -519,6 +520,8 @@ export function MentionInput() {
       runSearch();
       return;
     }
+    // 进入防抖窗即作废更早在途请求，防旧响应（如空 @ rootOnly）在防抖期间返回覆写结果
+    fileSearchSeqRef.current++;
     const timer = setTimeout(runSearch, FILE_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [fileGroupActive, query, scopeQuery, workspaceId, mentionScope, activeDrilledDir, indexReadyTick]);
@@ -548,6 +551,7 @@ export function MentionInput() {
       return;
     }
     if (!workspaceId) {
+      taskSearchSeqRef.current++;
       setTaskLoading(false);
       return;
     }
@@ -582,6 +586,8 @@ export function MentionInput() {
       runSearch();
       return;
     }
+    // 进入防抖窗即作废更早在途请求，防旧响应在 100ms 防抖期间返回覆写 taskHits 或提前结束 loading
+    taskSearchSeqRef.current++;
     setTaskLoading(true);
     const timer = setTimeout(runSearch, TASK_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
