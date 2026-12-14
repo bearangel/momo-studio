@@ -89,8 +89,22 @@ export function MainLayout() {
         !e.shiftKey &&
         !e.altKey
       ) {
+        if (e.isComposing) return;
+        // 模态弹窗打开时不切视图、不劫持快捷键（I-2）
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+          return;
+        }
         e.preventDefault();
-        const { setActiveView, openSessionLauncher } = useUiStore.getState();
+        const { sessionLauncher: currentLauncher, setActiveView, openSessionLauncher } =
+          useUiStore.getState();
+        // 发起器已打开时保留既有锚点与分组上下文，不覆盖为居中空上下文（I-2）
+        if (currentLauncher.open) {
+          const searchInput = document.querySelector<HTMLInputElement>(
+            '[data-testid="session-launcher"] input[type="text"]',
+          );
+          searchInput?.focus();
+          return;
+        }
         setActiveView('im');
         openSessionLauncher({ anchorRect: null });
       }

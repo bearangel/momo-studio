@@ -14,12 +14,15 @@ import type { CollabTarget, SessionMemberInfo, SessionSummary } from '../../ipc/
 import { cn } from '../../lib/cn';
 import { targetKeyOf } from '../../lib/session-launcher-prefs';
 import { useSessionStore } from '../../stores/session.store';
+import { useUiStore } from '../../stores/ui.store';
 import { SessionLauncher } from './SessionLauncher';
 
 export interface SessionTargetCapsuleProps {
   session: SessionSummary;
   /** 当前会话已加载消息数（undefined 表示消息尚未拉取完成，保守视为不可切） */
   loadedMessageCount: number | undefined;
+  /** 是否已关联看板任务（如「指定会话」执行任务），关联后禁止更换成员（Minor #1） */
+  hasLinkedTask?: boolean;
   /** 只读态点击打开右侧成员浮层 */
   onOpenMembers: () => void;
 }
@@ -61,17 +64,20 @@ function pickStackedMembers(
 export function SessionTargetCapsule({
   session,
   loadedMessageCount,
+  hasLinkedTask = false,
   onOpenMembers,
 }: SessionTargetCapsuleProps): ReactElement | null {
   const updateSessionTarget = useSessionStore((s) => s.updateSessionTarget);
+  const globalLauncherOpen = useUiStore((s) => s.sessionLauncher.open);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [anchorRect, setAnchorRect] = useState<AnchorRect | null>(null);
 
-  // spec §3.3 精确双判定：消息未拉取（undefined）、已有消息、lastMessageAt 非空或委派只读均不可切换
+  // spec §3.3 精确双判定：消息未拉取（undefined）、已有消息、lastMessageAt 非空、委派只读或已关联任务均不可切换
   const canSwitch =
     session.kind === 'chat' &&
     !session.readOnly &&
+    !hasLinkedTask &&
     session.lastMessageAt === null &&
     loadedMessageCount === 0;
 
@@ -86,6 +92,13 @@ export function SessionTargetCapsule({
     setOpen(false);
   }, [session.id]);
 
+  // 全局新建会话发起器打开时收起局部快切浮层，避免双浮层叠加抢夺 Enter/Esc（I-2）
+  useEffect(() => {
+    if (globalLauncherOpen) {
+      setOpen(false);
+    }
+  }, [globalLauncherOpen]);
+
   const currentTargetKey = useMemo(() => deriveCurrentTargetKey(session), [session]);
 
   const handleClose = useCallback(() => {
@@ -96,8 +109,10 @@ export function SessionTargetCapsule({
     async (target: CollabTarget): Promise<boolean> => {
       const ok = await updateSessionTarget(session.id, target);
       if (ok) {
-        // 切换目标后将焦点交回输入框，对齐建会后直接输入的体验
-        useSessionStore.setState((s) => ({ inputFocusTick: s.inputFocusTick + 1 }));
+        // 仅当目标会话仍为当前激活会话时把焦点交回输入框（Minor #4）
+        useSessionStore.setState((s) =>
+          s.activeSessionId === session.id ? { inputFocusTick: s.inputFocusTick + 1 } : {},
+        );
       }
       return ok;
     },

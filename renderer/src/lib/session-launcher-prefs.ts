@@ -32,6 +32,15 @@ export interface LauncherPrefs {
   recent: RecentLauncherEntry[];
 }
 
+/**
+ * 工作空间现存对象 id 集合（含插件已停用的成员与团队，I-7）：
+ * togglePinnedPreset 据此仅清理已彻底删除的孤立置顶，保留插件停用项以便重新启用后自动恢复。
+ */
+export interface LauncherLiveIds {
+  memberIds: ReadonlySet<string>;
+  teamIds: ReadonlySet<string>;
+}
+
 /** 常用置顶上限（spec §3.2 / §4.4） */
 export const MAX_PINNED_PRESETS = 6;
 
@@ -234,11 +243,26 @@ export function recordRecentPreset(
   return next;
 }
 
-/** 切换置顶状态（上限 6 条，满额拒绝且不挤掉已有项；取消置顶立即释放槽位） */
+/** 判定置顶条目引用的对象是否仍存在于工作空间中（含已停用插件对象） */
+function isPresetAlive(preset: LauncherPreset, liveIds: LauncherLiveIds): boolean {
+  if (preset.kind === 'agent') {
+    return liveIds.memberIds.has(preset.instanceId);
+  }
+  if (preset.kind === 'team') {
+    return liveIds.teamIds.has(preset.teamId);
+  }
+  return (
+    liveIds.memberIds.has(preset.leaderInstanceId) &&
+    preset.instanceIds.every((id) => liveIds.memberIds.has(id))
+  );
+}
+
+/** 切换置顶状态（上限 6 条，满额拒绝且不挤掉已有项；取消置顶立即释放槽位；传 liveIds 时先清理已删孤立置顶） */
 export function togglePinnedPreset(
   workspaceId: string,
   preset: LauncherPreset,
   now: number = Date.now(),
+  liveIds?: LauncherLiveIds,
 ): { prefs: LauncherPrefs; pinned: boolean; limitReached: boolean } {
   const cur = loadLauncherPrefs(workspaceId);
   const normalized = clonePreset(preset);
@@ -253,12 +277,16 @@ export function togglePinnedPreset(
     return { prefs: next, pinned: false, limitReached: false };
   }
 
-  if (cur.pinned.length >= MAX_PINNED_PRESETS) {
+  const livePinned = liveIds
+    ? cur.pinned.filter((entry) => isPresetAlive(entry.preset, liveIds))
+    : cur.pinned;
+
+  if (livePinned.length >= MAX_PINNED_PRESETS) {
     return { prefs: cur, pinned: false, limitReached: true };
   }
 
   const next: LauncherPrefs = {
-    pinned: [...cur.pinned, { key, preset: normalized, pinnedAt: now }],
+    pinned: [...livePinned, { key, preset: normalized, pinnedAt: now }],
     recent: cur.recent,
   };
   persistLauncherPrefs(workspaceId, next);

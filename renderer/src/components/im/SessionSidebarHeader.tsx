@@ -11,7 +11,7 @@
 // T13 移交约定：Picker 在其 try 块内调用 onContinue 且不 await——消费方（本组件）
 // 必须自行 catch 自己的错误，否则会成为未处理 rejection / 被 Picker 误显示。
 import { useEffect, useMemo, useState, type MouseEvent } from 'react';
-import { Bolt, Plus } from 'lucide-react';
+import { Zap, Plus } from 'lucide-react';
 import { availableMembers } from '../../lib/member-status';
 import { isMac } from '../../lib/platform';
 import { useAgentStore } from '../../stores/agent.store';
@@ -116,7 +116,7 @@ export function SessionSidebarHeader() {
         onClick={() => void handleQuick()}
         className="w-[30px] h-[30px] shrink-0 rounded-md border border-subtle bg-surface-2 text-secondary hover:bg-surface-3 hover:text-primary transition-colors inline-flex items-center justify-center"
       >
-        <Bolt size={13} strokeWidth={1.75} className="shrink-0" aria-hidden />
+        <Zap size={13} strokeWidth={1.75} className="shrink-0" aria-hidden />
       </button>
 
       {pickerOpen && workspace && (

@@ -207,6 +207,66 @@ describe('session-launcher-prefs', () => {
         'agent:a7',
       ]);
     });
+
+    it('传入 liveIds 时清理已彻底删除的孤立置顶（含 agent / team / 缺员 members），释放槽位使新置顶成功（I-7）', () => {
+      // 先占满 6 个槽位：2 个被删智能体、2 个被删团队、2 个缺员临时组合
+      togglePinnedPreset('ws-1', { kind: 'agent', instanceId: 'gone-a1' }, 10);
+      togglePinnedPreset('ws-1', { kind: 'agent', instanceId: 'gone-a2' }, 20);
+      togglePinnedPreset('ws-1', { kind: 'team', teamId: 'gone-t1' }, 30);
+      togglePinnedPreset('ws-1', { kind: 'team', teamId: 'gone-t2' }, 40);
+      togglePinnedPreset(
+        'ws-1',
+        { kind: 'members', instanceIds: ['alive-1', 'gone-m1'], leaderInstanceId: 'alive-1' },
+        50,
+      );
+      togglePinnedPreset(
+        'ws-1',
+        { kind: 'members', instanceIds: ['gone-m2', 'alive-1'], leaderInstanceId: 'gone-m2' },
+        60,
+      );
+      expect(loadLauncherPrefs('ws-1').pinned).toHaveLength(6);
+
+      // 传入工作空间现存对象集（仅包含 alive-1 / alive-2 与 team-alive）
+      const res = togglePinnedPreset(
+        'ws-1',
+        { kind: 'agent', instanceId: 'alive-1' },
+        70,
+        {
+          memberIds: new Set(['alive-1', 'alive-2']),
+          teamIds: new Set(['team-alive']),
+        },
+      );
+
+      expect(res.pinned).toBe(true);
+      expect(res.limitReached).toBe(false);
+      expect(res.prefs.pinned.map((p) => p.key)).toEqual(['agent:alive-1']);
+      expect(loadLauncherPrefs('ws-1').pinned.map((p) => p.key)).toEqual(['agent:alive-1']);
+    });
+
+    it('传入 liveIds 时保留仍存在但插件已停用的 6 条置顶，满额仍拒且不丢置顶以便重启用自动恢复（I-7）', () => {
+      const disabledIds = ['off-1', 'off-2', 'off-3', 'off-4', 'off-5', 'off-6'];
+      for (let i = 0; i < disabledIds.length; i++) {
+        togglePinnedPreset('ws-1', { kind: 'agent', instanceId: disabledIds[i]! }, (i + 1) * 10);
+      }
+
+      // liveIds 包含工作空间全量现存成员（含插件停用项）
+      const res = togglePinnedPreset(
+        'ws-1',
+        { kind: 'agent', instanceId: 'alive-7' },
+        700,
+        {
+          memberIds: new Set([...disabledIds, 'alive-7']),
+          teamIds: new Set(),
+        },
+      );
+
+      expect(res.pinned).toBe(false);
+      expect(res.limitReached).toBe(true);
+      expect(res.prefs.pinned.map((p) => p.key)).toEqual(disabledIds.map((id) => `agent:${id}`));
+      expect(loadLauncherPrefs('ws-1').pinned.map((p) => p.key)).toEqual(
+        disabledIds.map((id) => `agent:${id}`),
+      );
+    });
   });
 
   describe('容错与工作空间隔离', () => {

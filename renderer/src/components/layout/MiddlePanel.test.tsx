@@ -342,6 +342,26 @@ describe('MiddlePanel 空会话对象胶囊与团队徽标去重（spec 2026-12-
     const badge = screen.getByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）');
     expect(badge).toHaveTextContent('山海小队');
   });
+
+  it('已关联任务（taskId 非空）的空 chat 会话渲染只读胶囊，禁止切目标（Minor #1）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-linked-task', workspaceId: 'w1', title: '指定会话执行', kind: 'chat',
+        titleAuto: false, lastMessageAt: null, pinnedAt: null, groupId: null, groupName: null,
+        sessionType: 'quick', teamId: null, teamName: null,
+        delegationRole: null, readOnly: false, taskId: 'T-099',
+        members: [{ instanceId: 'inst-1', agentName: '通用助手', iconEmoji: '🤖', lastRunning: true, isLeader: true }],
+      }],
+      activeSessionId: 'sess-linked-task',
+      messagesBySession: new Map([['sess-linked-task', []]]),
+    });
+    render(ui());
+
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(within(capsule).queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+  });
 });
 
 

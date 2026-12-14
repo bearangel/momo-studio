@@ -1,6 +1,6 @@
 // renderer/src/components/layout/MainLayout.test.tsx
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { MainLayout } from './MainLayout';
 import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -565,5 +565,59 @@ describe('MainLayout — 全局快捷键 ⌘/Ctrl+N 与统一发起器挂载（T
     expect(notPreventedOnPage).toBe(false);
     expect(useUiStore.getState().sessionLauncher.open).toBe(true);
     expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+  });
+
+  it('模态弹窗打开期间按 Ctrl/Cmd+N 不切视图也不抢占快捷键（I-2）', () => {
+    useUiStore.setState({ activeView: 'tasks' });
+    render(
+      <>
+        <MainLayout />
+        <div role="dialog" aria-modal="true" aria-label="测试模态框">
+          模态内容
+        </div>
+      </>,
+    );
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(notPrevented).toBe(true);
+    expect(useUiStore.getState().activeView).toBe('tasks');
+    expect(useUiStore.getState().sessionLauncher.open).toBe(false);
+  });
+
+  it('输入法组字期间（isComposing）按 Ctrl/Cmd+N 不触发（I-2）', () => {
+    useUiStore.setState({ activeView: 'tasks' });
+    render(<MainLayout />);
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true, isComposing: true });
+    expect(notPrevented).toBe(true);
+    expect(useUiStore.getState().activeView).toBe('tasks');
+    expect(useUiStore.getState().sessionLauncher.open).toBe(false);
+  });
+
+  it('发起器已打开时再按 Ctrl/Cmd+N 阻止默认行为并保留既有锚点与分组上下文（I-2）', () => {
+    render(<MainLayout />);
+    const anchorRect = { left: 20, top: 40, bottom: 70, right: 200 };
+    act(() => {
+      useUiStore.getState().openSessionLauncher({
+        anchorRect,
+        targetGroupId: 'grp-1',
+        targetGroupName: '项目组',
+      });
+    });
+
+    // 先把焦点移到发起器外部元素，确认再次按快捷键可交回搜索框焦点
+    const viewBtn = screen.getByLabelText('设置');
+    viewBtn.focus();
+    expect(viewBtn).toHaveFocus();
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(notPrevented).toBe(false);
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      anchorRect,
+      targetGroupId: 'grp-1',
+      targetGroupName: '项目组',
+    });
+    expect(screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…')).toHaveFocus();
   });
 });

@@ -9,7 +9,7 @@
 //   4. 任务执行会话（kind === 'task_execution'）返回 null
 //   5. 挂团 / 单成员 / 无团多人展示形态、currentTargetKey 推导、状态变化自动收起、失败不关
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import type {
   AgentDefinition,
   SessionMemberInfo,
@@ -22,6 +22,7 @@ import { recordRecentPreset } from '../../lib/session-launcher-prefs';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useSessionStore } from '../../stores/session.store';
+import { useUiStore } from '../../stores/ui.store';
 import { SessionTargetCapsule } from './SessionTargetCapsule';
 
 const WS: Workspace = {
@@ -183,6 +184,8 @@ beforeEach(() => {
     inputFocusTick: 0,
     updateSessionTarget,
   });
+
+  useUiStore.getState().closeSessionLauncher();
 });
 
 describe('SessionTargetCapsule（spec 2026-12-14 §3.3）', () => {
@@ -453,5 +456,81 @@ describe('SessionTargetCapsule（spec 2026-12-14 §3.3）', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('已有消息的会话不支持更换成员');
     });
     expect(screen.getByRole('dialog', { name: '切换会话对象' })).toBeInTheDocument();
+  });
+
+  it('全局新建会话发起器打开时自动收起局部快切浮层，避免双浮层叠放冲突（I-2）', async () => {
+    render(
+      <SessionTargetCapsule
+        session={makeSession()}
+        loadedMessageCount={0}
+        onOpenMembers={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('session-target-capsule'));
+    expect(screen.getByRole('dialog', { name: '切换会话对象' })).toBeInTheDocument();
+
+    // 全局 SessionLauncher 打开
+    act(() => {
+      useUiStore.getState().openSessionLauncher({ anchorRect: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('已关联任务（hasLinkedTask=true）的空会话不可切换对象，点击改为打开成员浮层（Minor #1）', () => {
+    const onOpenMembers = vi.fn();
+    render(
+      <SessionTargetCapsule
+        session={makeSession()}
+        loadedMessageCount={0}
+        hasLinkedTask
+        onOpenMembers={onOpenMembers}
+      />,
+    );
+
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(within(capsule).queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+
+    fireEvent.click(capsule);
+    expect(onOpenMembers).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+  });
+
+  it('切目标回包时若已切换到其他激活会话，不误增 inputFocusTick（Minor #4）', async () => {
+    let resolveTarget!: (ok: boolean) => void;
+    updateSessionTarget.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveTarget = resolve;
+        }),
+    );
+
+    render(
+      <SessionTargetCapsule
+        session={makeSession({ id: 'sess-1' })}
+        loadedMessageCount={0}
+        onOpenMembers={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('session-target-capsule'));
+    fireEvent.click(screen.getByTestId('launcher-row-agent:inst-2'));
+
+    // 在途期间切换到另一个会话
+    act(() => {
+      useSessionStore.setState({ activeSessionId: 'sess-other' });
+    });
+    await act(async () => {
+      resolveTarget(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+    });
+    expect(useSessionStore.getState().inputFocusTick).toBe(0);
   });
 });

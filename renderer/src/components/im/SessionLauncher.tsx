@@ -57,7 +57,6 @@ import {
 } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { TeamDialog } from '../agent/TeamDialog';
-import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Segmented, type SegmentedOption } from '../ui/Segmented';
 
@@ -387,12 +386,16 @@ export function SessionLauncher({
   const setLauncherHeight = useUiStore((s) => s.setLauncherHeight);
   const resetLauncherHeight = useUiStore((s) => s.resetLauncherHeight);
 
-  // 本地交互态
+  // 本地交互态（多选成员与 leader 合为单一原子态，避免 updater 内嵌套 setState，I-4）
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<LauncherTab>('recommended');
   const [activeKey, setActiveKey] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [leaderId, setLeaderId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ ids: string[]; leaderId: string | null }>({
+    ids: [],
+    leaderId: null,
+  });
+  const selectedIds = selection.ids;
+  const leaderId = selection.leaderId;
   const [titleOpen, setTitleOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [notJoinedExpanded, setNotJoinedExpanded] = useState(false);
@@ -419,6 +422,7 @@ export function SessionLauncher({
   const lastYRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const prevOpenRef = useRef(false);
+  const prevWorkspaceIdRef = useRef(workspaceId);
 
   // 视口 resize 监听（保证小视口实时钳制与回到大屏自动恢复）
   useEffect(() => {
@@ -439,18 +443,25 @@ export function SessionLauncher({
     };
   }, []);
 
-  // 打开生命周期：重置临时状态、加载偏好、自动聚焦、按需懒加载 store 数据
+  // 打开生命周期：重置临时状态、加载偏好、自动聚焦、后台无条件刷新 store 数据（I-1）与关面板清拖拽（I-5）
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
+    const prevWorkspaceId = prevWorkspaceIdRef.current;
     prevOpenRef.current = open;
-    if (!open) return;
+    prevWorkspaceIdRef.current = workspaceId;
+    if (!open) {
+      // 常驻挂载的发起器在拖拽中途关闭时主动解绑 window 监听，防止泄漏（I-5）
+      dragCleanupRef.current?.();
+      dragStartRef.current = null;
+      setPreviewHeight(null);
+      return;
+    }
 
     if (!wasOpen) {
       setQuery('');
       setTab('recommended');
       setActiveKey(null);
-      setSelectedIds([]);
-      setLeaderId(null);
+      setSelection({ ids: [], leaderId: null });
       setTitleOpen(false);
       setTitle('');
       setNotJoinedExpanded(false);
@@ -465,11 +476,11 @@ export function SessionLauncher({
 
     setPrefs(loadLauncherPrefs(workspaceId));
 
-    if (workspaceId) {
-      const store = useAgentStore.getState();
-      if (store.members.length === 0) void loadMembers(workspaceId);
-      if (store.teams.length === 0) void loadTeams(workspaceId);
-      if (store.definitions.length === 0) void loadDefinitions(workspaceId);
+    if (workspaceId && (!wasOpen || prevWorkspaceId !== workspaceId)) {
+      // 每次打开或切换工作空间均无条件后台静默刷新：先渲染缓存列表，同时同步插件启停后的最新可用性（I-1）
+      void loadMembers(workspaceId);
+      void loadTeams(workspaceId);
+      void loadDefinitions(workspaceId);
     }
 
     searchInputRef.current?.focus();
@@ -573,29 +584,36 @@ export function SessionLauncher({
     searchInputRef.current?.focus();
   }, []);
 
-  // 切换多选成员（维护 leader 不变量）
+  // 切换多选成员（单一原子态维护 leader 不变量，I-4）
   const toggleSelectMember = useCallback(
     (instanceId: string): void => {
       if (isSwitch) return;
-      setSelectedIds((prev) => {
-        const exists = prev.includes(instanceId);
+      setSelection((prev) => {
+        const exists = prev.ids.includes(instanceId);
         if (exists) {
-          const next = prev.filter((id) => id !== instanceId);
-          setLeaderId((curLeader) => (curLeader === instanceId ? (next[0] ?? null) : curLeader));
-          return next;
+          const nextIds = prev.ids.filter((id) => id !== instanceId);
+          const nextLeader =
+            prev.leaderId === instanceId ? (nextIds[0] ?? null) : prev.leaderId;
+          return { ids: nextIds, leaderId: nextLeader };
         }
-        setLeaderId((curLeader) => curLeader ?? instanceId);
-        return [...prev, instanceId];
+        return {
+          ids: [...prev.ids, instanceId],
+          leaderId: prev.leaderId ?? instanceId,
+        };
       });
     },
     [isSwitch],
   );
 
-  // 切换常用置顶
+  // 切换常用置顶（传入含停用插件成员/团队的全量现存 id，仅清理彻底删除的孤立置顶，I-7）
   const handleTogglePin = useCallback(
     (item: ResolvedLauncherItem): void => {
       if (!workspaceId) return;
-      const res = togglePinnedPreset(workspaceId, item.preset);
+      const liveIds = {
+        memberIds: new Set(members.map((m) => m.instanceId)),
+        teamIds: new Set(teams.map((t) => t.id)),
+      };
+      const res = togglePinnedPreset(workspaceId, item.preset, Date.now(), liveIds);
       if (res.limitReached) {
         setPinHint('常用最多置顶 6 项，请先取消一项');
         return;
@@ -603,7 +621,7 @@ export function SessionLauncher({
       setPinHint(null);
       setPrefs(res.prefs);
     },
-    [workspaceId],
+    [workspaceId, members, teams],
   );
 
   // 提交单目标（create 或 switch 模式共用）
@@ -711,8 +729,7 @@ export function SessionLauncher({
       if (workspaceId) {
         void loadTeams(workspaceId);
       }
-      setSelectedIds([]);
-      setLeaderId(null);
+      setSelection({ ids: [], leaderId: null });
       setQuery('');
       setTab('team');
       setActiveKey(`team:${newTeamId}`);
@@ -731,7 +748,7 @@ export function SessionLauncher({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (query.length > 0) {
+        if (isSearching) {
           setQuery('');
           searchInputRef.current?.focus();
         } else {
@@ -775,7 +792,7 @@ export function SessionLauncher({
 
       if (e.key === ' ' && !isSwitch && !inTitleInput) {
         if (isActionButton) return;
-        const inNonEmptySearch = targetEl === searchInputRef.current && query.length > 0;
+        const inNonEmptySearch = targetEl === searchInputRef.current && isSearching;
         if (!inNonEmptySearch && activeEntry?.item.preset.kind === 'agent') {
           e.preventDefault();
           toggleSelectMember(activeEntry.item.preset.instanceId);
@@ -809,7 +826,6 @@ export function SessionLauncher({
   }, [
     open,
     teamDialogOpen,
-    query,
     onClose,
     isSearching,
     tab,
@@ -828,7 +844,10 @@ export function SessionLauncher({
   // 底缘拖拽调高（对齐 Sidebar.tsx 的 pointer-drag 契约 + try/catch jsdom 守卫）
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (isSwitch) return;
-    const startHeight = clampLauncherHeightForViewport(launcherHeight, window.innerHeight);
+    // 以实测渲染高度为起拖基线，防止短内容面板拖拽跳变与松手回弹；jsdom 实测为 0 时回落视口钳制值（I-6）
+    const measured = panelRef.current?.getBoundingClientRect().height ?? 0;
+    const startHeight =
+      measured > 0 ? measured : clampLauncherHeightForViewport(launcherHeight, window.innerHeight);
     dragStartRef.current = { y: e.clientY, height: startHeight };
     lastYRef.current = e.clientY;
     try {
@@ -993,7 +1012,6 @@ export function SessionLauncher({
           top: panelTop,
           width: panelWidth,
           maxHeight: clampedMaxHeight,
-          ...(previewHeight !== null ? { height: previewHeight } : {}),
         }}
       >
         {/* 分组右键建会顶部提示 */}
@@ -1009,8 +1027,8 @@ export function SessionLauncher({
           </div>
         )}
 
-        {/* 1. 顶部搜索框（固定，min-h 43px） */}
-        <div className="flex min-h-[43px] shrink-0 items-center gap-2 border-b border-subtle px-3 py-2.5">
+        {/* 1. 顶部搜索框（固定，min-h 43px；容器 focus-within 描边替代裸 input 外轮廓，QA-2） */}
+        <div className="flex min-h-[43px] shrink-0 items-center gap-2 border-b border-subtle px-3 py-2.5 transition-colors focus-within:border-focus">
           <Search size={15} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
           <input
             ref={searchInputRef}
@@ -1024,7 +1042,7 @@ export function SessionLauncher({
               isSwitch ? '搜索要切换到的智能体或团队…' : '搜索智能体、团队或最近使用的组合…'
             }
             aria-label={isSwitch ? '搜索要切换到的智能体或团队' : '搜索智能体、团队或最近使用的组合'}
-            className="min-w-0 flex-1 bg-transparent text-[13.5px] text-primary placeholder:text-tertiary outline-none"
+            className="min-w-0 flex-1 bg-transparent text-[13.5px] text-primary placeholder:text-tertiary outline-none focus-visible:outline-none"
           />
           {query.length > 0 && (
             <button
@@ -1036,7 +1054,7 @@ export function SessionLauncher({
               }}
               className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-tertiary transition-colors hover:bg-surface-3 hover:text-primary"
             >
-              <X size={12} strokeWidth={1.75} aria-hidden />
+              <X size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
             </button>
           )}
           <kbd className="shrink-0 whitespace-nowrap rounded border border-subtle bg-surface-2 px-1.5 py-px font-mono text-[10.5px] leading-[1.3] text-tertiary">
@@ -1126,7 +1144,7 @@ export function SessionLauncher({
                     type="button"
                     aria-label={`设 ${agent.name} 为主 Agent`}
                     title={isLeader ? '当前主 Agent' : '点击设为主 Agent'}
-                    onClick={() => setLeaderId(id)}
+                    onClick={() => setSelection((prev) => ({ ...prev, leaderId: id }))}
                     className="inline-flex items-center gap-1 transition-opacity hover:opacity-80"
                   >
                     {isLeader && (
@@ -1141,7 +1159,7 @@ export function SessionLauncher({
                     onClick={() => toggleSelectMember(id)}
                     className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-tertiary transition-colors hover:bg-surface-3 hover:text-primary"
                   >
-                    <X size={11} strokeWidth={2} aria-hidden />
+                    <X size={11} strokeWidth={1.75} className="shrink-0" aria-hidden />
                   </button>
                 </span>
               );
@@ -1263,7 +1281,7 @@ export function SessionLauncher({
                     onClick={() => setNotJoinedExpanded((prev) => !prev)}
                     className="flex min-h-[36px] w-full items-center gap-1.5 rounded-md px-2 py-[7px] text-left text-xs text-tertiary transition-colors hover:bg-surface-2 hover:text-secondary"
                   >
-                    <Plus size={12} strokeWidth={2} className="shrink-0" aria-hidden />
+                    <Plus size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
                     <span className="truncate">
                       另有 {collections.notJoinedDefs.length} 个已启用、未加入本工作空间的智能体
                     </span>
@@ -1295,7 +1313,14 @@ export function SessionLauncher({
                             className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border border-subtle bg-surface-2 text-[13px]"
                             aria-hidden
                           >
-                            {def.iconEmoji || <Avatar name={def.name} bot size="sm" />}
+                            {def.iconEmoji || (
+                              <Bot
+                                size={13}
+                                strokeWidth={1.75}
+                                className="shrink-0 text-accent-600 dark:text-accent-300"
+                                aria-hidden
+                              />
+                            )}
                           </span>
                           <span className="max-w-[150px] shrink truncate text-[13px] font-medium text-primary">
                             {def.name}
@@ -1386,8 +1411,7 @@ export function SessionLauncher({
                   variant="ghost"
                   size="sm"
                   onClick={() => {
-                    setSelectedIds([]);
-                    setLeaderId(null);
+                    setSelection({ ids: [], leaderId: null });
                   }}
                 >
                   清空

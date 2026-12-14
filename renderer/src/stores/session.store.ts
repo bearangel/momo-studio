@@ -781,6 +781,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     try {
       const updated = await ipc.session.updateTarget(sessionId, target);
       set((state) => {
+        // 切工作空间后的过期回包不写入当前工作空间会话列表（I-3）
+        if (state.currentWorkspaceId !== null && state.currentWorkspaceId !== updated.workspaceId) {
+          return {};
+        }
         const exists = state.sessions.some((s) => s.id === updated.id);
         const sessions = exists
           ? state.sessions.map((s) => (s.id === updated.id ? updated : s))
@@ -911,17 +915,21 @@ export function subscribeSessionChannels(): () => void {
     useStreamStore.getState().applyEventBatch(batch);
   });
   // K10：主进程会话列表变化 → 轻量刷新列表（不动激活会话、不加载消息）。
-  // 插件总闸（R10）：主进程在插件启停两个方向写完后都广播本通道，所以除列表外还重拉
+  // 插件总闸（R10 & I-1）：主进程在插件启停两个方向写完后都广播本通道，所以除列表外还重拉
   //   - 当前会话成员（成员侧栏 / @ 菜单 / 只读态上的不可用标记）
-  //   - 当前工作空间的 agent 成员（看板执行者标记与四个「委派目标」选择点的候选读它）
-  // 没有这两步，停在会话 / 看板视图里去资源库启停插件再回来，看到的还是旧标记。
-  // 两个 loadMembers 内部自捕获错误（失败只写各自的 error 字段），这里不必再包 try。
+  //   - 当前工作空间的 agent 成员与团队（看板执行者、团队面板、右键克隆与发起器均读它）
+  // 没有这几步，停在会话 / 看板视图里去资源库启停插件再回来，看到的还是旧标记。
+  // loadMembers / loadTeams 内部自捕获错误（失败只写各自的 error 字段），这里不必再包 try。
   const off3 = ipc.session.onListChanged(() => {
     const sessionStore = useSessionStore.getState();
     sessionStore.pullSessionList();
     if (sessionStore.activeSessionId) void sessionStore.loadMembers(sessionStore.activeSessionId);
     const workspaceId = sessionStore.currentWorkspaceId;
-    if (workspaceId) void useAgentStore.getState().loadMembers(workspaceId);
+    if (workspaceId) {
+      const agentStore = useAgentStore.getState();
+      void agentStore.loadMembers(workspaceId);
+      void agentStore.loadTeams(workspaceId);
+    }
   });
   // 启动期消息排队占位态（2026-11-13）：RouterService 未就绪时用户消息入队，
   // 主进程推 count>0 → 列表底部显示「正在启动智能体」占位；补派发后推 count=0 移除。

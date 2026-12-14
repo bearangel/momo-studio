@@ -1235,6 +1235,7 @@ describe('RoomList — 右键用相同成员新开会话（spec 2026-12-14 §3.4
   });
 
   it('冷启动 teams 未载入时克隆挂团会话 → 先按需 loadTeams 再调 cloneSessionWithSameMembers（不误报团队不存在）', async () => {
+    const origLoadTeams = useAgentStore.getState().loadTeams;
     const loadTeamsMock = vi.fn().mockImplementation(async (wsId: string) => {
       useAgentStore.setState({ teams: [WS_TEAM], teamsWorkspaceId: wsId });
     });
@@ -1244,27 +1245,31 @@ describe('RoomList — 右键用相同成员新开会话（spec 2026-12-14 §3.4
       teamsWorkspaceId: undefined,
       loadTeams: loadTeamsMock,
     });
-    const teamSession = makeSession({
-      id: 's-team',
-      title: '团队讨论',
-      kind: 'chat',
-      teamId: 'team-1',
-      teamName: '攻坚组',
-      members: [makeMember({ instanceId: 'inst-1', isLeader: true })],
-    });
-    sessionState.sessions = [teamSession];
-    render(<RoomList />);
-    fireEvent.contextMenu(screen.getByRole('button', { name: /团队讨论/ }));
-    fireEvent.click(screen.getByText('用相同成员新开会话'));
+    try {
+      const teamSession = makeSession({
+        id: 's-team',
+        title: '团队讨论',
+        kind: 'chat',
+        teamId: 'team-1',
+        teamName: '攻坚组',
+        members: [makeMember({ instanceId: 'inst-1', isLeader: true })],
+      });
+      sessionState.sessions = [teamSession];
+      render(<RoomList />);
+      fireEvent.contextMenu(screen.getByRole('button', { name: /团队讨论/ }));
+      fireEvent.click(screen.getByText('用相同成员新开会话'));
 
-    await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
-    await waitFor(() =>
-      expect(sessionState.cloneSessionWithSameMembers).toHaveBeenCalledWith(
-        teamSession,
-        [WS_MEMBER],
-        [WS_TEAM],
-      ),
-    );
+      await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+      await waitFor(() =>
+        expect(sessionState.cloneSessionWithSameMembers).toHaveBeenCalledWith(
+          teamSession,
+          [WS_MEMBER],
+          [WS_TEAM],
+        ),
+      );
+    } finally {
+      useAgentStore.setState({ loadTeams: origLoadTeams });
+    }
   });
 
   it('克隆校验失败（Review Focus #5）→ 保留并弹出错误提示，不静默吞错', async () => {

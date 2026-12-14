@@ -226,6 +226,26 @@ describe('SessionLauncher — 1. 默认态与分段切换', () => {
     expect(radios[2]).toHaveTextContent('智能体 4');
   });
 
+  it('打开时即使 members / teams / definitions 非空，也无条件后台静默刷新以同步最新插件可用性（I-1）', async () => {
+    // store 已有非空缓存数据
+    expect(useAgentStore.getState().members.length).toBeGreaterThan(0);
+    expect(useAgentStore.getState().teams.length).toBeGreaterThan(0);
+    expect(useAgentStore.getState().definitions.length).toBeGreaterThan(0);
+
+    const { rerender } = render(<SessionLauncher open={false} onClose={() => {}} />);
+    expect(loadMembers).not.toHaveBeenCalled();
+    expect(loadTeams).not.toHaveBeenCalled();
+    expect(loadDefinitions).not.toHaveBeenCalled();
+
+    // open 从 false → true 时立即后台刷新三份数据
+    rerender(<SessionLauncher open onClose={() => {}} />);
+    await waitFor(() => {
+      expect(loadMembers).toHaveBeenCalledWith('ws-1');
+      expect(loadTeams).toHaveBeenCalledWith('ws-1');
+      expect(loadDefinitions).toHaveBeenCalledWith('ws-1');
+    });
+  });
+
   it('打开时若 members / teams / definitions 为空，补调对应加载动作', async () => {
     useAgentStore.setState({ members: [], teams: [], definitions: [] });
     render(<SessionLauncher open onClose={() => {}} />);
@@ -969,5 +989,97 @@ describe('SessionLauncher — 11. 独立审阅回归锁（焦点 / 轻点手柄 
     fireEvent.click(screen.getByTestId('launcher-row-team:team-1'));
     expect(await screen.findByRole('alert')).toHaveTextContent('网络通道已断开');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('回归 #5（I-5）：拖拽中途 open 从 true 变为 false 时主动清理 window 监听，不再覆写高度', () => {
+    setViewport(1280, 900);
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const { rerender } = render(<SessionLauncher open onClose={() => {}} />);
+    const resizer = screen.getByTestId('launcher-height-resizer');
+
+    fireEvent.pointerDown(resizer, { clientY: 500, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 620, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+
+    // 发起器常驻挂载但 open 切为 false（未卸载）
+    rerender(<SessionLauncher open={false} onClose={() => {}} />);
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function));
+    expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function));
+    expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function));
+
+    // 之后在 window 上继续移动或松手不会触发残留的 finish 覆写 launcherHeight
+    fireEvent.pointerMove(window, { clientY: 700, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientY: 700, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('回归 #6（I-6）：短内容面板从实测高度起拖且预览只驱 maxHeight 不强设固定 height', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+
+    // 模拟短内容列表实测高度 280px（远小于持久化上限 520px）
+    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 88,
+      width: 540,
+      height: 280,
+      top: 88,
+      right: 540,
+      bottom: 368,
+      left: 0,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(resizer, { clientY: 368, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 468, pointerId: 1 });
+
+    // 预览只改 maxHeight（280 + 100 = 380），不强行写 height 撑出大块空白
+    expect(panel.style.maxHeight).toBe('380px');
+    expect(panel.style.height).toBe('');
+
+    fireEvent.pointerUp(window, { clientY: 468, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(380);
+  });
+
+  it('回归 #7（Minor #2）：搜索框仅含前导空格时 Space 照常勾选智能体且单次 Esc 直接关闭', () => {
+    const onClose = vi.fn();
+    render(<SessionLauncher open onClose={onClose} />);
+    const input = screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…');
+
+    // 切换到智能体页使首行为智能体
+    fireEvent.click(screen.getByRole('radio', { name: /智能体/ }));
+    fireEvent.change(input, { target: { value: '   ' } });
+
+    // 仅含空白字符不视为非空搜索：按 Space 应勾选首行智能体
+    fireEvent.keyDown(input, { key: ' ' });
+    expect(screen.getByTestId('launcher-selected-band')).toBeInTheDocument();
+
+    // 按 Esc 应直接关闭，无需按两次
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 #8（I-7）：发起器内置顶传全量现存 id，自动清理已删对象孤立置顶并保留停用插件置顶', () => {
+    useAgentStore.setState({
+      members: [MEMBER_1, MEMBER_2, MEMBER_3, MEMBER_4, MEMBER_OFF],
+    });
+    // 写入 1 条停用插件成员置顶 + 5 条已删除的孤立置顶（共 6 条占满上限）
+    togglePinnedPreset('ws-1', { kind: 'agent', instanceId: MEMBER_OFF.instanceId }, 5);
+    for (let i = 1; i <= 5; i++) {
+      togglePinnedPreset('ws-1', { kind: 'agent', instanceId: `deleted-${i}` }, i * 10);
+    }
+    expect(loadLauncherPrefs('ws-1').pinned).toHaveLength(6);
+
+    render(<SessionLauncher open onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: '置顶 架构师' }));
+
+    // 5 条孤立置顶已被自动清理、新置顶成功，且停用插件成员置顶原样保留（重启用自动恢复）
+    expect(screen.queryByText('常用最多置顶 6 项，请先取消一项')).not.toBeInTheDocument();
+    expect(loadLauncherPrefs('ws-1').pinned.map((p) => p.key)).toEqual([
+      `agent:${MEMBER_OFF.instanceId}`,
+      'agent:inst-2',
+    ]);
   });
 });

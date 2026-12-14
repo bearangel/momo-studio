@@ -213,6 +213,7 @@ export function MiddlePanel() {
               <SessionTargetCapsule
                 session={activeSession}
                 loadedMessageCount={loadedMessageCount}
+                hasLinkedTask={executionTask !== null || activeSession.taskId !== null}
                 onOpenMembers={() => setShowMembers(true)}
               />
             )}
