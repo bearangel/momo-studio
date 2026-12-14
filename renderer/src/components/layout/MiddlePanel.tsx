@@ -18,6 +18,7 @@ import { RoomToolBudgetBadge } from '../im/RoomToolBudgetBadge';
 import { ExportChatButton } from '../im/ExportChatButton';
 import { TaskProgressButton } from '../im/TaskProgressButton';
 import { InFlightPanel } from '../im/InFlightPanel';
+import { SessionTargetCapsule } from '../im/SessionTargetCapsule';
 import { RightDock } from './RightDock';
 import { RemoteSessionPanel } from '../hub/RemoteSessionPanel';
 import { RemoteSessionStatusInline } from '../hub/RemoteSessionStatusInline';
@@ -80,6 +81,10 @@ export function MiddlePanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessions = useSessionStore((s) => s.sessions);
+  // 当前会话已加载消息数（undefined 表示消息尚未拉取完成，防空会话胶囊误闪可切态）
+  const loadedMessageCount = useSessionStore((s) =>
+    s.activeSessionId ? s.messagesBySession.get(s.activeSessionId)?.length : undefined,
+  );
   const [showMembers, setShowMembers] = useState(false);
   // 0-ws 兜底引导的新建对话框开关（T2：Dialog 形态取代嵌入表单）
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
@@ -197,20 +202,28 @@ export function MiddlePanel() {
       // relative：RunPanel 窄屏底部抽屉（absolute inset-x-0 bottom-0）的定位祖先
       <div className="relative flex-1 flex min-w-0">
         <div className="flex-1 flex flex-col min-w-0 relative">
-          {/* 会话头部：会话名 + 工具上限徽标（收起时首位停靠恢复按钮） */}
+          {/* 会话头部：会话名 + 对象胶囊/团队徽标 + 工具上限徽标（收起时首位停靠恢复按钮） */}
           <div className="flex items-center gap-2 px-4 py-2 border-b border-subtle bg-surface-1">
             <SidebarRestoreButton />
             <span className="min-w-0 max-w-[46%] truncate text-sm text-primary">
               {activeSession ? activeSession.title : '未选择房间'}
             </span>
-            {/* 团队徽标（2026-12-01 团队作用域设计 §8）：挂团会话标题旁显示所属团队
-                （胶囊样式沿用 TeamDialog 队长徽标写法）；teamName 为 null 不渲染 */}
-            {activeSession?.teamName && (
+            {/* 空会话对象快切 / 有消息只读胶囊（spec 2026-12-14 §3.3）：普通会话统一由胶囊承载对象与所属团队 */}
+            {activeSession && activeSession.kind === 'chat' && (
+              <SessionTargetCapsule
+                session={activeSession}
+                loadedMessageCount={loadedMessageCount}
+                onOpenMembers={() => setShowMembers(true)}
+              />
+            )}
+            {/* 团队徽标（2026-12-01 团队作用域设计 §8）：非 chat 会话（任务执行会话）保留独立团队徽标；
+                普通会话（kind === 'chat'）已由 SessionTargetCapsule 统一呈现，避免重复渲染 */}
+            {activeSession && activeSession.kind !== 'chat' && activeSession.teamName && (
               <span
                 title={`所属团队：${activeSession.teamName}（本会话内的 agent 可使用团队附加能力）`}
                 className="inline-flex flex-none items-center gap-1 rounded-full border border-accent-500/40 px-1.5 py-px text-[10px] font-medium text-accent-600 dark:text-accent-300"
               >
-                <Users size={16} strokeWidth={1.75} aria-hidden />
+                <Users size={16} strokeWidth={1.75} className="shrink-0" aria-hidden />
                 {activeSession.teamName}
               </span>
             )}

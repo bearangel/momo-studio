@@ -272,6 +272,78 @@ describe('MiddlePanel 会话头团队徽标（2026-12-01 团队作用域设计 �
   });
 });
 
+// ── 空会话顶栏对象胶囊快切 & 团队徽标去重（spec 2026-12-14 §3.3）─────────────
+describe('MiddlePanel 空会话对象胶囊与团队徽标去重（spec 2026-12-14 §3.3）', () => {
+  it('挂团空会话（kind=chat, 0 消息）仅渲染一枚带快切箭头的对象胶囊，不重复画第二枚团队徽标', () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-team-empty', workspaceId: 'w1', title: '空团队会话', kind: 'chat',
+        titleAuto: true, lastMessageAt: null, pinnedAt: null, groupId: null, groupName: null,
+        sessionType: 'collab', teamId: 'team-1', teamName: '山海小队',
+        delegationRole: null, readOnly: false, taskId: null,
+        members: [{ instanceId: 'inst-1', agentName: '架构师', iconEmoji: '🏛️', lastRunning: true, isLeader: true }],
+      }],
+      activeSessionId: 'sess-team-empty',
+      messagesBySession: new Map([['sess-team-empty', []]]),
+    });
+    render(ui());
+
+    // 仅出现一枚团队胶囊（无重复团队徽标）
+    expect(screen.getAllByText('山海小队')).toHaveLength(1);
+    expect(screen.getAllByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）')).toHaveLength(1);
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'true');
+    expect(within(capsule).getByTestId('capsule-chevron')).toBeInTheDocument();
+  });
+
+  it('有消息的普通会话渲染只读对象胶囊，点击打开右侧成员浮层（不弹快切菜单）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-used', workspaceId: 'w1', title: '已聊会话', kind: 'chat',
+        titleAuto: false, lastMessageAt: 1700000000000, pinnedAt: null, groupId: null, groupName: null,
+        sessionType: 'quick', teamId: null, teamName: null,
+        delegationRole: null, readOnly: false, taskId: null,
+        members: [{ instanceId: 'inst-1', agentName: '通用助手', iconEmoji: '🤖', lastRunning: true, isLeader: true }],
+      }],
+      activeSessionId: 'sess-used',
+      messagesBySession: new Map([['sess-used', [{ id: 'm1' } as never]]]),
+    });
+    render(ui());
+
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveTextContent('通用助手');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(within(capsule).queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('members-backdrop')).not.toBeInTheDocument();
+
+    fireEvent.click(capsule);
+    expect(screen.getByTestId('members-backdrop')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+  });
+
+  it('task_execution 挂团会话不渲染对象胶囊，保留独立团队徽标', () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-task-team', workspaceId: 'w1', title: '#T-010 执行中', kind: 'task_execution',
+        titleAuto: false, lastMessageAt: null, pinnedAt: null, groupId: null, groupName: null,
+        sessionType: null, teamId: 'team-1', teamName: '山海小队',
+        delegationRole: 'out', readOnly: true, taskId: 'T-010',
+        members: [],
+      }],
+      activeSessionId: 'sess-task-team',
+      messagesBySession: new Map([['sess-task-team', []]]),
+    });
+    render(ui());
+
+    expect(screen.queryByTestId('session-target-capsule')).not.toBeInTheDocument();
+    const badge = screen.getByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）');
+    expect(badge).toHaveTextContent('山海小队');
+  });
+});
+
 
 // ── 任务会话形态分流（2026-11-19）：执行节点==本节点 → 本地形态 ──────────────
 describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
