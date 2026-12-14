@@ -658,3 +658,95 @@ describe('TeamDialog — 插件总闸：候选行不列不可用成员（Task 13
     expect(removeTeamMember).not.toHaveBeenCalled();
   });
 });
+
+describe('TeamDialog — 预填初始成员与主 Agent（创建模式）', () => {
+  it('传入 initialMemberIds 与 initialLeaderId 时，打开即勾选对应成员并标为队长，填名称可直接提交', async () => {
+    const onClose = vi.fn();
+    render(
+      <TeamDialog
+        initialMemberIds={['inst-1', 'inst-2']}
+        initialLeaderId="inst-2"
+        onClose={onClose}
+      />,
+    );
+
+    const group = memberGroup();
+    expect((within(group).getByLabelText('编码助手') as HTMLInputElement).checked).toBe(true);
+    expect((within(group).getByLabelText('评审员') as HTMLInputElement).checked).toBe(true);
+    expect((within(group).getByLabelText('测试员') as HTMLInputElement).checked).toBe(false);
+    expect(leaderRadio('评审员').checked).toBe(true);
+    expect(leaderRadio('编码助手').checked).toBe(false);
+    expect(screen.getByText('队长')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: '预填攻坚组' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(createTeam).toHaveBeenCalledWith('ws-1', {
+      name: '预填攻坚组',
+      iconEmoji: '👥',
+      memberInstanceIds: ['inst-1', 'inst-2'],
+      leaderInstanceId: 'inst-2',
+    });
+  });
+
+  it('initialLeaderId 不在 initialMemberIds 内时自动回落首个有效成员，且过滤空串', async () => {
+    const onClose = vi.fn();
+    render(
+      <TeamDialog
+        initialMemberIds={['', '  ', 'inst-2', 'inst-3']}
+        initialLeaderId="inst-1"
+        onClose={onClose}
+      />,
+    );
+
+    const group = memberGroup();
+    expect((within(group).getByLabelText('编码助手') as HTMLInputElement).checked).toBe(false);
+    expect((within(group).getByLabelText('评审员') as HTMLInputElement).checked).toBe(true);
+    expect((within(group).getByLabelText('测试员') as HTMLInputElement).checked).toBe(true);
+    expect(leaderRadio('评审员').checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: '回落队长组' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(createTeam).toHaveBeenCalledWith('ws-1', {
+      name: '回落队长组',
+      iconEmoji: '👥',
+      memberInstanceIds: ['inst-2', 'inst-3'],
+      leaderInstanceId: 'inst-2',
+    });
+  });
+
+  it('initialMemberIds 为空或全为空串时，忽略 initialLeaderId 且不选中任何成员', () => {
+    render(
+      <TeamDialog
+        initialMemberIds={['', '  ']}
+        initialLeaderId="inst-1"
+        onClose={() => {}}
+      />,
+    );
+
+    const group = memberGroup();
+    expect((within(group).getByLabelText('编码助手') as HTMLInputElement).checked).toBe(false);
+    expect((within(group).getByLabelText('评审员') as HTMLInputElement).checked).toBe(false);
+    expect((within(group).getByLabelText('测试员') as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByText('队长')).not.toBeInTheDocument();
+  });
+
+  it('编辑态传入 editing 时忽略 initialMemberIds 与 initialLeaderId', () => {
+    render(
+      <TeamDialog
+        editing={EXISTING_TEAM}
+        initialMemberIds={['inst-2', 'inst-3']}
+        initialLeaderId="inst-3"
+        onClose={() => {}}
+      />,
+    );
+
+    const group = memberGroup();
+    expect((within(group).getByLabelText('编码助手') as HTMLInputElement).checked).toBe(true);
+    expect((within(group).getByLabelText('评审员') as HTMLInputElement).checked).toBe(true);
+    expect((within(group).getByLabelText('测试员') as HTMLInputElement).checked).toBe(false);
+    expect(leaderRadio('编码助手').checked).toBe(true);
+    expect(leaderRadio('测试员').checked).toBe(false);
+  });
+});
