@@ -19,10 +19,11 @@
 // 禁用；编辑 / 移出照常，卡片本体不加降级样式。在线与否一律经 lib/member-status 判——被挂起的
 // 成员仍保留 lastRunning = true（在线意图），裸读会把它显示成「运行中」。
 import { useEffect, useMemo, useState } from 'react';
-import { Ban, Bot, Pause, Play, Star } from 'lucide-react';
+import { Ban, Bot, MessageSquare, Pause, Play, Star } from 'lucide-react';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useSessionStore } from '../../stores/session.store';
+import { useUiStore } from '../../stores/ui.store';
 import { UNAVAILABLE_LABEL, memberStatus } from '../../lib/member-status';
 import { MemberEditDialog } from './MemberEditDialog';
 import { AgentConfigDialog } from './AgentConfigDialog';
@@ -36,6 +37,8 @@ import type { AgentDefinition, WorkspaceAgentMember } from '../../ipc/types';
 export function MembersPanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
   const setDefaultAgent = useWorkspaceStore((s) => s.setDefaultAgent);
+  const createCollabSession = useSessionStore((s) => s.createCollabSession);
+  const setActiveView = useUiStore((s) => s.setActiveView);
   const { members, definitions, loadMembers, startMember, stopMember, removeMember } =
     useAgentStore();
 
@@ -49,6 +52,20 @@ export function MembersPanel() {
   }, [workspace, loadMembers]);
 
   const defMap = useMemo(() => new Map(definitions.map((d) => [d.id, d])), [definitions]);
+
+  const handleStartSession = async (member: WorkspaceAgentMember): Promise<void> => {
+    if (!workspace) return;
+    const ok = await createCollabSession(workspace.id, undefined, {
+      type: 'agent',
+      instanceId: member.instanceId,
+    });
+    if (ok) {
+      setActiveView('im');
+    } else {
+      const err = useSessionStore.getState().error;
+      if (err) alert(err);
+    }
+  };
 
   const handleStart = (member: WorkspaceAgentMember): void => {
     if (!workspace) return;
@@ -100,6 +117,7 @@ export function MembersPanel() {
               def={defMap.get(m.agentDefinitionId)}
               workspace={workspace}
               setDefaultAgent={setDefaultAgent}
+              onStartSession={handleStartSession}
               onEdit={setEditingMember}
               onStart={handleStart}
               onStop={handleStop}
@@ -141,6 +159,7 @@ interface CardProps {
   def?: AgentDefinition;
   workspace: { id: string; defaultAgentInstanceId: string | null } | null;
   setDefaultAgent: (workspaceId: string, instanceId: string | null) => Promise<void>;
+  onStartSession: (member: WorkspaceAgentMember) => Promise<void>;
   onStart: (member: WorkspaceAgentMember) => void;
   onStop: (member: WorkspaceAgentMember) => void;
   onEdit: (member: WorkspaceAgentMember) => void;
@@ -159,6 +178,7 @@ function MemberCard({
   def,
   workspace,
   setDefaultAgent,
+  onStartSession,
   onStart,
   onStop,
   onEdit,
@@ -220,7 +240,18 @@ function MemberCard({
         {def?.modelName && (
           <span className="truncate text-[11px] text-tertiary">{def.modelName}</span>
         )}
-        <div className="ml-auto flex gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="ml-auto flex items-center gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
+          {/* 就近发起会话（spec 2026-12-14 §3.4）：仅可用成员渲染，不可用成员不出现 */}
+          {!isUnavailable && workspace && (
+            <button
+              type="button"
+              onClick={() => void onStartSession(member)}
+              className="inline-flex items-center gap-1 rounded bg-surface-active px-1.5 py-0.5 text-xs font-medium text-accent-600 transition-opacity hover:opacity-90 dark:text-accent-300"
+            >
+              <MessageSquare size={11} strokeWidth={1.75} className="shrink-0" aria-hidden />
+              发起会话
+            </button>
+          )}
           {/* 不可用成员被挂起：不渲染启动 / 停止（DOM 里没有，不是禁用） */}
           {isUnavailable ? null : isRunning ? (
             <button type="button" onClick={() => onStop(member)} className={CARD_OP_BTN}>

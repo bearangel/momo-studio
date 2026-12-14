@@ -22,6 +22,7 @@ export function MainLayout() {
   const loadSessions = useSessionStore((s) => s.loadSessions);
   const loadMembers = useAgentStore((s) => s.loadMembers);
   const loadDefinitions = useAgentStore((s) => s.loadDefinitions);
+  const loadTeams = useAgentStore((s) => s.loadTeams);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const sessionLauncher = useUiStore((s) => s.sessionLauncher);
   const closeSessionLauncher = useUiStore((s) => s.closeSessionLauncher);
@@ -42,12 +43,15 @@ export function MainLayout() {
   // loadDefinitions 带 activeWorkspaceId（插件总闸，2026-12-05 设计 R6）：清单仍是全量定义，
   // 工作空间只决定每条定义的 unavailableReason 标注——选择类界面（候选列表）据它剔除
   // 所属插件在本工作空间停用的智能体；不带工作空间时主进程不附这个键。
+  // loadTeams 同载（2026-12-14 Task 7）：保证冷启动直接在会话列表右键克隆团队会话时团队清单已就绪，
+  // 且切换工作空间时同步刷新团队列表，不残留上一工作空间数据。
   useEffect(() => {
     if (activeWorkspaceId) {
       void loadMembers(activeWorkspaceId);
       void loadDefinitions(activeWorkspaceId);
+      void loadTeams(activeWorkspaceId);
     }
-  }, [activeWorkspaceId, loadMembers, loadDefinitions]);
+  }, [activeWorkspaceId, loadMembers, loadDefinitions, loadTeams]);
 
   // 主进程在 agent 运行态变化（自动恢复完成/启停）时通知，重新加载 assignments，
   // 让 assignment.lastRunning 反映最新状态

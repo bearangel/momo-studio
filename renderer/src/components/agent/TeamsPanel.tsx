@@ -9,9 +9,10 @@
 // 2026-12-07 跟进（画法甲）：标记并进成员 chip——不可用成员的 chip 整块换成 warning 档、名字后接
 // 「· 插件已停用」；可用成员 / 队长的 chip 样式不变；名字单行截断（title 给全名）。
 import { useEffect, useState } from 'react';
+import { Crown, MessageSquare, Users } from 'lucide-react';
 import { useUiStore } from '../../stores/ui.store';
-import { Crown, Users } from 'lucide-react';
 import { useAgentStore } from '../../stores/agent.store';
+import { useSessionStore } from '../../stores/session.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
@@ -23,6 +24,8 @@ import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/typ
 
 export function TeamsPanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
+  const createCollabSession = useSessionStore((s) => s.createCollabSession);
+  const setActiveView = useUiStore((s) => s.setActiveView);
   const { teams, loadTeams, deleteTeam, listTeamCapabilities } = useAgentStore();
   const [createOpen, setCreateOpen] = useState(false);
   const [editingTeam, setEditingTeam] = useState<Team | null>(null);
@@ -53,6 +56,20 @@ export function TeamsPanel() {
 
   // v2.2：agentName 由后端 JOIN definitions 产出（loadMembersByTeam 数据面），不依赖 defMap
   const memberLabel = (member: WorkspaceAgentMember): string => member.agentName;
+
+  const handleStartSession = async (team: Team): Promise<void> => {
+    if (!workspace) return;
+    const ok = await createCollabSession(workspace.id, undefined, {
+      type: 'team',
+      teamId: team.id,
+    });
+    if (ok) {
+      setActiveView('im');
+    } else {
+      const err = useSessionStore.getState().error;
+      if (err) alert(err);
+    }
+  };
 
   const handleDelete = async (team: Team): Promise<void> => {
     // 解散后果如实呈现（评审 I-4，2026-12-01 设计 §6.3）：从该团队建立的会话
@@ -97,6 +114,8 @@ export function TeamsPanel() {
             if (resolvedSkills > 0) capParts.push(`+${resolvedSkills} 技能`);
             if (resolvedMcps > 0) capParts.push(`+${resolvedMcps} MCP`);
           }
+          const leader = team.members.find((m) => m.instanceId === team.leaderInstanceId);
+          const leaderUnavailable = leader !== undefined && memberStatus(leader) === 'unavailable';
           return (
             <div
               key={team.id}
@@ -106,7 +125,28 @@ export function TeamsPanel() {
               <div className="flex items-center gap-2">
                 <span className="text-lg">{team.iconEmoji}</span>
                 <span className="font-medium truncate">{team.name}</span>
-                <div className="ml-auto flex gap-1">
+                <div className="ml-auto flex items-center gap-1.5 shrink-0">
+                  {workspace && (
+                    <button
+                      type="button"
+                      disabled={leaderUnavailable}
+                      title={
+                        leaderUnavailable
+                          ? '团队队长所属插件在本工作空间已停用，无法发起会话'
+                          : undefined
+                      }
+                      onClick={() => void handleStartSession(team)}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium transition-colors',
+                        leaderUnavailable
+                          ? 'cursor-not-allowed bg-surface-2 text-disabled opacity-60'
+                          : 'bg-surface-active text-accent-600 hover:opacity-90 dark:text-accent-300',
+                      )}
+                    >
+                      <MessageSquare size={11} strokeWidth={1.75} className="shrink-0" aria-hidden />
+                      发起会话
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setEditingTeam(team)}
@@ -182,19 +222,7 @@ export function TeamsPanel() {
         )}
       </div>
 
-      {createOpen && (
-        <TeamDialog
-          onClose={() => setCreateOpen(false)}
-          onCreated={(teamId) => {
-            // D9（验收报告）：协作会话草稿在途 → 建团成功回 im 并请求自动重开预选
-            const ui = useUiStore.getState();
-            if (ui.pendingCollabDraft) {
-              ui.setPendingCollabDraft({ ...ui.pendingCollabDraft, reopenWithTeamId: teamId });
-              ui.setActiveView('im');
-            }
-          }}
-        />
-      )}
+      {createOpen && <TeamDialog onClose={() => setCreateOpen(false)} />}
       {editingTeam && <TeamDialog editing={editingTeam} onClose={() => setEditingTeam(null)} />}
     </div>
   );

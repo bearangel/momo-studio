@@ -10,7 +10,7 @@ import { render, screen, fireEvent, within } from '@testing-library/react';
 import { SessionContextMenu, GroupContextMenu, BatchSessionContextMenu } from './SessionContextMenu';
 
 describe('SessionContextMenu —— 会话行右键菜单', () => {
-  it('未置顶会话渲染四条目：置顶 / 移入分组… / 重命名 / 解散会话', () => {
+  it('未置顶会话渲染四条目：置顶 / 移入分组… / 重命名 / 解散会话（不传 onClone 时不显示克隆项）', () => {
     render(
       <SessionContextMenu x={10} y={10} pinned={false} onTogglePin={vi.fn()} onMove={vi.fn()} onRename={vi.fn()} onDissolve={vi.fn()} onClose={vi.fn()} />,
     );
@@ -18,7 +18,37 @@ describe('SessionContextMenu —— 会话行右键菜单', () => {
     expect(within(menu).getByText('置顶')).toBeInTheDocument();
     expect(within(menu).getByText('移入分组…')).toBeInTheDocument();
     expect(within(menu).getByText('重命名')).toBeInTheDocument();
+    expect(within(menu).queryByText('用相同成员新开会话')).not.toBeInTheDocument();
     expect(within(menu).getByText('解散会话')).toBeInTheDocument();
+  });
+
+  it('传入 onClone 时在「重命名」后、分隔线前渲染「用相同成员新开会话」，点击触发 onClone 与 onClose', () => {
+    const onClone = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <SessionContextMenu
+        x={10}
+        y={10}
+        pinned={false}
+        onTogglePin={vi.fn()}
+        onMove={vi.fn()}
+        onRename={vi.fn()}
+        onClone={onClone}
+        onDissolve={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    const menu = screen.getByTestId('session-context-menu');
+    const items = Array.from(menu.children);
+    // 顺序：置顶(0) / 移入分组…(1) / 重命名(2) / 用相同成员新开会话(3) / 分隔线(4) / 解散会话(5)
+    expect(items[2]?.textContent).toBe('重命名');
+    expect(items[3]?.textContent).toBe('用相同成员新开会话');
+    expect(items[4]).toHaveClass('border-t');
+    expect(items[5]?.textContent).toBe('解散会话');
+
+    fireEvent.click(within(menu).getByText('用相同成员新开会话'));
+    expect(onClone).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('已置顶会话首条目切「取消置顶」', () => {
@@ -70,14 +100,21 @@ describe('GroupContextMenu —— 组头右键菜单', () => {
     return { onQuickCreate, onCollabCreate, onPalette, onDelete };
   }
 
-  it('渲染五条目：新建快速会话 / 新建协作会话 ‖ 设置组色 / 重命名分组 ‖ 删除分组（danger）', () => {
+  it('渲染五条目：新建快速会话 / 新建会话… ‖ 设置组色 / 重命名分组 ‖ 删除分组（danger）', () => {
     setup();
     const menu = screen.getByTestId('group-context-menu');
     expect(within(menu).getByText('新建快速会话')).toBeInTheDocument();
-    expect(within(menu).getByText('新建协作会话')).toBeInTheDocument();
+    expect(within(menu).getByText('新建会话…')).toBeInTheDocument();
+    expect(within(menu).queryByText('新建协作会话')).not.toBeInTheDocument();
     expect(within(menu).getByText('设置组色')).toBeInTheDocument();
     expect(within(menu).getByText('重命名分组')).toBeInTheDocument();
     expect(within(menu).getByText('删除分组')).toHaveClass('text-status-error');
+  });
+
+  it('点「新建会话…」→ onCollabCreate', () => {
+    const { onCollabCreate } = setup();
+    fireEvent.click(screen.getByText('新建会话…'));
+    expect(onCollabCreate).toHaveBeenCalledTimes(1);
   });
 
   it('点「设置组色」→ onPalette', () => {

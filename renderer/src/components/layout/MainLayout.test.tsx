@@ -449,6 +449,28 @@ describe('MainLayout — loadMembers 冷启动（邀请列表回归锁）', () =
     await new Promise((r) => setTimeout(r, 0));
     expect(mockApi.agent.list).not.toHaveBeenCalled();
   });
+
+  it('冷启动同步 loadTeams(activeWorkspaceId)，切工作空间重拉、无工作空间不拉（保障冷启动右键克隆团队会话）', async () => {
+    mockApi.team.list.mockClear();
+    useWorkspaceStore.setState({
+      workspaces: [STUB_WORKSPACE, STUB_WORKSPACE_2],
+      activeWorkspaceId: STUB_WORKSPACE.id,
+    });
+    const { unmount } = render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).toHaveBeenCalledWith(STUB_WORKSPACE.id);
+
+    useWorkspaceStore.setState({ activeWorkspaceId: STUB_WORKSPACE_2.id });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).toHaveBeenLastCalledWith(STUB_WORKSPACE_2.id);
+    unmount();
+
+    mockApi.team.list.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: null });
+    render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).not.toHaveBeenCalled();
+  });
 });
 
 describe('MainLayout — 全局快捷键 ⌘/Ctrl+N 与统一发起器挂载（Task 5）', () => {

@@ -107,7 +107,7 @@ function MenuShell({
   );
 }
 
-/** 会话行右键菜单：置顶切换 / 移入分组 / 重命名 ‖ 解散会话（danger） */
+/** 会话行右键菜单：置顶切换 / 移入分组 / 重命名 / 用相同成员新开会话（可选）‖ 解散会话（danger） */
 export function SessionContextMenu({
   x,
   y,
@@ -115,6 +115,7 @@ export function SessionContextMenu({
   onTogglePin,
   onMove,
   onRename,
+  onClone,
   onDissolve,
   onClose,
 }: {
@@ -125,6 +126,8 @@ export function SessionContextMenu({
   onTogglePin: () => void;
   onMove: () => void;
   onRename: () => void;
+  /** 用相同成员新开会话（仅普通 chat 会话传入；task_execution 不渲染） */
+  onClone?: () => void;
   onDissolve: () => void;
   onClose: () => void;
 }): JSX.Element {
@@ -133,13 +136,14 @@ export function SessionContextMenu({
       <MenuButton label={pinned ? '取消置顶' : '置顶'} onAction={onTogglePin} onClose={onClose} />
       <MenuButton label="移入分组…" onAction={onMove} onClose={onClose} />
       <MenuButton label="重命名" onAction={onRename} onClose={onClose} />
+      {onClone && <MenuButton label="用相同成员新开会话" onAction={onClone} onClose={onClose} />}
       <MenuSeparator />
       <MenuButton label="解散会话" onAction={onDissolve} onClose={onClose} danger />
     </MenuShell>
   );
 }
 
-/** 组头右键菜单：新建快速/协作会话（建后归组）‖ 设置组色 / 重命名分组 ‖ 删除分组（danger） */
+/** 组头右键菜单：新建快速会话 / 新建会话…（建后归组）‖ 设置组色 / 重命名分组 ‖ 删除分组（danger） */
 export function GroupContextMenu({
   x,
   y,
@@ -162,7 +166,7 @@ export function GroupContextMenu({
   return (
     <MenuShell x={x} y={y} testId="group-context-menu" onClose={onClose}>
       <MenuButton label="新建快速会话" onAction={onQuickCreate} onClose={onClose} />
-      <MenuButton label="新建协作会话" onAction={onCollabCreate} onClose={onClose} />
+      <MenuButton label="新建会话…" onAction={onCollabCreate} onClose={onClose} />
       <MenuSeparator />
       <MenuButton label="设置组色" onAction={onPalette} onClose={onClose} />
       <MenuButton label="重命名分组" onAction={onRename} onClose={onClose} />

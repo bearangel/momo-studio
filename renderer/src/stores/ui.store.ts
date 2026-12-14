@@ -74,20 +74,9 @@ interface PersistedSidebarState {
   sidebarCollapsed: Record<SidebarViewKey, boolean>;
 }
 
-/** D9（验收报告 2026-10-31）：协作会话创建的跨页草稿——「去创建团队」跳页前
- * 保留已填 title；建团成功写 reopenWithTeamId 由会话头消费自动重开预选。
- * TODO(Task 7): 统一发起器原地挂载 TeamDialog 全面替换调用方后移除此跨页草稿字段。 */
-export interface PendingCollabDraft {
-  title?: string;
-  reopenWithTeamId?: string;
-}
-
 interface UiState {
   activeView: ViewKey;
   setActiveView: (view: ViewKey) => void;
-  /** TODO(Task 7): 所有旧调用方迁移完毕后移除 */
-  pendingCollabDraft: PendingCollabDraft | null;
-  setPendingCollabDraft: (draft: PendingCollabDraft | null) => void;
   /** 各视图独立收起状态（v2.2 优化：三视图互不影响，随 ui.sidebar.v1 持久化） */
   sidebarCollapsed: Record<SidebarViewKey, boolean>;
   toggleSidebar: (view: SidebarViewKey) => void;
@@ -221,8 +210,6 @@ const initialLauncherHeight = loadPersistedLauncherHeight();
 export const useUiStore = create<UiState>((set) => ({
   activeView: 'im',
   setActiveView: (view) => set({ activeView: view }),
-  pendingCollabDraft: null,
-  setPendingCollabDraft: (draft) => set({ pendingCollabDraft: draft }),
   sidebarCollapsed: initial.sidebarCollapsed,
   toggleSidebar: (view) =>
     set((s) => {
