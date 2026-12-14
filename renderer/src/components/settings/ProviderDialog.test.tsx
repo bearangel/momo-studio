@@ -7,9 +7,10 @@
 // v31 适配：对话框改两段式（打开先预设选择），旧「打开即表单」用例补一步
 // 点击「自定义供应商」进手填路径后保持原断言；mock 补 list/listPresets（打开即拉取）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { ProviderDialog } from './ProviderDialog';
 import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
+import { STREAM_IDLE_TIMEOUT_ERROR_TEXT, STREAM_IDLE_TIMEOUT_PLACEHOLDER } from '../../lib/provider-timeout';
 import type { ProviderPreset } from '../../ipc/types';
 
 const create = vi.fn();
@@ -287,6 +288,211 @@ describe('ProviderDialog 并发上限', () => {
       enterCustomPath();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+});
+
+// 流空闲超时（秒）（migration 096，模型供应商流空闲超时可配置 spec §6.3）：
+// 留空 / 纯空白送 null（键始终带，绝不是 0）；有值送 Number(trimmed)；
+// 校验错误内联显示在对应字段下方、不关闭弹窗且保留用户输入，与并发上限报错互不串位。
+describe('ProviderDialog 流空闲超时（秒）', () => {
+  beforeEach(() => {
+    create.mockReset().mockResolvedValue({ id: 'new-p', platform: 'openai' });
+    testConnection.mockReset();
+    probeModels.mockReset();
+  });
+
+  /** 夹具：进自定义路径 + 填名称 / Base URL / API Key 三个必填项 */
+  function fillRequiredFields(): void {
+    enterCustomPath();
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'GLM' } });
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://api.example.com/v1' } });
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-x' } });
+  }
+
+  /** 返回某字段所属外层字段块（包含 Input、说明与该字段专属 role="alert"） */
+  function fieldContainerOf(label: string): HTMLElement {
+    const input = screen.getByLabelText(label);
+    // Input 组件自身外包一层 div.flex.flex-col.gap-1，其父级即弹窗中的字段块容器
+    const container = input.parentElement?.parentElement;
+    if (!container) throw new Error(`未找到「${label}」字段块容器`);
+    return container;
+  }
+
+  it('预览定值契约：文本框属性、w-28 宽度、说明文案精确匹配，且预设与自定义表单共用', async () => {
+    mockApi.provider.listPresets.mockResolvedValueOnce([
+      {
+        key: 'zhipu', name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        platform: 'openai', thinkingWire: 'toggle-effort', models: [],
+      },
+    ]);
+    renderDialog();
+    // 预设表单验证
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    const presetInput = screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement;
+    expect(presetInput.type).toBe('text');
+    expect(presetInput.getAttribute('inputmode')).toBe('numeric');
+    expect(presetInput.getAttribute('min')).toBeNull();
+    expect(presetInput.getAttribute('max')).toBeNull();
+    expect(presetInput.getAttribute('step')).toBeNull();
+    expect(presetInput.placeholder).toBe(STREAM_IDLE_TIMEOUT_PLACEHOLDER);
+    expect(presetInput.className).toContain('w-28');
+    expect(
+      screen.getByText('模型响应允许的最长静默等待时长（含响应头与流中断）。0 = 对话回合不限制，留空 = 600'),
+    ).toBeInTheDocument();
+    // T2：并发上限保持 w-24 不动
+    expect((screen.getByLabelText('并发上限') as HTMLInputElement).className).toContain('w-24');
+
+    // 预设表单提交同样携带 streamIdleTimeoutSec
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-preset' } });
+    fireEvent.change(presetInput, { target: { value: '1200' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetKey: 'zhipu',
+      streamIdleTimeoutSec: 1200,
+    })));
+  });
+
+  it('自定义表单与预设表单共用同一字段块（返回后再进自定义仍可见）', async () => {
+    mockApi.provider.listPresets.mockResolvedValueOnce([
+      {
+        key: 'zhipu', name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        platform: 'openai', thinkingWire: 'toggle-effort', models: [],
+      },
+    ]);
+    renderDialog();
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    fireEvent.click(screen.getByRole('button', { name: '返回' }));
+    enterCustomPath();
+    const customInput = screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement;
+    expect(customInput.placeholder).toBe('600（默认）');
+    expect(customInput.className).toContain('w-28');
+  });
+
+  it('留空提交 → provider:create 携带 streamIdleTimeoutSec: null', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    const input = create.mock.calls[0]![0] as Record<string, unknown>;
+    expect('streamIdleTimeoutSec' in input).toBe(true);
+    expect(input.streamIdleTimeoutSec).toBeNull();
+  });
+
+  it('输入纯空白「   」提交 → 携带 streamIdleTimeoutSec: null（绝不是 0）', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    const input = create.mock.calls[0]![0] as Record<string, unknown>;
+    expect('streamIdleTimeoutSec' in input).toBe(true);
+    expect(input.streamIdleTimeoutSec).toBeNull();
+  });
+
+  it('输入 0 提交 → 携带 streamIdleTimeoutSec: 0', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ streamIdleTimeoutSec: 0 }));
+  });
+
+  it('输入 1800 提交 → 携带 streamIdleTimeoutSec: 1800', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '1800' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ streamIdleTimeoutSec: 1800 }));
+  });
+
+  it('校验失败：内联显示错误、不关闭弹窗、保留输入、不触发 alert；修改输入或重开弹窗清除错误与草稿', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+    try {
+      const { rerender } = render(<ProviderDialog open onClose={onClose} onSaved={onSaved} />);
+      fillRequiredFields();
+      create.mockRejectedValueOnce(new Error(STREAM_IDLE_TIMEOUT_ERROR_TEXT));
+      fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '10' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      const alertEl = await screen.findByRole('alert');
+      expect(alertEl.textContent).toBe(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+      expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
+      expect(onSaved).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect((screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement).value).toBe('10');
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 修改输入即清除错误
+      fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '600' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // 再次制造内联错误
+      create.mockRejectedValueOnce(new Error(STREAM_IDLE_TIMEOUT_ERROR_TEXT));
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+      // 关掉再重新打开：重置草稿与错误态
+      rerender(<ProviderDialog open={false} onClose={onClose} onSaved={onSaved} />);
+      rerender(<ProviderDialog open onClose={onClose} onSaved={onSaved} />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      enterCustomPath();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect((screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement).value).toBe('');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('双字段隔离：并发上限合法而流空闲超时非法时，仅在流空闲超时字段块下报错且不关窗', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onClose = vi.fn();
+    try {
+      create.mockRejectedValueOnce(new Error(STREAM_IDLE_TIMEOUT_ERROR_TEXT));
+      render(<ProviderDialog open onClose={onClose} onSaved={vi.fn()} />);
+      fillRequiredFields();
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '5' } });
+      fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '10' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      const timeoutBox = fieldContainerOf('流空闲超时（秒）');
+      const concurrencyBox = fieldContainerOf('并发上限');
+      expect(await within(timeoutBox).findByRole('alert')).toHaveTextContent(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+      expect(within(concurrencyBox).queryByRole('alert')).not.toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('双字段隔离：流空闲超时合法而并发上限非法时，仅在并发上限字段块下报错且不关窗', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onClose = vi.fn();
+    try {
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      render(<ProviderDialog open onClose={onClose} onSaved={vi.fn()} />);
+      fillRequiredFields();
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '65' } });
+      fireEvent.change(screen.getByLabelText('流空闲超时（秒）'), { target: { value: '1800' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      const timeoutBox = fieldContainerOf('流空闲超时（秒）');
+      const concurrencyBox = fieldContainerOf('并发上限');
+      expect(await within(concurrencyBox).findByRole('alert')).toHaveTextContent(MAX_CONCURRENCY_ERROR_TEXT);
+      expect(within(timeoutBox).queryByRole('alert')).not.toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(alertSpy).not.toHaveBeenCalled();
     } finally {
       alertSpy.mockRestore();
     }

@@ -11,6 +11,7 @@ import { render, screen, fireEvent, waitFor, within, act } from '@testing-librar
 import { ProviderSettings } from './ProviderSettings';
 import { useProviderStore } from '../../stores/provider.store';
 import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
+import { STREAM_IDLE_TIMEOUT_ERROR_TEXT, STREAM_IDLE_TIMEOUT_PLACEHOLDER } from '../../lib/provider-timeout';
 import type { ModelProvider, ProviderModel } from '../../ipc/types';
 
 const PROVIDERS: ModelProvider[] = [
@@ -425,5 +426,224 @@ describe('ProviderSettings 并发上限', () => {
 
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect('maxConcurrency' in update.mock.calls[0]![0]).toBe(false);
+  });
+});
+
+// 流空闲超时（秒）（migration 096，模型供应商流空闲超时可配置 spec §6.3）：
+// 紧接「并发上限」下方独立容器，失焦 / 回车即存（不属于表单，点「保存」不提交它）；
+// 留空 / 纯空白送 null（按默认 600s，绝不是 0）；值未变不发 IPC；被拒回滚库内原值并内联显示错误。
+describe('ProviderSettings 流空闲超时（秒）', () => {
+  beforeEach(() => {
+    list.mockReset().mockResolvedValue(PROVIDERS);
+    update.mockReset().mockResolvedValue(PROVIDERS[0]);
+    del.mockReset().mockResolvedValue({ ok: true });
+    setDefault.mockReset().mockResolvedValue({ ok: true });
+    listModels.mockReset().mockImplementation(async (id: string) => (id === 'p1' ? P1_MODELS : []));
+    useProviderStore.setState({
+      providers: [], loading: false,
+      ...REAL_STORE_ACTIONS,
+    });
+  });
+
+  /** 夹具：等配置卡挂载（自动选中默认供应商 p1），返回流空闲超时输入框 */
+  async function mountAndGetTimeoutInput(): Promise<HTMLInputElement> {
+    render(<ProviderSettings />);
+    await waitFor(() => expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('P1'));
+    return screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement;
+  }
+
+  /** 夹具：覆盖默认供应商 p1 的 streamIdleTimeoutSec（含 null / undefined / 数值） */
+  function givenStoredTimeout(value: number | null | undefined): void {
+    const first: ModelProvider = value === undefined
+      ? { ...PROVIDERS[0]! }
+      : { ...PROVIDERS[0]!, streamIdleTimeoutSec: value };
+    list.mockResolvedValue([first, ...PROVIDERS.slice(1)]);
+  }
+
+  it('存量供应商 streamIdleTimeoutSec 为 null 时显示占位「600（默认）」、值为空串', async () => {
+    givenStoredTimeout(null);
+    const input = await mountAndGetTimeoutInput();
+    expect(input.value).toBe('');
+    expect(input.placeholder).toBe(STREAM_IDLE_TIMEOUT_PLACEHOLDER);
+  });
+
+  it('存量供应商 streamIdleTimeoutSec 缺省（undefined）时同样显示占位「600（默认）」、值为空串', async () => {
+    givenStoredTimeout(undefined);
+    const input = await mountAndGetTimeoutInput();
+    expect(input.value).toBe('');
+    expect(input.placeholder).toBe('600（默认）');
+  });
+
+  it('已存值为 0 时正确回显「0」，不误判为留空', async () => {
+    givenStoredTimeout(0);
+    const input = await mountAndGetTimeoutInput();
+    expect(input.value).toBe('0');
+  });
+
+  it('预览定值契约：文本框属性、w-28 宽度、说明文案精确匹配，且并发上限保持 w-24', async () => {
+    const input = await mountAndGetTimeoutInput();
+    expect(input.type).toBe('text');
+    expect(input.getAttribute('inputmode')).toBe('numeric');
+    expect(input.getAttribute('min')).toBeNull();
+    expect(input.getAttribute('max')).toBeNull();
+    expect(input.getAttribute('step')).toBeNull();
+    expect(input.className).toContain('w-28');
+    expect(input.className).not.toContain('shrink-0');
+    expect(
+      screen.getByText('模型响应允许的最长静默等待时长（含响应头与流中断）。0 = 对话回合不限制，留空 = 600'),
+    ).toBeInTheDocument();
+    // T2：存量「并发上限」保持 w-24 不动
+    const concurrencyInput = screen.getByLabelText('并发上限') as HTMLInputElement;
+    expect(concurrencyInput.className).toContain('w-24');
+    // T7：两块各自为独立 border-t 容器，流空闲超时紧接并发上限下方
+    const concurrencySection = concurrencyInput.closest('.border-t');
+    const timeoutSection = input.closest('.border-t');
+    expect(concurrencySection).not.toBeNull();
+    expect(timeoutSection).not.toBeNull();
+    expect(concurrencySection?.nextElementSibling).toBe(timeoutSection);
+  });
+
+  it('修改为 1800 后失焦 → provider:update 精确收到 { id: p1, streamIdleTimeoutSec: 1800 }（不携带表单草稿）', async () => {
+    const input = await mountAndGetTimeoutInput();
+    // 修改表单内未保存草稿，验证失焦提交不混入表单字段
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: '未保存的新名字' } });
+    fireEvent.change(input, { target: { value: '1800' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 1800 }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('修改为 0 后失焦 → provider:update 精确收到 { id: p1, streamIdleTimeoutSec: 0 }', async () => {
+    const input = await mountAndGetTimeoutInput();
+    fireEvent.change(input, { target: { value: '0' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 0 }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('纯空白清空 ≠ 0：已有值 1800 时输入纯空白失焦送 streamIdleTimeoutSec: null', async () => {
+    givenStoredTimeout(1800);
+    const input = await mountAndGetTimeoutInput();
+    expect(input.value).toBe('1800');
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: null }));
+    expect(update).toHaveBeenCalledTimes(1);
+    // 成功后归为空串，重新露出默认占位
+    await waitFor(() => expect(input.value).toBe(''));
+  });
+
+  it('前后带空白数字「 900 」失焦 → 送 900', async () => {
+    const input = await mountAndGetTimeoutInput();
+    fireEvent.change(input, { target: { value: ' 900 ' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 900 }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('值未变失焦不发 IPC（原值不变 / 首尾空白后同值 / 存量 null 时输入纯空白）', async () => {
+    givenStoredTimeout(1800);
+    const input = await mountAndGetTimeoutInput();
+    fireEvent.blur(input);
+    fireEvent.change(input, { target: { value: ' 1800 ' } });
+    fireEvent.blur(input);
+    await act(async () => { await Promise.resolve(); });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('存量 null 时输入纯空白失焦不发 IPC', async () => {
+    givenStoredTimeout(null);
+    const input = await mountAndGetTimeoutInput();
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.blur(input);
+    await act(async () => { await Promise.resolve(); });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('Enter 触发失焦不重复提交：改值后按 Enter（即便紧跟 blur）仅发 1 次 provider:update', async () => {
+    let resolveUpdate!: (value: ModelProvider) => void;
+    update.mockImplementationOnce(() => new Promise<ModelProvider>((resolve) => { resolveUpdate = resolve; }));
+    givenStoredTimeout(1800);
+    const input = await mountAndGetTimeoutInput();
+    input.focus();
+    fireEvent.change(input, { target: { value: '900' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    // 模拟极端情况下同步追加一次 blur：并发守卫须拦住，不发第二次
+    fireEvent.blur(input);
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 900 });
+
+    resolveUpdate({ ...PROVIDERS[0]!, streamIdleTimeoutSec: 900 });
+    await act(async () => { await Promise.resolve(); });
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('输入法组字中按 Enter 不触发失焦提交', async () => {
+    givenStoredTimeout(1800);
+    const input = await mountAndGetTimeoutInput();
+    input.focus();
+    fireEvent.change(input, { target: { value: '900' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    await act(async () => { await Promise.resolve(); });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('校验失败：输入框回滚库内原值，内联渲染 role="alert" 且不触发 alert', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    givenStoredTimeout(1800);
+    try {
+      update.mockRejectedValueOnce(new Error(STREAM_IDLE_TIMEOUT_ERROR_TEXT));
+      const input = await mountAndGetTimeoutInput();
+      fireEvent.change(input, { target: { value: '10' } });
+      fireEvent.blur(input);
+
+      const alertEl = await screen.findByRole('alert');
+      expect(alertEl.textContent).toBe(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+      expect(input.value).toBe('1800');
+      expect(alertSpy).not.toHaveBeenCalled();
+      // 错误只渲染在流空闲超时容器内，不串入并发上限容器
+      const timeoutSection = input.closest('.border-t') as HTMLElement;
+      const concurrencySection = screen.getByLabelText('并发上限').closest('.border-t') as HTMLElement;
+      expect(within(timeoutSection).getByRole('alert')).toBe(alertEl);
+      expect(within(concurrencySection).queryByRole('alert')).not.toBeInTheDocument();
+
+      // 再次输入清除内联错误
+      fireEvent.change(input, { target: { value: '900' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('其他保存异常走 alert，输入框回滚原值，不显示内联错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    givenStoredTimeout(1800);
+    try {
+      update.mockRejectedValueOnce(new Error('供应商不存在: p1'));
+      const input = await mountAndGetTimeoutInput();
+      fireEvent.change(input, { target: { value: '900' } });
+      fireEvent.blur(input);
+
+      await waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(alertSpy.mock.calls[0]![0]).toContain('供应商不存在: p1');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(input.value).toBe('1800');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('流空闲超时输入框不在表单里，基础表单点击「保存」不携带 streamIdleTimeoutSec', async () => {
+    const input = await mountAndGetTimeoutInput();
+    expect(input.closest('form')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect('streamIdleTimeoutSec' in update.mock.calls[0]![0]).toBe(false);
   });
 });
