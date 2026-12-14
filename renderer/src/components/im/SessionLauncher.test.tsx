@@ -848,3 +848,126 @@ describe('SessionLauncher — 10. Esc 两级退出与点击外部遮罩关闭', 
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('SessionLauncher — 11. 独立审阅回归锁（焦点 / 轻点手柄 / 异步异常）', () => {
+  it('回归 #1：点击分段页签后焦点交回搜索框，ArrowDown 不错切页签且 Enter 正常发起', async () => {
+    const onClose = vi.fn();
+    render(<SessionLauncher open onClose={onClose} />);
+    const input = screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…');
+    const teamRadio = screen.getByRole('radio', { name: /团队/ });
+
+    // 仿真真实浏览器点击：mousedown/focus 落在分段按钮上，再触发 click
+    teamRadio.focus();
+    expect(teamRadio).toHaveFocus();
+    fireEvent.click(teamRadio);
+
+    // 焦点已归还搜索框，且当前页签为「团队」
+    expect(input).toHaveFocus();
+    expect(teamRadio).toHaveAttribute('aria-checked', 'true');
+
+    // 在当前聚焦元素上按 ArrowDown：不切回「推荐」，列表高亮从 team-1 移到 team-2
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(teamRadio).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('launcher-row-team:team-2')).toHaveAttribute('data-active', 'true');
+
+    // 按 Enter 正常发起 team-2 并关闭
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
+    await waitFor(() =>
+      expect(createCollabSession).toHaveBeenCalledWith('ws-1', undefined, {
+        type: 'team',
+        teamId: 'team-2',
+      }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 #2：点击行尾勾选框/图钉不抢焦，聚焦勾选框时按 Enter 提交多选而非反选', async () => {
+    const onClose = vi.fn();
+    render(<SessionLauncher open onClose={onClose} />);
+    const input = screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…');
+
+    // 点击图钉按钮：mousedown 被 preventDefault 阻止抢焦
+    const pinBtn = screen.getByRole('button', { name: '置顶 架构师' });
+    const pinMouseDown = fireEvent.mouseDown(pinBtn);
+    expect(pinMouseDown).toBe(false);
+
+    fireEvent.click(screen.getByRole('radio', { name: /智能体/ }));
+    const cb1 = screen.getByRole('checkbox', { name: '勾选 通用助手' });
+    const cb2 = screen.getByRole('checkbox', { name: '勾选 架构师' });
+
+    // 勾选框 mousedown 阻止抢焦
+    expect(fireEvent.mouseDown(cb1)).toBe(false);
+    fireEvent.click(cb1);
+    expect(fireEvent.mouseDown(cb2)).toBe(false);
+    fireEvent.click(cb2);
+    expect(input).toHaveFocus();
+
+    // 即使焦点显式落在 role="checkbox" 上，按 Enter 仍应 preventDefault 并提交多选而非反选
+    cb2.focus();
+    const enterNotPrevented = fireEvent.keyDown(cb2, { key: 'Enter' });
+    expect(enterNotPrevented).toBe(false);
+
+    await waitFor(() =>
+      expect(createCollabSession).toHaveBeenCalledWith('ws-1', undefined, {
+        type: 'members',
+        instanceIds: ['inst-1', 'inst-2'],
+        leaderInstanceId: 'inst-1',
+      }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 #2b：焦点在动作按钮（存为团队…）时按 Space 不劫持为行勾选', () => {
+    render(<SessionLauncher open onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: /智能体/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '勾选 通用助手' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '勾选 架构师' }));
+
+    const saveTeamBtn = screen.getByRole('button', { name: '存为团队…' });
+    saveTeamBtn.focus();
+    const spaceNotPrevented = fireEvent.keyDown(saveTeamBtn, { key: ' ' });
+    expect(spaceNotPrevented).toBe(true);
+    // 已选人数仍为 2，未被劫持反选
+    expect(screen.getByText('已选 2 人 · 主 Agent 通用助手')).toBeInTheDocument();
+  });
+
+  it('回归 #3：小视口钳制态下轻点底缘手柄（未拖动松手）不覆写持久化高度', () => {
+    useUiStore.getState().setLauncherHeight(760);
+    setViewport(1280, 620);
+
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    expect(panel.style.maxHeight).toBe('480px');
+
+    // 仅 pointerDown → pointerUp（未移动）
+    fireEvent.pointerDown(resizer, { clientY: 500, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientY: 500, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(760);
+
+    // pointerDown → 同坐标 pointerMove → pointerUp（位移为 0）
+    fireEvent.pointerDown(resizer, { clientY: 500, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 500, pointerId: 2 });
+    fireEvent.pointerUp(window, { clientY: 500, pointerId: 2 });
+    expect(useUiStore.getState().launcherHeight).toBe(760);
+  });
+
+  it('回归 #4：onPickTarget 发生 reject 时捕获异常并展示错误提示，不关闭面板', async () => {
+    const onPickTarget = vi.fn().mockRejectedValue(new Error('网络通道已断开'));
+    const onClose = vi.fn();
+
+    render(
+      <SessionLauncher
+        open
+        mode="switch"
+        currentTargetKey="agent:inst-1"
+        onPickTarget={onPickTarget}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('launcher-row-team:team-1'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络通道已断开');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});

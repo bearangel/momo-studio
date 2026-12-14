@@ -291,11 +291,12 @@ function LauncherRow({
           </span>
         )}
 
-        {/* 置顶图钉按钮（已置顶常显；未置顶悬停/高亮显现，始终可聚焦点击） */}
+        {/* 置顶图钉按钮（已置顶常显；未置顶悬停/高亮显现，阻止鼠标点击抢走搜索框焦点） */}
         <button
           type="button"
           aria-label={item.isPinned ? `取消置顶 ${item.name}` : `置顶 ${item.name}`}
           title={item.isPinned ? '取消常用置顶' : '置顶到常用'}
+          onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => {
             e.stopPropagation();
             onTogglePin(item);
@@ -317,7 +318,7 @@ function LauncherRow({
           />
         </button>
 
-        {/* create 模式智能体行尾勾选框（多选组队入口） */}
+        {/* create 模式智能体行尾勾选框（多选组队入口，阻止鼠标点击抢走搜索框焦点） */}
         {!isSwitch && agentInstanceId !== null && (
           <button
             type="button"
@@ -325,6 +326,7 @@ function LauncherRow({
             aria-checked={isSelected}
             aria-label={`勾选 ${item.name}`}
             title={isSelected ? '取消勾选' : '勾选加入多选协作'}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => {
               e.stopPropagation();
               onToggleSelect(agentInstanceId);
@@ -563,11 +565,12 @@ export function SessionLauncher({
     [visibleRows, effectiveActiveKey],
   );
 
-  // 切换分段
+  // 切换分段（将焦点交回搜索框，确保后续 ArrowDown / Enter 始终作用于列表而非 Segmented）
   const handleTabChange = useCallback((nextTab: LauncherTab): void => {
     setTab(nextTab);
     setQuery('');
     setActiveKey(null);
+    searchInputRef.current?.focus();
   }, []);
 
   // 切换多选成员（维护 leader 不变量）
@@ -633,6 +636,9 @@ export function SessionLauncher({
         } else {
           setError(useSessionStore.getState().error ?? '创建会话失败');
         }
+      } catch (err) {
+        const fallback = isSwitch ? '切换会话对象失败' : '创建会话失败';
+        setError(err instanceof Error && err.message ? err.message : fallback);
       } finally {
         setSubmitting(false);
       }
@@ -736,6 +742,12 @@ export function SessionLauncher({
 
       const targetEl = e.target instanceof Element ? e.target : null;
       const inTitleInput = targetEl === titleInputRef.current;
+      const closestButton = targetEl?.closest('button') ?? null;
+      const closestRole = closestButton?.getAttribute('role');
+      // 仅对动作按钮（存为团队… / 清空 / 自定义标题 / 图钉 / 加入等）保留原生 Space / Enter 激活；
+      // 豁免 role="checkbox" / role="radio" 防止聚焦在勾选框或分段按钮上时按 Enter 误反选或失灵
+      const isActionButton =
+        closestButton !== null && closestRole !== 'checkbox' && closestRole !== 'radio';
 
       if (e.key === 'Tab' && !isSearching && !inTitleInput) {
         e.preventDefault();
@@ -747,7 +759,7 @@ export function SessionLauncher({
       }
 
       if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !inTitleInput) {
-        if (visibleRows.length === 0) return;
+        if (e.defaultPrevented || visibleRows.length === 0) return;
         e.preventDefault();
         const curIdx = visibleRows.findIndex((r) => r.item.key === effectiveActiveKey);
         const delta = e.key === 'ArrowDown' ? 1 : -1;
@@ -762,6 +774,7 @@ export function SessionLauncher({
       }
 
       if (e.key === ' ' && !isSwitch && !inTitleInput) {
+        if (isActionButton) return;
         const inNonEmptySearch = targetEl === searchInputRef.current && query.length > 0;
         if (!inNonEmptySearch && activeEntry?.item.preset.kind === 'agent') {
           e.preventDefault();
@@ -777,9 +790,7 @@ export function SessionLauncher({
           void handleSubmitMultiSelect();
           return;
         }
-        // 焦点在普通按钮上时交给原生按钮点击，不劫持（如 存为团队… / 清空 / 自定义标题 / 图钉 / 加入）
-        const insideButton = Boolean(targetEl?.closest('button'));
-        if (insideButton) return;
+        if (isActionButton) return;
 
         if (isMultiSelect) {
           e.preventDefault();
@@ -834,8 +845,14 @@ export function SessionLauncher({
       return Math.min(maxH, Math.max(LAUNCHER_HEIGHT_MIN, Math.round(h)));
     };
 
+    let moved = false;
+
     const onMove = (ev: PointerEvent): void => {
       if (!dragStartRef.current) return;
+      if (ev.clientY !== dragStartRef.current.y) {
+        moved = true;
+      }
+      if (!moved) return;
       lastYRef.current = ev.clientY;
       setPreviewHeight(clampDrag(dragStartRef.current.height + ev.clientY - dragStartRef.current.y));
     };
@@ -852,7 +869,7 @@ export function SessionLauncher({
       const start = dragStartRef.current;
       dragStartRef.current = null;
       setPreviewHeight(null);
-      if (start) {
+      if (start && moved) {
         setLauncherHeight(clampDrag(start.height + lastYRef.current - start.y));
       }
     };
