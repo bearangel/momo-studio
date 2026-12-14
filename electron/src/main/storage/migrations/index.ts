@@ -68,6 +68,7 @@ import { migration092 } from './092_provider_models_kind';
 import { migration093 } from './093_oauth_client_origin';
 import { migration094 } from './094_team_capabilities';
 import { migration095 } from './095_skill_categories';
+import { migration096 } from './096_model_providers_stream_idle_timeout';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1360,6 +1361,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 095_skill_categories.ts（约定同 032-094）。
     version: migration095.version,
     sql: migration095.sql,
+  },
+  {
+    // 模型供应商流空闲超时可配置（spec 2026-12-14-provider-stream-idle-timeout）：
+    // model_providers + stream_idle_timeout_sec 列（NULL=未设置按默认 600 秒，
+    // 0=不限制，30–3600=自定义秒数）。SQL 住在独立模块
+    // 096_model_providers_stream_idle_timeout.ts（约定同 032-095）。
+    version: migration096.version,
+    sql: migration096.sql,
   },
 ];
 
