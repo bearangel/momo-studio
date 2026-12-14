@@ -1004,6 +1004,45 @@ describe('7. 增量安全与状态一致性回归锁（符号链接祖先 / 双�
     await indexWatch['applyIncrementalMutations'](['parent'], 'watch');
     expect(indexWatch.hasSkippedEncryptedGitignore()).toBe(true);
   });
+
+  it('dispose() 立即清空在途 activeScanPromise，且销毁后触发 degradeWatcher 不写告警也不变更状态', async () => {
+    put('gate/.gitignore', CIPHER_HEAD);
+    put('gate/a.ts', '');
+
+    const scanEntered = createDeferred<void>();
+    const scanRelease = createDeferred<Buffer | null>();
+    const logWarn = vi.fn();
+
+    const index = trackIndex(
+      new WorkspaceFileIndex(tmpDir, {
+        enableWatch: false,
+        ignoreHooks: {
+          logWarn,
+          readEncryptedFallback: async () => {
+            scanEntered.resolve();
+            return scanRelease.promise;
+          },
+        },
+      }),
+    );
+
+    const startPromise = index.start();
+    await scanEntered.promise;
+    expect(index['activeScanPromise']).not.toBeNull();
+
+    // 扫描仍在途时 dispose()：立即清空 activeScanPromise，避免泄漏 Promise 引用
+    index.dispose();
+    expect(index['activeScanPromise']).toBeNull();
+
+    // 销毁后即便有迟到 watcher error 回调触达 degradeWatcher，也不应记 warn 或改 watchDegraded
+    logWarn.mockClear();
+    index['degradeWatcher'](new Error('late watcher error'));
+    expect(logWarn).not.toHaveBeenCalled();
+    expect(index['watchDegraded']).toBe(false);
+
+    scanRelease.resolve(null);
+    await startPromise;
+  });
 });
 
 describe('worker 隔离约束：零 electron 运行期依赖', () => {

@@ -3087,11 +3087,100 @@ describe('MentionInput 文件夹选中与目录钻入（R1 / R4 / 预览定值�
     fireEvent.keyDown(input, { key: 'ArrowRight' });
     expect(input.value).toBe('sr');
 
-    // 光标在末尾（index 2 === length 2）→ 钻入 src/
+    // 光标在末尾但带修饰键（Meta/Ctrl/Alt/Shift）→ 不钻入
+    input.setSelectionRange(2, 2);
+    for (const mods of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { shiftKey: true },
+    ]) {
+      fireEvent.keyDown(input, { key: 'ArrowRight', ...mods });
+      expect(input.value).toBe('sr');
+    }
+
+    // 光标在末尾且无修饰键（index 2 === length 2）→ 钻入 src/
     input.setSelectionRange(2, 2);
     fireEvent.keyDown(input, { key: 'ArrowRight' });
     expect(input.value).toBe('src/');
     expect(screen.getByText('src 内')).toBeInTheDocument();
+  });
+
+  it('手动 @ 钻入含 # 目录「docs/c#」→ 清除 @query 并平滑切入 file 限定浏览器，不触发 # 任务菜单', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, _q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === 'docs/c#') {
+          return Promise.resolve({
+            hits: [{ path: 'docs/c#/guide.md', isDirectory: false }],
+            truncated: false,
+            totalMatched: 1,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: 'docs/c#', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+        });
+      },
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    typeInEditor(el, '请看 @docs');
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 docs/c#' });
+    fireEvent.click(enterBtn);
+
+    expect(visibleText(el)).toBe('请看 ');
+    expect(hasPill(el, 'folder', 'docs/c#')).toBe(false);
+    expect(sessionState.openMentionScope).toHaveBeenCalledWith('file');
+    expect(sessionState.mentionScope).toBe('file');
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    expect(input.value).toBe('docs/c#/');
+    expect(screen.getByText('docs/c# 内')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        dirPrefix: 'docs/c#',
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+
+    fireEvent.click(await screen.findByText('docs/c#/guide.md'));
+    expect(hasPill(el, 'file', 'docs/c#/guide.md')).toBe(true);
+    expect(visibleText(el)).toContain('请看');
+  });
+
+  it('按钮「文件」模式钻入空目录：显示「该目录下暂无文件 / 退格可返回全部文件」而非工作空间空态', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, _q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === 'empty-dir') {
+          return Promise.resolve({
+            hits: [],
+            truncated: false,
+            totalMatched: 0,
+            indexing: false,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: 'empty-dir', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+          indexing: false,
+        });
+      },
+    );
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 empty-dir' });
+    fireEvent.click(enterBtn);
+
+    expect(await screen.findByText('该目录下暂无文件')).toBeInTheDocument();
+    expect(screen.getByText('退格可返回全部文件')).toBeInTheDocument();
+    expect(screen.queryByText('工作空间暂无文件')).toBeNull();
   });
 
   it('手动 @ 钻入含空格目录「需求文档/ERP 二期」→ 清除 @query 并平滑切入 file 限定浏览器，不关菜单（R1）', async () => {
@@ -3242,7 +3331,133 @@ describe('MentionInput 文件索引态与跨空间守卫（Review Focus #3）', 
     await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
     expect(await screen.findByText('backend/erp-order/OrderService.java')).toBeInTheDocument();
     expect(screen.queryByText('正在建立文件索引…')).toBeNull();
-    expect(unsub).toHaveBeenCalled();
+
+    // 索引已收敛（inFlight=false && indexing=false）：再次收到 indexReady 不得重复触发重查
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+
+    // 关闭菜单时清理急切订阅
+    const scopeInput = screen.getByTestId('scope-search');
+    fireEvent.keyDown(scopeInput, { key: 'Escape' });
+    await waitFor(() => expect(unsub).toHaveBeenCalled());
+  });
+
+  it('冷启动竞态回归锁：searchNames 仍在落定（React 尚未 commit indexing=true）时收到 file:indexReady 仍自动补刷', async () => {
+    let indexReadyCb: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      indexReadyCb = cb;
+      return () => {
+        indexReadyCb = null;
+      };
+    });
+
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched: number;
+      indexing: boolean;
+    }) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'backend/erp-order/OrderService.java', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    // 文件组开启即急切订阅，尚未等到第一次响应 commit indexing=true
+    expect(indexReadyCb).not.toBeNull();
+
+    // 在首个 indexing=true 响应微任务刚落定、React 尚未 commit 前（以及在途态）触发 file:indexReady
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('backend/erp-order/OrderService.java')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
+  it('冷启动在途竞态：首个 searchNames 尚未 resolve 时收到 file:indexReady 立即重查并丢弃迟到的旧响应', async () => {
+    let indexReadyCb: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      indexReadyCb = cb;
+      return () => {
+        indexReadyCb = null;
+      };
+    });
+
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched: number;
+      indexing: boolean;
+    }) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'backend/erp-order/ReadyFile.java', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    expect(indexReadyCb).not.toBeNull();
+
+    // 首个 Promise 仍处于 pending，尚未 resolve → inFlightRef 命中立即补刷
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('backend/erp-order/ReadyFile.java')).toBeInTheDocument();
+
+    // 迟到的旧响应 resolve（indexing=true）→ 必须被 seq 丢弃，不覆写新结果也不回退为索引中
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('backend/erp-order/ReadyFile.java')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
   });
 
   it('文件限定：indexing=true 且 hits 为空时仅显示「正在建立文件索引…」（无 border-t），不误报「工作空间暂无文件」', async () => {

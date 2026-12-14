@@ -46,6 +46,9 @@ interface FileState {
 // 按 workspace 隔离的展开态持久化 key
 const expandedKey = (workspaceId: string): string => `fileTree.expanded.${workspaceId}`;
 
+// revealDir 并发与跨工作空间异步竞态守卫（单调递增序号）
+let revealSeq = 0;
+
 // 将展开态写入当前 workspace 的专属 key；无 workspace 或写入失败时静默
 const persistExpanded = (workspaceId: string | null, expanded: Set<string>): void => {
   if (!workspaceId) return;
@@ -204,8 +207,17 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (normPath === '') {
       throw new Error('无效目录路径');
     }
+    const seq = ++revealSeq;
+    const startWs = get().workspaceId;
+    const isStale = (): boolean => {
+      if (seq !== revealSeq) return true;
+      const curWs = get().workspaceId;
+      return curWs !== startWs && curWs !== workspaceId;
+    };
+
     // 校验目标目录存在（失败直接 reject，不拉祖先、不修改展开/选中状态）
     const targetEntries = await ipc.file.list(workspaceId, normPath);
+    if (isStale()) return;
 
     // 收集需要展开的祖先目录（'.' 与逐级父目录）
     const ancestors: string[] = [];
@@ -229,6 +241,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         async (anc) => [anc, await ipc.file.list(workspaceId, anc)] as const,
       ),
     );
+    if (isStale()) return;
 
     // 若尚未绑定到该 workspace，先初始化以载入该空间持久化展开态；
     // 这样随后切换到 files 视图时 FileTree 调 initWorkspace(workspaceId) 会命中早返回，

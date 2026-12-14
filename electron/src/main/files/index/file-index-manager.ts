@@ -304,11 +304,16 @@ export class FileIndexManager {
     const channelSeq = (this.latestChannelSeq.get(channelKey) ?? 0) + 1;
     this.latestChannelSeq.set(channelKey, channelSeq);
 
-    // 立即覆盖同一 (workspaceId, channel) 的前序排队或已发送请求
+    // 立即覆盖同一 (workspaceId, channel) 的前序排队、已发送或瞬态降级在途请求
     const prevCancel = this.activeChannelCancels.get(channelKey);
     if (prevCancel !== undefined) {
       this.activeChannelCancels.delete(channelKey);
       prevCancel();
+    }
+    const prevFallback = this.fallbackAborts.get(channelKey);
+    if (prevFallback !== undefined) {
+      this.fallbackAborts.delete(channelKey);
+      prevFallback.abort();
     }
 
     // 将工作空间纳入 LRU 管理（若调用方直接搜索未先调 activateWorkspace，仍保证 file-io 归属与 LRU 一致）

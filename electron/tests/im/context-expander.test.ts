@@ -17,6 +17,10 @@ import {
   MAX_TOTAL_INLINE_BYTES,
   setExpanderDeps,
 } from '../../src/main/im/context-expander';
+import { __closeFileIoForTest, getFileIoService } from '../../src/main/files/file-io/index';
+import { resolveFileIoSettings } from '../../src/main/files/file-io/file-io-settings';
+import type { ContentIo } from '../../src/main/files/file-io/types';
+import { setDefaultContentIo } from '../../src/main/files/workspace-fs';
 import type { MessageContext } from '../../../renderer/src/ipc/types';
 
 let tmpRoot: string;
@@ -810,6 +814,89 @@ describe('expandMessageContext folders（文件夹引用）', () => {
     expect(fastSpy).toHaveBeenNthCalledWith(1, 'ws-folder', 'backend/erp-order', MAX_FOLDER_MANIFEST_ENTRIES);
     expect(fastSpy).toHaveBeenNthCalledWith(2, 'ws-folder', 'empty-dir', MAX_FOLDER_MANIFEST_ENTRIES);
     expect(fastSpy).toHaveBeenNthCalledWith(3, 'ws-folder', 'loop-dir', MAX_FOLDER_MANIFEST_ENTRIES);
+  });
+
+  it('proxy 模式下兜底 BFS 经 wsFs.readFile 解密密文 .gitignore 并生效；解密失败保持永不抛错', async () => {
+    const cipherHead = Buffer.from(
+      '62142365DA00260100000001452D536166654E65740000004C4F434B',
+      'hex',
+    );
+    const encDir = path.join(folderRoot, 'ws', 'enc-proxy-dir');
+    fs.mkdirSync(encDir, { recursive: true });
+    fs.writeFileSync(path.join(encDir, '.gitignore'), cipherHead);
+    fs.writeFileSync(path.join(encDir, 'secret.enc'), 'cipher-body');
+    fs.writeFileSync(path.join(encDir, 'visible.ts'), 'export const visible = 1;');
+
+    try {
+      useFolderWs();
+
+      // 1. direct 模式：未接线 readEncryptedFallback，密文 .gitignore 被跳过，两文件均出现
+      __closeFileIoForTest();
+      const directOut = await expandMessageContext('ws-folder', {
+        ...baseCtx,
+        folders: [{ path: 'enc-proxy-dir' }],
+      });
+      expect(directOut.folders![0]).toEqual({
+        path: 'enc-proxy-dir',
+        entries: ['secret.enc', 'visible.ts'],
+        totalFiles: 2,
+        totalDirs: 0,
+        truncated: false,
+        missing: false,
+      });
+
+      // 2. proxy 模式：经 wsFs.readFile（ContentIo）解密密文 .gitignore，*.enc 规则生效
+      const readFileSpy = vi.fn(async (_absPath: string) => Buffer.from('*.enc\n', 'utf-8'));
+      const fakeProxyIo: ContentIo = {
+        readFile: readFileSpy,
+        readFiles: async (ps) => Promise.all(ps.map((p) => readFileSpy(p))),
+        writeFile: async () => undefined,
+      };
+      getFileIoService().applySettings(resolveFileIoSettings({ mode: 'proxy' }));
+      setDefaultContentIo(fakeProxyIo);
+
+      const proxyOut = await expandMessageContext('ws-folder', {
+        ...baseCtx,
+        folders: [{ path: 'enc-proxy-dir' }],
+      });
+      expect(readFileSpy).toHaveBeenCalledTimes(1);
+      expect(proxyOut.folders![0]).toEqual({
+        path: 'enc-proxy-dir',
+        entries: ['visible.ts'],
+        totalFiles: 1,
+        totalDirs: 0,
+        truncated: false,
+        missing: false,
+      });
+
+      // 3. proxy 解密异常：安全跳过密文 .gitignore 且 expandMessageContext 永不抛错
+      const failingIo: ContentIo = {
+        readFile: async () => {
+          throw new Error('proxy worker timeout');
+        },
+        readFiles: async () => {
+          throw new Error('proxy worker timeout');
+        },
+        writeFile: async () => undefined,
+      };
+      setDefaultContentIo(failingIo);
+
+      const degradedOut = await expandMessageContext('ws-folder', {
+        ...baseCtx,
+        folders: [{ path: 'enc-proxy-dir' }],
+      });
+      expect(degradedOut.folders![0]).toEqual({
+        path: 'enc-proxy-dir',
+        entries: ['secret.enc', 'visible.ts'],
+        totalFiles: 2,
+        totalDirs: 0,
+        truncated: false,
+        missing: false,
+      });
+    } finally {
+      __closeFileIoForTest();
+      fs.rmSync(encDir, { recursive: true, force: true });
+    }
   });
 
   it('存量无 folders 的 MessageContext 返回 folders=[] 且 skills/files 契约不变', async () => {

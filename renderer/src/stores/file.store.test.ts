@@ -438,4 +438,126 @@ describe('file.store revealDir（文件夹芯片点击定位，spec §4.4.4）',
     await expect(useFileStore.getState().revealDir('ws-1', '   ')).rejects.toThrow();
     expect(mockApi.file.list).not.toHaveBeenCalled();
   });
+
+  it('ws-old → ws-new 跨工作空间 revealDir：清空旧空间树缓存并加载新空间祖先与展开态', async () => {
+    const OLD_ROOT: DirEntry[] = [{ name: 'old-only.ts', isDirectory: false, size: 10 }];
+    const OLD_DIR: DirEntry[] = [{ name: 'legacy.ts', isDirectory: false, size: 20 }];
+    localStorage.setItem('fileTree.expanded.ws-old', '[".","old-dir"]');
+    localStorage.setItem('fileTree.expanded.ws-new', '[".","new-existing"]');
+    useFileStore.setState({
+      workspaceId: 'ws-old',
+      tree: new Map([
+        ['.', OLD_ROOT],
+        ['old-dir', OLD_DIR],
+      ]),
+      expandedDirs: new Set(['.', 'old-dir']),
+      selectedDir: 'old-dir',
+      selectedFile: 'old-dir/legacy.ts',
+    });
+
+    mockApi.file.list.mockImplementation(async (ws: string, dir: string) => {
+      if (ws === 'ws-new' && dir === 'backend/erp-order') return ERP_ENTRIES;
+      if (ws === 'ws-new' && dir === 'backend') return BACKEND_ENTRIES;
+      if (ws === 'ws-new' && dir === '.') return ROOT_ENTRIES;
+      return [];
+    });
+
+    await useFileStore.getState().revealDir('ws-new', 'backend/erp-order');
+
+    // 跨空间视为全部祖先未缓存：目标 + '.' + 'backend' 均须拉取
+    expect(mockApi.file.list).toHaveBeenCalledTimes(3);
+    expect(mockApi.file.list).toHaveBeenCalledWith('ws-new', 'backend/erp-order');
+    expect(mockApi.file.list).toHaveBeenCalledWith('ws-new', '.');
+    expect(mockApi.file.list).toHaveBeenCalledWith('ws-new', 'backend');
+
+    const st = useFileStore.getState();
+    expect(st.workspaceId).toBe('ws-new');
+    expect(st.selectedDir).toBe('backend/erp-order');
+    expect(st.selectedFile).toBeNull();
+    expect(st.tree.has('old-dir')).toBe(false);
+    expect(st.tree.get('.')).toEqual(ROOT_ENTRIES);
+    expect(st.tree.get('backend')).toEqual(BACKEND_ENTRIES);
+    expect(st.tree.get('backend/erp-order')).toEqual(ERP_ENTRIES);
+    expect(st.expandedDirs.has('old-dir')).toBe(false);
+    expect(st.expandedDirs.has('new-existing')).toBe(true);
+    expect(st.expandedDirs.has('backend')).toBe(true);
+    expect(st.expandedDirs.has('backend/erp-order')).toBe(true);
+    // 旧空间持久化数据未被污染
+    expect(localStorage.getItem('fileTree.expanded.ws-old')).toBe('[".","old-dir"]');
+  });
+
+  it('revealDir 在途期间发生工作空间切换，不得覆盖新激活工作空间的 tree / expandedDirs / selectedDir', async () => {
+    const WS2_ROOT: DirEntry[] = [{ name: 'ws2.ts', isDirectory: false, size: 1 }];
+    useFileStore.setState({
+      workspaceId: 'ws-1',
+      tree: new Map([['.', ROOT_ENTRIES]]),
+      expandedDirs: new Set(['.']),
+      selectedDir: '.',
+      selectedFile: null,
+    });
+
+    let resolveTarget!: (entries: DirEntry[]) => void;
+    mockApi.file.list.mockImplementationOnce(
+      () =>
+        new Promise<DirEntry[]>((resolve) => {
+          resolveTarget = resolve;
+        }),
+    );
+
+    const revealPromise = useFileStore.getState().revealDir('ws-1', 'backend/erp-order');
+
+    // 在途期间切到 ws-2 并建立 ws-2 自己的树与选中态
+    useFileStore.getState().initWorkspace('ws-2');
+    useFileStore.setState({
+      tree: new Map([['.', WS2_ROOT]]),
+      expandedDirs: new Set(['.', 'ws2-docs']),
+      selectedDir: 'ws2-docs',
+      selectedFile: null,
+    });
+
+    resolveTarget(ERP_ENTRIES);
+    await revealPromise;
+
+    // ws-1 的旧 revealDir 必须早退：不拉祖先，也不覆写 ws-2 状态
+    expect(mockApi.file.list).toHaveBeenCalledTimes(1);
+    const st = useFileStore.getState();
+    expect(st.workspaceId).toBe('ws-2');
+    expect(st.selectedDir).toBe('ws2-docs');
+    expect(st.tree.get('.')).toEqual(WS2_ROOT);
+    expect(st.tree.has('backend/erp-order')).toBe(false);
+    expect([...st.expandedDirs]).toEqual(['.', 'ws2-docs']);
+    expect(localStorage.getItem('fileTree.expanded.ws-1')).toBeNull();
+  });
+
+  it('并发 revealDir：较早启动但晚落定的调用不得覆盖较新调用的 selectedDir 与 tree', async () => {
+    useFileStore.setState({
+      workspaceId: 'ws-1',
+      tree: new Map([['.', ROOT_ENTRIES]]),
+      expandedDirs: new Set(['.']),
+      selectedDir: '.',
+    });
+
+    let resolveSlow!: (entries: DirEntry[]) => void;
+    mockApi.file.list.mockImplementation((_ws: string, dir: string) => {
+      if (dir === 'slow-dir') {
+        return new Promise<DirEntry[]>((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      return Promise.resolve(SRC_ENTRIES);
+    });
+
+    const slowPromise = useFileStore.getState().revealDir('ws-1', 'slow-dir');
+    const fastPromise = useFileStore.getState().revealDir('ws-1', 'fast-dir');
+
+    await fastPromise;
+    expect(useFileStore.getState().selectedDir).toBe('fast-dir');
+
+    resolveSlow(BACKEND_ENTRIES);
+    await slowPromise;
+
+    const st = useFileStore.getState();
+    expect(st.selectedDir).toBe('fast-dir');
+    expect(st.tree.has('slow-dir')).toBe(false);
+  });
 });

@@ -49,6 +49,9 @@ export function FileTree({ onSelectFile }: Props) {
   const workspaceId = workspace?.id;
   // 竞态守卫：响应返回时序号不匹配则丢弃（旧响应不覆盖新结果）
   const seqRef = useRef(0);
+  // 与急切订阅 file:indexReady 配对：同步跟踪在途搜索与索引态，封堵冷启动竞态窗口
+  const searchInFlightRef = useRef(false);
+  const indexingRef = useRef(false);
   const prevSearchWorkspaceIdRef = useRef<string | undefined>(workspaceId);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const activeDrilledDir =
@@ -57,6 +60,8 @@ export function FileTree({ onSelectFile }: Props) {
 
   // spec §6：切 workspace 时清空搜索（组件常驻不卸载，需显式复位）
   useEffect(() => {
+    searchInFlightRef.current = false;
+    indexingRef.current = false;
     setQuery('');
     setDrilledDir(null);
     setResults([]);
@@ -77,6 +82,8 @@ export function FileTree({ onSelectFile }: Props) {
     const trimmed = query.trim();
     if (workspaceChanged || !workspaceId || trimmed === '') {
       seqRef.current++;
+      searchInFlightRef.current = false;
+      indexingRef.current = false;
       setResults([]);
       setTotalMatched(0);
       setTruncated(false);
@@ -94,18 +101,24 @@ export function FileTree({ onSelectFile }: Props) {
 
     const runSearch = (): void => {
       const seq = ++seqRef.current;
+      searchInFlightRef.current = true;
       ipc.file
         .searchNames(workspaceId, searchQuery, opts)
         .then((res) => {
           if (seqRef.current !== seq) return;
+          searchInFlightRef.current = false;
+          const nextIndexing = res.indexing === true;
+          indexingRef.current = nextIndexing;
           setResults(res.hits);
           setTotalMatched(res.totalMatched ?? res.hits.length);
           setTruncated(res.truncated);
-          setIndexing(res.indexing === true);
+          setIndexing(nextIndexing);
           setSearchError(null);
         })
         .catch((err: unknown) => {
           if (seqRef.current !== seq) return;
+          searchInFlightRef.current = false;
+          indexingRef.current = false;
           setResults([]);
           setTotalMatched(0);
           setTruncated(false);
@@ -120,22 +133,27 @@ export function FileTree({ onSelectFile }: Props) {
     }
     // 进入防抖窗即作废更早在途请求，防旧响应在防抖期间返回覆写结果
     seqRef.current++;
+    searchInFlightRef.current = false;
     const timer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [query, workspaceId, activeDrilledDir, indexReadyTick]);
 
   // 文件索引冷启动自动补刷（spec §4.2.4 / Review Focus #3）：
-  // 仅当搜索开启且 indexing=true 时订阅，严格按 workspaceId 过滤。
+  // 搜索激活且工作空间有效即急切订阅，借助同步 ref 覆盖请求在途与 commit 前窗口；严格按 workspaceId 过滤。
   useEffect(() => {
-    if (!searching || !indexing || !workspaceId) return;
+    if (!searching || !workspaceId) return;
     const unsubscribe = ipc.file.onIndexReady?.((e) => {
       if (e.workspaceId !== workspaceId) return;
-      setIndexReadyTick((n) => n + 1);
+      if (searchInFlightRef.current || indexingRef.current) {
+        setIndexReadyTick((n) => n + 1);
+      }
     });
     return () => {
       unsubscribe?.();
+      searchInFlightRef.current = false;
+      indexingRef.current = false;
     };
-  }, [searching, indexing, workspaceId]);
+  }, [searching, workspaceId]);
 
   // workspace 切换时加载该 workspace 的展开态（按 workspace 隔离持久化）
   useEffect(() => {

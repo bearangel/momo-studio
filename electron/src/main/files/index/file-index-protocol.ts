@@ -172,7 +172,14 @@ export function isIndexSearchResult(value: unknown): value is IndexSearchResult 
 export function isFolderManifestResult(value: unknown): value is FolderManifestResult {
   if (!isRecord(value)) return false;
   if (!Array.isArray(value.entries)) return false;
-  if (typeof value.totalFiles !== 'number' || typeof value.totalDirs !== 'number') return false;
+  if (
+    typeof value.totalFiles !== 'number' ||
+    !Number.isFinite(value.totalFiles) ||
+    typeof value.totalDirs !== 'number' ||
+    !Number.isFinite(value.totalDirs)
+  ) {
+    return false;
+  }
   if (typeof value.truncated !== 'boolean') return false;
   return value.entries.every((entry) => typeof entry === 'string');
 }

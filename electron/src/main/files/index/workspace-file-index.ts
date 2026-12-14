@@ -560,6 +560,7 @@ export class WorkspaceFileIndex {
 
     this.ready = false;
     this.scanInFlight = false;
+    this.activeScanPromise = null;
     this.capturingInFlightMutations = false;
     this.rebuildPending = false;
     this.indexTruncated = false;
@@ -948,7 +949,7 @@ export class WorkspaceFileIndex {
   }
 
   private degradeWatcher(err: unknown): void {
-    if (this.watchDegraded) return;
+    if (this.disposed || this.watchDegraded) return;
     this.watchDegraded = true;
     this.ignoreHooks?.logWarn?.('工作空间文件监听不可用，已降级为惰性重建模式', {
       rootDir: this.rootDir,

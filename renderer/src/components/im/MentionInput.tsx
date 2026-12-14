@@ -281,6 +281,9 @@ export function MentionInput() {
   const prevIndexReadyTickRef = useRef(0);
   // 文件搜索竞态守卫：响应返回时序号不匹配则丢弃（与 FileTree 一致）
   const fileSearchSeqRef = useRef(0);
+  // 与急切订阅 file:indexReady 配对：同步跟踪在途搜索与索引态，封堵冷启动竞态窗口
+  const fileSearchInFlightRef = useRef(false);
+  const fileIndexingRef = useRef(false);
   // 任务直查状态（spec 2026-12-13 §4.3.2：# 与「任务」按钮走 ipc.task.search，不受 500 条窗口限制）
   const [taskHits, setTaskHits] = useState<TaskSearchHit[]>([]);
   const [taskTotalMatched, setTaskTotalMatched] = useState(0);
@@ -417,6 +420,8 @@ export function MentionInput() {
       // 跨 workspace 陈旧命中防闪现（终审 M1）：menuType 同步置 null 后文件 effect
       // 会跳过分支不清 fileHits；切会话时显式清空，下一次 @ 触发前菜单条件
       // (filteredMembers.length > 0 || fileHits.length > 0) 不会拿旧 ws 数据渲染
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
       setFileHits([]);
       setFileTotalMatched(0);
       setFileTruncated(false);
@@ -465,6 +470,8 @@ export function MentionInput() {
     prevIndexReadyTickRef.current = indexReadyTick;
     if (!fileGroupActive) {
       fileSearchSeqRef.current++;
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
       setFileHits((prev) => (prev.length > 0 ? [] : prev));
       setFileTotalMatched(0);
       setFileTruncated(false);
@@ -473,6 +480,8 @@ export function MentionInput() {
     }
     if (!workspaceId) {
       fileSearchSeqRef.current++;
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
       setFileIndexing(false);
       return;
     }
@@ -497,18 +506,24 @@ export function MentionInput() {
 
     const runSearch = (): void => {
       const seq = ++fileSearchSeqRef.current;
+      fileSearchInFlightRef.current = true;
       void ipc.file
         .searchNames(workspaceId, searchQuery, opts)
         .then((res) => {
           if (fileSearchSeqRef.current !== seq) return;
+          fileSearchInFlightRef.current = false;
+          const nextIndexing = res.indexing === true;
+          fileIndexingRef.current = nextIndexing;
           const hits = res.hits.slice(0, fileLimit);
           setFileHits(hits);
           setFileTotalMatched(res.totalMatched ?? res.hits.length);
           setFileTruncated(res.truncated);
-          setFileIndexing(res.indexing === true);
+          setFileIndexing(nextIndexing);
         })
         .catch(() => {
           if (fileSearchSeqRef.current !== seq) return;
+          fileSearchInFlightRef.current = false;
+          fileIndexingRef.current = false;
           setFileHits((prev) => (prev.length > 0 ? [] : prev));
           setFileTotalMatched(0);
           setFileTruncated(false);
@@ -522,23 +537,28 @@ export function MentionInput() {
     }
     // 进入防抖窗即作废更早在途请求，防旧响应（如空 @ rootOnly）在防抖期间返回覆写结果
     fileSearchSeqRef.current++;
+    fileSearchInFlightRef.current = false;
     const timer = setTimeout(runSearch, FILE_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [fileGroupActive, query, scopeQuery, workspaceId, mentionScope, activeDrilledDir, indexReadyTick]);
 
   // 文件索引冷启动自动补刷（spec §4.2.4 / Review Focus #3）：
-  // 仅当文件组开启且索引仍在构建（fileIndexing=true）时订阅 file:indexReady；
+  // 文件组激活且工作空间有效即急切订阅 file:indexReady，借助同步 ref 覆盖请求在途与 commit 前窗口；
   // 严格校验 e.workspaceId === workspaceId，忽略其他空间的就绪事件。
   useEffect(() => {
-    if (!fileGroupActive || !fileIndexing || !workspaceId) return;
+    if (!fileGroupActive || !workspaceId) return;
     const unsubscribe = ipc.file.onIndexReady?.((e) => {
       if (e.workspaceId !== workspaceId) return;
-      setIndexReadyTick((n) => n + 1);
+      if (fileSearchInFlightRef.current || fileIndexingRef.current) {
+        setIndexReadyTick((n) => n + 1);
+      }
     });
     return () => {
       unsubscribe?.();
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
     };
-  }, [fileGroupActive, fileIndexing, workspaceId]);
+  }, [fileGroupActive, workspaceId]);
 
   // 任务直查库（spec 2026-12-13 §4.3.2）：# 与「任务」按钮统一走 ipc.task.search，
   // 恒带可激活三态 + 看板来源（排除 dispatch 派发链）+ 排除归档；空查询立即发，非空 100ms 防抖。
@@ -963,9 +983,9 @@ export function MentionInput() {
   /**
    * 目录钻入（spec 2026-12-13 §4.5.1 + R1 / R4）：
    *   - 按钮「文件」模式：记录 drilledDir 并设 scopeQuery=`${dir}/`，后续输入自动拆分 dirPrefix；
-   *   - 手动 @ 模式（路径含空白，如「需求文档/ERP 二期」）：静默删掉光标前 `@query` 局部文本并平滑
-   *     切入 mentionScope='file' + drilledDir，防止空白破坏行内触发正则意外关菜单（R1）；
-   *   - 手动 @ 模式（无空白）：就地替换为 `@dir/`，菜单保持打开。
+   *   - 手动 @ 模式（路径含空白或 `#`，如「需求文档/ERP 二期」「docs/c#」）：静默删掉光标前 `@query`
+   *     局部文本并平滑切入 mentionScope='file' + drilledDir，防止空白或 `#` 破坏行内触发正则（R1）；
+   *   - 手动 @ 模式（无空白且无 `#`）：就地替换为 `@dir/`，菜单保持打开。
    */
   const drillIntoDir = (rawPath: string): void => {
     const clean = normalizeFolderPath(rawPath);
@@ -977,7 +997,7 @@ export function MentionInput() {
       scopeSearchRef.current?.focus();
       return;
     }
-    if (/\s/.test(clean)) {
+    if (/[\s#]/.test(clean)) {
       composerRef.current?.deleteBeforeCaret(1 + query.length);
       setQuery('');
       setDrilledDir(clean);
@@ -1108,7 +1128,12 @@ export function MentionInput() {
           p2: '扫描已达上限，请输入更具体的关键词',
         };
       }
-      return q === '' ? SCOPE_EMPTY.file : noMatchHint(q);
+      if (q === '') {
+        return activeDrilledDir !== null
+          ? { p1: '该目录下暂无文件', p2: '退格可返回全部文件' }
+          : SCOPE_EMPTY.file;
+      }
+      return noMatchHint(q);
     }
     if (mentionScope === 'task' && taskLoading) return null;
     if (menuEntries.length > 0) return null;
@@ -1180,6 +1205,10 @@ export function MentionInput() {
     }
     if (
       e.key === 'ArrowRight' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
       e.currentTarget.selectionStart === e.currentTarget.value.length &&
       e.currentTarget.selectionEnd === e.currentTarget.value.length
     ) {

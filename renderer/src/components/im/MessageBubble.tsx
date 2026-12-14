@@ -225,8 +225,12 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
   /** 文件夹 chip 点击：校验同工作空间后调 revealDir 展开定位，成功再切 files 视图；失败置 disabled 不切视图 */
   async function openFolderInTree(folderPath: string): Promise<void> {
     const wsId = message.workspaceId;
-    if (wsId === null || useWorkspaceStore.getState().activeWorkspaceId !== wsId) {
+    if (wsId === null) {
       markFolderFailed(folderPath);
+      return;
+    }
+    // 跨工作空间瞬时竞态直接返回，不记入 failedFolderPaths——切回原空间后芯片保持可点
+    if (useWorkspaceStore.getState().activeWorkspaceId !== wsId) {
       return;
     }
     try {

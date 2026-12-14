@@ -29,9 +29,10 @@ import {
   type WorkerChildLike,
 } from '../../src/main/files/index/file-index-manager';
 import { createFileIndexWorkerController } from '../../src/main/files/index/file-index-worker';
-import type {
-  HostToWorkerMessage,
-  WorkerToHostMessage,
+import {
+  isFolderManifestResult,
+  type HostToWorkerMessage,
+  type WorkerToHostMessage,
 } from '../../src/main/files/index/file-index-protocol';
 import { WorkspaceFileIndex } from '../../src/main/files/index/workspace-file-index';
 
@@ -596,6 +597,93 @@ describe('FileIndexManager', () => {
     expect(mgr.isCircuitBroken()).toBe(true);
   });
 
+  it('4c. 瞬态降级主进程 BFS 在途时，同通道新请求路由到 worker 立即中止旧降级 signal（异通道不受影响）', async () => {
+    const wsDir = path.join(tmpRoot, 'ws-abort-fb');
+    put(wsDir, 'src/OrderService.ts', 'export class OrderService {}');
+
+    const children: FakeWorkerChild[] = [];
+    let forkCount = 0;
+    const fallbackSignals = new Map<string, AbortSignal>();
+    const fallbackResolvers = new Map<string, () => void>();
+
+    const mgr = track(
+      new FileIndexManager({
+        forkImpl: () => {
+          forkCount++;
+          const child = new FakeWorkerChild(4800 + forkCount);
+          children.push(child);
+          if (forkCount === 1) {
+            // 第 1 次 worker 瞬态崩溃 → 触发单次主进程降级扫描（未达 3 次不熔断）
+            queueMicrotask(() => child.simulateExit(1, null));
+          } else {
+            // 第 2 次 worker 正常就绪并响应搜索
+            const origSend = child.send.bind(child);
+            child.send = (msg: unknown) => {
+              origSend(msg);
+              if (typeof msg === 'object' && msg !== null) {
+                const m = msg as { type?: string; requestId?: string };
+                if (m.type === 'search' && typeof m.requestId === 'string') {
+                  queueMicrotask(() => {
+                    child.simulateMessage({
+                      type: 'search-result',
+                      requestId: m.requestId,
+                      ok: true,
+                      result: {
+                        hits: [{ path: 'src/OrderService.ts', isDirectory: false }],
+                        truncated: false,
+                        totalMatched: 1,
+                        indexing: false,
+                      },
+                    });
+                  });
+                }
+              }
+              return true;
+            };
+            queueMicrotask(() => child.simulateMessage({ type: 'worker-ready' }));
+          }
+          return child;
+        },
+        fallbackSearch: (_root, query, _opts, signal) => {
+          if (signal) fallbackSignals.set(query, signal);
+          return new Promise((resolve) => {
+            fallbackResolvers.set(query, () =>
+              resolve({
+                hits: [{ path: `stale-${query}.ts`, isDirectory: false }],
+                truncated: false,
+                totalMatched: 1,
+                indexing: false,
+              }),
+            );
+          });
+        },
+      }),
+    );
+
+    // 1. mention 通道请求进入瞬态降级 BFS 并挂起
+    const pMentionFallback = mgr.searchNames('ws-ab', wsDir, 'first', { channel: 'mention' });
+    await vi.waitFor(() => expect(fallbackSignals.has('first')).toBe(true));
+    const firstSignal = fallbackSignals.get('first')!;
+    expect(firstSignal.aborted).toBe(false);
+    expect(mgr.isCircuitBroken()).toBe(false);
+
+    // 2. 异通道 fileTree 请求不中止 mention 通道的降级 signal
+    const pOtherChannel = mgr.searchNames('ws-ab', wsDir, 'other', { channel: 'fileTree' });
+    const otherRes = await pOtherChannel;
+    expect(otherRes.hits.map((h) => h.path)).toEqual(['src/OrderService.ts']);
+    expect(firstSignal.aborted).toBe(false);
+
+    // 3. 同通道 mention 新请求直接路由到已就绪的 worker → 必须立刻 abort 在途的 mention 降级 signal
+    const pMentionFresh = mgr.searchNames('ws-ab', wsDir, 'second', { channel: 'mention' });
+    expect(firstSignal.aborted).toBe(true);
+
+    // 放行旧降级 Promise：应被序号门控丢弃返回空结果，新请求正常返回 worker 命中
+    fallbackResolvers.get('first')?.();
+    const [staleRes, freshRes] = await Promise.all([pMentionFallback, pMentionFresh]);
+    expect(staleRes.hits).toEqual([]);
+    expect(freshRes.hits.map((h) => h.path)).toEqual(['src/OrderService.ts']);
+  });
+
   it('5. setFileIoMode("proxy") 同步通知 worker，file-io:req 严格按所属已注册工作空间囚禁校验', async () => {
     const wsDir = path.join(tmpRoot, 'ws-sec');
     const outsideDir = path.join(tmpRoot, 'outside-sec');
@@ -944,6 +1032,49 @@ describe('FileIndexManager', () => {
 });
 
 describe('worker 隔离与协议边界静态锁', () => {
+  it('isFolderManifestResult 校验 totalFiles / totalDirs 有限数，拒绝 NaN 与 Infinity', () => {
+    expect(
+      isFolderManifestResult({
+        entries: ['src/', 'index.ts'],
+        totalFiles: 1,
+        totalDirs: 1,
+        truncated: false,
+      }),
+    ).toBe(true);
+    expect(
+      isFolderManifestResult({
+        entries: [],
+        totalFiles: Number.NaN,
+        totalDirs: 0,
+        truncated: false,
+      }),
+    ).toBe(false);
+    expect(
+      isFolderManifestResult({
+        entries: [],
+        totalFiles: Number.POSITIVE_INFINITY,
+        totalDirs: 0,
+        truncated: false,
+      }),
+    ).toBe(false);
+    expect(
+      isFolderManifestResult({
+        entries: [],
+        totalFiles: 0,
+        totalDirs: Number.NaN,
+        truncated: false,
+      }),
+    ).toBe(false);
+    expect(
+      isFolderManifestResult({
+        entries: [],
+        totalFiles: 0,
+        totalDirs: Number.NEGATIVE_INFINITY,
+        truncated: false,
+      }),
+    ).toBe(false);
+  });
+
   const SRC_MAIN = path.resolve(__dirname, '../../src/main');
 
   function resolveRelative(fromFile: string, spec: string): string | null {

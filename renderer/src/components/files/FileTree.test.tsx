@@ -398,7 +398,7 @@ describe('FileTree 文件名搜索', () => {
     expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
     expect(screen.getByText('正在建立文件索引…')).toBeInTheDocument();
 
-    // 同工作空间的 indexReady 事件立即自动补刷并解除索引提示与订阅
+    // 同工作空间的 indexReady 事件立即自动补刷并解除索引提示
     await act(async () => {
       emitIndexReady?.({ workspaceId: 'ws-1' });
       await Promise.resolve();
@@ -409,7 +409,125 @@ describe('FileTree 文件名搜索', () => {
     });
     expect(screen.getByText('订单设计.md')).toBeInTheDocument();
     expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+
+    // 索引已收敛（inFlight=false && indexing=false）：再次收到 indexReady 不重复触发重查
+    await act(async () => {
+      emitIndexReady?.({ workspaceId: 'ws-1' });
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+
+    // 清空搜索退出搜索态后清理急切订阅
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: '' } });
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('冷启动竞态回归锁：searchNames 仍在落定（React 尚未 commit indexing=true）时收到 file:indexReady 仍自动补刷', async () => {
+    vi.useFakeTimers();
+    let emitIndexReady: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      emitIndexReady = cb;
+      return () => {
+        emitIndexReady = null;
+      };
+    });
+
+    let resolveFirst!: (v: SearchResponse) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise<SearchResponse>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'docs/订单设计.md', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    render(<FileTree onSelectFile={() => {}} />);
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: '订单' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    // 搜索激活即急切订阅，尚未等到首个响应 commit indexing=true
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+    expect(emitIndexReady).not.toBeNull();
+
+    // 首个 indexing=true 响应在微任务落定、React 尚未 commit 前即收到 file:indexReady
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+      emitIndexReady?.({ workspaceId: 'ws-1' });
+      await Promise.resolve();
+    });
+
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('订单设计.md')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
+  it('冷启动在途竞态：首个 searchNames 尚未 resolve 时收到 file:indexReady 立即补刷并丢弃迟到的旧响应', async () => {
+    vi.useFakeTimers();
+    let emitIndexReady: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      emitIndexReady = cb;
+      return () => {
+        emitIndexReady = null;
+      };
+    });
+
+    let resolveFirst!: (v: SearchResponse) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise<SearchResponse>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'docs/就绪文档.md', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    render(<FileTree onSelectFile={() => {}} />);
+    fireEvent.change(screen.getByLabelText('搜索文件'), { target: { value: '就绪' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+    expect(emitIndexReady).not.toBeNull();
+
+    // 首个 Promise 仍未 resolve → inFlightRef 命中立即触发补刷
+    await act(async () => {
+      emitIndexReady?.({ workspaceId: 'ws-1' });
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('就绪文档.md')).toBeInTheDocument();
+
+    // 旧响应迟到返回 indexing=true → 被 seqRef 丢弃，不覆写新结果
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('就绪文档.md')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
   });
 
   it('防抖窗竞态：旧响应在下一词的 200ms 防抖窗内到达 → 被 seqRef 丢弃不覆写结果', async () => {

@@ -799,4 +799,49 @@ describe('MessageBubble 文件夹引用 chip', () => {
       revealSpy.mockRestore();
     }
   });
+
+  it('跨 workspace 竞态点击不永久置灰芯片：切回原 workspace 后芯片保持可点并正常跳转', async () => {
+    const revealSpy = vi
+      .spyOn(useFileStore.getState(), 'revealDir')
+      .mockResolvedValue(undefined);
+    try {
+      render(
+        <MessageBubble
+          message={makeMsg('m1', {
+            sender: 'owner',
+            body: '查看目录',
+            workspaceId: 'ws-1',
+            contextJson: JSON.stringify({
+              skills: [],
+              files: [],
+              folders: [{ path: 'backend/erp-order' }],
+            }),
+          })}
+          isSelf={true}
+        />,
+      );
+      const btn = screen.getByRole('button', { name: 'backend/erp-order' });
+      expect(btn).not.toBeDisabled();
+
+      // 模拟按钮禁用尚未 commit 前 store 已切到 ws-2 的竞态点击
+      useWorkspaceStore.setState({ activeWorkspaceId: 'ws-2' });
+      fireEvent.click(btn);
+      expect(revealSpy).not.toHaveBeenCalled();
+      expect(useUiStore.getState().activeView).toBe('im');
+
+      // 切回 ws-1 后按钮必须恢复可点（不得因跨空间点击被写入 failedFolderPaths）
+      useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+      await waitFor(() => {
+        expect(btn).not.toBeDisabled();
+      });
+
+      fireEvent.click(btn);
+      await waitFor(() => {
+        expect(useUiStore.getState().activeView).toBe('files');
+      });
+      expect(revealSpy).toHaveBeenCalledWith('ws-1', 'backend/erp-order');
+    } finally {
+      revealSpy.mockRestore();
+    }
+  });
 });

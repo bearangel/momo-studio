@@ -19,6 +19,7 @@ import { getWorkspace } from '../workspace/crud';
 import { getDb } from '../storage/db';
 import { resolveBuiltinSkillsDir } from '../skill/zip-uploader';
 import { WorkspaceFS } from '../files/workspace-fs';
+import { getFileIoService } from '../files/file-io/index';
 import { getFileIndexManager } from '../files/index/file-index-manager';
 import {
   isAlwaysHiddenEntry,
@@ -292,6 +293,7 @@ function compareManifestCandidates(a: ManifestCandidate, b: ManifestCandidate): 
  * - 若目标根目录本身读取失败返回 `null`（交由调用方降级 `missing: true`）。
  */
 async function scanFolderFallback(
+  wsFs: WorkspaceFS,
   realRoot: string,
   folderRelPath: string,
   folderAbsPath: string,
@@ -310,10 +312,37 @@ async function scanFolderFallback(
     return false;
   };
 
+  // proxy 模式下为密文 `.gitignore` 提供经 WorkspaceFS / ContentIo 解密的回退，
+  // 异常一律捕获并返回 null，守住 expandMessageContext 永不抛错契约
+  const isProxyMode = getFileIoService().effectiveMode() === 'proxy';
   const ignoreHooks: IgnoreLoadHooks = {
     logWarn: (msg, meta) => {
       logger.warn(`context-expander：${msg}`, meta);
     },
+    ...(isProxyMode
+      ? {
+          readEncryptedFallback: async (absPath: string): Promise<Buffer | null> => {
+            try {
+              const relPath = path.relative(realRoot, absPath);
+              if (
+                relPath === '' ||
+                relPath === '..' ||
+                relPath.startsWith(`..${path.sep}`) ||
+                path.isAbsolute(relPath)
+              ) {
+                return null;
+              }
+              return await wsFs.readFile(relPath);
+            } catch (err) {
+              logger.warn('context-expander：proxy 解密读取 .gitignore 失败，已跳过', {
+                absPath,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return null;
+            }
+          },
+        }
+      : {}),
   };
 
   // 加载工作空间根及全部祖先目录的 .gitignore（目标目录自身的 .gitignore 在 BFS 首节点加载）
@@ -701,6 +730,7 @@ export async function expandMessageContext(
       // 兜底路径：索引未就绪或测试注入目录时执行本地有界 BFS
       if (manifest === null) {
         manifest = await scanFolderFallback(
+          wsFs,
           realRoot,
           canonicalRel,
           realTarget,

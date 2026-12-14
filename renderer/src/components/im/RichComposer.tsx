@@ -629,8 +629,15 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
           return;
         }
       }
-      // 光标位于末尾时的 ArrowRight 交给菜单裁决（目录行钻入），句中光标不拦截
-      if (e.key === 'ArrowRight' && isCaretAtEnd()) {
+      // 光标位于末尾且无修饰键时的 ArrowRight 交给菜单裁决（目录行钻入），句中光标与修饰键组合不拦截
+      if (
+        e.key === 'ArrowRight' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        isCaretAtEnd()
+      ) {
         if (onNavigate?.('ArrowRight')) {
           e.preventDefault();
           return;

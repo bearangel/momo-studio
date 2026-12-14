@@ -804,4 +804,24 @@ describe('RichComposer deleteBeforeCaret 与 ArrowRight 导航', () => {
     expect(onNavigate).toHaveBeenCalledWith('ArrowRight');
     expect(getPrevented()).toBe(false);
   });
+
+  it('ArrowRight 携带修饰键（Meta / Ctrl / Alt / Shift）时不触发 onNavigate 也不 preventDefault', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    for (const mods of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { shiftKey: true },
+    ]) {
+      fireEvent.keyDown(el, { key: 'ArrowRight', ...mods });
+      expect(onNavigate).not.toHaveBeenCalled();
+      expect(getPrevented()).toBe(false);
+    }
+  });
 });
