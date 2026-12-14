@@ -25,13 +25,58 @@ export const SIDEBAR_WIDTH_DEFAULT = 260;
 /** localStorage 持久化 key（spec D4）：各视图宽度 + 各视图独立收起状态 */
 const SIDEBAR_STORAGE_KEY = 'ui.sidebar.v1';
 
+/** 统一会话发起器高度边界与视口预留边距（px，spec 2026-12-14 §3.2 / §4.5） */
+export const LAUNCHER_HEIGHT_MIN = 360;
+export const LAUNCHER_HEIGHT_DEFAULT = 520;
+export const LAUNCHER_HEIGHT_VIEWPORT_MARGIN = 140;
+
+/** 统一会话发起器高度全局持久化 key（跨工作空间共享单值 { height }） */
+const LAUNCHER_STORAGE_KEY = 'ui.sessionLauncher.v1';
+
+/**
+ * 渲染阶段按当前视口实时钳制发起器高度（Review Focus #2）：
+ * 绝不覆写 store / localStorage 中的原始偏好高度，保证大屏拖高后切小屏不裁底栏、
+ * 回到大屏自动恢复原高度；极小视口下仍保底 LAUNCHER_HEIGHT_MIN（360px）。
+ */
+export function clampLauncherHeightForViewport(
+  storedHeight: number,
+  viewportHeight: number,
+): number {
+  const base =
+    typeof storedHeight === 'number' && Number.isFinite(storedHeight)
+      ? Math.max(LAUNCHER_HEIGHT_MIN, Math.round(storedHeight))
+      : LAUNCHER_HEIGHT_DEFAULT;
+  const maxAllowed =
+    typeof viewportHeight === 'number' && Number.isFinite(viewportHeight)
+      ? Math.max(LAUNCHER_HEIGHT_MIN, Math.round(viewportHeight) - LAUNCHER_HEIGHT_VIEWPORT_MARGIN)
+      : base;
+  return Math.min(base, maxAllowed);
+}
+
+/** 统一会话发起器锚点矩形（用于相对侧边栏按钮定位） */
+export interface LauncherAnchorRect {
+  left: number;
+  top: number;
+  bottom: number;
+  right: number;
+}
+
+/** 统一会话发起器浮层开关态（spec §3.2） */
+export interface SessionLauncherState {
+  open: boolean;
+  targetGroupId: string | null;
+  targetGroupName: string | null;
+  anchorRect: LauncherAnchorRect | null;
+}
+
 interface PersistedSidebarState {
   sidebarWidths: Record<SidebarViewKey, number>;
   sidebarCollapsed: Record<SidebarViewKey, boolean>;
 }
 
 /** D9（验收报告 2026-10-31）：协作会话创建的跨页草稿——「去创建团队」跳页前
- * 保留已填 title；建团成功写 reopenWithTeamId 由会话头消费自动重开预选。 */
+ * 保留已填 title；建团成功写 reopenWithTeamId 由会话头消费自动重开预选。
+ * TODO(Task 7): 统一发起器原地挂载 TeamDialog 全面替换调用方后移除此跨页草稿字段。 */
 export interface PendingCollabDraft {
   title?: string;
   reopenWithTeamId?: string;
@@ -40,6 +85,7 @@ export interface PendingCollabDraft {
 interface UiState {
   activeView: ViewKey;
   setActiveView: (view: ViewKey) => void;
+  /** TODO(Task 7): 所有旧调用方迁移完毕后移除 */
   pendingCollabDraft: PendingCollabDraft | null;
   setPendingCollabDraft: (draft: PendingCollabDraft | null) => void;
   /** 各视图独立收起状态（v2.2 优化：三视图互不影响，随 ui.sidebar.v1 持久化） */
@@ -48,6 +94,18 @@ interface UiState {
   /** 各视图独立宽度（px）：提交时钳制到 [MIN, MAX] */
   sidebarWidths: Record<SidebarViewKey, number>;
   setSidebarWidth: (view: SidebarViewKey, width: number) => void;
+  /** 统一会话发起器偏好高度（px，随 ui.sessionLauncher.v1 全局持久化） */
+  launcherHeight: number;
+  setLauncherHeight: (height: number) => void;
+  resetLauncherHeight: () => void;
+  /** 统一会话发起器浮层状态 */
+  sessionLauncher: SessionLauncherState;
+  openSessionLauncher: (opts?: {
+    targetGroupId?: string | null;
+    targetGroupName?: string | null;
+    anchorRect?: LauncherAnchorRect | null;
+  }) => void;
+  closeSessionLauncher: () => void;
 }
 
 const clampWidth = (w: number): number =>
@@ -125,7 +183,40 @@ const persistSidebar = (state: Pick<UiState, 'sidebarWidths' | 'sidebarCollapsed
   }
 };
 
+// 启动时读取发起器持久化高度（spec §4.5）：非有限值或小于 LAUNCHER_HEIGHT_MIN 回落默认 520
+const loadPersistedLauncherHeight = (): number => {
+  try {
+    const raw = localStorage.getItem(LAUNCHER_STORAGE_KEY);
+    if (!raw) return LAUNCHER_HEIGHT_DEFAULT;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return LAUNCHER_HEIGHT_DEFAULT;
+    const h = (parsed as { height?: unknown }).height;
+    if (typeof h === 'number' && Number.isFinite(h) && h >= LAUNCHER_HEIGHT_MIN) {
+      return Math.round(h);
+    }
+    return LAUNCHER_HEIGHT_DEFAULT;
+  } catch {
+    return LAUNCHER_HEIGHT_DEFAULT;
+  }
+};
+
+const persistLauncherHeight = (height: number): void => {
+  try {
+    localStorage.setItem(LAUNCHER_STORAGE_KEY, JSON.stringify({ height }));
+  } catch {
+    // localStorage 不可用（隐私模式/配额）不阻塞交互
+  }
+};
+
+const closedLauncherState = (): SessionLauncherState => ({
+  open: false,
+  targetGroupId: null,
+  targetGroupName: null,
+  anchorRect: null,
+});
+
 const initial = loadPersisted();
+const initialLauncherHeight = loadPersistedLauncherHeight();
 
 export const useUiStore = create<UiState>((set) => ({
   activeView: 'im',
@@ -148,4 +239,28 @@ export const useUiStore = create<UiState>((set) => ({
       persistSidebar({ ...s, ...next });
       return next;
     }),
+  launcherHeight: initialLauncherHeight,
+  setLauncherHeight: (height) => {
+    const next =
+      typeof height === 'number' && Number.isFinite(height)
+        ? Math.max(LAUNCHER_HEIGHT_MIN, Math.round(height))
+        : LAUNCHER_HEIGHT_DEFAULT;
+    persistLauncherHeight(next);
+    set({ launcherHeight: next });
+  },
+  resetLauncherHeight: () => {
+    persistLauncherHeight(LAUNCHER_HEIGHT_DEFAULT);
+    set({ launcherHeight: LAUNCHER_HEIGHT_DEFAULT });
+  },
+  sessionLauncher: closedLauncherState(),
+  openSessionLauncher: (opts) =>
+    set({
+      sessionLauncher: {
+        open: true,
+        targetGroupId: opts?.targetGroupId ?? null,
+        targetGroupName: opts?.targetGroupName ?? null,
+        anchorRect: opts?.anchorRect ?? null,
+      },
+    }),
+  closeSessionLauncher: () => set({ sessionLauncher: closedLauncherState() }),
 }));

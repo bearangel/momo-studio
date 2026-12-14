@@ -29,10 +29,14 @@ import type {
   PendingDispatchState,
   SessionMemberInfo,
   SessionSummary,
+  Team,
+  WorkspaceAgentMember,
 } from '../ipc/types';
 import { useStreamStore } from './stream.store';
 import { useAgentStore } from './agent.store';
 import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
+import { presetFromTarget, recordRecentPreset } from '../lib/session-launcher-prefs';
+import { deriveCloneTarget } from '../lib/session-launcher-model';
 
 /**
  * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
@@ -216,6 +220,21 @@ interface SessionState {
     title: string | undefined,
     target: CollabTarget,
     groupId?: string,
+  ) => Promise<boolean>;
+  /**
+   * 空会话原地更换目标（spec 2026-12-14 §4.2）：
+   * 成功覆写 sessions 对应行、同步刷新激活会话成员与只读态并记录最近使用；失败写入 error 返回 false。
+   */
+  updateSessionTarget: (sessionId: string, target: CollabTarget) => Promise<boolean>;
+  /**
+   * 用相同成员新开会话（spec 2026-12-14 §3.4）：
+   * 先经 deriveCloneTarget 校验原班底与 leader 可用性（失败写 error 不调 IPC），
+   * 成功委托 createCollabSession 并透传原 groupId。
+   */
+  cloneSessionWithSameMembers: (
+    session: SessionSummary,
+    members: WorkspaceAgentMember[],
+    teams: Team[],
   ) => Promise<boolean>;
   /**
    * 待归组 id（分组建会入口写入）：createQuick/Collab 缺省 groupId 时消费。
@@ -743,6 +762,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const targetGroup = groupId ?? get().pendingCreateGroupId;
     try {
       const session = await ipc.session.createCollab(workspaceId, title, target);
+      // spec 2026-12-14 §4.4：通过统一发起器 / 卡片 / 克隆建会写入最近使用（⚡ 快速会话不写）
+      recordRecentPreset(workspaceId, presetFromTarget(target));
       activateNewSession(set, session);
       set((s) => ({ inputFocusTick: s.inputFocusTick + 1 }));
       await get().selectSession(session.id);
@@ -753,6 +774,52 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set({ error: (err as Error).message });
       return false;
     }
+  },
+
+  updateSessionTarget: async (sessionId, target) => {
+    set({ error: null });
+    try {
+      const updated = await ipc.session.updateTarget(sessionId, target);
+      set((state) => {
+        const exists = state.sessions.some((s) => s.id === updated.id);
+        const sessions = exists
+          ? state.sessions.map((s) => (s.id === updated.id ? updated : s))
+          : [updated, ...state.sessions];
+        // 若更新的是当前激活会话，用返回的权威成员同步刷新 members 与只读态（同源算不漂移）
+        if (state.activeSessionId === updated.id) {
+          return {
+            sessions,
+            members: updated.members,
+            activeSessionReadOnly: sessionMembersReadOnly(updated.members),
+            activeSessionReadOnlyReason: readOnlyVariant(updated.members),
+          };
+        }
+        return { sessions };
+      });
+      recordRecentPreset(updated.workspaceId, presetFromTarget(target));
+      return true;
+    } catch (err) {
+      set({ error: (err as Error).message });
+      return false;
+    }
+  },
+
+  cloneSessionWithSameMembers: async (session, members, teams) => {
+    const derived = deriveCloneTarget(session, members, teams);
+    if (!derived.ok) {
+      set({ error: derived.error });
+      return false;
+    }
+    // 克隆未分组会话时清掉可能残留的 pendingCreateGroupId，防止误归入旧分组
+    if (derived.groupId === null && get().pendingCreateGroupId !== null) {
+      set({ pendingCreateGroupId: null });
+    }
+    return get().createCollabSession(
+      session.workspaceId,
+      undefined,
+      derived.target,
+      derived.groupId ?? undefined,
+    );
   },
 
   bumpMentionTrigger: (kind) =>

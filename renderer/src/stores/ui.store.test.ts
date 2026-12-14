@@ -160,3 +160,88 @@ describe('ui.store 侧边栏宽度与收起持久化', () => {
     spy.mockRestore();
   });
 });
+
+// ═══ 统一会话发起器高度持久化与开关态（spec 2026-12-14 §3.2 / §4.5，Review Focus #2） ═══
+describe('ui.store 发起器高度持久化与面板开关态', () => {
+  const LAUNCHER_KEY = 'ui.sessionLauncher.v1';
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('默认高度 520，常量边界与设计一致；无持久化/损坏 JSON/小于 360 回落默认 520', async () => {
+    const mod = await loadStore();
+    expect(mod.LAUNCHER_HEIGHT_MIN).toBe(360);
+    expect(mod.LAUNCHER_HEIGHT_DEFAULT).toBe(520);
+    expect(mod.LAUNCHER_HEIGHT_VIEWPORT_MARGIN).toBe(140);
+    expect(mod.useUiStore.getState().launcherHeight).toBe(520);
+
+    localStorage.setItem(LAUNCHER_KEY, '{broken');
+    const modBroken = await loadStore();
+    expect(modBroken.useUiStore.getState().launcherHeight).toBe(520);
+
+    localStorage.setItem(LAUNCHER_KEY, JSON.stringify({ height: 200 }));
+    const modTooSmall = await loadStore();
+    expect(modTooSmall.useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('setLauncherHeight(780) 持久化到 ui.sessionLauncher.v1；小视口钳制不覆写存储值；极小视口不低于 360', async () => {
+    const { useUiStore, clampLauncherHeightForViewport } = await loadStore();
+    useUiStore.getState().setLauncherHeight(780);
+
+    expect(useUiStore.getState().launcherHeight).toBe(780);
+    expect(JSON.parse(localStorage.getItem(LAUNCHER_KEY) ?? '{}')).toEqual({ height: 780 });
+
+    // Review Focus #2：渲染阶段按小视口实时钳制（720 - 140 = 580），绝不覆写存储值 780
+    expect(clampLauncherHeightForViewport(780, 720)).toBe(580);
+    expect(useUiStore.getState().launcherHeight).toBe(780);
+    expect(JSON.parse(localStorage.getItem(LAUNCHER_KEY) ?? '{}')).toEqual({ height: 780 });
+
+    // 极小窗口 420 时下限保底 360
+    expect(clampLauncherHeightForViewport(780, 420)).toBe(360);
+
+    // 重新加载 store 后仍恢复用户保存的 780
+    const reloaded = await loadStore();
+    expect(reloaded.useUiStore.getState().launcherHeight).toBe(780);
+  });
+
+  it('resetLauncherHeight() 恢复 520 并写回持久化', async () => {
+    const { useUiStore } = await loadStore();
+    useUiStore.getState().setLauncherHeight(780);
+    useUiStore.getState().resetLauncherHeight();
+
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+    expect(JSON.parse(localStorage.getItem(LAUNCHER_KEY) ?? '{}')).toEqual({ height: 520 });
+  });
+
+  it('openSessionLauncher / closeSessionLauncher 维护面板开关、目标分组与锚点矩形', async () => {
+    const { useUiStore } = await loadStore();
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: false,
+      targetGroupId: null,
+      targetGroupName: null,
+      anchorRect: null,
+    });
+
+    const rect = { left: 10, top: 20, bottom: 50, right: 200 };
+    useUiStore.getState().openSessionLauncher({
+      targetGroupId: 'grp-1',
+      targetGroupName: '研发组',
+      anchorRect: rect,
+    });
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      targetGroupId: 'grp-1',
+      targetGroupName: '研发组',
+      anchorRect: rect,
+    });
+
+    useUiStore.getState().closeSessionLauncher();
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: false,
+      targetGroupId: null,
+      targetGroupName: null,
+      anchorRect: null,
+    });
+  });
+});
