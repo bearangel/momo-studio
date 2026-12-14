@@ -132,27 +132,51 @@ class ToolNameCodec {
   }
 }
 
-/** 对 LLM API 的单次请求超时（毫秒）—— 复杂生成任务可能需要数分钟 */
-const LLM_REQUEST_TIMEOUT_MS = 300_000;
+/** 默认流空闲超时（秒，2026-12-14 由 120s 抬升至 600s 并按供应商可配置） */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 600;
 
 /**
- * 流空闲看门狗阈值（D2，验收报告 2026-10-31）：流式生成期 chunk 持续到达，
- * 120s 零字节 = 死连接（socket 静默死亡无 FIN/RST，read 永不返回）——判死。
- * SSE keep-alive ping 字节同样算活性（读循环按「任何 read 返回」重置）。
+ * 流空闲看门狗默认阈值（毫秒，与 DEFAULT_STREAM_IDLE_TIMEOUT_SEC 单源对齐）：
+ * 流式生成期 chunk 持续到达，连续零字节超过阈值 = 死连接（socket 静默死亡无 FIN/RST，
+ * read 永不返回）——判死。SSE keep-alive ping 字节同样算活性（读循环按「任何 read 返回」重置）。
+ * 供应商可在「设置 → 模型服务」覆写为 30–3600s 或 0（不限制）。
  */
-export const STREAM_IDLE_TIMEOUT_MS = 120_000;
+export const STREAM_IDLE_TIMEOUT_MS = DEFAULT_STREAM_IDLE_TIMEOUT_SEC * 1000;
+
+/** 对 LLM API 的默认响应头超时（毫秒）——与流空闲默认阈值对齐，避免建连阶段早于看门狗超时 */
+const LLM_REQUEST_TIMEOUT_MS = STREAM_IDLE_TIMEOUT_MS;
 
 /**
- * LLM 专用 undici Agent（2026-09-26 terminated P0）：Node 全局 fetch 的 undici
- * 默认 bodyTimeout=300s——body 两次数据块之间空闲超 5 分钟即掐流（实测 failed
- * 回合最后字节→final 恰好 300.000s）。深度推理模型思考静默可超 5 分钟，属正常
- * 流不是死流 → bodyTimeout=0 关闭空闲超时；headersTimeout 抬到 600s 防慢网关
- * 误杀。仅作用于 LLM 请求（fetchWithRetry 单点注入），不影响其余全局 fetch。
+ * LLM 专用 undici Agent 配置：
+ *   - bodyTimeout=0（2026-09-26 terminated P0）：关闭 Node 全局 fetch 默认 300s body 空闲超时，
+ *     防止深度推理模型思考静默超 5 分钟被底层掐流；
+ *   - headersTimeout=0（2026-12-14 可配置流空闲超时）：解除固定响应头天花板，避免用户配置
+ *     >600s 或 0（不限制）时被 undici 暗杀；响应头阶段超时统一由 fetchWithRetry 单点执法。
+ * 仅作用于 LLM 请求（fetchWithRetry 单点注入），不影响其余全局 fetch。
  */
-const llmFetchAgent = new UndiciAgent({ bodyTimeout: 0, headersTimeout: 600_000 });
+const LLM_FETCH_AGENT_OPTIONS = { bodyTimeout: 0, headersTimeout: 0 } as const;
+const llmFetchAgent = new UndiciAgent(LLM_FETCH_AGENT_OPTIONS);
 
-/** 测试钩子：断言 fetch 请求携带 LLM 专用 dispatcher（bodyTimeout=0 契约锁） */
+/** 测试钩子：断言 fetch 请求携带 LLM 专用 dispatcher（实例同一性契约锁） */
 export const __llmFetchAgentForTest = llmFetchAgent;
+
+/** 测试钩子：断言 LLM 专用 undici Agent 构造配置同时禁用 bodyTimeout 与 headersTimeout */
+export const __llmFetchAgentOptionsForTest: {
+  readonly bodyTimeout: number;
+  readonly headersTimeout: number;
+} = LLM_FETCH_AGENT_OPTIONS;
+
+/**
+ * 归一化单次 provider 实例的有效超时阈值（毫秒）：
+ *   - 0：明确禁用响应头与流空闲自动超时（仅受调用方 AbortSignal 中断）
+ *   - 有限正数：按自定义毫秒数生效
+ *   - 其余（undefined / 负数 / NaN / Infinity）：安全回落默认 STREAM_IDLE_TIMEOUT_MS（600s）
+ */
+function resolveEffectiveStreamTimeoutMs(raw: number | undefined): number {
+  if (raw === 0) return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  return STREAM_IDLE_TIMEOUT_MS;
+}
 
 /** 最大重试次数（初次请求 + 重试 = maxRetries+1 次总尝试） */
 const MAX_LLM_RETRIES = 5;
@@ -205,6 +229,14 @@ export function buildStreamErrorMessage(
   return `${main}${STREAM_ERROR_DETAILS_SEP}HTTP ${status} ${trimmed}`;
 }
 
+/** 安全读取未知异常对象的 name 字段（避免对非对象/null 异常做不安全类型断言） */
+function getErrorName(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'name' in err) {
+    return String((err as { name: unknown }).name);
+  }
+  return undefined;
+}
+
 /** 可中断退避睡眠：调用方 abort 时立即以 AbortError 拒绝（不睡完剩余时间） */
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -226,16 +258,18 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * 带指数退避重试的 fetch 包装（请求建立阶段）。
  *
- * 可重试错误（429/500/502/503 + 网络异常）按指数退避重试；429 尊重
+ * 可重试错误（429/500/502/503 + 瞬态网络异常）按指数退避重试；429 尊重
  * Retry-After 头（退避取 max(指数档位, Retry-After)，封顶 60s）。
  *
- * signal 语义（2026-09-08 修复——此前 AbortSignal.timeout 覆盖调用方 signal，
- * 导致流式路径被迫绕过本函数、429 直停）：
- *   - 调用方 signal（可选）全程有效：建连 / 退避等待 / body 读取均可中断
- *   - 请求超时只覆盖「建连 + 响应头」：响应头到达即 clearTimeout，流式 body
- *     读取不受超时掐断（只受调用方 signal 控制）——组合经 AbortSignal.any
- *   - 调用方 abort 触发的 AbortError 原样上抛；cause 里的网络层真实原因
- *     （ECONNREFUSED 等）提升到错误消息
+ * signal 与超时语义：
+ *   - 调用方 signal（可选）全程有效：建连 / 退避等待 / body 读取均可中断；
+ *     与响应头超时同拍竞争时调用方中断优先（抛出 AbortError，不误报超时、不重试）
+ *   - 响应头超时只覆盖「建连 + 响应头」：timeoutMs === 0 时不挂计时器（仅透传
+ *     callerSignal）；timeoutMs > 0 时经 AbortSignal.any 合并，响应头到达即 clearTimeout，
+ *     流式 body 读取改由 SSE 读循环看门狗与调用方 signal 控制
+ *   - 响应头阶段超时直接抛出类型化错误 StreamIdleTimeout 且绝不重试（避免向慢网关
+ *     重复提交大请求、成倍消耗 token）
+ *   - 真实网络异常的 cause（ECONNREFUSED 等）提升到错误消息
  *
  * 重试耗尽语义：可重试状态码耗尽 → 返回最后的 response（调用方统一按
  * !response.ok 抛带响应体文案的业务错，用户能看到「访问量过大」类原因）；
@@ -261,21 +295,24 @@ async function fetchWithRetry(
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     retryCounter.count = attempt;
-    // 超时 controller 在响应头到达后 clear（见下）——只保护建连阶段
-    const timeoutCtrl = new AbortController();
-    const timer = setTimeout(() => timeoutCtrl.abort(), timeoutMs);
-    const signal = callerSignal
-      ? AbortSignal.any([callerSignal, timeoutCtrl.signal])
-      : timeoutCtrl.signal;
+    // 超时 controller 在响应头到达后 clear（见下）——只保护建连与响应头阶段；
+    // timeoutMs === 0 时不创建计时器，避免挂起任何自动超时
+    const timeoutCtrl = timeoutMs > 0 ? new AbortController() : undefined;
+    const timer = timeoutCtrl ? setTimeout(() => timeoutCtrl.abort(), timeoutMs) : undefined;
+    const signal = timeoutCtrl
+      ? callerSignal
+        ? AbortSignal.any([callerSignal, timeoutCtrl.signal])
+        : timeoutCtrl.signal
+      : callerSignal;
     try {
       // dispatcher 为 undici 扩展字段（全局 fetch 透传读取）——类型层用交集断言，
       // 不落入 any
       const response = await fetch(url, {
         ...options,
-        signal,
+        ...(signal ? { signal } : {}),
         dispatcher: llmFetchAgent,
       } as RequestInit & { dispatcher: UndiciAgent });
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       if (response.ok || !RETRYABLE_STATUS.has(response.status)) {
         return response;
       }
@@ -283,14 +320,28 @@ async function fetchWithRetry(
       lastResponse = response;
       lastError = new Error(`HTTP ${response.status}`);
     } catch (err) {
-      clearTimeout(timer);
-      const e = err as Error;
-      // 调用方主动中断：立即上抛（不消耗重试配额）
-      if (callerSignal?.aborted && e.name === 'AbortError') throw e;
-      if (e.name === 'AbortError' && !timeoutCtrl.signal.aborted) throw e;
+      if (timer !== undefined) clearTimeout(timer);
+      const errObj = err instanceof Error ? err : undefined;
+      const errName = getErrorName(err);
+      // 调用方主动中断优先（含与 timeoutCtrl 同拍竞争）：立即上抛 AbortError，不消耗重试配额
+      if (callerSignal?.aborted) {
+        if (errName === 'AbortError') throw err;
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      // 响应头阶段超时：立即抛类型化 StreamIdleTimeout，绝不重试
+      if (timeoutCtrl?.signal.aborted) {
+        const timeoutErr = new Error(
+          `响应超时（${Math.round(timeoutMs / 1000)}s 未收到服务响应，疑似等待过久或连接中断；可在「设置 → 模型服务」调整该供应商的流空闲超时）`,
+        );
+        timeoutErr.name = 'StreamIdleTimeout';
+        throw timeoutErr;
+      }
+      // 底层 fetch 自行抛出非超时 AbortError 时原样上抛（不吞中断语义）
+      if (errName === 'AbortError') throw err;
       // 网络层失败：把 undici 藏在 cause 里的真实原因提升到消息（保留原始 message）
-      const cause = e.cause instanceof Error ? `：${e.cause.message}` : '';
-      lastError = new Error(`LLM 请求无法连接 ${url}：${e.message}${cause}`);
+      const message = errObj ? errObj.message : String(err);
+      const cause = errObj?.cause instanceof Error ? `：${errObj.cause.message}` : '';
+      lastError = new Error(`LLM 请求无法连接 ${url}：${message}${cause}`);
       lastResponse = null;
     }
     if (attempt < maxRetries) {
@@ -504,7 +555,9 @@ async function collectStream(stream: AsyncIterable<StreamDelta>): Promise<LLMRes
  *  （gpt-5/o 系）须用 max_completion_tokens（发 max_tokens 即 400）。
  *  forceStreaming（2026-12-10 内网网关 11101）：为 true 时 chat() 内部走
  *  chatStream() 并把 SSE 增量聚合为一次性响应——内网 WorkBuddy/CodeBuddy
- *  系网关只接受 stream:true，非流式请求会被 400 code 11101 拒绝。 */
+ *  系网关只接受 stream:true，非流式请求会被 400 code 11101 拒绝。
+ *  streamIdleTimeoutMs（2026-12-14 可配置流空闲超时）：响应头与 SSE 流空闲
+ *  统一超时阈值（毫秒）；0 表示禁用自动超时，缺省/非法值回落 600s 默认。 */
 export function createLLMProvider(
   model: { provider?: 'openai' | 'anthropic'; model: string; baseUrl?: string },
   apiKey: string,
@@ -513,9 +566,11 @@ export function createLLMProvider(
     maxTokens?: number;
     maxTokensParam?: 'max_tokens' | 'max_completion_tokens';
     forceStreaming?: boolean;
+    streamIdleTimeoutMs?: number;
   },
 ): LLMProvider {
   const provider = model.provider ?? detectPlatform(model.baseUrl);
+  const streamIdleTimeoutMs = resolveEffectiveStreamTimeoutMs(opts?.streamIdleTimeoutMs);
   if (provider === 'openai') {
     return new OpenAIProvider(
       model.model,
@@ -525,6 +580,7 @@ export function createLLMProvider(
       opts?.maxTokens,
       opts?.maxTokensParam,
       opts?.forceStreaming ?? false,
+      streamIdleTimeoutMs,
     );
   }
   if (provider === 'anthropic') {
@@ -535,6 +591,7 @@ export function createLLMProvider(
       opts?.thinking,
       opts?.maxTokens,
       opts?.forceStreaming ?? false,
+      streamIdleTimeoutMs,
     );
   }
   throw new Error(`不支持的 LLM provider: ${provider}`);
@@ -551,6 +608,7 @@ class OpenAIProvider implements LLMProvider {
     private maxTokens?: number,
     private maxTokensParam: 'max_tokens' | 'max_completion_tokens' = 'max_tokens',
     private forceStreaming = false,
+    private streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
   ) {}
 
   async chat(messages: LLMMessage[], tools?: LLMToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
@@ -583,14 +641,18 @@ class OpenAIProvider implements LLMProvider {
     }
     applyOpenAIThinking(body, this.thinking);
 
-    const response = await fetchWithRetry(apiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.apiKey}`,
+    const response = await fetchWithRetry(
+      apiUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    }, ...(signal ? [{ signal }] : []));
+      { timeoutMs: this.streamIdleTimeoutMs, ...(signal ? { signal } : {}) },
+    );
 
     if (!response.ok) {
       const errText = await response.text();
@@ -632,7 +694,18 @@ class OpenAIProvider implements LLMProvider {
     tools: LLMToolDef[] | undefined,
     signal: AbortSignal,
   ): AsyncIterable<StreamDelta> {
-    yield* chatStreamOpenAI(this.model, this.baseUrl, this.apiKey, messages, tools, signal, this.thinking, this.maxTokens, this.maxTokensParam);
+    yield* chatStreamOpenAI(
+      this.model,
+      this.baseUrl,
+      this.apiKey,
+      messages,
+      tools,
+      signal,
+      this.thinking,
+      this.maxTokens,
+      this.maxTokensParam,
+      this.streamIdleTimeoutMs,
+    );
   }
 }
 
@@ -646,6 +719,7 @@ class AnthropicProvider implements LLMProvider {
     private thinking?: ThinkingRequest,
     private maxTokens?: number,
     private forceStreaming = false,
+    private streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
   ) {}
 
   async chat(messages: LLMMessage[], tools?: LLMToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
@@ -679,15 +753,19 @@ class AnthropicProvider implements LLMProvider {
     applyAnthropicThinking(body, this.thinking);
 
     const apiUrl = `${this.baseUrl ?? 'https://api.anthropic.com'}/v1/messages`;
-    const response = await fetchWithRetry(apiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': this.apiKey,
-        'anthropic-version': '2023-06-01',
+    const response = await fetchWithRetry(
+      apiUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    }, ...(signal ? [{ signal }] : []));
+      { timeoutMs: this.streamIdleTimeoutMs, ...(signal ? { signal } : {}) },
+    );
 
     if (!response.ok) {
       const errText = await response.text();
@@ -723,7 +801,17 @@ class AnthropicProvider implements LLMProvider {
     tools: LLMToolDef[] | undefined,
     signal: AbortSignal,
   ): AsyncIterable<StreamDelta> {
-    yield* chatStreamAnthropic(this.model, this.baseUrl, this.apiKey, messages, tools, signal, this.thinking, this.maxTokens);
+    yield* chatStreamAnthropic(
+      this.model,
+      this.baseUrl,
+      this.apiKey,
+      messages,
+      tools,
+      signal,
+      this.thinking,
+      this.maxTokens,
+      this.streamIdleTimeoutMs,
+    );
   }
 }
 
@@ -750,6 +838,7 @@ async function* chatStreamOpenAI(
   thinking: ThinkingRequest | undefined,
   maxTokens?: number,
   maxTokensParam: 'max_tokens' | 'max_completion_tokens' = 'max_tokens',
+  streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
 ): AsyncIterable<StreamDelta> {
   const url = `${baseUrl ?? 'https://api.openai.com/v1'}/chat/completions`;
   const nameCodec = new ToolNameCodec(tools);
@@ -780,7 +869,7 @@ async function* chatStreamOpenAI(
       },
       body: JSON.stringify(body),
     },
-    { signal, observeRetries: retryCounter },
+    { signal, timeoutMs: streamIdleTimeoutMs, observeRetries: retryCounter },
   );
 
   if (!response.ok) {
@@ -813,13 +902,21 @@ async function* chatStreamOpenAI(
   // 且本层无 per-provider 请求塑形机制，安全起见只解析网关主动携带的末包 usage
   let usage: LLMUsage | undefined;
 
-  const abortPromise = buildAbortPromise(signal);
-  const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS); // D2：死 socket 判死
+  const abort = createAbortWatcher(signal);
+  // streamIdleTimeoutMs === 0 表示禁用空闲超时，不挂看门狗定时器
+  const idle = streamIdleTimeoutMs > 0 ? createIdleWatchdog(streamIdleTimeoutMs) : undefined;
 
   try {
     while (true) {
-      const { done, value } = await Promise.race([reader.read(), abortPromise, idle.promise]);
-      idle.reset(); // 任何字节到达即重置（keep-alive ping 同样算活性）
+      if (signal.aborted) {
+        const e = new Error('流式请求被中断');
+        e.name = 'AbortError';
+        throw e;
+      }
+      const { done, value } = await (idle
+        ? Promise.race([reader.read(), abort.promise, idle.promise])
+        : Promise.race([reader.read(), abort.promise]));
+      idle?.reset(); // 任何字节到达即重置（keep-alive ping 同样算活性）
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -880,8 +977,17 @@ async function* chatStreamOpenAI(
         if (choice.finish_reason === 'stop') finishReason = 'stop';
       }
     }
+  } catch (err) {
+    // 同拍竞争兜底：看门狗刚触发超时同时调用方也发出了 abort 时，调用方中断优先
+    if (signal.aborted && getErrorName(err) !== 'AbortError') {
+      const e = new Error('流式请求被中断');
+      e.name = 'AbortError';
+      throw e;
+    }
+    throw err;
   } finally {
-    idle.dispose(); // 收尾解除看门狗（迟到火情防护）
+    idle?.dispose(); // 收尾解除看门狗（迟到火情防护）
+    abort.dispose(); // 收尾移除 abort 监听（防 signal 跨轮复用泄漏与迟到 unhandledRejection）
     reader.cancel().catch(() => {});
   }
 
@@ -915,6 +1021,7 @@ async function* chatStreamAnthropic(
   signal: AbortSignal,
   thinking: ThinkingRequest | undefined,
   maxTokens?: number,
+  streamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
 ): AsyncIterable<StreamDelta> {
   const url = `${baseUrl ?? 'https://api.anthropic.com'}/v1/messages`;
   const nameCodec = new ToolNameCodec(tools);
@@ -955,7 +1062,7 @@ async function* chatStreamAnthropic(
       },
       body: JSON.stringify(body),
     },
-    { signal, observeRetries: anthropicRetries },
+    { signal, timeoutMs: streamIdleTimeoutMs, observeRetries: anthropicRetries },
   );
 
   if (!response.ok) {
@@ -986,13 +1093,21 @@ async function* chatStreamAnthropic(
   let usagePrompt: number | undefined;
   let usageCompletion: number | undefined;
 
-  const abortPromise = buildAbortPromise(signal);
-  const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS); // D2：死 socket 判死
+  const abort = createAbortWatcher(signal);
+  // streamIdleTimeoutMs === 0 表示禁用空闲超时，不挂看门狗定时器
+  const idle = streamIdleTimeoutMs > 0 ? createIdleWatchdog(streamIdleTimeoutMs) : undefined;
 
   try {
     while (true) {
-      const { done, value } = await Promise.race([reader.read(), abortPromise, idle.promise]);
-      idle.reset(); // 任何字节到达即重置（keep-alive ping 同样算活性）
+      if (signal.aborted) {
+        const e = new Error('流式请求被中断');
+        e.name = 'AbortError';
+        throw e;
+      }
+      const { done, value } = await (idle
+        ? Promise.race([reader.read(), abort.promise, idle.promise])
+        : Promise.race([reader.read(), abort.promise]));
+      idle?.reset(); // 任何字节到达即重置（keep-alive ping 同样算活性）
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -1062,8 +1177,17 @@ async function* chatStreamAnthropic(
         }
       }
     }
+  } catch (err) {
+    // 同拍竞争兜底：看门狗刚触发超时同时调用方也发出了 abort 时，调用方中断优先
+    if (signal.aborted && getErrorName(err) !== 'AbortError') {
+      const e = new Error('流式请求被中断');
+      e.name = 'AbortError';
+      throw e;
+    }
+    throw err;
   } finally {
-    idle.dispose(); // 收尾解除看门狗（迟到火情防护）
+    idle?.dispose(); // 收尾解除看门狗（迟到火情防护）
+    abort.dispose(); // 收尾移除 abort 监听（防 signal 跨轮复用泄漏与迟到 unhandledRejection）
     reader.cancel().catch(() => {});
   }
 
@@ -1084,10 +1208,6 @@ async function* chatStreamAnthropic(
   yield { type: 'done', finishReason, ...(anthropicUsage ? { usage: anthropicUsage } : {}) };
 }
 
-/**
- * 构造一个在 signal abort 时 reject 的 promise，用于与 reader.read() 竞速实现中断。
- * 如果 signal 已 abort，promise 立即 reject。
- */
 /**
  * 流空闲看门狗（D2）：读循环与本 promise 竞速——任何字节到达即 reset 重置计时；
  * 超时 reject 类型化错误（name='StreamIdleTimeout'）→ 走既有错误路径：回合 failed →
@@ -1110,7 +1230,7 @@ function createIdleWatchdog(timeoutMs: number): {
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => {
       const err = new Error(
-        `流空闲超时（${Math.round(timeoutMs / 1000)}s 无数据，疑似连接中断）`,
+        `流空闲超时（${Math.round(timeoutMs / 1000)}s 无数据，疑似连接中断；可在「设置 → 模型服务」调整该供应商的流空闲超时）`,
       );
       err.name = 'StreamIdleTimeout';
       rejectFn?.(err);
@@ -1122,27 +1242,46 @@ function createIdleWatchdog(timeoutMs: number): {
     promise,
     reset: arm,
     dispose: (): void => {
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
     },
   };
 }
 
-function buildAbortPromise(signal: AbortSignal): Promise<never> {
-  return new Promise<never>((_, reject) => {
+/**
+ * 构造一个在 signal abort 时 reject 的监听器，用于与 reader.read() 竞速实现中断。
+ * 如果 signal 已 abort，promise 立即 reject；dispose 在流收尾时移除监听，避免跨轮复用
+ * signal 时泄漏监听或事后 abort 触发 unhandledRejection。
+ */
+function createAbortWatcher(signal: AbortSignal): {
+  promise: Promise<never>;
+  dispose: () => void;
+} {
+  let onAbort: (() => void) | undefined;
+  const promise = new Promise<never>((_, reject) => {
     if (signal.aborted) {
       const e = new Error('流式请求被中断');
       e.name = 'AbortError';
       reject(e);
       return;
     }
-    signal.addEventListener(
-      'abort',
-      () => {
-        const e = new Error('流式请求被中断');
-        e.name = 'AbortError';
-        reject(e);
-      },
-      { once: true },
-    );
+    onAbort = () => {
+      const e = new Error('流式请求被中断');
+      e.name = 'AbortError';
+      reject(e);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
   });
+  promise.catch(() => {}); // 防止极窄窗口或收尾后的迟到 reject 构成 unhandledRejection
+  return {
+    promise,
+    dispose: (): void => {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = undefined;
+      }
+    },
+  };
 }

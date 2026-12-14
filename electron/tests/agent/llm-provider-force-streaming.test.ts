@@ -9,7 +9,7 @@
 // 保真度：mock 只落在全局 fetch 网络边界，provider 内部走真实 wire 构造与
 // SSE 解析；断言的是真实发出的请求体与真实聚合结果。
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 
 const mockFetch = vi.fn();
@@ -127,5 +127,77 @@ describe('forceStreaming —— 中断语义', () => {
     await expect(
       provider.chat([{ role: 'user', content: 'hi' }], undefined, ctrl.signal),
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('forceStreaming —— 流空闲超时透传（Review Focus #3）', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 死 SSE 响应：响应头已返回但 body 永不下发 */
+  function deadSseResponse(): Response {
+    const stream = new ReadableStream<Uint8Array>({ start() {} });
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+  }
+
+  it('OpenAI forceStreaming: true 遵守所配 streamIdleTimeoutMs=30s（29s 不触发，30s 触发 StreamIdleTimeout）', async () => {
+    vi.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValueOnce(deadSseResponse());
+      const provider = createLLMProvider(
+        { provider: 'openai', model: 'internal-chat' },
+        'k',
+        { forceStreaming: true, streamIdleTimeoutMs: 30_000 },
+      );
+      let settled = false;
+      const p = provider.chat([{ role: 'user', content: 'hi' }]);
+      p.then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(settled).toBe(false);
+
+      const expectIdle = expect(p).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectIdle;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Anthropic forceStreaming: true 同样遵守所配 streamIdleTimeoutMs=30s', async () => {
+    vi.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValueOnce(deadSseResponse());
+      const provider = createLLMProvider(
+        { provider: 'anthropic', model: 'claude-internal' },
+        'k',
+        { forceStreaming: true, streamIdleTimeoutMs: 30_000 },
+      );
+      let settled = false;
+      const p = provider.chat([{ role: 'user', content: 'hi' }]);
+      p.then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(settled).toBe(false);
+
+      const expectIdle = expect(p).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectIdle;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
