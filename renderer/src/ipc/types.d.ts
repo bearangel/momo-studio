@@ -1226,6 +1226,8 @@ export interface ModelProvider {
   lastVerifiedAt?: string | null;
   /** 派发并发上限（migration 088）：null = 未设置（主进程闸门按默认 3）；0 = 不限制 */
   maxConcurrency: number | null;
+  /** 流空闲超时（秒，migration 096）：null / 缺省 = 未设置（按默认 600s）；0 = 对话回合不限制；30–3600 = 自定义 */
+  streamIdleTimeoutSec?: number | null;
 }
 
 /** 默认模型引用：指向某供应商模型列表中的一个模型（v2.0 P2 起） */
@@ -3165,12 +3167,16 @@ export interface ApiSurface {
       verifiedAtCreation?: boolean;
       /** 派发并发上限（migration 088）；缺省 / null = 未设置（闸门按默认 3），0 = 不限制；非法值由主进程校验拒绝 */
       maxConcurrency?: number | null;
+      /** 流空闲超时（秒，migration 096）；缺省 / null = 未设置（按默认 600s），0 = 不限制，30–3600 = 自定义；非法值由主进程校验拒绝 */
+      streamIdleTimeoutSec?: number | null;
     }): Promise<ModelProvider>;
     update(input: {
       id: string; name?: string; baseUrl?: string; apiKey?: string;
       defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
       /** 派发并发上限（migration 088）三态：缺省 = 不改；null = 清空（按默认 3 生效）；数字 = 写入（0 = 不限制）。非法值由主进程校验拒绝 */
       maxConcurrency?: number | null;
+      /** 流空闲超时（秒，migration 096）三态：缺省 = 不改；null = 清空（按默认 600s 生效）；数字 = 写入（0 = 不限制，30–3600 = 自定义）。非法值由主进程校验拒绝 */
+      streamIdleTimeoutSec?: number | null;
     }): Promise<ModelProvider>;
     delete(id: string): Promise<{ ok: boolean }>;
     setDefault(id: string): Promise<{ ok: boolean }>;
