@@ -30,8 +30,9 @@
 // 回落为「不指派」，让显示与表单值一致；只针对来自预填、用户还没动过的值。
 // 任务看板 UI 优化（spec 2026-12-15 §4）：单任务分支改 840px 双栏——Dialog 内容区经 bodyClassName
 // 改成定高 600px 的壳（overflow-hidden，自己不滚），form 即栅格：左栏承载全部表单字段（栏内滚动，
-// 滚动条槽 D2 落在这里）、右栏描述撑满整高。字段状态机零改动，只动布局容器；批量分支暂保持
-// 单列原样（Task 6 改批量双栏与无路由入口的 520 回落）。
+// 滚动条槽 D2 落在这里）、右栏描述撑满整高。字段状态机零改动，只动布局容器。批量分支套同一双栏壳
+//（§4.3）：左栏 = 执行位置（含批量并发超限提示行）→ peer 优先级 / 执行方式区，右栏 = 批量任务书整高；
+// 无路由入口（不传 workspaceName）切批量时左栏渲染项为空，弹窗回落 520 单列（R5），切回单任务恢复 840。
 import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { TriangleAlert, Users, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
@@ -232,6 +233,11 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
 
   const routingAvailable = workspaceName !== undefined && workspaceName !== '';
   const remoteRouting = routing.mode !== 'local';
+  // 批量 + 无路由入口（spec 2026-12-15 §4.3 / R5）：会话内入口不传 workspaceName，切到批量时左栏的渲染项
+  // 为空——弹窗回落 520 单列（栅格塌一列）、批量任务书全宽整高；切回单任务恢复 840 双栏。判定只在这里算
+  // 一次，Dialog 的 width 与表单的栅格 / 单列同吃这一个值。「批量 + 有路由但选本机执行」不回落
+  //（routingAvailable 为真，左栏有执行位置——回落只看有没有路由入口，不看路由选项）
+  const batchFallback = mode === 'batch' && !routingAvailable;
   // 1.10.0 平行草稿分流（spec 2026-11-05 §5.1）：routing 组为 peer 时提交形态切换
   // ——只带 title/description/priority + draft:true（hub peer 白名单互斥编排键），
   // 执行方式区退场、不传 teamId/permissionTier；批量同口径（整批统一优先级）
@@ -724,6 +730,26 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     </>
   );
 
+  // ── 批量任务书（label + 整高 textarea，spec 2026-12-15 §4.3）：有路由入口的批量落右栏，无路由入口
+  //    回落单列时是表单的直属子项（全宽整高）。flex-1 + min-h-0 取代旧 min-h-[104px]——框吃满 label 之下
+  //    的整高，行数多时框内滚动。Preflight 给 textarea 的纵向拉伸手柄在这里拉不动（flex 主轴尺寸由 flex
+  //    定，拖出来的 inline height 不生效——真 Chromium 实测），留着是个死控件，一并关掉（与单任务右栏的
+  //    描述框同款） ──
+  const batchSheet = (
+    <>
+      <label htmlFor="create-task-batch" className="text-sm text-secondary">
+        批量任务书 · 每行一个任务
+      </label>
+      <textarea
+        id="create-task-batch"
+        value={batchText}
+        onChange={(e) => setBatchText(e.target.value)}
+        autoFocus
+        className="mt-1 w-full flex-1 min-h-0 resize-none rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
+      />
+    </>
+  );
+
   // 内容区壳（任务看板 UI 优化 spec 2026-12-15 §4.1）：经 bodyClassName 覆盖 Dialog 默认的
   // flex-1 / overflow-auto——定高 600px、自己不滚（overflow-hidden），滚动下沉到左栏。
   // 覆盖成 flex-initial（0 1 auto）：Dialog 默认的 flex-1 留不得，换成 flex-none 也不行
@@ -740,7 +766,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
       open
       onClose={onClose}
       title={mode === 'single' ? '新建任务' : '批量新建'}
-      width={840}
+      width={batchFallback ? 520 : 840}
       bodyClassName="flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col"
       headerExtra={
         <>
@@ -800,61 +826,66 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
         id={formId}
         onSubmit={handleSubmit}
         className={
-          // 单任务：双栏栅格（spec §4.1——两栏等分；h-full 吃满定高壳，两栏才有确定的高度可分）；
-          // 批量：本任务保持单列原样（Task 6 改批量双栏与 520 回落）
-          mode === 'batch'
-            ? 'flex flex-col gap-3'
+          // 双栏栅格（spec §4.1——两栏等分；h-full 吃满定高壳，两栏才有确定的高度可分）：单任务与有路由
+          // 入口的批量共用；无路由入口的批量回落单列（R5）——flex-1 吃满定高壳，批量任务书才撑得起整高
+          batchFallback
+            ? 'flex flex-1 min-h-0 flex-col gap-1'
             : 'grid h-full grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-5'
         }
       >
         {mode === 'batch' ? (
-          <>
-            <div className="flex flex-col gap-1">
-              <label htmlFor="create-task-batch" className="text-sm text-secondary">
-                批量任务书 · 每行一个任务
-              </label>
-              <textarea
-                id="create-task-batch"
-                value={batchText}
-                onChange={(e) => setBatchText(e.target.value)}
-                autoFocus
-                className="mt-1 min-h-[104px] w-full rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
-              />
-            </div>
-            {mode === 'batch' && routingAvailable && remoteRouting && batchCount > maxConcurrent && (
-              <p
-                data-testid="batch-concurrency-hint"
-                className="break-words text-xs leading-relaxed text-status-warning"
+          batchFallback ? (
+            // 无路由入口回落（R5）：单列，label 与 textarea 是表单的直属子项（全宽整高）
+            batchSheet
+          ) : (
+            <>
+              {/* 左栏：执行位置 → 批量并发超限提示行（与执行位置强相关，随其之下）→ peer 草稿优先级 /
+                  外派执行方式区（条件同现状）。栏内滚动，滚动条槽（D2）随滚动容器落在这里 */}
+              <div
+                data-testid="create-task-left-col"
+                className="flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]"
               >
-                批量 {batchCount} 行已超过目标并发上限（{maxConcurrent}）：超出部分可能被目标节点拒派
-               （declined，任务保留待处理可重试派发）。提交不会被拦截。
-              </p>
-            )}
-            {routingAvailable && (
-              <RunRoutingField
-                precheck={precheck}
-                value={routing}
-                onChange={setRouting}
-                taskCount={batchCount > 0 ? batchCount : undefined}
-                permissionTier={permissionTier}
-                onPermissionTierChange={setPermissionTier}
-              />
-            )}
-            {routingAvailable && remoteRouting && peerDraft && (
-              <Select
-                label="优先级（整批草稿统一）"
-                value={priority}
-                onChange={(e) => setPriority(e.target.value as Priority)}
-              >
-                <option value="low">低</option>
-                <option value="medium">中</option>
-                <option value="high">高</option>
-              </Select>
-            )}
-            {/* M5.3：外派执行方式区（批量分支——整批统一团队，2026-10-31 裁定）；
-                peer 草稿退场（无执行编排——接收方自行安排） */}
-            {routingAvailable && remoteRouting && !peerDraft && executionModeSection}
-          </>
+                {routingAvailable && (
+                  <RunRoutingField
+                    precheck={precheck}
+                    value={routing}
+                    onChange={setRouting}
+                    taskCount={batchCount > 0 ? batchCount : undefined}
+                    permissionTier={permissionTier}
+                    onPermissionTierChange={setPermissionTier}
+                  />
+                )}
+                {mode === 'batch' && routingAvailable && remoteRouting && batchCount > maxConcurrent && (
+                  <p
+                    data-testid="batch-concurrency-hint"
+                    className="break-words text-xs leading-relaxed text-status-warning"
+                  >
+                    批量 {batchCount} 行已超过目标并发上限（{maxConcurrent}）：超出部分可能被目标节点拒派
+                    （declined，任务保留待处理可重试派发）。提交不会被拦截。
+                  </p>
+                )}
+                {routingAvailable && remoteRouting && peerDraft && (
+                  <Select
+                    label="优先级（整批草稿统一）"
+                    value={priority}
+                    onChange={(e) => setPriority(e.target.value as Priority)}
+                  >
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                  </Select>
+                )}
+                {/* M5.3：外派执行方式区（批量分支——整批统一团队，2026-10-31 裁定）；
+                    peer 草稿退场（无执行编排——接收方自行安排） */}
+                {routingAvailable && remoteRouting && !peerDraft && executionModeSection}
+              </div>
+              {/* 右栏：批量任务书整高（spec §4.3）——textarea 是 flex 列容器的直属子项，flex-1 吃满
+                  label 之下到栏底的整高；行数多时在框内滚动 */}
+              <div data-testid="create-task-desc-col" className="flex min-h-0 flex-col gap-1">
+                {batchSheet}
+              </div>
+            </>
+          )
         ) : (
           <>
             {/* 左栏：全部表单字段（spec §4.2 / §4.4 字段序），栏内滚动。滚动条槽（D2）落在这里：

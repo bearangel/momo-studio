@@ -1980,7 +1980,7 @@ describe('CreateTaskDialog 滚动条槽（D2：落在左栏滚动容器，不落
 // 描述 textarea 是右栏的直属 flex 子项）；「定高 600 / 右栏整高 / 左栏可滚」由真 Chromium
 // 测量坐实（证据 .superpowers/sdd/2026-12-15-task-board-ui/task-5-evidence/）。
 // 字段状态机零改动：label / htmlFor / 提交链由既有用例守，本 describe 只加布局锁。
-// 批量分支本任务保持单列原样（Task 6 改批量双栏与 520 回落），不在本 describe 的射程内。
+// 批量分支不在此射程内——见文末 describe「批量模式与 520 回落（spec §4.3 / R5）」。
 describe('CreateTaskDialog 双栏布局（spec §4.1–§4.2 / §4.4）', () => {
   beforeEach(() => {
     mockTaskCreate.mockReset().mockResolvedValue({ id: 'T-100' });
@@ -2124,5 +2124,148 @@ describe('CreateTaskDialog 双栏布局（spec §4.1–§4.2 / §4.4）', () => 
     expect(
       (within(right).getByLabelText('描述 · 任务书全文，会原样发给执行 agent') as HTMLTextAreaElement).value,
     ).toBe('desc');
+  });
+});
+
+// ═══ 任务看板 UI 优化（spec 2026-12-15 §4.3 / R5）：批量模式双栏 + 无路由入口的 520 回落 ═══
+// 批量分支套 Task 5 的同一双栏壳：左栏 = 执行位置（批量并发超限提示行随其之下）→ peer 优先级 / 执行方式区，
+// 右栏 = 批量任务书整高。无路由入口（会话内入口不传 workspaceName → routingAvailable=false）切批量时左栏
+// 渲染项为空——弹窗回落 width=520 + 内容区单列，批量任务书全宽整高。判定单源
+// mode === 'batch' && !routingAvailable：Dialog 的 width 与表单的栅格 / 单列同吃这一个值（Review Focus #3，
+// 回落 / 不回落两侧各有用例）。
+// jsdom 量不了布局——这里锁结构契约（弹窗宽度 / 两栏 testid / 字段落栏 / textarea 整高类 / 表单容器类）；
+// 「回落全宽整高 / 右栏整高 / 两形态不裁内容」由真 Chromium 测量坐实（1280×800：回落形态弹窗 520、
+// 任务书 478×564 = 壳内容高 592 − label 20 − 间距 8；双栏两栏各 389、任务书 389×564；批量最高形态
+//〔外派 + 团队协作 + 超并发提示行〕左栏内容 478 高——1280×800 不滚，更矮的窗口栏内滚动、全部够得到）。
+// 字段状态机零改动：提交链、按钮文案、批量错误位由既有用例守（T8 / T9 / P2-2 / X3 / PD 各 describe）。
+describe('批量模式与 520 回落（spec §4.3 / R5）', () => {
+  beforeEach(() => {
+    mockTaskCreate.mockReset().mockResolvedValue({ id: 'T-100' });
+    mockTaskCreateBatch.mockReset().mockResolvedValue({ results: [{ ok: true, task: { id: 'T-100' } }] });
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+    mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
+    mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
+    // 目标并发上限缺省口径（超限提示行的出现条件：外派路由 + 行数 > maxConcurrent）
+    mockGetDelegationSettings.mockReset().mockResolvedValue({ acceptTasks: true, maxConcurrent: 2, hitlTimeoutMinutes: 15 });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
+  });
+
+  /** 节点序列是否按传入序先后出现（compareDocumentPosition 对 portal 进 body 的节点同样可用） */
+  function inDocumentOrder(nodes: readonly Element[]): boolean {
+    return nodes.every(
+      (node, i) => i === 0 || Boolean(nodes[i - 1]!.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING),
+    );
+  }
+
+  it('批量 + 有路由：左栏 = 执行位置（+并发提示），右栏 = 批量任务书整高', async () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    const right = screen.getByTestId('create-task-desc-col');
+    // 左栏首个字段 = 执行位置 radio 组（等预检到货，三选齐）；左栏复用单任务左栏同款类名（栏内滚动 + 槽）
+    const routingGroup = await within(left).findByRole('radiogroup', { name: '执行位置' });
+    expect(left).toHaveClass('flex', 'min-h-0', 'flex-col', 'gap-3', 'overflow-y-auto', 'pr-1', '[scrollbar-gutter:stable]');
+    // 切组内调度 + 3 行（超缺省目标并发上限 2）→ 超限提示行进场：落左栏、随执行位置之下
+    fireEvent.click(within(left).getByRole('radio', { name: '组内调度' }));
+    fireEvent.change(within(right).getByLabelText('批量任务书 · 每行一个任务'), {
+      target: { value: '任务A\n任务B\n任务C' },
+    });
+    const hint = within(left).getByTestId('batch-concurrency-hint');
+    expect(hint).toHaveTextContent('批量 3 行已超过目标并发上限（2）');
+    // 外派执行方式区同在左栏、在提示行之后（左栏 = 执行位置 → 并发提示 → 执行方式）
+    expect(
+      inDocumentOrder([routingGroup, hint, within(left).getByRole('radiogroup', { name: '执行方式' })]),
+    ).toBe(true);
+    // 任务书不在左栏
+    expect(within(left).queryByLabelText(/批量任务书/)).not.toBeInTheDocument();
+    // 右栏 = label + 批量任务书：textarea 是右栏（flex 列容器）的直属子项，flex-1 吃满 label 之下的整高。
+    // resize-none：框已吃满整高，Preflight 给 textarea 的纵向拉伸手柄拉不动它（flex 主轴不听 inline height，
+    // 真 Chromium 实测），留着是个死控件——与单任务右栏的描述框同款
+    const area = within(right).getByLabelText('批量任务书 · 每行一个任务');
+    expect(area).toHaveClass('flex-1', 'min-h-0', 'resize-none');
+    expect(right).toHaveClass('flex', 'flex-col', 'min-h-0');
+    expect(area.parentElement).toBe(right);
+    // 弹窗宽仍 840；两栏是栅格表单的直属子项（单任务同款栅格）
+    const dialog = screen.getByRole('dialog');
+    const form = dialog.querySelector('form')!;
+    expect(dialog.style.width).toBe('840px');
+    expect(form).toHaveClass('grid', 'h-full', 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)]', 'gap-5');
+    expect(left.parentElement).toBe(form);
+    expect(right.parentElement).toBe(form);
+  });
+
+  // Review Focus #3：回落一侧
+  it('批量 + 无路由（会话内入口）：回落 width=520 单列，任务书全宽整高', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.style.width).toBe('520px');
+    expect(screen.queryByTestId('create-task-left-col')).toBeNull();
+    expect(screen.queryByTestId('create-task-desc-col')).toBeNull();
+    // 单列回落：表单不再是栅格，改作吃满定高壳的 flex 列（flex-1）——任务书才撑得起整高
+    const form = dialog.querySelector('form')!;
+    expect(form).toHaveClass('flex', 'flex-col', 'flex-1', 'min-h-0');
+    expect(form).not.toHaveClass('grid');
+    const area = screen.getByLabelText('批量任务书 · 每行一个任务');
+    expect(area).toHaveClass('flex-1', 'min-h-0');
+    // 全宽 = label 与 textarea 是表单的直属子项，中间没有栏容器
+    expect(area.parentElement).toBe(form);
+  });
+
+  it('切回单任务恢复 840 双栏', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    expect(screen.getByRole('dialog').style.width).toBe('520px');
+    // 同一 render 内切回单任务：宽度回 840、两栏回归、批量任务书退场
+    fireEvent.click(screen.getByRole('radio', { name: '单任务' }));
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
+    expect(screen.getByTestId('create-task-left-col')).toBeInTheDocument();
+    expect(screen.getByTestId('create-task-desc-col')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/批量任务书/)).not.toBeInTheDocument();
+  });
+
+  // Review Focus #3：不回落一侧——回落只看 routingAvailable，不看路由选项
+  it('批量 + 有路由但选本机执行：不回落（左栏有执行位置）', async () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    // 路由保持缺省本机（remoteRouting=false）；等预检到货（组内调度可选）再断言宽度
+    await within(left).findByRole('radio', { name: '组内调度' });
+    expect(within(left).getByRole('radio', { name: '本机执行' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
+    expect(screen.getByTestId('create-task-desc-col')).toBeInTheDocument();
+  });
+
+  it('批量 + peer 草稿：左栏 = 执行位置→优先级（整批草稿统一），执行方式区退场', async () => {
+    mockRoutingPrecheck.mockResolvedValue(peerPrecheckFixture());
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    fireEvent.click(await within(left).findByRole('radio', { name: '指定节点' }));
+    expect(
+      inDocumentOrder([
+        within(left).getByRole('radiogroup', { name: '执行位置' }),
+        within(left).getByLabelText('优先级（整批草稿统一）'),
+      ]),
+    ).toBe(true);
+    // peer 草稿退场语义不变：批量分支没有执行方式区（接收方自行安排）
+    expect(within(left).queryByRole('radiogroup', { name: '执行方式' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radiogroup', { name: '执行方式' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
   });
 });
