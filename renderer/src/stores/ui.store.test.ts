@@ -282,18 +282,23 @@ describe('ui.store 任务详情抽屉宽度持久化', () => {
     const { useUiStore } = await loadStore();
     useUiStore.getState().setTaskDetailWidth(780.6);
 
-    expect(useUiStore.getState().taskDetailWidth).toBe(780);
-    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 780 });
+    // 四舍五入（R-P7：与 spec §5.1 及 Interfaces 注释 Math.round 一致）
+    expect(useUiStore.getState().taskDetailWidth).toBe(781);
+    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 781 });
 
-    // 重新加载 store 后仍恢复用户保存的 780
+    // 重新加载 store 后仍恢复用户保存的 781
     const reloaded = await loadStore();
-    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(780);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(781);
 
     // 超上限钳 1200、低于下限钳 480
     reloaded.useUiStore.getState().setTaskDetailWidth(2000);
     expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(1200);
     reloaded.useUiStore.getState().setTaskDetailWidth(100);
     expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(480);
+
+    // 非有限输入回落默认 640（R-P8：照 setLauncherHeight 防御形态）
+    reloaded.useUiStore.getState().setTaskDetailWidth(Number.NaN);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(640);
   });
 
   it('resetTaskDetailWidth() 恢复 640 并写回持久化', async () => {

@@ -98,7 +98,7 @@ interface UiState {
   launcherHeight: number;
   setLauncherHeight: (height: number) => void;
   resetLauncherHeight: () => void;
-  /** 任务详情抽屉宽度（px，随 ui.taskDetail.v1 全局持久化；提交时钳制到 [MIN, MAX]） */
+  /** 任务详情抽屉宽度（px，随 ui.taskDetail.v1 全局持久化；提交时钳制到 [MIN, MAX]，非有限输入回落默认） */
   taskDetailWidth: number;
   setTaskDetailWidth: (width: number) => void;
   resetTaskDetailWidth: () => void;
@@ -212,9 +212,9 @@ const persistLauncherHeight = (height: number): void => {
   }
 };
 
-// 提交时钳制任务详情抽屉宽度到 [MIN, MAX] 并取整（spec §5.1；合同用例 780.6 → 780，去尾取整）
+// 提交时钳制任务详情抽屉宽度到 [MIN, MAX] 并四舍五入（spec §5.1；sidebarWidths / launcherHeight 同款）
 const clampTaskDetailWidth = (w: number): number =>
-  Math.min(TASK_DETAIL_WIDTH_MAX, Math.max(TASK_DETAIL_WIDTH_MIN, Math.trunc(w)));
+  Math.min(TASK_DETAIL_WIDTH_MAX, Math.max(TASK_DETAIL_WIDTH_MIN, Math.round(w)));
 
 // 启动时读取任务详情抽屉持久化宽度（spec §5.1）：非有限数值或超 [MIN, MAX] →
 // 回落默认 640（非法值不信任、不钳制补救——sidebarWidths 同款纪律）
@@ -292,7 +292,10 @@ export const useUiStore = create<UiState>((set) => ({
   },
   taskDetailWidth: initialTaskDetailWidth,
   setTaskDetailWidth: (width) => {
-    const next = clampTaskDetailWidth(width);
+    const next =
+      typeof width === 'number' && Number.isFinite(width)
+        ? clampTaskDetailWidth(width)
+        : TASK_DETAIL_WIDTH_DEFAULT;
     persistTaskDetailWidth(next);
     set({ taskDetailWidth: next });
   },
