@@ -187,6 +187,8 @@ git commit -m "feat: 任务详情按宽度阈值 900 切换左功能区/右描�
 5. `'视口钳制不覆写存储值'`（Review Focus #5）——store 存 1100，`window.innerWidth = 1000`（80% = 800）→ aside 宽 800，`useUiStore.getState().taskDetailWidth` 仍 1100；`window.innerWidth = 1600` → 宽 1100 恢复；resize 事件（`fireEvent.resize(window)`）后同断言。
 6. `'手柄可访问性契约：role=separator + aria-orientation=vertical + aria-label'`。
 7. `'ESC 让位嵌套弹窗行为不变'`——既有用例（drawer test 行 148 起）跑绿即可，不新写。
+8. `'轻点手柄（未拖动）不覆写存储值'`（执行期修订 R-P9：照 `SessionLauncher` 先例「有看得见的变化才落库」）——store 1100、`window.innerWidth = 1000`（显示 800）：同一 `clientX` 的 pointerDown + pointerUp → `setTaskDetailWidth` 未被调用，store 仍 1100。
+9. `'拖拽预览同受视口钳制'`（执行期修订 R-P10，所见即所得）——`window.innerWidth = 1000`（上限 800）：拖到远超上限 → 预览宽度止于 800，不出现「拖时双栏、松手回落」。
 
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -195,7 +197,7 @@ Expected: 新用例 FAIL（无手柄 / 固定 380）。
 
 - [ ] **Step 3: 实现**（`TaskDetailDrawer.tsx`）
 
-要点：`w-[380px]` → `style={{ width: effectiveWidth }}`；`stored = useUiStore((s) => s.taskDetailWidth)`、`previewWidth` 本地态（拖拽中）；视口钳制 `min(stored, floor(window.innerWidth * TASK_DETAIL_VIEWPORT_RATIO))` 下限保底 `TASK_DETAIL_WIDTH_MIN`，挂 `resize` 监听（passive）更新一个视口态；`effectiveWidth = previewWidth ?? 视口钳制值`；手柄 = 左缘全高 12px 命中区 + 内部 pill（`w-1 h-10 bg-strong rounded-full`，hover/拖拽中 `bg-accent-500` + `h-[60px]`），`role="separator"` + `aria-orientation="vertical"` + `aria-label="调整任务详情宽度（双击重置默认宽度）"`，`cursor-ew-resize touch-none`；拖拽机制逐条照 `Sidebar.tsx`（pointer capture try/catch、window move/up/cancel、up 提交钳制值、双击重置、拖拽中容器 `select-none`）；`<TaskDetailPanel taskId={taskId} onClose={onClose} width={effectiveWidth} />`。进场动画 `translate-x-full` 语义不变。
+要点：`w-[380px]` → `style={{ width: effectiveWidth }}`；`stored = useUiStore((s) => s.taskDetailWidth)`、`previewWidth` 本地态（拖拽中）；视口钳制 `clampToViewport(w) = max(TASK_DETAIL_WIDTH_MIN, min(w, floor(window.innerWidth * TASK_DETAIL_VIEWPORT_RATIO)))`，**存储值与拖拽预览同受此钳制**：`effectiveWidth = clampToViewport(previewWidth ?? stored)`（执行期修订 R-P10——预览与松手后同口径，杜绝「拖时双栏、松手回落」）；挂 `resize` 监听（passive）更新一个视口态；手柄 = 左缘全高 12px 命中区 + 内部 pill（`w-1 h-10 bg-strong rounded-full`，hover/拖拽中 `bg-accent-500` + `h-[60px]`），`role="separator"` + `aria-orientation="vertical"` + `aria-label="调整任务详情宽度（双击重置默认宽度）"`，`cursor-ew-resize touch-none`；拖拽机制照 `Sidebar.tsx`（pointer capture try/catch、window move/up/cancel、双击重置、拖拽中容器 `select-none`），**提交条件照 `SessionLauncher.tsx`**（执行期修订 R-P9：起点取按下时的 effectiveWidth，up / pointercancel 时仅当钳制后的提交值 ≠ 起点显示宽度才调 `setTaskDetailWidth`——轻点不覆写存储偏好）；拖拽中组件卸载：移除 window 监听、不提交；`<TaskDetailPanel taskId={taskId} onClose={onClose} width={effectiveWidth} />`。进场动画 `translate-x-full` 语义不变。
 
 - [ ] **Step 4: 跑测试确认通过**
 
