@@ -59,7 +59,7 @@ git checkout main && git pull && git checkout -b feat/task-board-ui
 
 用例（名字即合同）：
 1. `'默认宽度 640，常量边界与设计一致；无持久化/损坏 JSON/超界值回落默认 640'`——断言五个常量值；`localStorage.setItem(DETAIL_KEY, '{broken')` 重载 → 640；`{width: 200}` 与 `{width: 20000}` 重载 → 640。
-2. `'setTaskDetailWidth(780) 钳制取整并持久化到 ui.taskDetail.v1'`——`setTaskDetailWidth(780.6)` → 780；`JSON.parse(localStorage.getItem(DETAIL_KEY))` → `{width: 780}`；`setTaskDetailWidth(2000)` → 1200；`setTaskDetailWidth(100)` → 480；重载后仍 780。
+2. `'setTaskDetailWidth(780) 钳制取整并持久化到 ui.taskDetail.v1'`——`setTaskDetailWidth(780.6)` → **781**（四舍五入，与 spec §5.1 及 Interfaces 注释 `Math.round` 一致；执行期修订 R-P7——原稿误写 780）；`JSON.parse(localStorage.getItem(DETAIL_KEY))` → `{width: 781}`；`setTaskDetailWidth(2000)` → 1200；`setTaskDetailWidth(100)` → 480；`setTaskDetailWidth(Number.NaN)` → 640（非有限输入回落默认，照 `setLauncherHeight` 防御形态，R-P8）；重载后仍 781。
 3. `'resetTaskDetailWidth() 恢复 640 并写回持久化'`。
 
 - [ ] **Step 3: 跑测试确认失败**
