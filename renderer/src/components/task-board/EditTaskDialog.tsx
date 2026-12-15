@@ -7,6 +7,9 @@
 // 提交走 task.store.update（后端 task:update 剥离 status，状态仍由
 // transition 通道独占——编辑不会误触状态机）。
 // 仅非终态任务渲染入口（终态任务的执行事实已定，编辑元数据无意义）。
+// 任务看板 UI 优化（spec 2026-12-15 §4.5）：套新建任务弹窗同款 840px 双栏壳——左栏承载全部
+// 表单字段（栏内滚动，滚动条槽 D2 落在这里）、右栏描述撑满整高；编辑弹窗没有批量模式与分组
+// 字段。字段状态机零改动，只动布局容器（壳类名的取舍见 Dialog 处注释）。
 //
 // 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / 定值清单 §5c-5d）：「委派目标」是
 // 选择类界面——候选只列可用成员，所属插件在本工作空间停用的智能体不列。当前指派正是这样的
@@ -211,15 +214,25 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
     }
   };
 
-  // 内容区固定滚动条槽（F4；真机验收 D2：只在本弹窗经 bodyClassName 传，Dialog 原子件
-  // 不全局加——否则 1000px 双栏壳的 overflow-hidden 内容区右侧也会多出 8px 槽）
+  // 内容区壳（任务看板 UI 优化 spec 2026-12-15 §4.1 / §4.5）：与新建任务弹窗同款双栏壳（两个弹窗的
+  // 字段集不同，壳只是一组类名——各自内联，不抽共享组件）。经 bodyClassName 覆盖 Dialog 默认的
+  // flex-1 / overflow-auto：定高 600px、自己不滚（overflow-hidden），滚动下沉到左栏。
+  // 覆盖成 flex-initial（0 1 auto）：Dialog 默认的 flex-1 留不得，换成 flex-none 也不行
+  //（真 Chromium 实测，与新建任务弹窗同一组结论）：
+  //   - 留 flex-1（basis 0%）：弹窗高度不定，栅格的 h-full 无处解析 → 栅格涨到内容高、左栏不滚；
+  //   - 换 flex-none（不收缩）：视口高 < 750px（弹窗总高 717.5 + 上下 16px×2）时壳仍占 600px，footer 被
+  //     顶出弹窗盒，再矮就出视口（1280×720 即出 12.5px）——F4「按钮常驻可见」回归（按钮行就在 footer 里）。
+  // flex-initial 基准 600：放得下时定高，放不下时收缩——footer 始终在视口内，收缩量由左栏滚动
+  // 与描述框变矮吸收。
+  // 滚动条槽（F4 / D2）不在这里带：壳带槽会在右侧多出 8px 空槽，槽随滚动容器落左栏
+  //（Dialog 原子件不全局加）
   return (
     <Dialog
       open
       onClose={onClose}
       title={`编辑任务 #${task.id}`}
-      width={480}
-      bodyClassName="[scrollbar-gutter:stable]"
+      width={840}
+      bodyClassName="flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col"
       footer={
         <div className="flex w-full items-center gap-3">
           {/* 保存失败的提示常驻 footer（F4 修复环，2026-12-09 评审）：不随内容滚动、
@@ -244,139 +257,155 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
         </div>
       }
     >
-      <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
-        <Input label="标题*" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
-        <div className="flex flex-col gap-1">
+      <form
+        id={formId}
+        onSubmit={handleSubmit}
+        className="grid h-full grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-5"
+      >
+        {/* 左栏：表单字段（spec §4.5 字段序；编辑弹窗没有分组字段），栏内滚动。滚动条槽（D2）落在
+            这里：壳 overflow-hidden 不带槽，栏内字段滚动时不横移 */}
+        <div
+          data-testid="edit-task-left-col"
+          className="flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]"
+        >
+          <Input label="标题*" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
+          {canRoute && precheck !== null && (
+            <RunRoutingField
+              precheck={precheck}
+              value={routing}
+              onChange={setRouting}
+              permissionTier={permissionTier}
+              onPermissionTierChange={setPermissionTier}
+            />
+          )}
+          {!peerNodeSelected && (
+            <>
+              <Select
+                label="委派目标类型"
+                value={targetKind}
+                onChange={(e) => setTargetKind(e.target.value as TargetKind)}
+              >
+                <option value="none">不指派</option>
+                <option value="agent">agent</option>
+                <option value="team">团队</option>
+                <option value="session">会话</option>
+              </Select>
+              {targetKind === 'agent' && (
+                <Select
+                  label="委派目标"
+                  value={assigneeAgentId}
+                  onChange={(e) => setAssigneeAgentId(e.target.value)}
+                >
+                  {/* 当前指派的智能体所属插件已停用：它不进候选（选择类界面不列），以中性占位选项
+                      选中态占位——value 就是当前指派的实例 id，直接保存 = 指派保持不变 */}
+                  {assigneeUnavailable && (
+                    <option value={assigneeAgentId} disabled>
+                      请选择 agent（当前指派的智能体所属插件已停用）
+                    </option>
+                  )}
+                  <option value="">请选择 agent</option>
+                  {assignments.map((a) => (
+                    <option key={a.instanceId} value={a.instanceId}>
+                      {a.agentName}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              {targetKind === 'team' && (
+                <Select label="委派目标" value={targetTeamId} onChange={(e) => setTargetTeamId(e.target.value)}>
+                  <option value="">请选择团队</option>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              {targetKind === 'session' && (
+                <Select
+                  label="委派目标"
+                  value={targetSessionId}
+                  onChange={(e) => setTargetSessionId(e.target.value)}
+                >
+                  <option value="">请选择会话</option>
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </>
+          )}
+          <Select label="优先级" value={priority} onChange={(e) => setPriority(e.target.value as Priority)}>
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+          </Select>
+          {/* 循环规则（Task 12）：六段式 RecurrenceField 取代旧下拉 + 零散输入；位置紧接
+              优先级之后（定值 V04）。value 是打开瞬间的规则快照，只被组件挂载时读一次 */}
+          <RecurrenceField value={task.recurrenceRule ?? null} onChange={setRecurrence} />
+          <div className="flex flex-col gap-1">
+            <Input
+              label="计划开始"
+              type="datetime-local"
+              value={scheduledAt}
+              onChange={(e) => setScheduledAt(e.target.value)}
+            />
+            {/* 说明行（定值 V44 / V45）：当前规则是时间点规则（cron: 前缀）时才显示——
+                不重复 / 间隔 / 报错（rule 为 null）时不显示 */}
+            {recurrence.rule !== null && recurrence.rule.startsWith('cron:') && (
+              <p className="text-xs leading-4 text-tertiary">
+                留空：带时间点规则的任务，启动后等到下一个时间点再跑
+              </p>
+            )}
+          </div>
+          {/* D8 验收策略（2026-11-19）：任务级属性——巡检/循环选自动（零打扰），交付型选人工 */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs text-secondary">验收方式</span>
+            <label className="flex items-start gap-2 rounded-md border border-subtle px-2.5 py-2 text-xs">
+              <input
+                type="radio"
+                name="edit-acceptance-policy"
+                className="mt-0.5"
+                checked={acceptancePolicy === 'auto'}
+                onChange={() => setAcceptancePolicy('auto')}
+              />
+              <span>
+                <span className="text-primary">自动验收</span>
+                <span className="block text-tertiary">执行完成即结束，失败才提醒（循环 / 巡检推荐）。</span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 rounded-md border border-subtle px-2.5 py-2 text-xs">
+              <input
+                type="radio"
+                name="edit-acceptance-policy"
+                className="mt-0.5"
+                checked={acceptancePolicy === 'manual'}
+                onChange={() => setAcceptancePolicy('manual')}
+              />
+              <span>
+                <span className="text-primary">人工验收</span>
+                <span className="block text-tertiary">提交后待裁决（交付型任务）。</span>
+              </span>
+            </label>
+          </div>
+        </div>
+        {/* 右栏：描述整高（spec §4.5）——textarea 是 flex 列容器的直属子项，flex-1 吃满 label 与底部
+            提示行之间的整高；长任务书在框内滚动。label 与新建任务弹窗同款（评审 R3 同壳原则）；
+            label→框间距 4px 同新建右栏：只由容器的 gap-1 给，textarea 不带旧的 mt-1（带上会叠加成 8px）。
+            预填值是打开瞬间的 task.description 快照（K8，由打开的重置 effect 写入） */}
+        <div data-testid="edit-task-desc-col" className="flex min-h-0 flex-col gap-1">
           <label htmlFor="edit-task-desc" className="text-sm text-secondary">
-            描述
+            描述<span className="text-xs text-tertiary"> · 任务书全文，会原样发给执行 agent</span>
           </label>
           <textarea
             id="edit-task-desc"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            className="mt-1 min-h-[80px] w-full rounded border border-subtle bg-surface-2 px-3 py-2 text-[13px] text-primary focus:border-focus focus:outline-none"
+            className="w-full flex-1 min-h-0 resize-none rounded border border-subtle bg-surface-2 px-3 py-2 text-[13px] leading-relaxed text-primary focus:border-focus focus:outline-none"
           />
-        </div>
-        {canRoute && precheck !== null && (
-          <RunRoutingField
-            precheck={precheck}
-            value={routing}
-            onChange={setRouting}
-            permissionTier={permissionTier}
-            onPermissionTierChange={setPermissionTier}
-          />
-        )}
-        {!peerNodeSelected && (
-        <>
-        <Select
-          label="委派目标类型"
-          value={targetKind}
-          onChange={(e) => setTargetKind(e.target.value as TargetKind)}
-        >
-          <option value="none">不指派</option>
-          <option value="agent">agent</option>
-          <option value="team">团队</option>
-          <option value="session">会话</option>
-        </Select>
-        {targetKind === 'agent' && (
-          <Select
-            label="委派目标"
-            value={assigneeAgentId}
-            onChange={(e) => setAssigneeAgentId(e.target.value)}
-          >
-            {/* 当前指派的智能体所属插件已停用：它不进候选（选择类界面不列），以中性占位选项
-                选中态占位——value 就是当前指派的实例 id，直接保存 = 指派保持不变 */}
-            {assigneeUnavailable && (
-              <option value={assigneeAgentId} disabled>
-                请选择 agent（当前指派的智能体所属插件已停用）
-              </option>
-            )}
-            <option value="">请选择 agent</option>
-            {assignments.map((a) => (
-              <option key={a.instanceId} value={a.instanceId}>
-                {a.agentName}
-              </option>
-            ))}
-          </Select>
-        )}
-        {targetKind === 'team' && (
-          <Select label="委派目标" value={targetTeamId} onChange={(e) => setTargetTeamId(e.target.value)}>
-            <option value="">请选择团队</option>
-            {teams.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </Select>
-        )}
-        {targetKind === 'session' && (
-          <Select
-            label="委派目标"
-            value={targetSessionId}
-            onChange={(e) => setTargetSessionId(e.target.value)}
-          >
-            <option value="">请选择会话</option>
-            {sessions.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </Select>
-        )}
-        </>
-        )}
-        <Select label="优先级" value={priority} onChange={(e) => setPriority(e.target.value as Priority)}>
-          <option value="low">低</option>
-          <option value="medium">中</option>
-          <option value="high">高</option>
-        </Select>
-        {/* 循环规则（Task 12）：六段式 RecurrenceField 取代旧下拉 + 零散输入；位置紧接
-            优先级之后（定值 V04）。value 是打开瞬间的规则快照，只被组件挂载时读一次 */}
-        <RecurrenceField value={task.recurrenceRule ?? null} onChange={setRecurrence} />
-        <div className="flex flex-col gap-1">
-          <Input
-            label="计划开始"
-            type="datetime-local"
-            value={scheduledAt}
-            onChange={(e) => setScheduledAt(e.target.value)}
-          />
-          {/* 说明行（定值 V44 / V45）：当前规则是时间点规则（cron: 前缀）时才显示——
-              不重复 / 间隔 / 报错（rule 为 null）时不显示 */}
-          {recurrence.rule !== null && recurrence.rule.startsWith('cron:') && (
-            <p className="text-xs leading-4 text-tertiary">
-              留空：带时间点规则的任务，启动后等到下一个时间点再跑
-            </p>
-          )}
-        </div>
-        {/* D8 验收策略（2026-11-19）：任务级属性——巡检/循环选自动（零打扰），交付型选人工 */}
-        <div className="flex flex-col gap-1.5">
-          <span className="text-xs text-secondary">验收方式</span>
-          <label className="flex items-start gap-2 rounded-md border border-subtle px-2.5 py-2 text-xs">
-            <input
-              type="radio"
-              name="edit-acceptance-policy"
-              className="mt-0.5"
-              checked={acceptancePolicy === 'auto'}
-              onChange={() => setAcceptancePolicy('auto')}
-            />
-            <span>
-              <span className="text-primary">自动验收</span>
-              <span className="block text-tertiary">执行完成即结束，失败才提醒（循环 / 巡检推荐）。</span>
-            </span>
-          </label>
-          <label className="flex items-start gap-2 rounded-md border border-subtle px-2.5 py-2 text-xs">
-            <input
-              type="radio"
-              name="edit-acceptance-policy"
-              className="mt-0.5"
-              checked={acceptancePolicy === 'manual'}
-              onChange={() => setAcceptancePolicy('manual')}
-            />
-            <span>
-              <span className="text-primary">人工验收</span>
-              <span className="block text-tertiary">提交后待裁决（交付型任务）。</span>
-            </span>
-          </label>
+          <p className="mt-1 text-xs leading-4 text-tertiary">支持长任务书直接粘贴；右栏随弹窗高度自适应。</p>
         </div>
       </form>
     </Dialog>
