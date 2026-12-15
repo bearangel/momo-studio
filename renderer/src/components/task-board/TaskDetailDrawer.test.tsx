@@ -4,7 +4,7 @@
 //   - 渲染:内部复用 TaskDetailPanel(props 不变)——taskId 内容出现
 //   - 关闭三通道:ESC 键 / 点遮罩 / 面板内 X 按钮 → onClose 回调
 // mock 边界对齐 TaskDetailPanel.test:session/ui store mock 为可调用 hook +
-// getState 双形态;IPC 走 window.api mock;task.store 用真实实现。
+// getState 双形态(ui store 的常量经 importOriginal 保真);IPC 走 window.api mock;task.store 用真实实现。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 

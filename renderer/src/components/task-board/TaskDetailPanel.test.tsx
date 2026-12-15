@@ -12,6 +12,8 @@
 //   - 启动失败显示错误条（不再静默吞 unhandled rejection）
 //   - 插件总闸（spec 2026-12-05 R6）：指派 agent 所属插件在本工作空间停用 → 名字旁带
 //     「插件已停用」行内标记（展示面：保留并标；2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方）
+//   - 单列分区重排（spec 2026-12-15 任务看板 UI §5.4）：头部两行 / 描述卡（空态常驻）/ 基本信息分区 /
+//     操作栏分组 / 警示块落位 / 滚动区为面板滚动容器——testid / 类名 / 结构契约锁（jsdom 量不了布局）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
