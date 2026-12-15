@@ -15,6 +15,9 @@
 //   - 单列分区重排（spec 2026-12-15 任务看板 UI §5.4）：头部两行 / 描述卡（空态常驻）/ 基本信息分区 /
 //     操作栏分组 / 警示块落位 / 分区顺序（任务描述 → … → 进入执行会话）/ 滚动区为面板滚动容器——
 //     testid / 类名 / 结构契约锁（jsdom 量不了布局）
+//   - 双栏布局（spec 2026-12-15 任务看板 UI §5.5）：width ≥ 900 切「左功能区 / 右任务描述」——阈值两侧
+//     （899 / 900）、栅格类、列内归属与左列分区序、警示块置顶、描述卡整高内滚、头部通栏 / 操作栏整宽——
+//     同为 testid / 类名 / 结构契约锁
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
@@ -684,6 +687,32 @@ function makeHumanRequest(overrides: Partial<HumanRequestRow> = {}): HumanReques
   };
 }
 
+/** 账本行（TaskChangesView 的数据面；默认一条 write_file 修改，「变更查看分区」用例同形） */
+function makeJournalEntry(overrides: Partial<JournalEntryView> = {}): JournalEntryView {
+  return {
+    id: 'je-1',
+    workspaceId: 'ws-1',
+    taskId: 'task-1',
+    sessionId: 'ses-1',
+    streamSessionId: 'ss-1',
+    toolName: 'write_file',
+    path: 'src/app.ts',
+    op: 'modify',
+    beforeHash: 'hb',
+    afterHash: 'ha',
+    oldPath: null,
+    createdAt: 1757000001000,
+    beforeText: 'a',
+    afterText: 'a\nb',
+    ...overrides,
+  };
+}
+
+/** DOM 序：b 是否排在 a 之后 */
+function follows(a: Element, b: Element): boolean {
+  return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
 describe('TaskDetailPanel run 时间线（Task 24，预览 #19）', () => {
   it('多 run 渲染：状态词 / 触发徽标 / rejected 显打回理由 / accepted 显交付摘要', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
@@ -1038,7 +1067,7 @@ describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
 
 // ═══ 单列分区重排（spec 2026-12-15-task-board-ui-design §5.4；落位表 §5.6）═══
 // jsdom 量不了布局：这里锁的是 testid / 类名 / 结构契约（DOM 序、容器归属）。
-// 用例一律不传 width（缺省 = TASK_DETAIL_WIDTH_DEFAULT 640 → 单列）；双栏分支的锁见后续任务。
+// 用例一律不传 width（缺省 = TASK_DETAIL_WIDTH_DEFAULT 640 → 单列）；双栏分支的锁见文末「双栏布局」describe。
 describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
   /** 多行描述：锁「纯文本 pre-wrap 维持」——换行与空行逐字保留，不被截断或归一 */
   const DESC = '修复导出 PDF 中文乱码。\n\n现象：\n1. 简体中文全部显示为方块';
@@ -1048,10 +1077,6 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
   /** 描述卡所在的滚动区列容器（卡 → section 分区 → 滚动区） */
   const scrollAreaOfCard = (card: HTMLElement): HTMLElement =>
     card.parentElement?.parentElement as HTMLElement;
-
-  /** DOM 序：b 是否排在 a 之后 */
-  const follows = (a: Element, b: Element): boolean =>
-    (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 
   it('头部两行：#id+徽标行与标题行分离，标题 14px/600 类名', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
@@ -1204,27 +1229,6 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     }
   });
 
-  /** 账本行（TaskChangesView 的数据面；默认一条 write_file 修改，与「变更查看分区」用例同形） */
-  function makeJournalEntry(overrides: Partial<JournalEntryView> = {}): JournalEntryView {
-    return {
-      id: 'je-1',
-      workspaceId: 'ws-1',
-      taskId: 'task-1',
-      sessionId: 'ses-1',
-      streamSessionId: 'ss-1',
-      toolName: 'write_file',
-      path: 'src/app.ts',
-      op: 'modify',
-      beforeHash: 'hb',
-      afterHash: 'ha',
-      oldPath: null,
-      createdAt: 1757000001000,
-      beforeText: 'a',
-      afterText: 'a\nb',
-      ...overrides,
-    };
-  }
-
   /** 滚动区直接子项的身份：有 testid 用 testid；两个新分区按分区标题；进入执行会话按链接文案 */
   function sectionLabel(el: Element): string {
     const testid = el.getAttribute('data-testid');
@@ -1288,5 +1292,166 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     expect(follows(pendingRequests, acceptance)).toBe(true);
     expect(follows(acceptance, changesView)).toBe(true);
     expect(follows(changesView, enterSession)).toBe(true);
+  });
+});
+
+// ═══ 双栏布局（spec 2026-12-15-task-board-ui-design §5.5；落位表 §5.6）═══
+// width ≥ TASK_DETAIL_DUAL_THRESHOLD（900）时体区切成「左功能区 / 右任务描述」两列：头部通栏、操作栏整宽。
+// jsdom 量不了布局：这里锁的是 testid / 类名 / 结构契约（容器归属、DOM 序、阈值两侧）。
+// 阈值两侧的宽度写字面量 899 / 900（不取常量）：锁的就是「899 单列、900 双栏」这两个点本身。
+describe('双栏布局（spec §5.5，阈值 900）', () => {
+  /** 头部容器：#id 所在的行 1 的父节点 */
+  const headerOf = (): HTMLElement =>
+    (screen.getByText('#task-1').parentElement as HTMLElement).parentElement as HTMLElement;
+
+  it('width=900 → 双栏：左功能区列 + 右描述列，栅格类 1.2fr/1fr', async () => {
+    mockApi.task.get.mockResolvedValue(
+      makeTask({ status: 'in_progress', description: '修复导出 PDF 中文乱码' }),
+    );
+    mockApi.task.listRuns.mockResolvedValue([makeRun({ runNo: 1 })]);
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={900} />);
+
+    const colFunctional = await screen.findByTestId('task-detail-col-functional');
+    const colDesc = screen.getByTestId('task-detail-col-desc');
+    // 体区栅格容器 = 两列的共同父节点：§5.5 定值 1.2fr / 1fr + gap-5 + p-4 + min-h-0；
+    // flex-1 = 占满头部与操作栏之间的剩余高度（操作栏因此固定在底部）
+    const grid = colFunctional.parentElement as HTMLElement;
+    expect(colDesc.parentElement).toBe(grid);
+    expect(grid).toHaveClass(
+      'grid',
+      'grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]',
+      'gap-5',
+      'p-4',
+      'min-h-0',
+      'flex-1',
+    );
+    // 两列次序 = 栅格列序：左功能区在前、右描述在后；体区里除这两列没有别的
+    expect(Array.from(grid.children)).toEqual([colFunctional, colDesc]);
+
+    // 左列（功能区）：独立滚动，分区沿用单列的纵向流间距（flex 列 + gap-4）；基本信息 / run 时间线在列内
+    expect(colFunctional).toHaveClass('flex', 'flex-col', 'gap-4', 'min-h-0', 'overflow-y-auto');
+    expect(within(colFunctional).getByText('基本信息')).toBeInTheDocument();
+    expect(within(colFunctional).getByTestId('task-run-timeline')).toBeInTheDocument();
+    expect(within(colFunctional).queryByText('任务描述')).toBeNull();
+
+    // 右列 = 任务描述分区：描述卡在列内，撑满列整高、卡内独立滚动（flex-1 min-h-0 overflow-y-auto）；
+    // 不再带单列的 max-h-[220px]（那是「卡内滚 220px」，会把右列压成一条）。
+    // 卡的 flex-1 靠右列这一侧成立：右列得是 flex 列容器，且作为栅格项带 min-h-0（默认 min-height:auto
+    // 会让长描述把栅格行撑高）——只给卡加 flex-1 不够
+    expect(within(colDesc).getByText('任务描述')).toBeInTheDocument();
+    expect(colDesc).toHaveClass('flex', 'flex-col', 'min-h-0');
+    const card = within(colDesc).getByTestId('task-detail-desc-card');
+    expect(card).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
+    expect(card).not.toHaveClass('max-h-[220px]');
+    expect(card).toHaveTextContent('修复导出 PDF 中文乱码');
+
+    // 头部通栏：头部是体区的前一个兄弟（面板根的直接子节点），不落在任一列内
+    const header = headerOf();
+    expect(grid.previousElementSibling).toBe(header);
+    expect(header).not.toContainElement(colFunctional);
+    expect(header).not.toContainElement(colDesc);
+  });
+
+  it('width=899 → 仍单列（边界）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={899} />);
+    // 先等任务行渲染出来再断言——「加载中」态下列 testid 缺席是假绿
+    await screen.findByText('#task-1');
+    expect(screen.queryByTestId('task-detail-col-functional')).toBeNull();
+    expect(screen.queryByTestId('task-detail-col-desc')).toBeNull();
+    // 仍是单列形态：描述卡在滚动区里、卡内滚 220px（不是整高内滚）
+    const card = screen.getByTestId('task-detail-desc-card');
+    expect(card).toHaveClass('max-h-[220px]');
+    expect(card).not.toHaveClass('flex-1');
+  });
+
+  it('双栏描述为空 → 右列常驻「暂无描述」', async () => {
+    mockApi.task.get.mockResolvedValue(
+      makeTask({ status: 'in_progress', description: '' }),
+    );
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={900} />);
+    const colDesc = await screen.findByTestId('task-detail-col-desc');
+    // 分区与卡都不随描述为空而消失（右列不塌陷），空态文案在右列的卡内——与单列同款（R6 两布局一致）
+    expect(within(colDesc).getByText('任务描述')).toBeInTheDocument();
+    const card = within(colDesc).getByTestId('task-detail-desc-card');
+    expect(within(card).getByText('暂无描述')).toBeInTheDocument();
+    expect(card).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
+  });
+
+  it('双栏下操作栏整宽固定底部（不在任一列内）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={900} />);
+    const colFunctional = await screen.findByTestId('task-detail-col-functional');
+    const colDesc = screen.getByTestId('task-detail-col-desc');
+    const actions = screen.getByTestId('task-detail-actions');
+    const grid = colFunctional.parentElement as HTMLElement;
+    // 操作栏是两列 grid 的兄弟节点：同一个父节点（面板根：头部 → 体区 → 操作栏）、紧跟在体区之后
+    expect(actions.parentElement).toBe(grid.parentElement);
+    expect(grid.nextElementSibling).toBe(actions);
+    expect(colFunctional).not.toContainElement(actions);
+    expect(colDesc).not.toContainElement(actions);
+    // 「固定底部」的前提：体区占满头部与操作栏之间的剩余高度且可收缩（flex-1 + min-h-0）——
+    // 不收缩的话内容一长，整个面板连操作栏一起滚（单列滚动区同一教训）
+    expect(grid).toHaveClass('flex-1', 'min-h-0');
+    expect(headerOf().nextElementSibling).toBe(grid);
+  });
+
+  it('双栏下警示块置功能区顶部', async () => {
+    mockApi.task.get.mockResolvedValue(
+      makeTask({
+        status: 'draft',
+        assigneeAgentId: null,
+        executionSessionId: null,
+        errorMessage: '指派 agent 已不在工作空间',
+      }),
+    );
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={1000} />);
+    const colFunctional = await screen.findByTestId('task-detail-col-functional');
+    const draftWarn = screen.getByText(/尚未指派委派目标/);
+    const errorBlock = screen.getByText('指派 agent 已不在工作空间');
+    const basicSection = screen.getByText('基本信息').parentElement as HTMLElement;
+    // 警示块在左列内、排在基本信息分区之前（置顶）：draft 警示是左列第一项 → errorMessage → 基本信息
+    expect(colFunctional.firstElementChild).toBe(draftWarn);
+    expect(draftWarn.parentElement).toBe(colFunctional);
+    expect(errorBlock.parentElement).toBe(colFunctional);
+    expect(basicSection.parentElement).toBe(colFunctional);
+    expect(follows(draftWarn, errorBlock)).toBe(true);
+    expect(follows(errorBlock, basicSection)).toBe(true);
+    // 警示块只落在功能区：右列（任务描述）里没有——单列是「徽标行与描述分区之间」，双栏挪进功能区顶部
+    const colDesc = screen.getByTestId('task-detail-col-desc');
+    expect(within(colDesc).queryByText(/尚未指派委派目标/)).toBeNull();
+    expect(within(colDesc).queryByText('指派 agent 已不在工作空间')).toBeNull();
+  });
+
+  it('双栏左列分区顺序：基本信息 → run 时间线 → 未决请求 → 验收操作 → 变更查看 → 进入执行会话', async () => {
+    // 六个分区全部到齐的夹具（与单列「分区顺序」用例同形）：submitted（验收操作区）+ 有 run + 有未决请求 + 账本有变更
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'submitted' }));
+    mockApi.task.listRuns.mockResolvedValue([
+      makeRun({ runNo: 1, status: 'submitted', endedAt: 2000 }),
+    ]);
+    mockApi.human.list.mockResolvedValue([makeHumanRequest({ id: 'req-1', kind: 'question' })]);
+    mockApi.journal.list.mockResolvedValue([makeJournalEntry()]);
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} width={1000} />);
+
+    // 各分区按自己的查询定位（不靠位置），等六个全部渲染出来
+    const basicSection = (await screen.findByText('基本信息')).parentElement as HTMLElement;
+    const runTimeline = await screen.findByTestId('task-run-timeline');
+    const pendingRequests = await screen.findByTestId('task-pending-requests');
+    const acceptance = await screen.findByTestId('task-acceptance');
+    const changesView = await screen.findByTestId('task-changes-view');
+    const enterSession = (await screen.findByRole('button', { name: '进入执行会话 →' }))
+      .parentElement as HTMLElement;
+    const colFunctional = screen.getByTestId('task-detail-col-functional');
+
+    // 整体钉死（失败时直接打印左列子项的实际顺序）：六个分区都是左列的直接子项，且左列里除它们之外
+    // 没有别的——本夹具无警示块；对调 / 挪位 / 中间插一项都红。单列「分区顺序」用例锁的是另一侧
+    expect(Array.from(colFunctional.children)).toEqual([
+      basicSection,
+      runTimeline,
+      pendingRequests,
+      acceptance,
+      changesView,
+      enterSession,
+    ]);
   });
 });

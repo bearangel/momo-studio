@@ -31,10 +31,13 @@
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派的 agent 所属插件在本工作
 //     空间停用时，「指派 agent」一格的名字后带「插件已停用」行内标记（展示面保留并标）；
 //     2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方
-//   - 布局（spec 2026-12-15-task-board-ui-design §5.4，单列）：头部两行（#id + 徽标行 / 标题行）
-//     + 滚动区分区（任务描述卡 → 基本信息 → run 时间线 → 未决请求 → 验收操作 → 变更查看 →
-//     进入执行会话；警示块在徽标行与描述分区之间）+ 操作栏分组（左主操作组 / 右取消任务
-//     danger-outline）；width prop 缺省 TASK_DETAIL_WIDTH_DEFAULT，双栏分支见 §5.5（后续任务）
+//   - 布局（spec 2026-12-15-task-board-ui-design §5.4 单列 / §5.5 双栏，落位表 §5.6）：按 width 派生
+//     （≥ TASK_DETAIL_DUAL_THRESHOLD 切双栏，否则单列），两种形态只换布局容器、分区内容同一批。
+//     单列：头部两行（#id + 徽标行 / 标题行）+ 滚动区分区（任务描述卡 → 基本信息 → run 时间线 →
+//     未决请求 → 验收操作 → 变更查看 → 进入执行会话；警示块在徽标行与描述分区之间）；
+//     双栏：头部通栏 + 栅格体区（左列功能区 = 警示块 + 功能分区、独立滚动；右列任务描述整高内滚）。
+//     底部操作栏两形态共用（左主操作组 / 右取消任务 danger-outline）；
+//     width prop 缺省 TASK_DETAIL_WIDTH_DEFAULT
 import { useEffect, useState } from 'react';
 import { Eye,
   Bot,
@@ -49,7 +52,11 @@ import { ipc } from '../../ipc/client';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
-import { useUiStore, TASK_DETAIL_WIDTH_DEFAULT } from '../../stores/ui.store';
+import {
+  useUiStore,
+  TASK_DETAIL_DUAL_THRESHOLD,
+  TASK_DETAIL_WIDTH_DEFAULT,
+} from '../../stores/ui.store';
 import type {
   HumanRequestKind,
   HumanRequestRow,
@@ -79,7 +86,8 @@ interface TaskDetailPanelProps {
   onClose: () => void;
   /**
    * 抽屉当前宽度（px，含拖拽预览值）。可选，缺省 TASK_DETAIL_WIDTH_DEFAULT——既有调用方与
-   * 测试不必补 prop（spec 2026-12-15 §5.3 / 评审 R4）。单列布局不消费它；双栏派生见 §5.5。
+   * 测试不必补 prop（spec 2026-12-15 §5.3 / 评审 R4）。面板按它自派生布局：
+   * ≥ TASK_DETAIL_DUAL_THRESHOLD 切双栏（§5.5），否则单列（§5.4）。
    */
   width?: number;
 }
@@ -178,9 +186,9 @@ export function TaskDetailPanel({
   onClose,
   width = TASK_DETAIL_WIDTH_DEFAULT,
 }: TaskDetailPanelProps) {
-  // width 本任务只接住 prop 与缺省值：双栏派生（width ≥ TASK_DETAIL_DUAL_THRESHOLD 切双栏）
-  // 由后续任务实现（spec 2026-12-15 §5.5），单列布局暂不消费
-  void width;
+  // 布局分支（spec 2026-12-15 §5.4 / §5.5）：宽度 ≥ 阈值切双栏（左功能区 / 右任务描述），否则单列。
+  // 只换布局容器——分区内容、条件谓词与数据流不随布局分支变
+  const dual = width >= TASK_DETAIL_DUAL_THRESHOLD;
 
   // 首帧初值：task.store 命中行（zustand 单例跨视图保留——切执行会话再切回
   // 看板时抽屉重开，列表已有该行，零等待渲染，消除「空白一段时间」）；
@@ -452,10 +460,11 @@ export function TaskDetailPanel({
   };
 
   // ── 布局分区（spec 2026-12-15 任务看板 UI §5.4 单列 / §5.5 双栏，落位表 §5.6）──────────
-  // 分区内容抽成局部变量：单列按「警示块 → 任务描述 → 功能分区」纵向排列；双栏分支（后续任务）
-  // 把功能分区放进左列、任务描述放右列——同一批分区、同一组条件谓词，数据流不随布局分支变。
+  // 分区内容抽成局部变量，两种布局复用同一批：单列按「警示块 → 任务描述 → 功能分区」纵向排列；
+  // 双栏把功能分区放进左列、任务描述放右列——同一组条件谓词，数据流不随布局分支变。
   /**
-   * 警示块：draft 未指派提示 / errorMessage / actionError（样式不变）——落在徽标行与描述分区之间。
+   * 警示块：draft 未指派提示 / errorMessage / actionError（样式不变）——单列落在徽标行与描述分区之间，
+   * 双栏置功能区（左列）顶部。
    * 「等待调度放行」不在此列：它是头部行 1 的 inline span（评审 R1，既有测试锁）
    */
   const alertBlocks = (
@@ -478,14 +487,28 @@ export function TaskDetailPanel({
     </>
   );
 
-  /** 分区 1 任务描述：分区常驻（评审 R6）——描述为空时卡内显示「暂无描述」；单列卡内滚动（max-h 220） */
+  /**
+   * 描述卡外观两布局同款（surface-2 卡 + border-subtle + rounded-md + p-3，纯文本 pre-wrap）；只有滚动模型不同：
+   * 单列卡内滚动（max-h 220）、双栏撑满右列整高（flex-1 min-h-0）。两串都是静态字面量——Tailwind 扫描可见
+   * （同 runDotClass 的纪律）
+   */
+  const descriptionCardClass = dual
+    ? 'flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary'
+    : 'max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary';
+
+  /**
+   * 分区 1 任务描述：分区常驻（评审 R6）——描述为空时卡内显示「暂无描述」。
+   * 单列：分区是滚动区的普通子项，卡内滚动（max-h 220）。双栏（§5.5）：本分区就是右列——直接做栅格项
+   * （testid task-detail-col-desc），flex 列容器 + min-h-0（栅格项默认 min-height:auto，不归零的话长描述
+   * 会把栅格行撑高、整块体区溢出），卡 flex-1 撑满列整高、卡内独立滚动
+   */
   const descriptionSection = (
-    <section>
+    <section
+      data-testid={dual ? 'task-detail-col-desc' : undefined}
+      className={dual ? 'flex min-h-0 flex-col' : undefined}
+    >
       <div className="mb-2 text-xs font-semibold text-secondary">任务描述</div>
-      <div
-        data-testid="task-detail-desc-card"
-        className="max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary"
-      >
+      <div data-testid="task-detail-desc-card" className={descriptionCardClass}>
         {task.description ? task.description : <span className="text-tertiary">暂无描述</span>}
       </div>
     </section>
@@ -810,15 +833,32 @@ export function TaskDetailPanel({
           )}
         </div>
       </div>
-      {/* 滚动区（spec §5.4：p-4 flex flex-col gap-4）——面板的滚动容器：头部与操作栏固定在上下，只有这里内滚。
+      {/* 体区（spec §5.4 单列 / §5.5 双栏）——面板的滚动容器：头部与操作栏固定在上下，只有这里内滚。
           flex 子项默认 min-height:auto 收不下去，必须 min-h-0 才能收缩到可用高度内滚（否则内容一长，
-          整个面板连头部 / 操作栏一起滚——2026-12-15 真 Chromium 最小复现实测） */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-4 text-sm flex flex-col gap-4">
-        {alertBlocks}
-        {descriptionSection}
-        {basicInfoSection}
-        {functionalSections}
-      </div>
+          整个面板连头部 / 操作栏一起滚——2026-12-15 真 Chromium 最小复现实测）。
+          两形态只换布局容器：分区内容、条件谓词与数据流不随布局分支变 */}
+      {dual ? (
+        // 双栏：栅格体区（预览定值 1.2fr / 1fr + gap-5）占满头部与操作栏之间的剩余高度；左列功能区
+        // 独立滚动（警示块置顶），右列 = 任务描述分区（整高内滚）。两列都带 min-h-0，同上
+        <div className="flex-1 min-h-0 grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] gap-5 p-4 text-sm">
+          <div
+            data-testid="task-detail-col-functional"
+            className="flex min-h-0 flex-col gap-4 overflow-y-auto"
+          >
+            {alertBlocks}
+            {basicInfoSection}
+            {functionalSections}
+          </div>
+          {descriptionSection}
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 text-sm flex flex-col gap-4">
+          {alertBlocks}
+          {descriptionSection}
+          {basicInfoSection}
+          {functionalSections}
+        </div>
+      )}
       {/* 操作栏（分组）：左组 flex-1 = 编辑 / 启动 / 暂停 / 催收尾 / 恢复（按现有资格谓词条件渲染，
           各自 flex-1）；右侧 = 取消任务（danger-outline，与主操作分离）。归档任务（readOnly）整栏
           隐藏——只能查看，不能编辑/启动等操作 */}
