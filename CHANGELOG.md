@@ -6,6 +6,19 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 全类型模糊跳词搜索、高性能文件索引与文件夹引用（alpha.98 打包）
+
+`2.1.0-alpha.98`。本轮打包覆盖 12-14/15 合入的三批特性；本节补「全类型模糊跳词搜索、高性能文件索引与文件夹引用」此前缺失的研发账本（上游只有提交与设计文档），另两批账本见下方小节（快速会话 / 协作会话体验优化、模型供应商流空闲超时可配置）。
+
+依据 spec `docs/specs/2026-12-13-unified-fuzzy-search-folder-ref-design.md`（附录 A 为独立评审裁定 R1–R4）与计划 `docs/plans/2026-12-13-unified-fuzzy-search-folder-ref.md`（13 个任务）；分支 `feat/unified-fuzzy-search-folder-ref`；消费面矩阵 `.omo/feature-matrices/2026-12-13-unified-fuzzy-search-folder-ref.md`（W1–W5 已回填）；隔离真机验收 15/15 通过。
+
+- **共享模糊引擎**（`electron/src/main/search/fuzzy-match.ts` ↔ `renderer/src/lib/fuzzy-match.ts` + 同步锁 `fuzzy-match-sync.test.ts`）：跳字子序列 + 无序多词 + 路径段匹配 + 全半角归一，长描述字段（`substring` 模式）防跳字误报，10 万多仓路径中位 2.2–8.8ms
+- **后台文件索引子进程**（`files/index/file-index-worker.ts` + `file-index-manager.ts` + `workspace-file-index.ts` + `ignore-rules.ts`）：`child_process.fork`（零 `electron` 依赖，三平台打包 G3/G4 覆盖双入口），并发度 16 BFS 零每层 `realpathSync`，逐层支持多仓 `.gitignore`（直读优先，eSafeNet `proxy` 命中密文走既有 `file-io-bridge` 解密），OS 递归监听 + 写操作联动 + >200 变更双缓冲重建 + 连崩 3 次熔断降级至重构后的 `WorkspaceFS.searchNamesWithMeta`，退出时 `stop-file-index-worker`（1000ms）早于 `closeFileIoForQuit()`
+- **任务直查 `task:search`**：轻量 SQLite 查询突破 500 条窗口（1500 任务 1.4–1.6ms），支持 `id` / 标题跳词 / 描述多词并继续排除 `dispatch`
+- **端到端文件夹引用（选择 1）**：空 `@` 经 `rootOnly` 展示过滤后根目录文件夹，目录行点击 / 回车插入 `folder` pill、行尾「进入 →」/ `→` 钻入目录（含空格目录平滑切入限定浏览器，钻入后支持多词与退格退回）；`MessageContext.folders?`（100% 兼容存量消息）在主进程展开目录结构清单（≤200 条 + 总数）与工具聚焦指引 `<folder>` 注入 Agent，合批注入与断点重放同步保留 `folders` / `sessions`；消息气泡文件夹芯片点击调用 `file.store.revealDir` 展开定位
+- **全应用其余 8 处搜索面**（`FileTree` 去二次字母重排、`RoomList`、`board.ts`、`ArchivePanel`、`TypePageShell`、`FetchDialog`、`capability-panel-model`、`SkillCategoryField`）统一接入并修掉「会话」按钮不过滤 bug
+- **悬置**：Windows 实机 + 亿赛通加密环境（`proxy` 读 `.gitignore`）待负责人复验
+
 ## [未发布] — 快速会话 / 协作会话体验优化
 
 依据 spec `docs/specs/2026-12-14-session-creation-ux-design.md`（附录 A 为 Builder Check 收口裁定 D1–D3，附录 B 为实施期修订 B1–B6 与已知限制）与计划 `docs/plans/2026-12-14-session-creation-ux.md`（8 个任务）。分支 `feat/session-creation-ux`（基线 `main@d3de5464`；整分支总审修复波 `5a009c3d`、B1 拖拽提交条件残留修复 `59202ee1`）；消费面矩阵 `.omo/feature-matrices/2026-12-14-session-creation-ux.md`（gitignored，W1–W5 已完成）；真机验收报告 `.omo/qa-reports/2026-12-14-session-creation-ux/report.md`（gitignored，隔离实例 16 pass / 0 fail / 3 n-a）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.97`）。** 背景：非默认的单人 / 多人建会要走重弹窗，高频多 agent / 团队任务每次重复选人——「建会速度」与「单人还是多人 / 团队」耦合。
