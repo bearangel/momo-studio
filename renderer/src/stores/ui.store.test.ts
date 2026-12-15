@@ -245,3 +245,64 @@ describe('ui.store 发起器高度持久化与面板开关态', () => {
     });
   });
 });
+
+// ═══ 任务详情抽屉宽度持久化（spec 2026-12-15 任务看板 UI §5.1：480–1200、默认 640） ═══
+describe('ui.store 任务详情抽屉宽度持久化', () => {
+  const DETAIL_KEY = 'ui.taskDetail.v1';
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('默认宽度 640，常量边界与设计一致；无持久化/损坏 JSON/超界值回落默认 640', async () => {
+    const mod = await loadStore();
+    expect(mod.TASK_DETAIL_WIDTH_MIN).toBe(480);
+    expect(mod.TASK_DETAIL_WIDTH_DEFAULT).toBe(640);
+    expect(mod.TASK_DETAIL_WIDTH_MAX).toBe(1200);
+    expect(mod.TASK_DETAIL_DUAL_THRESHOLD).toBe(900);
+    expect(mod.TASK_DETAIL_VIEWPORT_RATIO).toBe(0.8);
+    expect(mod.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    localStorage.setItem(DETAIL_KEY, '{broken');
+    const modBroken = await loadStore();
+    expect(modBroken.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 低于下限 480 的持久化值不信任、不钳制补救，回落默认 640
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: 200 }));
+    const modTooSmall = await loadStore();
+    expect(modTooSmall.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 高于上限 1200 的持久化值同款纪律
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: 20000 }));
+    const modTooLarge = await loadStore();
+    expect(modTooLarge.useUiStore.getState().taskDetailWidth).toBe(640);
+  });
+
+  it('setTaskDetailWidth(780) 钳制取整并持久化到 ui.taskDetail.v1', async () => {
+    const { useUiStore } = await loadStore();
+    useUiStore.getState().setTaskDetailWidth(780.6);
+
+    expect(useUiStore.getState().taskDetailWidth).toBe(780);
+    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 780 });
+
+    // 重新加载 store 后仍恢复用户保存的 780
+    const reloaded = await loadStore();
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(780);
+
+    // 超上限钳 1200、低于下限钳 480
+    reloaded.useUiStore.getState().setTaskDetailWidth(2000);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(1200);
+    reloaded.useUiStore.getState().setTaskDetailWidth(100);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(480);
+  });
+
+  it('resetTaskDetailWidth() 恢复 640 并写回持久化', async () => {
+    const { useUiStore } = await loadStore();
+    useUiStore.getState().setTaskDetailWidth(900);
+    expect(useUiStore.getState().taskDetailWidth).toBe(900);
+
+    useUiStore.getState().resetTaskDetailWidth();
+    expect(useUiStore.getState().taskDetailWidth).toBe(640);
+    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 640 });
+  });
+});

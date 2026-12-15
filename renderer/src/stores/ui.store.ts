@@ -33,6 +33,17 @@ export const LAUNCHER_HEIGHT_VIEWPORT_MARGIN = 140;
 /** 统一会话发起器高度全局持久化 key（跨工作空间共享单值 { height }） */
 const LAUNCHER_STORAGE_KEY = 'ui.sessionLauncher.v1';
 
+/** 任务详情抽屉宽度边界（px，spec 2026-12-15 任务看板 UI §5.1）：拖拽钳制与持久化值校验共用 */
+export const TASK_DETAIL_WIDTH_MIN = 480;
+export const TASK_DETAIL_WIDTH_DEFAULT = 640;
+export const TASK_DETAIL_WIDTH_MAX = 1200;
+/** 抽屉切双栏（左功能区 / 右描述）的宽度阈值；渲染期视口占比上限（后续任务消费） */
+export const TASK_DETAIL_DUAL_THRESHOLD = 900;
+export const TASK_DETAIL_VIEWPORT_RATIO = 0.8;
+
+/** 任务详情抽屉宽度全局持久化 key（跨工作空间共享单值 { width }） */
+const TASK_DETAIL_STORAGE_KEY = 'ui.taskDetail.v1';
+
 /**
  * 渲染阶段按当前视口实时钳制发起器高度（Review Focus #2）：
  * 绝不覆写 store / localStorage 中的原始偏好高度，保证大屏拖高后切小屏不裁底栏、
@@ -87,6 +98,10 @@ interface UiState {
   launcherHeight: number;
   setLauncherHeight: (height: number) => void;
   resetLauncherHeight: () => void;
+  /** 任务详情抽屉宽度（px，随 ui.taskDetail.v1 全局持久化；提交时钳制到 [MIN, MAX]） */
+  taskDetailWidth: number;
+  setTaskDetailWidth: (width: number) => void;
+  resetTaskDetailWidth: () => void;
   /** 统一会话发起器浮层状态 */
   sessionLauncher: SessionLauncherState;
   openSessionLauncher: (opts?: {
@@ -197,6 +212,41 @@ const persistLauncherHeight = (height: number): void => {
   }
 };
 
+// 提交时钳制任务详情抽屉宽度到 [MIN, MAX] 并取整（spec §5.1；合同用例 780.6 → 780，去尾取整）
+const clampTaskDetailWidth = (w: number): number =>
+  Math.min(TASK_DETAIL_WIDTH_MAX, Math.max(TASK_DETAIL_WIDTH_MIN, Math.trunc(w)));
+
+// 启动时读取任务详情抽屉持久化宽度（spec §5.1）：非有限数值或超 [MIN, MAX] →
+// 回落默认 640（非法值不信任、不钳制补救——sidebarWidths 同款纪律）
+const loadPersistedTaskDetailWidth = (): number => {
+  try {
+    const raw = localStorage.getItem(TASK_DETAIL_STORAGE_KEY);
+    if (!raw) return TASK_DETAIL_WIDTH_DEFAULT;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return TASK_DETAIL_WIDTH_DEFAULT;
+    const w = (parsed as { width?: unknown }).width;
+    if (
+      typeof w === 'number' &&
+      Number.isFinite(w) &&
+      w >= TASK_DETAIL_WIDTH_MIN &&
+      w <= TASK_DETAIL_WIDTH_MAX
+    ) {
+      return Math.round(w);
+    }
+    return TASK_DETAIL_WIDTH_DEFAULT;
+  } catch {
+    return TASK_DETAIL_WIDTH_DEFAULT;
+  }
+};
+
+const persistTaskDetailWidth = (width: number): void => {
+  try {
+    localStorage.setItem(TASK_DETAIL_STORAGE_KEY, JSON.stringify({ width }));
+  } catch {
+    // localStorage 不可用（隐私模式/配额）不阻塞交互
+  }
+};
+
 const closedLauncherState = (): SessionLauncherState => ({
   open: false,
   targetGroupId: null,
@@ -206,6 +256,7 @@ const closedLauncherState = (): SessionLauncherState => ({
 
 const initial = loadPersisted();
 const initialLauncherHeight = loadPersistedLauncherHeight();
+const initialTaskDetailWidth = loadPersistedTaskDetailWidth();
 
 export const useUiStore = create<UiState>((set) => ({
   activeView: 'im',
@@ -238,6 +289,16 @@ export const useUiStore = create<UiState>((set) => ({
   resetLauncherHeight: () => {
     persistLauncherHeight(LAUNCHER_HEIGHT_DEFAULT);
     set({ launcherHeight: LAUNCHER_HEIGHT_DEFAULT });
+  },
+  taskDetailWidth: initialTaskDetailWidth,
+  setTaskDetailWidth: (width) => {
+    const next = clampTaskDetailWidth(width);
+    persistTaskDetailWidth(next);
+    set({ taskDetailWidth: next });
+  },
+  resetTaskDetailWidth: () => {
+    persistTaskDetailWidth(TASK_DETAIL_WIDTH_DEFAULT);
+    set({ taskDetailWidth: TASK_DETAIL_WIDTH_DEFAULT });
   },
   sessionLauncher: closedLauncherState(),
   openSessionLauncher: (opts) =>
