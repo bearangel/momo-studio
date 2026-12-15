@@ -13,7 +13,8 @@
 //   - 插件总闸（spec 2026-12-05 R6）：指派 agent 所属插件在本工作空间停用 → 名字旁带
 //     「插件已停用」行内标记（展示面：保留并标；2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方）
 //   - 单列分区重排（spec 2026-12-15 任务看板 UI §5.4）：头部两行 / 描述卡（空态常驻）/ 基本信息分区 /
-//     操作栏分组 / 警示块落位 / 滚动区为面板滚动容器——testid / 类名 / 结构契约锁（jsdom 量不了布局）
+//     操作栏分组 / 警示块落位 / 分区顺序（任务描述 → … → 进入执行会话）/ 滚动区为面板滚动容器——
+//     testid / 类名 / 结构契约锁（jsdom 量不了布局）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
@@ -62,7 +63,7 @@ vi.mock('../../lib/locate-message', () => ({
 import { TaskDetailPanel } from './TaskDetailPanel';
 import { useAgentStore } from '../../stores/agent.store';
 import { useTaskStore } from '../../stores/task.store';
-import type { HumanRequestRow, ImMessage, SessionSummary, TaskRow, TaskRunRow, WorkspaceAgentMember } from '../../ipc/types';
+import type { HumanRequestRow, ImMessage, JournalEntryView, SessionSummary, TaskRow, TaskRunRow, WorkspaceAgentMember } from '../../ipc/types';
 import type { StreamState } from '../../stores/stream.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { TURN_RECONCILE_NOTICE_PREFIX } from '../../lib/turn-reconcile';
@@ -1201,5 +1202,91 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     for (const child of Array.from(scrollArea.children)) {
       expect(['SECTION', 'DIV']).toContain(child.tagName);
     }
+  });
+
+  /** 账本行（TaskChangesView 的数据面；默认一条 write_file 修改，与「变更查看分区」用例同形） */
+  function makeJournalEntry(overrides: Partial<JournalEntryView> = {}): JournalEntryView {
+    return {
+      id: 'je-1',
+      workspaceId: 'ws-1',
+      taskId: 'task-1',
+      sessionId: 'ses-1',
+      streamSessionId: 'ss-1',
+      toolName: 'write_file',
+      path: 'src/app.ts',
+      op: 'modify',
+      beforeHash: 'hb',
+      afterHash: 'ha',
+      oldPath: null,
+      createdAt: 1757000001000,
+      beforeText: 'a',
+      afterText: 'a\nb',
+      ...overrides,
+    };
+  }
+
+  /** 滚动区直接子项的身份：有 testid 用 testid；两个新分区按分区标题；进入执行会话按链接文案 */
+  function sectionLabel(el: Element): string {
+    const testid = el.getAttribute('data-testid');
+    if (testid !== null) return testid;
+    const node = el as HTMLElement;
+    if (within(node).queryByText('任务描述') !== null) return '分区:任务描述';
+    if (within(node).queryByText('基本信息') !== null) return '分区:基本信息';
+    if (within(node).queryByRole('button', { name: '进入执行会话 →' }) !== null) {
+      return '进入执行会话';
+    }
+    return `其它:<${el.tagName.toLowerCase()}>`;
+  }
+
+  it('分区顺序：任务描述 → 基本信息 → run 时间线 → 未决请求 → 验收操作 → 变更查看 → 进入执行会话', async () => {
+    // 七个分区全部到齐的夹具：submitted（验收操作区）+ 有 run + 有未决请求 + 账本有变更
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'submitted' }));
+    mockApi.task.listRuns.mockResolvedValue([
+      makeRun({ runNo: 1, status: 'submitted', endedAt: 2000 }),
+    ]);
+    mockApi.human.list.mockResolvedValue([makeHumanRequest({ id: 'req-1', kind: 'question' })]);
+    mockApi.journal.list.mockResolvedValue([makeJournalEntry()]);
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+
+    // 各分区按自己的查询定位（不靠位置），等七个全部渲染出来
+    const descSection = (await screen.findByText('任务描述')).parentElement as HTMLElement;
+    const basicSection = (await screen.findByText('基本信息')).parentElement as HTMLElement;
+    const runTimeline = await screen.findByTestId('task-run-timeline');
+    const pendingRequests = await screen.findByTestId('task-pending-requests');
+    const acceptance = await screen.findByTestId('task-acceptance');
+    const changesView = await screen.findByTestId('task-changes-view');
+    const enterSession = (await screen.findByRole('button', { name: '进入执行会话 →' }))
+      .parentElement as HTMLElement;
+
+    // 整体钉死（失败时直接打印滚动区子项的实际顺序）：七个分区都是滚动区的直接子项，且滚动区里
+    // 除它们之外没有别的——对调 / 挪位 / 中间插一项都红（下一个任务把分区拆进两列时，单列这一侧的序不许变）
+    const scrollArea = scrollAreaOfCard(screen.getByTestId('task-detail-desc-card'));
+    for (const section of [
+      descSection,
+      basicSection,
+      runTimeline,
+      pendingRequests,
+      acceptance,
+      changesView,
+      enterSession,
+    ]) {
+      expect(section.parentElement).toBe(scrollArea);
+    }
+    expect(Array.from(scrollArea.children).map(sectionLabel)).toEqual([
+      '分区:任务描述',
+      '分区:基本信息',
+      'task-run-timeline',
+      'task-pending-requests',
+      'task-acceptance',
+      'task-changes-view',
+      '进入执行会话',
+    ]);
+    // DOM 序（compareDocumentPosition）：§5.4 分区序逐对相邻
+    expect(follows(descSection, basicSection)).toBe(true);
+    expect(follows(basicSection, runTimeline)).toBe(true);
+    expect(follows(runTimeline, pendingRequests)).toBe(true);
+    expect(follows(pendingRequests, acceptance)).toBe(true);
+    expect(follows(acceptance, changesView)).toBe(true);
+    expect(follows(changesView, enterSession)).toBe(true);
   });
 });
