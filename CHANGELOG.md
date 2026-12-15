@@ -6,6 +6,19 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 快速会话 / 协作会话体验优化
+
+依据 spec `docs/specs/2026-12-14-session-creation-ux-design.md`（附录 A 为 Builder Check 收口裁定 D1–D3，附录 B 为实施期修订 B1–B6 与已知限制）与计划 `docs/plans/2026-12-14-session-creation-ux.md`（8 个任务）。分支 `feat/session-creation-ux`（基线 `main@d3de5464`；整分支总审修复波 `5a009c3d`、B1 拖拽提交条件残留修复 `59202ee1`）；消费面矩阵 `.omo/feature-matrices/2026-12-14-session-creation-ux.md`（gitignored，W1–W5 已完成）；真机验收报告 `.omo/qa-reports/2026-12-14-session-creation-ux/report.md`（gitignored，隔离实例 16 pass / 0 fail / 3 n-a）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.97`）。** 背景：非默认的单人 / 多人建会要走重弹窗，高频多 agent / 团队任务每次重复选人——「建会速度」与「单人还是多人 / 团队」耦合。
+
+### 改动
+
+- **统一发起器 `SessionLauncher`**：侧栏顶栏收为 `+ 新建会话 (⌘/Ctrl+N)` 与紧凑 `⚡`（1 击默认直达）；分段过滤（推荐 · 团队 · 智能体）+ 跨类型模糊搜索 + 多选胶囊带，底栏四段固定、仅中间列表滚动；宽 540px、默认高 520px、**底缘可拖拽调高且全局持久化**（`ui.sessionLauncher.v1`；渲染时按视口实时钳制但不覆写存储值，仅产生可见变化才提交）；常用置顶上限 6 / 最近使用 LRU 上限 5（按工作空间存 `momo.sessionLauncher.prefs.v1.<workspaceId>`；插件停用只读时隐藏不物理删除，重新启用自动恢复；已永久移出 / 解散的孤儿置顶在判满前清理）；搜索并入有效临时组合且超 10 条截断；多选「存为团队…」原地弹 `TeamDialog` 预填并在建团后切到团队页高亮新团。
+- **空会话顶栏对象胶囊 `SessionTargetCapsule`**：发出第一条消息前可原地换人——主进程 `session:updateTarget` 在单一事务内过 5 道守卫（会话存在 / `kind==='chat'` / 无消息 / 未关联任务 / 目标合法且插件可用），有消息的会话胶囊只读；无团多成员建会 / 换目标后 fire-and-forget `reconfigureScopeRuntime`，让 leader 基础作用域常驻池的 `subAgents` 快照跟上、新会话首轮即可派发。
+- **就近发起入口**：会话右键「用相同成员新开会话」、分组右键「新建会话…」、成员卡与团队卡「发起会话」（不可用成员不渲染、队长不可用时禁用）；单成员建会改落 `session_type='quick'`（2026-10-22 设计 §3.1 已就地加注，存量不回填）；`⌘N` 避让模态弹窗 / 输入法组字 / 已开态，胶囊浮层与全局发起器互斥。
+- **数据源新鲜度（沉淀为研发红线硬规则③）**：选择类弹层打开时一律无条件后台刷新 `members` / `teams` / `definitions`（先渲染缓存、异步对齐），`session:listChanged` 同时重拉 `teams`——封堵「插件启停后陈旧快照泄漏进选择类界面」；反目标：只在「打开时为空」才加载、在启停瞬间逐处手动修补。
+- **移除**：旧 `CollabSessionDialog` 与跨页草稿 `pendingCollabDraft` 删除；不给对 `task_execution` 或已有消息的会话放行换目标。
+- **门禁与悬置**：合并结果上 electron 777 文件 / 8998 用例、renderer 310 文件 / 5023 用例全绿；**Windows 真机复验（`⌘N` 在 Windows 显示为 `Ctrl+N`）、插件启停端到端、极窄窗口悬停操作条三项待负责人执行**。
+
 ## [未发布] — 模型供应商流空闲超时可配置
 
 依据 spec `docs/specs/2026-12-14-provider-stream-idle-timeout-design.md` 与 `docs/plans/2026-12-14-provider-stream-idle-timeout.md`。分支 `feat/provider-stream-idle-timeout`（基线 `main@6bfc80d3`）；消费面矩阵 `.omo/feature-matrices/2026-12-14-provider-stream-idle-timeout.md`（gitignored，W1–W5 已完成）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.97`）。** 背景：大模型生成视频或超大回复时服务端静默等待常超 2 分钟，此前 `STREAM_IDLE_TIMEOUT_MS` 硬编码 120s 直接判失败，且响应头阶段藏有 300s/600s 固定上限与超时重发 5 次；回合内自动压缩 IPC 也受 10s 硬编码门控频繁失效。
