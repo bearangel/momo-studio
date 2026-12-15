@@ -31,6 +31,10 @@
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派的 agent 所属插件在本工作
 //     空间停用时，「指派 agent」一格的名字后带「插件已停用」行内标记（展示面保留并标）；
 //     2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方
+//   - 布局（spec 2026-12-15-task-board-ui-design §5.4，单列）：头部两行（#id + 徽标行 / 标题行）
+//     + 滚动区分区（任务描述卡 → 基本信息 → run 时间线 → 未决请求 → 验收操作 → 变更查看 →
+//     进入执行会话；警示块在徽标行与描述分区之间）+ 操作栏分组（左主操作组 / 右取消任务
+//     danger-outline）；width prop 缺省 TASK_DETAIL_WIDTH_DEFAULT，双栏分支见 §5.5（后续任务）
 import { useEffect, useState } from 'react';
 import { Eye,
   Bot,
@@ -45,7 +49,7 @@ import { ipc } from '../../ipc/client';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
-import { useUiStore } from '../../stores/ui.store';
+import { useUiStore, TASK_DETAIL_WIDTH_DEFAULT } from '../../stores/ui.store';
 import type {
   HumanRequestKind,
   HumanRequestRow,
@@ -73,6 +77,11 @@ import { usePendingWrapUp } from './usePendingWrapUp';
 interface TaskDetailPanelProps {
   taskId: string;
   onClose: () => void;
+  /**
+   * 抽屉当前宽度（px，含拖拽预览值）。可选，缺省 TASK_DETAIL_WIDTH_DEFAULT——既有调用方与
+   * 测试不必补 prop（spec 2026-12-15 §5.3 / 评审 R4）。单列布局不消费它；双栏派生见 §5.5。
+   */
+  width?: number;
 }
 
 /** 面板自身轮询间隔——与 TaskBoardView 列表轮询同节奏（5s） */
@@ -164,7 +173,15 @@ const KIND_BADGE: Record<HumanRequestKind, { label: string; tone: BadgeTone }> =
 /** btn-sm（#20/#21 合同 24px 高）——Button size=sm 基类 28px，按合同覆写 */
 const BTN_SM = 'h-6 px-[9px] text-[11.5px]';
 
-export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
+export function TaskDetailPanel({
+  taskId,
+  onClose,
+  width = TASK_DETAIL_WIDTH_DEFAULT,
+}: TaskDetailPanelProps) {
+  // width 本任务只接住 prop 与缺省值：双栏派生（width ≥ TASK_DETAIL_DUAL_THRESHOLD 切双栏）
+  // 由后续任务实现（spec 2026-12-15 §5.5），单列布局暂不消费
+  void width;
+
   // 首帧初值：task.store 命中行（zustand 单例跨视图保留——切执行会话再切回
   // 看板时抽屉重开，列表已有该行，零等待渲染，消除「空白一段时间」）；
   // fetch 权威行回来再覆盖，轮询语义不变
@@ -434,28 +451,340 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
       });
   };
 
+  // ── 布局分区（spec 2026-12-15 任务看板 UI §5.4 单列 / §5.5 双栏，落位表 §5.6）──────────
+  // 分区内容抽成局部变量：单列按「警示块 → 任务描述 → 功能分区」纵向排列；双栏分支（后续任务）
+  // 把功能分区放进左列、任务描述放右列——同一批分区、同一组条件谓词，数据流不随布局分支变。
+  /**
+   * 警示块：draft 未指派提示 / errorMessage / actionError（样式不变）——落在徽标行与描述分区之间。
+   * 「等待调度放行」不在此列：它是头部行 1 的 inline span（评审 R1，既有测试锁）
+   */
+  const alertBlocks = (
+    <>
+      {task.status === 'draft' && !hasTarget && (
+        <div className="rounded bg-status-warning-tint px-3 py-2 text-xs text-status-warning">
+          任务尚未指派委派目标——点击「编辑」选择 agent / 团队 / 会话后即可启动。
+        </div>
+      )}
+      {task.errorMessage && (
+        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
+          {task.errorMessage}
+        </div>
+      )}
+      {actionError && (
+        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
+          操作失败：{actionError}
+        </div>
+      )}
+    </>
+  );
+
+  /** 分区 1 任务描述：分区常驻（评审 R6）——描述为空时卡内显示「暂无描述」；单列卡内滚动（max-h 220） */
+  const descriptionSection = (
+    <section>
+      <div className="mb-2 text-xs font-semibold text-secondary">任务描述</div>
+      <div
+        data-testid="task-detail-desc-card"
+        className="max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary"
+      >
+        {task.description ? task.description : <span className="text-tertiary">暂无描述</span>}
+      </div>
+    </section>
+  );
+
+  /** 分区 2 基本信息：2 列 meta 网格（字段集与条件渲染不变） */
+  const basicInfoSection = (
+    <section>
+      <div className="mb-2 text-xs font-semibold text-secondary">基本信息</div>
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+        <div className="flex flex-col gap-0.5">
+          <span className="text-tertiary">优先级</span>
+          <span className="text-secondary">{priorityLabel}</span>
+        </div>
+        {/* 指派 agent（展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
+            2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
+            靠外层的 flex-wrap，所以有没有标记都是同一串类名（看板卡片同形）。图标 shrink-0：名字再长
+            也不参与收缩 */}
+        {task.assigneeAgentId && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">指派 agent</span>
+            <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-secondary">
+              <span className="flex min-w-0 max-w-full items-center gap-1">
+                <Bot size={11} strokeWidth={1.75} aria-hidden className="shrink-0" />
+                <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
+                  {names.agentName(task.assigneeAgentId)}
+                </span>
+              </span>
+              {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
+            </span>
+          </div>
+        )}
+        {task.targetTeamId && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">目标团队</span>
+            <span className="inline-flex items-center gap-1 text-secondary">
+              <Users size={11} strokeWidth={1.75} aria-hidden />
+              {names.teamName(task.targetTeamId)}
+            </span>
+          </div>
+        )}
+        {task.targetSessionId && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">目标会话</span>
+            <span className="inline-flex items-center gap-1 text-secondary">
+              <MessagesSquare size={11} strokeWidth={1.75} aria-hidden />
+              {names.sessionTitle(task.targetSessionId)}
+            </span>
+          </div>
+        )}
+        {task.scheduledAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">计划开始</span>
+            <span className="inline-flex items-center gap-1 text-secondary">
+              <Calendar size={11} strokeWidth={1.75} aria-hidden />
+              {formatTime(task.scheduledAt)}
+            </span>
+          </div>
+        )}
+        {task.deadlineAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">截止时间</span>
+            <span className="inline-flex items-center gap-1 text-secondary">
+              <Clock size={11} strokeWidth={1.75} aria-hidden />
+              {formatTime(task.deadlineAt)}
+            </span>
+          </div>
+        )}
+        {task.recurrenceRule && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">循环规则</span>
+            <span className="text-secondary">{describeRecurrence(task.recurrenceRule)}</span>
+          </div>
+        )}
+        {task.recurrenceParentId && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">母任务</span>
+            <button
+              type="button"
+              onClick={() => useTaskStore.getState().setSelectedTaskId(task.recurrenceParentId)}
+              className="text-left text-accent-600 hover:underline dark:text-accent-300"
+            >
+              #{task.recurrenceParentId}
+            </button>
+          </div>
+        )}
+        {task.sourceSessionId && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">来源</span>
+            <button
+              type="button"
+              onClick={handleLocateSource}
+              className="text-left text-accent-600 hover:underline dark:text-accent-300"
+            >
+              来源消息定位
+            </button>
+          </div>
+        )}
+        <div className="flex flex-col gap-0.5">
+          <span className="text-tertiary">创建时间</span>
+          <span className="text-secondary">{formatTime(task.createdAt)}</span>
+        </div>
+        {task.startedAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">开始时间</span>
+            <span className="text-secondary">{formatTime(task.startedAt)}</span>
+          </div>
+        )}
+        {task.completedAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">结束时间</span>
+            <span className="text-secondary">{formatTime(task.completedAt)}</span>
+          </div>
+        )}
+        {task.archivedAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">归档时间</span>
+            <span className="text-secondary">{formatTime(task.archivedAt)}</span>
+          </div>
+        )}
+        {task.status === 'in_progress' && task.startedAt && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-tertiary">执行进度</span>
+            <span className="text-secondary">
+              已用 {Math.round((Date.now() - task.startedAt) / 60000)} min · {task.toolCallsUsed}{' '}
+              次工具调用
+            </span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+
+  /** 分区 3–7：run 时间线 → 未决请求 → 验收操作 → 变更查看 → 进入执行会话（渲染不变，归入分区） */
+  const functionalSections = (
+    <>
+      {/* ── run 时间线（预览合同 #19）——listRuns 按 run_no ASC；无 run 的任务整节不渲染 */}
+      {runs.length > 0 && (
+        <section data-testid="task-run-timeline" aria-label="run 时间线">
+          <div className="mb-2 text-xs font-semibold text-secondary">run 时间线</div>
+          <div className="flex flex-col">
+            {runs.map((run, i) => {
+              const deliverable =
+                run.status === 'submitted' || run.status === 'accepted'
+                  ? parseDeliverable(run.deliverableJson)
+                  : null;
+              return (
+                <div
+                  key={run.id}
+                  data-testid={`task-run-row-${run.runNo}`}
+                  className="relative flex gap-2.5 pb-[11px] last:pb-0"
+                >
+                  {i < runs.length - 1 && (
+                    <div className="absolute bottom-0 left-[4px] top-[13px] w-px bg-subtle" />
+                  )}
+                  <span
+                    aria-hidden
+                    className={`z-[1] mt-1 h-[9px] w-[9px] shrink-0 rounded-full ${runDotClass(run.status)}`}
+                  />
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium text-primary">
+                      run #{run.runNo} {RUN_STATUS_LABEL[run.status]}
+                      {TRIGGER_BADGE[run.trigger] !== undefined && (
+                        <Badge tone="neutral">{TRIGGER_BADGE[run.trigger]}</Badge>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-tertiary">
+                      {formatRunTime(run.startedAt)} –{' '}
+                      {run.endedAt !== null ? formatRunTime(run.endedAt) : '至今'}
+                    </div>
+                    {run.status === 'rejected' && run.rejectReason !== null && (
+                      <div className="mt-0.5 border-l-[3px] border-strong pl-2.5 text-[11px] leading-relaxed text-secondary">
+                        {run.rejectReason}
+                      </div>
+                    )}
+                    {deliverable !== null && (
+                      <div
+                        className="truncate text-[11px] text-tertiary"
+                        title={deliverable.summary}
+                      >
+                        交付：{deliverable.summary}
+                        {deliverable.files.length > 0 ? ` · ${deliverable.files.length} 文件` : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      {/* ── 未决请求聚合（预览合同 #20）——精简只读行 + 跳转；#7 的 N 计数仅此处展示 */}
+      {pendingRequests.length > 0 && (
+        <section data-testid="task-pending-requests">
+          <div className="mb-2 text-xs font-semibold text-secondary">
+            未决请求（{pendingRequests.length}）
+          </div>
+          <PendingRequestBlock rows={pendingRequests} onGoSession={handleGoSession} />
+        </section>
+      )}
+      {/* ── 验收操作区（预览合同 #21）——仅任务 submitted 态显示（Task 24 裁定：
+          非 submitted 不渲染，预览的禁用态示意不落地） */}
+      {task.status === 'submitted' && (
+        <section data-testid="task-acceptance">
+          <div className="mb-2 text-xs font-semibold text-secondary">验收操作</div>
+          <div className="flex flex-col gap-2 rounded-lg border border-strong p-2.5">
+            <div className="text-[11px] leading-relaxed text-tertiary">
+              已提交待验收 · 打回必填理由（空理由禁用确认），打回将生成新 run 并回到排队中。
+            </div>
+            <div className="flex flex-wrap items-center gap-[7px]">
+              <Button
+                variant="primary"
+                size="sm"
+                className={BTN_SM}
+                disabled={acceptBusy}
+                onClick={handleAccept}
+              >
+                验收通过
+              </Button>
+              <Button
+                variant="danger-outline"
+                size="sm"
+                className={BTN_SM}
+                disabled={acceptBusy}
+                onClick={() => setRejectOpen(true)}
+              >
+                打回返工
+              </Button>
+            </div>
+          </div>
+        </section>
+      )}
+      {/* 变更查看（2026-09-30 预览确认）：纯只读分区替代旧「变更与回滚」——
+          视觉与气泡 ChangesChip 同款，回滚统一走气泡右下角 TurnUndoButton
+          （仅最后气泡渲染），任务面板不感知回滚资格。会话已删除（悬空
+          executionSessionId）→ 置灰不可点（点击链路 toast 降级兜底竞态） */}
+      <TaskChangesView workspaceId={task.workspaceId} taskId={taskId} />
+      {/* 进入执行会话（分区 7 尾；已删除态同现状）。包一层块级容器：直接做 flex 子项会被
+          默认的 align-items:stretch 拉到整列宽，链接右侧的空白也变成可点 / 可悬停区 */}
+      {task.executionSessionId && (
+        <div>
+          {names.sessionExists(task.executionSessionId) ? (
+            <button
+              type="button"
+              onClick={handleEnterSession}
+              className="text-accent-600 hover:underline dark:text-accent-300"
+            >
+              进入执行会话 →
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="该任务的执行会话已被删除"
+              className="cursor-not-allowed text-tertiary"
+            >
+              执行会话已删除
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div className="flex-1 min-w-0 flex flex-col overflow-y-auto">
-      <div className="flex items-center justify-between p-3 border-b border-subtle">
-        <span className="font-medium">#{task.id}</span>
-        <div className="flex items-center gap-1">
+      {/* 头部两行（spec §5.4）：行 1 = #id + 状态徽标 + 派生徽标（待收尾 / 已归档只读）+ 等待调度放行
+          提示 + 关闭 X（右）；行 2 = 标题 14px/600；out 行再接路由行（行 3，仅 out 且有段时） */}
+      <div className="flex flex-col gap-1.5 p-3 border-b border-subtle">
+        <div className="flex items-center gap-2">
+          <span className="font-medium">#{task.id}</span>
+          <span className={status.className}>{status.label}</span>
+          {pendingWrapUp && (
+            <span
+              className={PENDING_WRAP_UP_STYLE.className}
+              title="任务仍在进行，但宿主会话当前没有运行回合"
+            >
+              {PENDING_WRAP_UP_STYLE.label}
+            </span>
+          )}
+          {readOnly && <span className="text-xs text-tertiary">已归档 · 只读</span>}
+          {task.status === 'assigned' && (
+            <span className="text-xs text-status-warning">等待调度放行</span>
+          )}
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            className="text-tertiary hover:text-primary leading-none px-1 rounded"
+            className="ml-auto text-tertiary hover:text-primary leading-none px-1 rounded"
           >
             <X size={14} strokeWidth={1.75} aria-hidden />
           </button>
         </div>
-      </div>
-      <div className="flex-1 p-4 text-sm space-y-3">
         <div>
-          {/* CONTRACT #25 头部形态：主行「#{id} {任务名}」13.5px/600；副标行
-              11px tertiary「→ 节点 · 工作站」仅 out 行渲染（本地任务整行不渲染）。
-              任务 id 本身已带 `T-` 前缀（T-001），模板不再另写 `#T-`——否则显示成
-              「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形） */}
-          <div className="text-[13.5px] font-semibold text-primary">#{task.id} {task.title}</div>
+          {/* 标题行（spec 2026-12-15 §5.4：14px/600）。CONTRACT #25 的「#{id} {任务名}」合并主行
+              自本次起拆成 #id 行 + 标题行；副标行 11px tertiary「→ 节点 · 工作站」仅 out 行渲染
+              （本地任务整行不渲染）。任务 id 本身已带 `T-` 前缀（T-001），模板不另写 `#T-`——
+              否则显示成「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形） */}
+          <div className="text-[14px] font-semibold text-primary">{task.title}</div>
           {task.delegationRole === 'out' && routeSegments.length > 0 && (
             <div data-testid="task-route-line" className="mt-0.5 flex items-center gap-2 text-[11px] text-tertiary">
               <span>→ {routeSegments.join(' · ')}</span>
@@ -480,321 +809,63 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
             </div>
           )}
         </div>
-        {task.description && (
-          <div className="whitespace-pre-wrap text-secondary">{task.description}</div>
-        )}
-        <div className="flex items-center gap-2">
-          <span className={status.className}>{status.label}</span>
-          {readOnly && <span className="text-xs text-tertiary">已归档 · 只读</span>}
-          {pendingWrapUp && (
-            <span
-              className={PENDING_WRAP_UP_STYLE.className}
-              title="任务仍在进行，但宿主会话当前没有运行回合"
-            >
-              {PENDING_WRAP_UP_STYLE.label}
-            </span>
-          )}
-          {task.status === 'assigned' && (
-            <span className="text-xs text-status-warning">等待调度放行</span>
-          )}
-        </div>
-        {task.status === 'draft' && !hasTarget && (
-          <div className="rounded bg-status-warning-tint px-3 py-2 text-xs text-status-warning">
-            任务尚未指派委派目标——点击「编辑」选择 agent / 团队 / 会话后即可启动。
-          </div>
-        )}
-        {task.errorMessage && (
-          <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
-            {task.errorMessage}
-          </div>
-        )}
-        {actionError && (
-          <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
-            操作失败：{actionError}
-          </div>
-        )}
-        <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-          <div className="flex flex-col gap-0.5">
-            <span className="text-tertiary">优先级</span>
-            <span className="text-secondary">{priorityLabel}</span>
-          </div>
-          {/* 指派 agent（展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
-              2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
-              靠外层的 flex-wrap，所以有没有标记都是同一串类名（看板卡片同形）。图标 shrink-0：名字再长
-              也不参与收缩 */}
-          {task.assigneeAgentId && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">指派 agent</span>
-              <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-secondary">
-                <span className="flex min-w-0 max-w-full items-center gap-1">
-                  <Bot size={11} strokeWidth={1.75} aria-hidden className="shrink-0" />
-                  <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
-                    {names.agentName(task.assigneeAgentId)}
-                  </span>
-                </span>
-                {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
-              </span>
-            </div>
-          )}
-          {task.targetTeamId && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">目标团队</span>
-              <span className="inline-flex items-center gap-1 text-secondary">
-                <Users size={11} strokeWidth={1.75} aria-hidden />
-                {names.teamName(task.targetTeamId)}
-              </span>
-            </div>
-          )}
-          {task.targetSessionId && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">目标会话</span>
-              <span className="inline-flex items-center gap-1 text-secondary">
-                <MessagesSquare size={11} strokeWidth={1.75} aria-hidden />
-                {names.sessionTitle(task.targetSessionId)}
-              </span>
-            </div>
-          )}
-          {task.scheduledAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">计划开始</span>
-              <span className="inline-flex items-center gap-1 text-secondary">
-                <Calendar size={11} strokeWidth={1.75} aria-hidden />
-                {formatTime(task.scheduledAt)}
-              </span>
-            </div>
-          )}
-          {task.deadlineAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">截止时间</span>
-              <span className="inline-flex items-center gap-1 text-secondary">
-                <Clock size={11} strokeWidth={1.75} aria-hidden />
-                {formatTime(task.deadlineAt)}
-              </span>
-            </div>
-          )}
-          {task.recurrenceRule && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">循环规则</span>
-              <span className="text-secondary">{describeRecurrence(task.recurrenceRule)}</span>
-            </div>
-          )}
-          {task.recurrenceParentId && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">母任务</span>
-              <button
-                type="button"
-                onClick={() => useTaskStore.getState().setSelectedTaskId(task.recurrenceParentId)}
-                className="text-left text-accent-600 hover:underline dark:text-accent-300"
-              >
-                #{task.recurrenceParentId}
-              </button>
-            </div>
-          )}
-          {task.sourceSessionId && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">来源</span>
-              <button
-                type="button"
-                onClick={handleLocateSource}
-                className="text-left text-accent-600 hover:underline dark:text-accent-300"
-              >
-                来源消息定位
-              </button>
-            </div>
-          )}
-          <div className="flex flex-col gap-0.5">
-            <span className="text-tertiary">创建时间</span>
-            <span className="text-secondary">{formatTime(task.createdAt)}</span>
-          </div>
-          {task.startedAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">开始时间</span>
-              <span className="text-secondary">{formatTime(task.startedAt)}</span>
-            </div>
-          )}
-          {task.completedAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">结束时间</span>
-              <span className="text-secondary">{formatTime(task.completedAt)}</span>
-            </div>
-          )}
-          {task.archivedAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">归档时间</span>
-              <span className="text-secondary">{formatTime(task.archivedAt)}</span>
-            </div>
-          )}
-          {task.status === 'in_progress' && task.startedAt && (
-            <div className="flex flex-col gap-0.5">
-              <span className="text-tertiary">执行进度</span>
-              <span className="text-secondary">
-                已用 {Math.round((Date.now() - task.startedAt) / 60000)} min · {task.toolCallsUsed}{' '}
-                次工具调用
-              </span>
-            </div>
-          )}
-        </div>
-        {/* ── run 时间线（预览合同 #19）——listRuns 按 run_no ASC；无 run 的任务整节不渲染 */}
-        {runs.length > 0 && (
-          <section data-testid="task-run-timeline" aria-label="run 时间线">
-            <div className="mb-2 text-xs font-semibold text-secondary">run 时间线</div>
-            <div className="flex flex-col">
-              {runs.map((run, i) => {
-                const deliverable =
-                  run.status === 'submitted' || run.status === 'accepted'
-                    ? parseDeliverable(run.deliverableJson)
-                    : null;
-                return (
-                  <div
-                    key={run.id}
-                    data-testid={`task-run-row-${run.runNo}`}
-                    className="relative flex gap-2.5 pb-[11px] last:pb-0"
-                  >
-                    {i < runs.length - 1 && (
-                      <div className="absolute bottom-0 left-[4px] top-[13px] w-px bg-subtle" />
-                    )}
-                    <span
-                      aria-hidden
-                      className={`z-[1] mt-1 h-[9px] w-[9px] shrink-0 rounded-full ${runDotClass(run.status)}`}
-                    />
-                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium text-primary">
-                        run #{run.runNo} {RUN_STATUS_LABEL[run.status]}
-                        {TRIGGER_BADGE[run.trigger] !== undefined && (
-                          <Badge tone="neutral">{TRIGGER_BADGE[run.trigger]}</Badge>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-tertiary">
-                        {formatRunTime(run.startedAt)} –{' '}
-                        {run.endedAt !== null ? formatRunTime(run.endedAt) : '至今'}
-                      </div>
-                      {run.status === 'rejected' && run.rejectReason !== null && (
-                        <div className="mt-0.5 border-l-[3px] border-strong pl-2.5 text-[11px] leading-relaxed text-secondary">
-                          {run.rejectReason}
-                        </div>
-                      )}
-                      {deliverable !== null && (
-                        <div
-                          className="truncate text-[11px] text-tertiary"
-                          title={deliverable.summary}
-                        >
-                          交付：{deliverable.summary}
-                          {deliverable.files.length > 0 ? ` · ${deliverable.files.length} 文件` : ''}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
-        {/* ── 未决请求聚合（预览合同 #20）——精简只读行 + 跳转；#7 的 N 计数仅此处展示 */}
-        {pendingRequests.length > 0 && (
-          <section data-testid="task-pending-requests">
-            <div className="mb-2 text-xs font-semibold text-secondary">
-              未决请求（{pendingRequests.length}）
-            </div>
-            <PendingRequestBlock rows={pendingRequests} onGoSession={handleGoSession} />
-          </section>
-        )}
-        {/* ── 验收操作区（预览合同 #21）——仅任务 submitted 态显示（Task 24 裁定：
-            非 submitted 不渲染，预览的禁用态示意不落地） */}
-        {task.status === 'submitted' && (
-          <section data-testid="task-acceptance">
-            <div className="mb-2 text-xs font-semibold text-secondary">验收操作</div>
-            <div className="flex flex-col gap-2 rounded-lg border border-strong p-2.5">
-              <div className="text-[11px] leading-relaxed text-tertiary">
-                已提交待验收 · 打回必填理由（空理由禁用确认），打回将生成新 run 并回到排队中。
-              </div>
-              <div className="flex flex-wrap items-center gap-[7px]">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className={BTN_SM}
-                  disabled={acceptBusy}
-                  onClick={handleAccept}
-                >
-                  验收通过
-                </Button>
-                <Button
-                  variant="danger-outline"
-                  size="sm"
-                  className={BTN_SM}
-                  disabled={acceptBusy}
-                  onClick={() => setRejectOpen(true)}
-                >
-                  打回返工
-                </Button>
-              </div>
-            </div>
-          </section>
-        )}
-        {/* 变更查看（2026-09-30 预览确认）：纯只读分区替代旧「变更与回滚」——
-            视觉与气泡 ChangesChip 同款，回滚统一走气泡右下角 TurnUndoButton
-            （仅最后气泡渲染），任务面板不感知回滚资格。会话已删除（悬空
-            executionSessionId）→ 置灰不可点（点击链路 toast 降级兜底竞态） */}
-        <TaskChangesView workspaceId={task.workspaceId} taskId={taskId} />
-        {task.executionSessionId &&
-          (names.sessionExists(task.executionSessionId) ? (
-            <button
-              type="button"
-              onClick={handleEnterSession}
-              className="text-accent-600 hover:underline dark:text-accent-300"
-            >
-              进入执行会话 →
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled
-              title="该任务的执行会话已被删除"
-              className="cursor-not-allowed text-tertiary"
-            >
-              执行会话已删除
-            </button>
-          ))}
       </div>
-      {/* 操作栏：归档任务（readOnly）整栏隐藏——只能查看，不能编辑/启动等操作 */}
+      {/* 滚动区（spec §5.4：p-4 flex flex-col gap-4）——面板的滚动容器：头部与操作栏固定在上下，只有这里内滚。
+          flex 子项默认 min-height:auto 收不下去，必须 min-h-0 才能收缩到可用高度内滚（否则内容一长，
+          整个面板连头部 / 操作栏一起滚——2026-12-15 真 Chromium 最小复现实测） */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 text-sm flex flex-col gap-4">
+        {alertBlocks}
+        {descriptionSection}
+        {basicInfoSection}
+        {functionalSections}
+      </div>
+      {/* 操作栏（分组）：左组 flex-1 = 编辑 / 启动 / 暂停 / 催收尾 / 恢复（按现有资格谓词条件渲染，
+          各自 flex-1）；右侧 = 取消任务（danger-outline，与主操作分离）。归档任务（readOnly）整栏
+          隐藏——只能查看，不能编辑/启动等操作 */}
       {!readOnly && (
-        <div className="p-3 border-t border-subtle flex gap-2">
-          {canEdit && (
-            <Button
-              variant="secondary"
-              aria-label="编辑任务"
-              onClick={() => setEditOpen(true)}
-              className="flex-1"
-            >
-              编辑
-            </Button>
-          )}
-          {canStart && (
-            <Button variant="primary" onClick={handleStart} className="flex-1">
-              启动
-            </Button>
-          )}
-          {canPause && (
-            <Button variant="ghost" onClick={handlePause} className="flex-1">
-              暂停
-            </Button>
-          )}
-          {pendingWrapUp && (
-            <Button
-              variant="ghost"
-              onClick={handleUrgeWrapUp}
-              className="flex-1"
-              title="向执行会话发送回合收尾核对提醒；若当前拿不到待办数据，提醒将不含未清项列表"
-            >
-              催收尾
-            </Button>
-          )}
-          {canResume && (
-            <Button variant="primary" onClick={handleResume} className="flex-1">
-              恢复
-            </Button>
-          )}
+        <div
+          data-testid="task-detail-actions"
+          className="p-3 border-t border-subtle flex items-center gap-2"
+        >
+          <div className="flex flex-1 gap-2">
+            {canEdit && (
+              <Button
+                variant="secondary"
+                aria-label="编辑任务"
+                onClick={() => setEditOpen(true)}
+                className="flex-1"
+              >
+                编辑
+              </Button>
+            )}
+            {canStart && (
+              <Button variant="primary" onClick={handleStart} className="flex-1">
+                启动
+              </Button>
+            )}
+            {canPause && (
+              <Button variant="ghost" onClick={handlePause} className="flex-1">
+                暂停
+              </Button>
+            )}
+            {pendingWrapUp && (
+              <Button
+                variant="ghost"
+                onClick={handleUrgeWrapUp}
+                className="flex-1"
+                title="向执行会话发送回合收尾核对提醒；若当前拿不到待办数据，提醒将不含未清项列表"
+              >
+                催收尾
+              </Button>
+            )}
+            {canResume && (
+              <Button variant="primary" onClick={handleResume} className="flex-1">
+                恢复
+              </Button>
+            )}
+          </div>
           {!terminal && (
-            <Button variant="danger" onClick={handleCancel} className="flex-1">
+            <Button variant="danger-outline" onClick={handleCancel}>
               取消任务
             </Button>
           )}

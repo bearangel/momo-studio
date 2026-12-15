@@ -24,7 +24,11 @@ vi.mock('../../stores/session.store', () => ({
     { getState: () => sessionState },
   ),
 }));
-vi.mock('../../stores/ui.store', () => ({
+// ui.store 只替换 useUiStore（可调用 hook + getState 双形态）；常量经 importOriginal 保真
+// （momo-test-rules #5 mock 收窄）——抽屉内 TaskDetailPanel 的 width 缺省值取
+// TASK_DETAIL_WIDTH_DEFAULT，整模块替换时 vitest 访问未定义导出会直接抛错（spec 2026-12-15 §5.3）
+vi.mock('../../stores/ui.store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../stores/ui.store')>()),
   useUiStore: Object.assign(
     (sel: (s: typeof uiState) => unknown) => sel(uiState),
     { getState: () => uiState },
@@ -115,15 +119,17 @@ describe('TaskDetailDrawer 详情抽屉', () => {
 
   it('渲染 taskId 对应内容(内部复用 TaskDetailPanel)', async () => {
     render(<TaskDetailDrawer taskId="task-1" onClose={() => {}} />);
-    // TaskDetailPanel 异步拉取 task.get 后渲染标题
-    expect(await screen.findByText('#task-1 抽屉示例任务')).toBeInTheDocument();
+    // TaskDetailPanel 异步拉取 task.get 后渲染标题（头部两行：#id 行 + 标题行，spec 2026-12-15 §5.4）
+    expect(await screen.findByText('#task-1')).toBeInTheDocument();
+    expect(screen.getByText('抽屉示例任务')).toBeInTheDocument();
     expect(mockApi.task.get).toHaveBeenCalledWith('task-1');
   });
 
   it('ESC 键 → onClose 回调', async () => {
     const onClose = vi.fn();
     render(<TaskDetailDrawer taskId="task-1" onClose={onClose} />);
-    await screen.findByText('#task-1 抽屉示例任务');
+    await screen.findByText('#task-1');
+    expect(screen.getByText('抽屉示例任务')).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -131,7 +137,8 @@ describe('TaskDetailDrawer 详情抽屉', () => {
   it('点击遮罩 → onClose 回调', async () => {
     const onClose = vi.fn();
     render(<TaskDetailDrawer taskId="task-1" onClose={onClose} />);
-    await screen.findByText('#task-1 抽屉示例任务');
+    await screen.findByText('#task-1');
+    expect(screen.getByText('抽屉示例任务')).toBeInTheDocument();
     // 遮罩:role=dialog 之前的 fixed 全屏层(aria-hidden)
     fireEvent.click(screen.getByTestId('drawer-backdrop'));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -140,7 +147,8 @@ describe('TaskDetailDrawer 详情抽屉', () => {
   it('面板内 X 按钮 → onClose 回调(TaskDetailPanel 既有通道透传)', async () => {
     const onClose = vi.fn();
     render(<TaskDetailDrawer taskId="task-1" onClose={onClose} />);
-    await screen.findByText('#task-1 抽屉示例任务');
+    await screen.findByText('#task-1');
+    expect(screen.getByText('抽屉示例任务')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -158,7 +166,8 @@ describe('TaskDetailDrawer 详情抽屉', () => {
         </Dialog>
       </>,
     );
-    await screen.findByText('#task-1 抽屉示例任务');
+    await screen.findByText('#task-1');
+    expect(screen.getByText('抽屉示例任务')).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(dialogOnClose).toHaveBeenCalledTimes(1);
     expect(drawerOnClose).not.toHaveBeenCalled();

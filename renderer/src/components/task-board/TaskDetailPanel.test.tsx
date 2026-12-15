@@ -37,7 +37,11 @@ vi.mock('../../stores/session.store', () => ({
     { getState: () => sessionState },
   ),
 }));
-vi.mock('../../stores/ui.store', () => ({
+// ui.store 只替换 useUiStore（可调用 hook + getState 双形态）；常量经 importOriginal 保真
+// （momo-test-rules #5 mock 收窄）——面板 width 的缺省值取 TASK_DETAIL_WIDTH_DEFAULT，
+// 整模块替换时 vitest 访问未定义导出会直接抛错（spec 2026-12-15 §5.3）
+vi.mock('../../stores/ui.store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../stores/ui.store')>()),
   useUiStore: Object.assign(
     (sel: (s: typeof uiState) => unknown) => sel(uiState),
     { getState: () => uiState },
@@ -569,7 +573,9 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
         makeTask({ status: 'in_progress', archivedAt: 1700000000000 }),
       );
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      await screen.findByText('#task-1 示例任务');
+      // 头部两行（spec 2026-12-15 §5.4）：#id 与任务名分属两个元素
+      await screen.findByText('#task-1');
+      expect(screen.getByText('示例任务')).toBeInTheDocument();
 
       expect(screen.getByText('已归档 · 只读')).toBeInTheDocument();
       expect(screen.getByText('归档时间')).toBeInTheDocument();
@@ -602,7 +608,8 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       // get 永不 resolve：证明首帧内容完全来自 store 命中行，而非 IPC 返回
       mockApi.task.get.mockReturnValue(new Promise(() => {}) as ReturnType<typeof mockApi.task.get>);
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      expect(screen.getByText('#task-1 示例任务')).toBeInTheDocument();
+      expect(screen.getByText('#task-1')).toBeInTheDocument();
+      expect(screen.getByText('示例任务')).toBeInTheDocument();
       expect(screen.queryByText('加载中...')).not.toBeInTheDocument();
     });
 
@@ -616,7 +623,8 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
       expect(screen.getByText('加载中...')).toBeInTheDocument();
       resolveGet(makeTask({ status: 'draft' }));
-      expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
+      expect(await screen.findByText('#task-1')).toBeInTheDocument();
+      expect(screen.getByText('示例任务')).toBeInTheDocument();
     });
   });
 });
@@ -820,18 +828,20 @@ describe('TaskDetailPanel 验收操作区（Task 24，预览 #21）', () => {
 });
 
 describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）', () => {
-  it('主行「#{id} {任务名}」形态（CONTRACT #25 标题）', async () => {
+  it('头部两行形态：#id 行与任务名行分离（CONTRACT #25 标题；2026-12-15 §5.4 由合并主行改两行）', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
+    expect(await screen.findByText('#task-1')).toBeInTheDocument();
+    expect(screen.getByText('示例任务')).toBeInTheDocument();
   });
 
   // 2026-12-09 修复 F2：主行模板曾写死 `#T-{id}` 前缀，而任务 id 本身已是 `T-001`，
   // 面板顶栏与看板卡片又都是 `#{id}`——于是详情标题显示成「#T-T-001」。
-  it('主行不重复前缀：id 已是 T-001 → 只显示一次（修复前是 #T-T-001）', async () => {
+  it('#id 行不重复前缀：id 已是 T-001 → 只显示一次（修复前是 #T-T-001）', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ id: 'T-001', status: 'in_progress' }));
     render(<TaskDetailPanel taskId="T-001" onClose={() => {}} />);
-    expect(await screen.findByText('#T-001 示例任务')).toBeInTheDocument();
+    expect(await screen.findByText('#T-001')).toBeInTheDocument();
+    expect(screen.getByText('示例任务')).toBeInTheDocument();
     expect(screen.queryByText(/#T-T-/)).not.toBeInTheDocument();
   });
 
@@ -876,7 +886,8 @@ describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）
   it('本地任务（delegationRole=null）→ 副标整行不渲染，hub 两口零调用', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    await screen.findByText('#task-1 示例任务');
+    await screen.findByText('#task-1');
+    expect(screen.getByText('示例任务')).toBeInTheDocument();
     expect(screen.queryByTestId('task-route-line')).not.toBeInTheDocument();
     expect(mockApi.hub.taskList).not.toHaveBeenCalled();
     expect(mockApi.hub.getNodes).not.toHaveBeenCalled();
@@ -998,8 +1009,9 @@ describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
     expect(await screen.findByRole('dialog', { name: '编辑任务 #T-A' })).toBeInTheDocument();
 
     rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
-    // 面板标题跟着换成 B，且旧的编辑弹窗不残留
-    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    // 面板标题跟着换成 B（#id 行 + 标题行），且旧的编辑弹窗不残留
+    expect(await screen.findByText('#T-B')).toBeInTheDocument();
+    expect(screen.getByText('任务 B')).toBeInTheDocument();
     // 按「编辑任务」查（不按 #T-A）：F6 缺陷的形态正是弹窗不关、标题跟着 B 变成
     // 「编辑任务 #T-B」——按 #T-A 查会在修复前也为 null，丢掉鉴别力（2026-12-09 复审）
     expect(screen.queryByRole('dialog', { name: /编辑任务/ })).not.toBeInTheDocument();
@@ -1015,7 +1027,177 @@ describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
     expect(screen.getByRole('dialog', { name: '打回返工' })).toBeInTheDocument();
 
     rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
-    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    expect(await screen.findByText('#T-B')).toBeInTheDocument();
+    expect(screen.getByText('任务 B')).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: '打回返工' })).not.toBeInTheDocument();
+  });
+});
+
+// ═══ 单列分区重排（spec 2026-12-15-task-board-ui-design §5.4；落位表 §5.6）═══
+// jsdom 量不了布局：这里锁的是 testid / 类名 / 结构契约（DOM 序、容器归属）。
+// 用例一律不传 width（缺省 = TASK_DETAIL_WIDTH_DEFAULT 640 → 单列）；双栏分支的锁见后续任务。
+describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
+  /** 多行描述：锁「纯文本 pre-wrap 维持」——换行与空行逐字保留，不被截断或归一 */
+  const DESC = '修复导出 PDF 中文乱码。\n\n现象：\n1. 简体中文全部显示为方块';
+  /** getByText 的字符串匹配不归一查询串（只归一节点文本）——多行文本查询用压平后的形态 */
+  const DESC_FLAT = DESC.replace(/\s+/g, ' ');
+
+  /** 描述卡所在的滚动区列容器（卡 → section 分区 → 滚动区） */
+  const scrollAreaOfCard = (card: HTMLElement): HTMLElement =>
+    card.parentElement?.parentElement as HTMLElement;
+
+  /** DOM 序：b 是否排在 a 之后 */
+  const follows = (a: Element, b: Element): boolean =>
+    (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+
+  it('头部两行：#id+徽标行与标题行分离，标题 14px/600 类名', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    // #id 与任务名分属两个元素（getByText 各自命中）；合并标题「#id 任务名」不再存在
+    const idEl = await screen.findByText('#task-1');
+    const titleEl = screen.getByText('示例任务');
+    expect(screen.queryByText('#task-1 示例任务')).not.toBeInTheDocument();
+    expect(titleEl).toHaveClass('text-[14px]', 'font-semibold');
+    // 行 1 = #id + 状态徽标 + 派生徽标（待收尾）+ 关闭 X；行 2 = 标题——头部容器的一对相邻子元素
+    const row1 = idEl.parentElement as HTMLElement;
+    expect(row1).toContainElement(screen.getByText('进行中'));
+    expect(row1).toContainElement(screen.getByText('待收尾'));
+    expect(row1).toContainElement(screen.getByRole('button', { name: '关闭' }));
+    expect(row1).not.toContainElement(titleEl);
+    expect(row1.nextElementSibling).toContainElement(titleEl);
+  });
+
+  it('描述进任务描述分区卡（surface-2 卡 + max-h-220 内滚类）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', description: DESC }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    expect(await screen.findByText('任务描述')).toBeInTheDocument();
+    const card = screen.getByTestId('task-detail-desc-card');
+    expect(card).toHaveClass('bg-surface-2', 'max-h-[220px]', 'overflow-y-auto');
+    // §5.4 描述卡定值：border-subtle + rounded-md + p-3，纯文本 whitespace-pre-wrap 维持
+    expect(card).toHaveClass('border', 'border-subtle', 'rounded-md', 'p-3', 'whitespace-pre-wrap');
+    // 描述文本在卡内（逐字保留换行；查询串用压平形态，见 DESC_FLAT）
+    const descEl = within(card).getByText(DESC_FLAT);
+    expect(descEl).toHaveClass('whitespace-pre-wrap');
+    expect(card.textContent).toBe(DESC);
+    // 分区标题在前、卡紧随其后（同一分区的相邻子元素）
+    expect(screen.getByText('任务描述').nextElementSibling).toBe(card);
+  });
+
+  it('描述为空 → 分区常驻 + 「暂无描述」空态（R6）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', description: '' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    expect(await screen.findByText('任务描述')).toBeInTheDocument();
+    expect(screen.getByText('暂无描述')).toBeInTheDocument();
+    // 空态文案在卡内——分区与卡都不随描述为空而消失（旧实现是 `task.description &&` 条件渲染）
+    const card = screen.getByTestId('task-detail-desc-card');
+    expect(within(card).getByText('暂无描述')).toBeInTheDocument();
+    expect(card).toHaveClass('bg-surface-2', 'max-h-[220px]', 'overflow-y-auto');
+  });
+
+  it('基本信息分区：meta 网格类名（grid-cols-2 gap-x-4 gap-y-2）', async () => {
+    // startedAt 置位：让条件字段「执行进度」也进网格（字段集与条件渲染不变）
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', startedAt: 1000 }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    const title = await screen.findByText('基本信息');
+    // 分区标题之后紧跟 meta 网格容器
+    const grid = title.nextElementSibling as HTMLElement;
+    expect(grid).toHaveClass('grid', 'grid-cols-2', 'gap-x-4', 'gap-y-2');
+    // 字段集不变：常驻字段与条件字段的标签都在网格内
+    expect(within(grid).getByText('优先级')).toBeInTheDocument();
+    expect(within(grid).getByText('创建时间')).toBeInTheDocument();
+    expect(within(grid).getByText('执行进度')).toBeInTheDocument();
+  });
+
+  it('操作栏分组：主操作组 + 取消任务 danger-outline 分离', async () => {
+    // in_progress：主操作组 = 暂停 + 催收尾；取消任务在组外右侧
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
+    const { unmount } = render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    const pause = await screen.findByRole('button', { name: '暂停' });
+    const actions = screen.getByTestId('task-detail-actions');
+    const primaryGroup = pause.parentElement as HTMLElement;
+    expect(primaryGroup.parentElement).toBe(actions);
+    expect(primaryGroup).toHaveClass('flex-1');
+    expect(pause).toHaveClass('flex-1');
+    expect(within(primaryGroup).getByRole('button', { name: '催收尾' })).toHaveClass('flex-1');
+    const cancel = within(actions).getByRole('button', { name: '取消任务' });
+    expect(cancel).toHaveClass('border-status-error', 'text-status-error');
+    // 危险操作与主操作分离：不在主操作组内、不参与 flex-1 平铺
+    expect(primaryGroup).not.toContainElement(cancel);
+    expect(cancel.parentElement).toBe(actions);
+    expect(cancel).not.toHaveClass('flex-1');
+    unmount();
+
+    // draft（可编辑）：编辑同在主操作组内，组内 flex-1
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'draft', executionSessionId: null }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    const edit = await screen.findByRole('button', { name: '编辑任务' });
+    expect(edit).toHaveClass('flex-1');
+    const actionsDraft = screen.getByTestId('task-detail-actions');
+    expect(within(actionsDraft).getByRole('button', { name: '编辑任务' })).toBe(edit);
+    expect(within(actionsDraft).getByRole('button', { name: '取消任务' })).toHaveClass(
+      'border-status-error',
+      'text-status-error',
+    );
+  });
+
+  it('readOnly（归档）→ 操作栏整栏不渲染', async () => {
+    mockApi.task.get.mockResolvedValue(
+      makeTask({ status: 'in_progress', archivedAt: 1700000000000 }),
+    );
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    // 先等任务行渲染出来（只读标识只在渲染后出现）再断言——「加载中」态下 testid 缺席是假绿
+    expect(await screen.findByText('已归档 · 只读')).toBeInTheDocument();
+    expect(screen.queryByTestId('task-detail-actions')).toBeNull();
+  });
+
+  it('警示块（draft 未指派 / errorMessage）在徽标行与描述分区之间', async () => {
+    mockApi.task.get.mockResolvedValue(
+      makeTask({
+        status: 'draft',
+        assigneeAgentId: null,
+        executionSessionId: null,
+        errorMessage: '指派 agent 已不在工作空间',
+      }),
+    );
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    const draftWarn = await screen.findByText(/尚未指派委派目标/);
+    const errorBlock = screen.getByText('指派 agent 已不在工作空间');
+    const card = screen.getByTestId('task-detail-desc-card');
+    // DOM 序：头部徽标（行 1）→ draft 警示 → errorMessage → 描述卡
+    const statusBadge = screen.getByText('草稿');
+    expect(follows(statusBadge, draftWarn)).toBe(true);
+    expect(follows(draftWarn, errorBlock)).toBe(true);
+    expect(follows(errorBlock, card)).toBe(true);
+    // 警示块与描述分区同在滚动区列容器里（徽标在头部，不在滚动区）
+    const scrollArea = scrollAreaOfCard(card);
+    expect(scrollArea).toContainElement(screen.getByText('任务描述'));
+    expect(draftWarn.parentElement).toBe(scrollArea);
+    expect(errorBlock.parentElement).toBe(scrollArea);
+    expect(statusBadge.parentElement).not.toBe(scrollArea);
+    expect(scrollArea).toHaveClass('p-4', 'flex', 'flex-col', 'gap-4');
+  });
+
+  it('滚动区是面板的滚动容器（min-h-0 + overflow-y-auto：头部与操作栏不随内容滚走）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    const card = await screen.findByTestId('task-detail-desc-card');
+    const scrollArea = scrollAreaOfCard(card);
+    // flex 子项默认 min-height:auto 收不下去：不加 min-h-0 时内容一长，整个面板连头部 /
+    // 操作栏一起滚。§5.4「滚动区」/ §5.5「操作栏固定底部」/ 预览都是只有滚动区内滚
+    expect(scrollArea).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
+    // 头部 → 滚动区 → 操作栏：面板根容器的三个直接子元素
+    const row1 = screen.getByText('#task-1').parentElement as HTMLElement;
+    const header = row1.parentElement as HTMLElement;
+    expect(header.parentElement).toBe(scrollArea.parentElement);
+    expect(header.nextElementSibling).toBe(scrollArea);
+    expect(scrollArea.nextElementSibling).toBe(screen.getByTestId('task-detail-actions'));
+    // 滚动区的直接子项一律是块级容器（section / div）：行内元素或按钮直接做 flex 子项会被默认的
+    // align-items:stretch 拉到整列宽——「进入执行会话 →」右侧的空白就成了可点 / 可悬停区
+    const enterSession = screen.getByRole('button', { name: '进入执行会话 →' });
+    expect(enterSession.parentElement).not.toBe(scrollArea);
+    expect(enterSession.parentElement?.tagName).toBe('DIV');
+    for (const child of Array.from(scrollArea.children)) {
+      expect(['SECTION', 'DIV']).toContain(child.tagName);
+    }
   });
 });
