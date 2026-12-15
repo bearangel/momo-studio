@@ -734,7 +734,8 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   //    回落单列时是表单的直属子项（全宽整高）。flex-1 + min-h-0 取代旧 min-h-[104px]——框吃满 label 之下
   //    的整高，行数多时框内滚动。Preflight 给 textarea 的纵向拉伸手柄在这里拉不动（flex 主轴尺寸由 flex
   //    定，拖出来的 inline height 不生效——真 Chromium 实测），留着是个死控件，一并关掉（与单任务右栏的
-  //    描述框同款） ──
+  //    描述框同款）。label→框间距 4px 同样与单任务右栏同款（预览 .field 的 gap，两个右栏的共同合同）：只由
+  //    容器的 gap-1 给，textarea 不带旧的 mt-1——带上会叠加成 8px，切「单任务 ↔ 批量」时框顶边跳 4px ──
   const batchSheet = (
     <>
       <label htmlFor="create-task-batch" className="text-sm text-secondary">
@@ -745,7 +746,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
         value={batchText}
         onChange={(e) => setBatchText(e.target.value)}
         autoFocus
-        className="mt-1 w-full flex-1 min-h-0 resize-none rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
+        className="w-full flex-1 min-h-0 resize-none rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
       />
     </>
   );

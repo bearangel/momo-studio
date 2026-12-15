@@ -2135,8 +2135,9 @@ describe('CreateTaskDialog 双栏布局（spec §4.1–§4.2 / §4.4）', () => 
 // 回落 / 不回落两侧各有用例）。
 // jsdom 量不了布局——这里锁结构契约（弹窗宽度 / 两栏 testid / 字段落栏 / textarea 整高类 / 表单容器类）；
 // 「回落全宽整高 / 右栏整高 / 两形态不裁内容」由真 Chromium 测量坐实（1280×800：回落形态弹窗 520、
-// 任务书 478×564 = 壳内容高 592 − label 20 − 间距 8；双栏两栏各 389、任务书 389×564；批量最高形态
-//〔外派 + 团队协作 + 超并发提示行〕左栏内容 478 高——1280×800 不滚，更矮的窗口栏内滚动、全部够得到）。
+// 任务书 478×568 = 壳内容高 592 − label 20 − 间距 4；双栏两栏各 389、任务书 389×568，label→框同为 4px；
+// 批量最高形态〔外派 + 团队协作 + 超并发提示行〕左栏内容 478 高——1280×800 不滚，更矮的窗口栏内滚动、
+// 全部够得到）。
 // 字段状态机零改动：提交链、按钮文案、批量错误位由既有用例守（T8 / T9 / P2-2 / X3 / PD 各 describe）。
 describe('批量模式与 520 回落（spec §4.3 / R5）', () => {
   beforeEach(() => {
@@ -2191,10 +2192,13 @@ describe('批量模式与 520 回落（spec §4.3 / R5）', () => {
     expect(within(left).queryByLabelText(/批量任务书/)).not.toBeInTheDocument();
     // 右栏 = label + 批量任务书：textarea 是右栏（flex 列容器）的直属子项，flex-1 吃满 label 之下的整高。
     // resize-none：框已吃满整高，Preflight 给 textarea 的纵向拉伸手柄拉不动它（flex 主轴不听 inline height，
-    // 真 Chromium 实测），留着是个死控件——与单任务右栏的描述框同款
+    // 真 Chromium 实测），留着是个死控件——与单任务右栏的描述框同款。
+    // label→框间距 4px 与单任务右栏同款（预览 .field 的 gap 是两个右栏的共同合同）：间距只由容器的 gap-1
+    // 给，textarea 不带旧的 mt-1——否则叠加成 8px，切「单任务 ↔ 批量」时框顶边跳 4px
     const area = within(right).getByLabelText('批量任务书 · 每行一个任务');
     expect(area).toHaveClass('flex-1', 'min-h-0', 'resize-none');
-    expect(right).toHaveClass('flex', 'flex-col', 'min-h-0');
+    expect(area).not.toHaveClass('mt-1');
+    expect(right).toHaveClass('flex', 'flex-col', 'min-h-0', 'gap-1');
     expect(area.parentElement).toBe(right);
     // 弹窗宽仍 840；两栏是栅格表单的直属子项（单任务同款栅格）
     const dialog = screen.getByRole('dialog');
@@ -2213,12 +2217,14 @@ describe('批量模式与 520 回落（spec §4.3 / R5）', () => {
     expect(dialog.style.width).toBe('520px');
     expect(screen.queryByTestId('create-task-left-col')).toBeNull();
     expect(screen.queryByTestId('create-task-desc-col')).toBeNull();
-    // 单列回落：表单不再是栅格，改作吃满定高壳的 flex 列（flex-1）——任务书才撑得起整高
+    // 单列回落：表单不再是栅格，改作吃满定高壳的 flex 列（flex-1）——任务书才撑得起整高；
+    // label→框 4px 同上，这里由表单自己的 gap-1 给
     const form = dialog.querySelector('form')!;
-    expect(form).toHaveClass('flex', 'flex-col', 'flex-1', 'min-h-0');
+    expect(form).toHaveClass('flex', 'flex-col', 'flex-1', 'min-h-0', 'gap-1');
     expect(form).not.toHaveClass('grid');
     const area = screen.getByLabelText('批量任务书 · 每行一个任务');
     expect(area).toHaveClass('flex-1', 'min-h-0');
+    expect(area).not.toHaveClass('mt-1');
     // 全宽 = label 与 textarea 是表单的直属子项，中间没有栏容器
     expect(area.parentElement).toBe(form);
   });
