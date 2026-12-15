@@ -6,6 +6,27 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 时间线虚拟化（alpha.96）+ 周期硬超时顺延（alpha.97）
+
+`2.1.0-alpha.97`。两批特性（上游已升 alpha.96 / alpha.97）此前只有提交与设计文档、CHANGELOG 缺账本，本条目补齐。
+
+### 时间线虚拟化（alpha.96）
+
+- 取舍：「**DOM 里只有视口附近的行**——react-virtuoso 重写时间线滚动模型换 O(视口) 挂载；巨型消息内部靠 A2 折叠 + B 段级懒水合；翻页断流的复合游标一并修」
+- **复合游标翻页**：`(createdAt, rowId)` 复合序 + 页 50 + 定位 200 批——修 `listOlderMessages` ASC+LIMIT 取「全局最旧 30 条」导致的上滑断流与同毫秒漏行
+- **行级展平 + Virtuoso 接管**：`timeline-items.ts` FlatRow + 组框行级装饰；`MessageList` 重写（贴底三条件 / 流式跟随 / startReached 翻页 / firstItemIndex 锚定 / 定位桥，行容器 `data-ml-row`）；定位链路改虚拟滚动桥（revealMessage + TaskProgressButton）
+- **A2 巨型回复折叠**（尾部 100 段 + SegmentFoldBar）+ **B 段级懒水合 / A3 Markdown 懒渲染**（共享 IO 单源）
+- 终测门禁：2500 行夹具 busyMs 视图切换 1263.5 → **27ms（~47×）**、会话切换 927 → **22ms（~42×）**；300 行对照 28/21ms 同级；DOM 锁 `[data-ml-row] ≤ 60` 实测中位 2
+- 前置：会话渲染性能 P1（测量尺子 `perf-seed.mjs`/`perf-measure.mjs` + A1 派生共享缓存）
+- 修复：流式贴底兜底回接（stream 订阅 + rAF + atBottom 门控，Virtuoso 100ms 武装窗盖不住持续流式）
+
+### 周期硬超时顺延（alpha.97）
+
+- 取舍：「**到点周期内还有在途链就不闭合、顺延一个完整窗口重挂看门狗；已无在途链才闭合——活着不砍**」（背景：子 agent 正常工作、60 分钟到点被一刀切回收）
+- 顺延判定集 = `endCycle(timeout)` 本会中止的链（`dispatchRegistry.listInFlight` ∩ `cycleTaskIds`，含排队 / 等裁决）——零新信号，判死权在链级心跳 + `sweepDead`
+- 重挂现读设置（窗口内调大 / 调小 / 改 0=关即时生效）；改动只在 `armCycleHardTimeout` 到点回调插一个分支，`endCycle` / renderer / IPC / DB 零改动
+- 收尾小批次：`cycle_deferred` system 行落库并实时推送（SystemEventCard 既有通道，纯记录不询问）；顺延日志字段改名 `expiredTimeoutMin`；两条行为锁（重挂窗口随设置正向变化 / natural 闭合先于下一跳 disarm）
+
 ## [未发布] — CI 三平台安装包构建（build.yml 重写 + package-linux）
 
 依据 spec `docs/specs/2026-12-12-ci-packaging-design.md`（附录 A 独立评审裁定）与 `docs/plans/2026-12-12-ci-packaging.md`。分支 `feat/ci-packaging`（基线 `main@331f3e08`，最终代码 `662e3970`）。**本批未动版本号（基建类，三处 `package.json` 仍为 `2.1.0-alpha.95`）。**背景：Build workflow 自 2026-07 创建以来 30 连败、Release 列表为空——CI 从未产出过安装包；两个已记录的 electron-builder 陷阱（`--` 传参失效、npmRebuild 扫全 workspace 触发 canvas 编译失败）都在老 build.yml 里。
