@@ -378,3 +378,20 @@ git commit -m "docs: 任务看板 UI 优化矩阵回填与文档收尾"
 ## 执行台账
 
 按仓库惯例：`.superpowers/sdd/2026-12-15-task-board-ui/progress.md`（gitignored）——每个任务一份任务书、实现者报告与评审包落此目录。
+
+---
+
+## 执行期修订（2026-12-15）
+
+按仓库惯例计划原文不改、以执行台账为准（`.superpowers/sdd/2026-12-15-task-board-ui/progress.md`，gitignored）；例外是执行期已随提交就地改准的两处——Task 1 用例 2 的取整断言（780 → 781，并补非有限输入断言，`15668435`）与 Task 4 的用例 8 / 9、Step 3 的 R-P9 / R-P10 措辞（`7fb57f64`、`0cdc1e4d`）。设计层面的裁定与勘误见设计文档附录 C（C1–C23）；这里按任务列一行摘要并指向台账：
+
+- 预检：Task 1 Step 1（建分支）由控制者代行——worktree 内 `git switch -c feat/task-board-ui`、基 `main@b55df70f`，实现者跳过、不再 `git pull`（台账 R-P1）；Task 5 / Task 7 的栅格壳各自内联、不抽共享组件（R-P4，设计附录 C6）；Task 4 的 `ui.store` mock 扩展形态（R-P5，设计附录 C11）。
+- Task 1：取整口径 `Math.round`——用例 2 的 780 是计划笔误（R-P7）；`setTaskDetailWidth` 对非有限输入回落 640（R-P8）。实现者首轮用 `Math.trunc` 迎合笔误断言，按裁定改回并补防御（`612a4d13`）。设计附录 C9。
+- Task 2：滚动区补 `min-h-0 overflow-y-auto`（头部与操作栏固定、滚动区内滚）；两个测试文件的 `ui.store` mock 改 `importOriginal` 透传常量；「进入执行会话 →」包块级容器；评审 Important（分区标题序无回归锁）补用例「分区顺序：…」（`84198630`）——新 describe 共 9 条（任务书 7 条 + 滚动区 + 分区顺序）。设计附录 C10 / C11 / C12。
+- Task 3：跨阈值时 `TaskChangesView` 被 React 重建，不做 keep-alive；双栏体区补 `text-sm`、左列 `gap-4`；另加用例 6「双栏左列分区顺序」（共 6 条）。设计附录 C13 / C14。
+- Task 4：开工前 NEEDS_CONTEXT（照 Sidebar「up 无条件提交」会让轻点覆盖存储偏好）→ R-P9（轻点不落库）/ R-P10（预览同受视口钳制），计划就地修订并重生成任务书（+用例 8 / 9），评审 BASE 改为 `7fb57f64`；判据为所见值比较、提交值只钳 [480,1200]（设计附录 C15–C18）。测试共 18 条：既有 5 条 + 新增 13 条（任务书 8 条新用例〔第 7 条用既有「ESC 让位」〕+ 4 条准许的附加锁〔视口钳制边界 / 预览跨 900 / pointercancel 同路径 / 拖拽中卸载〕+ 1 条手柄布局契约）。另补已知限制：视口宽 < 1125 时双栏不可达（设计附录 C19）。延后：拖拽中按 ESC 的组合未单独锁（既有「ESC 让位」用例跑绿）。
+- Task 5：壳用 `flex-initial h-[600px]`（不是控制者提示的 `flex-none`，也不是任务书字面的「`flex flex-col overflow-hidden min-h-0` + `h-[600px]`」）；D2 describe 改名并加「壳不带槽」断言；描述框去 `mt-1`（label→框 8px → 4px，当时记延后、后经裁定采用）；批量分支在本任务与 Task 6 之间的中间态会裁内容——不出分支、Task 6 立即接上（设计附录 C1–C3 / C7）。新增 describe 6 条。
+- Task 6：批量 textarea 加 `resize-none`；额外用例「批量 + peer 草稿」准许（共 5 条）；对齐提交 `4480f5dc`（批量右栏 label→框 4px，与单任务右栏一致）；§4.3「整高 600」实为壳 600 / 框 568（对齐前 564）；Tab 序随 DOM（`autoFocus` 在右栏任务书）并入 Task 8 走查（设计附录 C4 / C5 / C8）。
+- Task 7：同壳 `flex-initial`；右栏类名取 `flex min-h-0 flex-col gap-1`（与新建两右栏同款）；描述 label→框 4px（同裁定）；本弹窗 `flex-none` 阈值为视口高 750（header 矮 14）；`Dialog.tsx` 第 81–83 行仅注释修正（代码零改动；`Dialog.test.tsx:121–125` 同样过时、延后）（设计附录 C1 / C3 / C7）。新增 describe 3 条。
+- Task 8：拆 8a（全量门禁 + 真机验收，无提交）/ 8b（矩阵 W5 回填 + `AGENTS.md` + 设计附录 C + 本节，有提交）。矩阵在 `.omo/`（gitignored）——Step 4 的回填只落本地文件、Step 5 的 `git add .omo/feature-matrices/…` 不可执行，提交只含 `AGENTS.md` 与设计、计划两份文档（台账 R-P2，设计附录 C23）；新 worktree 跑 electron 套件先 `cd electron && npx electron-rebuild -f -o better-sqlite3,keytar` 再 `npx pnpm@9.0.0 build`（R-P3；动手前核对两份检出的原生二进制各自独立、修后核对主检出那份哈希未变）。Step 2 的基线按分支基点 `main@b55df70f` 的实际数字对齐（任务书写的 766 / 8734、307 / 4826 是 2026-12-13 的取数，main 此后已增长；本分支对 `electron/` 零改动）。结果：typecheck + lint 双绿；electron 777 文件 / 8998 用例〔3 文件 / 19 用例为平台条件跳过〕、renderer 310 文件 / 5068 用例全绿；真机验收 34 项 pass 30 / fail 1（spec §6 图标表述，设计附录 C20）/ n-a 3（设计附录 C22），P0–P2 为零。收尾提交信息改为 `docs: 任务看板 UI 优化收尾——AGENTS.md 概述与基线、设计附录 C 实施期修订、计划执行期修订`（Step 5 原文的两条命令不再照抄）。
+- 评审各轮的 deferred minor 与「⚠️ 控制者核实」项见台账：设计相关的已收进设计附录 C（C6 / C7 / C8 / C10 / C21），纯代码与测试卫生类（注释漂移、断言冗余、spy 还原位置等）未动。
