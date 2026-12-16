@@ -45,6 +45,9 @@ import {
 } from '../task/quota-resume';
 import { clearLaneIfMatch } from './session-lane';
 import { chainFailureReason } from './chain-failure-text';
+// 会话临时模型不可用的类型化错误住零依赖叶子（抛出方是本模块、辨认方是 router-service——
+// 本模块本来就依赖它，类若住在这里两边就成环）
+import { TurnModelUnavailableError } from './turn-model-unavailable-error';
 // 会话临时模型解析链（spec 2026-12-15-member-session-model-override §5 / §6.3）：「某一轮
 // 实际用哪个模型」只从这里取。member-model 的静态 import 闭包含 task/executor 与
 // dispatch-concurrency-gate、不含本模块——本模块 import 它不成环（闭包外 → 闭包内）。
@@ -183,19 +186,6 @@ export interface TaskReplyNotification {
 
 /** 回合收尾原因（onIdle 第四参——Task 7 据此区分正常收工与强制收尾） */
 export type FinishReason = 'stop' | 'budget_exhausted' | 'interrupted' | 'error';
-
-/**
- * 会话临时模型不可用（spec 2026-12-15-member-session-model-override §6.5）：本回合没有
- * 启动（task-config 未发），message 即给用户看的那句文案。类型化是为了让路由层辨认——
- * RouterService.routeUserChat 对用户手输消息只留会话里的失败气泡、不向发送方上抛
- * （与拉起失败同口径），其余错误照旧上抛；kickoff 轮 / 派发 / 断点续跑照旧接到它。
- */
-export class TurnModelUnavailableError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'TurnModelUnavailableError';
-  }
-}
 
 /**
  * steer 第 6 参选项（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：

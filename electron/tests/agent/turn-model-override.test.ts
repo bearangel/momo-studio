@@ -71,7 +71,8 @@ import * as streamRelay from '../../src/main/agent/stream-relay';
 import { spawnForAgent, __setRuntimeEntryPathForTest } from '../../src/main/agent/runtime-spawner';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { resolveAgentModelRef } from '../../src/main/agent/agent-model-ref';
-import { AgentRunner, TurnModelUnavailableError, type TaskConfig as RunnerTaskConfig } from '../../src/main/agent/agent-runner';
+import { AgentRunner, type TaskConfig as RunnerTaskConfig } from '../../src/main/agent/agent-runner';
+import { TurnModelUnavailableError } from '../../src/main/agent/turn-model-unavailable-error';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { RouterService } from '../../src/main/agent/router-service';
 import {

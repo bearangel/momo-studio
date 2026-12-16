@@ -57,10 +57,10 @@ import type { AgentStopTrigger } from './runtime-registry';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
 import { closeSessionHumanRequests } from '../task/lifecycle-runs';
-// 值引用（类型化错误的 instanceof 判定）：agent-runner 经 memory/extraction → crud →
-// runtime-registry 回指本模块，这一条边让两者成环——两侧对彼此的引用都只在函数体内
-// 按需取（本模块不在模块求值期碰它），加载次序哪个先都安全
-import { TurnModelUnavailableError } from './agent-runner';
+// 会话临时模型不可用的类型化错误（routeUserChat 收口的 instanceof 判定）取自零依赖叶子——
+// 不从 agent-runner 取值：agent-runner 依赖本模块（memory/extraction → crud →
+// runtime-registry → 本模块），反向值引用即成环；下一条对 agent-runner 只取类型
+import { TurnModelUnavailableError } from './turn-model-unavailable-error';
 import type { AgentRunner, TaskConfig, FinishReason } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import {
