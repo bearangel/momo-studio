@@ -225,9 +225,19 @@ export function ModelCascadePopover({
     };
   }, [reposition]);
 
-  // 打开即把焦点移进浮层——键盘 ↓ / → / Enter / Esc 直接可用
+  /** 打开前持有焦点的元素（触发件）：浮层关闭时把焦点还给它 */
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+
+  // 打开即把焦点移进浮层——键盘 ↓ / → / Enter / Esc 直接可用；关闭（选完 / Esc / 点遮罩 / 触发件消失）时
+  // 把焦点还给触发件。触发件在关闭前已经不在文档里（如切走了会话）就不还，焦点留在原处
   useEffect(() => {
+    const active = document.activeElement;
+    returnFocusRef.current = active instanceof HTMLElement ? active : null;
     rootRef.current?.focus({ preventScroll: true });
+    return () => {
+      const trigger = returnFocusRef.current;
+      if (trigger !== null && trigger.isConnected) trigger.focus({ preventScroll: true });
+    };
   }, []);
 
   // 键盘高亮跟随：把真实焦点移到对应的行
@@ -303,7 +313,12 @@ export function ModelCascadePopover({
   // 只要焦点还在浮层里（或落在 body 上）方向键就归浮层；别处有输入焦点时不抢
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      // 输入法组字中的按键不是给浮层的（同 SessionLauncher）
+      if (e.isComposing) return;
       if (e.key === 'Escape') {
+        // Esc 归浮层（同 SessionLauncher）：preventDefault + stopPropagation，不再往别的 Esc 监听器外传
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
         return;
       }

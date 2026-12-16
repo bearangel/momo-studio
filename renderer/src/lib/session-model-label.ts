@@ -66,6 +66,16 @@ export function resetLabelOf(configuredModel: ModelRefLike | null | undefined): 
 }
 
 /**
+ * 芯片上 ✕ 的 title（预览：`title="恢复默认（glm-4.7）"`）：成员配置里有模型 →「恢复默认（X）」，
+ * 没有 → 与浮层那一行同一句。单独一个函数而不是对 resetLabelOf 的结果做字符串手术——
+ * 模型名里恰好含「跟随配置」时手术会误删。
+ */
+export function resetTitleOf(configuredModel: ModelRefLike | null | undefined): string {
+  const name = nameOf(configuredModel);
+  return name === null ? RESET_NO_CONFIG_LABEL : `恢复默认（${name}）`;
+}
+
+/**
  * 会话里的主智能体：建会时标了 isLeader 的那个成员；没有 isLeader 时取第一个成员；空清单 → null。
  * 会话头部的模型芯片与「同步到其他成员」都以它为对象。
  */

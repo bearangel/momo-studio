@@ -124,6 +124,8 @@ function seed(members: SessionMemberInfo[], extra: Partial<SessionSummary> = {})
     sessions: [session],
     activeSessionId: session.id,
     members: [...members],
+    // store 记录「这份成员清单属于哪个会话」——和 selectSession → loadMembers 落地之后一致
+    membersSessionId: session.id,
     error: null,
   });
   return session;
@@ -270,14 +272,16 @@ describe('SessionModelChip · 芯片三态', () => {
 });
 
 describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标题不能被挤没）', () => {
-  it('默认态：inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + max-w-[220px]；模型名 truncate；图标 shrink-0', () => {
+  it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + min-w-[96px] max-w-[220px]（可收缩、保底 96px，不再 shrink-0）；模型名 truncate；图标 shrink-0', () => {
     seed([LEADER]);
     render(<Harness />);
     const el = chip();
     expectClasses(
       el,
-      'inline-flex h-6 max-w-[220px] shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
+      'inline-flex h-6 min-w-[96px] max-w-[220px] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
     );
+    // 控制者裁定（评审跟进）：行过约束时芯片让位给标题——根上不能有 shrink-0
+    expect(el).not.toHaveClass('shrink-0');
     expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
     const cpu = el.querySelector('svg.lucide-cpu') as Element;
     expectClasses(cpu, 'shrink-0 text-tertiary');
@@ -287,11 +291,15 @@ describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标�
     expect(chevron).toHaveAttribute('width', '12');
   });
 
-  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；「临时」标记与 ✕ 的定值', () => {
+  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；「临时」标记与 ✕ 的定值（两者 shrink-0 保持可见，让位的是模型名）', () => {
     seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
     render(<Harness />);
     const el = chip();
-    expectClasses(el, 'max-w-[220px] shrink-0');
+    expectClasses(el, 'min-w-[96px] max-w-[220px]');
+    expect(el).not.toHaveClass('shrink-0');
+    // 芯片收缩时让位的是模型名（min-w-0 truncate），标记与 ✕ 不被压缩
+    expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
+    expectClasses(screen.getByText('临时'), 'shrink-0');
     expectClasses(el, 'border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300');
     // 经 cn（twMerge）合并：默认态的类被临时态顶掉，不残留（否则谁赢取决于 CSS 顺序）
     expect(classes(el.getAttribute('class') ?? '')).not.toContain('border-subtle');
@@ -336,14 +344,18 @@ describe('SessionModelChip · 单人会话：选择即生效', () => {
     expect(useSessionStore.getState().sessions[0]?.members[0]?.sessionModel).toEqual(TEMP);
   });
 
-  it('打开浮层时无条件后台重拉一次当前会话成员（先渲染缓存、异步对齐）；浮层左缘对齐芯片', async () => {
+  it('打开浮层时无条件后台重拉一次当前会话成员（先渲染缓存、异步对齐）；落点 =（芯片左缘，芯片底 + 4px）——锚是整块芯片', async () => {
     seed([LEADER]);
     render(<Harness />);
     expect(getSession).not.toHaveBeenCalled();
     const main = chipMain();
+    const root = chip();
     const rectSpy = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
       const zero = { x: 0, y: 0, top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, toJSON: () => ({}) };
-      return (this === main ? { ...zero, top: 40, bottom: 64, left: 128, right: 260 } : zero) as unknown as DOMRect;
+      // 芯片根：高 24 的矩形（左侧有 8px 内边距，所以主体按钮的左缘比芯片左缘靠右 8px）
+      if (this === root) return { ...zero, top: 40, bottom: 64, left: 120, right: 218 } as unknown as DOMRect;
+      if (this === main) return { ...zero, top: 44, bottom: 60, left: 128, right: 210 } as unknown as DOMRect;
+      return zero as unknown as DOMRect;
     });
     try {
       fireEvent.click(main);
@@ -351,8 +363,8 @@ describe('SessionModelChip · 单人会话：选择即生效', () => {
       await screen.findByTestId('model-option-glm-4.7');
       const popover = screen.getByTestId('model-cascade-popover');
       expect(popover).toHaveAttribute('data-align', 'left');
-      // 头部：左缘对齐芯片（left-0），顶部 = 芯片底 + 4px（top-full mt-1）
-      expect(popover.style.left).toBe('128px');
+      // 头部落点（与确认过的预览一致：.rel 包的是整块芯片）：左缘 = 芯片左缘 120，顶部 = 芯片底 64 + 4
+      expect(popover.style.left).toBe('120px');
       expect(popover.style.top).toBe('68px');
     } finally {
       rectSpy.mockRestore();
@@ -473,6 +485,42 @@ describe('SessionModelChip · 多成员会话：先切主智能体、再弹「�
     const dialog = await screen.findByRole('dialog', { name: '同步到其他成员？' });
     expect(dialog.textContent).toContain('已为主智能体 甲 切换为 gpt-5.2');
   });
+
+  it('其余成员里有不可用的（插件已停用）：不列入受影响成员、不计入「其余 N 个」、不参与「同步到全部」（控制者裁定）', async () => {
+    seed([LEADER, OTHERS[0]!, { ...OTHERS[1]!, unavailableReason: 'plugin_disabled' }, OTHERS[2]!]);
+    render(<Harness />);
+    await pickModel('gpt-5.2');
+    const dialog = await screen.findByRole('dialog', { name: '同步到其他成员？' });
+    expect(dialog.textContent).toContain('是否同步到其余 2 个成员？');
+    expect(within(dialog).queryByText('Writer')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Coder')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '同步到全部' }));
+    await waitFor(() => expect(setModelOverride).toHaveBeenCalledTimes(2));
+    expect(setModelOverride).toHaveBeenLastCalledWith(SESSION_ID, ['inst-2', 'inst-4'], TEMP);
+  });
+
+  it('其余成员全是不可用的 → 不弹同步窗（只切了主智能体）', async () => {
+    seed([
+      LEADER,
+      { ...OTHERS[0]!, unavailableReason: 'plugin_disabled' },
+      { ...OTHERS[1]!, unavailableReason: 'plugin_disabled' },
+    ]);
+    render(<Harness />);
+    await pickModel('gpt-5.2');
+    await waitFor(() => expect(chip()).toHaveAttribute('data-state', 'temp'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(setModelOverride).toHaveBeenCalledTimes(1);
+    expect(setModelOverride).toHaveBeenCalledWith(SESSION_ID, ['inst-1'], TEMP);
+  });
+
+  it('旧载荷缺键的 unavailableReason（undefined）= 可用，照常列入', async () => {
+    const legacy = { instanceId: 'inst-5', agentName: '旧载荷成员', iconEmoji: '', lastRunning: true, isLeader: false };
+    seed([LEADER, legacy]);
+    render(<Harness />);
+    await pickModel('gpt-5.2');
+    const dialog = await screen.findByRole('dialog', { name: '同步到其他成员？' });
+    expect(within(dialog).getByText('旧载荷成员')).toBeInTheDocument();
+  });
 });
 
 // ═══════════ 恢复默认 ═══════════
@@ -543,13 +591,56 @@ describe('SessionModelChip · 显示的是主智能体的模型', () => {
     useSessionStore.setState({
       sessions: [mkSession(SESSION_ID, [mkMember('inst-a', '甲', { isLeader: true })]), mkSession(OTHER_SESSION_ID, [bLeader])],
       activeSessionId: OTHER_SESSION_ID,
-      // 详情成员还停在上一个会话（主智能体带临时模型）
+      // 详情成员还停在上一个会话（主智能体带临时模型），store 记着它属于上一个会话
       members: [mkMember('inst-a', '甲', { isLeader: true, sessionModel: TEMP })],
+      membersSessionId: SESSION_ID,
     });
     render(<Harness />);
     expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('deepseek-chat');
     expect(chip()).toHaveAttribute('data-state', 'follow');
     expect(screen.queryByText('临时')).not.toBeInTheDocument();
+  });
+
+  it('两个会话含同一实例：旧会话给这个实例设了临时模型 → 切过去的一瞬，新会话的芯片不显示旧会话的「临时」', () => {
+    // 同一个实例 inst-1 在两个会话里：会话一里它是临时 gpt-5.2，会话二里跟随配置
+    useSessionStore.setState({
+      sessions: [
+        mkSession(SESSION_ID, [mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]),
+        mkSession(OTHER_SESSION_ID, [mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG })]),
+      ],
+      activeSessionId: OTHER_SESSION_ID,
+      // 详情成员还是会话一的（同一个实例、带临时模型），且 store 记着它属于会话一
+      members: [mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })],
+      membersSessionId: SESSION_ID,
+    });
+    render(<Harness />);
+    expect(chip()).toHaveAttribute('data-state', 'follow');
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('glm-4.7');
+    expect(screen.queryByText('临时')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '恢复默认模型' })).not.toBeInTheDocument();
+  });
+
+  it('成员清单归属对上之后才读它：会话二的清单落地（membersSessionId 跟着换）→ 芯片改读 store 里这一份', () => {
+    useSessionStore.setState({
+      sessions: [
+        mkSession(OTHER_SESSION_ID, [mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG })]),
+      ],
+      activeSessionId: OTHER_SESSION_ID,
+      members: [mkMember('inst-9', '甲', { isLeader: true, sessionModel: TEMP })],
+      membersSessionId: SESSION_ID,
+    });
+    const { rerender } = render(<Harness />);
+    expect(chip()).toHaveAttribute('data-state', 'follow');
+    // 列表行里还是旧的，store 里已是新的（会话二给 inst-1 设过临时模型）——归属对上，以 store 为准
+    act(() => {
+      useSessionStore.setState({
+        members: [mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })],
+        membersSessionId: OTHER_SESSION_ID,
+      });
+    });
+    rerender(<Harness />);
+    expect(chip()).toHaveAttribute('data-state', 'temp');
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('gpt-5.2');
   });
 
   it('会话没有任何成员 → 不渲染芯片', () => {
@@ -565,12 +656,13 @@ describe('SessionModelChip · 显示的是主智能体的模型', () => {
       sessions: [mkSession(SESSION_ID, [LEADER]), mkSession(OTHER_SESSION_ID, [bLeader])],
       activeSessionId: SESSION_ID,
       members: [LEADER],
+      membersSessionId: SESSION_ID,
     });
     render(<Harness />);
     fireEvent.click(chipMain());
     await screen.findByTestId('model-option-glm-4.7');
     act(() => {
-      useSessionStore.setState({ activeSessionId: OTHER_SESSION_ID, members: [bLeader] });
+      useSessionStore.setState({ activeSessionId: OTHER_SESSION_ID, members: [bLeader], membersSessionId: OTHER_SESSION_ID });
     });
     expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument();
     expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('deepseek-chat');

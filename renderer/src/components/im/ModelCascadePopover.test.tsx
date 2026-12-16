@@ -14,6 +14,7 @@
 // 定位：给锚元素装固定的 getBoundingClientRect，经真实的 window resize 监听重算后读行内样式。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useRef, useState } from 'react';
 import type { ModelProvider, ProviderModel } from '../../ipc/types';
 import { useProviderStore } from '../../stores/provider.store';
 import {
@@ -790,5 +791,126 @@ describe('ModelCascadePopover · 定值契约（设计 §10，逐项落到类名
   it('定值常量：划过 100ms 切换 / 150ms 关闭', () => {
     expect(HOVER_SWITCH_MS).toBe(100);
     expect(HOVER_CLOSE_MS).toBe(150);
+  });
+});
+
+// ═══════════ 7. 可达性（评审跟进）：焦点归还、Esc 不再外传 ═══════════
+describe('ModelCascadePopover · 可达性：关闭后焦点还给触发件；Esc 不再外传', () => {
+  /** 触发件 + 受控开关的浮层：锚就是触发件本身（生产里头部芯片 / 成员行的模型控件） */
+  function Harness({ removeTriggerOnClose = false }: { removeTriggerOnClose?: boolean }) {
+    const [open, setOpen] = useState(false);
+    /** 打开过一次：removeTriggerOnClose 时，关闭之后触发件随之消失（模拟切走了会话） */
+    const [opened, setOpened] = useState(false);
+    const anchorRef = useRef<HTMLButtonElement>(null);
+    const hideTrigger = removeTriggerOnClose && opened && !open;
+    return (
+      <>
+        {!hideTrigger && (
+          <button
+            ref={anchorRef}
+            type="button"
+            data-testid="focus-trigger"
+            onClick={() =>
+              setOpen((v) => {
+                const next = !v;
+                if (next) setOpened(true);
+                return next;
+              })
+            }
+          >
+            触发件
+          </button>
+        )}
+        {open && anchorRef.current !== null && (
+          <ModelCascadePopover
+            anchorEl={anchorRef.current}
+            align="left"
+            current={CURRENT}
+            resetLabel={RESET_LABEL}
+            resetDisabled={false}
+            onSelect={() => undefined}
+            onReset={() => undefined}
+            onClose={() => setOpen(false)}
+          />
+        )}
+      </>
+    );
+  }
+
+  /** 打开浮层：触发件先拿到焦点再被点开（与鼠标点按钮的真实顺序一致） */
+  async function openFromTrigger(): Promise<HTMLElement> {
+    const trigger = screen.getByTestId('focus-trigger');
+    trigger.focus();
+    fireEvent.click(trigger);
+    await screen.findByTestId('model-option-glm-4.7');
+    expect(document.activeElement).toBe(screen.getByTestId('model-cascade-popover'));
+    return trigger;
+  }
+
+  it('Esc 关闭后焦点回到触发件', async () => {
+    render(<Harness />);
+    const trigger = await openFromTrigger();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('选完模型关闭后焦点回到触发件', async () => {
+    render(<Harness />);
+    const trigger = await openFromTrigger();
+    fireEvent.click(screen.getByTestId('model-option-glm-5.3'));
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('点遮罩关闭后焦点回到触发件', async () => {
+    render(<Harness />);
+    const trigger = await openFromTrigger();
+    fireEvent.click(screen.getByTestId('model-cascade-backdrop'));
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('触发件在关闭前已经不在文档里（如切走了会话）→ 不抛错，焦点不乱还', async () => {
+    render(<Harness removeTriggerOnClose />);
+    await openFromTrigger();
+    // 触发件随浮层关闭一并消失
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('focus-trigger')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('Esc：preventDefault + stopPropagation 都被调用（不再往别的 Esc 监听器外传）', async () => {
+    render(<Harness />);
+    await openFromTrigger();
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    const prevent = vi.spyOn(event, 'preventDefault');
+    const stop = vi.spyOn(event, 'stopPropagation');
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    expect(prevent).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+  });
+
+  it('输入法组字中的 Esc（isComposing）不关浮层', async () => {
+    render(<Harness />);
+    await openFromTrigger();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+    });
+    expect(screen.getByTestId('model-cascade-popover')).toBeInTheDocument();
+  });
+
+  it('方向键同样 preventDefault（不滚动页面）', async () => {
+    render(<Harness />);
+    await openFromTrigger();
+    const event = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
   });
 });

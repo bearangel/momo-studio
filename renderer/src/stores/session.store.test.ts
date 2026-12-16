@@ -12,7 +12,7 @@
 //     （成员全部不可用 → 只读）+ 只读原因与只读态同处算出（切会话窗口不漂）；
 //     session:listChanged → 重拉当前会话成员与当前工作空间的 agent 成员
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useSessionStore, subscribeSessionChannels } from './session.store';
+import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
 import type {
@@ -2427,5 +2427,205 @@ describe('session.store — session:message 提示行到达 → 重拉当前会�
     await new Promise((r) => setTimeout(r, 0));
     expect(mockApi.session.get).not.toHaveBeenCalled();
     off();
+  });
+});
+
+// ═══ 评审跟进：成员清单归属 + 系统行重拉的尾部防抖 ═══
+// store 记录 members 属于哪个会话（membersSessionId）——同一实例在两个会话里各有各的临时模型，
+// 读 members 判断某个成员的状态之前要先核对归属（切会话的窗口里它还是上一个会话的）。
+describe('session.store — membersSessionId（成员清单属于哪个会话）', () => {
+  it('loadMembers 成功 → 记为该会话；失败清空成员时归 null', async () => {
+    useSessionStore.setState({ currentWorkspaceId: 'ws-a', activeSessionId: 'sess-a1' });
+    mockApi.session.get.mockResolvedValueOnce({ session: {}, members: [...MOCK_MEMBERS] });
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().membersSessionId).toBe('sess-a1');
+    mockApi.session.get.mockRejectedValueOnce(new Error('network down'));
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().members).toEqual([]);
+    expect(useSessionStore.getState().membersSessionId).toBeNull();
+  });
+
+  it('setModelOverride 成功 → 仍是激活会话时清单归属不变（就是它）；在途切走会话 → 不动当前清单与归属', async () => {
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      activeSessionId: 'sess-a1',
+      sessions: [mkSessionSummary('sess-a1', [...MOCK_MEMBERS])],
+      members: [...MOCK_MEMBERS],
+      membersSessionId: 'sess-a1',
+    });
+    mockApi.session.setModelOverride.mockResolvedValueOnce([{ ...MOCK_MEMBERS[0]!, sessionModel: { providerId: 'p-oai', modelName: 'gpt-5.2' } }]);
+    await useSessionStore.getState().setModelOverride('sess-a1', ['inst-1'], { providerId: 'p-oai', modelName: 'gpt-5.2' });
+    expect(useSessionStore.getState().membersSessionId).toBe('sess-a1');
+
+    let resolve: (m: SessionMemberInfo[]) => void = () => {};
+    mockApi.session.setModelOverride.mockReturnValueOnce(
+      new Promise<SessionMemberInfo[]>((r) => {
+        resolve = r;
+      }),
+    );
+    const pending = useSessionStore.getState().setModelOverride('sess-a1', ['inst-1'], null);
+    useSessionStore.setState({ activeSessionId: 'sess-a2', members: [], membersSessionId: 'sess-a2' });
+    resolve([{ ...MOCK_MEMBERS[0]!, sessionModel: null }]);
+    expect(await pending).toBe(true);
+    expect(useSessionStore.getState().membersSessionId).toBe('sess-a2');
+    expect(useSessionStore.getState().members).toEqual([]);
+  });
+
+  it('updateSessionTarget 更新激活会话 → 归属跟到更新后的会话；reset() / 切工作空间 → null', async () => {
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      activeSessionId: 'sess-a1',
+      sessions: [mkSessionSummary('sess-a1', [])],
+      members: [],
+      membersSessionId: null,
+    });
+    mockApi.session.updateTarget.mockResolvedValueOnce(mkSessionSummary('sess-a1', [...MOCK_MEMBERS]));
+    await useSessionStore.getState().updateSessionTarget('sess-a1', { type: 'agent', instanceId: 'inst-1' });
+    expect(useSessionStore.getState().membersSessionId).toBe('sess-a1');
+    useSessionStore.setState({ membersSessionId: 'sess-a1' });
+    useSessionStore.getState().reset();
+    expect(useSessionStore.getState().membersSessionId).toBeNull();
+
+    useSessionStore.setState({ membersSessionId: 'sess-a1', currentWorkspaceId: 'ws-a' });
+    mockApi.session.list.mockResolvedValueOnce([]);
+    await useSessionStore.getState().loadSessions('ws-b');
+    expect(useSessionStore.getState().membersSessionId).toBeNull();
+  });
+});
+
+describe('session.store — 系统行重拉的尾部防抖（评审跟进：一批派发链落定就是一串系统行）', () => {
+  function latestMessageCallback(): (msg: ImMessage) => void {
+    const calls = mockApi.session.onMessage.mock.calls;
+    return calls[calls.length - 1]![0] as (msg: ImMessage) => void;
+  }
+  const systemRow = (id: string): ImMessage => ({
+    ...mk(id, '本会话模型已恢复默认（Agent甲）', 10, 'sess-a1'),
+    sender: 'system',
+  });
+  function seedActive(): void {
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      activeSessionId: 'sess-a1',
+      sessions: [mkSessionSummary('sess-a1', [...MOCK_MEMBERS])],
+      members: [...MOCK_MEMBERS],
+      membersSessionId: 'sess-a1',
+      messagesBySession: new Map(),
+    });
+  }
+
+  it('防抖窗口是 150ms（控制者给的 100–200ms 之间）', () => {
+    expect(MEMBERS_REFRESH_DEBOUNCE_MS).toBeGreaterThanOrEqual(100);
+    expect(MEMBERS_REFRESH_DEBOUNCE_MS).toBeLessThanOrEqual(200);
+  });
+
+  it('一串系统行连续到达 → 只重拉一次，发生在最后一行之后约 150ms；三行都照常进消息流', async () => {
+    seedActive();
+    const fresh: SessionMemberInfo[] = [{ ...MOCK_MEMBERS[0]!, sessionModel: { providerId: 'p-oai', modelName: 'gpt-5.2' } }];
+    mockApi.session.get.mockResolvedValue({ session: {}, members: fresh });
+    const off = subscribeSessionChannels();
+    vi.useFakeTimers();
+    try {
+      const cb = latestMessageCallback();
+      cb(systemRow('m-s1'));
+      vi.advanceTimersByTime(60);
+      cb(systemRow('m-s2'));
+      vi.advanceTimersByTime(60);
+      cb(systemRow('m-s3'));
+      // 消息本身照常进消息流（既有行为不变）
+      expect(useSessionStore.getState().messagesBySession.get('sess-a1')?.map((m) => m.id)).toEqual(['m-s1', 'm-s2', 'm-s3']);
+      // 最后一行之后 149ms：还没重拉（第一行之后已过 279ms——计时被后两行往后推）
+      vi.advanceTimersByTime(149);
+      expect(mockApi.session.get).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockApi.session.get).toHaveBeenCalledTimes(1);
+      expect(mockApi.session.get).toHaveBeenCalledWith('sess-a1');
+      await vi.waitFor(() => expect(useSessionStore.getState().members).toEqual(fresh));
+    } finally {
+      vi.useRealTimers();
+      off();
+    }
+  });
+
+  it('间隔超过窗口的两批系统行 → 各重拉一次（共两次）', async () => {
+    seedActive();
+    const off = subscribeSessionChannels();
+    vi.useFakeTimers();
+    try {
+      const cb = latestMessageCallback();
+      cb(systemRow('m-s1'));
+      await vi.advanceTimersByTimeAsync(MEMBERS_REFRESH_DEBOUNCE_MS);
+      cb(systemRow('m-s2'));
+      await vi.advanceTimersByTimeAsync(MEMBERS_REFRESH_DEBOUNCE_MS);
+      expect(mockApi.session.get).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      off();
+    }
+  });
+
+  it('退订时清掉还没到点的重拉（排上之后退订 → 到点不再发 session:get）', async () => {
+    seedActive();
+    const off = subscribeSessionChannels();
+    // 先装假时钟再排计时（排上的是假计时器才可控）
+    vi.useFakeTimers();
+    try {
+      latestMessageCallback()(systemRow('m-s1'));
+      off();
+      await vi.advanceTimersByTimeAsync(MEMBERS_REFRESH_DEBOUNCE_MS * 2);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(mockApi.session.get).not.toHaveBeenCalled();
+  });
+
+  it('防抖窗口内切走会话 → 到点重拉的是此刻的激活会话（不替旧会话拉）', async () => {
+    seedActive();
+    const off = subscribeSessionChannels();
+    vi.useFakeTimers();
+    try {
+      latestMessageCallback()(systemRow('m-s1'));
+      useSessionStore.setState({ activeSessionId: 'sess-a2' });
+      await vi.advanceTimersByTimeAsync(MEMBERS_REFRESH_DEBOUNCE_MS);
+      expect(mockApi.session.get).toHaveBeenCalledTimes(1);
+      expect(mockApi.session.get).toHaveBeenCalledWith('sess-a2');
+    } finally {
+      vi.useRealTimers();
+      off();
+    }
+  });
+
+  it('窗口内没有激活会话（都切没了）→ 到点不发 session:get', async () => {
+    seedActive();
+    const off = subscribeSessionChannels();
+    vi.useFakeTimers();
+    try {
+      latestMessageCallback()(systemRow('m-s1'));
+      useSessionStore.setState({ activeSessionId: null });
+      await vi.advanceTimersByTimeAsync(MEMBERS_REFRESH_DEBOUNCE_MS);
+      expect(mockApi.session.get).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      off();
+    }
+  });
+
+  it('普通消息行（用户 / agent）既不触发重拉，也不推迟已经排上的重拉', async () => {
+    seedActive();
+    const off = subscribeSessionChannels();
+    vi.useFakeTimers();
+    try {
+      const cb = latestMessageCallback();
+      cb(systemRow('m-s1'));
+      vi.advanceTimersByTime(100);
+      cb(mk('m-user', '你好', 20, 'sess-a1'));
+      // 自系统行起 150ms 到点：没有被用户消息行往后推
+      vi.advanceTimersByTime(49);
+      expect(mockApi.session.get).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockApi.session.get).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      off();
+    }
   });
 });

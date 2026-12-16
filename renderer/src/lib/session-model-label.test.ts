@@ -10,6 +10,7 @@ import {
   modelLineState,
   effectiveModelRef,
   resetLabelOf,
+  resetTitleOf,
   leaderOf,
   NO_MODEL_LABEL,
 } from './session-model-label';
@@ -76,6 +77,22 @@ describe('resetLabelOf（浮层「恢复默认」行文案）', () => {
     expect(resetLabelOf(null)).toBe('恢复默认（配置里没有模型）');
     expect(resetLabelOf(undefined)).toBe('恢复默认（配置里没有模型）');
     expect(resetLabelOf({ providerId: 'p-glm', modelName: '' })).toBe('恢复默认（配置里没有模型）');
+  });
+});
+
+describe('resetTitleOf（芯片 ✕ 的 title；评审跟进：不再对 resetLabelOf 的结果做字符串手术）', () => {
+  it('成员配置里有模型 →「恢复默认（X）」（没有「跟随配置」字样）', () => {
+    expect(resetTitleOf(CONFIGURED)).toBe('恢复默认（glm-4.7）');
+  });
+
+  it('成员未配置模型 → 与浮层那一行同一句「恢复默认（配置里没有模型）」', () => {
+    expect(resetTitleOf(null)).toBe('恢复默认（配置里没有模型）');
+    expect(resetTitleOf({ providerId: 'p-glm', modelName: '' })).toBe('恢复默认（配置里没有模型）');
+  });
+
+  it('模型名里恰好含「跟随配置」四个字也不会被误删（逐字保留模型名）', () => {
+    expect(resetTitleOf({ providerId: 'p-x', modelName: '跟随配置 2' })).toBe('恢复默认（跟随配置 2）');
+    expect(resetLabelOf({ providerId: 'p-x', modelName: '跟随配置 2' })).toBe('恢复默认（跟随配置 跟随配置 2）');
   });
 });
 

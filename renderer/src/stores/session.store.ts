@@ -20,7 +20,8 @@
 //     （成员全部不可用 → 只读），只读原因与只读态同处算出；session:listChanged 除重拉
 //     列表外还重拉当前会话成员与当前工作空间的 agent 成员（成员上的不可用标记随之刷新）
 //   - 会话临时模型（spec 2026-12-15-member-session-model-override §7.2）：setModelOverride 调 IPC 后
-//     用返回的清单更新 members 与列表行；模型提示行（系统行）到达时重拉当前会话成员
+//     用返回的清单更新 members 与列表行；模型提示行（系统行）到达时重拉当前会话成员（尾部防抖）；
+//     membersSessionId 记录手里的成员清单属于哪个会话
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type {
@@ -86,6 +87,13 @@ interface SessionState {
   /** A 子系统：messageId → events（流式事件溯源，按 seq 升序） */
   eventsByMessage: Map<string, MessageEventRow[]>;
   members: SessionMemberInfo[];
+  /**
+   * members 这份清单属于哪个会话（2026-12-15 评审跟进）；null = 手里这份不属于任何会话（刚重置 /
+   * 加载失败被清空）。读 members 判断「某个成员此刻的状态」之前先核对它——切会话的窗口里 members
+   * 还是上一个会话的，而同一实例可以在两个会话里各有各的临时模型，按实例 id 去查会查到上一个
+   * 会话的那一行（头部芯片的「临时」闪现）。
+   */
+  membersSessionId: string | null;
   loading: boolean;
   error: string | null;
   /** 当前 sessions 所属的 workspace ID；切换 workspace 时重置全部状态 */
@@ -325,6 +333,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   messagesBySession: new Map(),
   eventsByMessage: new Map(),
   members: [],
+  membersSessionId: null,
   loading: false,
   error: null,
   currentWorkspaceId: null,
@@ -362,6 +371,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         messagesBySession: new Map(),
         eventsByMessage: new Map(),
         members: [],
+        membersSessionId: null,
       });
     }
     set({ loading: true, error: null });
@@ -564,12 +574,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // 只读原因与只读态按同一份成员算出（同 selectSession）
       set({
         members,
+        membersSessionId: sessionId,
         membersError: null,
         activeSessionReadOnly: sessionMembersReadOnly(members),
         activeSessionReadOnlyReason: readOnlyVariant(members),
       });
     } catch (err) {
-      set({ members: [], membersError: `加载成员列表失败：${(err as Error).message}` });
+      set({ members: [], membersSessionId: null, membersError: `加载成员列表失败：${(err as Error).message}` });
     }
   },
 
@@ -810,6 +821,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           return {
             sessions,
             members: updated.members,
+            membersSessionId: updated.id,
             activeSessionReadOnly: sessionMembersReadOnly(updated.members),
             activeSessionReadOnlyReason: readOnlyVariant(updated.members),
           };
@@ -836,6 +848,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return {
           sessions,
           members,
+          membersSessionId: sessionId,
           membersError: null,
           activeSessionReadOnly: sessionMembersReadOnly(members),
           activeSessionReadOnlyReason: readOnlyVariant(members),
@@ -885,6 +898,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       messagesBySession: new Map(),
       eventsByMessage: new Map(),
       members: [],
+      membersSessionId: null,
       loading: false,
       error: null,
       currentWorkspaceId: null,
@@ -948,15 +962,31 @@ function activateNewSession(
  * 和 stream.store（聚合到 streams，UI 实时渲染用），保证两条路径数据一致。
  * 返回 unsubscribe 函数。
  */
+/**
+ * 系统行到达后重拉当前会话成员的尾部防抖窗口（评审跟进）：协作会话里一批派发链落定就是一串
+ * 系统行（回执 / 里程碑 / 模型提示行）——逐行重拉会连续发 IPC 并让订阅 members 的界面反复重渲染。
+ */
+export const MEMBERS_REFRESH_DEBOUNCE_MS = 150;
+
 export function subscribeSessionChannels(): () => void {
   // 模型提示行（spec 2026-12-15 §9.7：切换 / 恢复默认 / 删供应商清会话临时模型时落的系统行，
   // 主进程 insertModelNotice 恒 sender='system'）到达 → 重拉当前会话成员：头部芯片与会话成员面板
-  // 读的是 members（sessionModel / configuredModel），不重拉会停在切换前的模型上
+  // 读的是 members（sessionModel / configuredModel），不重拉会停在切换前的模型上。
+  // 尾部防抖：窗口内再来系统行只往后推，到点只重拉一次，拉的是此刻的激活会话
+  let membersRefreshTimer: number | null = null;
+  const scheduleMembersRefresh = (): void => {
+    if (membersRefreshTimer !== null) window.clearTimeout(membersRefreshTimer);
+    membersRefreshTimer = window.setTimeout(() => {
+      membersRefreshTimer = null;
+      const store = useSessionStore.getState();
+      if (store.activeSessionId !== null) void store.loadMembers(store.activeSessionId);
+    }, MEMBERS_REFRESH_DEBOUNCE_MS);
+  };
   const off1 = ipc.session.onMessage((msg) => {
     const sessionStore = useSessionStore.getState();
     sessionStore.receiveMessage(msg);
     if (msg.sender === 'system' && sessionStore.activeSessionId === msg.sessionId) {
-      void sessionStore.loadMembers(msg.sessionId);
+      scheduleMembersRefresh();
     }
   });
   const off2 = ipc.session.onMessageEventBatch((batch) => {
@@ -988,6 +1018,7 @@ export function subscribeSessionChannels(): () => void {
   // 首次挂载补齐一次快照（推送可能早于窗口 ready 丢失）
   void useSessionStore.getState().hydratePendingDispatches();
   return () => {
+    if (membersRefreshTimer !== null) window.clearTimeout(membersRefreshTimer);
     off1();
     off2();
     off3();

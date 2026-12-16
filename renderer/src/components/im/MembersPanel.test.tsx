@@ -113,6 +113,8 @@ function syncStore(members: SessionMemberInfo[]): void {
     sessions: [summary],
     activeSessionId: SESSION_ID,
     members: [...members],
+    // store 记录「这份成员清单属于哪个会话」——和 selectSession → loadMembers 落地之后一致
+    membersSessionId: SESSION_ID,
     error: null,
   });
 }
@@ -340,7 +342,8 @@ describe('MembersPanel · 第二行模型控件三态（§9.6）', () => {
     render(<MembersPanel />);
     const control = controlOf('在线Agent');
     expectClasses(control, 'inline-flex items-center gap-1 -ml-1.5 rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-2');
-    expectClasses(control.parentElement as Element, 'mt-1 pl-5');
+    // 第二行容器是 flex（与预览 .mrow-2 { display: flex } 同构；顺带消掉行内按钮多出的 1px 行高）
+    expectClasses(control.parentElement as Element, 'mt-1 flex pl-5');
     const cpu = control.querySelector('svg.lucide-cpu') as Element;
     expect(cpu).toHaveAttribute('width', '12');
     expectClasses(cpu, 'shrink-0 text-tertiary');
@@ -399,6 +402,22 @@ describe('MembersPanel · 底部「N 个成员临时切换」+「全部恢复默
     expect(controlOf('离线Agent')).toHaveAttribute('data-state', 'unconfigured');
   });
 
+  it('没有任何成员 →「全部恢复默认」禁用（否则以空数组调用，主进程会抛「请至少选择一个成员」）', async () => {
+    syncStore([]);
+    render(
+      <>
+        <MembersPanel />
+        <Toast />
+      </>,
+    );
+    expect(screen.getByText(/成员（0）/)).toBeInTheDocument();
+    const button = screen.getByRole('button', { name: '全部恢复默认' });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(setModelOverride).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="ui-toast"]')).toBeNull();
+  });
+
   it('「全部恢复默认」失败 → toast 主进程原话', async () => {
     setModelOverride.mockRejectedValueOnce(new Error('只读会话（委派跟踪）不支持切换模型'));
     render(
@@ -415,14 +434,16 @@ describe('MembersPanel · 底部「N 个成员临时切换」+「全部恢复默
 });
 
 describe('MembersPanel · 成员行单独切换（§9.6：点击展开两级联动浮层）', () => {
-  it('点某行 → 浮层经 portal 挂载、右缘对齐被点的控件、整体向左展开；打开时后台重拉当前会话成员', async () => {
+  it('点某行 → 浮层经 portal 挂载、右缘对齐该行第二行容器（与确认过的预览截图一致）、整体向左展开；打开时后台重拉当前会话成员', async () => {
     render(<MembersPanel />);
     const control = controlOf('离线Agent');
-    mockRect(control, { top: 100, bottom: 120, left: 548, right: 700 });
+    // 锚 = 第二行容器（模型控件在它的最左边，右缘到面板内边距）
+    const line2 = control.parentElement as HTMLElement;
+    mockRect(line2, { top: 100, bottom: 120, left: 436, right: 700 });
     fireEvent.click(control);
     const popover = await screen.findByTestId('model-cascade-popover');
     expect(popover).toHaveAttribute('data-align', 'right');
-    // 右缘对齐：700 − 352 = 348；顶部 = 控件底 120 + 4
+    // 右缘对齐第二行容器：700 − 352 = 348；顶部 = 容器底 120 + 4
     expect(popover.style.left).toBe('348px');
     expect(popover.style.top).toBe('124px');
     // portal：不在面板里
@@ -462,7 +483,9 @@ describe('MembersPanel · 成员行单独切换（§9.6：点击展开两级联�
     expect(await screen.findByTestId('model-cascade-reset')).toBeDisabled();
   });
 
-  it('同一时刻只开一行：点开另一行，上一行的浮层收起', async () => {
+  // 真浏览器里浮层的透明遮罩会先接住「点另一行」的这一下点击——只关不开，要点第二下才换行。
+  // jsdom 没有命中测试，这里点得到另一行的控件，验证的是状态模型：至多一行展开，换行时上一行收起。
+  it('至多一行展开（状态模型）：另一行的控件被点到时，上一行收起、新行展开', async () => {
     render(<MembersPanel />);
     fireEvent.click(controlOf('在线Agent'));
     await screen.findByTestId('model-option-glm-4.7');
