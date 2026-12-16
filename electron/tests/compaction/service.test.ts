@@ -4,12 +4,13 @@
 //   ① 成功生成：generateCompaction 返回摘要 + upsertSessionCompaction/getSessionCompaction
 //      真实 SQL 往返（含截断到 COMPACTION_SUMMARY_MAX_LEN 的硬帽）
 //   ② llm 返回空摘要 → throw（显式反馈）
-//   ③ 无 LLM 配置（resolveSessionLlm → null）→ throw 指向「模型服务」
+//   ③ 无 LLM 配置（resolveTurnLlm → null）→ throw 指向「模型服务」
 //   ④ 有 prior 行 → buildCompactionMessages 收到 previousSummary（服务自读 session_compactions）
 //   ⑤ llm.chat 抛错 → 包装为中文错误向上 throw
 //
 // 保真度约定（momo-test-rules）：
-//   - Mock 收窄：只 mock LLM 边界（extraction.resolveSessionLlm）与 prompt 纯函数
+//   - Mock 收窄：只 mock LLM 边界（extraction.resolveTurnLlm——按〔会话, 发起成员〕解析实际模型
+//     后建客户端，真实解析链的用例在 tests/agent/background-model-resolution.test.ts）与 prompt 纯函数
 //     （buildCompactionMessages——T2 已有独立单测，此处 mock 以断言参数传递）
 //   - DB 全真实：AP_USER_DATA_DIR + runMigrations + closeDb（沿用 extraction.test.ts 模式），
 //     session_compactions 的 upsert/get 用真表断言 SQL 效果
@@ -24,8 +25,8 @@ import { insertSession } from '../../src/main/storage/sessions/repo';
 
 // ─── LLM 边界 + prompt 纯函数 mock ──────────────────────────────────────────
 
-const { resolveSessionLlmMock, chatMock, buildMessagesMock } = vi.hoisted(() => ({
-  resolveSessionLlmMock: vi.fn(),
+const { resolveTurnLlmMock, chatMock, buildMessagesMock } = vi.hoisted(() => ({
+  resolveTurnLlmMock: vi.fn(),
   chatMock: vi.fn(),
   buildMessagesMock: vi.fn(
     (input: { conversation: string; previousSummary?: string }) => [
@@ -35,10 +36,10 @@ const { resolveSessionLlmMock, chatMock, buildMessagesMock } = vi.hoisted(() => 
   ),
 }));
 
-// 只替换 resolveSessionLlm，其他 extraction 导出（包括 SUMMARY_MAX_LEN）保留真实值
+// 只替换 resolveTurnLlm，其他 extraction 导出（包括 SUMMARY_MAX_LEN）保留真实值
 vi.mock('../../src/main/memory/extraction', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/main/memory/extraction')>()),
-  resolveSessionLlm: resolveSessionLlmMock,
+  resolveTurnLlm: resolveTurnLlmMock,
 }));
 
 vi.mock('../../src/main/compaction/prompt', () => ({
@@ -59,6 +60,8 @@ const tmpRoot = path.join(os.tmpdir(), `ap-compaction-svc-${Date.now()}-${Math.r
 const WORKSPACE_ID = 'ws-compaction';
 /** beforeEach 内重建（insertSession 生成随机 id，测试统一引用本变量） */
 let SESSION_ID = '';
+/** 发起压缩的成员（本文件 mock 掉 LLM 边界，只是透传给它的标识） */
+const INSTANCE_ID = 'm-compaction';
 
 function seedWorkspace(): void {
   getDb().prepare(
@@ -80,8 +83,8 @@ beforeEach(() => {
 
   chatMock.mockReset();
   buildMessagesMock.mockClear();
-  resolveSessionLlmMock.mockReset();
-  resolveSessionLlmMock.mockResolvedValue(makeLlm('结构化摘要内容'));
+  resolveTurnLlmMock.mockReset();
+  resolveTurnLlmMock.mockResolvedValue(makeLlm('结构化摘要内容'));
 });
 
 afterEach(() => {
@@ -120,9 +123,12 @@ describe('upsertSessionCompaction / getSessionCompaction', () => {
 // ─── generateCompaction（brief Step 1 四用例） ──────────────────────────────
 
 describe('generateCompaction', () => {
-  it('① 成功生成：返回摘要，prompt 经 llm.chat（system + user 两条消息）', async () => {
-    const r = await generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' });
+  it('① 成功生成：返回摘要，prompt 经 llm.chat（system + user 两条消息）；LLM 按〔会话, 发起成员〕解析', async () => {
+    const r = await generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 你好' });
     expect(r.summary).toBe('结构化摘要内容');
+    // 摘要跟随发起该回合的成员在本会话的实际模型（spec 2026-12-15 §5.3 #11）：
+    // 服务把调用方给的成员原样交给解析链，不自己换成会话主智能体
+    expect(resolveTurnLlmMock).toHaveBeenCalledWith(SESSION_ID, INSTANCE_ID);
     // 形状锁：首条必须是 system（内网网关 11128），对话在 user
     expect(chatMock).toHaveBeenCalledTimes(1);
     const messages = chatMock.mock.calls[0]![0] as Array<{ role: string; content: string }>;
@@ -133,22 +139,22 @@ describe('generateCompaction', () => {
   });
 
   it('② llm 返回空摘要 → throw（显式反馈）', async () => {
-    resolveSessionLlmMock.mockResolvedValue(makeLlm('   '));
+    resolveTurnLlmMock.mockResolvedValue(makeLlm('   '));
     await expect(
-      generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' }),
+      generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 你好' }),
     ).rejects.toThrow('压缩摘要生成为空');
   });
 
   it('③ 无 LLM 配置 → throw 指向「模型服务」', async () => {
-    resolveSessionLlmMock.mockResolvedValue(null);
+    resolveTurnLlmMock.mockResolvedValue(null);
     await expect(
-      generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' }),
+      generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 你好' }),
     ).rejects.toThrow('未配置可用模型服务');
   });
 
   it('④ 有 prior 行 → buildCompactionMessages 收到 previousSummary（服务自读表）', async () => {
     upsertSessionCompaction(SESSION_ID, '旧版结构化摘要', 500);
-    await generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 新一轮' });
+    await generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 新一轮' });
     expect(buildMessagesMock).toHaveBeenCalledWith({
       conversation: '[用户]: 新一轮',
       previousSummary: '旧版结构化摘要',
@@ -159,22 +165,22 @@ describe('generateCompaction', () => {
   });
 
   it('⑤ llm.chat 抛错 → 包装中文错误向上 throw（不吞）', async () => {
-    resolveSessionLlmMock.mockResolvedValue({
+    resolveTurnLlmMock.mockResolvedValue({
       chat: chatMock.mockRejectedValue(new Error('API 429')),
     });
     await expect(
-      generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' }),
+      generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 你好' }),
     ).rejects.toThrow('压缩摘要生成失败');
   });
 
   it('成功产物截断到 COMPACTION_SUMMARY_MAX_LEN（LLM 超长输出硬帽）', async () => {
-    resolveSessionLlmMock.mockResolvedValue(makeLlm('摘'.repeat(COMPACTION_SUMMARY_MAX_LEN + 50)));
-    const r = await generateCompaction({ sessionId: SESSION_ID, conversation: 'x' });
+    resolveTurnLlmMock.mockResolvedValue(makeLlm('摘'.repeat(COMPACTION_SUMMARY_MAX_LEN + 50)));
+    const r = await generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: 'x' });
     expect(r.summary.length).toBe(COMPACTION_SUMMARY_MAX_LEN);
   });
 
   it('generateCompaction 本身不落库（covered_until 由调用方决定）', async () => {
-    await generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' });
+    await generateCompaction({ sessionId: SESSION_ID, instanceId: INSTANCE_ID, conversation: '[用户]: 你好' });
     expect(getSessionCompaction(SESSION_ID)).toBeNull();
   });
 });

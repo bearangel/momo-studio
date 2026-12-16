@@ -127,6 +127,88 @@ describe('handleResourceOpMessage（主进程侧分支）', () => {
     // MEMBER_AFFECTING_OPS = createAgent | addMember | createTeam | updateCapabilities | updateProfile（语义固定）
     expect(MEMBER_AFFECTING_OPS).toContain('createTeam');
   });
+
+  // 消息体的 sessionId（spec 2026-12-15-member-session-model-override §5.3 #12）：发起本次 op 的
+  // 回合所在会话，并入传给 executor 的 ctx——describeAgent 据此报成员在本会话的实际模型。
+  describe('sessionId（发起 op 的回合所在会话）', () => {
+    // 形参表写全五参：用例要按下标读第 5 个实参（ctx）
+    const executor = vi.fn(
+      async (
+        _op: string,
+        _args: unknown,
+        _wsId: string,
+        _deps: unknown,
+        _ctx: unknown,
+      ): Promise<null> => null,
+    );
+    const send = vi.fn();
+    const bridgeCtx = { background: false, callerInstanceId: 'me', childKey: 'me:1' };
+
+    beforeEach(() => {
+      executor.mockClear();
+      send.mockClear();
+    });
+
+    it('消息带字符串 sessionId → 并入 ctx，其余三件套原样保留', async () => {
+      await handleResourceOpMessage(
+        { type: 'resource-op', id: 'r-s1', op: 'describeAgent', args: { agent: 'x' }, sessionId: 'sess-1' },
+        'ws-1',
+        send,
+        executor,
+        bridgeCtx,
+      );
+      expect(executor).toHaveBeenCalledWith('describeAgent', { agent: 'x' }, 'ws-1', undefined, {
+        background: false,
+        callerInstanceId: 'me',
+        childKey: 'me:1',
+        sessionId: 'sess-1',
+      });
+    });
+
+    it('ctx.background=true 时并入会话后仍是 true（后台链标记不被抹掉）', async () => {
+      await handleResourceOpMessage(
+        { type: 'resource-op', id: 'r-s3', op: 'list', args: {}, sessionId: 'sess-1' },
+        'ws-1',
+        send,
+        executor,
+        { ...bridgeCtx, background: true },
+      );
+      expect(executor.mock.calls[0]![4]).toMatchObject({ background: true, sessionId: 'sess-1' });
+    });
+
+    it('ctx 缺席时只带会话：background 恒 false、callerInstanceId 缺省', async () => {
+      await handleResourceOpMessage(
+        { type: 'resource-op', id: 'r-s2', op: 'describeAgent', args: {}, sessionId: 'sess-1' },
+        'ws-1',
+        send,
+        executor,
+      );
+      expect(executor).toHaveBeenCalledWith('describeAgent', {}, 'ws-1', undefined, {
+        background: false,
+        callerInstanceId: undefined,
+        sessionId: 'sess-1',
+      });
+    });
+
+    it('不带 / 非字符串 / 空串 → 不动 ctx：原对象透传（旧消息形状零变化）', async () => {
+      const shapes: Array<Record<string, unknown>> = [
+        { type: 'resource-op', id: 'a', op: 'describeAgent', args: {} },
+        { type: 'resource-op', id: 'b', op: 'describeAgent', args: {}, sessionId: 42 },
+        { type: 'resource-op', id: 'c', op: 'describeAgent', args: {}, sessionId: '' },
+      ];
+      for (const m of shapes) {
+        executor.mockClear();
+        await handleResourceOpMessage(m, 'ws-1', send, executor, bridgeCtx);
+        const ctxArg = executor.mock.calls[0]![4] as { sessionId?: unknown } | undefined;
+        expect(ctxArg).toBe(bridgeCtx);
+        expect(ctxArg).not.toHaveProperty('sessionId');
+      }
+      // 调用方自己也没给 ctx：仍然是 undefined
+      executor.mockClear();
+      await handleResourceOpMessage({ type: 'resource-op', id: 'd', op: 'list', args: {} }, 'ws-1', send, executor);
+      expect(executor.mock.calls[0]![4]).toBeUndefined();
+    });
+  });
 });
 
 describe('resource-ops-bridge 确认门（spec §7/§10）', () => {

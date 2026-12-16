@@ -130,6 +130,74 @@ describe('资源管理工具面（spec 2026-11-12 §5）', () => {
     await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, ctx);
     expect(callOp).toHaveBeenCalledWith('describeAgent', { agent: 'x' });
   });
+
+  // 回合所在会话随请求带给主进程（spec 2026-12-15-member-session-model-override §5.3 #12）：
+  // describeAgent 据此报成员在**本会话**的实际模型（会话临时 ?? 成员配置 ?? 定义）
+  it('execute 把回合所在会话（ctx.roomId）作为第三参带给 callOp；夹具 ctx 没有 roomId 时仍是两参', async () => {
+    const callOp = vi.fn(async () => ({ ok: 1 }));
+    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, { ...ctx, roomId: 'sess-1' });
+    expect(callOp).toHaveBeenCalledWith('describeAgent', { agent: 'x' }, 'sess-1');
+
+    callOp.mockClear();
+    await new ResourceTools(callOp).execute('update_agent_profile', { agent: 'x' }, { ...ctx, roomId: 'sess-1' });
+    expect(callOp).toHaveBeenCalledWith('updateProfile', { agent: 'x' }, 'sess-1');
+
+    callOp.mockClear();
+    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, { ...ctx, roomId: '' });
+    expect(callOp).toHaveBeenCalledWith('describeAgent', { agent: 'x' });
+  });
+
+  it('默认 callOp 的线协议：带会话时消息多一个 sessionId 键，不带时消息形状不变；配对键真实唯一', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const originalSend = process.send;
+    process.send = ((msg: unknown): boolean => {
+      sent.push(msg as Record<string, unknown>);
+      return true;
+    }) as NonNullable<typeof process.send>;
+    // 结果回喂：拿到发送方注册的 message 监听器直接调用——不在真实 process 上 emit
+    //（vitest worker 自己的 IPC 监听器会把这条消息当成通道消息处理）
+    const onSpy = vi.spyOn(process, 'on');
+    /** 最近一次注册的 message 监听器（requestResourceOp 在 Promise 执行器里同步注册） */
+    const lastMessageListener = (): ((msg: unknown) => void) => {
+      const calls = onSpy.mock.calls.filter((c) => c[0] === 'message');
+      const last = calls[calls.length - 1];
+      if (!last) throw new Error('发送方没有注册 message 监听器');
+      return last[1] as (msg: unknown) => void;
+    };
+    try {
+      const bridge = await import('../../../src/main/agent/resource-ops-bridge');
+      const p1 = bridge.requestResourceOp('describeAgent', { agent: 'x' }, 'sess-1');
+      const listener1 = lastMessageListener();
+      const p2 = bridge.requestResourceOp('list', {});
+      const listener2 = lastMessageListener();
+      expect(sent.map((m) => ({ ...m, id: '<uuid>' }))).toEqual([
+        { type: 'resource-op', id: '<uuid>', op: 'describeAgent', args: { agent: 'x' }, sessionId: 'sess-1' },
+        { type: 'resource-op', id: '<uuid>', op: 'list', args: {} },
+      ]);
+      // 配对键由发送方真实生成（randomUUID）——两次请求不串扰；结果按 id 回配
+      expect(sent[0]!.id).not.toBe(sent[1]!.id);
+      listener1({ type: 'resource-op', id: sent[1]!.id, result: 7 }); // 不配对：另一条请求的 id
+      listener1({ type: 'resource-op', id: sent[0]!.id, result: { model: null } });
+      listener2({ type: 'resource-op', id: sent[1]!.id, result: 7 });
+      await expect(p1).resolves.toEqual({ model: null });
+      await expect(p2).resolves.toBe(7);
+    } finally {
+      onSpy.mockRestore();
+      process.send = originalSend;
+    }
+  });
+
+  it('工具说明写准：update_agent_profile 的 model 改的是成员配置（不是定义），builtin 只带 model 可改', () => {
+    const def = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'update_agent_profile')!;
+    expect(def.description).toContain('model 改的是该成员在当前工作空间的模型配置');
+    expect(def.description).toContain('只带 model 可以改');
+    // 旧口径「模型绑定」写定义不得回潮
+    expect(def.description).not.toContain('模型绑定');
+    const describe = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'describe_agent')!;
+    expect(describe.description).toContain('model 是该成员在本会话实际使用的模型');
+    expect(describe.description).toContain('modelOverride');
+  });
 });
 
-const ctx = {} as Parameters<ResourceTools['execute']>[2]; // ToolContext 最小占位（本模块不消费 ctx 字段）
+// ToolContext 最小占位：本模块只消费 ctx.roomId（回合所在会话，随请求带给主进程；没有时不传）
+const ctx = {} as Parameters<ResourceTools['execute']>[2];

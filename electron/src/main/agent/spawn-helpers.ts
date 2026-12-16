@@ -214,11 +214,11 @@ function apiKeyOverrideBinding(instanceId: string): { hasOverride: boolean; prov
  * 3. 都没有则抛错（提示用户检查供应商设置）
  * 存量未回填的行（标志 1、归属 NULL：定义没有模型、迁移回填不到）按不生效处理并留一行日志。
  *
- * 调用方现状（2026-12-16）：拉起链三处（member-runtime-opts / init-runtime / ipc.handlers 的
- * agent:start）与 buildTurnModelOverride 传解析链得出的实际供应商；ipc.handlers 的
- * agent:addMember / agent:enablePreset 传定义的供应商（成员刚建立，必然还没有成员配置）；
- * memory/extraction.ts 与 im/session-naming.ts 两处仍传定义的供应商——任务 7 改走解析链后
- * 这一句删掉。
+ * 调用方一律传**实际使用的供应商**（经解析链 agent/member-model 得出）：拉起链三处
+ * （member-runtime-opts / init-runtime / ipc.handlers 的 agent:start）、buildTurnModelOverride、
+ * 后台调用（memory/extraction 的记忆提取与压缩摘要、im/session-naming 的会话命名）。
+ * 唯二例外：ipc.handlers 的 agent:addMember / agent:enablePreset 传定义的供应商——成员刚
+ * 建立，必然还没有成员配置，定义的供应商就是实际供应商。
  */
 export async function resolveApiKey(
   instanceId: string,

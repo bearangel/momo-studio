@@ -71,10 +71,12 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
     note: '成员刚建立、必然还没有成员配置的两个入口（agent:addMember / agent:enablePreset），以及 agent:start 的模板兜底判定',
   },
   'agent/provider-crud.ts': { hits: 3, note: '删除供应商的引用阻断查询（§12）：定义 / 成员配置 / 会话临时各一条' },
+  'agent/resource-ops.ts': {
+    hits: 3,
+    note: '定义自身的模型值，不是某个成员的生效模型：resource_list 的 agents 段报定义有没有配模型（modelConfigured），describe_agent 的 definition 段报定义上的模型两个字段；'
+      + '成员实际使用的模型（model / modelOverride）经解析链取',
+  },
   // ── 过渡：尚未改造的读取点——改造它的那个任务负责把它从清单移除 ──
-  'agent/resource-ops.ts': { hits: 3, note: '【过渡·任务 7 移除】opDescribeAgent 报定义的模型，改报 resolveTurnModel 的结果' },
-  'memory/extraction.ts': { hits: 6, note: '【过渡·任务 7 移除】resolveSessionLlm 读定义模型，改读成员配置模型' },
-  'im/session-naming.ts': { hits: 5, note: '【过渡·任务 7 移除】会话命名读定义模型，改读成员配置模型' },
   'hub/snapshot-builder.ts': { hits: 5, note: '【过渡·任务 9 移除】memberModelBindingOf 改按成员配置模型导出' },
 };
 

@@ -21,8 +21,16 @@ export function confirmWaitBudgetMs(op: string, args?: Record<string, unknown>):
   return confirmTierForOp(op, args ?? {}) === 'required' ? CONFIRM_OP_WAIT_MS : RESOURCE_OP_TIMEOUT_MS;
 }
 
-/** 子进程侧：请求主进程执行一个 resource op */
-export function requestResourceOp(op: string, args: Record<string, unknown>): Promise<unknown> {
+/** 子进程侧：请求主进程执行一个 resource op。
+ *  sessionId（可选）= 发起本次 op 的回合所在会话（spec 2026-12-15-member-session-model-override
+ *  §5.3 #12）：主进程据此让 describeAgent 报该成员在**本会话**的实际模型。它只当读取
+ *  session_model_overrides 的查找键，不是归属凭据——归属（workspaceId / callerInstanceId /
+ *  background）仍一律取主进程的 spawn 闭包态。不带时消息形状与此前逐字相同。 */
+export function requestResourceOp(
+  op: string,
+  args: Record<string, unknown>,
+  sessionId?: string,
+): Promise<unknown> {
   // 铁律：process.send 必须以方法调用形式调用（this=undefined 会炸——§8.4 教训）
   const send = (process as { send?: (m: unknown) => void }).send?.bind(process);
   if (typeof send !== 'function') {
@@ -45,7 +53,13 @@ export function requestResourceOp(op: string, args: Record<string, unknown>): Pr
       else resolve(m.result ?? null);
     };
     process.on('message', handler);
-    send({ type: 'resource-op', id, op, args });
+    send({
+      type: 'resource-op',
+      id,
+      op,
+      args,
+      ...(typeof sessionId === 'string' && sessionId ? { sessionId } : {}),
+    });
   });
 }
 
@@ -95,6 +109,11 @@ export interface BridgeOpContext {
  * 确认门（spec §7）：required 档 op 先经 requestAgentOpConfirm 裁决——后台链
  * fail-closed 不弹卡直接拒；拒绝/超时回错误不执行。返回是否消费（false = 交还
  * 其它分支）。可注入 executor 供测试。
+ *
+ * 消息体里的 sessionId（可选，spec 2026-12-15-member-session-model-override §5.3 #12）=
+ * 发起本次 op 的回合所在会话，并入传给 executor 的 ctx：只有它是字符串时才动 ctx
+ * （不带时 ctx 原样透传——旧消息形状与不带的调用零变化）。它只是读取会话临时模型的
+ * 查找键；归属三件套（background / callerInstanceId / childKey）仍全部取自调用方闭包。
  */
 export async function handleResourceOpMessage(
   msg: unknown,
@@ -103,7 +122,7 @@ export async function handleResourceOpMessage(
   executor: OpExecutor = executeResourceOp,
   ctx?: BridgeOpContext,
 ): Promise<boolean> {
-  const m = msg as { type?: string; id?: unknown; op?: unknown; args?: unknown };
+  const m = msg as { type?: string; id?: unknown; op?: unknown; args?: unknown; sessionId?: unknown };
   if (m?.type !== 'resource-op' || typeof m.id !== 'string') return false;
   const op = typeof m.op === 'string' ? m.op : '';
   if (!(RESOURCE_OP_NAMES as readonly string[]).includes(op)) {
@@ -111,6 +130,10 @@ export async function handleResourceOpMessage(
     return true;
   }
   const args = (m.args ?? {}) as Record<string, unknown>;
+  const sessionId = typeof m.sessionId === 'string' && m.sessionId ? m.sessionId : undefined;
+  // 展开调用方的 ctx（保留 childKey 等本桥自己的字段），只补 sessionId；background 缺省归 false
+  const opCtx: OpContext | undefined =
+    sessionId === undefined ? ctx : { ...ctx, background: ctx?.background === true, sessionId };
   if (confirmTierForOp(op, args) === 'required') {
     if (ctx?.background) {
       childSend({
@@ -156,7 +179,7 @@ export async function handleResourceOpMessage(
   }
   try {
     // 测试注入点不得来自不可信输入：deps 恒 undefined（仅测试注入），ctx 透传
-    const result = await executor(op, args, workspaceId, undefined, ctx);
+    const result = await executor(op, args, workspaceId, undefined, opCtx);
     notifyResourceOpSucceeded(op);
     childSend({ type: 'resource-op', id: m.id, result: result ?? null });
   } catch (err) {
