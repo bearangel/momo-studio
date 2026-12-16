@@ -430,7 +430,10 @@ describe('TaskDetailPanel 操作矩阵（K6）', () => {
     mockApi.task.move.mockRejectedValue(new Error('任务已被并发调度'));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: '启动' }));
-    expect(await screen.findByText(/任务已被并发调度/)).toBeInTheDocument();
+    const actionError = await screen.findByText(/任务已被并发调度/);
+    expect(actionError).toBeInTheDocument();
+    // 终审修复波 M3：「操作失败」错误条（警示块里的第三个 tint 块）同样带 break-words
+    expect(actionError).toHaveClass('break-words');
   });
 
   it('点击取消 → task.cancel + onClose', async () => {
@@ -737,6 +740,8 @@ describe('TaskDetailPanel run 时间线（Task 24，预览 #19）', () => {
     expect(screen.getByTestId('task-run-row-1')).toHaveTextContent('run #1 被打回');
     expect(screen.getByTestId('task-run-row-1')).toHaveTextContent('返工');
     expect(screen.getByTestId('task-run-row-1')).toHaveTextContent('迁移脚本缺回滚语句，补上再提交');
+    // 终审修复波 M3：打回理由块带 break-words——理由里常含无空格的长路径，不折行会把滚动区撑出横向滚动
+    expect(screen.getByText('迁移脚本缺回滚语句，补上再提交')).toHaveClass('break-words');
     // run #2 running：状态词 + 结束占位「至今」
     expect(screen.getByTestId('task-run-row-2')).toHaveTextContent('run #2 执行中');
     expect(screen.getByTestId('task-run-row-2')).toHaveTextContent('至今');
@@ -1086,6 +1091,8 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     const titleEl = screen.getByText('示例任务');
     expect(screen.queryByText('#task-1 示例任务')).not.toBeInTheDocument();
     expect(titleEl).toHaveClass('text-[14px]', 'font-semibold');
+    // 终审修复波 M3：无空格的长标题在头部内折行，不把根容器撑出横向滚动（jsdom 量不了布局，只锁类名在位）
+    expect(titleEl).toHaveClass('break-words');
     // 行 1 = #id + 状态徽标 + 派生徽标（待收尾）+ 关闭 X；行 2 = 标题——头部容器的一对相邻子元素
     const row1 = idEl.parentElement as HTMLElement;
     expect(row1).toContainElement(screen.getByText('进行中'));
@@ -1215,6 +1222,10 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
     const draftWarn = await screen.findByText(/尚未指派委派目标/);
     const errorBlock = screen.getByText('指派 agent 已不在工作空间');
+    // 终审修复波 M3：两个警示块（draft 未指派提示 / errorMessage）都带 break-words——errorMessage
+    // 常含无空格的长路径，不折行会把滚动区撑出横向滚动（同族第三个「操作失败」错误条的锁见操作矩阵用例）
+    expect(draftWarn).toHaveClass('break-words');
+    expect(errorBlock).toHaveClass('break-words');
     const card = screen.getByTestId('task-detail-desc-card');
     // DOM 序：头部徽标（行 1）→ draft 警示 → errorMessage → 描述卡
     const statusBadge = screen.getByText('草稿');
