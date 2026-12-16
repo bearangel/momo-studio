@@ -3,22 +3,30 @@
 // 成员统一编辑弹窗：原「更新密钥」与「能力覆盖」两个独立弹窗合并为单一
 // 「编辑」入口。v2.2 P4 起 API Key 区移除（key 统一在「设置 → 模型服务」
 // 供应商处管理；后端 setMemberApiKeyOverride / keychain 机制保留），改为
-// 模型区（全局定义属性）+ 能力覆盖区。
+// 模型区 + 能力覆盖区。
 //
-// 壳（agent 配置界面统一 spec 2026-12-03 §3.5）：表单态走 AgentFormDialog 双栏壳（840px）。
-//   - 左栏 = 图标静态（非按钮）+ 名称 / 标识符只读文本行 + 全局影响提示 +
-//     ProviderModelPicker + ThinkingOverrideControl + 只读提示词
+// 模型区 = 成员配置（2026-12-15 成员级模型配置，spec §9.1）——不再是「全局定义属性」：
+//   - 跟随定义（无覆盖）：置灰显示定义的模型 +「跟随定义」+「单独设置」
+//   - 已单独设置：ProviderModelPicker + ThinkingOverrideControl（编辑成员覆盖的 thinkingJson）
+//     +「恢复跟随定义」
+//   - 保存：模型有变 → store.setMemberModel（null = 恢复跟随定义），先于 setMemberDeltas；
+//     不调 updateDefinition（定义零写入，不影响别的工作空间的同名智能体）
+//   - 密钥覆盖归属提示（spec §5.4）：apiKeyOverrideProviderId 与当前生效模型的供应商比对
+//
+// 壳（agent 配置界面统一 spec 2026-12-03 §3.5）：表单态走 AgentFormDialog 双栏壳（1000px）。
+//   - 左栏 = 图标静态（非按钮）+ 名称 / 标识符只读文本行 + 模型区 + 只读提示词
 //   - 右栏 = CapabilityPanel mode='override'（default = L1∪allocation、
 //     value = applyDeltas 反推，沿用原能力弹窗的加载/合并/保存逻辑）；
 //     例外标记（追加 / 已移除）由 deriveOverrideMarkers 按 default 与插件授权基线反推、
 //     经 markers 传入，面板只负责画。原「默认（def + workspace）：…」三段提示随 CapabilityTabs
 //     一起退场，由面板的图例行取代。
 //
-// 保存链顺序：模型有变化 → ipc.agent.updateDefinition 先于 setMemberDeltas
-// （spec §3.3b：定义修改是先行条件，能力 deltas 是成员级追加）。pendingRestart
-// 条件 = (modelChanged || deltasChanged) && isMemberOnline(member)。
+// 保存链顺序：模型有变化 → setMemberModel 先于 setMemberDeltas（能力 deltas 的保存链不变）。
+// pendingRestart 条件 = deltasChanged && isMemberOnline(member)——只在能力变更时出现：
+// 能力随 spawn 定型（预热池持旧配置子进程）要重启；模型走主进程池内重配置、下一轮生效，
+// 只改模型不进待重启提示态。
 //
-// 重启提示：保存成功后若（模型 或 deltas 有变化）且成员在线（经 lib/member-status 判——
+// 重启提示：保存成功后若 deltas 有变化且成员在线（经 lib/member-status 判——
 // 插件总闸，2026-12-05 设计 R6：所属插件停用而被挂起的成员即使 lastRunning 仍是 true 也不算
 // 在线，保存后不给提示、不启停）
 // → 弹内提示「需重启才能生效」，用户可选 [立即重启]（stop + start）或
@@ -28,11 +36,14 @@
 // token → 语义 token；待重启态吞掉 Dialog 的 Esc/遮罩关闭（保持原
 // 「重启提示期间点遮罩不关闭」语义）。
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Smile } from 'lucide-react';
+import { CircleAlert, Smile } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
+import { useProviderStore } from '../../stores/provider.store';
 import { isMemberOnline } from '../../lib/member-status';
+import { cn } from '../../lib/cn';
 import { Button } from '../ui/Button';
+import { Badge } from '../ui/Badge';
 import { Dialog } from '../ui/Dialog';
 import { CapabilityPanel } from './CapabilityPanel';
 import { AgentFormDialog, ReadOnlyField } from './AgentFormDialog';
@@ -55,6 +66,7 @@ import type {
   WorkspaceAgentMember,
   AgentDefinition,
   AssignmentDeltas,
+  MemberModelRef,
   ReasoningCapability,
   ThinkingConfig,
 } from '../../ipc/types';
@@ -71,25 +83,102 @@ const EMPTY_PLUGIN_DELTAS: Pick<AssignmentDeltas, 'addedPluginTools' | 'removedP
   removedPluginTools: [],
 };
 
+/** 未配置模型时的占位（跟随定义但定义没有模型 / 生效模型为空） */
+const NO_MODEL_LABEL = '未配置';
+
+/** 思维配置逐值相等（mode 与 effort 都比；null 与任何对象不等） */
+function sameThinking(a: ThinkingConfig | null, b: ThinkingConfig | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.mode === b.mode && a.effort === b.effort;
+}
+
+/** 模型引用逐值相等——「保存时模型有没有变」拿草稿与成员配置比，不与定义比 */
+function sameModelRef(a: MemberModelRef | null, b: MemberModelRef | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.providerId === b.providerId &&
+    a.modelName === b.modelName &&
+    sameThinking(a.thinkingJson, b.thinkingJson)
+  );
+}
+
+/** 定义的模型名；定义没有模型（供应商为空，如未配置的 builtin）→「未配置」 */
+function definitionModelName(def: AgentDefinition): string {
+  return def.modelProviderId && def.modelName ? def.modelName : NO_MODEL_LABEL;
+}
+
+/**
+ * 覆盖密钥归属提示（spec §5.4）：没有覆盖密钥不出；归属与当前生效模型的供应商相同 = 生效中，
+ * 不同 = 该密钥不生效（主进程 resolveApiKey 只在供应商一致时才用覆盖密钥）。
+ * providerName 把供应商 id 换成显示名（取不到回落 id）。
+ */
+function apiKeyOverrideHint(
+  apiKeyOverrideProviderId: string | null,
+  effectiveProviderId: string | null,
+  providerName: (id: string) => string,
+): { text: string; mismatch: boolean } | null {
+  if (!apiKeyOverrideProviderId) return null;
+  const owner = providerName(apiKeyOverrideProviderId);
+  if (effectiveProviderId === apiKeyOverrideProviderId) {
+    return { text: `为 ${owner} 单独设置`, mismatch: false };
+  }
+  const current = effectiveProviderId
+    ? `当前模型使用 ${providerName(effectiveProviderId)}`
+    : `当前${NO_MODEL_LABEL}模型`;
+  return { text: `已为 ${owner} 单独设置密钥；${current}，该密钥不生效`, mismatch: true };
+}
+
 export function MemberEditDialog({ member, def, onClose }: Props) {
   const getMemberDeltas = useAgentStore((s) => s.getMemberDeltas);
   const setMemberDeltasAction = useAgentStore((s) => s.setMemberDeltas);
+  const setMemberModelAction = useAgentStore((s) => s.setMemberModel);
   const stopMember = useAgentStore((s) => s.stopMember);
   const startMember = useAgentStore((s) => s.startMember);
-  const loadDefinitions = useAgentStore((s) => s.loadDefinitions);
+  const providers = useProviderStore((s) => s.providers);
+  const loadProviders = useProviderStore((s) => s.loadProviders);
 
-  // ---- 模型区（全局定义属性，写入 agent_definitions）----
-  const [modelProviderId, setModelProviderId] = useState(def.modelProviderId ?? '');
-  const [modelName, setModelName] = useState(def.modelName);
+  // ---- 模型区（成员配置，spec 2026-12-15 §9.1）----
+  // 草稿两态：跟随定义（不写模型）/ 单独设置（写成员覆盖）。初值取成员此刻的配置；
+  // 「恢复跟随定义」只改草稿，保存才落库。弹窗每次打开重新挂载，不需要随 props 重置。
+  const [overriding, setOverriding] = useState(member.modelOverride != null);
+  const initialModel = member.modelOverride ?? member.effectiveModel ?? null;
+  const [modelProviderId, setModelProviderId] = useState(initialModel?.providerId ?? '');
+  const [modelName, setModelName] = useState(initialModel?.modelName ?? '');
   const [modelCapability, setModelCapability] = useState<ReasoningCapability | null>(null);
-  const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(def.thinkingJson ?? null);
+  const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(initialModel?.thinkingJson ?? null);
 
-  // def 变化时同步模型选择
+  /** 「单独设置」从成员此刻的生效模型起步（含思维配置）：一个值都不改就保存 = 行为不变 */
+  const startOverride = (): void => {
+    const effective = member.effectiveModel ?? null;
+    setModelProviderId(effective?.providerId ?? '');
+    setModelName(effective?.modelName ?? '');
+    setThinkingJson(effective?.thinkingJson ?? null);
+    setOverriding(true);
+  };
+  /** 回到跟随定义的草稿（保存时写 null = 恢复跟随定义） */
+  const restoreFollow = (): void => setOverriding(false);
+
+  // 跟随定义时显示的模型：成员此刻没有覆盖 → 生效模型就是定义的模型（成员清单带出的现算值）；
+  // 「恢复跟随定义」的草稿 → 成员此刻的生效模型还是它自己的覆盖，要看定义
+  const followModelName = member.modelOverride
+    ? definitionModelName(def)
+    : (member.effectiveModel?.modelName ?? NO_MODEL_LABEL);
+
+  // 密钥覆盖归属提示要把供应商 id 换成显示名；跟随态不挂 picker（它在挂载时才拉供应商列表），
+  // 所以有覆盖密钥时按需拉一次。取名失败只是回落显示 id，不让它打断弹窗。
+  const apiKeyOverrideProviderId = member.apiKeyOverrideProviderId ?? null;
   useEffect(() => {
-    setModelProviderId(def.modelProviderId ?? '');
-    setModelName(def.modelName);
-    setThinkingJson(def.thinkingJson ?? null);
-  }, [def]);
+    if (!apiKeyOverrideProviderId) return;
+    void loadProviders().catch(() => undefined);
+  }, [apiKeyOverrideProviderId, loadProviders]);
+  const providerNameOf = (id: string): string => providers.find((p) => p.id === id)?.name ?? id;
+  const keyHint = apiKeyOverrideHint(
+    apiKeyOverrideProviderId,
+    member.effectiveModel?.providerId ?? null,
+    providerNameOf,
+  );
 
   // ---- 能力覆盖区 ----
   // def 默认能力（Layer 1，不含 workspace allocation）
@@ -181,19 +270,19 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
     setSaving(true);
     setError(null);
     try {
-      // 模型变更走全局定义更新（先于能力 deltas，spec §3.3b）
-      const modelChanged =
-        modelProviderId !== (def.modelProviderId ?? '') ||
-        modelName !== def.modelName ||
-        thinkingJson !== (def.thinkingJson ?? null);
+      // 模型变更写成员配置（spec 2026-12-15 §7.1）：拿草稿与成员配置比（不与定义比）——
+      // 只落该成员，不动定义；先于能力 deltas，与原保存链顺序一致
+      const draftModel: MemberModelRef | null = overriding
+        ? { providerId: modelProviderId, modelName, thinkingJson }
+        : null;
+      const modelChanged = !sameModelRef(draftModel, member.modelOverride ?? null);
       if (modelChanged) {
-        if (!modelProviderId || !modelName) {
+        // 校验只针对单独设置态——跟随定义的草稿是 null（恢复跟随定义），不是缺值
+        if (overriding && (!draftModel?.providerId || !draftModel?.modelName)) {
           setError('请选择模型供应商与模型');
           return;
         }
-        await ipc.agent.updateDefinition({ id: def.id, modelProviderId, modelName, thinkingJson });
-        // 全局定义已变——刷新共享 definitions store，成员行/重开弹窗才能看到新模型（终审 Critical）
-        await loadDefinitions(member.workspaceId);
+        await setMemberModelAction(member.instanceId, draftModel);
       }
       const base = computeDeltas(value, defaultCaps);
       const newDeltas: AssignmentDeltas = {
@@ -204,7 +293,8 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
       await setMemberDeltasAction(member.instanceId, newDeltas);
       const deltasChanged = !deltasEqual(newDeltas, initialDeltas);
       setInitialDeltas(newDeltas);
-      if ((modelChanged || deltasChanged) && isMemberOnline(member)) {
+      // 待重启提示只在能力变更时出现（能力随 spawn 定型）；模型走池内重配置、下一轮生效，不需要重启
+      if (deltasChanged && isMemberOnline(member)) {
         setPendingRestart(true);
       } else {
         onClose();
@@ -252,8 +342,9 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
           <div className="text-sm text-secondary">
             已保存。该智能体正在运行，<span className="text-accent-600 dark:text-accent-300">需重启</span>才能生效。
           </div>
-          {/* D16（验收报告）：「稍后」生效语义——模型/能力随 spawn 定型（预热池持旧配置
-              子进程），无「下次派发自动拾取」链路；人话注明生效时机 */}
+          {/* D16（验收报告）：「稍后」生效语义——能力随 spawn 定型（预热池持旧配置
+              子进程），无「下次派发自动拾取」链路；人话注明生效时机。模型不进这个提示态
+              （2026-12-15：模型走池内重配置、下一轮生效） */}
           <div className="text-xs text-tertiary">
             选「稍后」：运行期间继续使用当前配置；新配置在该成员下次启动时生效（成员行「停止 → 启动」，或重启应用后自动启用）。
           </div>
@@ -292,27 +383,73 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
             </div>
           </div>
           <ReadOnlyField label="标识符" value={def.slug} testId="ro-slug" />
-          <p className="text-xs leading-[1.6] text-tertiary">
-            模型为全局定义属性，修改对所有工作空间的同名智能体生效。
-          </p>
-          {/* 模型区（全局定义属性——写入 agent_definitions）；与能力区解耦，
-              不依赖 allocation，可在加载中即时渲染（picker 自理 listModels）。 */}
-          <ProviderModelPicker
-            providerId={modelProviderId}
-            modelId={modelName}
-            onProviderChange={setModelProviderId}
-            onModelChange={(id) => {
-              setModelName(id);
-              // 换模型即重置覆盖，防旧模型档位残留（含换供应商联动清空）
-              setThinkingJson(null);
-            }}
-            onModelInfo={(m) => setModelCapability(m?.reasoning ?? null)}
-          />
-          <ThinkingOverrideControl
-            capability={modelCapability}
-            value={thinkingJson}
-            onChange={setThinkingJson}
-          />
+          {/* 模型区 = 成员配置（spec 2026-12-15 §9.1）：与能力区解耦，不依赖 allocation，
+              可在加载中即时渲染（picker 自理 listModels）。 */}
+          <div className="flex flex-col gap-3" data-testid="member-model-block">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm leading-[21px] text-secondary">模型</span>
+              {overriding ? (
+                <span className="flex items-center gap-2">
+                  <Badge tone="neutral">已单独设置</Badge>
+                  <Button variant="ghost" size="sm" type="button" onClick={restoreFollow} disabled={saving}>
+                    恢复跟随定义
+                  </Button>
+                </span>
+              ) : (
+                <Button variant="ghost" size="sm" type="button" onClick={startOverride} disabled={saving}>
+                  单独设置
+                </Button>
+              )}
+            </div>
+            {overriding ? (
+              <>
+                <ProviderModelPicker
+                  providerId={modelProviderId}
+                  modelId={modelName}
+                  onProviderChange={setModelProviderId}
+                  onModelChange={(id) => {
+                    setModelName(id);
+                    // 换模型即重置覆盖，防旧模型档位残留（含换供应商联动清空）；成员层留空 =
+                    // 跟随模型级，不继承定义的思维配置（spec §5.2）
+                    setThinkingJson(null);
+                  }}
+                  onModelInfo={(m) => setModelCapability(m?.reasoning ?? null)}
+                />
+                <ThinkingOverrideControl
+                  capability={modelCapability}
+                  value={thinkingJson}
+                  onChange={setThinkingJson}
+                />
+              </>
+            ) : (
+              // 跟随定义：置灰显示定义的模型，不可改（要改先点「单独设置」）
+              <div
+                data-testid="member-model-following"
+                className="flex w-full items-center gap-2 rounded-md border border-subtle bg-surface-2 py-2 pl-3 pr-3 text-[13px] text-tertiary"
+              >
+                <span className="truncate">{followModelName}</span>
+                <Badge tone="neutral" className="ml-auto shrink-0">
+                  跟随定义
+                </Badge>
+              </div>
+            )}
+            {keyHint && (
+              // 覆盖密钥归属（spec §5.4）：生效中 = 说明；归属与当前生效模型的供应商不同 = 警示
+              <p
+                role={keyHint.mismatch ? 'alert' : 'note'}
+                data-testid="member-api-key-hint"
+                className={cn(
+                  'flex items-start gap-1 text-xs',
+                  keyHint.mismatch ? 'text-status-warning' : 'text-tertiary',
+                )}
+              >
+                {keyHint.mismatch && (
+                  <CircleAlert size={12} strokeWidth={1.75} aria-hidden className="mt-0.5 shrink-0" />
+                )}
+                <span>{keyHint.text}</span>
+              </p>
+            )}
+          </div>
           {/* 系统提示词：定义级属性，成员编辑只读、留作上下文（规格 §3.5 裁定 R6） */}
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <label htmlFor={promptId} className="text-sm leading-[21px] text-secondary">

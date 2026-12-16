@@ -71,6 +71,7 @@ const mockApi = {
     isRunning: vi.fn().mockResolvedValue(true),
     deleteDefinition: vi.fn().mockResolvedValue({ stoppedInstanceIds: [] }),
     setMemberApiKeyOverride: vi.fn().mockResolvedValue({ ok: true }),
+    setMemberModel: vi.fn().mockResolvedValue(MOCK_MEMBER),
     getMemberDeltas: vi.fn().mockResolvedValue({
       addedTools: [],
       removedTools: [],
@@ -115,6 +116,8 @@ beforeEach(() => {
   mockApi.agent.stop.mockClear();
   mockApi.agent.deleteDefinition.mockClear();
   mockApi.agent.setMemberApiKeyOverride.mockClear();
+  mockApi.agent.setMemberModel.mockClear();
+  mockApi.agent.setMemberModel.mockResolvedValue(MOCK_MEMBER);
   mockApi.agent.getMemberDeltas.mockClear();
   mockApi.agent.setMemberDeltas.mockClear();
   mockApi.team.list.mockClear();
@@ -288,6 +291,63 @@ describe('agent.store — v25 members（spec §5）', () => {
     expect(mockApi.agent.getBuiltinSuggestions).toHaveBeenCalled();
     expect(useAgentStore.getState().builtinSuggestions['def-1']).toBeDefined();
     expect(useAgentStore.getState().builtinSuggestions['def-1']!.suggestedPlatform).toBe('anthropic');
+  });
+});
+
+// ── setMemberModel（2026-12-15 成员级模型配置，spec §7.1）：成员配置模型的写入 + 刷新成员清单 ──
+// 与 updateMemberApiKey 同款：IPC 成功后按成员所在 workspace 重拉成员清单（成员卡显示的生效模型
+// 来自清单，不做本地 patch——单一真相源 = DB）。
+describe('agent.store — setMemberModel（成员配置模型，spec 2026-12-15 §7.1）', () => {
+  const MODEL = { providerId: 'prov-2', modelName: 'gpt-5', thinkingJson: { mode: 'on' as const, effort: 'high' } };
+
+  it('setMemberModel(model) 透传 { instanceId, model } 到 IPC，随后刷新成员清单（生效模型随之更新）', async () => {
+    mockApi.agent.listMembers.mockResolvedValueOnce([
+      { ...MOCK_MEMBER, modelOverride: null, effectiveModel: { providerId: 'prov-1', modelName: 'claude-3-5-sonnet', thinkingJson: null } },
+    ]);
+    await useAgentStore.getState().loadMembers('ws-1');
+    mockApi.agent.listMembers.mockClear();
+
+    const updated = { ...MOCK_MEMBER, modelOverride: MODEL, effectiveModel: MODEL };
+    mockApi.agent.setMemberModel.mockResolvedValueOnce(updated);
+    mockApi.agent.listMembers.mockResolvedValueOnce([updated]);
+
+    await useAgentStore.getState().setMemberModel('inst-1', MODEL);
+
+    // 断言生产消费的字段：IPC 入参形状与 agent:setMemberModel 的 SetMemberModelInput 一致（model 整体透传）
+    expect(mockApi.agent.setMemberModel).toHaveBeenCalledWith({ instanceId: 'inst-1', model: MODEL });
+    expect(mockApi.agent.listMembers).toHaveBeenCalledTimes(1);
+    expect(mockApi.agent.listMembers).toHaveBeenCalledWith('ws-1');
+    expect(useAgentStore.getState().members[0]?.effectiveModel).toEqual(MODEL);
+    expect(useAgentStore.getState().members[0]?.modelOverride).toEqual(MODEL);
+    expect(useAgentStore.getState().error).toBeNull();
+  });
+
+  it('setMemberModel(null) = 恢复跟随定义：null 原样透传并刷新', async () => {
+    await useAgentStore.getState().loadMembers('ws-1');
+    mockApi.agent.listMembers.mockClear();
+
+    await useAgentStore.getState().setMemberModel('inst-1', null);
+
+    expect(mockApi.agent.setMemberModel).toHaveBeenCalledWith({ instanceId: 'inst-1', model: null });
+    expect(mockApi.agent.listMembers).toHaveBeenCalledTimes(1);
+  });
+
+  it('IPC 失败 → 写入 error 并上抛，不刷新成员清单（界面按原样保留）', async () => {
+    await useAgentStore.getState().loadMembers('ws-1');
+    mockApi.agent.listMembers.mockClear();
+    mockApi.agent.setMemberModel.mockRejectedValueOnce(new Error('供应商不存在: prov-2'));
+
+    await expect(useAgentStore.getState().setMemberModel('inst-1', MODEL)).rejects.toThrow('供应商不存在: prov-2');
+
+    expect(useAgentStore.getState().error).toBe('供应商不存在: prov-2');
+    expect(mockApi.agent.listMembers).not.toHaveBeenCalled();
+  });
+
+  it('成员不在已加载清单里（取不到 workspaceId）→ IPC 照常调用，不刷新', async () => {
+    await useAgentStore.getState().setMemberModel('inst-nobody', MODEL);
+
+    expect(mockApi.agent.setMemberModel).toHaveBeenCalledWith({ instanceId: 'inst-nobody', model: MODEL });
+    expect(mockApi.agent.listMembers).not.toHaveBeenCalled();
   });
 });
 

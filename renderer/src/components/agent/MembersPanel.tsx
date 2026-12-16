@@ -1,9 +1,10 @@
 // renderer/src/components/agent/MembersPanel.tsx
 // AgentsView Tab 1「智能体成员」（spec §6.1）：当前 workspace 的 agent 成员列表，
-// 拆自 WorkspaceAgentsPanel（v25 去编排退役）。成员行 = icon emoji + 名称 + 模型 +
-// Star 默认会话标记 + 在线状态 + 行内操作（启动/停止、设为默认会话、编辑、
+// 拆自 WorkspaceAgentsPanel（v25 去编排退役）。成员行 = icon emoji + 名称 + 生效模型
+// （成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；成员单独设置了模型时带「单独设置」中性徽标）
+// + Star 默认会话标记 + 在线状态 + 行内操作（启动/停止、设为默认会话、编辑、
 // 移出工作空间）。移出被 leader 守卫拦截时 alert blockedTeams 团队名。
-// 「编辑」→ MemberEditDialog（API key + 能力覆盖统一弹窗；关闭时刷新成员列表，
+// 「编辑」→ MemberEditDialog（模型配置 + 能力覆盖统一弹窗；关闭时刷新成员列表，
 // 因 setMemberDeltas 不像 updateMemberApiKey 那样内部刷新）。
 // 「+ 新建智能体」→ AgentConfigDialog（mode='create' / source='agentView'）——创建成功
 // 自动加入当前 ws，可选设默认（2026-12-03 统一弹窗取代 4 步向导 AgentCreateWizard）。
@@ -30,7 +31,7 @@ import { AgentConfigDialog } from './AgentConfigDialog';
 import { AddAgentDialog } from './AddAgentDialog';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
-import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { BADGE_TONE_CLASSES, Badge } from '../ui/Badge';
 import { cn } from '../../lib/cn';
 import type { AgentDefinition, WorkspaceAgentMember } from '../../ipc/types';
 
@@ -42,7 +43,7 @@ export function MembersPanel() {
   const { members, definitions, loadMembers, startMember, stopMember, removeMember } =
     useAgentStore();
 
-  // 当前正在编辑（API key + 能力覆盖）的成员；非 null 时渲染弹窗
+  // 当前正在编辑（模型配置 + 能力覆盖）的成员；非 null 时渲染弹窗
   const [editingMember, setEditingMember] = useState<WorkspaceAgentMember | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -236,9 +237,24 @@ function MemberCard({
         {desc ? desc : <span className="italic text-tertiary">暂无说明</span>}
       </p>
 
-      <div className="mt-2.5 flex min-h-[22px] items-center gap-2">
-        {def?.modelName && (
-          <span className="truncate text-[11px] text-tertiary">{def.modelName}</span>
+      {/* 底行 relative：给「单独设置」徽标定位用（见下） */}
+      <div className="relative mt-2.5 flex min-h-[22px] items-center gap-2">
+        {/* 模型名 = 生效模型（成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；electron 读清单时现算），
+            为空 =「未配置」 */}
+        <span className="truncate text-[11px] text-tertiary">
+          {member.effectiveModel?.modelName ?? '未配置'}
+        </span>
+        {/* 徽标不进文档流：底行右端是 hover 操作行的位置（常驻占位 243px，窄卡片下已占满）——行内放置会把
+            操作行挤出卡片（真 Chromium 实测 900px 面板下溢出 68px）。右缘对齐、悬停让位（操作行浮现时
+            隐藏）：底行的占位与改前逐像素一致（同一轮实测 rowOverflow / 模型名宽与无徽标时相同） */}
+        {member.modelOverride && (
+          <Badge
+            tone="neutral"
+            className="absolute right-0 top-1/2 -translate-y-1/2 group-hover:hidden"
+            title="已为此成员单独设置模型，不跟随定义"
+          >
+            单独设置
+          </Badge>
         )}
         <div className="ml-auto flex items-center gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
           {/* 就近发起会话（spec 2026-12-14 §3.4）：仅可用成员渲染，不可用成员不出现 */}
