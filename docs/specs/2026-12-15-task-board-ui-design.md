@@ -55,7 +55,7 @@
 | 定值 | 值 | 依据 |
 |---|---|---|
 | Dialog `width` | **840**（新建与编辑同值） | 预览定值；智能体配置 1000px 先例同量级 |
-| 内容区高度 | **定高 600px**（`bodyClassName="flex flex-col overflow-hidden min-h-0"`；**2026-12-15 实施期修订，见附录 C1**：壳落地为 `flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col`——放得下时定高 600、矮窗口收缩保 footer 可见） | 弹窗总高 ≈710px，1080p / 笔记本一屏（**2026-12-15 实测 731.5**〔新建〕/ 717.5–718〔编辑〕；定高 600 只在视口内容区高 ≥ 763〔编辑 ≥ 750〕时成立，见附录 C2） |
+| 内容区高度 | **定高 600px**（`bodyClassName="flex flex-col overflow-hidden min-h-0"`；**2026-12-15 实施期修订，见附录 C1**：壳落地为 `flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col`——放得下时定高 600、矮窗口收缩保 footer 可见） | 弹窗总高 ≈710px，1080p / 笔记本一屏（**2026-12-15 实测 731.5**〔新建〕/ 717.5–718〔编辑〕；定高 600 只在视口内容区高 ≥ 763.5px（即 ≥ 764）〔编辑 ≥ 750〕时成立，见附录 C2） |
 | 栅格 | `grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-5`（两栏等分） | 预览定值 |
 | 左栏 | `overflow-y-auto pr-1 [scrollbar-gutter:stable]`，字段流 `flex flex-col gap-3`（落地类名 `flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]`，见附录 C2） | 循环规则满载时栏内滚动（预览实测） |
 | 右栏 | `flex flex-col min-h-0`：label + textarea `flex-1 min-h-0 resize-none leading-relaxed` + 底部提示行（落地 `flex min-h-0 flex-col gap-1`——`gap-1` 即 label→框 4px，见附录 C2 / C3） | 预览定值 |
@@ -212,7 +212,7 @@
 4. **视口钳制非响应式于拖拽中**：拖拽预览只受 [480,1200] 钳制；视口 80% 上限在松手提交后的渲染期生效（拖拽中极端窄窗可短暂超视口，松手即回）。**〔2026-12-15 作废，见附录 C16〕** 拖拽预览自 R-P10 起同受视口钳制，本条不再成立；替代的已知限制是下面的第 6 条。
 5. **宽度持久化为全局单值**：非 per-workspace（与 sidebar / launcher 同口径）。
 6. **小窗口里双栏不可达**（2026-12-15 新增，见附录 C19）：双栏要求视口 80% 上限 ≥ 900，即视口宽 ≥ 1125px；应用窗口 `minWidth: 960`（上限 768 < 900）——视口宽 < 1125 时拖到头也是单列，不会出现双栏。另一条环境事实：`window.ts` 在没有持久化窗口状态时 `maximize()`，首启是最大化（实测 1470×859）而不是默认尺寸 1280×800（1280×800 只是窗口的正常尺寸）。
-7. **矮窗口下弹窗内容区不足 600**（2026-12-15 新增，见附录 C1 / C2）：视口内容区高 < 763px（编辑弹窗 < 750px）时壳按 `flex-initial` 收缩（1280×720：新建 556.5 / 编辑 570.5；真机 1100×700：537 / 551），footer 始终可见、左栏仍可滚。
+7. **矮窗口下弹窗内容区不足 600**（2026-12-15 新增，见附录 C1 / C2）：视口内容区高 < 763.5px（即 ≤ 763px；编辑弹窗 < 750px）时壳按 `flex-initial` 收缩（1280×720：新建 556.5 / 编辑 570.5；真机 1100×700：537 / 551），footer 始终可见、左栏仍可滚。
 8. **Tab 序随 DOM**（2026-12-15 新增，见附录 C8）：描述框 / 批量任务书在右栏，Tab 序排在左栏各字段之后（改前描述是第 2 站）；批量模式 `autoFocus` 保留在任务书上，去「执行位置」要 Shift+Tab 或鼠标。
 9. **真机验收记录的两条 P3，本分支未处理**（2026-12-15 新增，见附录 C21）：描述卡没有 `break-words`——无空格的长路径 / URL 会在卡内出横向滚动条（既有行为延续到新描述卡，一行类名可修，待分诊）；`ui/Dialog` 无焦点圈——从弹窗最后一个按钮再按 Tab，焦点走到弹窗后面的页面（既有、范围外）。**〔2026-12-16 终审修复波〕** 前半条已修：描述卡两串类名各加 `break-words`（头部标题行 / 三个警示块 / run 时间线打回理由块同批一并加），无空格的长路径 / URL 在块内折行、不再出横向滚动条；后半条（`ui/Dialog` 无焦点圈）维持不处理。
 
@@ -238,7 +238,7 @@
 
 **弹窗（§4）**
 
-- **C1（§4.1，弹窗壳用 `flex-initial` 而非 `flex-none`）** 原稿只说「定高 600px（`bodyClassName="flex flex-col overflow-hidden min-h-0"`）」，没定怎么覆盖 Dialog 默认的 `flex-1`。落地：新建与编辑两个弹窗的壳同为 `flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col`——放得下时定高 600，放不下时收缩，footer 始终可见。依据：真 Chromium 三变体对照——留着 Dialog 默认 `flex-1` 时 `h-full` 无处解析、栅格涨到内容高、左栏不滚；换 `flex-none` 则视口内容区高 ≤ 762px 时 footer 被顶出视口（1280×720 即发生；编辑弹窗 header 矮 14px，阈值 750），1366×768 屏的最大化窗口与应用最小窗口 960×600 都在这一侧——改前 Dialog body 可滚、footer 常驻，`flex-none` 会让 F4 契约回归。代价：矮窗口下内容区不足 600（新增已知限制，见 §10 第 7 条）。回归锁：两弹窗「Dialog width=840 … 壳类」用例锁 `flex-initial` 在、`flex-1` 不在。
+- **C1（§4.1，弹窗壳用 `flex-initial` 而非 `flex-none`）** 原稿只说「定高 600px（`bodyClassName="flex flex-col overflow-hidden min-h-0"`）」，没定怎么覆盖 Dialog 默认的 `flex-1`。落地：新建与编辑两个弹窗的壳同为 `flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col`——放得下时定高 600，放不下时收缩，footer 始终可见。依据：真 Chromium 三变体对照——留着 Dialog 默认 `flex-1` 时 `h-full` 无处解析、栅格涨到内容高、左栏不滚；换 `flex-none` 则视口内容区高 < 763.5px（即 ≤ 763px）时 footer 被顶出视口（1280×720 即发生；编辑弹窗 header 矮 14px，阈值 750），1366×768 屏的最大化窗口与应用最小窗口 960×600 都在这一侧——改前 Dialog body 可滚、footer 常驻，`flex-none` 会让 F4 契约回归。代价：矮窗口下内容区不足 600（新增已知限制，见 §10 第 7 条）。回归锁：两弹窗「Dialog width=840 … 壳类」用例锁 `flex-initial` 在、`flex-1` 不在。
 - **C2（§4.1 定值勘误与类名补全）** 原稿「弹窗总高 ≈710px」；左栏 `overflow-y-auto pr-1 [scrollbar-gutter:stable]`、右栏 `flex flex-col min-h-0`。落地：总高实测 731.5（新建：header 62 + 壳 600 + footer 67.5 + 上下边框各 1px）/ 717.5–718（编辑：header 48），定高 600 只在视口内容区高 ≥ 763.5（编辑 ≥ 750）时成立；1280×800 下两栏各 389、gap 20、描述框 389×544。类名补全：左栏 `flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]`（`min-h-0` 按预览与 `AgentFormDialog` 先例，当前结构里不承重）、右栏 `flex min-h-0 flex-col gap-1`（`gap-1` 给出 label→框 4px，见 C3）、栅格 `grid h-full …`（`h-full` 承重：丢掉它栅格回落内容高、左栏不滚）。依据：Task 5 / Task 7 的真 Chromium 测量与真机验收 T1 / T26。**〔2026-12-16 勘误〕** 分解原漏计上下边框各 1px（62 + 600 + 67.5 = 729.5，与 731.5 差 2px），补上后阈值由 763 改 763.5——731.5 加 `max-h-[calc(100vh-2rem)]` 的上下留白 32；阈值探针里 `C@1280x763` 壳高 599.5、`C@1280x764` 壳高 600（Task 5 的 `measure.json`）。
 - **C3（右栏 label→框间距 8px → 4px，§4.1 / §4.3 / §4.5）** 原稿没有给这个间距定值；旧实现的 textarea 带 `mt-1`，叠在容器 `gap-1` 上共 8px。落地：新建单任务描述框、批量任务书、编辑弹窗描述框三处都去掉 `mt-1`，间距 4px（与 `Input` / `Select` 原子件的 label→控件 4px、获批预览 `.field` 的 `gap: 4px` 一致）；单任务 ↔ 批量切换时右栏框顶边不跳。依据：按预览定值落码；批量一侧先按「没有定值保持现状」留 8px，控制者裁定对齐后由 `4480f5dc` 改准；真机验收 T8（两形态都是 4px、框顶边同为 y = 150.8）。
 - **C4（§4.3「全宽整高 600px」勘误）** 原稿写回落形态「批量任务书全宽整高 600px」。落地：600 是壳高；任务书框 = 壳内容高 592 − label 20 − 间距 4 = **568**（对齐 4px 之前是 564），回落形态 478×568、双栏 389×568。依据：Task 6 真 Chromium 测量与真机验收 T4（双栏 textarea 389×568 直抵表单底边）。连带裁定：批量分支在 Task 5（壳改定高）与 Task 6（批量双栏化）之间的中间提交里会裁内容（批量最高形态 1280×800 下底部裁 10.8px）——不出分支、Task 6 立即接上，并要求批量两形态（840 双栏 / 520 单列回落）都能滚到全部内容（真 Chromium 12 场景 × 4 视口 0 翻红）；中间态不发布，代价为零。
