@@ -7,7 +7,8 @@
 //   #2  initTaskDrivenRuntime（开机恢复）：定义没有模型、成员配了 → 不跳过；两者都没有 → 跳过（现状）
 //   #3  agent:start：成员配了模型 → 拉起用它；此时不要求定义有模型、也不拿全局默认模型去补模板
 //   #4  preset-team-bootstrap 的绑定来源①：取工作空间默认成员的配置模型
-//   #5  resolveAgentModelRef：成员配置 ?? 定义（派发闸门与 resolveDispatchProviderId 的数据源）
+//   #5  resolveAgentModelRef：成员配置 ?? 定义（派发让位判定与在跑数的数据源；派发准入自
+//       2026-12-15 起另经解析链认会话临时模型，见 turn-model-override.test.ts）
 //   #17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临时模型，三类都阻断，文案带成员名与
 //       工作空间名（会话临时的「自动清除后放行」由任务 8 接上——这里先锁「不漏」）
 //   §5.4 以上各处 resolveApiKey 收到的都是实际使用的供应商
@@ -59,7 +60,7 @@ import { initTaskDrivenRuntime } from '../../src/main/agent/init-runtime';
 import { registerAgentHandlers } from '../../src/main/agent/ipc.handlers';
 import { resolveAgentModelRef } from '../../src/main/agent/agent-model-ref';
 import { resolveMemberModel } from '../../src/main/agent/member-model';
-import { resolveDispatchProviderId, buildSpawnOpts, resolveApiKey } from '../../src/main/agent/spawn-helpers';
+import { buildSpawnOpts, resolveApiKey } from '../../src/main/agent/spawn-helpers';
 import {
   dispatchGate,
   __resetDispatchGateForTest,
@@ -549,9 +550,9 @@ describe('#5 resolveAgentModelRef：成员配置 ?? 定义', () => {
     expect(resolveAgentModelRef('m-nm')).toEqual({ providerId: null, modelName: 'm-x' });
   });
 
-  it('派发闸门的数据源跟着走：resolveDispatchProviderId 取成员配置的供应商，让位判定按它算', () => {
+  it('派发让位判定的数据源跟着走：按成员配置的供应商判（派发准入自 2026-12-15 起另经解析链认会话临时模型，见 turn-model-override.test.ts）', () => {
     setMemberOverride(getDb(), 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
-    expect(resolveDispatchProviderId('m-1')).toBe('prov-b');
+    expect(resolveAgentModelRef('m-1')?.providerId).toBe('prov-b');
 
     // prov-b 上限 1 且已被别的链占满；prov-a 有空位
     getDb().prepare(`UPDATE model_providers SET max_concurrency = 1 WHERE id = 'prov-b'`).run();

@@ -47,7 +47,6 @@ import {
   resolveStreamIdleTimeoutMsOverride,
   type ModelProvider,
 } from './provider-crud';
-import { resolveAgentModelRef } from './agent-model-ref';
 // 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：插件自带的智能体在所属插件停用的
 // 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db。
 // 同一模块的 agentUnavailableReason 给派发快照做名单排除（§3.3(c)）：可用性判定只此一个入口
@@ -427,16 +426,10 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
   return getPresetModel(provider.presetKey, modelId)?.vision === true;
 }
 
-/**
- * 解析派发目标实例的供应商 id（并发上限 spec 2026-11-28 §5.3）。
- * 委托叶子模块 agent-model-ref 的 resolveAgentModelRef（与闸门 isBlockedForResume
- * 同一份数据源，评审裁定收敛单点——原三处逐字拷贝已漂移）：成员配置 ?? 定义
- * （spec 2026-12-15 §5.3 #5）；成员行缺失 / 两处都没有供应商 → null（闸门按
- * 「无法解析 → 不限、不计数」处理）。查询异常直接向上抛，由派发路径决定降级。
- */
-export function resolveDispatchProviderId(instanceId: string): string | null {
-  return resolveAgentModelRef(instanceId)?.providerId ?? null;
-}
+// 派发目标的供应商解析（原 resolveDispatchProviderId，并发上限 spec 2026-11-28 §5.4）自
+// 2026-12-15 起不再住在这里：派发准入要认会话临时模型，经 RouterService.routeDispatch 调
+// 解析链 member-model.resolveTurnModel（本模块在解析链的 import 闭包里，import 不到它）；
+// 没有会话上下文的消费方（闸门的让位判定与在跑数）直接用叶子模块 agent-model-ref。
 
 /**
  * 构建完整的 AgentRuntimeOpts，供 spawnAgent 使用。

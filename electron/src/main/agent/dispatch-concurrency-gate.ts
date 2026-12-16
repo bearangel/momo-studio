@@ -6,8 +6,13 @@
 // 依赖方向（防环）：本模块只 import storage/db、logger 与叶子模块 agent-model-ref；
 // **不 import provider-crud**——provider-crud 要在 updateProvider 末尾通知本模块
 // （providerCapChanged），反向再 import 即成环，故 capFor 直接查库。
-// isBlockedForResume 需要的 instance→provider 解析走叶子模块 agent-model-ref
-// （只依赖 storage/db，无环）；spawn-helpers.resolveDispatchProviderId 同源。
+// **也不 import 解析链 member-model**——本模块在它的静态 import 闭包里（member-model →
+// provider-crud → 本模块），反向引用即成环。所以：
+//   - 准入（admitOrEnqueue）的供应商由调用方解析好传进来（routeDispatch 经解析链
+//     resolveTurnModel 认「会话临时 ?? 成员配置 ?? 定义」，spec 2026-12-15 §6.4）；
+//   - 让位判定（isBlockedForResume）与在跑数 SQL 只认到「成员配置 ?? 定义」——与
+//     agent-model-ref 的同一份判据（调用方 executor 在解析链的闭包里，没有会话上下文
+//     可传，见该函数注释）。
 //
 // 术语（spec §5.1）：在跑 = 已通过闸门并启动、持有一个名额；排队 = 已注册、未启动、
 // 不占名额。有效在跑数 = 并集口径（2026-11-28 控制方裁定，修订设计附录 C12 原「取最大值」）：
@@ -15,10 +20,16 @@
 // 只数一次（记在闸门这边）；闸门里等裁决的链记在闸门这边；配额续跑这类仅库口径的轮次
 // 记在库这边。取最大值两个方向都失真：库口径偏大时补位循环看不到拉起增量（超发，
 // 真实在跑超过上限），闸门在跑偏大时（等裁决的链）少数实际负载。
+//
+// 「记在闸门这边」记的是**准入时传入的实际供应商**（2026-12-15 §6.4）：链的供应商可能是
+// 成员配置或会话临时模型的，与库里按「成员配置 ?? 定义」归账的那一列不一定相同。所以库
+// 口径的排除集合是**全部供应商**的闸门在跑集合——一条已按 prov-b 登记在跑的链，它的库行
+// 即便归在 prov-a，也不能在 prov-a 的库口径里再数一次（否则 prov-a 虚高一格，在 prov-a 上
+// 排队的链要等一条根本不用 prov-a 的链落定）。
 
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
-import { resolveAgentModelRef } from './agent-model-ref';
+import { MEMBER_OR_DEFINITION_PROVIDER_SQL, resolveAgentModelRef } from './agent-model-ref';
 import type { DispatchRegistry } from './dispatch-registry';
 
 /** 上限缺省值：列 NULL（未设置）或供应商行不存在时按 3（与任务看板默认一致，保守值） */
@@ -26,7 +37,11 @@ export const DEFAULT_PROVIDER_MAX_CONCURRENCY = 3;
 
 export interface GateAdmitInput {
   taskId: string;
-  /** null = 目标 agent 的供应商无法解析 → 不限、不计数 */
+  /**
+   * 该链本轮实际使用的供应商（调用方解析：会话临时 ?? 成员配置 ?? 定义，spec 2026-12-15 §6.4）。
+   * null = 供应商无法解析 → 不限、不计数。放行时记进该供应商的在跑集合（= 该链的在跑
+   * 登记），在跑数按登记值计。
+   */
   providerId: string | null;
   /** 只在「排队后被补位」时由闸门调用；立即启动不由闸门调用（调用方沿用现有代码启动） */
   start: () => Promise<void>;
@@ -106,13 +121,19 @@ function capFor(providerId: string): number {
 
 /**
  * 数据库口径的在跑派发轮数（spec §5.12）：origin=dispatch、任务 in_progress、
- * 当前 run running 的行，按目标 agent 定义的供应商归账。被中断的链不计入
- * （run 已 failed、任务行停在 in_progress 等续派）；等待裁决/答复的链不计入
- * （任务行 waiting_human / submitted）。
+ * 当前 run running 的行，按目标 agent 的**成员配置 ?? 定义**的供应商归账（2026-12-15
+ * §5.3 #6 / §6.4：成员配置换过供应商的链计入它实际使用的那个供应商；判据与解析链同一份，
+ * 半截行跟随定义）。被中断的链不计入（run 已 failed、任务行停在 in_progress 等续派）；
+ * 等待裁决/答复的链不计入（任务行 waiting_human / submitted）。
+ *
+ * 这一列只认得到「成员配置 ?? 定义」：会话临时模型换的供应商库里没有列——经闸门准入的
+ * 链由闸门按传入的实际供应商登记（排除集合把它们从库口径里摘出去，见 effectiveRunning）；
+ * 不经闸门的轮次（断点续跑 / 存量配额续跑）在这一列上按成员配置 ?? 定义归账。
  *
  * excludeTaskIds（模块内部参数，不进公开契约）：并集口径（修订 C12）下库这边只数
- * 「闸门在跑集合之外」的轮次——调用方传入该供应商的闸门在跑集合，闸门放行且库行
- * 也在跑的链只由闸门这边数一次。另加「刚归还、账本行尚未落定」的一条（仅 release 传）：
+ * 「闸门在跑集合之外」的轮次——调用方传入**全部供应商**的闸门在跑集合（allRunningTaskIds），
+ * 闸门放行的链只由闸门这边数一次（记在它准入时传入的实际供应商上，不管它的库行按哪一列
+ * 归账）。另加「刚归还、账本行尚未落定」的一条（仅 release 传）：
  * 链落定时 registry.settle（归还名额）先于 ledgerSettleDispatch（账本落定），归还那一刻
  * 该链的库行仍是 in_progress + run running，不排除则补位判定永远等于上限，
  * 「一个子任务做完、下一个开始」要等下一次 pumpAll（最长 30 秒）。
@@ -137,7 +158,7 @@ function countActiveDispatchRounds(providerId: string, excludeTaskIds?: Readonly
          JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
          JOIN agent_definitions d ON d.id = m.agent_definition_id
          WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
-           AND d.model_provider_id = ? ${excludeClause}`,
+           AND ${MEMBER_OR_DEFINITION_PROVIDER_SQL} = ? ${excludeClause}`,
       )
       .get(providerId, ...exclusions) as { n: number };
     return row.n;
@@ -151,14 +172,27 @@ function countActiveDispatchRounds(providerId: string, excludeTaskIds?: Readonly
 }
 
 /**
+ * 全部供应商的闸门在跑集合之并（taskId 集合）。库口径的排除集合用它：一条链在哪个
+ * 供应商的在跑集合里，就已经记在那个（准入时传入的实际）供应商名下，库行按
+ * 「成员配置 ?? 定义」归在哪一列都不该再数。
+ */
+function allRunningTaskIds(): Set<string> {
+  const all = new Set<string>();
+  for (const s of states.values()) {
+    for (const taskId of s.running) all.add(taskId);
+  }
+  return all;
+}
+
+/**
  * 有效在跑数 = 并集口径（2026-11-28 控制方裁定，修订 C12 原「取最大值」）：
- * |闸门在跑集合| + 库口径里 taskId 不在闸门在跑集合中的轮数。
+ * |闸门在跑集合| + 库口径里 taskId 不在闸门在跑集合（全部供应商）中的轮数。
  * justReleasedTaskId（模块内部参数）：刚归还、账本行尚未落定的那条链——它刚离开
  * 闸门在跑集合、库行还满口径，两边都不能数（仅 release 传）。
  */
 function effectiveRunning(providerId: string, justReleasedTaskId?: string): number {
   const running = states.get(providerId)?.running;
-  const exclude = new Set(running ?? []);
+  const exclude = allRunningTaskIds();
   if (justReleasedTaskId !== undefined) exclude.add(justReleasedTaskId);
   return (running?.size ?? 0) + countActiveDispatchRounds(providerId, exclude);
 }
@@ -213,7 +247,7 @@ function launchQueued(providerId: string, entry: GateQueueEntry): void {
 /**
  * 补位是同步的：归还名额 / 上限调大后立即评估，只要队列非空且有空位就拉起到上限为止。
  * 循环条件对重入稳健（2026-11-28 第三轮裁定）：循环前只查一次库——dbOnly = 库口径里
- * 不在闸门在跑集合中的轮数，排除集合沿用现有逻辑 = 该供应商的闸门在跑集合 + release
+ * 不在闸门在跑集合中的轮数，排除集合沿用现有逻辑 = 全部供应商的闸门在跑集合 + release
  * 传进来的刚归还那条（与 effectiveRunning 同口径；cap 为 0 不限时条件恒真，不查库）；
  * 循环内不再重查库，每轮对 s.running.size 实时求值，判 dbOnly + s.running.size < cap。
  * 语义与并集口径一致：新启动的条目此刻已在在跑集合里（配额记在闸门这边），自然被计入；
@@ -229,7 +263,7 @@ function pump(providerId: string, justReleasedTaskId?: string): void {
   const s = states.get(providerId);
   if (!s || s.queue.length === 0) return;
   const cap = capFor(providerId);
-  const exclude = new Set(s.running);
+  const exclude = allRunningTaskIds();
   if (justReleasedTaskId !== undefined) exclude.add(justReleasedTaskId);
   const dbOnly = cap === 0 ? 0 : countActiveDispatchRounds(providerId, exclude);
   while (s.queue.length > 0 && (cap === 0 || dbOnly + s.running.size < cap)) {
@@ -276,6 +310,8 @@ function admitOrEnqueue(input: GateAdmitInput): GateAdmitResult {
     notifyQueueChanged(input.providerId);
     return { queued: true, acquired: false, position: s.queue.length - 1, running: effective, cap };
   }
+  // 记进该链的在跑登记：落在调用方传入的实际供应商名下（会话临时 / 成员配置换过供应商的
+  // 链与定义模型的链在同一个供应商上计入同一个上限），归还与补位按 taskId 跨供应商查找
   s.running.add(input.taskId);
   return { queued: false, acquired: true };
 }
@@ -338,6 +374,11 @@ function queuePositionOf(taskId: string): number | undefined {
  * 配额续跑的让位判定（spec §5.12）：供应商无法解析或上限 0 → 不让位；
  * 否则有效在跑数达上限 → 让位（行保持 assigned，等容量释放监听 / 30 秒兜底扫描重试）。
  * 供应商解析走叶子模块，查询异常 fail-safe 按不让位（warn 不抛——让位判定不值得炸续跑路径）。
+ *
+ * 供应商只认到「成员配置 ?? 定义」（2026-12-15 §5.3 #7 的会话一层不在这里）：调用方是
+ * executor——它在解析链的 import 闭包里，拿不到 resolveTurnModel，也没有会话上下文可传；
+ * 本判定只服务升级前排下的配额续跑标记行（调度入口 2026-11-30 已退役），与在跑数的库口径
+ * 同一层，两者自洽。
  *
  * 降级方向（整分支评审 FR-4 定案，不改行为）：按**不让位**（false）——fail-open，与
  * routeDispatch 的供应商解析失败同向（按无法解析 → 不限）。让位是公平性优化而不是保护

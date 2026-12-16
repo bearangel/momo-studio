@@ -447,10 +447,19 @@ export interface TaskConfig {
    */
   context?: ExpandedContext;
   /**
+   * 本轮使用的模型（spec 2026-12-15-member-session-model-override §6.2）：会话临时模型在场时
+   * 由主进程 AgentRunner.executeTask 解析（解析点只有一个，§6.3）并随 task-config 按轮下发。
+   * 缺省 = 用 AGENT_CONFIG 的模型——不带该键的旧载荷零变化。接收侧（runtime-entry
+   * runTaskChatLoop）只经 parseTurnModelOverride 整块采用：形状不合法整块忽略并回落，
+   * 绝不因本字段抛错（D20）。
+   */
+  model?: TurnModelOverride;
+  /**
    * 多模态团队路由提示（spec 2026-09-26-image-input-multimodal §8 场景 2）：
    * 团队协作会话 + 接待者模型非 vision + 消息带图 + 存在其它 vision 成员时由
-   * routeUserChat 构造（成员 vision 与 session-ops 同源 resolveVisionCapability
-   * 解析）。runtime 据此向 leader 注入一次性系统提示（不落库）。缺省不附。
+   * routeUserChat 构造（成员 vision 经解析链 resolveTurnModel 取该会话里各成员的实际
+   * 模型，再按 resolveVisionCapability 解析）。runtime 据此向 leader 注入一次性系统
+   * 提示（不落库）。缺省不附。
    */
   visionHint?: { members: Array<{ name: string; model: string }> };
   /**
@@ -525,6 +534,59 @@ export interface TaskConfig {
    * 普通回合，旧线协议零变化。与 agent-runner.ts 的 TaskConfig.turnKind 同型。
    */
   turnKind?: 'wake';
+}
+
+/**
+ * task-config 的 `model` 块的接收侧形状守卫（spec 2026-12-15 §6.2 / D20）。
+ *
+ * **对任何输入都不抛错**：task-config 监听（runtime-entry createTaskMessageListener）里的
+ * 异常会 `process.exit(1)`，连带杀掉同一常驻进程里其它会话的在跑回合——所以读 model 块
+ * 只能经由本函数。十个字段**全部必填**（R-P1）：任一字段缺失或类型错即整块拒收（返回
+ * null），由调用方回落 AGENT_CONFIG 的模型，不做部分采用（半块并入会沿用原供应商的旧值：
+ * 比如 key 换了、超时还是原供应商的）。主进程是唯一生产者，发送前保证形状。
+ *
+ * 只查缺字段与类型错，不查取值是否合理（空串按类型合法放行，与 parseConfig 对
+ * AGENT_CONFIG 的口径一致）；数值须为非负有限数。`streamIdleTimeoutMs` 恒在且合法的
+ * `0`（不限制）照常接受——不能把 0 当缺省。
+ *
+ * @returns 形状合法时返回只含十个字段的新对象（块外的键不透传）；否则 null
+ */
+export function parseTurnModelOverride(raw: unknown): TurnModelOverride | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.modelName !== 'string' ||
+    typeof o.modelBaseUrl !== 'string' ||
+    typeof o.llmApiKey !== 'string'
+  ) {
+    return null;
+  }
+  if (o.modelPlatform !== 'openai' && o.modelPlatform !== 'anthropic') return null;
+  if (!isThinkingRequest(o.thinking)) return null;
+  if (!isNonNegativeFinite(o.contextWindow)) return null;
+  if (!isNonNegativeFinite(o.outputTokens)) return null;
+  if (!isNonNegativeFinite(o.streamIdleTimeoutMs)) return null;
+  if (o.modelMaxTokensParam !== 'max_tokens' && o.modelMaxTokensParam !== 'max_completion_tokens') {
+    return null;
+  }
+  if (typeof o.vision !== 'boolean') return null;
+  return {
+    modelName: o.modelName,
+    modelBaseUrl: o.modelBaseUrl,
+    modelPlatform: o.modelPlatform,
+    llmApiKey: o.llmApiKey,
+    thinking: o.thinking,
+    contextWindow: o.contextWindow,
+    outputTokens: o.outputTokens,
+    modelMaxTokensParam: o.modelMaxTokensParam,
+    streamIdleTimeoutMs: o.streamIdleTimeoutMs,
+    vision: o.vision,
+  };
+}
+
+/** 形状守卫用：非负有限数（NaN / Infinity / 负数都不算） */
+function isNonNegativeFinite(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
 /**

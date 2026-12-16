@@ -84,7 +84,7 @@ import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
-import * as spawnHelpers from '../../src/main/agent/spawn-helpers';
+import * as memberModel from '../../src/main/agent/member-model';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { listUndecidedCycleChains } from '../../src/main/agent/cycle-guard';
 import {
@@ -1913,9 +1913,10 @@ describe('整分支评审修复波：降级分支的专项用例（供应商解�
 
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    // 解析函数只对下一次调用抛错（模块导出可 spy——同 tests/hub/tracking-session.test.ts 的写法）
+    // 解析函数只对下一次调用抛错（模块导出可 spy——同 tests/hub/tracking-session.test.ts 的写法）。
+    // 2026-12-15 起 routeDispatch 的供应商经解析链 resolveTurnModel 认会话临时模型（任务 6）
     const resolveSpy = vi
-      .spyOn(spawnHelpers, 'resolveDispatchProviderId')
+      .spyOn(memberModel, 'resolveTurnModel')
       .mockImplementationOnce(() => {
         throw new Error('模拟供应商解析失败');
       });

@@ -15,13 +15,16 @@
 // 不算直读（豁免）：
 //   - 接收者名字里带 effective：解析链产出（applyMemberModel 的返回值，约定命名 effectiveDef）
 //     ——它就是「成员生效模型」本身，读它不算绕过解析链
-//   - SQL 的 COALESCE(m.model_provider_id, d.model_provider_id)：成员配置 ?? 定义的投影写法
-//     （agent-model-ref / 闸门住叶子模块，import 不了解析链）
+//   - SQL 里解析链的投影写法 CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS
+//     NOT NULL THEN m.model_provider_id ELSE d.model_provider_id END：**按文件登记**（下方
+//     PROJECTION_SITES，任务 5 评审 Minor #2——此前 COALESCE 全局豁免，任何文件写出同形都不受
+//     约束；逐列 COALESCE 在半截行上还与解析链口径不一致，任务 6 统一后不再豁免）
 //   - 注释
 // 断言**双向**：命中文件集合及各文件的命中数恰为下方允许清单——
 //   - 清单外的文件出现直读即红：新增读取点必须改走解析链（确属「定义」这一层的消费面，
 //     经评审裁定后登记进清单）
 //   - 清单内的文件命中数变了也红：改走解析链之后必须从清单移除——清单不许过期
+// 投影写法同样双向：没登记的文件写了即红；登记的出现次数变了也红。
 // 扫描面不含 storage/migrations/（建表与回填语句点名列是它们的本职）。
 //
 // 已知盲区（正则锁的边界，评审时靠人）：SQL 用字符串拼接分段时按每一段字面量判，只含列名的
@@ -69,18 +72,21 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
   },
   'agent/provider-crud.ts': { hits: 3, note: '删除供应商的引用阻断查询（§12）：定义 / 成员配置 / 会话临时各一条' },
   // ── 过渡：尚未改造的读取点——改造它的那个任务负责把它从清单移除 ──
-  'agent/router-service.ts': {
-    hits: 3,
-    note: '【过渡·任务 6 移除】视觉能力两处（成员模型 SQL + resolveTargetVision）改经 resolveTurnModel',
-  },
-  'agent/dispatch-concurrency-gate.ts': {
-    hits: 1,
-    note: '【过渡·任务 6 移除】在跑数 SQL 仍按 d.model_provider_id 计——改 COALESCE / 按登记值后不再命中',
-  },
   'agent/resource-ops.ts': { hits: 3, note: '【过渡·任务 7 移除】opDescribeAgent 报定义的模型，改报 resolveTurnModel 的结果' },
   'memory/extraction.ts': { hits: 6, note: '【过渡·任务 7 移除】resolveSessionLlm 读定义模型，改读成员配置模型' },
   'im/session-naming.ts': { hits: 5, note: '【过渡·任务 7 移除】会话命名读定义模型，改读成员配置模型' },
   'hub/snapshot-builder.ts': { hits: 5, note: '【过渡·任务 9 移除】memberModelBindingOf 改按成员配置模型导出' },
+};
+
+/**
+ * 允许写「成员配置 ?? 定义」SQL 投影的文件（相对 src/main 的 posix 路径）→ 期望的出现次数。
+ * 住叶子模块（import 不到解析链）的消费面才需要投影；别处一律经解析链取。
+ */
+const PROJECTION_SITES: Record<string, { count: number; note: string }> = {
+  'agent/agent-model-ref.ts': {
+    count: 1,
+    note: '判据的唯一一份 SQL 常量 MEMBER_OR_DEFINITION_PROVIDER_SQL——resolveAgentModelRef 与闸门的在跑数 SQL 都引用它',
+  },
 };
 
 interface Hit {
@@ -158,8 +164,13 @@ function lex(src: string): Lexed {
 /** 属性读：`<接收者>.modelProviderId | .modelName | .thinkingJson`（可带 `?.`） */
 const PROP_READ_RE = /\b([A-Za-z_$][\w$]*)\??\.(modelProviderId|modelName|thinkingJson)\b/g;
 
-/** 解析链在 SQL 里的投影写法：成员配置 ?? 定义——不算直读 */
-const COALESCE_PROJECTION_RE = /COALESCE\s*\(\s*m\.model_provider_id\s*,\s*d\.model_provider_id\s*\)/gi;
+/**
+ * 解析链在 SQL 里的投影写法：成员配置 ?? 定义，两列皆非空才算成员配置（与
+ * member-model.ts memberOverrideOf 同判据）。出现处按文件登记（PROJECTION_SITES），
+ * 登记过的才从直读里摘出去。
+ */
+const PROJECTION_RE =
+  /CASE\s+WHEN\s+m\.model_provider_id\s+IS\s+NOT\s+NULL\s+AND\s+m\.model_name\s+IS\s+NOT\s+NULL\s+THEN\s+m\.model_provider_id\s+ELSE\s+d\.model_provider_id\s+END/gi;
 
 /** 接收者是不是「定义」这个类型的名字（解析链产出 effective* 不算） */
 function isDefinitionReceiver(name: string): boolean {
@@ -180,10 +191,17 @@ function lineAt(code: string, offset: number): number {
   return line;
 }
 
-/** 扫描一份源码，返回全部直读命中（注释已剔除） */
-function scanSource(src: string): Hit[] {
+/** 一份源码的扫描结果：直读命中 + 投影写法的出现次数 */
+interface ScanResult {
+  hits: Hit[];
+  projections: number;
+}
+
+/** 扫描一份源码（注释已剔除）：直读命中；投影写法逐次从字符串里摘出去并计数 */
+function scanSource(src: string): ScanResult {
   const { code, strings } = lex(src);
   const hits: Hit[] = [];
+  let projections = 0;
   for (const m of code.matchAll(PROP_READ_RE)) {
     if (m[1] === undefined) continue;
     if (!isDefinitionReceiver(m[1])) continue;
@@ -192,12 +210,14 @@ function scanSource(src: string): Hit[] {
     hits.push({ kind: 'property', line: lineAt(code, m.index), text: m[0] });
   }
   for (const lit of strings) {
-    const sql = lit.replace(COALESCE_PROJECTION_RE, '');
+    // 摘掉投影写法再看剩下的列读取（同一字面量里可能有多处投影）
+    projections += (lit.match(PROJECTION_RE) ?? []).length;
+    const sql = lit.replace(PROJECTION_RE, '');
     if (!/\bmodel_provider_id\b/.test(sql)) continue;
     if (!/\bd\.model_provider_id\b/.test(sql) && !/\bagent_definitions\b/.test(sql)) continue;
     hits.push({ kind: 'sql', line: lineAt(code, code.indexOf(lit)), text: lit.replace(/\s+/g, ' ') });
   }
-  return hits.sort((a, b) => a.line - b.line);
+  return { hits: hits.sort((a, b) => a.line - b.line), projections };
 }
 
 /** 递归收集 src/main 下全部 .ts 源文件（绝对路径） */
@@ -211,7 +231,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('扫描器自检（正则失效时这里先红，而不是空集合恒绿）', () => {
-  it('三种直读形态都算命中；写、解析链产出、非定义类型、注释、COALESCE 投影、别的表都不算', () => {
+  it('三种直读形态都算命中；写、解析链产出、非定义类型、注释、登记的投影写法、别的表都不算；逐列 COALESCE 算直读', () => {
     const src = [
       'const a = def.modelProviderId;', // A
       'const b = existing?.modelName;', // A
@@ -225,10 +245,12 @@ describe('扫描器自检（正则失效时这里先红，而不是空集合恒�
       '// const h = def.modelName;', // 注释：不算
       'const s1 = db.prepare(\'SELECT name FROM agent_definitions WHERE model_provider_id = ?\');', // C
       'const s2 = `SELECT m.instance_id, d.model_provider_id FROM workspace_agent_members m JOIN agent_definitions d`;', // B
-      'const s3 = `SELECT COALESCE(m.model_provider_id, d.model_provider_id) AS p FROM workspace_agent_members m JOIN agent_definitions d`;', // 投影：不算
+      'const s5 = `SELECT CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_provider_id ELSE d.model_provider_id END AS p FROM workspace_agent_members m JOIN agent_definitions d`;', // 投影写法：不算直读，计一次投影
+      'const s6 = `SELECT COALESCE(m.model_provider_id, d.model_provider_id) AS p FROM workspace_agent_members m JOIN agent_definitions d`;', // 逐列 COALESCE（半截行口径与解析链不一致）：算直读
+      'const s7 = `SELECT COALESCE(m.model_provider_id, d.model_provider_id) AS p, d.model_provider_id AS q FROM workspace_agent_members m JOIN agent_definitions d`;', // 一条语句里直读与别的列并存：算一次
       'const s4 = `SELECT model_provider_id FROM workspace_agent_members`;', // 别的表：不算
     ].join('\n');
-    const hits = scanSource(src);
+    const { hits, projections } = scanSource(src);
     expect(hits.map((h) => `${h.kind}:${h.line}`)).toEqual([
       'property:1',
       'property:2',
@@ -237,7 +259,10 @@ describe('扫描器自检（正则失效时这里先红，而不是空集合恒�
       'property:5',
       'sql:11',
       'sql:12',
+      'sql:14',
+      'sql:15',
     ]);
+    expect(projections).toBe(1);
   });
 });
 
@@ -248,11 +273,22 @@ describe('定义模型直读允许清单（源码读取型回归锁，设计 §5
     expect(files.length).toBeGreaterThan(200);
 
     const actual: Record<string, number> = {};
+    const projectionsSeen: Record<string, number> = {};
     const violations: string[] = [];
     for (const abs of files) {
       const posix = path.relative(SRC_MAIN, abs).split(path.sep).join('/');
       if (EXCLUDED_PREFIXES.some((prefix) => posix.startsWith(prefix))) continue;
-      const hits = scanSource(fs.readFileSync(abs, 'utf8'));
+      const { hits, projections } = scanSource(fs.readFileSync(abs, 'utf8'));
+      // 投影写法按文件登记（双向）：没登记的文件写了即红；登记的文件出现次数变了也红
+      if (projections > 0) {
+        projectionsSeen[posix] = projections;
+        const site = PROJECTION_SITES[posix];
+        if (!site) {
+          violations.push(`${posix}: 写了「成员配置 ?? 定义」的 SQL 投影但未登记（经解析链取，或在 PROJECTION_SITES 登记）`);
+        } else if (site.count !== projections) {
+          violations.push(`${posix}: 期望 ${site.count} 处投影写法，实际 ${projections} 处（${site.note}）`);
+        }
+      }
       if (hits.length === 0) continue;
       actual[posix] = hits.length;
       const rule = ALLOWED[posix];
@@ -267,6 +303,12 @@ describe('定义模型直读允许清单（源码读取型回归锁，设计 §5
         violations.push(
           `${posix}: 期望 ${rule.hits} 处直读，实际 ${hits.length} 处（走解析链后从清单移除；确属定义层的新消费面改清单）→ ${detail}`,
         );
+      }
+    }
+    // 反向：登记的投影文件必须存在且出现次数相符（过期条目即红）
+    for (const [posix, site] of Object.entries(PROJECTION_SITES)) {
+      if (projectionsSeen[posix] !== site.count) {
+        violations.push(`${posix}: 在投影登记里（${site.note}）但实际出现 ${projectionsSeen[posix] ?? 0} 处（期望 ${site.count}）——登记过期，请更新`);
       }
     }
     // 反向：清单里的文件必须存在且仍有直读（过期条目即红）
