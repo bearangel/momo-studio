@@ -64,10 +64,11 @@ ALTER TABLE workspace_agent_members ADD COLUMN model_name       TEXT;
 ALTER TABLE workspace_agent_members ADD COLUMN thinking_json    TEXT;
 
 -- 成员密钥覆盖绑定供应商（§5.4）：存量有覆盖密钥的成员，绑定到它定义当前的供应商
+-- （R-P2：列名带表限定，防日后给 agent_definitions 加同名列时静默改义）
 ALTER TABLE workspace_agent_members ADD COLUMN api_key_override_provider_id TEXT;
-UPDATE workspace_agent_members
-   SET api_key_override_provider_id = (SELECT model_provider_id FROM agent_definitions WHERE id = agent_definition_id)
- WHERE api_key_override = 1;
+UPDATE workspace_agent_members AS m
+   SET api_key_override_provider_id = (SELECT d.model_provider_id FROM agent_definitions d WHERE d.id = m.agent_definition_id)
+ WHERE m.api_key_override = 1;
 
 -- 会话临时模型：一行 = 「这个会话里，这个成员用这个模型」
 CREATE TABLE session_model_overrides (
@@ -161,17 +162,18 @@ applyMemberModel(def: AgentDefinition, memberModel): AgentDefinition
 `TaskConfig`（`runtime-config.ts:381`）新增可选字段：
 
 ```ts
-/** 本轮使用的模型（会话临时模型在场时由主进程解析并下发；缺省 = 用 AGENT_CONFIG 的模型）。字段名与 AGENT_CONFIG 同名字段一致 */
+/** 本轮使用的模型（会话临时模型在场时由主进程解析并下发；缺省 = 用 AGENT_CONFIG 的模型）。字段名与 AGENT_CONFIG 同名字段一致。
+ *  十个字段全部必填（R-P1）：可选字段为 undefined 时过不了 JSON 传输，接收侧按 { ...config, ...model } 合并会沿用原供应商的旧值 */
 model?: {
   modelName: string;
   modelBaseUrl: string;
   modelPlatform: 'openai' | 'anthropic';
   llmApiKey: string;
-  thinking?: ThinkingRequest;
+  thinking: ThinkingRequest;
   contextWindow: number;   // 0 = 未知
   outputTokens: number;    // 0 = 未知
-  modelMaxTokensParam?: 'max_tokens' | 'max_completion_tokens';
-  streamIdleTimeoutMs?: number;
+  modelMaxTokensParam: 'max_tokens' | 'max_completion_tokens';
+  streamIdleTimeoutMs: number;  // 恒发实际供应商的有效值：0 = 不限制，正数 = 自定义或默认 600000
   vision: boolean;
 };
 ```
@@ -181,6 +183,7 @@ model?: {
 - 接收侧（`runtime-entry.ts` 的 task-config 监听，:608-653）今天**不做**形状校验，且监听里的异常会 `process.exit(1)`，连带杀掉同一常驻进程里其它会话的在跑回合。所以读 `model` 块必须不抛错：字段齐全、类型正确才**整块**采用；否则**整块**忽略（视为未带，回落 `AGENT_CONFIG` 的模型）并向 stderr 写一行告警，回合照常进行。不做部分采用。主进程是唯一生产者，发送前保证形状；契约测试锁两端。
 - 采用时 `runTaskChatLoop` 把它并入本轮配置：`{ ...config, ...cfg.model }`，位置在两个浅拷贝之前（与 `vision` 同处）。主进程是唯一生产者，发送前保证形状；契约测试锁两端。
 - 不带 `model` 的旧载荷零变化。
+- 接收侧解析器 `parseTurnModelOverride`：缺任一字段或类型错即整块拒收（返回 null）；`streamIdleTimeoutMs` 恒在且含合法的 `0`，不能把 `0` 当缺省。
 
 ### 6.3 解析点只有一个
 
@@ -444,3 +447,11 @@ App 级验收走 `momo-acceptance`（隔离实例）：单人切换、协作会�
 | §8 `effectiveModel` / `configuredModel` 标为非空 | `agent_definitions.model_provider_id` 可空 | 两个类型改可空，并写明未配置时界面的表现 |
 
 其余引用的位置（§5.3 各处的文件与行号、§6.1 的接线点、`executeTask` 的五个调用方、迁移号 097、`im/MembersPanel` 的宽度与「Leader」断言）核对无误。
+
+## 附录 C：实施期修订
+
+| # | 修订 | 来源 |
+|---|---|---|
+| R-P1 | §6.2：`TurnModelOverride` 十个字段全部必填，`streamIdleTimeoutMs` 恒发实际供应商的有效值（缺省 600000、`0` 照发）。原文把三个字段写成可选——可选字段过不了 JSON 传输，接收侧合并会沿用原供应商的旧值 | 任务 1+2 评审 Important #1 |
+| R-P2 | §4：迁移 097 回填语句的列名带表限定（`WHERE d.id = m.agent_definition_id`） | 任务 1+2 评审 Minor #3 |
+| R-P3 | `resolveMaxTokensParam` 实际住 `electron/src/main/llm/model-catalog.ts`（不在 `spawn-helpers` / `provider-crud`）；`member-model.ts` 的叶子依赖随之含 `llm/model-catalog`、`agent-queries`（`rowToDef`、`parseThinkingJsonColumn`），不含 `llm/provider-presets` | 任务 2 实现期 |
