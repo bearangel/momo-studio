@@ -91,6 +91,17 @@ export interface AgentDefinition {
 }
 
 /**
+ * 模型引用（spec 2026-12-15-member-session-model-override §5.1 / §8）：成员配置、会话临时模型
+ * 与解析结果共用的形状。`thinkingJson` 是**该层**的思维配置；null = 该层留空（跟随模型级，
+ * 不继承定义的 thinking_json，spec §5.2）。
+ */
+export interface MemberModelRef {
+  providerId: string;
+  modelName: string;
+  thinkingJson: ThinkingConfig | null;
+}
+
+/**
  * Agent 在 workspace 中的成员关系（v25：取代 v1.3 的 AgentAssignment——
  * 去编排，无 role/parentInstanceId/enabled；同 ws 同 def 唯一）。
  */
