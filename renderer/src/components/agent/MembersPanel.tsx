@@ -4,6 +4,8 @@
 // （成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；成员单独设置了模型时带「单独设置」中性徽标）
 // + Star 默认会话标记 + 在线状态 + 行内操作（启动/停止、设为默认会话、编辑、
 // 移出工作空间）。移出被 leader 守卫拦截时 alert blockedTeams 团队名。
+// 底行（2026-12-17 界面 bug 修复）：允许换行 + 模型名保底 80px——窄卡片里 hover 操作行换到下一行、模型名
+// 独占一行（此前操作行常驻占位把模型名压成残笔）；宽卡片仍单行、逐像素不变。详见底行处的注释。
 // 「编辑」→ MemberEditDialog（模型配置 + 能力覆盖统一弹窗；关闭时刷新成员列表，
 // 因 setMemberDeltas 不像 updateMemberApiKey 那样内部刷新）。
 // 「+ 新建智能体」→ AgentConfigDialog（mode='create' / source='agentView'）——创建成功
@@ -237,26 +239,33 @@ function MemberCard({
         {desc ? desc : <span className="italic text-tertiary">暂无说明</span>}
       </p>
 
-      {/* 底行 relative：给「单独设置」徽标定位用（见下） */}
-      <div className="relative mt-2.5 flex min-h-[22px] items-center gap-2">
-        {/* 模型名 = 生效模型（成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；electron 读清单时现算），
+      {/* 底行（界面 bug 修复，控制者 2026-12-17 裁定）：允许换行 + 模型名保底 80px。此前 hover 操作行常驻占位
+          （五个按钮 243px），窄卡片里模型名分不到宽度、被压成残笔。现在「模型名 + 操作行」放不下时操作行换到
+          下一行（静息为空行、悬停浮出按钮，卡片高度不随悬停变化），模型名独占一行；放得下的宽卡片仍单行，
+          模型名盒子宽度与修复前相同（内容宽 − 列间距 − 操作行宽），逐像素不变。列间距 8px 不变，行间距 4px */}
+      <div className="relative mt-2.5 flex min-h-[22px] flex-wrap items-center gap-x-2 gap-y-1">
+        {/* 模型名格：flex-basis 与 min-width 同为 80px——换行判断按 basis 算，单行时占满操作行以外的宽度。
+            里面的文字盒子不撑满：宽度 = 文字自然宽度、超长才截断——与修复前的盒子逐像素相同。
+            内容 = 生效模型（成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；electron 读清单时现算），
             为空 =「未配置」 */}
-        <span className="truncate text-[11px] text-tertiary">
-          {member.effectiveModel?.modelName ?? '未配置'}
+        <span className="flex min-h-[22px] min-w-[80px] grow basis-[80px] items-center">
+          <span className="min-w-0 truncate text-[11px] text-tertiary">
+            {member.effectiveModel?.modelName ?? '未配置'}
+          </span>
         </span>
-        {/* 徽标不进文档流：底行右端是 hover 操作行的位置（常驻占位 243px，窄卡片下已占满）——行内放置会把
-            操作行挤出卡片（真 Chromium 实测 900px 面板下溢出 68px）。右缘对齐、悬停让位（操作行浮现时
-            隐藏）：底行的占位与改前逐像素一致（同一轮实测 rowOverflow / 模型名宽与无徽标时相同） */}
+        {/* 徽标的定位壳：贴底、右缘、22px 高——单行时徽标位置与修复前相同；换行后落在操作行那一行的右端。
+            不进文档流，不参与「模型名 + 操作行」的宽度分配；悬停让位（操作行浮现时隐藏） */}
         {member.modelOverride && (
-          <Badge
-            tone="neutral"
-            className="absolute right-0 top-1/2 -translate-y-1/2 group-hover:hidden"
-            title="已为此成员单独设置模型，不跟随定义"
-          >
-            单独设置
-          </Badge>
+          <span className="absolute bottom-0 right-0 flex h-[22px] items-center">
+            <Badge tone="neutral" className="group-hover:hidden" title="已为此成员单独设置模型，不跟随定义">
+              单独设置
+            </Badge>
+          </span>
         )}
-        <div className="ml-auto flex items-center gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
+        {/* 操作行：按钮的数量、文案与顺序是 10-22 预览合同的定值，不动。容器加了 min-h + items-center（20px 高的
+            按钮在 22px 行里居中，单行时位置与修复前相同）与 max-w-full + flex-wrap + justify-end（独占一行仍
+            放不下时——卡片宽不到约 267px——按钮在自己内部折行、右对齐，不再画出卡片；单行的宽卡片不触发） */}
+        <div className="ml-auto flex min-h-[22px] max-w-full flex-wrap items-center justify-end gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
           {/* 就近发起会话（spec 2026-12-14 §3.4）：仅可用成员渲染，不可用成员不出现 */}
           {!isUnavailable && workspace && (
             <button
