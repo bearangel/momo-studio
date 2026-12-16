@@ -68,9 +68,13 @@ import {
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 // 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：agent:start 按成员生效模型拉起
 import { applyMemberModel, readMemberModelOverride } from './member-model';
+// 成员配置模型的写入（同 spec §7.1）：agent:setMemberModel 只落成员行三列
+import { writeMemberModelOverride } from './member-model-store';
+// 成员行点查（listMembers 等仍从 ./crud 的再导出取；这个不在再导出面上）
+import { getMemberByInstanceId } from './agent-queries';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
-import { broadcastSessionListChanged } from '../im/session-service';
+import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../im/session-service';
 import {
   getAssignmentDeltas,
   setAssignmentDeltas,
@@ -82,7 +86,7 @@ import { toolCatalogPayload } from './tools/catalog';
 // assertAgentDefAvailable；加入工作空间 / 团队入口的两个闸（唯一实现）在 availability-gates
 import { assertAgentDefAvailable } from './definition-availability';
 import { assertDefJoinable, assertTeamEntrantsAvailable } from './availability-gates';
-import type { WorkspaceAgentMember } from './types';
+import type { MemberModelRef, WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
 /** agent:addMember 入参（v25 spec §5：AddMemberInput；无 role/parent；同 ws 同 def 重复加入由 UNIQUE 约束报错） */
@@ -91,6 +95,51 @@ export interface AddMemberInput {
   agentDefinitionId: string;
   /** 可选；非空 = 写 keychain override；空 = 用供应商 key */
   apiKeyOverride?: string;
+}
+
+/** agent:setMemberModel 入参（spec 2026-12-15-member-session-model-override §7.1）。IPC 载荷不可信——形状先验见 normalizeSetMemberModelInput */
+export interface SetMemberModelInput {
+  instanceId: string;
+  /** 成员配置的模型；null = 恢复跟随定义 */
+  model: MemberModelRef | null;
+}
+
+/**
+ * agent:setMemberModel 入参的形状先验（IPC 载荷不可信）：非法即抛人话错误、零写入。
+ * 归一：model.thinkingJson 缺省（键不在）= null（跟随模型级）。思维配置的形状不在这里判——
+ * 写入模块 member-model-store 是唯一校验点（所有写入方共用）。
+ */
+function normalizeSetMemberModelInput(input: unknown): SetMemberModelInput {
+  const bad = (why: string): string => `入参格式不正确（应为 { instanceId, model }）：${why}`;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error(bad('不是对象'));
+  }
+  const o = input as Record<string, unknown>;
+  if (typeof o.instanceId !== 'string' || !o.instanceId) {
+    throw new Error(bad('instanceId 须为非空字符串'));
+  }
+  const instanceId: string = o.instanceId;
+  if (!('model' in o)) throw new Error(bad('缺 model（null = 恢复跟随定义）'));
+  if (o.model === null) return { instanceId, model: null };
+  const m = o.model;
+  if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+    throw new Error('model 须为 { providerId, modelName, thinkingJson } 对象或 null');
+  }
+  const mm = m as Record<string, unknown>;
+  if (typeof mm.providerId !== 'string' || !mm.providerId) {
+    throw new Error(bad('model.providerId 须为非空字符串'));
+  }
+  if (typeof mm.modelName !== 'string' || !mm.modelName) {
+    throw new Error(bad('model.modelName 须为非空字符串'));
+  }
+  const providerId: string = mm.providerId;
+  const modelName: string = mm.modelName;
+  // 思维配置的形状不在这里判——写入模块 member-model-store 是唯一校验点（所有写入方共用）
+  const thinkingJson: unknown = mm.thinkingJson ?? null;
+  return {
+    instanceId,
+    model: { providerId, modelName, thinkingJson: thinkingJson as MemberModelRef['thinkingJson'] },
+  };
 }
 
 /**
@@ -416,6 +465,44 @@ export function registerAgentHandlers(): void {
       return { ok: true };
     },
   );
+
+  // 成员配置模型（spec 2026-12-15-member-session-model-override §7.1）：model 为 null = 恢复跟随定义。
+  // 只落 workspace_agent_members 的模型三列，定义零写入；模型名不校验是否在供应商的模型列表里
+  //（与 updateAgentDefinition 一致）。
+  // 写库前没有 await（与 resource:setSkillCategory 同款纪律）：IPC 按到达顺序同步写，连续两次改的
+  // 终值 = 最后一次——回归锁在 tests/agent/set-member-model.test.ts。
+  ipcMain.handle('agent:setMemberModel', async (_evt, input: SetMemberModelInput) => {
+    const normalized = normalizeSetMemberModelInput(input);
+    const member = getMemberByInstanceId(normalized.instanceId);
+    if (!member) throw new Error(`成员不存在: ${normalized.instanceId}`);
+    if (normalized.model !== null && !getProvider(normalized.model.providerId)) {
+      throw new Error(`供应商不存在: ${normalized.model.providerId}`);
+    }
+    writeMemberModelOverride(normalized.instanceId, normalized.model);
+
+    // 写成功才重配置（成员在线 = 用户最近启动过）：池内重配置后台进行，不阻塞 IPC；在跑回合不变，
+    // 下一轮生效（team:addCapability 同款 fire-and-forget）。失败只留痕、不回滚、不让 IPC 报错
+    if (member.lastRunning) {
+      void reconfigureMemberRuntime(normalized.instanceId)
+        .then((failed) => {
+          if (failed.length === 0) return;
+          logger.warn('成员模型配置更新后的重配置部分失败（已写入，下一回合可能仍是旧模型）', {
+            instanceId: normalized.instanceId,
+            failedScopeCount: failed.length,
+            failedScopes: failed.slice(0, 3),
+          });
+        })
+        .catch((err) =>
+          logger.warn('成员模型配置更新后的重配置失败（已写入）', {
+            instanceId: normalized.instanceId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+    }
+    // 刷新成员列表（成员卡 / 选择类界面显示的生效模型跟着变）
+    broadcastRuntimeChanged();
+    return getMemberByInstanceId(normalized.instanceId)!;
+  });
 
   // 返回 builtin 建议 Map（UI 添加 builtin 时预填 platform）
   ipcMain.handle('agent:getBuiltinSuggestions', async () => {

@@ -9,7 +9,8 @@
 //   #4  preset-team-bootstrap 的绑定来源①：取工作空间默认成员的配置模型
 //   #5  resolveAgentModelRef：成员配置 ?? 定义（派发让位判定与在跑数的数据源；派发准入自
 //       2026-12-15 起另经解析链认会话临时模型，见 turn-model-override.test.ts）
-//   #17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临时模型，三类都阻断，文案带成员名与
+//   #17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临时模型；定义与成员配置阻断（文案带成员名与
+//       工作空间名），会话临时自动清除后放行并落「已恢复默认」行（完整用例在 tests/im/set-model-override.test.ts）
 //       工作空间名（会话临时的「自动清除后放行」由任务 8 接上——这里先锁「不漏」）
 //   §5.4 以上各处 resolveApiKey 收到的都是实际使用的供应商
 //
@@ -50,6 +51,7 @@ import path from 'node:path';
 import os from 'node:os';
 import type { Database as DB } from 'better-sqlite3';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertMessage, listMessagesBySession } from '../../src/main/storage/messages/repo';
 import {
   setKeychainImpl,
   __resetKeychainImplForTest,
@@ -567,11 +569,10 @@ describe('#5 resolveAgentModelRef：成员配置 ?? 定义', () => {
 
 // ─── #17 deleteProvider ─────────────────────────────────────────────────────
 
-describe('#17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临时模型', () => {
+describe('#17 deleteProvider：定义与成员配置阻断；会话临时自动清除后放行（§12）', () => {
   const DEFS_SENTENCE =
     '请先在这些智能体中更换模型（智能体页 → 配置），或删除相关智能体后再删除供应商。';
   const MEMBERS_SENTENCE = '请先在这些成员里恢复跟随定义，或移除相关成员后再删除供应商。';
-  const SESSIONS_SENTENCE = '请先在这些会话里恢复默认模型后再删除供应商。';
 
   it('只有成员配置引用该供应商 → 阻断；文案带成员名与工作空间名；供应商与密钥都还在', async () => {
     setMemberOverride(getDb(), 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
@@ -586,18 +587,38 @@ describe('#17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临
     expect(secrets.has('provider.prov-b.api_key')).toBe(true);
   });
 
-  it('只有会话临时模型引用 → 同样阻断并列出会话（任务 8 改成自动清除后放行，这里先锁「不漏」）', async () => {
+  it('只有会话临时模型引用 → 自动清除后放行：供应商删掉、临时行清空、受影响会话落一条「已恢复默认」行', async () => {
     setSessionOverride(getDb(), 's-1', 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
+    // 会话里有一轮对话才落提示行（空会话不落——见下一条）
+    insertMessage({ sessionId: 's-1', sender: 'owner', eventType: 'm.room.message', body: '你好' });
 
-    const err = await errorOf(deleteProvider('prov-b'));
+    await expect(deleteProvider('prov-b')).resolves.toBeUndefined();
 
-    expect((err as Error).message).toBe(
-      `供应商正在被 1 个会话用作临时模型：「会话甲」（Momo）。${SESSIONS_SENTENCE}`,
-    );
-    expect(getProvider('prov-b')).not.toBeNull();
+    expect(getProvider('prov-b')).toBeNull();
+    expect(secrets.has('provider.prov-b.api_key')).toBe(false);
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM session_model_overrides WHERE model_provider_id = ?').get('prov-b'),
+    ).toEqual({ n: 0 });
+    // 文案与系统行形状的完整用例在 tests/im/set-model-override.test.ts；这里只锁「受影响会话各一条」
+    const bodies = listMessagesBySession('s-1')
+      .filter((m) => m.sender === 'system')
+      .map((m) => m.body);
+    expect(bodies).toEqual(['本会话模型已恢复默认（Momo）']);
   });
 
-  it('三类同时引用 → 三句都在；定义那一句与既有文案逐字相同', async () => {
+  it('空会话（没有任何消息）上的临时行被清时不落系统行——落了它就不再是空会话', async () => {
+    setSessionOverride(getDb(), 's-1', 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
+
+    await expect(deleteProvider('prov-b')).resolves.toBeUndefined();
+
+    expect(getProvider('prov-b')).toBeNull();
+    expect(
+      getDb().prepare('SELECT COUNT(*) AS n FROM session_model_overrides WHERE model_provider_id = ?').get('prov-b'),
+    ).toEqual({ n: 0 });
+    expect(listMessagesBySession('s-1')).toEqual([]);
+  });
+
+  it('三类同时引用 → 仍阻断；文案只有定义与成员配置两句（会话临时不阻断，不夹带），临时行与供应商都不动', async () => {
     seedDefinition(getDb(), 'def-b', 'Coder', { providerId: 'prov-b', modelName: 'm-b' });
     setMemberOverride(getDb(), 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
     setSessionOverride(getDb(), 's-1', 'm-1', { providerId: 'prov-b', modelName: 'm-b' });
@@ -608,10 +629,11 @@ describe('#17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临
       [
         `供应商正在被 1 个智能体使用：Coder。${DEFS_SENTENCE}`,
         `供应商正在被 1 个工作空间成员单独使用：Momo（工作空间「WS-甲」）。${MEMBERS_SENTENCE}`,
-        `供应商正在被 1 个会话用作临时模型：「会话甲」（Momo）。${SESSIONS_SENTENCE}`,
       ].join('\n'),
     );
     expect(getProvider('prov-b')).not.toBeNull();
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM session_model_overrides').get()).toEqual({ n: 1 });
+    expect(listMessagesBySession('s-1')).toEqual([]);
   });
 
   it('只被定义引用 → 文案与改造前逐字相同（不夹带另外两句）', async () => {

@@ -70,7 +70,10 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
     hits: 4,
     note: '成员刚建立、必然还没有成员配置的两个入口（agent:addMember / agent:enablePreset），以及 agent:start 的模板兜底判定',
   },
-  'agent/provider-crud.ts': { hits: 3, note: '删除供应商的引用阻断查询（§12）：定义 / 成员配置 / 会话临时各一条' },
+  'agent/provider-crud.ts': {
+    hits: 3,
+    note: '删除供应商的引用清点（§12）：定义 / 成员配置两条阻断查询 + 会话临时一条（不阻断，删除前清点、自动清除后落「已恢复默认」行）',
+  },
   'agent/resource-ops.ts': {
     hits: 3,
     note: '定义自身的模型值，不是某个成员的生效模型：resource_list 的 agents 段报定义有没有配模型（modelConfigured），describe_agent 的 definition 段报定义上的模型两个字段；'

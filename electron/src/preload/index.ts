@@ -102,6 +102,8 @@ import type {
   DelegationBoardResult,
   HubLocalWaitingEntry,
   RetryDispatchResult,
+  SessionModelRef,
+  SetMemberModelInput,
 } from '../../../renderer/src/ipc/types';
 
 function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -208,6 +210,9 @@ const api: ApiSurface = {
     // 主进程 handler / 本文件 / renderer types.d.ts，顺序 instanceId, apiKey, providerId
     setMemberApiKeyOverride: (instanceId: string, apiKey: string | null, providerId: string | null) =>
       invoke('agent:setMemberApiKeyOverride', instanceId, apiKey, providerId),
+    // 成员配置模型（spec 2026-12-15 §7.1）：三处成对——主进程 handler / 本文件 / renderer types.d.ts。
+    // model 为 null = 恢复跟随定义；返回带现算模型字段（modelOverride / effectiveModel）的成员
+    setMemberModel: (input: SetMemberModelInput) => invoke('agent:setMemberModel', input),
     deleteDefinition: (defId: string) => invoke('agent:deleteDefinition', defId),
     definitionImpact: (defId: string) => invoke('agent:definitionImpact', defId),
     disablePreset: (defId: string) => invoke('agent:disablePreset', defId),
@@ -442,6 +447,10 @@ const api: ApiSurface = {
     // 空会话原地换目标（spec 2026-12-14 §4.2）：仅空 chat 会话允许，返回最新权威 SessionSummary
     updateTarget: (sessionId: string, target: CollabTarget) =>
       invoke('session:updateTarget', sessionId, target),
+    // 会话临时模型（spec 2026-12-15 §7.2）：三处成对——主进程 handler / 本文件 / renderer types.d.ts。
+    // model 为 null = 恢复默认；返回更新后的会话成员清单
+    setModelOverride: (sessionId: string, instanceIds: string[], model: SessionModelRef | null) =>
+      invoke('session:setModelOverride', sessionId, instanceIds, model),
     rename: (sessionId: string, title: string) => invoke('session:rename', sessionId, title),
     delete: (sessionId: string) => invoke('session:delete', sessionId),
     send: (sessionId: string, body: string, mentionedInstanceIds?: string[], context?: MessageContext) =>

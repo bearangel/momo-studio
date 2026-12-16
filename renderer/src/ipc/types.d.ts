@@ -2172,6 +2172,24 @@ export type CollabTarget =
   | { type: 'members'; instanceIds: string[]; leaderInstanceId: string };
 
 /**
+ * 会话临时模型的选择（spec 2026-12-15-member-session-model-override §7.2）：供应商 + 模型名。
+ * 思维配置跟随模型级，不可选。镜像自 electron/src/main/im/session-ops.ts 的 SessionModelRef。
+ */
+export interface SessionModelRef {
+  providerId: string;
+  modelName: string;
+}
+
+/**
+ * 成员配置模型的写入入参（spec 2026-12-15 §7.1）：model 为 null = 恢复跟随定义。
+ * 镜像自 electron/src/main/agent/ipc.handlers.ts 的 SetMemberModelInput。
+ */
+export interface SetMemberModelInput {
+  instanceId: string;
+  model: MemberModelRef | null;
+}
+
+/**
  * v2.0 P1 Task 8：session: 命名空间 IPC 契约（会话内核，纯 SQLite 无 Matrix）。
  *
  * v25 Task 6（spec §5）：泛化 create 退役 → createQuick / createCollab。
@@ -2208,6 +2226,17 @@ export interface SessionApiSurface {
    * 返回更新后的权威 SessionSummary。
    */
   updateTarget(sessionId: string, target: CollabTarget): Promise<SessionSummary>;
+  /**
+   * 会话临时模型（spec 2026-12-15-member-session-model-override §7.2）：一次调用覆盖单个成员切换、
+   * 「同步到全部」、恢复默认（model 传 null）。选了与该成员配置相同的模型 = 清除它的临时行。
+   * 校验失败（任务执行会话 / 只读会话 / 非会话成员 / 空清单 / 供应商不存在）invoke 抛错、零写入。
+   * 返回更新后的会话成员清单（sessionModel / configuredModel 已现算）。
+   */
+  setModelOverride(
+    sessionId: string,
+    instanceIds: string[],
+    model: SessionModelRef | null,
+  ): Promise<SessionMemberInfo[]>;
   /** 重命名会话 */
   rename(sessionId: string, title: string): Promise<{ ok: true }>;
   /** 解散会话 */
@@ -3180,6 +3209,14 @@ export interface ApiSurface {
      * （`member.effectiveModel?.providerId ?? null`；成员没有生效模型时主进程拒绝设置）；清除时传 null。
      */
     setMemberApiKeyOverride(instanceId: string, apiKey: string | null, providerId: string | null): Promise<{ ok: boolean }>;
+    /**
+     * 成员配置模型（2026-12-15 成员级模型配置，spec §7.1）：只落该成员的配置，不动定义、不影响
+     * 别的工作空间的同名智能体。`model: null` = 恢复跟随定义。成员在线时主进程池内重配置
+     *（在跑回合不变，下一轮生效）并广播 agent:runtimeChanged。
+     * 校验失败（成员不存在 / 供应商不存在 / thinkingJson 形状非法）invoke 抛错、零写入。
+     * 返回带现算模型字段（modelOverride / effectiveModel）的成员。
+     */
+    setMemberModel(input: SetMemberModelInput): Promise<WorkspaceAgentMember>;
     /** v1.3 新增：删除自定义 def（builtin 不可删；级联清理成员） */
     deleteDefinition(defId: string): Promise<{ stoppedInstanceIds: string[] }>;
     /** 2026-10-10 披露式级联：删除/停用前影响面预查（确认框文案数据源，只读） */

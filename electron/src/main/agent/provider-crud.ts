@@ -10,6 +10,8 @@ import { randomUUID } from 'node:crypto';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import { setSecret, getSecret, deleteSecret } from '../storage/keychain';
+// 仅类型：deleteProvider 落「已恢复默认」系统行的返回形状（运行期依赖一律经动态 import，见该函数注释）
+import type { MessageRow } from '../storage/messages/repo';
 import {
   getProviderPreset,
   parseThinkingConfig,
@@ -437,8 +439,11 @@ export interface ProviderReferrers {
   definitions: Array<{ name: string }>;
   /** 按成员配置引用：成员在工作空间里单独配置的模型用该供应商（定义本身未必引用） */
   memberOverrides: Array<{ memberName: string; workspaceName: string }>;
-  /** 按会话临时模型引用（session_model_overrides） */
-  sessionOverrides: Array<{ sessionId: string; sessionTitle: string; memberName: string }>;
+  /**
+   * 按会话临时模型引用（session_model_overrides）。不阻断——删除时自动清除，这里清点是为了
+   * 给每个受影响的会话落「已恢复默认」系统行（成员名按会话成员顺序排，要 instanceId）
+   */
+  sessionOverrides: Array<{ sessionId: string; instanceId: string; sessionTitle: string; memberName: string }>;
 }
 
 /**
@@ -462,7 +467,8 @@ function listProviderReferrers(id: string): ProviderReferrers {
     .all(id) as Array<{ memberName: string; workspaceName: string }>;
   const sessionOverrides = db
     .prepare(
-      `SELECT o.session_id AS sessionId, s.title AS sessionTitle, d.name AS memberName
+      `SELECT o.session_id AS sessionId, o.instance_id AS instanceId,
+              s.title AS sessionTitle, d.name AS memberName
          FROM session_model_overrides o
          JOIN sessions s ON s.id = o.session_id
          JOIN workspace_agent_members m ON m.instance_id = o.instance_id
@@ -470,13 +476,14 @@ function listProviderReferrers(id: string): ProviderReferrers {
         WHERE o.model_provider_id = ?
         ORDER BY s.created_at, s.id`,
     )
-    .all(id) as Array<{ sessionId: string; sessionTitle: string; memberName: string }>;
+    .all(id) as Array<{ sessionId: string; instanceId: string; sessionTitle: string; memberName: string }>;
   return { definitions, memberOverrides, sessionOverrides };
 }
 
 /**
- * 删除被引用时的报错：三类引用方各一句，多类并存时换行分隔（设置页经 alert 原样显示）。
- * 只被定义引用时的那一句与 2026-10-12（走查 D3）起的文案逐字相同。
+ * 删除被引用时的报错：定义与成员配置两类**阻断方**各一句，多类并存时换行分隔（设置页经 alert
+ * 原样显示）。只被定义引用时的那一句与 2026-10-12（走查 D3）起的文案逐字相同。
+ * 会话临时模型的引用不在这里——它不阻断，删除时自动清除（见 deleteProvider）。
  */
 export function formatProviderInUseError(referrers: ProviderReferrers): string {
   const sentences: string[] = [];
@@ -494,33 +501,63 @@ export function formatProviderInUseError(referrers: ProviderReferrers): string {
       `供应商正在被 ${referrers.memberOverrides.length} 个工作空间成员单独使用：${names}。请先在这些成员里恢复跟随定义，或移除相关成员后再删除供应商。`,
     );
   }
-  if (referrers.sessionOverrides.length > 0) {
-    const names = referrers.sessionOverrides
-      .map((r) => `「${r.sessionTitle}」（${r.memberName}）`)
-      .join('、');
-    sentences.push(
-      `供应商正在被 ${referrers.sessionOverrides.length} 个会话用作临时模型：${names}。请先在这些会话里恢复默认模型后再删除供应商。`,
-    );
-  }
   return sentences.join('\n');
 }
 
+/**
+ * 删除供应商（spec 2026-12-15-member-session-model-override §12）。
+ *   - 定义与成员配置的引用：**阻断**——悬空 model_provider_id 会让相关 agent 的 spawn 全部失败
+ *     （ghost provider，走查 2026-10-12 D3），列出来交还用户决策，而非静默留下断链引用。
+ *   - 会话临时模型的引用：**自动清除后放行**——它本来就是临时的，不该让一个旧会话卡住删供应商。
+ *     每个受影响的会话落一条「已恢复默认」系统行（成员名按会话成员顺序，与切换提示行同序；
+ *     会话还没有任何消息时不落——与 setSessionModelOverride 同一规则）。
+ *
+ * 提示行与会话成员顺序两个模块经动态 import 取（都在任何读写之前）：本模块在解析链
+ * agent/member-model 的静态闭包里，消息落库 / renderer 推送那一侧不能成为它的静态依赖。
+ * 动态 import 之后到事务结束没有 await：清点、校验、清除、落行、删供应商同成同败。
+ */
 export async function deleteProvider(id: string): Promise<void> {
   const db = getDb();
-  // 引用阻断（走查 2026-10-12 D3；spec 2026-12-15-member-session-model-override §12）：悬空
-  // model_provider_id 会让相关 agent 的 spawn 全部失败（ghost provider）。引用方 = 定义 ∪
-  // 成员配置 ∪ 会话临时模型，列出来交还用户决策，而非静默留下断链引用。
-  // 会话临时模型的引用按 §12 应「自动清除后放行」——清除与「已恢复默认」系统行由后续任务接上，
-  // 接上之前先按阻断处理（宁可多拦，不漏）。
+  const notice = await import('../im/session-model-notice');
+  const { getSessionMembersInfo, sessionHasMessages } = await import('../im/session-ops');
   const referrers = listProviderReferrers(id);
-  const total =
-    referrers.definitions.length + referrers.memberOverrides.length + referrers.sessionOverrides.length;
-  if (total > 0) {
+  if (referrers.definitions.length > 0 || referrers.memberOverrides.length > 0) {
     throw new Error(formatProviderInUseError(referrers));
   }
-  db.prepare('DELETE FROM model_providers WHERE id = ?').run(id);
+
+  // 受影响的会话 → 被清掉临时模型的成员（按会话成员顺序排；不在会话里的成员排在最后）。
+  // 空会话（还没有任何消息）不落提示行——与 setSessionModelOverride 同一规则：落了它就不再是空会话
+  const restoredNames = new Map<string, string[]>();
+  for (const r of referrers.sessionOverrides) {
+    if (!sessionHasMessages(r.sessionId)) continue;
+    const order = new Map(
+      getSessionMembersInfo(r.sessionId).map((m, index) => [m.instanceId, index] as const),
+    );
+    const names = referrers.sessionOverrides
+      .filter((x) => x.sessionId === r.sessionId)
+      .map((x) => ({ name: x.memberName, at: order.get(x.instanceId) ?? Number.MAX_SAFE_INTEGER }))
+      .sort((a, b) => a.at - b.at)
+      .map((x) => x.name);
+    restoredNames.set(r.sessionId, names);
+  }
+
+  const tx = db.transaction((): MessageRow[] => {
+    const notices: MessageRow[] = [];
+    if (referrers.sessionOverrides.length > 0) {
+      db.prepare('DELETE FROM session_model_overrides WHERE model_provider_id = ?').run(id);
+      for (const [sessionId, memberNames] of restoredNames) {
+        const body = notice.formatModelRestoreNotice(memberNames);
+        if (body) notices.push(notice.insertModelNotice(sessionId, body));
+      }
+    }
+    db.prepare('DELETE FROM model_providers WHERE id = ?').run(id);
+    return notices;
+  });
+  const notices = tx();
+  // 推送只对已提交的行做（推送不能回滚，所以不放进事务）
+  for (const row of notices) notice.pushModelNotice(row);
   await deleteSecret(providerApiKeyRef(id));
-  logger.info('供应商已删除', { id });
+  logger.info('供应商已删除', { id, clearedSessionOverrides: referrers.sessionOverrides.length });
 }
 
 /** 排他置默认：目标行 = 1，其余 = 0 */

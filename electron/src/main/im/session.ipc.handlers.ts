@@ -23,10 +23,12 @@ import {
   renameSession,
   deleteSessionOp,
   getSessionMembersInfo,
+  setSessionModelOverride,
   lookupTeamName,
   lookupGroupName,
   type SessionSummary,
   type CollabTarget,
+  type SessionModelRef,
 } from './session-ops';
 import { reconfigureScopeRuntime } from '../agent/runtime-registry';
 import {
@@ -284,6 +286,16 @@ export function registerSessionIpcHandlers(): void {
       const summary = toSummary(row);
       maybeReconfigureBaseLeader(summary);
       return summary;
+    },
+  );
+
+  // 会话临时模型（spec 2026-12-15-member-session-model-override §7.2）：一次调用覆盖单个成员
+  // 切换、「同步到全部」、恢复默认（model 为 null）。单事务——校验、写临时行、落提示行同成同败，
+  // 提交后推送提示行；不触发任何重配置（下一轮自然生效）。返回更新后的会话成员清单。
+  ipcMain.handle(
+    'session:setModelOverride',
+    async (_evt, sessionId: string, instanceIds: string[], model: SessionModelRef | null) => {
+      return setSessionModelOverride({ sessionId, instanceIds, model });
     },
   );
 
