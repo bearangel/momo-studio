@@ -982,14 +982,42 @@ describe('MemberEditDialog — 密钥覆盖归属提示（spec 2026-12-15 §5.4�
     expect(hint).toHaveClass('text-status-warning');
   });
 
-  it('没有覆盖密钥（apiKeyOverrideProviderId 为 null，或旧载荷缺键）→ 不出提示', async () => {
-    const { unmount } = render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
-    expect(screen.queryByTestId('member-api-key-hint')).not.toBeInTheDocument();
-    unmount();
+  it('没有覆盖密钥（apiKeyOverrideProviderId 为 null / 旧载荷缺键）→ 不出任何密钥相关文案（控制者裁定：常态下界面不提密钥）', async () => {
+    /** 全文扫描：弹窗里任何地方都不出现「密钥 / API key」字样——不只盯提示的 testid */
+    const expectNoKeyCopy = (): void => {
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).queryByText(/密钥|API ?key/i)).not.toBeInTheDocument();
+      expect(within(dialog).queryByTestId('member-api-key-hint')).not.toBeInTheDocument();
+    };
+
+    // ① 跟随定义态
+    const first = render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
+    expectNoKeyCopy();
+    // ② 单独设置态（模型可改，也不出）
+    fireEvent.click(screen.getByRole('button', { name: '单独设置' }));
+    await screen.findByRole('option', { name: 'm2' });
+    expectNoKeyCopy();
+    first.unmount();
+
+    // ③ 旧载荷缺键
     const legacy = buildMember();
     delete legacy.apiKeyOverrideProviderId;
-    render(<MemberEditDialog member={legacy} def={buildDef()} onClose={() => {}} />);
+    const second = render(<MemberEditDialog member={legacy} def={buildDef()} onClose={() => {}} />);
+    expectNoKeyCopy();
+    second.unmount();
+
+    // ④ 成员单独设置了模型（换了供应商）但从未录过覆盖密钥——归属提示只认覆盖密钥，不认「换过供应商」
+    const override = { providerId: 'p2', modelName: 'm-b', thinkingJson: null };
+    render(<MemberEditDialog member={buildMember({ modelOverride: override, effectiveModel: override })} def={buildDef()} onClose={() => {}} />);
+    expectNoKeyCopy();
+  });
+
+  it('提示只在 apiKeyOverrideProviderId 非空时出现：空串也按没有处理', async () => {
+    render(
+      <MemberEditDialog member={buildMember({ apiKeyOverrideProviderId: '' })} def={buildDef()} onClose={() => {}} />,
+    );
     expect(screen.queryByTestId('member-api-key-hint')).not.toBeInTheDocument();
+    expect(screen.queryByText(/密钥|API ?key/i)).not.toBeInTheDocument();
   });
 
   it('供应商不在列表里（已删除的供应商）→ 回落显示 id', async () => {
