@@ -206,14 +206,20 @@ function apiKeyOverrideBinding(instanceId: string): { hasOverride: boolean; prov
 }
 
 /**
- * 解析 assignment 启动用的 API key（调用方传的 providerId 一律是**实际使用的供应商**，
- * 经 member-model 解析链得出）：
- * 1. 成员的覆盖密钥（keychain 'agent.<instanceId>.api_key_override'）——绑定「成员 + 供应商」
- *    （spec 2026-12-15-member-session-model-override §5.4）：仅当成员行的归属 === providerId 才用。
- *    成员配置 / 会话临时模型换到别的供应商时，为原供应商录的密钥不会发给新供应商的端点。
+ * 解析 assignment 启动用的 API key。调用方传的 providerId 必须是**实际使用的供应商**
+ *（spec 2026-12-15-member-session-model-override §5.4）：
+ * 1. 成员的覆盖密钥（keychain 'agent.<instanceId>.api_key_override'）——绑定「成员 + 供应商」：
+ *    仅当成员行的归属 === providerId 才用。成员配置 / 会话临时模型换到别的供应商时，
+ *    为原供应商录的密钥不会发给新供应商的端点。
  * 2. 否则 fallback 到 'provider.<providerId>.api_key'
  * 3. 都没有则抛错（提示用户检查供应商设置）
  * 存量未回填的行（标志 1、归属 NULL：定义没有模型、迁移回填不到）按不生效处理并留一行日志。
+ *
+ * 调用方现状（2026-12-16）：拉起链三处（member-runtime-opts / init-runtime / ipc.handlers 的
+ * agent:start）与 buildTurnModelOverride 传解析链得出的实际供应商；ipc.handlers 的
+ * agent:addMember / agent:enablePreset 传定义的供应商（成员刚建立，必然还没有成员配置）；
+ * memory/extraction.ts 与 im/session-naming.ts 两处仍传定义的供应商——任务 7 改走解析链后
+ * 这一句删掉。
  */
 export async function resolveApiKey(
   instanceId: string,
@@ -424,9 +430,9 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
 /**
  * 解析派发目标实例的供应商 id（并发上限 spec 2026-11-28 §5.3）。
  * 委托叶子模块 agent-model-ref 的 resolveAgentModelRef（与闸门 isBlockedForResume
- * 同一份数据源，评审裁定收敛单点——原三处逐字拷贝已漂移）；成员行缺失 / 定义未配
- * 供应商 → null（闸门按「无法解析 → 不限、不计数」处理）。查询异常直接向上抛，
- * 由派发路径决定降级。
+ * 同一份数据源，评审裁定收敛单点——原三处逐字拷贝已漂移）：成员配置 ?? 定义
+ * （spec 2026-12-15 §5.3 #5）；成员行缺失 / 两处都没有供应商 → null（闸门按
+ * 「无法解析 → 不限、不计数」处理）。查询异常直接向上抛，由派发路径决定降级。
  */
 export function resolveDispatchProviderId(instanceId: string): string | null {
   return resolveAgentModelRef(instanceId)?.providerId ?? null;

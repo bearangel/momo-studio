@@ -431,19 +431,92 @@ export async function updateProvider(input: {
   return getProvider(input.id)!;
 }
 
-export async function deleteProvider(id: string): Promise<void> {
+/** 引用某供应商的三类引用方（spec 2026-12-15-member-session-model-override §12） */
+export interface ProviderReferrers {
+  /** 按定义的模型引用（agent_definitions.model_provider_id = 该供应商） */
+  definitions: Array<{ name: string }>;
+  /** 按成员配置引用：成员在工作空间里单独配置的模型用该供应商（定义本身未必引用） */
+  memberOverrides: Array<{ memberName: string; workspaceName: string }>;
+  /** 按会话临时模型引用（session_model_overrides） */
+  sessionOverrides: Array<{ sessionId: string; sessionTitle: string; memberName: string }>;
+}
+
+/**
+ * 列出引用某供应商的三类引用方。成员配置的判定与解析链同口径：供应商与模型名两列都写了
+ * 才算配置（半截行跟随定义，不算引用——否则界面上看不出、也清不掉的一行会卡住删除）。
+ */
+function listProviderReferrers(id: string): ProviderReferrers {
   const db = getDb();
-  // D3（走查 2026-10-12）：删除前列引用阻断——悬空 model_provider_id 会让相关
-  // agent 的 spawn 全部失败（ghost provider）。列出引用方交还用户决策，而非静默
-  // 留下断链定义。
-  const referrers = db
+  const definitions = db
     .prepare('SELECT name FROM agent_definitions WHERE model_provider_id = ?')
     .all(id) as Array<{ name: string }>;
-  if (referrers.length > 0) {
-    const names = referrers.map((r) => r.name).join('、');
-    throw new Error(
-      `供应商正在被 ${referrers.length} 个智能体使用：${names}。请先在这些智能体中更换模型（智能体页 → 配置），或删除相关智能体后再删除供应商。`,
+  const memberOverrides = db
+    .prepare(
+      `SELECT d.name AS memberName, w.name AS workspaceName
+         FROM workspace_agent_members m
+         JOIN agent_definitions d ON d.id = m.agent_definition_id
+         JOIN workspaces w ON w.id = m.workspace_id
+        WHERE m.model_provider_id = ? AND m.model_name IS NOT NULL
+        ORDER BY w.created_at, w.id, d.name, m.instance_id`,
+    )
+    .all(id) as Array<{ memberName: string; workspaceName: string }>;
+  const sessionOverrides = db
+    .prepare(
+      `SELECT o.session_id AS sessionId, s.title AS sessionTitle, d.name AS memberName
+         FROM session_model_overrides o
+         JOIN sessions s ON s.id = o.session_id
+         JOIN workspace_agent_members m ON m.instance_id = o.instance_id
+         JOIN agent_definitions d ON d.id = m.agent_definition_id
+        WHERE o.model_provider_id = ?
+        ORDER BY s.created_at, s.id`,
+    )
+    .all(id) as Array<{ sessionId: string; sessionTitle: string; memberName: string }>;
+  return { definitions, memberOverrides, sessionOverrides };
+}
+
+/**
+ * 删除被引用时的报错：三类引用方各一句，多类并存时换行分隔（设置页经 alert 原样显示）。
+ * 只被定义引用时的那一句与 2026-10-12（走查 D3）起的文案逐字相同。
+ */
+export function formatProviderInUseError(referrers: ProviderReferrers): string {
+  const sentences: string[] = [];
+  if (referrers.definitions.length > 0) {
+    const names = referrers.definitions.map((r) => r.name).join('、');
+    sentences.push(
+      `供应商正在被 ${referrers.definitions.length} 个智能体使用：${names}。请先在这些智能体中更换模型（智能体页 → 配置），或删除相关智能体后再删除供应商。`,
     );
+  }
+  if (referrers.memberOverrides.length > 0) {
+    const names = referrers.memberOverrides
+      .map((r) => `${r.memberName}（工作空间「${r.workspaceName}」）`)
+      .join('、');
+    sentences.push(
+      `供应商正在被 ${referrers.memberOverrides.length} 个工作空间成员单独使用：${names}。请先在这些成员里恢复跟随定义，或移除相关成员后再删除供应商。`,
+    );
+  }
+  if (referrers.sessionOverrides.length > 0) {
+    const names = referrers.sessionOverrides
+      .map((r) => `「${r.sessionTitle}」（${r.memberName}）`)
+      .join('、');
+    sentences.push(
+      `供应商正在被 ${referrers.sessionOverrides.length} 个会话用作临时模型：${names}。请先在这些会话里恢复默认模型后再删除供应商。`,
+    );
+  }
+  return sentences.join('\n');
+}
+
+export async function deleteProvider(id: string): Promise<void> {
+  const db = getDb();
+  // 引用阻断（走查 2026-10-12 D3；spec 2026-12-15-member-session-model-override §12）：悬空
+  // model_provider_id 会让相关 agent 的 spawn 全部失败（ghost provider）。引用方 = 定义 ∪
+  // 成员配置 ∪ 会话临时模型，列出来交还用户决策，而非静默留下断链引用。
+  // 会话临时模型的引用按 §12 应「自动清除后放行」——清除与「已恢复默认」系统行由后续任务接上，
+  // 接上之前先按阻断处理（宁可多拦，不漏）。
+  const referrers = listProviderReferrers(id);
+  const total =
+    referrers.definitions.length + referrers.memberOverrides.length + referrers.sessionOverrides.length;
+  if (total > 0) {
+    throw new Error(formatProviderInUseError(referrers));
   }
   db.prepare('DELETE FROM model_providers WHERE id = ?').run(id);
   await deleteSecret(providerApiKeyRef(id));

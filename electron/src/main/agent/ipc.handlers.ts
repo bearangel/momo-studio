@@ -66,6 +66,8 @@ import {
   reconfigureMemberRuntime,
 } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
+// 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：agent:start 按成员生效模型拉起
+import { applyMemberModel, readMemberModelOverride } from './member-model';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
 import { broadcastSessionListChanged } from '../im/session-service';
@@ -465,8 +467,13 @@ export function registerAgentHandlers(): void {
       // 插件总闸的入口拒绝：与 buildSpawnOpts 首行同一句判定，提前到这里——不可用就先拒，
       // 下面的模型兜底不改写定义（拉起总闸仍兜底）
       assertAgentDefAvailable(def.id, workspaceId, def.name);
-      // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）
-      if (!def.modelProviderId) {
+      // 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：成员在本工作空间
+      // 自己配了模型时，拉起与密钥都用它的
+      const memberOverride = readMemberModelOverride(member.instanceId);
+      // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）。
+      // 成员自己配了模型时不需要兜底——拉起用得上的是成员配置，不要求设过默认模型，
+      // 也不替模板补一个用不上的默认模型
+      if (!def.modelProviderId && !memberOverride) {
         const ref = getGlobalSettings().defaultChatModel;
         if (ref && getProvider(ref.providerId)) {
           updateAgentDefinition({ id: def.id, modelProviderId: ref.providerId, modelName: ref.modelId });
@@ -482,9 +489,15 @@ export function registerAgentHandlers(): void {
         throw new Error(`未找到 workspace: ${workspaceId}`);
       }
 
+      // 有效定义：成员配置压在定义的模型三字段上（没有成员配置时就是定义本身）
+      const effectiveDef = applyMemberModel(def, memberOverride);
+
+      // 密钥按实际使用的供应商解析（spec 2026-12-15 §5.4）：成员配置的供应商；没有成员
+      // 配置时是定义的供应商——兜底刚把默认模型回写进定义时，手上的 def 对象还是回写前
+      // 读的（modelProviderId 仍为空），密钥取刚回写的那个默认模型的供应商（既有行为）
       const llmApiKey = await resolveApiKey(
         member.instanceId,
-        def.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
+        effectiveDef.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
       );
 
       await startAgentRuntime(
@@ -493,7 +506,7 @@ export function registerAgentHandlers(): void {
           agentUserId: member.agentUserId,
           workspaceId,
           workspaceDir: workspace.directoryPath,
-          def,
+          def: effectiveDef,
           llmApiKey,
         }),
       );
