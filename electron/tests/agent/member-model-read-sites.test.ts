@@ -11,7 +11,6 @@
 //       2026-12-15 起另经解析链认会话临时模型，见 turn-model-override.test.ts）
 //   #17 deleteProvider：引用方 = 定义 ∪ 成员配置 ∪ 会话临时模型；定义与成员配置阻断（文案带成员名与
 //       工作空间名），会话临时自动清除后放行并落「已恢复默认」行（完整用例在 tests/im/set-model-override.test.ts）
-//       工作空间名（会话临时的「自动清除后放行」由任务 8 接上——这里先锁「不漏」）
 //   §5.4 以上各处 resolveApiKey 收到的都是实际使用的供应商
 //
 // 保真度（momo-test-rules）：真库（迁移之后的真实 schema）+ 真解析链 + 真 buildSpawnOpts /

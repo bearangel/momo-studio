@@ -23,9 +23,10 @@ export function confirmWaitBudgetMs(op: string, args?: Record<string, unknown>):
 
 /** 子进程侧：请求主进程执行一个 resource op。
  *  sessionId（可选）= 发起本次 op 的回合所在会话（spec 2026-12-15-member-session-model-override
- *  §5.3 #12）：主进程据此让 describeAgent 报该成员在**本会话**的实际模型。它只当读取
- *  session_model_overrides 的查找键，不是归属凭据——归属（workspaceId / callerInstanceId /
- *  background）仍一律取主进程的 spawn 闭包态。不带时消息形状与此前逐字相同。 */
+ *  §5.3 #12）：只有 describeAgent 带（ResourceTools.execute 收窄到这一个 op），主进程据此让它报
+ *  该成员在**本会话**的实际模型。它只当读取 session_model_overrides 的查找键，不是归属凭据——
+ *  归属（workspaceId / callerInstanceId / background）仍一律取主进程的 spawn 闭包态。
+ *  不带时消息形状与此前逐字相同。 */
 export function requestResourceOp(
   op: string,
   args: Record<string, unknown>,

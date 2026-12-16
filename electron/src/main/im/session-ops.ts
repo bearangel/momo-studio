@@ -645,12 +645,46 @@ export function sessionHasMessages(sessionId: string): boolean {
 }
 
 /**
+ * session:setModelOverride 入参的形状先验（IPC 载荷不可信，与 agent:setMemberModel 同款）：
+ * 非法即抛人话错误、零写入——不给调用方裸 TypeError 或「会话不存在: undefined」。
+ * 只判形状；会话 / 成员 / 供应商是否存在由 setSessionModelOverride 判。
+ */
+function assertSessionModelOverrideInput(input: SetSessionModelOverrideInput): void {
+  const bad = (why: string): string => `入参格式不正确（应为 { sessionId, instanceIds, model }）：${why}`;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error(bad('不是对象'));
+  }
+  if (typeof input.sessionId !== 'string' || !input.sessionId) {
+    throw new Error(bad('sessionId 须为非空字符串'));
+  }
+  if (!Array.isArray(input.instanceIds)) {
+    throw new Error(bad('instanceIds 须为成员 id 数组'));
+  }
+  if (!input.instanceIds.every((id) => typeof id === 'string' && id)) {
+    throw new Error(bad('instanceIds 须为成员 id 数组（非空字符串）'));
+  }
+  const model = input.model;
+  if (model === null) return;
+  if (model === undefined) throw new Error(bad('缺 model（null = 恢复默认）'));
+  if (typeof model !== 'object' || Array.isArray(model)) {
+    throw new Error('model 须为 { providerId, modelName } 对象或 null（null = 恢复默认）');
+  }
+  if (typeof model.providerId !== 'string' || !model.providerId) {
+    throw new Error(bad('model.providerId 须为非空字符串'));
+  }
+  if (typeof model.modelName !== 'string' || !model.modelName) {
+    throw new Error(bad('model.modelName 须为非空字符串'));
+  }
+}
+
+/**
  * 设置 / 清除会话临时模型（spec 2026-12-15-member-session-model-override §7.2）。单事务：
  * 校验、写临时行、落提示行同成同败；提交后才推送提示行。
  *
- * 校验（全部通过才写）：会话存在、kind === 'chat'、不是只读（委派跟踪）会话、instanceIds
- * 非空且都是该会话成员；设置时供应商须存在（清除时只要求会话与成员匹配——供应商已被删
- * 的残留临时行也要清得掉）。
+ * 校验（全部通过才写）：载荷形状（sessionId 非空字符串、instanceIds 成员 id 数组、model 为
+ * null 或 { providerId, modelName }——IPC 载荷不可信，人话报错而不是裸 TypeError）、会话存在、
+ * kind === 'chat'、不是只读（委派跟踪）会话、instanceIds 非空且都是该会话成员；设置时供应商
+ * 须存在（清除时只要求会话与成员匹配——供应商已被删的残留临时行也要清得掉）。
  *
  * 每个被选中的成员按下面判定（不产生变更的成员跳过）：
  *   - 清除：有临时行 → 删，计入「已恢复默认」
@@ -666,8 +700,9 @@ export function sessionHasMessages(sessionId: string): boolean {
  * 返回更新后的会话成员清单（会话成员顺序）。
  */
 export function setSessionModelOverride(input: SetSessionModelOverrideInput): SessionMemberInfo[] {
+  assertSessionModelOverrideInput(input);
   const sessionId = input.sessionId;
-  const requested: string[] = Array.isArray(input.instanceIds) ? input.instanceIds : [];
+  const requested: string[] = input.instanceIds;
   const model = input.model;
   const notices: MessageRow[] = [];
   const tx = getDb().transaction((): SessionMemberInfo[] => {

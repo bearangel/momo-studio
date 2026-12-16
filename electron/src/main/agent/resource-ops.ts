@@ -106,6 +106,27 @@ const OP_TOOL_NAMES: Readonly<Record<string, string>> = {
   updateMcp: 'update_mcp',
 };
 
+/**
+ * updateProfile 里**写定义**的那一组字段。model 不在其中——它是成员级配置（spec
+ * 2026-12-15-member-session-model-override §7.3），改的是本工作空间该成员。
+ * 两个消费点共用同一条规则 `profileTouchesDefinition`：opUpdateProfile 据此决定写不写定义，
+ * buildConfirmPayload 据此定确认卡的目标（只带 model = 成员目标）——卡片说的影响面与
+ * 实际写入面必须是同一次判定。
+ */
+const PROFILE_DEFINITION_FIELDS = ['name', 'description', 'systemPrompt', 'iconEmoji', 'deniedTools'] as const;
+
+/**
+ * updateProfile 的入参是否带定义级字段：键出现（!== undefined）即算。值的形状由 opUpdateProfile
+ * 严格校验（非法即拒）；确认载荷在裁决**之前**构建，形状不对的入参也按「带了」算——
+ * 卡片宁可把影响面说大，不说小。
+ */
+function profileTouchesDefinition(a: Record<string, unknown>): boolean {
+  return PROFILE_DEFINITION_FIELDS.some((k) => a[k] !== undefined);
+}
+
+/** 混合调用（同一次既带定义级字段又带 model）时确认卡 model 行的落位说明 */
+const MODEL_ROW_MEMBER_SCOPE_NOTE = '（仅本工作空间该成员，不动定义）';
+
 /** 确认载荷构建的宽容小工具（diff 是展示面不是校验面——非法形状降级展示，
  *  严格形状先验仍由 executeResourceOp 在裁决通过后执行） */
 function optStr(v: unknown): string | undefined {
@@ -190,6 +211,9 @@ export function buildConfirmPayload(
 
   if (op === 'updateProfile') {
     const names = agentTargetNames(args['agent'], workspaceId);
+    // 与 opUpdateProfile 同一条规则：带了定义级字段 → 目标是定义；只带 model（或不带任何
+    // 定义级字段）→ 改的是本工作空间该成员的配置，目标是成员
+    const touchesDefinition = profileTouchesDefinition(args);
     const fieldChanges: Array<{ field: string; after?: string }> = [];
     const name = optStr(args['name']);
     if (name !== undefined) fieldChanges.push({ field: 'name', after: name });
@@ -208,7 +232,13 @@ export function buildConfirmPayload(
       const providerId = optStr(m['providerId']);
       const modelName = optStr(m['modelName']);
       if (providerId !== undefined && modelName !== undefined) {
-        fieldChanges.push({ field: 'model', after: `${providerId} / ${modelName}` });
+        // 混合时目标行说的是定义——model 这一行标出它落的是成员配置，别让它看着像定义的字段变更
+        fieldChanges.push({
+          field: 'model',
+          after: touchesDefinition
+            ? `${providerId} / ${modelName}${MODEL_ROW_MEMBER_SCOPE_NOTE}`
+            : `${providerId} / ${modelName}`,
+        });
       }
     }
     return {
@@ -218,7 +248,9 @@ export function buildConfirmPayload(
         op, toolName,
       },
       diff: {
-        target: targetWith('definition', names.defName ?? names.memberName ?? optStr(args['agent']) ?? '(unknown)'),
+        target: touchesDefinition
+          ? targetWith('definition', names.defName ?? names.memberName ?? optStr(args['agent']) ?? '(unknown)')
+          : targetWith('member', names.memberName ?? names.defName ?? optStr(args['agent']) ?? '(unknown)'),
         adds: [], removes: [],
         ...(fieldChanges.length > 0 && { fieldChanges }),
       },
@@ -943,7 +975,9 @@ async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, 
     ...(iconEmoji !== undefined && { iconEmoji }),
     ...(deniedTools !== undefined && { deniedTools }),
   };
-  const touchesDefinition = Object.keys(definitionFields).length > 0;
+  // 是否带定义级字段——与确认载荷同一条规则（profileTouchesDefinition）：卡片说的是「成员目标」
+  // 的那次调用，这里就一定是定义零写入
+  const touchesDefinition = profileTouchesDefinition(a);
   // builtin 预设定义只读：带了任何定义级字段一律拒绝（在 model 校验之前——与此前同序，
   // 拒绝理由不因 model 写得对不对而变）
   if (def.source === 'builtin' && touchesDefinition) {

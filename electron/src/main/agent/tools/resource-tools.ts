@@ -11,9 +11,9 @@ import { buildCatalog } from './catalog-entry';
 
 /**
  * op 调用器：生产默认 requestResourceOp；测试注入 fake（momo-test-rules）。
- * 第三参 sessionId（可选）= 发起本次 op 的回合所在会话——describeAgent 据此报成员在
- * 本会话的实际模型（spec 2026-12-15-member-session-model-override §5.3 #12）；没有会话时
- * 不传（两参调用，旧形状不变）。
+ * 第三参 sessionId（可选）= 发起本次 op 的回合所在会话——只有 describeAgent 用（报成员在
+ * 本会话的实际模型，spec 2026-12-15-member-session-model-override §5.3 #12），别的 op 不传
+ *（两参调用，旧形状不变）。
  */
 type OpCaller = (op: string, args: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
 
@@ -308,9 +308,11 @@ export class ResourceTools implements ToolModule {
   ): Promise<string> {
     const op = TOOL_TO_OP[name];
     if (!op) throw new Error(`未知资源工具: ${name}`);
-    // 回合所在会话随请求带给主进程（describeAgent 报成员在本会话的实际模型）；没有会话
-    // （夹具 / 非回合调用）时不传第三参——两参调用形状不变
-    const sessionId = typeof ctx.roomId === 'string' && ctx.roomId ? ctx.roomId : undefined;
+    // 回合所在会话只随 describeAgent 带给主进程（它要报成员在**本会话**的实际模型）；其它 op
+    // 不带——写入类 op 不需要知道会话，协议面收窄到唯一的消费方。没有会话（夹具 / 非回合
+    // 调用）或不是 describeAgent 时不传第三参——两参调用形状不变
+    const sessionId =
+      op === 'describeAgent' && typeof ctx.roomId === 'string' && ctx.roomId ? ctx.roomId : undefined;
     const result =
       sessionId === undefined
         ? await this.callOp(op, args ?? {})

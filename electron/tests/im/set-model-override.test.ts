@@ -457,9 +457,20 @@ describe('setModelOverride 校验（报错且零写入、无系统行）', () =>
     ['非会话成员', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_OUTSIDER], model: GPT }), /成员不在本会话中/],
     ['清单里混了一个非成员 → 一个都不写', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO, M_OUTSIDER], model: GPT }), /成员不在本会话中/],
     ['空 instanceIds', () => setSessionModelOverride({ sessionId: sid, instanceIds: [], model: GPT }), /至少选择一个成员/],
-    ['instanceIds 不是数组', () => setSessionModelOverride({ sessionId: sid, instanceIds: 'm-momo' as never, model: GPT }), /至少选择一个成员/],
     ['供应商不存在', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: { providerId: 'prov-gone', modelName: 'm' } }), /供应商不存在/],
     ['会话不存在', () => setSessionModelOverride({ sessionId: 'no-such-session', instanceIds: [M_MOMO], model: GPT }), /会话不存在/],
+    // 载荷形状先验（IPC 载荷不可信，与 agent:setMemberModel 同款）：人话报错，不是裸 TypeError
+    // 或「会话不存在: undefined」
+    ['sessionId 缺失', () => setSessionModelOverride({ sessionId: undefined as never, instanceIds: [M_MOMO], model: GPT }), /入参格式不正确.*sessionId 须为非空字符串/],
+    ['sessionId 空串', () => setSessionModelOverride({ sessionId: '', instanceIds: [M_MOMO], model: GPT }), /sessionId 须为非空字符串/],
+    ['sessionId 不是字符串', () => setSessionModelOverride({ sessionId: 42 as never, instanceIds: [M_MOMO], model: GPT }), /sessionId 须为非空字符串/],
+    ['instanceIds 不是数组', () => setSessionModelOverride({ sessionId: sid, instanceIds: 'm-momo' as never, model: GPT }), /instanceIds 须为成员 id 数组/],
+    ['instanceIds 里有非字符串', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO, 42] as never, model: GPT }), /instanceIds 须为成员 id 数组/],
+    ['model 缺失（undefined）', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: undefined as never }), /入参格式不正确.*缺 model（null = 恢复默认）/],
+    ['model 非对象', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: 'prov-gpt' as never }), /model 须为 \{ providerId, modelName \} 对象或 null/],
+    ['model 是数组', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: [PROV_GPT] as never }), /model 须为 \{ providerId, modelName \} 对象或 null/],
+    ['model 缺模型名', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: { providerId: PROV_GPT } as never }), /model\.modelName 须为非空字符串/],
+    ['model 供应商 id 空串', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_MOMO], model: { providerId: '', modelName: 'gpt-5.2' } }), /model\.providerId 须为非空字符串/],
   ];
 
   for (const [label, run, pattern] of cases) {
@@ -493,6 +504,19 @@ describe('session:setModelOverride handler', () => {
 
   it('服务报错原样抛给 renderer（Electron IPC 只保 message）', async () => {
     await expect(handlerOf('session:setModelOverride')(null, sid, [], GPT)).rejects.toThrow('至少选择一个成员');
+  });
+
+  it('载荷形状不对 → 抛的是人话 Error（不是裸 TypeError）', async () => {
+    let caught: unknown;
+    try {
+      await handlerOf('session:setModelOverride')(null, sid, [M_MOMO], undefined);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toContain('缺 model（null = 恢复默认）');
+    expect(tempRowsOf(sid)).toEqual([]);
   });
 });
 

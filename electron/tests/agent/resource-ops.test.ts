@@ -27,7 +27,8 @@ import { scanGitRepoSkills, importGitRepoSkills } from '../../src/main/skill/git
 import { setSkillCategory } from '../../src/main/skill/category';
 import type { McpToolInfo } from '../../src/main/mcp/types';
 import { McpHttpError } from '../../src/main/mcp/http-client';
-import { executeResourceOp } from '../../src/main/agent/resource-ops';
+import { executeResourceOp, buildConfirmPayload } from '../../src/main/agent/resource-ops';
+import type { AgentOpConfirmPayload } from '../../src/main/agent/agent-op-confirm';
 import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps, ResourceListResult } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
@@ -1549,6 +1550,94 @@ describe('updateProfile', () => {
     expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(om);
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
+  });
+});
+
+// ─── updateProfile 的确认载荷：目标与字段行说准影响面（spec 2026-12-15 §7.3）──────────
+// model 落的是**成员配置**（不动定义）。卡片此前恒写「定义（全部工作空间生效）」——只带 model
+// 时把影响面说大了，builtin 只带 model 这条放行路径看着像在改预设定义，混合调用也分不清
+// 哪个字段改定义、哪个改成员。
+describe('updateProfile 确认载荷（buildConfirmPayload）', () => {
+  /** 造一个成员并返回 { instanceId, defId }；定义名即成员名（addMember 取定义的 name） */
+  async function seedProfileMember(defId: string, source: 'custom' | 'builtin' = 'custom'): Promise<{ instanceId: string; defId: string; name: string }> {
+    const name = `成员-${defId}`;
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES (?, ?, ?, '1', 'p', 'm', ?)`).run(defId, name, defId, source);
+    const instanceId = (await addMember(wsId, defId, `@${defId}:1`)).instanceId;
+    return { instanceId, defId, name };
+  }
+
+  it('只带 model → 目标是成员（kind=member，带工作空间名）；model 行只写模型', async () => {
+    const m = await seedProfileMember('def-cm-only');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toEqual({ kind: 'member', name: m.name, workspaceName: '测试空间' });
+    expect(p.diff.scope).toBeUndefined();
+    expect(p.diff.fieldChanges).toEqual([{ field: 'model', after: `${provId} / glm-5` }]);
+  });
+
+  it('builtin 只带 model → 目标同样是成员（卡片不再说在改预设定义）', async () => {
+    const m = await seedProfileMember('def-cm-builtin', 'builtin');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toMatchObject({ kind: 'member', name: m.name });
+  });
+
+  it('混合（名称 + model）→ 目标仍是定义；model 行标「仅本工作空间该成员，不动定义」', async () => {
+    const m = await seedProfileMember('def-cm-mixed');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, name: '新名', model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toEqual({ kind: 'definition', name: m.name, workspaceName: '测试空间' });
+    expect(p.diff.fieldChanges).toEqual([
+      { field: 'name', after: '新名' },
+      { field: 'model', after: `${provId} / glm-5（仅本工作空间该成员，不动定义）` },
+    ]);
+  });
+
+  it('五个定义级字段单独出现都算「带定义级字段」：目标 = 定义', async () => {
+    const m = await seedProfileMember('def-cm-each');
+    const cases: Array<Record<string, unknown>> = [
+      { description: 'd' },
+      { systemPrompt: 'p' },
+      { iconEmoji: '🤖' },
+      { deniedTools: ['bash'] },
+    ];
+    for (const extra of cases) {
+      const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' }, ...extra }, wsId)!;
+      expect(p.diff.target, JSON.stringify(extra)).toMatchObject({ kind: 'definition' });
+      expect(p.diff.fieldChanges?.find((fc) => fc.field === 'model')?.after).toBe(`${provId} / glm-5（仅本工作空间该成员，不动定义）`);
+    }
+  });
+
+  it('定义级字段键在但形状不对（执行时会被拒）→ 目标仍按定义算：宁可把影响面说大', async () => {
+    const m = await seedProfileMember('def-cm-bad');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, name: 123, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toMatchObject({ kind: 'definition' });
+  });
+
+  it('目标规则与 opUpdateProfile 的写入规则同源：卡片说是「成员目标」的那次调用，定义零写入', async () => {
+    const m = await seedProfileMember('def-cm-tie');
+    const args = { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } };
+    const defBefore = getDb().prepare('SELECT name, model_name FROM agent_definitions WHERE id = ?').get(m.defId);
+    expect(buildConfirmPayload('updateProfile', args, wsId)!.diff.target.kind).toBe('member');
+
+    await executeResourceOp('updateProfile', args, wsId);
+
+    expect(getDb().prepare('SELECT name, model_name FROM agent_definitions WHERE id = ?').get(m.defId)).toEqual(defBefore);
+    expect(getDb()
+      .prepare('SELECT model_name FROM workspace_agent_members WHERE instance_id = ?')
+      .get(m.instanceId)).toEqual({ model_name: 'glm-5' });
+  });
+
+  it('载荷类型不变：target.kind 仍是既有四态之一（渲染层按 member 画「成员 @ 工作空间」）', async () => {
+    const m = await seedProfileMember('def-cm-type');
+    const p: Omit<AgentOpConfirmPayload, 'requestId' | 'expiresAt'> | null = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId);
+    expect(p?.diff.target.kind).toBe('member');
   });
 });
 

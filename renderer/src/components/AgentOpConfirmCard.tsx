@@ -94,8 +94,10 @@ export function AgentOpConfirmCard() {
   const { diff } = pending;
   const hasDeltaRows = diff.adds.length > 0 || diff.removes.length > 0;
   const hasFieldChanges = (diff.fieldChanges?.length ?? 0) > 0;
+  // 成员目标的卡不再追加「确认后自动重启该成员…」：2026-12-02 起改配置不停机（池内重配置），
+  // 那句早已不成立；主进程载荷也不带「立即生效 / 延后生效」（能力变更可以选延后），没有一句
+  // 对所有成员目标都成立的话可说——不另写生效说明
   const metaParts: string[] = [];
-  if (diff.target.kind === 'member') metaParts.push('确认后自动重启该成员（在途回合结束后生效）');
   // 请求短码（D1 复盘 2026-11-13）：被拒不重试是模型纪律非硬约束——agent 连发
   // 相同请求时新卡会覆盖式顶上，与旧卡视觉完全同质，用户无法感知「这是新请求」。
   // 短码让连续请求可区分（法证日志场景：QA mock 循环 tool_call 顶卡被误读为卡不关）

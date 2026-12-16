@@ -132,18 +132,27 @@ describe('资源管理工具面（spec 2026-11-12 §5）', () => {
   });
 
   // 回合所在会话随请求带给主进程（spec 2026-12-15-member-session-model-override §5.3 #12）：
-  // describeAgent 据此报成员在**本会话**的实际模型（会话临时 ?? 成员配置 ?? 定义）
-  it('execute 把回合所在会话（ctx.roomId）作为第三参带给 callOp；夹具 ctx 没有 roomId 时仍是两参', async () => {
+  // describeAgent 据此报成员在**本会话**的实际模型（会话临时 ?? 成员配置 ?? 定义）。
+  // 协议面收窄：只有 describeAgent 带会话（第三参），其它 op 不带——写入类 op 不需要知道会话
+  it('execute 只在 describeAgent 时把回合所在会话（ctx.roomId）作为第三参带给 callOp；其它 op 两参', async () => {
     const callOp = vi.fn(async () => ({ ok: 1 }));
-    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, { ...ctx, roomId: 'sess-1' });
+    const inSession = { ...ctx, roomId: 'sess-1' };
+    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, inSession);
     expect(callOp).toHaveBeenCalledWith('describeAgent', { agent: 'x' }, 'sess-1');
 
-    callOp.mockClear();
-    await new ResourceTools(callOp).execute('update_agent_profile', { agent: 'x' }, { ...ctx, roomId: 'sess-1' });
-    expect(callOp).toHaveBeenCalledWith('updateProfile', { agent: 'x' }, 'sess-1');
+    for (const [tool, op] of [
+      ['update_agent_profile', 'updateProfile'],
+      ['update_agent_capabilities', 'updateCapabilities'],
+      ['resource_list', 'list'],
+    ] as const) {
+      callOp.mockClear();
+      await new ResourceTools(callOp).execute(tool, { agent: 'x' }, inSession);
+      expect(callOp, tool).toHaveBeenCalledWith(op, { agent: 'x' });
+    }
 
+    // 夹具 ctx 没有 roomId：describeAgent 也是两参
     callOp.mockClear();
-    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, { ...ctx, roomId: '' });
+    await new ResourceTools(callOp).execute('describe_agent', { agent: 'x' }, ctx);
     expect(callOp).toHaveBeenCalledWith('describeAgent', { agent: 'x' });
   });
 
