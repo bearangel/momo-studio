@@ -20,7 +20,7 @@
 // team.list / session.list / task.create / task.createBatch / hub.routingPrecheck /
 // hub.submitRoutedTask 均为 vi.fn()，返回形状与 types.d.ts 契约对齐。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { CreateTaskDialog, parseTaskLine, TASK_HITL_REQUIRED_MINOR, TEAM_DELEGATION_REQUIRED_MINOR } from './CreateTaskDialog';
 import { useGroupStore } from '../../stores/group.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -1953,9 +1953,11 @@ describe('CreateTaskDialog 本机单任务提交失败（F4 修复环第 2 轮�
   });
 });
 
-// D2（2026-12-09 真机验收修订）：滚动条槽只在本弹窗经 bodyClassName 传入，
-// Dialog 原子件不再全局携带（1000px 双栏壳右侧会多出 8px 槽）。
-describe('CreateTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落在 Dialog 原子件）', () => {
+// D2（2026-12-09 真机验收修订）：滚动条槽只在本弹窗传入，Dialog 原子件不再全局携带
+// （1000px 双栏壳右侧会多出 8px 槽）。任务看板 UI 优化（spec 2026-12-15 §4.6，Task 5）：
+// 单任务双栏后滚动条槽随滚动容器迁移——内容区壳改 overflow-hidden（壳带槽 = 右侧多出
+// 8px 空槽，正是 D2 当初要堵的形态），栏内滚动的只有左栏，槽落左栏容器。
+describe('CreateTaskDialog 滚动条槽（D2：落在左栏滚动容器，不落在 Dialog 原子件与内容区壳）', () => {
   beforeEach(() => {
     mockListAssignments.mockReset().mockResolvedValue([]);
     mockTeamList.mockReset().mockResolvedValue([]);
@@ -1963,9 +1965,313 @@ describe('CreateTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落
     mockTaskGroupList.mockReset().mockResolvedValue([]);
   });
 
-  it('内容区（表单的父级）带 [scrollbar-gutter:stable]', () => {
+  it('左栏容器（单任务双栏的滚动容器）带 [scrollbar-gutter:stable]；内容区壳不带', () => {
     render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
-    const form = screen.getByRole('dialog').querySelector('form')!;
-    expect(form.parentElement).toHaveClass('[scrollbar-gutter:stable]');
+    expect(screen.getByTestId('create-task-left-col')).toHaveClass('[scrollbar-gutter:stable]');
+    // 内容区壳（表单的父级）自己不滚、也不带槽
+    const body = screen.getByRole('dialog').querySelector('form')!.parentElement!;
+    expect(body).not.toHaveClass('[scrollbar-gutter:stable]');
+  });
+});
+
+// ═══ 任务看板 UI 优化（spec 2026-12-15 §4.1–§4.2 / §4.4）：单任务双栏 ═══
+// 新建任务弹窗的单任务分支改 840px 双栏：左栏承载全部表单字段（栏内滚动），右栏 = 描述
+// 撑满整高。jsdom 量不了布局——这里锁结构契约（壳类 / 两栏 testid / 字段落栏与 DOM 序 /
+// 描述 textarea 是右栏的直属 flex 子项）；「定高 600 / 右栏整高 / 左栏可滚」由真 Chromium
+// 测量坐实（证据 .superpowers/sdd/2026-12-15-task-board-ui/task-5-evidence/）。
+// 字段状态机零改动：label / htmlFor / 提交链由既有用例守，本 describe 只加布局锁。
+// 批量分支不在此射程内——见文末 describe「批量模式与 520 回落（spec §4.3 / R5）」。
+describe('CreateTaskDialog 双栏布局（spec §4.1–§4.2 / §4.4）', () => {
+  beforeEach(() => {
+    mockTaskCreate.mockReset().mockResolvedValue({ id: 'T-100' });
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+    mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
+    mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
+  });
+
+  /** 把 [名称, 节点] 列表按文档序排好后回名称序列——断言它等于传入序即「按该序出现」；
+   *  失败信息直接给出实际序（compareDocumentPosition 对 portal 进 body 的节点同样可用） */
+  function documentOrder(entries: ReadonlyArray<readonly [string, Element]>): string[] {
+    return entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => {
+        if (a.entry[1] === b.entry[1]) return a.index - b.index;
+        const pos = a.entry[1].compareDocumentPosition(b.entry[1]);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        return a.index - b.index;
+      })
+      .map(({ entry }) => entry[0]);
+  }
+
+  it('Dialog width=840，内容区定高 600 壳类', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.style.width).toBe('840px');
+    const body = dialog.querySelector('form')!.parentElement!;
+    expect(body).toHaveClass('h-[600px]', 'overflow-hidden', 'flex', 'flex-col', 'min-h-0');
+    // 壳自己不滚（滚动下沉到左栏）：Dialog 默认的 overflow-auto 必须被覆盖掉
+    expect(body).not.toHaveClass('overflow-auto');
+    // Dialog 默认的 flex-1 必须被覆盖成 flex-initial（0 1 auto）——jsdom 量不了，锁类名契约：
+    // 留 flex-1 则栅格的 h-full 无处解析（左栏不滚）；换 flex-none 则矮窗口下 footer 被顶出视口
+    //（真 Chromium 实测，证据见 task-5-evidence/measure.json 的 variants 矩阵）
+    expect(body).toHaveClass('flex-initial');
+    expect(body).not.toHaveClass('flex-1');
+  });
+
+  it('左栏承载表单字段、右栏描述整高', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    const left = screen.getByTestId('create-task-left-col');
+    const right = screen.getByTestId('create-task-desc-col');
+    expect(within(left).getByLabelText('标题*')).toBeInTheDocument();
+    expect(within(left).queryByLabelText(/描述/)).not.toBeInTheDocument();
+    const desc = within(right).getByLabelText('描述 · 任务书全文，会原样发给执行 agent');
+    expect(desc).toHaveClass('flex-1', 'min-h-0', 'resize-none', 'leading-relaxed');
+    // 既有契约：label 的 htmlFor 指向 textarea（既有 getByLabelText(/描述/) 用例靠它）
+    expect(desc).toHaveAttribute('id', 'create-task-desc');
+    // 整高 = textarea 是右栏（flex 列容器）的直属子项，flex-1 才作用在栏内主轴上
+    expect(right).toHaveClass('flex', 'flex-col', 'min-h-0');
+    expect(desc.parentElement).toBe(right);
+    // 右栏底部提示行（文案定值，spec §4.2）
+    expect(right.lastElementChild).toHaveTextContent('支持长任务书直接粘贴；右栏随弹窗高度自适应。');
+    // 两栏是栅格的直属子项，栅格 h-full 吃满定高壳（spec §4.1 栅格定值；真 Chromium：丢 h-full
+    // 则栅格回落内容高、左栏不滚——task-5-evidence 反向对照 N4）；左栏自己滚（栏内滚动）
+    const grid = screen.getByRole('dialog').querySelector('form')!;
+    expect(grid).toHaveClass('grid', 'h-full', 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)]', 'gap-5');
+    expect(left.parentElement).toBe(grid);
+    expect(right.parentElement).toBe(grid);
+    expect(left).toHaveClass('flex', 'flex-col', 'gap-3', 'overflow-y-auto', 'pr-1');
+  });
+
+  it('左栏字段序：标题→委派目标类型→委派目标→分组→优先级→循环规则→计划开始→验收方式', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    const left = screen.getByTestId('create-task-left-col');
+    // 「委派目标」随类型联动条件渲染：切到 agent 让它进场，才锁得到它在序里的位置
+    fireEvent.change(screen.getByLabelText('委派目标类型'), { target: { value: 'agent' } });
+    const anchors = [
+      ['标题*', within(left).getByLabelText('标题*')],
+      ['委派目标类型', within(left).getByLabelText('委派目标类型')],
+      ['委派目标', within(left).getByLabelText('委派目标')],
+      ['分组', within(left).getByLabelText('分组')],
+      ['优先级', within(left).getByLabelText('优先级')],
+      ['循环规则', within(left).getByRole('radiogroup', { name: '循环规则' })],
+      ['计划开始', within(left).getByLabelText('计划开始')],
+      ['验收方式', within(left).getByText('验收方式')],
+    ] as const;
+    expect(documentOrder(anchors)).toEqual(anchors.map(([name]) => name));
+  });
+
+  it('remote 场景：执行位置与执行方式进左栏（标题之后）', async () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />);
+    const left = screen.getByTestId('create-task-left-col');
+    // 等预检到货（执行位置三选齐）；本机路由：执行位置插在标题之后、委派目标类型之前（§4.4）
+    await within(left).findByRole('radio', { name: '组内调度' });
+    expect(
+      documentOrder([
+        ['标题*', within(left).getByLabelText('标题*')],
+        ['执行位置', within(left).getByRole('radiogroup', { name: '执行位置' })],
+        ['委派目标类型', within(left).getByLabelText('委派目标类型')],
+      ]),
+    ).toEqual(['标题*', '执行位置', '委派目标类型']);
+    // 切组内调度：执行方式区进场、仍紧跟执行位置；左栏此时只有这三个字段
+    fireEvent.click(within(left).getByRole('radio', { name: '组内调度' }));
+    expect(
+      documentOrder([
+        ['标题*', within(left).getByLabelText('标题*')],
+        ['执行位置', within(left).getByRole('radiogroup', { name: '执行位置' })],
+        ['执行方式', within(left).getByRole('radiogroup', { name: '执行方式' })],
+      ]),
+    ).toEqual(['标题*', '执行位置', '执行方式']);
+    expect(left.children).toHaveLength(3);
+    // 委派目标三选在 remote 分支本就不渲染（现状语义不动）
+    expect(within(left).queryByLabelText('委派目标类型')).not.toBeInTheDocument();
+  });
+
+  it('peer 草稿：左栏 = 标题→执行位置→优先级', async () => {
+    mockRoutingPrecheck.mockResolvedValue(peerPrecheckFixture());
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />);
+    const left = screen.getByTestId('create-task-left-col');
+    fireEvent.click(await within(left).findByRole('radio', { name: '指定节点' }));
+    expect(
+      documentOrder([
+        ['标题*', within(left).getByLabelText('标题*')],
+        ['执行位置', within(left).getByRole('radiogroup', { name: '执行位置' })],
+        ['优先级', within(left).getByLabelText('优先级')],
+      ]),
+    ).toEqual(['标题*', '执行位置', '优先级']);
+    // 「=」：左栏恰好这三个字段；执行方式区在 peer 草稿退场（现状语义不动）
+    expect(left.children).toHaveLength(3);
+    expect(within(left).queryByRole('radiogroup', { name: '执行方式' })).not.toBeInTheDocument();
+  });
+
+  it('preset 预填：title 进左栏、description 进右栏', () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ title: 'T1', description: 'desc' }} />,
+    );
+    const left = screen.getByTestId('create-task-left-col');
+    const right = screen.getByTestId('create-task-desc-col');
+    expect((within(left).getByLabelText('标题*') as HTMLInputElement).value).toBe('T1');
+    expect(
+      (within(right).getByLabelText('描述 · 任务书全文，会原样发给执行 agent') as HTMLTextAreaElement).value,
+    ).toBe('desc');
+  });
+});
+
+// ═══ 任务看板 UI 优化（spec 2026-12-15 §4.3 / R5）：批量模式双栏 + 无路由入口的 520 回落 ═══
+// 批量分支套 Task 5 的同一双栏壳：左栏 = 执行位置（批量并发超限提示行随其之下）→ peer 优先级 / 执行方式区，
+// 右栏 = 批量任务书整高。无路由入口（会话内入口不传 workspaceName → routingAvailable=false）切批量时左栏
+// 渲染项为空——弹窗回落 width=520 + 内容区单列，批量任务书全宽整高。判定单源
+// mode === 'batch' && !routingAvailable：Dialog 的 width 与表单的栅格 / 单列同吃这一个值（Review Focus #3，
+// 回落 / 不回落两侧各有用例）。
+// jsdom 量不了布局——这里锁结构契约（弹窗宽度 / 两栏 testid / 字段落栏 / textarea 整高类 / 表单容器类）；
+// 「回落全宽整高 / 右栏整高 / 两形态不裁内容」由真 Chromium 测量坐实（1280×800：回落形态弹窗 520、
+// 任务书 478×568 = 壳内容高 592 − label 20 − 间距 4；双栏两栏各 389、任务书 389×568，label→框同为 4px；
+// 批量最高形态〔外派 + 团队协作 + 超并发提示行〕左栏内容 478 高——1280×800 不滚，更矮的窗口栏内滚动、
+// 全部够得到）。
+// 字段状态机零改动：提交链、按钮文案、批量错误位由既有用例守（T8 / T9 / P2-2 / X3 / PD 各 describe）。
+describe('批量模式与 520 回落（spec §4.3 / R5）', () => {
+  beforeEach(() => {
+    mockTaskCreate.mockReset().mockResolvedValue({ id: 'T-100' });
+    mockTaskCreateBatch.mockReset().mockResolvedValue({ results: [{ ok: true, task: { id: 'T-100' } }] });
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+    mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
+    mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
+    // 目标并发上限缺省口径（超限提示行的出现条件：外派路由 + 行数 > maxConcurrent）
+    mockGetDelegationSettings.mockReset().mockResolvedValue({ acceptTasks: true, maxConcurrent: 2, hitlTimeoutMinutes: 15 });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
+  });
+
+  /** 节点序列是否按传入序先后出现（compareDocumentPosition 对 portal 进 body 的节点同样可用） */
+  function inDocumentOrder(nodes: readonly Element[]): boolean {
+    return nodes.every(
+      (node, i) => i === 0 || Boolean(nodes[i - 1]!.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING),
+    );
+  }
+
+  it('批量 + 有路由：左栏 = 执行位置（+并发提示），右栏 = 批量任务书整高', async () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    const right = screen.getByTestId('create-task-desc-col');
+    // 左栏首个字段 = 执行位置 radio 组（等预检到货，三选齐）；左栏复用单任务左栏同款类名（栏内滚动 + 槽）
+    const routingGroup = await within(left).findByRole('radiogroup', { name: '执行位置' });
+    expect(left).toHaveClass('flex', 'min-h-0', 'flex-col', 'gap-3', 'overflow-y-auto', 'pr-1', '[scrollbar-gutter:stable]');
+    // 切组内调度 + 3 行（超缺省目标并发上限 2）→ 超限提示行进场：落左栏、随执行位置之下
+    fireEvent.click(within(left).getByRole('radio', { name: '组内调度' }));
+    fireEvent.change(within(right).getByLabelText('批量任务书 · 每行一个任务'), {
+      target: { value: '任务A\n任务B\n任务C' },
+    });
+    const hint = within(left).getByTestId('batch-concurrency-hint');
+    expect(hint).toHaveTextContent('批量 3 行已超过目标并发上限（2）');
+    // 外派执行方式区同在左栏、在提示行之后（左栏 = 执行位置 → 并发提示 → 执行方式）
+    expect(
+      inDocumentOrder([routingGroup, hint, within(left).getByRole('radiogroup', { name: '执行方式' })]),
+    ).toBe(true);
+    // 任务书不在左栏
+    expect(within(left).queryByLabelText(/批量任务书/)).not.toBeInTheDocument();
+    // 右栏 = label + 批量任务书：textarea 是右栏（flex 列容器）的直属子项，flex-1 吃满 label 之下的整高。
+    // resize-none：框已吃满整高，Preflight 给 textarea 的纵向拉伸手柄拉不动它（flex 主轴不听 inline height，
+    // 真 Chromium 实测），留着是个死控件——与单任务右栏的描述框同款。
+    // label→框间距 4px 与单任务右栏同款（预览 .field 的 gap 是两个右栏的共同合同）：间距只由容器的 gap-1
+    // 给，textarea 不带旧的 mt-1——否则叠加成 8px，切「单任务 ↔ 批量」时框顶边跳 4px
+    const area = within(right).getByLabelText('批量任务书 · 每行一个任务');
+    expect(area).toHaveClass('flex-1', 'min-h-0', 'resize-none');
+    expect(area).not.toHaveClass('mt-1');
+    expect(right).toHaveClass('flex', 'flex-col', 'min-h-0', 'gap-1');
+    expect(area.parentElement).toBe(right);
+    // 弹窗宽仍 840；两栏是栅格表单的直属子项（单任务同款栅格）
+    const dialog = screen.getByRole('dialog');
+    const form = dialog.querySelector('form')!;
+    expect(dialog.style.width).toBe('840px');
+    expect(form).toHaveClass('grid', 'h-full', 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)]', 'gap-5');
+    expect(left.parentElement).toBe(form);
+    expect(right.parentElement).toBe(form);
+  });
+
+  // Review Focus #3：回落一侧
+  it('批量 + 无路由（会话内入口）：回落 width=520 单列，任务书全宽整高', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.style.width).toBe('520px');
+    expect(screen.queryByTestId('create-task-left-col')).toBeNull();
+    expect(screen.queryByTestId('create-task-desc-col')).toBeNull();
+    // 单列回落：表单不再是栅格，改作吃满定高壳的 flex 列（flex-1）——任务书才撑得起整高；
+    // label→框 4px 同上，这里由表单自己的 gap-1 给
+    const form = dialog.querySelector('form')!;
+    expect(form).toHaveClass('flex', 'flex-col', 'flex-1', 'min-h-0', 'gap-1');
+    expect(form).not.toHaveClass('grid');
+    const area = screen.getByLabelText('批量任务书 · 每行一个任务');
+    expect(area).toHaveClass('flex-1', 'min-h-0');
+    expect(area).not.toHaveClass('mt-1');
+    // 全宽 = label 与 textarea 是表单的直属子项，中间没有栏容器
+    expect(area.parentElement).toBe(form);
+  });
+
+  it('切回单任务恢复 840 双栏', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    expect(screen.getByRole('dialog').style.width).toBe('520px');
+    // 同一 render 内切回单任务：宽度回 840、两栏回归、批量任务书退场
+    fireEvent.click(screen.getByRole('radio', { name: '单任务' }));
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
+    expect(screen.getByTestId('create-task-left-col')).toBeInTheDocument();
+    expect(screen.getByTestId('create-task-desc-col')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/批量任务书/)).not.toBeInTheDocument();
+  });
+
+  // Review Focus #3：不回落一侧——回落只看 routingAvailable，不看路由选项
+  it('批量 + 有路由但选本机执行：不回落（左栏有执行位置）', async () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    // 路由保持缺省本机（remoteRouting=false）；等预检到货（组内调度可选）再断言宽度
+    await within(left).findByRole('radio', { name: '组内调度' });
+    expect(within(left).getByRole('radio', { name: '本机执行' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
+    expect(screen.getByTestId('create-task-desc-col')).toBeInTheDocument();
+  });
+
+  it('批量 + peer 草稿：左栏 = 执行位置→优先级（整批草稿统一），执行方式区退场', async () => {
+    mockRoutingPrecheck.mockResolvedValue(peerPrecheckFixture());
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: '批量' }));
+    const left = screen.getByTestId('create-task-left-col');
+    fireEvent.click(await within(left).findByRole('radio', { name: '指定节点' }));
+    expect(
+      inDocumentOrder([
+        within(left).getByRole('radiogroup', { name: '执行位置' }),
+        within(left).getByLabelText('优先级（整批草稿统一）'),
+      ]),
+    ).toBe(true);
+    // peer 草稿退场语义不变：批量分支没有执行方式区（接收方自行安排）
+    expect(within(left).queryByRole('radiogroup', { name: '执行方式' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radiogroup', { name: '执行方式' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog').style.width).toBe('840px');
   });
 });
