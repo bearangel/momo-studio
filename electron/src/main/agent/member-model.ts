@@ -21,7 +21,11 @@ import { getDb } from '../storage/db';
 import { resolveMaxTokensParam } from '../llm/model-catalog';
 import { parseThinkingConfig, type ThinkingConfig } from '../llm/provider-presets';
 import { rowToDef, type AgentDefRow } from './agent-queries';
-import { getProvider, resolveStreamIdleTimeoutMsOverride } from './provider-crud';
+import {
+  DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+  getProvider,
+  resolveStreamIdleTimeoutMsOverride,
+} from './provider-crud';
 import {
   resolveApiKey,
   resolveModelLimits,
@@ -181,8 +185,10 @@ export function applyMemberModel(
 }
 
 /**
- * 组装某一轮的模型覆盖载荷（spec §6.2）：全部派生值用 spawn 同一套 resolve 系列算好——
- * 与 buildSpawnOpts 对同一「有效定义」的产出逐字段一致（契约测试锁死）。
+ * 组装某一轮的模型覆盖载荷（spec §6.2）：十个字段全部必填；派生值用 spawn 同一套 resolve
+ * 系列算好——与 buildSpawnOpts 对同一「有效定义」的产出逐字段一致（契约测试锁死）。
+ * 唯一口径不同的一项：streamIdleTimeoutMs 恒发实际供应商的有效值（缺省 600000），
+ * 因为并入本轮配置时它要压过 AGENT_CONFIG 里配置模型供应商的那一份。
  *   - 供应商不存在 → 抛「供应商不存在: <id>」（与 spawn 时同一口径；spec §6.5：不静默回落）
  *   - 成员行不存在（拿不到定义，思维配置无从按层解析）→ 抛「成员不存在: <instanceId>」
  *   - 密钥经 resolveApiKey(instanceId, providerId)：成员的覆盖密钥照常优先，缺失时抛错
@@ -204,7 +210,14 @@ export async function buildTurnModelOverride(
   const limits = await resolveModelLimits(resolved.providerId, resolved.modelName);
   const thinking = resolveThinkingConfig(applyMemberModel(def, resolved), provider);
   const vision = resolveVisionCapability(provider.id, resolved.modelName);
-  const streamIdleTimeoutMs = resolveStreamIdleTimeoutMsOverride(provider.streamIdleTimeoutSec);
+  // 流空闲超时恒发「实际供应商」的有效值（评审 Important #1）：接收侧按 { ...config, ...model }
+  // 并入本轮配置，这一项要压过 AGENT_CONFIG 里配置模型供应商的那一份——否则临时模型换到别的
+  // 供应商时沿用原供应商的超时（原供应商 0 = 不限制 → 死连接永不超时；30 秒 → 空闲即被砍）。
+  // 供应商没设覆盖值时发默认 600s：线协议是 JSON，值为 undefined 的键会被丢掉，
+  // 「不带键」只能表示「沿用本轮配置」，表达不了「用默认」。
+  const streamIdleTimeoutMs =
+    resolveStreamIdleTimeoutMsOverride(provider.streamIdleTimeoutSec) ??
+    DEFAULT_STREAM_IDLE_TIMEOUT_SEC * 1000;
   const llmApiKey = await resolveApiKey(instanceId, resolved.providerId);
 
   return {
@@ -221,8 +234,7 @@ export async function buildTurnModelOverride(
       resolved.modelName,
       provider.baseUrl,
     ),
-    // 仅覆盖值（含 0）时挂键，缺省不附多余字段（与 buildSpawnOpts 同款）
-    ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+    streamIdleTimeoutMs,
     vision,
   };
 }

@@ -8,7 +8,8 @@
 //   - 定义与成员都没有模型 → null；成员行不存在 → null
 //   - 坏 JSON / 形状不合法的 thinking_json 读回 null（不炸）
 //   - buildTurnModelOverride：与 buildSpawnOpts 对同一「有效定义」的产出逐字段一致
-//     （同一套 resolve 系列）；密钥经 resolveApiKey（成员覆盖优先）；供应商不存在抛中文错误
+//     （同一套 resolve 系列）；十个字段全部必填；streamIdleTimeoutMs 恒发实际供应商的有效值
+//     （跨供应商不沿用配置模型那一份）；密钥经 resolveApiKey（成员覆盖优先）；供应商不存在抛中文错误
 //   - 叶子纪律：member-model.ts 的 import 不含 runtime-registry / start-chain / router-*，
 //     依赖面恰为允许清单（源码读取型锁，照 runner-lookup-lock.test.ts）
 //
@@ -37,9 +38,24 @@ import {
   resolveTurnModel,
 } from '../../src/main/agent/member-model';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
+import { DEFAULT_STREAM_IDLE_TIMEOUT_SEC } from '../../src/main/agent/provider-crud';
 import { getAgentDefinition } from '../../src/main/agent/agent-queries';
 import type { AgentDefinition } from '../../src/main/agent/types';
 import type { ResolvedModel } from '../../src/main/agent/member-model';
+
+/** 设计 §6.2 的十个字段——`TurnModelOverride` 全部必填 */
+const TURN_MODEL_FIELDS = [
+  'modelName',
+  'modelBaseUrl',
+  'modelPlatform',
+  'llmApiKey',
+  'thinking',
+  'contextWindow',
+  'outputTokens',
+  'modelMaxTokensParam',
+  'streamIdleTimeoutMs',
+  'vision',
+] as const;
 
 const tmpRoot = path.join(os.tmpdir(), `ap-member-model-test-${Date.now()}-${process.pid}`);
 
@@ -498,6 +514,8 @@ describe('buildTurnModelOverride', () => {
       }),
       llmApiKey: payload.llmApiKey,
     });
+    // 十个字段对同一「有效定义」逐字段等于 spawn 链的产出；只有 streamIdleTimeoutMs 不同口径——
+    // 本载荷恒发有效值（spawn 侧缺省不带键 → 这里补默认 600s），见下方专项用例
     expect(payload).toEqual({
       modelName: opts.modelName,
       modelBaseUrl: opts.modelBaseUrl,
@@ -507,9 +525,14 @@ describe('buildTurnModelOverride', () => {
       contextWindow: opts.contextWindow,
       outputTokens: opts.outputTokens,
       modelMaxTokensParam: opts.modelMaxTokensParam,
-      streamIdleTimeoutMs: opts.streamIdleTimeoutMs,
+      streamIdleTimeoutMs: opts.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_SEC * 1000,
       vision: opts.vision,
     });
+
+    // 十个字段全部必填（评审 Important #1）：键集恰好是这十个、没有 undefined——
+    // toEqual 会忽略值为 undefined 的键，单靠它锁不住「字段在场」
+    expect(Object.keys(payload).sort()).toEqual([...TURN_MODEL_FIELDS].sort());
+    expect(Object.values(payload).some((v) => v === undefined)).toBe(false);
 
     // 定值：不只看「两处一致」，逐项钉住设计 §6.2 的十个字段
     expect(payload).toEqual({
@@ -521,7 +544,7 @@ describe('buildTurnModelOverride', () => {
       contextWindow: 131072, // 用户列覆盖
       outputTokens: 96000, // 目录（glm-4.6）
       modelMaxTokensParam: 'max_tokens', // 自定义端点
-      streamIdleTimeoutMs: 0, // 供应商设 0 = 不限制（含 0 才挂键）
+      streamIdleTimeoutMs: 0, // 供应商设 0 = 不限制
       vision: true, // provider_models.vision = 1
     });
   });
@@ -610,15 +633,21 @@ describe('buildTurnModelOverride', () => {
     await expect(buildTurnModelOverride(resolved, 'm-nope')).rejects.toThrow('成员不存在: m-nope');
   });
 
-  it('streamIdleTimeoutMs 只在供应商设了覆盖值时带键（含 0）；缺省不带', async () => {
+  it('streamIdleTimeoutMs 恒发实际供应商的有效值：缺省 = 600000，0 = 不限制，自定义秒数 → 毫秒', async () => {
     const db = getDb();
-    const resolved = { source: 'session' as const, providerId: 'prov-a', modelName: 'm-session', thinkingJson: null };
+    const resolved = {
+      source: 'session' as const,
+      providerId: 'prov-a',
+      modelName: 'm-session',
+      thinkingJson: null,
+    };
 
-    // 缺省（NULL）→ 不带键
+    // 缺省（NULL）→ 默认 600 秒。不是「不带键」：接收侧按 { ...config, ...model } 并入，
+    // 不带键会沿用本轮配置里配置模型供应商的那一份（见下一个用例）
     const byDefault = await buildTurnModelOverride(resolved, 'm-1');
-    expect('streamIdleTimeoutMs' in byDefault).toBe(false);
+    expect(byDefault.streamIdleTimeoutMs).toBe(600000);
 
-    // 0 = 不限制 → 带键且为 0
+    // 0 = 不限制 → 照发 0
     db.prepare(`UPDATE model_providers SET stream_idle_timeout_sec = 0 WHERE id = 'prov-a'`).run();
     const unlimited = await buildTurnModelOverride(resolved, 'm-1');
     expect(unlimited.streamIdleTimeoutMs).toBe(0);
@@ -627,6 +656,59 @@ describe('buildTurnModelOverride', () => {
     db.prepare(`UPDATE model_providers SET stream_idle_timeout_sec = 30 WHERE id = 'prov-a'`).run();
     const custom = await buildTurnModelOverride(resolved, 'm-1');
     expect(custom.streamIdleTimeoutMs).toBe(30000);
+
+    // 改回缺省 → 每次现读，回到默认
+    db.prepare(`UPDATE model_providers SET stream_idle_timeout_sec = NULL WHERE id = 'prov-a'`).run();
+    const backToDefault = await buildTurnModelOverride(resolved, 'm-1');
+    expect(backToDefault.streamIdleTimeoutMs).toBe(600000);
+  });
+
+  it('临时模型的供应商与配置模型的供应商不同时，超时值取临时模型供应商的（并入本轮配置后压过配置模型那一份）', async () => {
+    const db = getDb();
+    // 配置模型（定义 def-1）在 prov-a；会话临时模型在 prov-b——两个供应商各有各的流空闲超时
+    setSessionOverride(db, 's-1', 'm-1', { providerId: 'prov-b', modelName: 'm-session' });
+    const setProv = db.prepare(`UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?`);
+
+    /** 配置模型那一份：spawn 链对定义（prov-a / m-def）的产出，即 AGENT_CONFIG 会带的值 */
+    async function configOptsOfDefinition() {
+      const def = getAgentDefinition('def-1');
+      if (!def) throw new Error('夹具定义 def-1 不存在');
+      return buildSpawnOpts({
+        instanceId: 'm-1',
+        agentUserId: 'agent-m-1',
+        workspaceId: 'ws1',
+        workspaceDir: '/tmp',
+        def,
+        llmApiKey: 'key-a',
+      });
+    }
+
+    const cases = [
+      // 配置模型的供应商「不限制」、临时模型的供应商缺省：临时模型那一轮用默认 600 秒——
+      // 沿用配置模型那一份的话，临时模型的死连接永不超时
+      { a: 0, b: null, expected: 600000 },
+      // 配置模型的供应商 30 秒、临时模型的供应商缺省：仍是默认 600 秒——沿用的话 30 秒空闲即被砍
+      { a: 30, b: null, expected: 600000 },
+      // 临时模型的供应商自己设了值：取它自己的，不看配置模型的
+      { a: null, b: 30, expected: 30000 },
+      { a: 0, b: 0, expected: 0 },
+    ];
+    for (const { a, b, expected } of cases) {
+      setProv.run(a, 'prov-a');
+      setProv.run(b, 'prov-b');
+      const label = `prov-a=${a} / prov-b=${b}`;
+
+      const configOpts = await configOptsOfDefinition();
+      // 场景坐实：配置模型的供应商设了值时，AGENT_CONFIG 那一份确实带着它
+      expect(configOpts.streamIdleTimeoutMs).toBe(a === null ? undefined : a === 0 ? 0 : a * 1000);
+
+      const payload = await buildTurnModelOverride(mustResolve('s-1', 'm-1'), 'm-1');
+      expect(payload.streamIdleTimeoutMs, label).toBe(expected);
+
+      // 接收侧的并入公式（设计 §6.2 `{ ...config, ...model }`）：并入后本轮生效的是临时模型供应商的值
+      const merged = { ...configOpts, ...payload };
+      expect(merged.streamIdleTimeoutMs, `并入后 ${label}`).toBe(expected);
+    }
   });
 
   it('输出上限参数名跟随 resolveMaxTokensParam：官方端点 + gpt-5 系 → max_completion_tokens', async () => {

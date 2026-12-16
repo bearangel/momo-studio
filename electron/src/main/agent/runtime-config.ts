@@ -375,8 +375,10 @@ export interface SteerReplayItem {
  * 用 AGENT_CONFIG 的模型。字段名与 AGENT_CONFIG（AgentRuntimeOpts）的同名字段一致，接收侧
  * 把它并入本轮配置（`{ ...config, ...model }`）。
  *
- * 全部派生值由主进程用 spawn 同一套 resolve 系列算好；`llmApiKey` 走的是和 AGENT_CONFIG
- * 同一条父子 IPC，不新增信任边界，不进日志。
+ * 十个字段**全部必填**（评审 Important #1）：接收侧的形状守卫按「缺任一字段即整块拒收」
+ * 处理，主进程是唯一生产者、发送前保证形状齐全。全部派生值由主进程用 spawn 同一套
+ * resolve 系列算好；`llmApiKey` 走的是和 AGENT_CONFIG 同一条父子 IPC，不新增信任边界，
+ * 不进日志。
  */
 export interface TurnModelOverride {
   modelName: string;
@@ -384,18 +386,20 @@ export interface TurnModelOverride {
   modelPlatform: 'openai' | 'anthropic';
   llmApiKey: string;
   /** 思维配置（resolveThinkingConfig 产出；mode=auto 请求层不发参数） */
-  thinking?: ThinkingRequest;
+  thinking: ThinkingRequest;
   /** 模型上下文窗口（token）；0=未知（fail-safe：不做自动阈值压缩） */
   contextWindow: number;
   /** 模型最大输出 token；0=未知 */
   outputTokens: number;
   /** OpenAI 输出上限参数名（官方 reasoning 模型 → max_completion_tokens） */
-  modelMaxTokensParam?: 'max_tokens' | 'max_completion_tokens';
+  modelMaxTokensParam: 'max_tokens' | 'max_completion_tokens';
   /**
-   * 供应商流空闲超时覆盖：仅在供应商设了覆盖值时带键（0=不限制，正数=自定义毫秒数）；
-   * 不带键 = 本轮配置（AGENT_CONFIG）里的同名值不变。
+   * 供应商流空闲超时的有效值（毫秒）：**恒发**——0=不限制，正数=自定义或默认；缺省 = 600000。
+   * 并入本轮配置时要压过 AGENT_CONFIG 里配置模型供应商的那一份，所以临时模型换到别的
+   * 供应商也不会沿用原供应商的超时。线协议是 JSON，值为 undefined 的键会被丢掉，
+   * 「不带键」表达不了「用默认」——这也是它不能是可选字段的原因。
    */
-  streamIdleTimeoutMs?: number;
+  streamIdleTimeoutMs: number;
   /** vision 能力（运行时图片剥除 / 降级注入的唯一判定位） */
   vision: boolean;
 }
