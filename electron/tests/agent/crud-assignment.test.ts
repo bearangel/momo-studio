@@ -76,6 +76,11 @@ describe('updateAssignmentApiKey — override 标志 + keychain', () => {
     const a = await addMember(wsId, 'def-1', '@a:localhost');
     await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
     expect(memStore.get(`agent.${a.instanceId}.api_key_override`)).toBe('sk-xxx');
+    // hasApiKeyOverride 只对绑定的供应商为真（spec 2026-12-15-member-session-model-override §5.4）：
+    // 写入路径记归属由「密钥覆盖绑定供应商」任务落地，这里按规则的终态补上归属（夹具绑定态）
+    getDb()
+      .prepare('UPDATE workspace_agent_members SET api_key_override_provider_id = ? WHERE instance_id = ?')
+      .run('prov-1', a.instanceId);
     const updated = listMembers(wsId).find((x) => x.instanceId === a.instanceId);
     expect(updated?.hasApiKeyOverride).toBe(true);
   });

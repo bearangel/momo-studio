@@ -12,7 +12,8 @@
 //   - title 语义（spec D4）：占位标题（'新会话'）配 title_auto=1（命名服务
 //     可接管）；用户实名配 title_auto=0（永不自动改名）。
 //   - getSessionMembersInfo 三表 JOIN（session_members/workspace_agent_members +
-//     agent_definitions）；isLeader 读 session_members.is_leader 建会快照（spec §3.3）。
+//     agent_definitions）；isLeader 读 session_members.is_leader 建会快照（spec §3.3）；
+//     模型字段与 vision 走解析链 agent/member-model（按本会话实际使用的模型算）。
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3）：所属插件在本工作空间已停用的
 //     插件智能体进不了快速 / 协作会话（入口拒绝、零建会副作用）；判定只有一个入口
 //     （agent/definition-availability——这里要么直接调它，要么读它附在成员行上的
@@ -47,6 +48,10 @@ import {
   type AgentUnavailableReason,
 } from '../agent/definition-availability';
 import { resolveVisionCapability } from '../agent/spawn-helpers';
+// 模型解析链（spec 2026-12-15-member-session-model-override §5）：会话成员的模型字段与 vision
+// 按本会话实际使用的模型算。member-model 是叶子，传递依赖不含 im（不反向依赖本模块），
+// 此处引入不构成环。
+import { resolveMemberModel, resolveTurnModel } from '../agent/member-model';
 // 周期注入合批清理钩子 + 人工答复排队清理钩子（agent/router-service 模块级
 // 状态——无实例依赖；其传递依赖不含 im/session-ops，不构成环）
 import { clearPendingCycleInject, clearPendingHumanAnswers } from '../agent/router-service';
@@ -84,9 +89,11 @@ export interface SessionMemberInfo {
   isLeader: boolean;
   /**
    * 视觉输入能力（spec 2026-09-26-image-input-multimodal §8）：与 spawn 同源
-   * resolveVisionCapability 解析（provider_models.vision → 预设表 → false）。
+   * resolveVisionCapability 解析（provider_models.vision → 预设表 → false），
+   * 算的是**本会话实际使用的模型**（spec 2026-12-15-member-session-model-override §5.3 #9：
+   * 会话临时 ?? 成员配置 ?? 定义，经 resolveTurnModel）。
    * 仅 UX 提示用；运行时以 AGENT_CONFIG.vision 快照为准（防换模型竞态）。
-   * def 未配置 provider（model_provider_id NULL）时恒 false。
+   * 成员没有可用模型（三层都没有）时恒 false。
    */
   vision: boolean;
   /**
@@ -95,6 +102,15 @@ export interface SessionMemberInfo {
    * 每次读会话成员时现算，不落库。可选只为兼容旧载荷与存量夹具——缺省 = 可用。
    */
   unavailableReason?: AgentUnavailableReason | null;
+  /**
+   * 本会话给这个成员设的临时模型（spec 2026-12-15-member-session-model-override §8）；null = 没有。
+   * 随会话存盘，只对「会话」生效。
+   * 下面两个字段可选只为兼容旧载荷与存量夹具：主进程读会话成员时恒带键，缺键时界面按
+   * 「跟随配置、模型名未知」处理（spec §8）。
+   */
+  sessionModel?: { providerId: string; modelName: string } | null;
+  /** 成员配置模型（成员配置 ?? 定义）；null = 未配置 */
+  configuredModel?: { providerId: string; modelName: string } | null;
 }
 
 export interface SessionSummary {
@@ -493,7 +509,10 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
 /**
  * 读会话成员信息：JOIN session_members → workspace_agent_members → agent_definitions；
  * isLeader 读 session_members.is_leader 快照列（建会时写入，spec §3.3）；
- * vision 按成员 def 的 (model_provider_id, model_name) 同源 resolve（spec §8）；
+ * 模型字段与 vision 走解析链（spec 2026-12-15-member-session-model-override §5.3 #9）：
+ *   - vision 按**本会话实际使用的模型**算——resolveTurnModel(会话, 成员)：
+ *     会话临时 ?? 成员配置 ?? 定义（此前按成员 def 的模型算，成员配置 / 会话临时换了模型就算错）
+ *   - sessionModel = 会话临时模型（没有 = null）；configuredModel = 成员配置模型（成员配置 ?? 定义）
  * unavailableReason 按成员 def 的 id 与所在工作空间现算（spec 2026-12-05 §3.2——
  * 判定的唯一入口在 agent/definition-availability）。
  *
@@ -505,7 +524,7 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
   const rows = db
     .prepare(
       `SELECT m.instance_id, m.is_leader, a.last_running, d.name, d.icon_emoji,
-              d.model_provider_id, d.model_name, a.workspace_id, d.id AS agent_definition_id
+              a.workspace_id, d.id AS agent_definition_id
        FROM session_members m
        JOIN workspace_agent_members a ON m.instance_id = a.instance_id
        JOIN agent_definitions d ON a.agent_definition_id = d.id
@@ -518,24 +537,37 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
     last_running: number;
     name: string;
     icon_emoji: string;
-    model_provider_id: string | null;
-    model_name: string;
     workspace_id: string;
     agent_definition_id: string;
   }>;
 
-  return rows.map((r) => ({
-    instanceId: r.instance_id,
-    agentName: r.name,
-    iconEmoji: r.icon_emoji,
-    lastRunning: r.last_running === 1,
-    isLeader: r.is_leader === 1,
-    vision:
-      r.model_provider_id !== null
-        ? resolveVisionCapability(r.model_provider_id, r.model_name)
+  return rows.map((r) => {
+    const turnModel = resolveTurnModel(sessionId, r.instance_id);
+    // 本会话实际模型不是会话临时时，它本身就是成员配置模型，不必再查一次
+    const configured =
+      turnModel?.source === 'session' ? resolveMemberModel(r.instance_id) : turnModel;
+    return {
+      instanceId: r.instance_id,
+      agentName: r.name,
+      iconEmoji: r.icon_emoji,
+      lastRunning: r.last_running === 1,
+      isLeader: r.is_leader === 1,
+      vision: turnModel
+        ? resolveVisionCapability(turnModel.providerId, turnModel.modelName)
         : false,
-    unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
-  }));
+      unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
+      sessionModel: turnModel?.source === 'session' ? modelRefOf(turnModel) : null,
+      configuredModel: modelRefOf(configured),
+    };
+  });
+}
+
+/** 解析链结果 → 载荷带的两项（source / thinkingJson 不下发：界面只认供应商与模型名） */
+function modelRefOf(model: { providerId: string; modelName: string } | null): {
+  providerId: string;
+  modelName: string;
+} | null {
+  return model ? { providerId: model.providerId, modelName: model.modelName } : null;
 }
 
 /**

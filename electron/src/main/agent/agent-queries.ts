@@ -43,7 +43,9 @@ export interface AgentDefRow {
 
 /** workspace_agent_members 行的弱类型映射（v25 schema：无 role/parent/enabled）。
  *  导出供 team.ts 复用——WorkspaceAgentMember 行映射单点维护，防双映射漂移。
- *  v2.2：name/icon_emoji 为 JOIN agent_definitions 的可选展示列（单表 SELECT 路径无此二列）。 */
+ *  v2.2：name/icon_emoji 为 JOIN agent_definitions 的可选展示列（单表 SELECT 路径无此二列）。
+ *  成员级模型配置三列与密钥归属列（迁移 097）随 wam.* 带出；定义的模型三列是 JOIN 的别名列
+ *  （def_*），rowToMember 据此算生效模型——喂给它的行必须带，列清单见 MEMBER_ROW_SELECT。 */
 export interface WorkspaceMemberRow {
   instance_id: string;
   workspace_id: string;
@@ -52,9 +54,30 @@ export interface WorkspaceMemberRow {
   api_key_override: number;
   last_running: number;
   created_at: string;
+  /** 成员级模型配置（spec 2026-12-15-member-session-model-override §4；全 NULL = 跟随定义） */
+  model_provider_id: string | null;
+  model_name: string | null;
+  thinking_json: string | null;
+  /** 覆盖密钥所属的供应商（spec §5.4）；NULL = 未绑定（存量行定义无模型、迁移回填不到） */
+  api_key_override_provider_id: string | null;
+  /** 定义当前的模型三列（JOIN agent_definitions 的别名列，见 MEMBER_ROW_SELECT） */
+  def_model_provider_id: string | null;
+  def_model_name: string;
+  def_thinking_json: string | null;
   name?: string;
   icon_emoji?: string;
 }
+
+/**
+ * rowToMember 输入行的列清单（FROM workspace_agent_members wam JOIN agent_definitions d）。
+ * 读成员清单的四处查询（本模块的 listMembers / getMemberByInstanceId、crud.addMember、
+ * team.loadMembersByTeam）共用这一份。定义的模型三列必须起别名：wam.* 里已有同名的成员配置
+ * 三列（迁移 097），不起别名会被后出现的列静默覆盖成定义的值；漏掉别名列则 rowToMember 抛错。
+ */
+export const MEMBER_ROW_SELECT = `wam.*, d.name, d.icon_emoji,
+       d.model_provider_id AS def_model_provider_id,
+       d.model_name AS def_model_name,
+       d.thinking_json AS def_thinking_json`;
 
 /**
  * thinking_json 列的共用读法（agent_definitions / workspace_agent_members /
@@ -108,8 +131,57 @@ export function rowToDef(row: AgentDefRow): AgentDefinition {
   };
 }
 
-/** 将 DB 行转换为强类型 WorkspaceAgentMember（team.ts 复用，见 WorkspaceMemberRow 导出说明） */
+/**
+ * 成员行 → 模型三字段（rowToMember 的模型部分，spec 2026-12-15-member-session-model-override §8）。
+ * 规则与解析链 member-model.ts 同口径（契约用例锁两者一致：tests/agent/agent-queries-member-model.test.ts
+ * 的「清单上的模型字段与解析链逐值一致」）——清单从一次 JOIN 的行列算，不逐行再查库：
+ *   - 成员配置在场 = 供应商与模型名两列都写了；半截行（手工改库的产物）按没有配置处理
+ *   - 生效模型 = 成员配置 ?? 定义；定义没有模型（model_provider_id 可空）→ null
+ *   - 思维配置取命中那一层；成员层留空 = null，不继承定义的（spec §5.2）
+ */
+function memberModelFields(
+  row: WorkspaceMemberRow,
+): Pick<WorkspaceAgentMember, 'modelOverride' | 'effectiveModel'> {
+  const modelOverride =
+    row.model_provider_id !== null && row.model_name !== null
+      ? {
+          providerId: row.model_provider_id,
+          modelName: row.model_name,
+          thinkingJson: parseThinkingJsonColumn(row.thinking_json),
+        }
+      : null;
+  const effectiveModel =
+    modelOverride ??
+    (row.def_model_provider_id !== null
+      ? {
+          providerId: row.def_model_provider_id,
+          modelName: row.def_model_name,
+          thinkingJson: parseThinkingJsonColumn(row.def_thinking_json),
+        }
+      : null);
+  return { modelOverride, effectiveModel };
+}
+
+/**
+ * 将 DB 行转换为强类型 WorkspaceAgentMember（team.ts / crud.addMember 复用，见 WorkspaceMemberRow
+ * 导出说明）。模型三字段与 hasApiKeyOverride 每次读清单时现算、不落库。
+ */
 export function rowToMember(row: WorkspaceMemberRow): WorkspaceAgentMember {
+  // 输入契约：定义的模型三列必须在行上（SELECT 带 MEMBER_ROW_SELECT）。缺了不静默算成「没有生效
+  // 模型」——那会让成员在界面上显示「未配置」而看不出原因。
+  if (
+    row.def_model_provider_id === undefined ||
+    row.def_model_name === undefined ||
+    row.def_thinking_json === undefined
+  ) {
+    throw new Error(
+      `rowToMember：成员行 ${row.instance_id} 缺定义的模型列（SELECT 须带 MEMBER_ROW_SELECT 的 def_* 别名列）`,
+    );
+  }
+  const { modelOverride, effectiveModel } = memberModelFields(row);
+  // 覆盖密钥归属：没有覆盖密钥（标志 0）时恒 null——残留的归属列不冒充「有覆盖密钥」
+  const apiKeyOverrideProviderId =
+    row.api_key_override === 1 ? row.api_key_override_provider_id : null;
   return {
     instanceId: row.instance_id,
     workspaceId: row.workspace_id,
@@ -117,12 +189,18 @@ export function rowToMember(row: WorkspaceMemberRow): WorkspaceAgentMember {
     agentUserId: row.agent_user_id,
     agentName: row.name ?? row.agent_user_id,
     iconEmoji: row.icon_emoji ?? '',
-    hasApiKeyOverride: row.api_key_override === 1,
+    // 只对当前生效模型的供应商为真（spec 2026-12-15-member-session-model-override §5.4）：
+    // 为别的供应商录的覆盖密钥不生效，归属见 apiKeyOverrideProviderId
+    hasApiKeyOverride:
+      apiKeyOverrideProviderId !== null && apiKeyOverrideProviderId === effectiveModel?.providerId,
     lastRunning: row.last_running === 1,
     createdAt: row.created_at,
     // 可用性每次现算（spec 2026-12-05-plugin-master-switch-agents §3.2）：非插件定义恒 null
     // 且不触库；插件自带的智能体在所属插件停用的工作空间里为 'plugin_disabled'
     unavailableReason: agentUnavailableReason(row.agent_definition_id, row.workspace_id),
+    modelOverride,
+    effectiveModel,
+    apiKeyOverrideProviderId,
   };
 }
 
@@ -163,7 +241,7 @@ export function getMemberByInstanceId(instanceId: string): WorkspaceAgentMember 
   const db = getDb();
   const row = db
     .prepare(
-      `SELECT wam.*, d.name, d.icon_emoji FROM workspace_agent_members wam
+      `SELECT ${MEMBER_ROW_SELECT} FROM workspace_agent_members wam
        JOIN agent_definitions d ON d.id = wam.agent_definition_id
        WHERE wam.instance_id = ?`,
     )
@@ -176,7 +254,7 @@ export function listMembers(workspaceId: string): WorkspaceAgentMember[] {
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT wam.*, d.name, d.icon_emoji FROM workspace_agent_members wam
+      `SELECT ${MEMBER_ROW_SELECT} FROM workspace_agent_members wam
        JOIN agent_definitions d ON d.id = wam.agent_definition_id
        WHERE wam.workspace_id = ?`,
     )

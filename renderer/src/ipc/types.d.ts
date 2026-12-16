@@ -96,6 +96,17 @@ export interface AgentDefinition {
 }
 
 /**
+ * 模型引用（2026-12-15 成员级模型配置，spec §5.1 / §8）：成员配置与生效模型共用的形状。
+ * 与 electron 端 agent/types.ts 的 MemberModelRef 对齐。
+ * `thinkingJson` 是**该层**的思维配置；null = 该层留空（跟随模型级，不继承定义的，spec §5.2）。
+ */
+export interface MemberModelRef {
+  providerId: string;
+  modelName: string;
+  thinkingJson: ThinkingConfig | null;
+}
+
+/**
  * Agent 在 workspace 中的成员关系（v25：取代 v1.3 的 AgentAssignment——
  * 去编排，无 role/parentInstanceId/enabled；同 ws 同 def 唯一）。
  * 与 electron 端 agent/types.ts 的 WorkspaceAgentMember 对齐。
@@ -113,7 +124,11 @@ export interface WorkspaceAgentMember {
   agentName: string;
   /** 展示 emoji（JOIN agent_definitions.icon_emoji；无 emoji 时空串） */
   iconEmoji: string;
-  /** 有无 API key override（实际 key 在 keychain） */
+  /**
+   * 对当前生效模型的供应商有没有覆盖密钥（2026-12-15 成员级模型配置，spec §5.4）：
+   * = 成员行覆盖标志为 1 **且** 密钥归属供应商 === effectiveModel.providerId。
+   * 实际 key 在 keychain；为别的供应商录的覆盖密钥不算（归属见 apiKeyOverrideProviderId）。
+   */
   hasApiKeyOverride: boolean;
   /** 用户最近运行意图（true=在线/false=离线）——「agent 在线」的唯一权威源 */
   lastRunning: boolean;
@@ -125,6 +140,16 @@ export interface WorkspaceAgentMember {
    * （经渲染层统一的在线判定 helper，不直接读 lastRunning）。缺省（undefined）= 可用。
    */
   unavailableReason?: AgentUnavailableReason | null;
+  /**
+   * 成员配置的模型（2026-12-15 成员级模型配置，spec §8）；null = 跟随定义。electron 端读清单
+   * 时现算。不含会话临时模型——那是按会话的，见 SessionMemberInfo.sessionModel。
+   * 下面三个字段可选只为兼容旧载荷与存量夹具：electron 端读清单时恒带键，缺键按 null 消费。
+   */
+  modelOverride?: MemberModelRef | null;
+  /** 生效模型 = 成员配置 ?? 定义；null = 定义也没有模型（未配置） */
+  effectiveModel?: MemberModelRef | null;
+  /** 覆盖密钥所属的供应商（spec §5.4）；null = 没有覆盖密钥 */
+  apiKeyOverrideProviderId?: string | null;
 }
 
 /**
@@ -2053,9 +2078,9 @@ export interface SessionMemberInfo {
   /** 会话创建时的 leader 快照（session_members.is_leader） */
   isLeader: boolean;
   /**
-   * 视觉输入能力（2026-09-26 多模态 spec §8）：主进程按成员 def 的
-   * (provider, model) 同源 resolve。可选兼容：旧载荷/存量 mock 缺省
-   * 按 false 消费（vision ?? false）。运行时以 AGENT_CONFIG 快照为准。
+   * 视觉输入能力（2026-09-26 多模态 spec §8）：主进程按**本会话实际使用的模型**
+   * （会话临时 ?? 成员配置 ?? 定义，2026-12-15 成员级模型配置 spec §5.3 #9）同源 resolve。
+   * 可选兼容：旧载荷/存量 mock 缺省按 false 消费（vision ?? false）。运行时以 AGENT_CONFIG 快照为准。
    */
   vision?: boolean;
   /**
@@ -2064,6 +2089,14 @@ export interface SessionMemberInfo {
    * electron 端每次读会话成员时现算。可选兼容旧载荷——缺省（undefined）= 可用。
    */
   unavailableReason?: AgentUnavailableReason | null;
+  /**
+   * 本会话给这个成员设的临时模型（2026-12-15 成员级模型配置，spec §8）；null = 没有。
+   * configuredModel 是成员配置模型（成员配置 ?? 定义）；null = 未配置。
+   * 两个字段可选只为兼容旧载荷与存量夹具：electron 端读会话成员时恒带键，缺键时界面按
+   * 「跟随配置、模型名未知」处理（spec §8）。
+   */
+  sessionModel?: { providerId: string; modelName: string } | null;
+  configuredModel?: { providerId: string; modelName: string } | null;
 }
 
 /**

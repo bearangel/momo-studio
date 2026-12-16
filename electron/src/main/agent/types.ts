@@ -118,7 +118,12 @@ export interface WorkspaceAgentMember {
   agentName: string;
   /** 展示 emoji（JOIN agent_definitions.icon_emoji；无 emoji 时空串） */
   iconEmoji: string;
-  /** 有无 API key override（实际 key 在 keychain agent.<instanceId>.api_key_override） */
+  /**
+   * 对当前生效模型的供应商有没有覆盖密钥（spec 2026-12-15-member-session-model-override §5.4）：
+   * = 成员行 api_key_override = 1 **且** api_key_override_provider_id === effectiveModel.providerId。
+   * 实际 key 在 keychain agent.<instanceId>.api_key_override；为别的供应商录的覆盖密钥不算
+   * （它属于哪个供应商见 apiKeyOverrideProviderId）。
+   */
   hasApiKeyOverride: boolean;
   /**
    * 用户最近运行意图——"agent 在线"的唯一权威源。
@@ -134,6 +139,17 @@ export interface WorkspaceAgentMember {
    * 展示与候选筛选先看本字段。可选只为兼容旧载荷与存量夹具——缺省 = 可用。
    */
   unavailableReason?: AgentUnavailableReason | null;
+  /**
+   * 成员配置的模型（成员行三列，spec 2026-12-15-member-session-model-override §8）；null = 跟随定义。
+   * 读清单时现算（rowToMember），不落库。不含会话临时模型——那是按会话的，
+   * 见 SessionMemberInfo.sessionModel。
+   * 下面三个字段可选只为兼容旧载荷与存量夹具：主进程读清单时恒带键，缺键按 null 消费（spec §13）。
+   */
+  modelOverride?: MemberModelRef | null;
+  /** 生效模型 = 成员配置 ?? 定义；null = 定义也没有模型（未配置——model_provider_id 可空） */
+  effectiveModel?: MemberModelRef | null;
+  /** 覆盖密钥所属的供应商（spec §5.4）；null = 没有覆盖密钥（含存量未回填的归属） */
+  apiKeyOverrideProviderId?: string | null;
 }
 
 /** 团队（ws 级，spec §3.2；leader 必须同时在 members 内，建团/换 leader 同事务保证） */

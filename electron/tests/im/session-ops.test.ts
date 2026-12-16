@@ -300,8 +300,10 @@ describe('session-ops', () => {
     const info = getSessionMembersInfo(row.id);
     expect(info).toHaveLength(2);
 
-    // added_at ASC：member 在前；契约七字段逐一断言（vision：def 未配置 provider → false；
-    // unavailableReason：非插件定义恒 null——2026-12-05 插件总闸 §3.2 新增，键恒在）
+    // added_at ASC：member 在前；契约九字段逐一断言（vision：def 未配置 provider → false；
+    // unavailableReason：非插件定义恒 null——2026-12-05 插件总闸 §3.2 新增，键恒在；
+    // sessionModel / configuredModel：没设会话临时模型 → null，def 未配置模型 → null——
+    // 2026-12-15 成员级模型配置 §8 新增，键恒在）
     expect(info[0]).toEqual({
       instanceId: 'inst-member',
       agentName: 'Beta',
@@ -310,6 +312,8 @@ describe('session-ops', () => {
       isLeader: false,
       vision: false,
       unavailableReason: null,
+      sessionModel: null,
+      configuredModel: null,
     });
     expect(info[1]).toEqual({
       instanceId: 'inst-leader',
@@ -319,6 +323,8 @@ describe('session-ops', () => {
       isLeader: true,
       vision: false,
       unavailableReason: null,
+      sessionModel: null,
+      configuredModel: null,
     });
 
     // 快照独立性锁：默认 agent 指向 inst-member，但其 isLeader 仍按快照 = false；
@@ -334,7 +340,7 @@ describe('session-ops', () => {
     expect(getSessionMembersInfo(row.id)).toEqual([]);
   });
 
-  it('getSessionMembersInfo vision：按成员 def 的 (provider, model) 同源 resolve（spec §8）', () => {
+  it('getSessionMembersInfo vision：按实际使用的模型同源 resolve（没设成员配置 / 会话临时时即 def 的 provider, model；spec §8）', () => {
     const db = getDb();
     seedWorkspace(db, 'ws1');
     // def-v：预设 vision=true 模型（行缺省 → 预设命中）；def-off：同行显式 0 覆盖；

@@ -21,6 +21,7 @@ import {
   rowToMember,
   getAgentDefinition,
   listAgentDefinitions,
+  MEMBER_ROW_SELECT,
   type WorkspaceMemberRow,
 } from './agent-queries';
 
@@ -272,7 +273,7 @@ export async function addMember(
 
   const row = db
     .prepare(
-      `SELECT wam.*, d.name, d.icon_emoji FROM workspace_agent_members wam
+      `SELECT ${MEMBER_ROW_SELECT} FROM workspace_agent_members wam
        JOIN agent_definitions d ON d.id = wam.agent_definition_id
        WHERE wam.instance_id = ?`,
     )
