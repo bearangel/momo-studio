@@ -171,13 +171,13 @@
 
 ## 6. 视觉规范遵守
 
-全部用语义 token（`bg-surface-*` / `text-*` / `border-*` / 状态色经 `lib/task-status.ts`），零标准 Tailwind 色阶、零 inline 硬编码色、图标 lucide-react 16px / stroke 1.75（关闭 X、Bot / Users / MessagesSquare / Calendar / Clock 等现状图标沿用）；`truncate` + `shrink-0` 纪律沿现状（指派行方案 C 不动）。**〔2026-12-15 实施期修订，见附录 C20〕** 图标尺寸表述改准：抽屉里的现状图标沿用、**尺寸随现状**（关闭 X 14px、基本信息行图标 11px、Shield / Eye 12px），stroke 全部 1.75——这些尺寸在 main 上就是如此，本分支只挪位置；只有**新增图标**才 16px（弹窗关闭 X 16px，弹窗内其余 lucide 图标 14px）。
+全部用语义 token（`bg-surface-*` / `text-*` / `border-*` / 状态色经 `lib/task-status.ts`），零标准 Tailwind 色阶、零 inline 硬编码色、图标 lucide-react 16px / stroke 1.75（关闭 X、Bot / Users / MessagesSquare / Calendar / Clock 等现状图标沿用）；`truncate` + `shrink-0` 纪律沿现状（指派行方案 C 不动）。**〔2026-12-15 实施期修订，见附录 C20〕** 图标尺寸表述改准：抽屉里的现状图标沿用、**尺寸随现状**（关闭 X 14px、基本信息行图标 11px、Shield / Eye 12px），stroke 全部 1.75——这些尺寸在 main 上就是如此，本分支只挪位置；本分支未新增图标、也未改任何图标尺寸（弹窗关闭 X 本就 16px、弹窗内其余 lucide 图标本就 14px；抽屉现状 14 / 12 / 11px）。
 
 ## 7. 预览定值对照合同（落码 + 事后验收的核对清单）
 
 预览获批页的全部定值（实现漏一项 = bug，不是风格差异）：
 
-**弹窗**：width 840 / 内容区高 600 / 栅格 `minmax(0,1fr)×2 gap-5` / 左栏滚动右栏整高 / 描述 label 后缀文案 / 右栏底部提示行 / 批量右栏任务书整高。
+**弹窗**：width 840 / 内容区高 600〔见附录 C1 / C2〕/ 栅格 `minmax(0,1fr)×2 gap-5` / 左栏滚动右栏整高 / 描述 label 后缀文案 / 右栏底部提示行 / 批量右栏任务书整高。
 
 **抽屉**：默认 640 / min 480 / max 1200 / 视口 80% / 阈值 900 / 手柄（12px 命中区、pill 4×40、hover 60 + accent）/ 头部两行（#id+徽标行、标题 14px/600）/ 描述卡（surface-2 + border-subtle + rounded-md + p-3；单列 max-h 220 内滚、双列整高）/ 分区标题 12px/600 / meta 网格 gap-x-4 gap-y-2 / 双栏栅格 `minmax(0,1.2fr) minmax(0,1fr) gap-5` / 操作栏分组（左组 flex-1，取消任务 danger-outline 右侧分离）。
 
@@ -214,7 +214,7 @@
 6. **小窗口里双栏不可达**（2026-12-15 新增，见附录 C19）：双栏要求视口 80% 上限 ≥ 900，即视口宽 ≥ 1125px；应用窗口 `minWidth: 960`（上限 768 < 900）——视口宽 < 1125 时拖到头也是单列，不会出现双栏。另一条环境事实：`window.ts` 在没有持久化窗口状态时 `maximize()`，首启是最大化（实测 1470×859）而不是默认尺寸 1280×800（1280×800 只是窗口的正常尺寸）。
 7. **矮窗口下弹窗内容区不足 600**（2026-12-15 新增，见附录 C1 / C2）：视口内容区高 < 763px（编辑弹窗 < 750px）时壳按 `flex-initial` 收缩（1280×720：新建 556.5 / 编辑 570.5；真机 1100×700：537 / 551），footer 始终可见、左栏仍可滚。
 8. **Tab 序随 DOM**（2026-12-15 新增，见附录 C8）：描述框 / 批量任务书在右栏，Tab 序排在左栏各字段之后（改前描述是第 2 站）；批量模式 `autoFocus` 保留在任务书上，去「执行位置」要 Shift+Tab 或鼠标。
-9. **真机验收记录的两条 P3，本分支未处理**（2026-12-15 新增，见附录 C21）：描述卡没有 `break-words`——无空格的长路径 / URL 会在卡内出横向滚动条（既有行为延续到新描述卡，一行类名可修，待分诊）；`ui/Dialog` 无焦点圈——从弹窗最后一个按钮再按 Tab，焦点走到弹窗后面的页面（既有、范围外）。
+9. **真机验收记录的两条 P3，本分支未处理**（2026-12-15 新增，见附录 C21）：描述卡没有 `break-words`——无空格的长路径 / URL 会在卡内出横向滚动条（既有行为延续到新描述卡，一行类名可修，待分诊）；`ui/Dialog` 无焦点圈——从弹窗最后一个按钮再按 Tab，焦点走到弹窗后面的页面（既有、范围外）。**〔2026-12-16 终审修复波〕** 前半条已修：描述卡两串类名各加 `break-words`（头部标题行 / 三个警示块 / run 时间线打回理由块同批一并加），无空格的长路径 / URL 在块内折行、不再出横向滚动条；后半条（`ui/Dialog` 无焦点圈）维持不处理。
 
 ## 附录 A：负责人裁定记录
 
@@ -239,7 +239,7 @@
 **弹窗（§4）**
 
 - **C1（§4.1，弹窗壳用 `flex-initial` 而非 `flex-none`）** 原稿只说「定高 600px（`bodyClassName="flex flex-col overflow-hidden min-h-0"`）」，没定怎么覆盖 Dialog 默认的 `flex-1`。落地：新建与编辑两个弹窗的壳同为 `flex-initial h-[600px] overflow-hidden min-h-0 flex flex-col`——放得下时定高 600，放不下时收缩，footer 始终可见。依据：真 Chromium 三变体对照——留着 Dialog 默认 `flex-1` 时 `h-full` 无处解析、栅格涨到内容高、左栏不滚；换 `flex-none` 则视口内容区高 ≤ 762px 时 footer 被顶出视口（1280×720 即发生；编辑弹窗 header 矮 14px，阈值 750），1366×768 屏的最大化窗口与应用最小窗口 960×600 都在这一侧——改前 Dialog body 可滚、footer 常驻，`flex-none` 会让 F4 契约回归。代价：矮窗口下内容区不足 600（新增已知限制，见 §10 第 7 条）。回归锁：两弹窗「Dialog width=840 … 壳类」用例锁 `flex-initial` 在、`flex-1` 不在。
-- **C2（§4.1 定值勘误与类名补全）** 原稿「弹窗总高 ≈710px」；左栏 `overflow-y-auto pr-1 [scrollbar-gutter:stable]`、右栏 `flex flex-col min-h-0`。落地：总高实测 731.5（新建：header 62 + 壳 600 + footer 67.5）/ 717.5–718（编辑：header 48），定高 600 只在视口内容区高 ≥ 763（编辑 ≥ 750）时成立；1280×800 下两栏各 389、gap 20、描述框 389×544。类名补全：左栏 `flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]`（`min-h-0` 按预览与 `AgentFormDialog` 先例，当前结构里不承重）、右栏 `flex min-h-0 flex-col gap-1`（`gap-1` 给出 label→框 4px，见 C3）、栅格 `grid h-full …`（`h-full` 承重：丢掉它栅格回落内容高、左栏不滚）。依据：Task 5 / Task 7 的真 Chromium 测量与真机验收 T1 / T26。
+- **C2（§4.1 定值勘误与类名补全）** 原稿「弹窗总高 ≈710px」；左栏 `overflow-y-auto pr-1 [scrollbar-gutter:stable]`、右栏 `flex flex-col min-h-0`。落地：总高实测 731.5（新建：header 62 + 壳 600 + footer 67.5 + 上下边框各 1px）/ 717.5–718（编辑：header 48），定高 600 只在视口内容区高 ≥ 763.5（编辑 ≥ 750）时成立；1280×800 下两栏各 389、gap 20、描述框 389×544。类名补全：左栏 `flex min-h-0 flex-col gap-3 overflow-y-auto pr-1 [scrollbar-gutter:stable]`（`min-h-0` 按预览与 `AgentFormDialog` 先例，当前结构里不承重）、右栏 `flex min-h-0 flex-col gap-1`（`gap-1` 给出 label→框 4px，见 C3）、栅格 `grid h-full …`（`h-full` 承重：丢掉它栅格回落内容高、左栏不滚）。依据：Task 5 / Task 7 的真 Chromium 测量与真机验收 T1 / T26。**〔2026-12-16 勘误〕** 分解原漏计上下边框各 1px（62 + 600 + 67.5 = 729.5，与 731.5 差 2px），补上后阈值由 763 改 763.5——731.5 加 `max-h-[calc(100vh-2rem)]` 的上下留白 32；阈值探针里 `C@1280x763` 壳高 599.5、`C@1280x764` 壳高 600（Task 5 的 `measure.json`）。
 - **C3（右栏 label→框间距 8px → 4px，§4.1 / §4.3 / §4.5）** 原稿没有给这个间距定值；旧实现的 textarea 带 `mt-1`，叠在容器 `gap-1` 上共 8px。落地：新建单任务描述框、批量任务书、编辑弹窗描述框三处都去掉 `mt-1`，间距 4px（与 `Input` / `Select` 原子件的 label→控件 4px、获批预览 `.field` 的 `gap: 4px` 一致）；单任务 ↔ 批量切换时右栏框顶边不跳。依据：按预览定值落码；批量一侧先按「没有定值保持现状」留 8px，控制者裁定对齐后由 `4480f5dc` 改准；真机验收 T8（两形态都是 4px、框顶边同为 y = 150.8）。
 - **C4（§4.3「全宽整高 600px」勘误）** 原稿写回落形态「批量任务书全宽整高 600px」。落地：600 是壳高；任务书框 = 壳内容高 592 − label 20 − 间距 4 = **568**（对齐 4px 之前是 564），回落形态 478×568、双栏 389×568。依据：Task 6 真 Chromium 测量与真机验收 T4（双栏 textarea 389×568 直抵表单底边）。连带裁定：批量分支在 Task 5（壳改定高）与 Task 6（批量双栏化）之间的中间提交里会裁内容（批量最高形态 1280×800 下底部裁 10.8px）——不出分支、Task 6 立即接上，并要求批量两形态（840 双栏 / 520 单列回落）都能滚到全部内容（真 Chromium 12 场景 × 4 视口 0 翻红）；中间态不发布，代价为零。
 - **C5（批量 textarea 加 `resize-none`，§4.3）** 原稿只让 `min-h-[104px]` 退役。落地：textarea 类含 `resize-none`（与单任务右栏描述框同款）。依据：框吃满整高后 Preflight 给的纵向拉伸手柄成了拉不动的死控件（探针实测：inline height 设 1000px，框高不变）。
@@ -263,7 +263,7 @@
 
 **视觉、验收与收尾（§6 / §9 / §10）**
 
-- **C20（§6 图标尺寸表述修正——真机验收唯一 fail 的口径）** 原稿「图标 lucide-react 16px / stroke 1.75（关闭 X、Bot / Users / MessagesSquare / Calendar / Clock 等现状图标沿用）」，验收清单同句。落地：**抽屉里的现状图标沿用、尺寸随现状**——关闭 X 14、基本信息行 Bot / Users / MessagesSquare / Calendar / Clock 11、未决请求 Shield 与路由行 Eye 12px，stroke 全部 1.75；这些尺寸在 main 上就是如此，本分支只把它们随分区重排挪了位置。只有**新增图标**才 16px（弹窗关闭 X 16×16；弹窗内其余 lucide 图标 14×14）。依据：判据字面与现状自相矛盾，属「spec 不合理」，不改代码；真机验收 T31 记 fail（P3）。
-- **C21（真机验收记录的两条 P3，本分支均未处理）** ① 描述卡没有 `overflow-wrap` / `break-words`：描述里出现无空格的长路径或长 URL 时卡内出**横向**滚动条（文字不溢出卡外；亮暗、单列双栏一样）——既有行为延续到新描述卡，预览的 `.desc-card` 同样没加，Task 2 评审 minor、真机坐实（验收缺陷 D1）；一行类名可修，交终审分诊（§10 第 9 条）。② `ui/Dialog` 无焦点圈：从弹窗最后一个按钮再按 Tab，焦点走到弹窗后面的页面——既有、范围外（`Dialog.tsx` 本分支只改注释），不处理（验收缺陷 D3）。
+- **C20（§6 图标尺寸表述修正——真机验收唯一 fail 的口径）** 原稿「图标 lucide-react 16px / stroke 1.75（关闭 X、Bot / Users / MessagesSquare / Calendar / Clock 等现状图标沿用）」，验收清单同句。落地：**抽屉里的现状图标沿用、尺寸随现状**——关闭 X 14、基本信息行 Bot / Users / MessagesSquare / Calendar / Clock 11、未决请求 Shield 与路由行 Eye 12px，stroke 全部 1.75；这些尺寸在 main 上就是如此，本分支只把它们随分区重排挪了位置。本分支未新增图标、未改任何图标尺寸：弹窗关闭 X 本就 16×16、弹窗内其余 lucide 图标本就 14×14，抽屉现状 14 / 12 / 11px。依据：判据字面与现状自相矛盾，属「spec 不合理」，不改代码；真机验收 T31 记 fail（P3）。
+- **C21（真机验收记录的两条 P3，本分支均未处理）** ① 描述卡没有 `overflow-wrap` / `break-words`：描述里出现无空格的长路径或长 URL 时卡内出**横向**滚动条（文字不溢出卡外；亮暗、单列双栏一样）——既有行为延续到新描述卡，预览的 `.desc-card` 同样没加，Task 2 评审 minor、真机坐实（验收缺陷 D1）；一行类名可修，交终审分诊（§10 第 9 条）。**〔2026-12-16 终审修复波已修〕** 描述卡两串类名各加 `break-words`（`overflow-wrap: break-word`），头部标题行、三个警示块（draft 未指派提示 / errorMessage / actionError）、run 时间线打回理由块一并加上。真 Chromium 复量（Chrome 159，视口 1280×800，修复前 / 修复后两份真实渲染产物对照，明暗同值）：描述卡放 302 字符的无空格 URL，卡 `scrollWidth / clientWidth` 单列 823 / 605 → 605 / 605、双栏 823 / 428 → 428 / 428；警示块放 154 字符的无断行机会路径，单列滚动区 933 / 639 → 639 / 639、双栏左列 917 / 517 → 517 / 517。带连字符 / 空格的路径本就能在连字符后折行，修前修后一样（对照场景实测）。数字与复跑脚本见 `.superpowers/sdd/2026-12-15-task-board-ui/final-fix-report.md`（gitignored）。② `ui/Dialog` 无焦点圈：从弹窗最后一个按钮再按 Tab，焦点走到弹窗后面的页面——既有、范围外（`Dialog.tsx` 本分支只改注释），不处理（验收缺陷 D3）。
 - **C22（真机验收未覆盖项）** 隔离实例没有模型、没有智能体，三项不可达、判 n-a，只有单测与真 Chromium 测量兜底：会话内入口（`InlineTaskSuggestion`）的 preset 预填（T6）、该入口切批量的 520 回落（T7）、批量最高形态〔外派 + 组内调度 + 团队协作 + 超并发提示行〕不裁内容（T5）——**待负责人带模型的实例复验**。remote 路由 / peer 草稿形态同样不可达（未镜像工作组、未接 hub）。**Windows 实机未验**（本次仅 macOS；Windows 经典滚动条下左栏 `scrollbar-gutter: stable` 常驻槽对循环规则行宽的影响未量）。另：run 时间线 / 未决请求 / 验收操作 / `assigned` / 变更查看几节的布局结论是停应用后向隔离库写夹具走查的，不代表真实运行时产物；F6 用 DOM `.click()` 触发、B8「回大屏恢复」的存储值用 `localStorage.setItem` 预置——验收报告均已标注。
 - **C23（`.omo` 整体 gitignored；台账 R-P2）** 原稿把消费面矩阵与验收报告当作分支产物引用。落地：仓库 `.gitignore:12` 忽略 `.omo`——矩阵（含 W5 回填）、预览页、验收报告都只落本地文件，不随分支进库；文档收尾提交只含 `AGENTS.md`、本稿与实施计划。依据：与仓库既有惯例一致（AGENTS.md 明言 qa-reports / previews gitignored）。代价：矩阵不随分支进库（本就是仓库现状）。

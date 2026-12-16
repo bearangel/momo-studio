@@ -781,6 +781,8 @@ export function TaskDetailPanel({
   );
 
   return (
+    // 根容器的 overflow-y-auto 是有意的第二层：面板的滚动本该只发生在下方体区（单列滚动区 / 双栏左列），
+    // 这里留作极矮视口下体区被压到 0 高时的安全网——两层滚动容器并存，不要删根容器这一层
     <div className="flex-1 min-w-0 flex flex-col overflow-y-auto">
       {/* 头部两行（spec §5.4）：行 1 = #id + 状态徽标 + 派生徽标（待收尾 / 已归档只读）+ 等待调度放行
           提示 + 关闭 X（右）；行 2 = 标题 14px/600；out 行再接路由行（行 3，仅 out 且有段时） */}
