@@ -208,6 +208,41 @@ function setSessionOverride(
   ).run(sessionId, instanceId, model.providerId, model.modelName, model.thinkingJson ?? null);
 }
 
+/**
+ * 成员密钥覆盖的绑定态（spec §5.4）：一把覆盖密钥 + 成员行两列记归属（迁移 097 的
+ * api_key_override / api_key_override_provider_id）。设置 = 两样一起写，清除 = 两样一起清。
+ * 写入路径（updateAssignmentApiKey 绑定供应商）是后续任务，这里按规则的终态直接造。
+ */
+function setApiKeyOverride(instanceId: string, providerId: string | null): void {
+  if (providerId === null) secrets.delete(`agent.${instanceId}.api_key_override`);
+  else secrets.set(`agent.${instanceId}.api_key_override`, 'override-key');
+  getDb()
+    .prepare(
+      `UPDATE workspace_agent_members
+          SET api_key_override = ?, api_key_override_provider_id = ?
+        WHERE instance_id = ?`,
+    )
+    .run(providerId === null ? 0 : 1, providerId, instanceId);
+}
+
+/** 成员行的密钥覆盖两列（断言夹具确实处在绑定态 / 已清除，不让夹具悄悄漂移） */
+function apiKeyOverrideRow(instanceId: string): {
+  api_key_override: number;
+  api_key_override_provider_id: string | null;
+} {
+  const row = getDb()
+    .prepare(
+      `SELECT api_key_override, api_key_override_provider_id
+         FROM workspace_agent_members WHERE instance_id = ?`,
+    )
+    .get(instanceId);
+  if (!row) throw new Error(`成员行不存在: ${instanceId}`);
+  return row as {
+    api_key_override: number;
+    api_key_override_provider_id: string | null;
+  };
+}
+
 /** 基线夹具：工作空间 + 两个供应商（各有密钥）+ 定义 def-1（prov-a / m-def）+ 成员 m-1 + 会话 s-1 / s-2 */
 function seedBase(): void {
   const db = getDb();
@@ -604,17 +639,31 @@ describe('buildTurnModelOverride', () => {
     setSessionOverride(db, 's-1', 'm-1', { providerId: 'prov-a', modelName: 'm-session' });
     const resolved = mustResolve('s-1', 'm-1');
 
-    // 供应商自己的密钥
+    // 成员没有覆盖密钥 → 供应商自己的密钥
+    expect(apiKeyOverrideRow('m-1')).toEqual({
+      api_key_override: 0,
+      api_key_override_provider_id: null,
+    });
     const byProvider = await buildTurnModelOverride(resolved, 'm-1');
     expect(byProvider.llmApiKey).toBe('key-a');
 
-    // 成员覆盖密钥优先
-    secrets.set('agent.m-1.api_key_override', 'override-key');
+    // 成员覆盖密钥优先。绑定态（spec §5.4）= 密钥环里的覆盖密钥 + 成员行两列记归属
+    // （迁移 097 的 api_key_override / api_key_override_provider_id）——夹具按规则的终态造，
+    // 读取面落地绑定规则后不用再改
+    setApiKeyOverride('m-1', 'prov-a');
+    expect(apiKeyOverrideRow('m-1')).toEqual({
+      api_key_override: 1,
+      api_key_override_provider_id: 'prov-a',
+    });
     const byOverride = await buildTurnModelOverride(resolved, 'm-1');
     expect(byOverride.llmApiKey).toBe('override-key');
 
-    // 都没有 → 抛错（不静默发空密钥）
-    secrets.delete('agent.m-1.api_key_override');
+    // 都没有 → 抛错（不静默发空密钥）：覆盖密钥清除（两列一并清空）、供应商密钥也没有
+    setApiKeyOverride('m-1', null);
+    expect(apiKeyOverrideRow('m-1')).toEqual({
+      api_key_override: 0,
+      api_key_override_provider_id: null,
+    });
     secrets.delete('provider.prov-a.api_key');
     await expect(buildTurnModelOverride(resolved, 'm-1')).rejects.toThrow(/API key 丢失/);
   });
