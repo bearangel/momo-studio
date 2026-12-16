@@ -7,7 +7,8 @@
 //     （成员级配置，NULL = 跟随定义）+ api_key_override_provider_id（覆盖密钥所属供应商）；
 //     存量成员四列读出 NULL
 //   - 存量回填只做一件事：有覆盖密钥（api_key_override = 1）的成员绑定到其定义当前的
-//     供应商；定义没有模型、或成员没有覆盖密钥的保持 NULL；成员的三列配置不因此被填
+//     供应商；定义没有模型、或成员没有覆盖密钥的保持 NULL；成员的三列配置不因此被填；
+//     子查询按表限定取列——agent_definitions 日后多出同名列也不改义
 //   - session_model_overrides 新表（一行 = 「这个会话里，这个成员用这个模型」）：
 //     主键 (session_id, instance_id)、两个外键 ON DELETE CASCADE（删成员 / 删会话都清行）
 // 夹具：内存库 applyUpTo 96（096 终态结构）后用裸 SQL 种存量形态行，再手动执行 097
@@ -198,6 +199,26 @@ describe('migration 097 —— 成员模型配置列、密钥归属列与会话�
       db.exec(migration97Sql());
 
       expect(readMember(db, 'm-nokey').api_key_override_provider_id).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('回填按表限定取列：agent_definitions 将来多出同名列 agent_definition_id 也不改义', () => {
+    const db = openDbAt096();
+    try {
+      seedDefinition(db, 'def-a', 'prov-a');
+      seedDefinition(db, 'def-other', 'prov-b');
+      seedMember(db, 'm-a', 'def-a', true);
+      // 模拟日后某条迁移给 agent_definitions 也加了一列 agent_definition_id（值指向另一个定义）：
+      // 回填子查询若不带表限定，agent_definition_id 会被解析成内层表的这一列
+      db.prepare(`ALTER TABLE agent_definitions ADD COLUMN agent_definition_id TEXT`).run();
+      db.prepare(`UPDATE agent_definitions SET agent_definition_id = 'def-other'`).run();
+
+      db.exec(migration97Sql());
+
+      // 仍按成员行的 agent_definition_id 找定义：绑定到 def-a 的供应商，不是 def-other 的
+      expect(readMember(db, 'm-a').api_key_override_provider_id).toBe('prov-a');
     } finally {
       db.close();
     }
