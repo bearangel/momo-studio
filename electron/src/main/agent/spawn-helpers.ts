@@ -53,7 +53,7 @@ import { resolveAgentModelRef } from './agent-model-ref';
 // 同一模块的 agentUnavailableReason 给派发快照做名单排除（§3.3(c)）：可用性判定只此一个入口
 import { agentUnavailableReason, assertAgentDefAvailable } from './definition-availability';
 import { getSecret } from '../storage/keychain';
-import { getDb } from '../storage/db';
+import { getDb, tableExists } from '../storage/db';
 import { logger } from '../logger';
 import { getMcpConfig } from '../mcp/host-manager';
 import {
@@ -186,17 +186,50 @@ export function buildDispatchSnapshot(
 }
 
 /**
- * 解析 assignment 启动用的 API key：
- * 1. 优先读 keychain 'agent.<instanceId>.api_key_override'
- * 2. fallback 到 'provider.<providerId>.api_key'
+ * 成员的覆盖密钥绑定在哪个供应商上（spec 2026-12-15-member-session-model-override §5.4）。
+ * 读成员行两列：标志位 0（没有覆盖密钥）时归属恒 null——残留的归属列不冒充「有覆盖密钥」。
+ * 成员表不存在（没跑迁移的库）/ 成员行不存在 → null（没有绑定可言）。判定口径同 tableExists：
+ * 只有 sqlite_master 明确说没有这张表才静默，真实读库故障照常向上抛。
+ */
+function apiKeyOverrideBinding(instanceId: string): { hasOverride: boolean; providerId: string | null } {
+  if (!tableExists('workspace_agent_members')) return { hasOverride: false, providerId: null };
+  const row = getDb()
+    .prepare(
+      `SELECT api_key_override, api_key_override_provider_id
+         FROM workspace_agent_members WHERE instance_id = ?`,
+    )
+    .get(instanceId) as
+    | { api_key_override: number; api_key_override_provider_id: string | null }
+    | undefined;
+  if (!row || row.api_key_override !== 1) return { hasOverride: false, providerId: null };
+  return { hasOverride: true, providerId: row.api_key_override_provider_id };
+}
+
+/**
+ * 解析 assignment 启动用的 API key（调用方传的 providerId 一律是**实际使用的供应商**，
+ * 经 member-model 解析链得出）：
+ * 1. 成员的覆盖密钥（keychain 'agent.<instanceId>.api_key_override'）——绑定「成员 + 供应商」
+ *    （spec 2026-12-15-member-session-model-override §5.4）：仅当成员行的归属 === providerId 才用。
+ *    成员配置 / 会话临时模型换到别的供应商时，为原供应商录的密钥不会发给新供应商的端点。
+ * 2. 否则 fallback 到 'provider.<providerId>.api_key'
  * 3. 都没有则抛错（提示用户检查供应商设置）
+ * 存量未回填的行（标志 1、归属 NULL：定义没有模型、迁移回填不到）按不生效处理并留一行日志。
  */
 export async function resolveApiKey(
   instanceId: string,
   providerId: string,
 ): Promise<string> {
-  const override = await getSecret(`agent.${instanceId}.api_key_override`);
-  if (override) return override;
+  const binding = apiKeyOverrideBinding(instanceId);
+  if (binding.hasOverride && binding.providerId === null) {
+    logger.warn('成员的覆盖密钥未绑定供应商，不生效（存量行的定义没有模型、迁移未回填）', {
+      instanceId,
+      providerId,
+    });
+  }
+  if (binding.hasOverride && binding.providerId === providerId) {
+    const override = await getSecret(`agent.${instanceId}.api_key_override`);
+    if (override) return override;
+  }
   const providerKey = await getSecret(`provider.${providerId}.api_key`);
   if (!providerKey) {
     throw new Error(`供应商 API key 丢失，请检查设置 → 供应商（providerId=${providerId}）`);

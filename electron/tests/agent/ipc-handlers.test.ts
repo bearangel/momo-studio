@@ -353,15 +353,15 @@ describe('agent 成员读写平移通道', () => {
     expect(res).toEqual([{ instanceId: 'inst-1' }]);
   });
 
-  it('agent:setMemberApiKeyOverride 委托 updateAssignmentApiKey(instanceId, apiKey)', async () => {
-    const res = await ipcHandlers.get('agent:setMemberApiKeyOverride')!({} as never, 'inst-1', 'sk-new');
-    expect(crudMocks.updateAssignmentApiKey).toHaveBeenCalledWith('inst-1', 'sk-new');
+  it('agent:setMemberApiKeyOverride 委托 updateAssignmentApiKey(instanceId, apiKey, providerId)', async () => {
+    const res = await ipcHandlers.get('agent:setMemberApiKeyOverride')!({} as never, 'inst-1', 'sk-new', 'prov-1');
+    expect(crudMocks.updateAssignmentApiKey).toHaveBeenCalledWith('inst-1', 'sk-new', 'prov-1');
     expect(res).toEqual({ ok: true });
   });
 
-  it('agent:setMemberApiKeyOverride(null) 清除语义透传', async () => {
-    await ipcHandlers.get('agent:setMemberApiKeyOverride')!({} as never, 'inst-1', null);
-    expect(crudMocks.updateAssignmentApiKey).toHaveBeenCalledWith('inst-1', null);
+  it('agent:setMemberApiKeyOverride(null) 清除语义透传：providerId 恒传 null（渲染层带了值也不透传）', async () => {
+    await ipcHandlers.get('agent:setMemberApiKeyOverride')!({} as never, 'inst-1', null, 'prov-1');
+    expect(crudMocks.updateAssignmentApiKey).toHaveBeenCalledWith('inst-1', null, null);
   });
 
   it('agent:getMemberDeltas 委托 getAssignmentDeltas(instanceId)', async () => {

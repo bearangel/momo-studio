@@ -184,7 +184,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   updateMemberApiKey: async (instanceId, apiKey) => {
     set({ error: null });
     try {
-      await ipc.agent.setMemberApiKeyOverride(instanceId, apiKey);
+      // 覆盖密钥绑定「成员 + 供应商」（2026-12-15 成员级模型配置，spec §5.4）：传该成员当前生效模型的
+      // 供应商（定义与成员都没有模型 → null，主进程拒绝设置；清除不受影响）
+      const providerId =
+        get().members.find((m) => m.instanceId === instanceId)?.effectiveModel?.providerId ?? null;
+      await ipc.agent.setMemberApiKeyOverride(instanceId, apiKey, providerId);
       const wsId = get().members.find((m) => m.instanceId === instanceId)?.workspaceId;
       if (wsId) await get().loadMembers(wsId);
     } catch (err) {

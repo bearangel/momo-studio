@@ -72,23 +72,18 @@ describe('updateAssignmentApiKey — override 标志 + keychain', () => {
     saveAgentDefinition(makeDef('def-1'));
   });
 
-  it('非空 apiKey 写 keychain + 置 has_api_key_override=1', async () => {
+  it('非空 apiKey 写 keychain + 置 has_api_key_override=1（归属 = 传入的供应商）', async () => {
     const a = await addMember(wsId, 'def-1', '@a:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
     expect(memStore.get(`agent.${a.instanceId}.api_key_override`)).toBe('sk-xxx');
-    // hasApiKeyOverride 只对绑定的供应商为真（spec 2026-12-15-member-session-model-override §5.4）：
-    // 写入路径记归属由「密钥覆盖绑定供应商」任务落地，这里按规则的终态补上归属（夹具绑定态）
-    getDb()
-      .prepare('UPDATE workspace_agent_members SET api_key_override_provider_id = ? WHERE instance_id = ?')
-      .run('prov-1', a.instanceId);
     const updated = listMembers(wsId).find((x) => x.instanceId === a.instanceId);
     expect(updated?.hasApiKeyOverride).toBe(true);
   });
 
   it('apiKey=null 清除 override（keychain + DB 标志）', async () => {
     const a = await addMember(wsId, 'def-1', '@a:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
-    await updateAssignmentApiKey(a.instanceId, null);
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
+    await updateAssignmentApiKey(a.instanceId, null, null);
     expect(memStore.has(`agent.${a.instanceId}.api_key_override`)).toBe(false);
     const updated = listMembers(wsId).find((x) => x.instanceId === a.instanceId);
     expect(updated?.hasApiKeyOverride).toBe(false);
@@ -126,7 +121,7 @@ describe('deleteDefinition — 级联清理', () => {
   it('清 has_api_key_override 的成员时同时清 keychain', async () => {
     saveAgentDefinition(makeDef('c-1'));
     const a = await addMember(wsId, 'c-1', '@b:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
     expect(memStore.has(`agent.${a.instanceId}.api_key_override`)).toBe(true);
 
     await deleteDefinition('c-1');

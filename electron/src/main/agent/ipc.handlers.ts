@@ -384,11 +384,14 @@ export function registerAgentHandlers(): void {
     return isAgentRunning(instanceId);
   });
 
-  // 设置/清除成员的 API key override（原 agent:updateAssignmentApiKey 平移更名）
+  // 设置/清除成员的 API key override（原 agent:updateAssignmentApiKey 平移更名）。
+  // providerId = 这把密钥属于哪个供应商（覆盖密钥绑定「成员 + 供应商」，spec
+  // 2026-12-15-member-session-model-override §5.4）：设置时必填（缺了由 updateAssignmentApiKey
+  // 拒绝，密钥环零写入），清除时忽略、传 null
   ipcMain.handle(
     'agent:setMemberApiKeyOverride',
-    async (_evt, instanceId: string, apiKey: string | null) => {
-      await crudUpdateAssignmentApiKey(instanceId, apiKey);
+    async (_evt, instanceId: string, apiKey: string | null, providerId: string | null) => {
+      await crudUpdateAssignmentApiKey(instanceId, apiKey, apiKey === null ? null : providerId);
       // 写成功才重配置（key 已落 keychain + DB 标志）；该成员池内重配置后台进行，
       // 不阻塞 IPC（team:addCapability 同款 fire-and-forget；触发源补全——override
       // key 此前只靠冷启动生效）。逐作用域失败已在 runtime-registry 留痕，这里补

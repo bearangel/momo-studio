@@ -204,8 +204,10 @@ const api: ApiSurface = {
     isRunning: (instanceId) => invoke('agent:isRunning', instanceId),
     updateDefinition: (input) => invoke('agent:updateDefinition', input),
     enablePreset: (input) => invoke('agent:enablePreset', input),
-    setMemberApiKeyOverride: (instanceId: string, apiKey: string | null) =>
-      invoke('agent:setMemberApiKeyOverride', instanceId, apiKey),
+    // providerId = 这把密钥属于哪个供应商（设置时必填；清除时传 null）——三处成对：
+    // 主进程 handler / 本文件 / renderer types.d.ts，顺序 instanceId, apiKey, providerId
+    setMemberApiKeyOverride: (instanceId: string, apiKey: string | null, providerId: string | null) =>
+      invoke('agent:setMemberApiKeyOverride', instanceId, apiKey, providerId),
     deleteDefinition: (defId: string) => invoke('agent:deleteDefinition', defId),
     definitionImpact: (defId: string) => invoke('agent:definitionImpact', defId),
     disablePreset: (defId: string) => invoke('agent:disablePreset', defId),

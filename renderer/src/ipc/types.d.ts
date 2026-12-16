@@ -3174,7 +3174,12 @@ export interface ApiSurface {
     /** 预设 agent 按需启用（spec 2026-09-22）：def 入库 + 模型 + 可选加入/设默认 */
     enablePreset(input: EnablePresetInput): Promise<EnablePresetResult>;
     /** v25：原 updateAssignmentApiKey 平移更名（apiKey=null 清除 override） */
-    setMemberApiKeyOverride(instanceId: string, apiKey: string | null): Promise<{ ok: boolean }>;
+    /**
+     * 设置 / 清除成员的密钥覆盖（2026-12-15 成员级模型配置，spec §5.4：覆盖密钥绑定「成员 + 供应商」）。
+     * providerId = 这把密钥属于哪个供应商：设置时必填——传成员当前生效模型的供应商
+     * （`member.effectiveModel?.providerId ?? null`；成员没有生效模型时主进程拒绝设置）；清除时传 null。
+     */
+    setMemberApiKeyOverride(instanceId: string, apiKey: string | null, providerId: string | null): Promise<{ ok: boolean }>;
     /** v1.3 新增：删除自定义 def（builtin 不可删；级联清理成员） */
     deleteDefinition(defId: string): Promise<{ stoppedInstanceIds: string[] }>;
     /** 2026-10-10 披露式级联：删除/停用前影响面预查（确认框文案数据源，只读） */

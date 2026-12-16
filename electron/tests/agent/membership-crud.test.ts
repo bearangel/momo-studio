@@ -147,24 +147,27 @@ describe('addMember — 加入 workspace', () => {
   });
 
   it('apiKeyOverride：写 keychain agent.<instanceId>.api_key_override + DB 标志=1', async () => {
-    // hasApiKeyOverride 只对绑定的供应商为真（spec 2026-12-15-member-session-model-override §5.4）：
-    // def1 先有供应商，写入路径记归属由「密钥覆盖绑定供应商」任务落地，这里按规则的终态补上归属
+    // 覆盖密钥绑定供应商（spec 2026-12-15-member-session-model-override §5.4）：def1 先有供应商，
+    // addMember 把密钥绑定到成员当时的生效供应商（刚加入 = 定义的供应商）
     getDb()
       .prepare("UPDATE agent_definitions SET model_provider_id = 'prov-1' WHERE id = 'def1'")
       .run();
     const member = await addMember('ws1', 'def1', 'agent-a-x1', 'sk-override-1');
 
+    expect(member.hasApiKeyOverride).toBe(true);
+    expect(member.apiKeyOverrideProviderId).toBe('prov-1');
     // resolveApiKey 消费该 keychain 槽位——锁真实 key 名与值
     expect(fakeKeychain.get(`agent.${member.instanceId}.api_key_override`)).toBe('sk-override-1');
     const row = getDb()
-      .prepare('SELECT api_key_override FROM workspace_agent_members WHERE instance_id = ?')
-      .get(member.instanceId) as { api_key_override: number };
-    expect(row.api_key_override).toBe(1);
-    getDb()
-      .prepare('UPDATE workspace_agent_members SET api_key_override_provider_id = ? WHERE instance_id = ?')
-      .run('prov-1', member.instanceId);
-    const bound = listMembers('ws1').find((x) => x.instanceId === member.instanceId);
-    expect(bound?.hasApiKeyOverride).toBe(true);
+      .prepare(
+        `SELECT api_key_override, api_key_override_provider_id
+           FROM workspace_agent_members WHERE instance_id = ?`,
+      )
+      .get(member.instanceId) as {
+      api_key_override: number;
+      api_key_override_provider_id: string | null;
+    };
+    expect(row).toEqual({ api_key_override: 1, api_key_override_provider_id: 'prov-1' });
 
     // 不传 override 的成员标志为 0
     const plain = await addMember('ws1', 'def2', 'agent-b-x1');

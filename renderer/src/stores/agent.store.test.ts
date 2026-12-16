@@ -230,12 +230,39 @@ describe('agent.store — v25 members（spec §5）', () => {
     expect(useAgentStore.getState().definitions).toHaveLength(0);
   });
 
-  it('updateMemberApiKey(null) 调用 setMemberApiKeyOverride 清除 override 并刷新', async () => {
+  it('updateMemberApiKey(null) 调用 setMemberApiKeyOverride 清除 override 并刷新（providerId 恒 null）', async () => {
     await useAgentStore.getState().loadMembers('ws-1');
 
     await useAgentStore.getState().updateMemberApiKey('inst-1', null);
-    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenCalledWith('inst-1', null);
+    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenCalledWith('inst-1', null, null);
     expect(mockApi.agent.listMembers).toHaveBeenCalledTimes(2);
+  });
+
+  it('updateMemberApiKey(密钥) 带 member.effectiveModel.providerId（覆盖密钥绑定供应商，spec 2026-12-15 §5.4）', async () => {
+    mockApi.agent.listMembers.mockResolvedValue([
+      { ...MOCK_MEMBER, effectiveModel: { providerId: 'prov-1', modelName: 'm-1', thinkingJson: null } },
+    ]);
+    await useAgentStore.getState().loadMembers('ws-1');
+
+    await useAgentStore.getState().updateMemberApiKey('inst-1', 'sk-x');
+    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenCalledWith('inst-1', 'sk-x', 'prov-1');
+  });
+
+  it('updateMemberApiKey(密钥)：成员没有生效模型（或不在清单里）→ providerId 传 null（主进程拒绝设置）', async () => {
+    // 定义与成员都没有模型：effectiveModel 为 null
+    await useAgentStore.getState().loadMembers('ws-1');
+    await useAgentStore.getState().updateMemberApiKey('inst-1', 'sk-x');
+    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenLastCalledWith('inst-1', 'sk-x', null);
+
+    // 旧载荷 / 存量夹具：根本没有 effectiveModel 这个键
+    mockApi.agent.listMembers.mockResolvedValue([{ ...MOCK_MEMBER, effectiveModel: null }]);
+    await useAgentStore.getState().loadMembers('ws-1');
+    await useAgentStore.getState().updateMemberApiKey('inst-1', 'sk-x');
+    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenLastCalledWith('inst-1', 'sk-x', null);
+
+    // 不在清单里的成员
+    await useAgentStore.getState().updateMemberApiKey('inst-nobody', 'sk-x');
+    expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenLastCalledWith('inst-nobody', 'sk-x', null);
   });
 
   it('getMemberDeltas / setMemberDeltas 透传 instanceId', async () => {
