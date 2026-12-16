@@ -12,7 +12,7 @@
 //
 // 覆盖：089 终态库上的真实升级路径（65 → 63）、替换而非并入、非目标行零改动、
 // 重复重放幂等、冻结名单与 ALL_BUILTIN_TOOLS 全集一致（含顺序——顺序即落库顺序）、
-// 末位哨兵（已随 096 移交）、YAML 与冻结名单一致。
+// 末位哨兵（已随 097 移交）、YAML 与冻结名单一致。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -109,9 +109,9 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
     expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).not.toContain('reject_task');
   });
 
-  it('用例 E：090 注册为顺延迁移（末位哨兵随 096 落地移交）', () => {
+  it('用例 E：090 注册为顺延迁移（末位哨兵随 097 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(96); // 末位哨兵随迁移 096（model_providers.stream_idle_timeout_sec）落地移交
+    expect(versions.at(-1)).toBe(97); // 末位哨兵随迁移 097（成员模型配置列与会话临时模型表）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

@@ -69,6 +69,7 @@ import { migration093 } from './093_oauth_client_origin';
 import { migration094 } from './094_team_capabilities';
 import { migration095 } from './095_skill_categories';
 import { migration096 } from './096_model_providers_stream_idle_timeout';
+import { migration097 } from './097_member_session_model_override';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1369,6 +1370,16 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 096_model_providers_stream_idle_timeout.ts（约定同 032-095）。
     version: migration096.version,
     sql: migration096.sql,
+  },
+  {
+    // 成员级模型配置与会话临时模型（spec 2026-12-15-member-session-model-override §4）：
+    // workspace_agent_members + model_provider_id / model_name / thinking_json 三列
+    // （NULL=跟随定义）+ api_key_override_provider_id（覆盖密钥所属供应商；存量有覆盖
+    // 密钥的成员回填到定义当前的供应商）；session_model_overrides 新表（会话临时模型，
+    // 主键 session_id + instance_id，两个外键级联清理）。SQL 住在独立模块
+    // 097_member_session_model_override.ts（约定同 032-096）。
+    version: migration097.version,
+    sql: migration097.sql,
   },
 ];
 
