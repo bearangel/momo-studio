@@ -19,6 +19,8 @@
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定
 //     （成员全部不可用 → 只读），只读原因与只读态同处算出；session:listChanged 除重拉
 //     列表外还重拉当前会话成员与当前工作空间的 agent 成员（成员上的不可用标记随之刷新）
+//   - 会话临时模型（spec 2026-12-15-member-session-model-override §7.2）：setModelOverride 调 IPC 后
+//     用返回的清单更新 members 与列表行；模型提示行（系统行）到达时重拉当前会话成员
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type {
@@ -28,6 +30,7 @@ import type {
   MessageEventRow,
   PendingDispatchState,
   SessionMemberInfo,
+  SessionModelRef,
   SessionSummary,
   Team,
   WorkspaceAgentMember,
@@ -226,6 +229,19 @@ interface SessionState {
    * 成功覆写 sessions 对应行、同步刷新激活会话成员与只读态并记录最近使用；失败写入 error 返回 false。
    */
   updateSessionTarget: (sessionId: string, target: CollabTarget) => Promise<boolean>;
+  /**
+   * 会话临时模型（spec 2026-12-15-member-session-model-override §7.2）：一次调用覆盖单个成员切换、
+   * 「同步到全部」（instanceIds 传其余成员）与恢复默认（model 传 null）。
+   * 成功 → 用 IPC 返回的成员清单更新 members（仅当它仍是激活会话——在途期间切走会话不串）
+   * 与列表行里的成员，只读态与原因按回包同源重算，返回 true；
+   * 失败（任务执行会话 / 只读会话 / 非会话成员 / 供应商不存在等，主进程抛中文错误）→ error 写入原话，返回 false。
+   * 选了与该成员配置相同的模型 = 主进程自动清除它的临时行；下一轮生效，不触发任何重配置。
+   */
+  setModelOverride: (
+    sessionId: string,
+    instanceIds: string[],
+    model: SessionModelRef | null,
+  ) => Promise<boolean>;
   /**
    * 用相同成员新开会话（spec 2026-12-14 §3.4）：
    * 先经 deriveCloneTarget 校验原班底与 leader 可用性（失败写 error 不调 IPC），
@@ -808,6 +824,30 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
+  setModelOverride: async (sessionId, instanceIds, model) => {
+    set({ error: null });
+    try {
+      const members = await ipc.session.setModelOverride(sessionId, instanceIds, model);
+      set((state) => {
+        // 列表行里的成员也换成回包：头部芯片在「详情成员尚未重拉」的窗口里按它显示（切走再切回不闪旧值）
+        const sessions = state.sessions.map((s) => (s.id === sessionId ? { ...s, members } : s));
+        // 在途期间切走了会话：旧会话的成员不写进当前会话
+        if (state.activeSessionId !== sessionId) return { sessions };
+        return {
+          sessions,
+          members,
+          membersError: null,
+          activeSessionReadOnly: sessionMembersReadOnly(members),
+          activeSessionReadOnlyReason: readOnlyVariant(members),
+        };
+      });
+      return true;
+    } catch (err) {
+      set({ error: (err as Error).message });
+      return false;
+    }
+  },
+
   cloneSessionWithSameMembers: async (session, members, teams) => {
     const derived = deriveCloneTarget(session, members, teams);
     if (!derived.ok) {
@@ -909,7 +949,16 @@ function activateNewSession(
  * 返回 unsubscribe 函数。
  */
 export function subscribeSessionChannels(): () => void {
-  const off1 = ipc.session.onMessage((msg) => useSessionStore.getState().receiveMessage(msg));
+  // 模型提示行（spec 2026-12-15 §9.7：切换 / 恢复默认 / 删供应商清会话临时模型时落的系统行，
+  // 主进程 insertModelNotice 恒 sender='system'）到达 → 重拉当前会话成员：头部芯片与会话成员面板
+  // 读的是 members（sessionModel / configuredModel），不重拉会停在切换前的模型上
+  const off1 = ipc.session.onMessage((msg) => {
+    const sessionStore = useSessionStore.getState();
+    sessionStore.receiveMessage(msg);
+    if (msg.sender === 'system' && sessionStore.activeSessionId === msg.sessionId) {
+      void sessionStore.loadMembers(msg.sessionId);
+    }
+  });
   const off2 = ipc.session.onMessageEventBatch((batch) => {
     useSessionStore.getState().onIncomingEventBatch(batch);
     useStreamStore.getState().applyEventBatch(batch);
