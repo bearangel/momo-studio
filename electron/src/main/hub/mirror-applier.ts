@@ -32,8 +32,10 @@ import { promisify } from 'node:util';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import { listWorkspaces, createWorkspace, setDefaultAgent, getWorkspace } from '../workspace/crud';
-import { listMembers, addMember, removeMember, generateAgentUserId, saveAgentDefinition, updateAgentDefinition } from '../agent/crud';
+import { listMembers, addMember, removeMember, generateAgentUserId, saveAgentDefinition } from '../agent/crud';
 import { listAgentDefinitions, getAgentDefinition } from '../agent/agent-queries';
+import { writeMemberModelOverride } from '../agent/member-model-store';
+import type { WorkspaceAgentMember } from '../agent/types';
 import { parseAgentManifest } from '../agent/manifest-parser';
 import { listTeams, createTeam, deleteTeam } from '../agent/team';
 import { createGroupBindingStore } from './group-binding-store';
@@ -148,21 +150,25 @@ function listTarMembers(archivePath: string): string[] {
 }
 
 /**
- * M5.3 F2 四级配平链（spec §6.2，只补空）：def 落地后 !modelProviderId 时按序对齐
- * 目标 provider 面——①同名 provider 且 provider_models 含 modelName → 绑；②同
- * platform 且含 modelName → 绑；③目标 defaultChatModel 存在且 provider 行在 → 绑；
- * ④保持未配置（spawn 人话报错兜底）。同名/同 platform 多候选：isDefault 优先、
- * 次创建序取首。模型名精确匹配（大小写敏感）；不写 provider 表、不增补
- * provider_models 条目；existing.modelProviderId 非空一律不动（D4 自愈① 保持）。
+ * M5.3 F2 四级配平链——**写成员覆盖，任何一级都不写定义**（spec
+ * 2026-12-15-member-session-model-override-design.md §11）。成员落位后，快照带该成员的模型
+ * 绑定时按序对齐目标 provider 面——
+ *   ①同名 provider 且 provider_models 含 modelName → 写成员覆盖；
+ *   ②同 platform 且含 modelName → 写成员覆盖。①②命中**不看目标定义有没有模型**：成员覆盖
+ *     只影响这一个成员，改写它的顾虑不存在（镜像本来就会整体置换该工作空间的成员）；
+ *   ③目标 defaultChatModel 存在且 provider 行在 → **只在目标定义无模型时**写成员覆盖
+ *     （定义已有模型则成员跟随定义、不写——保持「别用目标默认覆盖一个已可用的配置」的原意）；
+ *   ④保持未配置（spawn 人话报错兜底）。
+ * 同名/同 platform 多候选：isDefault 优先、次创建序取首。模型名精确匹配（大小写敏感）；不写
+ * provider 表、不增补 provider_models 条目。
+ * 成员覆盖的 thinkingJson 恒 null：快照绑定段只有 { providerName, platform, modelName }，
+ * 成员级思维配置不跨节点（设计 §11 已知限制）——落成的覆盖跟随模型级，不继承定义的。
  */
 function balanceMemberModelBinding(
-  defId: string,
-  memberName: string,
+  member: WorkspaceAgentMember,
   binding: SnapshotMemberModelBinding | undefined,
 ): void {
   if (binding === undefined) return;
-  const def = getAgentDefinition(defId);
-  if (!def || def.modelProviderId) return; // 只补空：目标已配（或 D4 自愈① 保留值）不动
   const pickBy = (pred: (p: ModelProvider) => boolean): ModelProvider | null => {
     const candidates = listProviders()
       .filter(pred)
@@ -176,9 +182,9 @@ function balanceMemberModelBinding(
   };
   const byName = pickBy((p) => p.name === binding.providerName);
   if (byName) {
-    updateAgentDefinition({ id: defId, modelProviderId: byName.id, modelName: binding.modelName });
+    writeMemberModelOverride(member.instanceId, { providerId: byName.id, modelName: binding.modelName, thinkingJson: null });
     logger.info('镜像成员模型配平：链①同名 provider 命中', {
-      agent: memberName,
+      agent: member.agentName,
       provider: byName.name,
       model: binding.modelName,
     });
@@ -186,26 +192,35 @@ function balanceMemberModelBinding(
   }
   const byPlatform = pickBy((p) => p.platform === binding.platform);
   if (byPlatform) {
-    updateAgentDefinition({ id: defId, modelProviderId: byPlatform.id, modelName: binding.modelName });
+    writeMemberModelOverride(member.instanceId, { providerId: byPlatform.id, modelName: binding.modelName, thinkingJson: null });
     logger.info('镜像成员模型配平：链②同 platform 命中', {
-      agent: memberName,
+      agent: member.agentName,
       provider: byPlatform.name,
       model: binding.modelName,
     });
     return;
   }
+  // 链③：成员刚落位、还没有成员覆盖，effectiveModel 就是定义的模型——有就跟随定义，不用目标默认覆盖
+  if (member.effectiveModel != null) {
+    logger.info('镜像成员模型配平：目标定义已有模型，成员跟随定义（链③不写覆盖）', {
+      agent: member.agentName,
+      providerId: member.effectiveModel.providerId,
+      model: member.effectiveModel.modelName,
+    });
+    return;
+  }
   const dcm = getGlobalSettings().defaultChatModel;
   if (dcm && getProvider(dcm.providerId)) {
-    updateAgentDefinition({ id: defId, modelProviderId: dcm.providerId, modelName: dcm.modelId });
+    writeMemberModelOverride(member.instanceId, { providerId: dcm.providerId, modelName: dcm.modelId, thinkingJson: null });
     logger.info('镜像成员模型配平：链③全局默认模型命中', {
-      agent: memberName,
+      agent: member.agentName,
       providerId: dcm.providerId,
       model: dcm.modelId,
     });
     return;
   }
   logger.info('镜像成员模型配平：四级全 miss，保持未配置（spawn 时人话报错兜底）', {
-    agent: memberName,
+    agent: member.agentName,
     providerName: binding.providerName,
     model: binding.modelName,
   });
@@ -564,8 +579,8 @@ function rebuildAfterPluginEnablement(pluginId: string, workspaceId: string, ena
  *  resolveAgentInstance 无 agentSlug 兜底链的数据前提；段缺省不动目标默认位
  *  （replace 重建成员后旧默认 instanceId 已悬空，resolveAgentInstance 自行
  *  判在册性回 null，死指针惰性）。
- *  memberModelBindings（M5.3 F2 可选段）：member 名 → 模型绑定——def 落地后
- *  只补空四级配平（balanceMemberModelBinding，spec §6.2）。 */
+ *  memberModelBindings（M5.3 F2 可选段）：member 名 → 模型绑定——成员落位后按成员走
+ *  四级配平（balanceMemberModelBinding，spec 2026-12-15 §11：写成员覆盖，不写定义）。 */
 async function applyConfig(
   workspaceId: string,
   manifest: SnapshotManifest,
@@ -602,8 +617,10 @@ async function applyConfig(
       if (existing) {
         def.id = existing.id;
         // D4 自愈①：YAML 不携模型绑定（providerId 是本机 DB 行 id，跨节点无意义）
-        // ——重镜像复用既有定义时保留目标本机已配绑定，防 INSERT OR REPLACE
-        // 把 worker 手设/上轮回写的 modelProviderId 清回 NULL（验收 D4 病灶）
+        // ——重镜像复用既有定义时保留目标本机已配的供应商与模型名，防 upsert 把 worker
+        // 手设/上轮回写的 modelProviderId 清回 NULL（验收 D4 病灶）。这是一条「原样保留」：
+        // 读的是定义自身的模型值，写回同一份；镜像的模型配平不写定义（spec 2026-12-15
+        // §11——写成员覆盖）
         if (existing.modelProviderId) {
           def.modelProviderId = existing.modelProviderId;
           def.modelName = existing.modelName ?? def.modelName;
@@ -623,7 +640,7 @@ async function applyConfig(
         // builtin 预设自愈（2026-11-08）：源侧 source='builtin' 的预设 agent
         // （resources/agents/*.yaml——随 app 分发，目标机必然在位）按 YAML 逐字
         // 重建：确定性 id builtin-<slug> + source='builtin'，与源侧语义一致；
-        // 模型字段留空（绑定交 balanceMemberModelBinding 四级配平链）。
+        // 模型字段留空（绑定交 balanceMemberModelBinding 四级配平链落到成员覆盖）。
         // 修前缺口：重建链只有「本地已装 → catalog」两腿，catalog 仅
         // general-assistant——builtin 预设引用全灭软失败并连锁 team（实测
         // ws2 → yyyy-1 十一条 unresolved）。
@@ -660,16 +677,18 @@ async function applyConfig(
     }
     if (addedDefIds.has(defId)) continue; // 同定义多名（防御）：只入一次成员
     addedDefIds.add(defId);
-    // M5.3 F2：def 落地（新建/复用）后只补空配平（每 def 一次——绑定在 def 级，
-    // 与成员加入成败无关；成员名取该 def 首个对应名）
-    balanceMemberModelBinding(defId, m.name, memberModelBindings.get(m.name));
+    let member: WorkspaceAgentMember;
     try {
-      const member = await addMember(workspaceId, defId, generateAgentUserId(m.slug ?? m.name));
-      instanceByName.set(m.name, member.instanceId);
+      member = await addMember(workspaceId, defId, generateAgentUserId(m.slug ?? m.name));
     } catch (err) {
       logger.warn('镜像成员加入失败', { name: m.name, error: (err as Error).message });
       unresolved.push(`agent:${m.name}`);
+      continue;
     }
+    instanceByName.set(m.name, member.instanceId);
+    // 模型配平在成员落位**之后**、按成员写（写的是该成员的覆盖，需要 instance_id；成员没加上
+    // 就没有可写的对象）。绑定为 undefined（旧快照 / 源成员没有模型）时零触碰。
+    balanceMemberModelBinding(member, memberModelBindings.get(m.name));
   }
 
   // ── teams：按名重建（leader/成员以 agent 定义名对齐——T7 契约）──
@@ -780,11 +799,16 @@ async function applyConfig(
 
   // ── modelBinding：默认模型绑定段（D4）。RM2-10：不覆盖目标本机显式选择——
   //    provider 行已有 defaultModel / 全局 defaultChatModel 有效指向均不写；
-  //    provider 缺席软失败入 unresolved；成员定义绑定缺失**或失效**（引用的
-  //    provider 行已删——ghost 绑定）时回写兜底（D4 自愈②：重镜像修复首镜
-  //    时 provider 缺席遗留的空缺/悬空绑定；有有效绑定不动——显式选择语义
-  //    保持；对齐 agent:addMember 的 defaultChatModel 兜底语义，委派首跑
-  //    spawn 链 buildSpawnOpts 硬校验 def.modelProviderId）──
+  //    provider 缺席软失败入 unresolved；**成员**的绑定缺失**或失效**时把 modelBinding
+  //    的本机 provider 回写到**成员覆盖**（D4 自愈②：重镜像修复首镜时 provider 缺席
+  //    遗留的空缺/悬空绑定；有有效绑定不动——显式选择语义保持；对齐 agent:addMember 的
+  //    defaultChatModel 兜底语义，委派首跑 spawn 链 buildSpawnOpts 硬校验成员的生效
+  //    模型）。失效 = 生效模型引用的 provider 行已删（ghost），按成员的生效模型判、不分
+  //    配置来自成员覆盖还是定义——一次 apply 内成员覆盖只由配平链写入、供应商现查在场，
+  //    实际可达的失效形态是成员跟随的定义绑定失效。只写成员覆盖、不写定义（spec
+  //    2026-12-15 §11）：同一定义在别的工作空间的成员不受这次镜像影响。
+  //    生效模型 = 成员配置 ?? 定义，取自成员清单（agent-queries.rowToMember 的投影，
+  //    与解析链逐值一致）。──
   if (modelBinding) {
     const local = listProviders().find((p) => p.platform === modelBinding.provider);
     if (!local) {
@@ -801,12 +825,21 @@ async function applyConfig(
           defaultChatModel: { providerId: local.id, modelId: modelBinding.model },
         });
       }
-      for (const defId of addedDefIds) {
-        const def = getAgentDefinition(defId);
-        const bindingGhost = def?.modelProviderId != null && getProvider(def.modelProviderId) == null;
-        if (def && (def.modelProviderId == null || bindingGhost)) {
-          updateAgentDefinition({ id: defId, modelProviderId: local.id, modelName: modelBinding.model });
-        }
+      for (const m of listMembers(workspaceId)) {
+        const effective = m.effectiveModel ?? null;
+        const ghost = effective !== null && getProvider(effective.providerId) === null;
+        if (effective !== null && !ghost) continue;
+        writeMemberModelOverride(m.instanceId, {
+          providerId: local.id,
+          modelName: modelBinding.model,
+          thinkingJson: null,
+        });
+        logger.info('镜像成员模型自愈②：成员绑定缺失/失效，成员覆盖回写 modelBinding 的本机 provider', {
+          agent: m.agentName,
+          reason: effective === null ? 'missing' : 'ghost',
+          providerId: local.id,
+          model: modelBinding.model,
+        });
       }
     }
   }

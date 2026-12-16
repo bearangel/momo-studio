@@ -29,6 +29,9 @@ import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { createGroupBindingStore } from '../../src/main/hub/group-binding-store';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { saveAgentDefinition, addMember, updateAgentDefinition } from '../../src/main/agent/crud';
+import * as agentCrud from '../../src/main/agent/crud';
+import { writeMemberModelOverride } from '../../src/main/agent/member-model-store';
+import { resolveMemberModel } from '../../src/main/agent/member-model';
 import { setBuiltinAgentsDir } from '../../src/main/agent/builtin';
 import { createTeam } from '../../src/main/agent/team';
 import { createProvider, listProviders, providerApiKeyRef, upsertProviderModel } from '../../src/main/agent/provider-crud';
@@ -304,6 +307,25 @@ function applyPayload(partial: Partial<{ mirrorId: string; snapshotId: string; w
     strategy: (partial.strategy ?? 'replace') as 'replace',
     ...(partial.confirm !== undefined ? { confirm: partial.confirm } : {}),
   };
+}
+
+// ── 成员级模型断言的取数口径（spec 2026-12-15 §11：镜像写的是成员覆盖） ──────────
+
+/** 某工作空间里按 agent 名找成员，经解析链取它实际使用的模型；成员不在 → undefined（断言失败且可辨） */
+function memberModelOf(agentName: string, wsName = 'prod-dev'): ReturnType<typeof resolveMemberModel> | undefined {
+  const ws = listWorkspaces().find((w) => w.name === wsName);
+  const member = ws && listMembers(ws.id).find((m) => m.agentName === agentName);
+  return member ? resolveMemberModel(member.instanceId) : undefined;
+}
+
+/** 全部定义的模型绑定（供应商 + 模型名）：id → 两字段。定义零写入的断言对象 */
+function defModelBindings(): Record<string, { modelProviderId: string | null; modelName: string }> {
+  const rows = getDb()
+    .prepare('SELECT id, model_provider_id, model_name FROM agent_definitions ORDER BY id')
+    .all() as Array<{ id: string; model_provider_id: string | null; model_name: string }>;
+  return Object.fromEntries(
+    rows.map((r) => [r.id, { modelProviderId: r.model_provider_id, modelName: r.model_name }]),
+  );
 }
 
 // ── 1+4. 新建直落 + 七子段 + 先装后落 ────────────────────────────────────
@@ -887,7 +909,7 @@ describe('applyMirrorSnapshot 入参闸与校验', () => {
 // ── 10. 契约测试：构建器真实产出 → 应用器直接消费 ─────────────────────────
 
 describe('applyMirrorSnapshot modelBinding 段（D4 / RM2-10）', () => {
-  it('段在场 → 写目标默认模型偏好（provider.defaultModel + defaultChatModel）+ 成员定义回写 modelProviderId（委派首跑病灶闭合）', async () => {
+  it('段在场 → 写目标默认模型偏好（provider.defaultModel + defaultChatModel）+ 成员覆盖回写（成员级：定义零写入，委派首跑病灶闭合）', async () => {
     const p = await createProvider({
       name: 'B 主供', baseUrl: 'https://api.b.example/v1',
       apiKey: 'sk-b-key-000000', platform: 'anthropic',
@@ -907,10 +929,11 @@ describe('applyMirrorSnapshot modelBinding 段（D4 / RM2-10）', () => {
 
     expect(listProviders().find((x) => x.platform === 'anthropic')?.defaultModel).toBe('glm-5.3');
     expect(getGlobalSettings().defaultChatModel).toEqual({ providerId: p.id, modelId: 'glm-5.3' });
-    // spawn 硬校验闭合：内嵌定义（发布链不携带模型绑定 → modelProviderId 空）被回写
+    // spawn 硬校验闭合：内嵌定义（发布链不携带模型绑定 → modelProviderId 空）不动，
+    // 缺的模型由自愈②回写到**成员覆盖**上
     const def = listAgentDefinitions().find((d) => d.slug === 'mirror-mb');
-    expect(def?.modelProviderId).toBe(p.id);
-    expect(def?.modelName).toBe('glm-5.3');
+    expect(def?.modelProviderId).toBeNull();
+    expect(memberModelOf('镜像甲')).toEqual({ source: 'member', providerId: p.id, modelName: 'glm-5.3', thinkingJson: null });
   });
 
   it('RM2-10：B 本机显式选择不覆盖（provider.defaultModel 与 defaultChatModel 均保留）', async () => {
@@ -932,8 +955,10 @@ describe('applyMirrorSnapshot modelBinding 段（D4 / RM2-10）', () => {
 
     expect(listProviders().find((x) => x.platform === 'anthropic')?.defaultModel).toBe('my-own-model');
     expect(getGlobalSettings().defaultChatModel).toEqual({ providerId: p.id, modelId: 'my-own-model' });
-    // 定义本身无显式选择 → 回写兜底仍生效（不属「本机显式选择」）
-    expect(listAgentDefinitions().find((d) => d.slug === 'mirror-mb2')?.modelProviderId).toBe(p.id);
+    // 成员本身没有显式选择（定义与成员都没配）→ 成员覆盖回写兜底仍生效（不属「本机显式选择」）；
+    // 定义零写入
+    expect(listAgentDefinitions().find((d) => d.slug === 'mirror-mb2')?.modelProviderId).toBeNull();
+    expect(memberModelOf('镜像甲', 'prod-dev-2')).toEqual({ source: 'member', providerId: p.id, modelName: 'glm-5.3', thinkingJson: null });
   });
 
   it('provider 不存在（platform 无匹配）→ 软失败入 unresolvedRefs，不阻断镜像', async () => {
@@ -1026,7 +1051,7 @@ describe('applyMirrorSnapshot defaultAgent 段（D2）', () => {
   });
 });
 
-describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复）', () => {
+describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复 → 成员级）', () => {
   const buildMbArchive = (wsName: string, slug: string): Promise<ArchiveFixture> =>
     makeArchive(
       baseManifest({
@@ -1038,13 +1063,14 @@ describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复�
       }),
     );
 
-  it('首镜 provider 缺席 → 注册 provider 后重镜像 → 既有定义空缺绑定回填', async () => {
+  it('首镜 provider 缺席 → 注册 provider 后重镜像 → 既有成员空缺绑定回填到成员覆盖（定义零写入）', async () => {
     const archive = await buildMbArchive('prod-d4a', 'd4-a');
     const first = await applyMirrorSnapshot(applyPayload({ workspaceName: 'prod-d4a' }), makeDeps(archive));
     expect(first.ok).toBe(true);
     if (!first.ok) return;
     expect(first.unresolvedRefs).toContain('modelBinding:anthropic');
     expect(listAgentDefinitions().find((d) => d.slug === 'd4-a')?.modelProviderId).toBeFalsy();
+    expect(memberModelOf('甲', 'prod-d4a')).toBeNull(); // 首镜：成员与定义都没有模型
 
     const p = await createProvider({
       name: 'B 后注册', baseUrl: 'https://api.b.example/v1',
@@ -1057,10 +1083,12 @@ describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复�
     expect(second.ok).toBe(true);
     if (!second.ok) return;
     expect(second.unresolvedRefs ?? []).not.toContain('modelBinding:anthropic');
-    expect(listAgentDefinitions().find((d) => d.slug === 'd4-a')?.modelProviderId).toBe(p.id);
+    // 回填落在成员覆盖上；定义不被回写
+    expect(listAgentDefinitions().find((d) => d.slug === 'd4-a')?.modelProviderId).toBeNull();
+    expect(memberModelOf('甲', 'prod-d4a')).toEqual({ source: 'member', providerId: p.id, modelName: 'glm-5.3', thinkingJson: null });
   });
 
-  it('worker 手设绑定在重镜像后保留（不被整体替换清回 NULL）', async () => {
+  it('worker 手设绑定在重镜像后保留（不被整体替换清回 NULL）；成员跟随定义的有效绑定、不写覆盖', async () => {
     const bindingP = await createProvider({
       name: '绑定供', baseUrl: 'https://api.b.example/v1',
       apiKey: 'sk-d4-key-000001', platform: 'anthropic',
@@ -1088,9 +1116,11 @@ describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复�
     expect(def?.modelProviderId).toBe(manualP.id); // 有效绑定不动（RM2-10 显式选择语义）
     expect(def?.modelProviderId).not.toBe(bindingP.id);
     expect(def?.modelName).toBe('manual-model');
+    // 自愈②「有有效绑定不动」：成员跟随定义的手设绑定，不另写成员覆盖
+    expect(memberModelOf('甲', 'prod-d4b')).toEqual({ source: 'definition', providerId: manualP.id, modelName: 'manual-model', thinkingJson: null });
   });
 
-  it('绑定指向已删 provider（ghost）→ 重镜像修复为 modelBinding 的本机 provider', async () => {
+  it('成员级 · 镜像自愈②写成员覆盖：定义的绑定指向已删 provider（ghost）→ 成员覆盖修到 modelBinding 的本机 provider，定义不被改写', async () => {
     const survivor = await createProvider({
       name: '存活供', baseUrl: 'https://api.b.example/v1',
       apiKey: 'sk-d4-key-000004', platform: 'anthropic',
@@ -1112,7 +1142,72 @@ describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复�
       makeDeps(await buildMbArchive('prod-d4c', 'd4-c')),
     );
     expect(second.ok).toBe(true);
-    expect(listAgentDefinitions().find((d) => d.slug === 'd4-c')?.modelProviderId).toBe(survivor.id);
+    // 定义保持原样（ghost 绑定原样留着）——任何镜像路径都不写定义；能跑的是成员覆盖
+    const def = listAgentDefinitions().find((d) => d.slug === 'd4-c');
+    expect(def?.modelProviderId).toBe('ghost-provider-id');
+    expect(def?.modelName).toBe('glm-5.3');
+    expect(memberModelOf('甲', 'prod-d4c')).toEqual({ source: 'member', providerId: survivor.id, modelName: 'glm-5.3', thinkingJson: null });
+  });
+
+  it('成员级 · 重镜像前成员覆盖指向的供应商已删（ghost）→ 整体置换后不残留：新成员拿到 modelBinding 的本机 provider，定义不被写', async () => {
+    const survivor = await createProvider({
+      name: '存活供', baseUrl: 'https://api.b.example/v1',
+      apiKey: 'sk-d4-key-000005', platform: 'anthropic',
+    });
+    const first = await applyMirrorSnapshot(
+      applyPayload({ workspaceName: 'prod-d4d' }),
+      makeDeps(await buildMbArchive('prod-d4d', 'd4-d')),
+    );
+    expect(first.ok).toBe(true);
+    // 首镜后 worker 在成员上手设过模型，之后那个供应商被删——成员覆盖成了 ghost（备份恢复 /
+    // 异常态等真实可达），经真实写入函数落
+    const wsId = listWorkspaces().find((w) => w.name === 'prod-d4d')!.id;
+    const inst = listMembers(wsId).find((m) => m.agentName === '甲')!.instanceId;
+    writeMemberModelOverride(inst, { providerId: 'ghost-provider-id', modelName: 'manual-x', thinkingJson: null });
+    // 夹具自检：重镜像之前确实是成员级 ghost
+    expect(resolveMemberModel(inst)).toMatchObject({ source: 'member', providerId: 'ghost-provider-id' });
+
+    const second = await applyMirrorSnapshot(
+      applyPayload({ workspaceName: 'prod-d4d', confirm: true }),
+      makeDeps(await buildMbArchive('prod-d4d', 'd4-d')),
+    );
+    expect(second.ok).toBe(true);
+    // 镜像 = 整体置换成员：旧成员行连同它的覆盖一起消失，重镜像后的成员是**新实例**——
+    // 不会把一条失效的覆盖留给它，也不会被它挡住兜底
+    const rebuilt = listMembers(wsId).find((m) => m.agentName === '甲')!;
+    expect(rebuilt.instanceId).not.toBe(inst);
+    expect(memberModelOf('甲', 'prod-d4d')).toEqual({ source: 'member', providerId: survivor.id, modelName: 'glm-5.3', thinkingJson: null });
+    expect(listAgentDefinitions().find((d) => d.slug === 'd4-d')?.modelProviderId).toBeNull();
+  });
+
+  it('自愈②「有有效绑定不动」：本次镜像已为成员落了有效的成员覆盖 → 不被 modelBinding 改写', async () => {
+    // modelBinding 段的同 platform provider 在场——自愈②才会被走到
+    await createProvider({
+      name: '绑定供', baseUrl: 'https://api.b.example/v1',
+      apiKey: 'sk-d4-key-000006', platform: 'anthropic',
+    });
+    const chainProvider = await createProvider({
+      name: '链①供', baseUrl: 'https://chain.example/v1',
+      apiKey: 'sk-d4-key-000007', platform: 'openai',
+    });
+    upsertProviderModel(chainProvider.id, 'claude-x');
+    const archive = await makeArchive(baseManifest({
+      workspaceName: 'prod-d4e',
+      config: {
+        agentMembers: [{
+          name: '甲', customDefinition: customYaml('甲', 'd4-e'),
+          modelBinding: { providerName: '链①供', platform: 'openai', modelName: 'claude-x' },
+        }],
+        modelBinding: { provider: 'anthropic', model: 'glm-5.3' },
+      },
+    }));
+    const outcome = await applyMirrorSnapshot(applyPayload({ workspaceName: 'prod-d4e' }), makeDeps(archive));
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // modelBinding 段解析成功——自愈②确实跑到了（否则下面的「不动」是空转）
+    expect(outcome.unresolvedRefs ?? []).not.toContain('modelBinding:anthropic');
+    // 成员覆盖是链①落的那个（有效），自愈②不拿 modelBinding 覆盖它
+    expect(memberModelOf('甲', 'prod-d4e')).toEqual({ source: 'member', providerId: chainProvider.id, modelName: 'claude-x', thinkingJson: null });
   });
 });
 
@@ -1131,7 +1226,7 @@ describe('契约：buildWorkspaceSnapshot 产出 → applyMirrorSnapshot 消费'
     );
     fs.writeFileSync(path.join(skillDir, '.sha256'), 'deadbeef');
     updateGlobalSettings({ maxToolCalls: 77 });
-    // D4 全链：源设全局默认模型 → 段入快照 → 目标侧回写（定义 modelProviderId 兜底）
+    // D4 全链：源设全局默认模型 → 段入快照 → 目标侧回写（成员覆盖兜底，成员级：定义零写入）
     const srcProvider = await createProvider({
       name: '契约供', baseUrl: 'https://api.pact.example/v1',
       apiKey: 'sk-pact-key-000000', platform: 'anthropic',
@@ -1169,9 +1264,10 @@ describe('契约：buildWorkspaceSnapshot 产出 → applyMirrorSnapshot 消费'
     expect(teams.map((t) => t.name)).toEqual(['契约组']);
     expect(getGlobalSettings().maxToolCalls).toBe(77);
     expect(listInstalled().some((s) => s.slug === 'pact-skill')).toBe(true);
-    // 段经真实 tar 归档存续 → 目标侧定义回写（spawn 硬校验闭合）
+    // 段经真实 tar 归档存续 → 目标侧成员覆盖回写（spawn 硬校验闭合）；定义零写入
     expect(getGlobalSettings().defaultChatModel).toEqual({ providerId: srcProvider.id, modelId: 'glm-5.3' });
-    expect(getAgentDefinition('def-pact-a')?.modelProviderId).toBe(srcProvider.id);
+    expect(getAgentDefinition('def-pact-a')?.modelProviderId).toBeNull();
+    expect(memberModelOf('契约甲', '契约空间')).toEqual({ source: 'member', providerId: srcProvider.id, modelName: 'glm-5.3', thinkingJson: null });
     // D2 全链断言：默认位经真实归档回写，指向重建后的契约甲实例（resolveAgent
     // 兜底链闭合——组内调度不指派 agentSlug 的首派不再必拒）
     const targetDefault = getWorkspace(srcId)?.defaultAgentInstanceId;
@@ -1183,9 +1279,13 @@ describe('契约：buildWorkspaceSnapshot 产出 → applyMirrorSnapshot 消费'
   });
 });
 
-// ── M5.3 F2：成员模型配平链（spec §6.2——只补空，四级） ────────────────────
+// ── M5.3 F2：成员模型配平链（四级）——写成员覆盖、定义零写入 ─────────────────
+// spec docs/specs/2026-12-15-member-session-model-override-design.md §11：
+//   链①②命中写成员覆盖、不看目标定义有没有模型；链③只在目标定义无模型时写成员覆盖；
+//   任何一级都不写定义。断言对象因此是「该成员实际使用的模型」（resolveMemberModel），
+//   定义只断言「不变」。
 
-describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
+describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', () => {
   /** 带 modelBinding 的 custom 成员 manifest（新建直落路径） */
   function memberManifest(memberName: string, binding: SnapshotMemberModelBinding) {
     return baseManifest({
@@ -1206,22 +1306,69 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
     return listAgentDefinitions().find((d) => d.slug === slug);
   }
 
-  it('链①同名 provider 命中：name 相同且 provider_models 含 modelName → 绑定该 provider', async () => {
-    const p = await createProvider({
+  /** 目标节点上已有、已配模型绑定的定义（重镜像复用路径；D4 自愈① 保留它的绑定） */
+  function seedConfiguredDef(name: string, slug: string, providerId: string, modelName: string): void {
+    saveAgentDefinition({
+      id: `def-preset-${slug}`, name, slug, version: '1.0.0',
+      runtime: 'declarative', systemPrompt: `你是 ${name}`, defaultTools: [], source: 'custom',
+      description: '', iconEmoji: '🤖', defaultMcps: [], defaultSkills: [],
+      workspaceId: null, modelProviderId: providerId, modelName,
+    });
+  }
+
+  it('成员级 · 镜像链①②写成员覆盖：链①同名 provider 命中（目标定义已有模型）→ 定义不变，成员覆盖为快照绑定', async () => {
+    const zhipu = await createProvider({
       name: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas',
       apiKey: 'sk-f2-key-111111111', platform: 'openai',
     });
-    upsertProviderModel(p.id, 'glm-5.3');
+    upsertProviderModel(zhipu.id, 'glm-5.3');
+    const preset = await createProvider({
+      name: '本机已配供', baseUrl: 'https://preset.example/v1',
+      apiKey: 'sk-f2-key-aaaaaaaaaa', platform: 'openai',
+    });
+    seedConfiguredDef('既配手', 'balance-coder', preset.id, 'preset-model');
 
     const archive = await makeArchive(memberManifest('配平手', {
       providerName: '智谱开放平台', platform: 'openai', modelName: 'glm-5.3',
+    }));
+    const outcome = await applyMirrorSnapshot(applyPayload({ confirm: true }), makeDeps(archive));
+    expect(outcome.ok).toBe(true);
+
+    // 定义不变：供应商与模型名都还是落位前的值（改前这里会被链①改写成智谱的绑定）
+    const def = defOfSlug('balance-coder');
+    expect(def?.modelProviderId).toBe(preset.id);
+    expect(def?.modelName).toBe('preset-model');
+    // 成员覆盖 = 快照绑定（链①命中的本机同名 provider）；思维配置 NULL = 跟随模型级（段不携思维配置）
+    expect(memberModelOf('配平手')).toEqual({ source: 'member', providerId: zhipu.id, modelName: 'glm-5.3', thinkingJson: null });
+  });
+
+  it('成员级 · 镜像链①②写成员覆盖：链②同 platform 命中（同名在场但缺该模型，目标定义已有模型）→ 定义不变，成员覆盖为快照绑定', async () => {
+    const preset = await createProvider({
+      name: '本机已配供', baseUrl: 'https://preset.example/v1',
+      apiKey: 'sk-f2-key-cccccccccc', platform: 'openai',
+    });
+    seedConfiguredDef('既配手', 'balance-coder', preset.id, 'preset-model');
+    const samePlatform = await createProvider({
+      name: '备用通道', baseUrl: 'https://fallback.example/v1',
+      apiKey: 'sk-f2-key-777777777', platform: 'anthropic',
+    });
+    upsertProviderModel(samePlatform.id, 'claude-x');
+    // 同名 provider 在场但缺该模型——链①不得命中，落到链②
+    await createProvider({
+      name: '智谱开放平台', baseUrl: 'https://zhipu.example/v1',
+      apiKey: 'sk-f2-key-888888888', platform: 'anthropic',
+    });
+
+    const archive = await makeArchive(memberManifest('兜底手', {
+      providerName: '智谱开放平台', platform: 'anthropic', modelName: 'claude-x',
     }));
     const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
     expect(outcome.ok).toBe(true);
 
     const def = defOfSlug('balance-coder');
-    expect(def?.modelProviderId).toBe(p.id);
-    expect(def?.modelName).toBe('glm-5.3');
+    expect(def?.modelProviderId).toBe(preset.id);
+    expect(def?.modelName).toBe('preset-model');
+    expect(memberModelOf('兜底手')).toEqual({ source: 'member', providerId: samePlatform.id, modelName: 'claude-x', thinkingJson: null });
   });
 
   it('配平排序（经链②多候选）：isDefault 优先胜出（创建序在后也胜）', async () => {
@@ -1244,7 +1391,7 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
       providerName: '目标没有的名字', platform: 'openai', modelName: 'glm-5.3',
     }));
     await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
-    expect(defOfSlug('balance-coder')?.modelProviderId).toBe(pLater.id);
+    expect(memberModelOf('优先手')).toEqual({ source: 'member', providerId: pLater.id, modelName: 'glm-5.3', thinkingJson: null });
   });
 
   it('配平排序（经链②多候选）：全非 default → 创建序早者胜出', async () => {
@@ -1263,31 +1410,34 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
       providerName: '目标没有的名字', platform: 'openai', modelName: 'glm-5.3',
     }));
     await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
-    expect(defOfSlug('balance-coder')?.modelProviderId).toBe(pEarlier.id);
+    expect(memberModelOf('序胜手')).toEqual({ source: 'member', providerId: pEarlier.id, modelName: 'glm-5.3', thinkingJson: null });
   });
 
-  it('链②同 platform 命中：无同名（或同名无该模型）→ 同 platform 且含 modelName → 绑定', async () => {
-    const samePlatform = await createProvider({
-      name: '备用通道', baseUrl: 'https://fallback.example/v1',
-      apiKey: 'sk-f2-key-777777777', platform: 'anthropic',
+  it('成员级 · 镜像链③只在定义无模型时写：定义有模型 → 不写覆盖，成员跟随定义（目标默认不覆盖已可用的配置）', async () => {
+    const dcmProvider = await createProvider({
+      name: '全局默认供', baseUrl: 'https://default.example/v1',
+      apiKey: 'sk-f2-key-999999999', platform: 'openai',
     });
-    upsertProviderModel(samePlatform.id, 'claude-x');
-    // 同名 provider 在场但缺该模型——链①不得命中，落到链②
-    const sameNameNoModel = await createProvider({
-      name: '智谱开放平台', baseUrl: 'https://zhipu.example/v1',
-      apiKey: 'sk-f2-key-888888888', platform: 'anthropic',
+    updateGlobalSettings({ defaultChatModel: { providerId: dcmProvider.id, modelId: 'glm-4.5' } });
+    const preset = await createProvider({
+      name: '定义已配供', baseUrl: 'https://preset3.example/v1',
+      apiKey: 'sk-f2-key-dddddddd', platform: 'openai',
     });
-    void sameNameNoModel;
+    seedConfiguredDef('既配手', 'balance-coder', preset.id, 'preset-model');
 
-    const archive = await makeArchive(memberManifest('兜底手', {
-      providerName: '智谱开放平台', platform: 'anthropic', modelName: 'claude-x',
+    const archive = await makeArchive(memberManifest('默认手', {
+      providerName: '不存在的供', platform: 'anthropic', modelName: 'claude-x', // ①②全 miss
     }));
     const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
     expect(outcome.ok).toBe(true);
-    expect(defOfSlug('balance-coder')?.modelProviderId).toBe(samePlatform.id);
+
+    const def = defOfSlug('balance-coder');
+    expect(def?.modelProviderId).toBe(preset.id);
+    expect(def?.modelName).toBe('preset-model');
+    expect(memberModelOf('默认手')).toEqual({ source: 'definition', providerId: preset.id, modelName: 'preset-model', thinkingJson: null });
   });
 
-  it('链③全局默认命中：①②全 miss → defaultChatModel 存在且 provider 行在 → 绑定（modelName 取默认值）', async () => {
+  it('成员级 · 镜像链③只在定义无模型时写：定义无模型 → 覆盖为目标默认模型（modelName 取默认值），定义不被写', async () => {
     const dcmProvider = await createProvider({
       name: '全局默认供', baseUrl: 'https://default.example/v1',
       apiKey: 'sk-f2-key-999999999', platform: 'openai',
@@ -1299,12 +1449,13 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
     }));
     const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
     expect(outcome.ok).toBe(true);
+    // 链③绑 defaultChatModel 的 modelId（非段内名）；写在成员覆盖上，定义保持未配置
     const def = defOfSlug('balance-coder');
-    expect(def?.modelProviderId).toBe(dcmProvider.id);
-    expect(def?.modelName).toBe('glm-4.5'); // 链③绑 defaultChatModel 的 modelId（非段内名）
+    expect(def?.modelProviderId).toBeNull();
+    expect(memberModelOf('默认手')).toEqual({ source: 'member', providerId: dcmProvider.id, modelName: 'glm-4.5', thinkingJson: null });
   });
 
-  it('链④全 miss：无匹配 provider 且无 defaultChatModel → 保持未配置（spawn 人话报错兜底）', async () => {
+  it('链④全 miss：无匹配 provider 且无 defaultChatModel → 保持未配置（定义与成员都不写，spawn 人话报错兜底）', async () => {
     const archive = await makeArchive(memberManifest('空手', {
       providerName: '不存在的供', platform: 'anthropic', modelName: 'claude-x',
     }));
@@ -1313,67 +1464,128 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
     const def = defOfSlug('balance-coder');
     expect(def?.modelProviderId).toBeNull();
     expect(def?.modelName).toBe('glm-5.3'); // YAML 原值不动
+    expect(memberModelOf('空手')).toBeNull();
   });
 
-  it('只补空：目标 def 已配 modelProviderId（D4 自愈① 保留值）→ 段在场也不动', async () => {
-    const preset = await createProvider({
-      name: '本机已配供', baseUrl: 'https://preset.example/v1',
-      apiKey: 'sk-f2-key-aaaaaaaaaa', platform: 'openai',
-    });
-    upsertProviderModel(preset.id, 'glm-5.3');
-    // 预置同 slug 定义且已配绑定（重镜像复用路径）
-    saveAgentDefinition({
-      id: 'def-preset-coder', name: '既配手', slug: 'balance-coder', version: '1.0.0',
-      runtime: 'declarative', systemPrompt: '你是 既配手', defaultTools: [], source: 'custom',
-      description: '', iconEmoji: '🤖', defaultMcps: [], defaultSkills: [],
-      workspaceId: null, modelProviderId: preset.id, modelName: 'glm-5.3',
-    });
-    const other = await createProvider({
-      name: '智谱开放平台', baseUrl: 'https://zhipu2.example/v1',
-      apiKey: 'sk-f2-key-bbbbbbbbbb', platform: 'openai',
-    });
-    upsertProviderModel(other.id, 'glm-5.3');
+  it('链③不命中：defaultChatModel 指向已删 provider（ghost 默认）→ 保持未配置，不把失效的默认模型写到成员上', async () => {
+    // ghost 默认态直造（设置域的 defaultChatModel 引用已不存在的 provider 行）
+    updateGlobalSettings({ defaultChatModel: { providerId: 'ghost-provider-id', modelId: 'ghost-model' } });
 
-    const archive = await makeArchive(memberManifest('既配手', {
-      providerName: '智谱开放平台', platform: 'openai', modelName: 'glm-5.3',
+    const archive = await makeArchive(memberManifest('坏默认手', {
+      providerName: '不存在的供', platform: 'anthropic', modelName: 'claude-x',
     }));
-    const outcome = await applyMirrorSnapshot(applyPayload({ confirm: true }), makeDeps(archive));
+    const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
     expect(outcome.ok).toBe(true);
-    // 既有绑定保持（不覆盖为段内同名 provider）
-    const def = defOfSlug('balance-coder');
-    expect(def?.modelProviderId).toBe(preset.id);
+    expect(defOfSlug('balance-coder')?.modelProviderId).toBeNull();
+    expect(memberModelOf('坏默认手')).toBeNull();
   });
 
-  it('成员无段（旧快照）→ 零触碰：def 保持未配置（既有行为回归锁）', async () => {
+  it('成员无段（旧快照）→ 零触碰：定义保持未配置、成员无覆盖（既有行为回归锁）', async () => {
     const archive = await makeArchive(baseManifest({
       config: { agentMembers: [{ name: '裸手', customDefinition: customYaml('裸手', 'balance-coder') }] },
     }));
     const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
     expect(outcome.ok).toBe(true);
     expect(defOfSlug('balance-coder')?.modelProviderId).toBeNull();
+    expect(memberModelOf('裸手')).toBeNull();
   });
 
-  it('回路契约：builder 产出段 → applier 链①配平闭合（源配置跨节点可跑）', async () => {
-    // 源：成员带绑定 → 真实 buildWorkspaceSnapshot 归档
+  it('成员级 · 镜像后定义零写入：整个 apply 过程 updateAgentDefinition 零调用，saveAgentDefinition 不改既有定义的模型绑定', async () => {
+    // 目标态：复用路径的既有定义（已配绑定）+ 链①的同名 provider + 链③的全局默认模型
+    const preset = await createProvider({
+      name: '本机已配供', baseUrl: 'https://preset.example/v1',
+      apiKey: 'sk-zero-key-0000001', platform: 'openai',
+    });
+    seedConfiguredDef('既有手', 'zero-reused', preset.id, 'preset-model');
+    const zhipu = await createProvider({
+      name: '智谱开放平台', baseUrl: 'https://zero-zhipu.example/v1',
+      apiKey: 'sk-zero-key-0000002', platform: 'openai',
+    });
+    upsertProviderModel(zhipu.id, 'glm-5.3');
+    const dcm = await createProvider({
+      name: '全局默认供', baseUrl: 'https://zero-default.example/v1',
+      apiKey: 'sk-zero-key-0000003', platform: 'openai',
+    });
+    updateGlobalSettings({ defaultChatModel: { providerId: dcm.id, modelId: 'glm-4.5' } });
+    const before = defModelBindings();
+
+    // 一次 apply 走全四条写路径：复用既有定义（D4 自愈①）+ 链①、新定义 + 链③、无段成员（自愈②兜底）
+    const manifest = baseManifest({
+      config: {
+        agentMembers: [
+          { name: '既有手', customDefinition: customYaml('既有手', 'zero-reused'), modelBinding: { providerName: '智谱开放平台', platform: 'openai', modelName: 'glm-5.3' } },
+          { name: '默认手', customDefinition: customYaml('默认手', 'zero-dcm'), modelBinding: { providerName: '不存在的供', platform: 'anthropic', modelName: 'claude-x' } },
+          { name: '裸手', customDefinition: customYaml('裸手', 'zero-bare') },
+        ],
+        modelBinding: { provider: 'openai', model: 'glm-5.3' },
+      },
+    });
+    // 两个 spy 都是透传的（真实写入照常发生），只记录调用；读数要在还原之前取——
+    // mockRestore 会连同调用记录一起清掉
+    const updateSpy = vi.spyOn(agentCrud, 'updateAgentDefinition');
+    const saveSpy = vi.spyOn(agentCrud, 'saveAgentDefinition');
+    let outcome: Awaited<ReturnType<typeof applyMirrorSnapshot>> | undefined;
+    let updateCalls = -1;
+    let savedDefs: AgentDefinition[] = [];
+    try {
+      outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(await makeArchive(manifest)));
+      updateCalls = updateSpy.mock.calls.length;
+      savedDefs = saveSpy.mock.calls.map(([def]) => def);
+    } finally {
+      updateSpy.mockRestore();
+      saveSpy.mockRestore();
+    }
+    expect(outcome?.ok).toBe(true);
+    if (!outcome?.ok) return;
+
+    // 三条写路径都确实落到了成员上（否则下面的「零写入」是空转）
+    expect(memberModelOf('既有手')).toEqual({ source: 'member', providerId: zhipu.id, modelName: 'glm-5.3', thinkingJson: null });
+    expect(memberModelOf('默认手')).toEqual({ source: 'member', providerId: dcm.id, modelName: 'glm-4.5', thinkingJson: null });
+    expect(memberModelOf('裸手')).toMatchObject({ source: 'member', modelName: 'glm-5.3' });
+
+    // ① updateAgentDefinition：整个 apply 零调用
+    expect(updateCalls).toBe(0);
+    // ② saveAgentDefinition：既有定义传进去的供应商 / 模型名 = 落位前库里的值；新建定义的供应商为空
+    expect(savedDefs.length).toBeGreaterThan(0);
+    for (const def of savedDefs) {
+      const prior = before[def.id];
+      if (prior) {
+        expect(def.modelProviderId, `saveAgentDefinition(${def.id}) 传入的供应商`).toBe(prior.modelProviderId);
+        expect(def.modelName, `saveAgentDefinition(${def.id}) 传入的模型名`).toBe(prior.modelName);
+      } else {
+        expect(def.modelProviderId, `新建定义 ${def.id} 的供应商`).toBeNull();
+      }
+    }
+    // ③ 库里逐条对账：既有定义的绑定原样；apply 新建的定义没有供应商绑定
+    const after = defModelBindings();
+    for (const [id, binding] of Object.entries(before)) {
+      expect(after[id], `定义 ${id} 的模型绑定`).toEqual(binding);
+    }
+    for (const [id, binding] of Object.entries(after)) {
+      if (before[id]) continue;
+      expect(binding.modelProviderId, `apply 新建的定义 ${id}`).toBeNull();
+    }
+  });
+
+  it('回路契约（成员级）：builder 按成员配置导出段 → applier 链①写成员覆盖（源成员配置跨节点可跑，定义零写入）', async () => {
+    // 源：模型配在成员上（定义本身没有模型）→ 真实 buildWorkspaceSnapshot 归档
     const srcId = await mkWorkspace('配平契约空间');
     const srcProvider = await createProvider({
       name: '契约智谱', baseUrl: 'https://pact-zhipu.example/v1',
       apiKey: 'sk-f2-key-contract1', platform: 'openai',
     });
     const inst = await seedCustomMember(srcId, '配平甲', 'pact-balance');
-    void inst;
-    updateAgentDefinition({ id: 'def-pact-balance', modelProviderId: srcProvider.id, modelName: 'glm-5.3' });
+    writeMemberModelOverride(inst, { providerId: srcProvider.id, modelName: 'glm-5.3', thinkingJson: null });
+    await seedCustomMember(srcId, '配平乙', 'pact-balance-b'); // 对照：源成员没有模型 → 不带段
     const built = await buildWorkspaceSnapshot(srcId);
-    const member = built.manifest.config.agentMembers.find((m) => m.name === '配平甲');
-    expect(member?.modelBinding).toEqual({ providerName: '契约智谱', platform: 'openai', modelName: 'glm-5.3' });
+    const members = built.manifest.config.agentMembers;
+    expect(members.find((m) => m.name === '配平甲')?.modelBinding).toEqual({ providerName: '契约智谱', platform: 'openai', modelName: 'glm-5.3' });
+    expect('modelBinding' in members.find((m) => m.name === '配平乙')!).toBe(false);
 
     // 目标：同库换名空间（新落）+ 同名 provider（不同 id）含该模型 → 链①闭合。
-    // schema：model_providers.name UNIQUE——真实跨节点是两个库，此处删源行再建同名
-    // 行模拟「目标节点自己的同名 provider」；同步清 def 既有绑定模拟「目标节点
-    // 该 def 尚未配置」（真实目标节点 def 表无此行/为空——只补空链路的前提）
+    // schema：model_providers.name UNIQUE——真实跨节点是两个库，此处删源行再建同名行
+    // 模拟「目标节点自己的同名 provider」
     getDb().prepare('DELETE FROM model_providers WHERE id = ?').run(srcProvider.id);
-    // updateAgentDefinition 不支持清空绑定（modelProviderId?: string）——夹具直改列
-    getDb().prepare('UPDATE agent_definitions SET model_provider_id = NULL WHERE id = ?').run('def-pact-balance');
     const targetProvider = await createProvider({
       name: '契约智谱', baseUrl: 'https://target-zhipu.example/v1',
       apiKey: 'sk-f2-key-contract2', platform: 'openai',
@@ -1385,9 +1597,12 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2）', () => {
     };
     const outcome = await applyMirrorSnapshot(applyPayload({ workspaceName: '配平契约空间-目标' }), deps);
     expect(outcome.ok).toBe(true);
-    const def = defOfSlug('pact-balance');
-    expect(def?.modelProviderId).toBe(targetProvider.id);
-    expect(def?.modelName).toBe('glm-5.3');
+
+    expect(memberModelOf('配平甲', '配平契约空间-目标')).toEqual({ source: 'member', providerId: targetProvider.id, modelName: 'glm-5.3', thinkingJson: null });
+    expect(memberModelOf('配平乙', '配平契约空间-目标')).toBeNull();
+    // 定义零写入：源上模型就没配到定义，目标落位后定义仍然没有模型
+    expect(defOfSlug('pact-balance')?.modelProviderId).toBeNull();
+    expect(defOfSlug('pact-balance-b')?.modelProviderId).toBeNull();
     fs.rmSync(built.archivePath, { force: true });
   });
 });

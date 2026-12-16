@@ -4,9 +4,10 @@
 // 只落 workspace_agent_members 的模型三列（model_provider_id / model_name / thinking_json），
 // 不碰定义——成员的模型配置是工作空间级的，与同名智能体在别的工作空间的成员无关。
 //
-// 两个写入方共用：界面 IPC agent:setMemberModel（成员编辑弹窗）与智能体自改
-// update_agent_profile 的 model 块（resource-ops.opUpdateProfile）。读取一律经
-// agent/member-model.ts 的解析链，本模块只管写。
+// 写入方共用三处：界面 IPC agent:setMemberModel（成员编辑弹窗）、智能体自改
+// update_agent_profile 的 model 块（resource-ops.opUpdateProfile）、跨节点镜像落位
+// （hub/mirror-applier 的模型配平链与自愈②）。读取一律经 agent/member-model.ts 的解析链，
+// 本模块只管写。
 //
 // 叶子纪律：只依赖 storage/db、llm/provider-presets（零依赖叶子）与类型模块——
 // 调用方里有在解析链闭包内的模块（resource-ops），这里多引一个重依赖就可能成环。

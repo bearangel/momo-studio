@@ -30,6 +30,9 @@ import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keych
 import { saveAgentDefinition, addMember, updateAgentDefinition } from '../../src/main/agent/crud';
 import { createTeam } from '../../src/main/agent/team';
 import { createProvider } from '../../src/main/agent/provider-crud';
+import { writeMemberModelOverride } from '../../src/main/agent/member-model-store';
+import { resolveTurnModel } from '../../src/main/agent/member-model';
+import { createSession, setSessionModelOverride } from '../../src/main/im/session-ops';
 import { parseAgentManifest } from '../../src/main/agent/manifest-parser';
 import { registerMcpDefinition, setMcpEnabledDefinition } from '../../src/main/mcp/host-manager';
 import { upsertPlugin, setPluginEnabled } from '../../src/main/plugin/registry';
@@ -409,7 +412,129 @@ describe('modelBinding 可选段（D4）', () => {
   });
 });
 
-describe('成员 modelBinding 段（M5.3 F2）', () => {
+describe('成员 modelBinding 段（M5.3 F2；按成员配置模型导出——spec 2026-12-15 §11）', () => {
+  /** 落一条定义（不加入工作空间）——「同名成员」场景要同一个定义加进多个工作空间 */
+  function saveDef(
+    id: string,
+    name: string,
+    model: { providerId: string | null; modelName: string },
+  ): void {
+    saveAgentDefinition({
+      id,
+      name,
+      slug: id,
+      version: '1.0.0',
+      runtime: 'declarative',
+      systemPrompt: `你是 ${name}`,
+      defaultTools: [],
+      source: 'custom',
+      description: '快照测试 agent',
+      iconEmoji: '🤖',
+      defaultMcps: [],
+      defaultSkills: [],
+      workspaceId: null,
+      modelProviderId: model.providerId,
+      modelName: model.modelName,
+    });
+  }
+
+  it('快照按成员配置模型导出：两个工作空间的同名成员配置不同 → 各自的 modelBinding 不同；没有成员覆盖时等于定义模型（现状）', async () => {
+    const defProvider = await createProvider({
+      name: '定义供', baseUrl: 'https://def.example/v1',
+      apiKey: 'sk-member-key-def-000000', platform: 'openai',
+    });
+    saveDef('def-shared', '同名手', { providerId: defProvider.id, modelName: 'glm-5.3' });
+    const wsA = await mkWorkspace('成员空间甲');
+    const wsB = await mkWorkspace('成员空间乙');
+    const wsC = await mkWorkspace('成员空间丙');
+    const a = await addMember(wsA, 'def-shared', '@shared-a:momo.local');
+    const b = await addMember(wsB, 'def-shared', '@shared-b:momo.local');
+    await addMember(wsC, 'def-shared', '@shared-c:momo.local');
+    const providerA = await createProvider({
+      name: '甲供', baseUrl: 'https://a.example/v1',
+      apiKey: 'sk-member-key-aaa-000000', platform: 'anthropic',
+    });
+    const providerB = await createProvider({
+      name: '乙供', baseUrl: 'https://b.example/v1',
+      apiKey: 'sk-member-key-bbb-000000', platform: 'openai',
+    });
+    // 同名成员（同一个定义）在两个工作空间各配了不同的模型；丙空间没配
+    writeMemberModelOverride(a.instanceId, { providerId: providerA.id, modelName: 'claude-x', thinkingJson: null });
+    writeMemberModelOverride(b.instanceId, { providerId: providerB.id, modelName: 'glm-4.5', thinkingJson: null });
+
+    const bindingOf = async (wsId: string) => {
+      const built = await buildWorkspaceSnapshot(wsId);
+      return built.manifest.config.agentMembers.find((m) => m.name === '同名手')?.modelBinding;
+    };
+    expect(await bindingOf(wsA)).toEqual({ providerName: '甲供', platform: 'anthropic', modelName: 'claude-x' });
+    expect(await bindingOf(wsB)).toEqual({ providerName: '乙供', platform: 'openai', modelName: 'glm-4.5' });
+    // 没有成员覆盖 → 等于定义模型（改前的唯一口径，现状不变）
+    expect(await bindingOf(wsC)).toEqual({ providerName: '定义供', platform: 'openai', modelName: 'glm-5.3' });
+  });
+
+  it('定义未配置、成员配置了模型 → 成员条目带段（成员配置独立于定义）', async () => {
+    const wsId = await mkWorkspace('成员自配空间');
+    const p = await createProvider({
+      name: '成员自配供', baseUrl: 'https://solo.example/v1',
+      apiKey: 'sk-member-key-solo-00000', platform: 'anthropic',
+    });
+    const inst = await seedMember(wsId, 'def-solo', '自配手'); // 定义 modelProviderId 为空
+    writeMemberModelOverride(inst, { providerId: p.id, modelName: 'claude-x', thinkingJson: null });
+
+    const built = await buildWorkspaceSnapshot(wsId);
+    expect(built.manifest.config.agentMembers[0]!.modelBinding).toEqual({
+      providerName: '成员自配供', platform: 'anthropic', modelName: 'claude-x',
+    });
+  });
+
+  it('会话临时模型不进快照：成员的临时模型与成员配置不同 → 导出的仍是成员配置模型（会话运行态不跨节点）', async () => {
+    const wsId = await mkWorkspace('临时模型空间');
+    const configured = await createProvider({
+      name: '配置供', baseUrl: 'https://configured.example/v1',
+      apiKey: 'sk-member-key-conf-00000', platform: 'openai',
+    });
+    const temporary = await createProvider({
+      name: '临时供', baseUrl: 'https://temporary.example/v1',
+      apiKey: 'sk-member-key-temp-00000', platform: 'anthropic',
+    });
+    const inst = await seedMember(wsId, 'def-temp', '临时手');
+    writeMemberModelOverride(inst, { providerId: configured.id, modelName: 'glm-5.3', thinkingJson: null });
+    // 会话临时模型走真实写入路径（空会话不落提示行）
+    const sid = createSession({ workspaceId: wsId, title: '临时会话', memberInstanceIds: [inst] }).id;
+    setSessionModelOverride({
+      sessionId: sid,
+      instanceIds: [inst],
+      model: { providerId: temporary.id, modelName: 'claude-x' },
+    });
+    // 夹具自检：这个会话里该成员实际用的是临时模型——快照若误带会话临时，下面会读出「临时供」
+    expect(resolveTurnModel(sid, inst)).toMatchObject({ source: 'session', providerId: temporary.id });
+
+    const built = await buildWorkspaceSnapshot(wsId);
+    expect(built.manifest.config.agentMembers[0]!.modelBinding).toEqual({
+      providerName: '配置供', platform: 'openai', modelName: 'glm-5.3',
+    });
+  });
+
+  it('成员配置引用的 provider 行已删（成员级 ghost）→ 该成员不带段 + warn 留痕（不退回定义的模型）', async () => {
+    const wsId = await mkWorkspace('成员悬空空间');
+    const defProvider = await createProvider({
+      name: '定义供', baseUrl: 'https://def-ghost.example/v1',
+      apiKey: 'sk-member-key-dgh-00000', platform: 'openai',
+    });
+    const inst = await seedMember(wsId, 'def-member-ghost', '成员幽灵手');
+    updateAgentDefinition({ id: 'def-member-ghost', modelProviderId: defProvider.id, modelName: 'glm-5.3' });
+    // 成员配置指向已不存在的 provider 行（备份恢复 / 异常态等真实可达——写入函数不校验供应商在不在，
+    // 与解析链同口径：成员配置在场就用它，不退回定义的模型）
+    writeMemberModelOverride(inst, { providerId: 'ghost-provider-id', modelName: 'manual-x', thinkingJson: null });
+
+    const built = await buildWorkspaceSnapshot(wsId);
+    expect(built.manifest.config.agentMembers.every((m) => !('modelBinding' in m))).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      '成员模型绑定引用的 provider 不存在（ghost 绑定），快照不发该成员 modelBinding 段',
+      expect.objectContaining({ modelProviderId: 'ghost-provider-id' }),
+    );
+  });
+
   it('源 def 已配（modelProviderId+modelName+provider 行在）→ 成员条目带段（providerName/platform/modelName）+ 归档原样 + pin 校验兼容', async () => {
     const wsId = await mkWorkspace('成员绑定空间');
     const p = await createProvider({

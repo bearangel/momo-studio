@@ -59,8 +59,9 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
   'plugin/agent-sync.ts': { hits: 5, note: '插件重注册时沿用定义上已有的模型' },
   'hub/publish.ts': { hits: 3, note: '把定义序列化成 manifest（发布的是模板）' },
   'hub/mirror-applier.ts': {
-    hits: 8,
-    note: '镜像落位：往定义上写模型、判定定义有没有模型（任务 9 改写成员覆盖后命中数会变，由任务 9 更新这一条）',
+    hits: 4,
+    note: '镜像落位复用既有 custom 定义时保留目标本机已配的模型绑定（D4 自愈①：读定义自身的供应商与模型名，写回同一份）；'
+      + '模型配平链与自愈②读成员行的生效模型、写成员覆盖，不读不写定义的模型',
   },
   'agent/spawn-helpers.ts': {
     hits: 12,
@@ -79,8 +80,6 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
     note: '定义自身的模型值，不是某个成员的生效模型：resource_list 的 agents 段报定义有没有配模型（modelConfigured），describe_agent 的 definition 段报定义上的模型两个字段；'
       + '成员实际使用的模型（model / modelOverride）经解析链取',
   },
-  // ── 过渡：尚未改造的读取点——改造它的那个任务负责把它从清单移除 ──
-  'hub/snapshot-builder.ts': { hits: 5, note: '【过渡·任务 9 移除】memberModelBindingOf 改按成员配置模型导出' },
 };
 
 /**
