@@ -6,7 +6,7 @@
 //
 // 「这个成员用哪个模型」只经解析链 agent/member-model.ts 取（resolveMemberModel /
 // resolveTurnModel / applyMemberModel）。本锁递归读 src/main/**/*.ts 全部源码，统计「直读」
-// ——不经解析链、直接拿定义（agent_definitions）的模型字段——的四种形态：
+// ——不经解析链、直接拿定义（agent_definitions）的模型字段——的三种形态：
 //   A. 属性读 `<定义>.modelProviderId` / `.modelName` / `.thinkingJson`：接收者是定义类型的
 //      名字——def / existing / definition / d，或驼峰分段里有 def / definition 的
 //      （outcome.def、agentDef、targetDef…）；赋值左端是写，不算读
@@ -25,7 +25,7 @@
 // 扫描面不含 storage/migrations/（建表与回填语句点名列是它们的本职）。
 //
 // 已知盲区（正则锁的边界，评审时靠人）：SQL 用字符串拼接分段时按每一段字面量判，只含列名的
-// 那一段不算；接收者叫别的名字（如 target、node）的属性读要靠 A 的名字规则碰不到——
+// 那一段不算；接收者叫别的名字（如 target、node）的属性读，A 的名字规则碰不到——
 // 新增读取点请直接走解析链，不要给变量换名字绕锁。
 //
 // 仓库先例：tests/agent/runner-lookup-lock.test.ts（允许清单 + 命中数）。
@@ -55,7 +55,10 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
   'agent/preset.ts': { hits: 2, note: '预置启用时把模型写进定义' },
   'plugin/agent-sync.ts': { hits: 5, note: '插件重注册时沿用定义上已有的模型' },
   'hub/publish.ts': { hits: 3, note: '把定义序列化成 manifest（发布的是模板）' },
-  'hub/mirror-applier.ts': { hits: 8, note: '镜像落位写的是定义（任务 9 起改写成员覆盖，判定仍在）' },
+  'hub/mirror-applier.ts': {
+    hits: 8,
+    note: '镜像落位：往定义上写模型、判定定义有没有模型（任务 9 改写成员覆盖后命中数会变，由任务 9 更新这一条）',
+  },
   'agent/spawn-helpers.ts': {
     hits: 12,
     note: 'buildSpawnOpts / resolveThinkingConfig 消费入参的「有效定义」——拉起链已先把成员配置压上去',
@@ -208,7 +211,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('扫描器自检（正则失效时这里先红，而不是空集合恒绿）', () => {
-  it('四种直读都算命中；写、解析链产出、非定义类型、注释、COALESCE 投影、别的表都不算', () => {
+  it('三种直读形态都算命中；写、解析链产出、非定义类型、注释、COALESCE 投影、别的表都不算', () => {
     const src = [
       'const a = def.modelProviderId;', // A
       'const b = existing?.modelName;', // A
