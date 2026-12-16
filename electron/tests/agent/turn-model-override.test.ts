@@ -13,6 +13,11 @@
 //   - 临时模型不可用（§6.5）：供应商已删 / 密钥缺失 → 不发 task-config、合成 end(error)
 //     文案逐字；即时对话回合落失败消息行 + final 事件；派发轮由调用方按「子 agent 未能启动」
 //     落定链并投递回执
+//   - 生产者侧的形状自检：组出的载荷过不了接收侧守卫（parseTurnModelOverride）→ 同样按
+//     「不可用」收尾，不发 task-config
+//   - routeUserChat 的收口（与拉起失败同口径）：用户手输消息的回合不可用时只留时间线里的
+//     失败气泡、不向发送方上抛（上抛会让已落库的用户消息被恢复进输入框）；无残留车道 / 占道；
+//     kickoff 轮与其余错误照旧上抛
 //   - 视觉能力按实际模型（§5.3 #8）：resolveTargetVision 与 buildVisionHint 在
 //     有会话临时 / 有成员覆盖 / 都没有三种输入下的取值，含派发附图的调用处
 //   - 并发闸门认实际供应商（§6.4）：会话临时 / 成员配置在 prov-b 的链计入 prov-b 的上限、
@@ -66,7 +71,7 @@ import * as streamRelay from '../../src/main/agent/stream-relay';
 import { spawnForAgent, __setRuntimeEntryPathForTest } from '../../src/main/agent/runtime-spawner';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { resolveAgentModelRef } from '../../src/main/agent/agent-model-ref';
-import { AgentRunner, type TaskConfig as RunnerTaskConfig } from '../../src/main/agent/agent-runner';
+import { AgentRunner, TurnModelUnavailableError, type TaskConfig as RunnerTaskConfig } from '../../src/main/agent/agent-runner';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { RouterService } from '../../src/main/agent/router-service';
 import {
@@ -77,7 +82,7 @@ import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
-import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { __clearLaneForTest, getLaneOf, hasLaneClaim } from '../../src/main/agent/session-lane';
 import { agentRunners, __clearRuntimeRegistryForTest } from '../../src/main/agent/runtime-registry';
 import { setExpanderDeps } from '../../src/main/im/context-expander';
 import { resumeTask } from '../../src/main/task/resume';
@@ -105,6 +110,20 @@ const TURN_MODEL_FIELDS = [
 
 /** §6.5 的文案模板（streamSessionId 无关；原因段 = 组包失败的错误原文） */
 const UNAVAILABLE_TEXT = '请点会话头部的 ✕ 恢复默认，或重新选择。';
+
+/** 一份形状合法的 model 块（十字段齐全）——造「缺字段」载荷的底稿 */
+const SHAPE_VALID_TURN_MODEL: TurnModelOverride = {
+  modelName: 'm-temp',
+  modelBaseUrl: 'https://prov-c.test/v1',
+  modelPlatform: 'openai',
+  llmApiKey: 'key-c',
+  thinking: { wire: 'effort', kind: 'none', mode: 'auto', effort: null },
+  contextWindow: 0,
+  outputTokens: 0,
+  modelMaxTokensParam: 'max_tokens',
+  streamIdleTimeoutMs: 600_000,
+  vision: false,
+};
 
 const WS_ID = 'ws1';
 const SESSION_MAIN = 's-1';
@@ -646,6 +665,28 @@ describe('AgentRunner.executeTask 接线锁（解析点只有一个，spec §6.3
       true,
     );
   });
+
+  it('生产者侧的形状自检：组出的载荷过不了接收侧守卫（这里少一个字段）→ 按「不可用」收尾，不发 task-config', async () => {
+    setSessionOverride(SESSION_MAIN, 'm-1', { providerId: 'prov-c', modelName: 'm-temp' });
+    const { runner, child } = await mkRunner('m-1');
+    // 只替换组包这一环（解析链、守卫、落库全真实）：产出一个接收侧会整块拒收的载荷
+    vi.spyOn(memberModel, 'buildTurnModelOverride').mockResolvedValueOnce(
+      withoutKey(SHAPE_VALID_TURN_MODEL, 'streamIdleTimeoutMs') as never,
+    );
+
+    await expect(
+      runner.executeTask({
+        taskId: null,
+        executionSessionId: SESSION_MAIN,
+        body: '你好',
+        streamSessionId: 'ss-shape',
+      }),
+    ).rejects.toThrow(
+      `本会话临时模型 m-temp 不可用：模型载荷未通过接收侧形状守卫（十个字段须齐全且类型正确）。${UNAVAILABLE_TEXT}`,
+    );
+    expect(taskConfigPayloads(child)).toEqual([]);
+    expect(getMessageByStreamSessionId('ss-shape')?.status).toBe('failed');
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -848,6 +889,109 @@ describe('临时模型不可用：回合以错误收尾，不静默回落到配�
     expect(payloads).toHaveLength(1);
     expect(payloads[0]!.streamSessionId).toBe('ss-good');
     expect(Object.hasOwn(payloads[0]!, 'model')).toBe(false);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// routeUserChat 的收口：即时对话回合不可用时只写气泡、不向发送方上抛
+// ══════════════════════════════════════════════════════════════════════════════
+
+describe('routeUserChat 收口：即时对话回合不可用时只写气泡、不向发送方上抛（与拉起失败同口径）', () => {
+  /** 不可用的原因（供应商已删）在会话里设上临时模型 */
+  function setUnavailable(): void {
+    setSessionOverride(SESSION_MAIN, 'm-1', { providerId: 'prov-gone', modelName: 'm-temp' });
+  }
+
+  it('用户手输消息：routeUserChat 正常 resolve；失败行在会话里；无残留车道 / 占道；runner 无在跑回合；不发 task-config', async () => {
+    setUnavailable();
+    const { runner, child } = await mkRunner('m-1');
+    const svc = new RouterService({ runners: new Map([['m-1', runner]]) });
+    activeSvc = svc;
+
+    // 不上抛——用户消息已落库，上抛会让 session:send 拒绝、renderer 把正文恢复进输入框
+    await expect(
+      svc.routeUserChat({
+        sessionId: SESSION_MAIN,
+        assignmentId: 'm-1',
+        body: '你好',
+        streamSessionId: 'ss-route-unavail',
+      }),
+    ).resolves.toBeUndefined();
+
+    // 失败提示只此一处：会话里的失败行 + final 事件
+    expect(taskConfigPayloads(child)).toEqual([]);
+    const row = getMessageByStreamSessionId('ss-route-unavail');
+    expect(row?.status).toBe('failed');
+    expect(row?.sessionId).toBe(SESSION_MAIN);
+    const final = listEventsByMessage(row!.id).find((e) => e.eventType === 'final');
+    expect(final?.payload).toMatchObject({
+      status: 'failed',
+      error: `本会话临时模型 m-temp 不可用：供应商不存在: prov-gone。${UNAVAILABLE_TEXT}`,
+    });
+    // 车道干净：没登记车道（登记只在成功路径）、占道已释放；runner 没有在跑回合
+    expect(getLaneOf(SESSION_MAIN, 'm-1')).toBeNull();
+    expect(hasLaneClaim(SESSION_MAIN, 'm-1')).toBe(false);
+    expect(runner.activeTaskCount()).toBe(0);
+
+    // 会话没被卡住：清掉临时模型后同一会话的下一条消息照常派发（载荷不带 model、车道登记）
+    setSessionOverride(SESSION_MAIN, 'm-1', null);
+    await svc.routeUserChat({
+      sessionId: SESSION_MAIN,
+      assignmentId: 'm-1',
+      body: '修好了再试',
+      streamSessionId: 'ss-route-ok',
+    });
+    const payload = taskConfigPayloads(child)[0];
+    expect(payload?.streamSessionId).toBe('ss-route-ok');
+    expect(Object.hasOwn(payload!, 'model')).toBe(false);
+    expect(getLaneOf(SESSION_MAIN, 'm-1')?.streamSessionId).toBe('ss-route-ok');
+  });
+
+  it('kickoff 轮保持上抛（executor 据此把任务转 failed）；失败气泡照常合成', async () => {
+    setUnavailable();
+    const { runner, child } = await mkRunner('m-1');
+    const svc = new RouterService({ runners: new Map([['m-1', runner]]) });
+    activeSvc = svc;
+
+    const kickoff = svc.routeUserChat({
+      sessionId: SESSION_MAIN,
+      assignmentId: 'm-1',
+      body: '【任务启动】做点事',
+      systemKickoff: true,
+      sourceTaskId: 'T-KICK',
+      streamSessionId: 'ss-kick-unavail',
+    });
+    // 既是类型化错误（路由层的收口靠它辨认），文案也与其它回合形态同一句
+    await expect(kickoff).rejects.toThrow(TurnModelUnavailableError);
+    await expect(kickoff).rejects.toThrow(
+      `本会话临时模型 m-temp 不可用：供应商不存在: prov-gone。${UNAVAILABLE_TEXT}`,
+    );
+    expect(taskConfigPayloads(child)).toEqual([]);
+    expect(getMessageByStreamSessionId('ss-kick-unavail')?.status).toBe('failed');
+    expect(hasLaneClaim(SESSION_MAIN, 'm-1')).toBe(false);
+  });
+
+  it('别的错误照旧上抛（收口只认 TurnModelUnavailableError）', async () => {
+    // 运行时拉不起来（spawn 抛错）——不是临时模型的问题，失败语义不变
+    const warmPool = new WarmPool({ spawn: vi.fn().mockRejectedValue(new Error('模拟运行时拉起失败')) });
+    const runner = new AgentRunner({
+      agentAssignmentId: 'm-1',
+      agentUserId: 'agent-m-1',
+      workspaceId: WS_ID,
+      warmPool,
+    });
+    const svc = new RouterService({ runners: new Map([['m-1', runner]]) });
+    activeSvc = svc;
+
+    await expect(
+      svc.routeUserChat({
+        sessionId: SESSION_MAIN,
+        assignmentId: 'm-1',
+        body: '你好',
+        streamSessionId: 'ss-spawn-fail',
+      }),
+    ).rejects.toThrow('模拟运行时拉起失败');
+    expect(hasLaneClaim(SESSION_MAIN, 'm-1')).toBe(false);
   });
 });
 

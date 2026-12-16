@@ -21,7 +21,13 @@
 //   4. ephemeral chat（taskId=null）无后续 IPC 依赖，保持旧语义：end 即回收。
 import type { ChildProcess } from 'node:child_process';
 import type { WarmPool, WarmRuntime } from './warm-pool';
-import type { AgentRuntimeOpts, ExpandedContext, SteerReplayItem, TurnModelOverride } from './runtime-config';
+import {
+  parseTurnModelOverride,
+  type AgentRuntimeOpts,
+  type ExpandedContext,
+  type SteerReplayItem,
+  type TurnModelOverride,
+} from './runtime-config';
 import type { CycleTurnContext } from './dispatch';
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
@@ -177,6 +183,19 @@ export interface TaskReplyNotification {
 
 /** 回合收尾原因（onIdle 第四参——Task 7 据此区分正常收工与强制收尾） */
 export type FinishReason = 'stop' | 'budget_exhausted' | 'interrupted' | 'error';
+
+/**
+ * 会话临时模型不可用（spec 2026-12-15-member-session-model-override §6.5）：本回合没有
+ * 启动（task-config 未发），message 即给用户看的那句文案。类型化是为了让路由层辨认——
+ * RouterService.routeUserChat 对用户手输消息只留会话里的失败气泡、不向发送方上抛
+ * （与拉起失败同口径），其余错误照旧上抛；kickoff 轮 / 派发 / 断点续跑照旧接到它。
+ */
+export class TurnModelUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TurnModelUnavailableError';
+  }
+}
 
 /**
  * steer 第 6 参选项（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：
@@ -646,6 +665,7 @@ export class AgentRunner {
    *     降级口径，warn 后不带 model 照常派发，不让一次读库故障卡住全部回合。
    *   - 临时模型在场但组不出载荷（供应商已删 / 密钥缺失 / 模型解析失败，§6.5）：不静默
    *     回落到配置模型——交 failTurnOnUnavailableModel 以错误收尾。
+   *   - 载荷过不了接收侧的形状守卫：同上按「不可用」收尾（见方法体内的自检）。
    */
   private async resolveTurnModelOverride(task: TaskConfig): Promise<TurnModelOverride | undefined> {
     let resolved: ResolvedModel | null;
@@ -661,7 +681,16 @@ export class AgentRunner {
     }
     if (resolved === null || resolved.source !== 'session') return undefined;
     try {
-      return await buildTurnModelOverride(resolved, this.opts.agentAssignmentId);
+      const built = await buildTurnModelOverride(resolved, this.opts.agentAssignmentId);
+      // 生产者侧的形状保证：发送前用接收侧同一个守卫（parseTurnModelOverride）自检这份
+      // 载荷——子进程对不合规的块只会整块忽略并回落到配置模型，用户看不到原因；组包
+      // 与守卫两头的字段清单一旦漂移（R-P1 就是这类漂移的先例），在这里按「不可用」
+      // 收尾比静默回落诚实。返回守卫的产出：恰好十个字段。
+      const checked = parseTurnModelOverride(built);
+      if (checked === null) {
+        throw new Error('模型载荷未通过接收侧形状守卫（十个字段须齐全且类型正确）');
+      }
+      return checked;
     } catch (err) {
       this.failTurnOnUnavailableModel(task, resolved, err);
     }
@@ -677,11 +706,13 @@ export class AgentRunner {
    * 经 rollbackMessageFromStreaming 回滚断点行）：
    *   - 即时对话回合（taskId 为空且非派发）没有别的上报通道，且子进程不会发 start——
    *     主进程自产终态：合成 start（建行）+ end(error)，走与运行时失败完全相同的落库
-   *     路径（失败消息行 + final 事件，renderer 以既有错误框渲染）。
+   *     路径（失败消息行 + final 事件，renderer 以既有错误框渲染）。用户手输消息的这一路
+   *     由 RouterService.routeUserChat 收口不上抛（气泡已是完整反馈；上抛会让已落库的
+   *     用户消息被发送方当成「没发出去」）；kickoff 轮仍上抛（executor 把任务转 failed）。
    *   - 其余回合不合成流——派发子流的失败由回执呈现（与「runner 不可用」同口径）。
    *
-   * 解析先于取运行时：此刻没有活跃回合、没有占着的热进程，无需收尾；抛出的错误原文
-   * 即上面的文案。日志不带载荷内容（密钥在里面）。
+   * 解析先于取运行时：此刻没有活跃回合、没有占着的热进程，无需收尾；抛出的是
+   * TurnModelUnavailableError，message 即上面的文案。日志不带载荷内容（密钥在里面）。
    */
   private failTurnOnUnavailableModel(task: TaskConfig, resolved: ResolvedModel, err: unknown): never {
     const reason = err instanceof Error ? err.message : String(err);
@@ -707,7 +738,7 @@ export class AgentRunner {
         error: text,
       });
     }
-    throw new Error(text);
+    throw new TurnModelUnavailableError(text);
   }
 
   /**

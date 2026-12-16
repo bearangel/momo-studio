@@ -57,6 +57,10 @@ import type { AgentStopTrigger } from './runtime-registry';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
 import { closeSessionHumanRequests } from '../task/lifecycle-runs';
+// 值引用（类型化错误的 instanceof 判定）：agent-runner 经 memory/extraction → crud →
+// runtime-registry 回指本模块，这一条边让两者成环——两侧对彼此的引用都只在函数体内
+// 按需取（本模块不在模块求值期碰它），加载次序哪个先都安全
+import { TurnModelUnavailableError } from './agent-runner';
 import type { AgentRunner, TaskConfig, FinishReason } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import {
@@ -677,7 +681,8 @@ export class RouterService {
    * 不经过 TaskDispatcher——ephemeral chat 是即时响应，不走 assigned 任务队列。
    *
    * @returns 派发完成（runner.executeTask 自身 resolve 后本方法 resolve）；
-   *          runner 不存在时静默跳过并 warn 日志，不抛错。
+   *          runner 不存在时静默跳过并 warn 日志，不抛错；会话临时模型不可用时同样
+   *          不抛错（失败气泡已写入会话，见方法尾部的收口；kickoff 轮除外——照旧上抛）。
    */
   async routeUserChat(input: RouteUserChatInput): Promise<void> {
     let runner = this.runnerFor(input.sessionId, input.assignmentId);
@@ -751,7 +756,27 @@ export class RouterService {
     // 停止标记复核据此恢复放行；kickoff 分支不清——kickoff 是任务宿主回合，
     // 不是用户对会话的恢复操作）
     stoppedSessions.delete(input.sessionId);
-    await this.dispatchClaimingLane(runner, input, expandedContext);
+    try {
+      await this.dispatchClaimingLane(runner, input, expandedContext);
+    } catch (err) {
+      // 会话临时模型不可用（spec 2026-12-15 §6.5）：用户手输消息的回合没有启动，AgentRunner
+      // 已把失败气泡写进会话——这里收口、不上抛，与拉起失败同口径（writeSpawnFailureBubble
+      // 只写气泡、不向调用方抛）。上抛的话 session:send 拒绝，renderer 会把已经落库的
+      // 用户消息恢复进输入框：时间线里有正文和气泡、输入框里又出现同一段正文，修好模型
+      // 后一回车就重发一遍。只认这一个错误类：其余失败语义不变。kickoff 轮走上面的分支
+      // 不经此处，照旧上抛（executor 据此把任务转 failed）；回执叫起 / 周期注入回落 /
+      // 人工答复叫起各有 catch，只留气泡。车道无需收拾：登记只在派发成功之后，占道由
+      // dispatchChatTask 的 catch 释放。
+      if (err instanceof TurnModelUnavailableError) {
+        logger.info('会话临时模型不可用：用户消息的回合未启动，失败提示已写入会话（不向发送方上抛）', {
+          sessionId: input.sessionId,
+          assignmentId: input.assignmentId,
+          error: err.message,
+        });
+        return;
+      }
+      throw err;
+    }
   }
 
   /**
