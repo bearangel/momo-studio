@@ -37,7 +37,7 @@ const LAUNCHER_STORAGE_KEY = 'ui.sessionLauncher.v1';
 export const TASK_DETAIL_WIDTH_MIN = 480;
 export const TASK_DETAIL_WIDTH_DEFAULT = 640;
 export const TASK_DETAIL_WIDTH_MAX = 1200;
-/** 抽屉切双栏（左功能区 / 右描述）的宽度阈值；渲染期视口占比上限（后续任务消费） */
+/** 抽屉切双栏（左功能区 / 右描述）的宽度阈值；渲染期视口占比上限 */
 export const TASK_DETAIL_DUAL_THRESHOLD = 900;
 export const TASK_DETAIL_VIEWPORT_RATIO = 0.8;
 

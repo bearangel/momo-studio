@@ -463,24 +463,25 @@ export function TaskDetailPanel({
   // 分区内容抽成局部变量，两种布局复用同一批：单列按「警示块 → 任务描述 → 功能分区」纵向排列；
   // 双栏把功能分区放进左列、任务描述放右列——同一组条件谓词，数据流不随布局分支变。
   /**
-   * 警示块：draft 未指派提示 / errorMessage / actionError（样式不变）——单列落在徽标行与描述分区之间，
-   * 双栏置功能区（左列）顶部。
+   * 警示块：draft 未指派提示 / errorMessage / actionError——单列落在徽标行与描述分区之间，
+   * 双栏置功能区（左列）顶部。三块都带 break-words：errorMessage 常含无空格的长路径，不折行会把
+   * 滚动区撑出横向滚动（其余样式不变）
    * 「等待调度放行」不在此列：它是头部行 1 的 inline span（评审 R1，既有测试锁）
    */
   const alertBlocks = (
     <>
       {task.status === 'draft' && !hasTarget && (
-        <div className="rounded bg-status-warning-tint px-3 py-2 text-xs text-status-warning">
+        <div className="rounded bg-status-warning-tint px-3 py-2 text-xs text-status-warning break-words">
           任务尚未指派委派目标——点击「编辑」选择 agent / 团队 / 会话后即可启动。
         </div>
       )}
       {task.errorMessage && (
-        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
+        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error break-words">
           {task.errorMessage}
         </div>
       )}
       {actionError && (
-        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error">
+        <div className="rounded bg-status-error-tint px-3 py-2 text-xs text-status-error break-words">
           操作失败：{actionError}
         </div>
       )}
@@ -488,16 +489,18 @@ export function TaskDetailPanel({
   );
 
   /**
-   * 描述卡外观两布局同款（surface-2 卡 + border-subtle + rounded-md + p-3，纯文本 pre-wrap）；只有滚动模型不同：
+   * 描述卡外观两布局同款（surface-2 卡 + border-subtle + rounded-md + p-3，纯文本 pre-wrap + break-words——
+   * 无空格的长路径 / URL 在卡内折行，不出横向滚动条）；只有滚动模型不同：
    * 单列卡内滚动（max-h 220）、双栏撑满右列整高（flex-1 min-h-0）。两串都是静态字面量——Tailwind 扫描可见
    * （同 runDotClass 的纪律）
    */
   const descriptionCardClass = dual
-    ? 'flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary'
-    : 'max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-md border border-subtle bg-surface-2 p-3 text-secondary';
+    ? 'flex-1 min-h-0 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-subtle bg-surface-2 p-3 text-secondary'
+    : 'max-h-[220px] overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-subtle bg-surface-2 p-3 text-secondary';
 
   /**
-   * 分区 1 任务描述：分区常驻（评审 R6）——描述为空时卡内显示「暂无描述」。
+   * 分区 1 任务描述：分区常驻（评审 R6）——描述为空、或只含空白（trim 后为空）时卡内显示「暂无描述」；
+   * 有非空白内容才渲染正文，且渲染原文（不 trim——首尾空白与换行逐字保留）。
    * 单列：分区是滚动区的普通子项，卡内滚动（max-h 220）。双栏（§5.5）：本分区就是右列——直接做栅格项
    * （testid task-detail-col-desc），flex 列容器 + min-h-0（栅格项默认 min-height:auto，不归零的话长描述
    * 会把栅格行撑高、整块体区溢出），卡 flex-1 撑满列整高、卡内独立滚动
@@ -509,7 +512,11 @@ export function TaskDetailPanel({
     >
       <div className="mb-2 text-xs font-semibold text-secondary">任务描述</div>
       <div data-testid="task-detail-desc-card" className={descriptionCardClass}>
-        {task.description ? task.description : <span className="text-tertiary">暂无描述</span>}
+        {task.description?.trim() ? (
+          task.description
+        ) : (
+          <span className="text-tertiary">暂无描述</span>
+        )}
       </div>
     </section>
   );
@@ -680,7 +687,7 @@ export function TaskDetailPanel({
                       {run.endedAt !== null ? formatRunTime(run.endedAt) : '至今'}
                     </div>
                     {run.status === 'rejected' && run.rejectReason !== null && (
-                      <div className="mt-0.5 border-l-[3px] border-strong pl-2.5 text-[11px] leading-relaxed text-secondary">
+                      <div className="mt-0.5 border-l-[3px] border-strong pl-2.5 text-[11px] leading-relaxed text-secondary break-words">
                         {run.rejectReason}
                       </div>
                     )}
@@ -806,8 +813,9 @@ export function TaskDetailPanel({
           {/* 标题行（spec 2026-12-15 §5.4：14px/600）。CONTRACT #25 的「#{id} {任务名}」合并主行
               自本次起拆成 #id 行 + 标题行；副标行 11px tertiary「→ 节点 · 工作站」仅 out 行渲染
               （本地任务整行不渲染）。任务 id 本身已带 `T-` 前缀（T-001），模板不另写 `#T-`——
-              否则显示成「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形） */}
-          <div className="text-[14px] font-semibold text-primary">{task.title}</div>
+              否则显示成「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形）。break-words：无空格的
+              长标题在头部内折行，不把根容器撑出横向滚动 */}
+          <div className="text-[14px] font-semibold text-primary break-words">{task.title}</div>
           {task.delegationRole === 'out' && routeSegments.length > 0 && (
             <div data-testid="task-route-line" className="mt-0.5 flex items-center gap-2 text-[11px] text-tertiary">
               <span>→ {routeSegments.join(' · ')}</span>
