@@ -40,7 +40,7 @@ import { upsertPlugin, setPluginEnabled, isPluginEnabled } from '../../src/main/
 import { createWorkspace, listWorkspaces, getWorkspace, setDefaultAgent } from '../../src/main/workspace/crud';
 import { getGlobalSettings, updateGlobalSettings } from '../../src/main/settings/crud';
 import { listInstalled } from '../../src/main/skill/zip-uploader';
-import { listMembers, getAgentDefinition, listAgentDefinitions } from '../../src/main/agent/agent-queries';
+import { listMembers, getAgentDefinition, listAgentDefinitions, parseThinkingJsonColumn } from '../../src/main/agent/agent-queries';
 import { listTeams } from '../../src/main/agent/team';
 import type { SnapshotModelBinding, SnapshotMemberModelBinding } from '../../src/main/hub/snapshot-model-binding';
 
@@ -318,13 +318,24 @@ function memberModelOf(agentName: string, wsName = 'prod-dev'): ReturnType<typeo
   return member ? resolveMemberModel(member.instanceId) : undefined;
 }
 
-/** 全部定义的模型绑定（供应商 + 模型名）：id → 两字段。定义零写入的断言对象 */
-function defModelBindings(): Record<string, { modelProviderId: string | null; modelName: string }> {
+/** 全部定义的模型配置（供应商 + 模型名 + 思维配置）：id → 三字段。定义零写入的对账对象
+ *  （思维配置列经 agent-queries.parseThinkingJsonColumn 解析——与 getAgentDefinition 读出口径一致） */
+function defModelBindings(): Record<
+  string,
+  { modelProviderId: string | null; modelName: string; thinkingJson: ReturnType<typeof parseThinkingJsonColumn> }
+> {
   const rows = getDb()
-    .prepare('SELECT id, model_provider_id, model_name FROM agent_definitions ORDER BY id')
-    .all() as Array<{ id: string; model_provider_id: string | null; model_name: string }>;
+    .prepare('SELECT id, model_provider_id, model_name, thinking_json FROM agent_definitions ORDER BY id')
+    .all() as Array<{ id: string; model_provider_id: string | null; model_name: string; thinking_json: string | null }>;
   return Object.fromEntries(
-    rows.map((r) => [r.id, { modelProviderId: r.model_provider_id, modelName: r.model_name }]),
+    rows.map((r) => [
+      r.id,
+      {
+        modelProviderId: r.model_provider_id,
+        modelName: r.model_name,
+        thinkingJson: parseThinkingJsonColumn(r.thinking_json),
+      },
+    ]),
   );
 }
 
@@ -1120,6 +1131,50 @@ describe('applyMirrorSnapshot modelBinding 自愈（D4 验收：重镜像修复 
     expect(memberModelOf('甲', 'prod-d4b')).toEqual({ source: 'definition', providerId: manualP.id, modelName: 'manual-model', thinkingJson: null });
   });
 
+  it('D4 自愈①：既有定义带 thinking_json、重镜像复用它 → 思维配置原样保留（有绑定、无绑定都保留，与 builtin 启动再同步同口径）', async () => {
+    const preset = await createProvider({
+      name: '本机已配供', baseUrl: 'https://preset.example/v1',
+      apiKey: 'sk-d4-key-000008', platform: 'openai',
+    });
+    // 目标节点上已有的两个定义：一个已配绑定、一个没有绑定
+    const seedDef = (id: string, name: string, slug: string, modelProviderId: string | null, modelName: string): void => {
+      saveAgentDefinition({
+        id, name, slug, version: '1.0.0', runtime: 'declarative', systemPrompt: `你是 ${name}`,
+        defaultTools: [], source: 'custom', description: '', iconEmoji: '🤖', defaultMcps: [], defaultSkills: [],
+        workspaceId: null, modelProviderId, modelName,
+      });
+    };
+    seedDef('def-t-bound', '有绑手', 'd4-t-bound', preset.id, 'preset-model');
+    seedDef('def-t-unbound', '无绑手', 'd4-t-unbound', null, 'legacy-model');
+    const archive = await makeArchive(baseManifest({
+      workspaceName: 'prod-d4t',
+      config: {
+        agentMembers: [
+          { name: '有绑手', customDefinition: customYaml('有绑手', 'd4-t-bound') },
+          { name: '无绑手', customDefinition: customYaml('无绑手', 'd4-t-unbound') },
+        ],
+      },
+    }));
+    const first = await applyMirrorSnapshot(applyPayload({ workspaceName: 'prod-d4t' }), makeDeps(archive));
+    expect(first.ok).toBe(true);
+
+    // 首镜之后 worker 在定义上手设思维配置。内嵌 YAML 不携思维配置——重镜像复用定义时
+    // 若不保留，upsert 会把它清成 NULL（静默丢用户配置）
+    updateAgentDefinition({ id: 'def-t-bound', thinkingJson: { mode: 'on', effort: 'high' } });
+    updateAgentDefinition({ id: 'def-t-unbound', thinkingJson: { mode: 'off', effort: null } });
+
+    const second = await applyMirrorSnapshot(applyPayload({ workspaceName: 'prod-d4t', confirm: true }), makeDeps(archive));
+    expect(second.ok).toBe(true);
+
+    const bound = listAgentDefinitions().find((d) => d.slug === 'd4-t-bound');
+    expect(bound?.thinkingJson).toEqual({ mode: 'on', effort: 'high' });
+    expect(bound?.modelProviderId).toBe(preset.id); // 绑定照旧保留
+    const unbound = listAgentDefinitions().find((d) => d.slug === 'd4-t-unbound');
+    // 没有绑定也保留：思维配置是独立的用户配置，不挂在「有没有绑定」上
+    expect(unbound?.thinkingJson).toEqual({ mode: 'off', effort: null });
+    expect(unbound?.modelProviderId).toBeNull();
+  });
+
   it('成员级 · 镜像自愈②写成员覆盖：定义的绑定指向已删 provider（ghost）→ 成员覆盖修到 modelBinding 的本机 provider，定义不被改写', async () => {
     const survivor = await createProvider({
       name: '存活供', baseUrl: 'https://api.b.example/v1',
@@ -1490,13 +1545,15 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', ()
     expect(memberModelOf('裸手')).toBeNull();
   });
 
-  it('成员级 · 镜像后定义零写入：整个 apply 过程 updateAgentDefinition 零调用，saveAgentDefinition 不改既有定义的模型绑定', async () => {
-    // 目标态：复用路径的既有定义（已配绑定）+ 链①的同名 provider + 链③的全局默认模型
+  it('成员级 · 镜像后定义零写入：整个 apply 过程 updateAgentDefinition 零调用，saveAgentDefinition 不改既有定义的模型配置（供应商 / 模型名 / 思维配置）', async () => {
+    // 目标态：复用路径的既有定义（已配绑定 + 思维配置）+ 链①的同名 provider + 链③的全局默认模型
     const preset = await createProvider({
       name: '本机已配供', baseUrl: 'https://preset.example/v1',
       apiKey: 'sk-zero-key-0000001', platform: 'openai',
     });
     seedConfiguredDef('既有手', 'zero-reused', preset.id, 'preset-model');
+    // 既有定义带思维配置——下面「思维配置不被改写」的对账才有非空值可比（否则 null === null 空转）
+    updateAgentDefinition({ id: defOfSlug('zero-reused')!.id, thinkingJson: { mode: 'on', effort: 'high' } });
     const zhipu = await createProvider({
       name: '智谱开放平台', baseUrl: 'https://zero-zhipu.example/v1',
       apiKey: 'sk-zero-key-0000002', platform: 'openai',
@@ -1545,25 +1602,26 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', ()
 
     // ① updateAgentDefinition：整个 apply 零调用
     expect(updateCalls).toBe(0);
-    // ② saveAgentDefinition：既有定义传进去的供应商 / 模型名 = 落位前库里的值；新建定义的供应商为空
+    // ② saveAgentDefinition：既有定义传进去的供应商 / 模型名 / 思维配置 = 落位前库里的值；新建定义的供应商为空
     expect(savedDefs.length).toBeGreaterThan(0);
     for (const def of savedDefs) {
       const prior = before[def.id];
       if (prior) {
         expect(def.modelProviderId, `saveAgentDefinition(${def.id}) 传入的供应商`).toBe(prior.modelProviderId);
         expect(def.modelName, `saveAgentDefinition(${def.id}) 传入的模型名`).toBe(prior.modelName);
+        expect(def.thinkingJson ?? null, `saveAgentDefinition(${def.id}) 传入的思维配置`).toEqual(prior.thinkingJson);
       } else {
         expect(def.modelProviderId, `新建定义 ${def.id} 的供应商`).toBeNull();
       }
     }
-    // ③ 库里逐条对账：既有定义的绑定原样；apply 新建的定义没有供应商绑定
+    // ③ 库里逐条对账：既有定义的模型配置原样；apply 新建的定义没有供应商绑定
     const after = defModelBindings();
-    for (const [id, binding] of Object.entries(before)) {
-      expect(after[id], `定义 ${id} 的模型绑定`).toEqual(binding);
+    for (const [id, config] of Object.entries(before)) {
+      expect(after[id], `定义 ${id} 的模型配置`).toEqual(config);
     }
-    for (const [id, binding] of Object.entries(after)) {
+    for (const [id, config] of Object.entries(after)) {
       if (before[id]) continue;
-      expect(binding.modelProviderId, `apply 新建的定义 ${id}`).toBeNull();
+      expect(config.modelProviderId, `apply 新建的定义 ${id}`).toBeNull();
     }
   });
 

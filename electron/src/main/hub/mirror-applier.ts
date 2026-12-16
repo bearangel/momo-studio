@@ -625,6 +625,10 @@ async function applyConfig(
           def.modelProviderId = existing.modelProviderId;
           def.modelName = existing.modelName ?? def.modelName;
         }
+        // 思维配置同样取 DB 现值原样保留（口径同 agent/builtin.ts 启动再同步：模型三字段 +
+        // 思维配置都是用户配置）。YAML 不携思维配置，不保留就会被 upsert 清成 NULL；
+        // 不挂在「有没有绑定」上——它是独立的配置项，没有绑定的定义上同样不该丢
+        def.thinkingJson = existing.thinkingJson ?? null;
       }
       saveAgentDefinition(def);
       defId = def.id;

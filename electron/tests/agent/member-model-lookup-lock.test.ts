@@ -59,8 +59,8 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
   'plugin/agent-sync.ts': { hits: 5, note: '插件重注册时沿用定义上已有的模型' },
   'hub/publish.ts': { hits: 3, note: '把定义序列化成 manifest（发布的是模板）' },
   'hub/mirror-applier.ts': {
-    hits: 4,
-    note: '镜像落位复用既有 custom 定义时保留目标本机已配的模型绑定（D4 自愈①：读定义自身的供应商与模型名，写回同一份）；'
+    hits: 5,
+    note: '镜像落位复用既有 custom 定义时保留目标本机已配的模型绑定与思维配置（D4 自愈①：读定义自身的供应商、模型名、思维配置，写回同一份）；'
       + '模型配平链与自愈②读成员行的生效模型、写成员覆盖，不读不写定义的模型',
   },
   'agent/spawn-helpers.ts': {
