@@ -6,6 +6,20 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 任务看板 UI 优化（新建 / 编辑任务弹窗双栏 + 任务详情抽屉拖宽切双栏）
+
+依据 spec `docs/specs/2026-12-15-task-board-ui-design.md`（附录 A 为负责人裁定、附录 B 为 Builder Check 评审裁定 R1–R6、附录 C 为实施期修订 C1–C23）与计划 `docs/plans/2026-12-15-task-board-ui.md`（8 个任务；执行期修订见文末）。分支 `feat/task-board-ui`（基线 `main@b55df70f`，合并提交 `7b61b043`）；消费面矩阵 `.omo/feature-matrices/2026-12-15-task-board-ui.md`（gitignored，W1–W5 已回填）；真机验收报告 `.omo/qa-reports/2026-12-15-task-board-ui/report.md`（gitignored；隔离实例 34 个测试点 pass 30 / fail 1〔spec §6 图标表述，已改准〕/ n-a 3，P0–P2 为零）；执行台账 `.superpowers/sdd/2026-12-15-task-board-ui/progress.md`。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.98`）。** 背景：负责人反馈新建任务表单一列字段过多、经常超出一屏且描述框只有 80px；任务详情是 380px 窄抽屉，长描述没法正常看、布局杂乱。
+
+### 改动
+
+- **新建 / 编辑任务弹窗 840px 双栏**（`CreateTaskDialog.tsx` / `EditTaskDialog.tsx`）：内容区壳 `flex-initial h-[600px] overflow-hidden`（视口内容区高 ≥ 763.5px 时定高 600，否则收缩保 footer 可见）；栅格 `grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-5`——左栏承载全部表单字段并栏内滚动（`[scrollbar-gutter:stable]` 落在左栏滚动容器，不再经 `bodyClassName` 传给壳），右栏描述整高（label→框 4px）。批量模式同壳（左配置、右批量任务书 `resize-none`）；无路由入口（会话内 `InlineTaskSuggestion`）切批量回落 520 单列整高，判定单源 `mode === 'batch' && !routingAvailable`，切回单任务恢复 840。两弹窗的栅格壳各自内联、不抽共享组件。
+- **任务详情抽屉单列分区重排**（`TaskDetailPanel.tsx`）：380px → 默认 640px；头部两行（#id + 徽标 / 标题）；「任务描述」卡（`max-h-[220px]` 内滚，空描述与纯空白描述常驻「暂无描述」）/ 基本信息 / run 时间线 / 未决请求 / 验收操作 / 变更查看 / 进入执行会话；头部与操作栏固定、滚动区内滚；操作栏分组——主操作组 + 右侧描边「取消任务」。
+- **左缘手柄拖宽**（`TaskDetailDrawer.tsx` + `ui.store.ts`）：范围 480–1200、视口 80% 钳制（下限保底 480）且拖拽预览同受钳制（所见即所得）；**轻点不落库**（起点取按下时的显示宽度，仅当所见宽度变化才提交；提交值只钳 [480,1200]——存意图，视口钳制只在渲染期、不覆写存储值）；双击重置 640；`ui.taskDetail.v1` 全局持久化（读取校验：非数值 / 超界回默认）。
+- **`width >= 900` 切双栏**：左功能区 `minmax(0,1.2fr)` / 右描述 `minmax(0,1fr)`，两列各自独立滚动；跨阈值时 `TaskChangesView` 被 React 重建（展开态重置，已接受）；`TaskDetailPanel` 的 `width` prop 可选、缺省 640。
+- **终审修复波**：描述卡 / 头部标题行 / 警示块 / 打回理由块加 `break-words`（无空格长路径 / URL 在块内折行，不再出横向滚动条）。
+- **不变项**：纯 renderer 布局重构——提交载荷 / IPC / 主进程 / 数据库零改动；字段状态机（F4 footer `form` 关联 / K8 预填快照 / `RecurrenceField` 挂载回调契约 / ESC 让位 / F6）逐字保留。已知限制：视口宽 < 1125 时双栏不可达（应用窗口 `minWidth: 960`）；Tab 序随 DOM（描述框排在左栏各字段之后）。
+- **门禁与悬置**：合并结果上 electron 777 文件 / 8998 用例、renderer 310 文件 / 5069 用例全绿；整分支终审 0 Critical / 0 Important。**会话内入口预填、520 回落、批量最高形态三项待负责人带模型实例复验；remote 路由 / peer 草稿形态需接 hub 的实例复验；拖拽后有无文字选区残留待真机目视；Windows 实机未验。**
+
 ## [未发布] — 全类型模糊跳词搜索、高性能文件索引与文件夹引用（alpha.98 打包）
 
 `2.1.0-alpha.98`。本轮打包覆盖 12-14/15 合入的三批特性；本节补「全类型模糊跳词搜索、高性能文件索引与文件夹引用」此前缺失的研发账本（上游只有提交与设计文档），另两批账本见下方小节（快速会话 / 协作会话体验优化、模型供应商流空闲超时可配置）。
