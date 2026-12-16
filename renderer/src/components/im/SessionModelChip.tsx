@@ -103,9 +103,10 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
     if (leader === null) return;
     const leaderId = leader.instanceId;
     if (!(await applyOverride(session.id, [leaderId], model))) return;
-    // 回包时已切走会话：store.members 是别的会话的，不弹同步窗
+    // 回包时已切走会话：store.members 是别的会话的，不弹同步窗（setModelOverride 成功时已把清单
+    // 与它的归属一起换成回包，这里只需要核对「它仍是激活会话」）
     const store = useSessionStore.getState();
-    if (store.activeSessionId !== session.id || store.membersSessionId !== session.id) return;
+    if (store.activeSessionId !== session.id) return;
     // 其余成员里只有可用的才算「受影响成员」（控制者裁定：插件已停用的不能运行，不列入、不计入、不参与）；
     // 一个都没有（单人会话 / 其余全不可用）就不弹（§9.5）
     const others = availableMembers(store.members.filter((m) => m.instanceId !== leaderId)).map(toSyncMember);
