@@ -777,13 +777,12 @@ describe('buildTurnModelOverride', () => {
 
 const MEMBER_MODEL_SRC = path.resolve(__dirname, '../../src/main/agent/member-model.ts');
 
-/** 允许的依赖面（设计 §5「叶子模块」+ resolveMaxTokensParam / parseThinkingConfig 两个叶子工具模块） */
+/** 允许的依赖面（设计 §5「叶子模块」+ resolveMaxTokensParam 所在的 llm/model-catalog） */
 const ALLOWED_IMPORTS = [
   '../storage/db', // getDb
   '../llm/model-catalog', // resolveMaxTokensParam
-  '../llm/provider-presets', // parseThinkingConfig、ThinkingConfig 类型
-  './agent-queries', // rowToDef（定义行映射单点）
-  './provider-crud', // getProvider、resolveStreamIdleTimeoutMsOverride
+  './agent-queries', // rowToDef、parseThinkingJsonColumn（定义行映射与 thinking_json 列解析的单点）
+  './provider-crud', // getProvider、resolveStreamIdleTimeoutMsOverride、DEFAULT_STREAM_IDLE_TIMEOUT_SEC
   './runtime-config', // TurnModelOverride（仅类型）
   './spawn-helpers', // resolve 系列
   './types', // AgentDefinition、MemberModelRef（仅类型）

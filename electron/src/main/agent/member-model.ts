@@ -11,16 +11,16 @@
 // 配置；成员 / 会话这层留空 = null，表示跟随模型级（provider_models 里该模型的 thinking →
 // auto），不继承定义的——定义的思维配置是给定义的模型调的，换到别的模型上档位可能越界。
 // 真正的请求参数由 resolveThinkingConfig 按「有效定义」（applyMemberModel 的产出）解析。
+// thinking_json 列的解析走 agent-queries.parseThinkingJsonColumn（三层读取点的共用单点）。
 //
 // 叶子纪律（源码读取型锁 tests/agent/member-model.test.ts）：只依赖 storage/db、
-// llm/model-catalog、llm/provider-presets、agent-queries、provider-crud、spawn-helpers 的
-// resolve 系列与类型模块；禁止 import 注册表 / 路由 / start-chain。
+// llm/model-catalog、agent-queries、provider-crud、spawn-helpers 的 resolve 系列与类型模块；
+// 禁止 import 注册表 / 路由 / start-chain。
 // 降级策略不在此处：SQL 异常直接向上抛，由调用方各自决定（同 agent-model-ref）。
 
 import { getDb } from '../storage/db';
 import { resolveMaxTokensParam } from '../llm/model-catalog';
-import { parseThinkingConfig, type ThinkingConfig } from '../llm/provider-presets';
-import { rowToDef, type AgentDefRow } from './agent-queries';
+import { parseThinkingJsonColumn, rowToDef, type AgentDefRow } from './agent-queries';
 import {
   DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
   getProvider,
@@ -65,19 +65,6 @@ interface MemberDefinitionRow extends MemberModelRow {
 }
 
 /**
- * thinking_json 列的读法（与 agent-queries.rowToDef 同款）：坏 JSON 或形状不合法读回 null
- * （= 跟随模型级），单行坏数据不炸读取点。
- */
-function readThinkingJson(text: string | null): ThinkingConfig | null {
-  if (text === null) return null;
-  try {
-    return parseThinkingConfig(JSON.parse(text) as unknown);
-  } catch {
-    return null;
-  }
-}
-
-/**
  * 成员配置是否在场：供应商与模型名两列都写了才算——写入路径恒同时写 / 同时清，
  * 半截行（手工改库的产物）按没有配置处理，继续跟随定义，不产出空模型名。
  */
@@ -86,7 +73,7 @@ function memberOverrideOf(row: MemberModelRow | undefined): MemberModelRef | nul
   return {
     providerId: row.model_provider_id,
     modelName: row.model_name,
-    thinkingJson: readThinkingJson(row.thinking_json),
+    thinkingJson: parseThinkingJsonColumn(row.thinking_json),
   };
 }
 
@@ -140,7 +127,7 @@ export function resolveMemberModel(instanceId: string): ResolvedModel | null {
     source: 'definition',
     providerId: row.def_provider_id,
     modelName: row.def_model_name,
-    thinkingJson: readThinkingJson(row.def_thinking_json),
+    thinkingJson: parseThinkingJsonColumn(row.def_thinking_json),
   };
 }
 
@@ -160,7 +147,7 @@ export function resolveTurnModel(sessionId: string, instanceId: string): Resolve
       source: 'session',
       providerId: row.model_provider_id,
       modelName: row.model_name,
-      thinkingJson: readThinkingJson(row.thinking_json),
+      thinkingJson: parseThinkingJsonColumn(row.thinking_json),
     };
   }
   return resolveMemberModel(instanceId);

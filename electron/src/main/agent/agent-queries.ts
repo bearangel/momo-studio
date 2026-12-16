@@ -15,7 +15,7 @@
 // 断环先例：removeMcpRefsFromAgents 的放置决策（见 crud.ts 对应注释）。
 
 import { getDb } from '../storage/db';
-import { parseThinkingConfig } from '../llm/provider-presets';
+import { parseThinkingConfig, type ThinkingConfig } from '../llm/provider-presets';
 import type { AgentDefinition, WorkspaceAgentMember } from './types';
 import { agentUnavailableReason } from './definition-availability';
 
@@ -56,6 +56,22 @@ export interface WorkspaceMemberRow {
   icon_emoji?: string;
 }
 
+/**
+ * thinking_json 列的共用读法（agent_definitions / workspace_agent_members /
+ * session_model_overrides 三层同一口径，spec 2026-12-15-member-session-model-override §5.2）：
+ * NULL、坏 JSON、形状不合法一律读回 null（= 跟随模型级），单行坏数据不炸读取点。
+ * 只做解析与形状守卫，不做层间继承——哪一层的值由调用方决定。
+ * 三层的读取点都从这里取，不要各写一份 try/catch。
+ */
+export function parseThinkingJsonColumn(text: string | null): ThinkingConfig | null {
+  if (text === null) return null;
+  try {
+    return parseThinkingConfig(JSON.parse(text) as unknown);
+  } catch {
+    return null;
+  }
+}
+
 /** 将 DB 行（snake_case + JSON 字符串）转换为强类型 AgentDefinition */
 export function rowToDef(row: AgentDefRow): AgentDefinition {
   return {
@@ -78,15 +94,8 @@ export function rowToDef(row: AgentDefRow): AgentDefinition {
     modelName: row.model_name,
     createdAt: row.created_at,
     taskDriven: row.task_driven === 1,
-    // v31：坏值容错读回 null（继承模型级），单行坏数据不炸列表
-    thinkingJson: (() => {
-      if (row.thinking_json === null) return null;
-      try {
-        return parseThinkingConfig(JSON.parse(row.thinking_json) as unknown);
-      } catch {
-        return null;
-      }
-    })(),
+    // v31：坏值容错读回 null（继承模型级），单行坏数据不炸列表（解析单点 parseThinkingJsonColumn）
+    thinkingJson: parseThinkingJsonColumn(row.thinking_json),
     // 工作空间维度 v1.1：坏 JSON 容错读回 []（缺列=迁移前旧行，null 默认值覆盖）
     deniedTools: (() => {
       try {
