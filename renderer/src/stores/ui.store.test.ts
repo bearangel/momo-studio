@@ -254,7 +254,7 @@ describe('ui.store 任务详情抽屉宽度持久化', () => {
     localStorage.clear();
   });
 
-  it('默认宽度 640，常量边界与设计一致；无持久化/损坏 JSON/超界值回落默认 640', async () => {
+  it('默认宽度 640，常量边界与设计一致；无持久化/损坏 JSON/超界值/非数值回落默认 640', async () => {
     const mod = await loadStore();
     expect(mod.TASK_DETAIL_WIDTH_MIN).toBe(480);
     expect(mod.TASK_DETAIL_WIDTH_DEFAULT).toBe(640);
@@ -276,6 +276,22 @@ describe('ui.store 任务详情抽屉宽度持久化', () => {
     localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: 20000 }));
     const modTooLarge = await loadStore();
     expect(modTooLarge.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 读取侧的类型守卫（typeof number + isFinite）：三种非数值一律回默认 640，不信任、不转换补救
+    // width 为 null（旧数据 / 手改 localStorage）
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: null }));
+    const modNull = await loadStore();
+    expect(modNull.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // width 是数字字符串（"780" 不是 780——不隐式转换）
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: '780' }));
+    const modString = await loadStore();
+    expect(modString.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 整个 JSON 不是对象（数组能过 typeof 守卫，靠取不到 width 落到默认）
+    localStorage.setItem(DETAIL_KEY, '[1,2]');
+    const modNonObject = await loadStore();
+    expect(modNonObject.useUiStore.getState().taskDetailWidth).toBe(640);
   });
 
   it('setTaskDetailWidth(780) 钳制取整并持久化到 ui.taskDetail.v1', async () => {

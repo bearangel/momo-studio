@@ -1103,6 +1103,8 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     expect(card).toHaveClass('bg-surface-2', 'max-h-[220px]', 'overflow-y-auto');
     // §5.4 描述卡定值：border-subtle + rounded-md + p-3，纯文本 whitespace-pre-wrap 维持
     expect(card).toHaveClass('border', 'border-subtle', 'rounded-md', 'p-3', 'whitespace-pre-wrap');
+    // 终审修复波 M1：无空格的长路径 / URL 在卡内折行（jsdom 量不了布局，这里只锁类名在位）
+    expect(card).toHaveClass('break-words');
     // 描述文本在卡内（逐字保留换行；查询串用压平形态，见 DESC_FLAT）
     const descEl = within(card).getByText(DESC_FLAT);
     expect(descEl).toHaveClass('whitespace-pre-wrap');
@@ -1122,6 +1124,29 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     expect(card).toHaveClass('bg-surface-2', 'max-h-[220px]', 'overflow-y-auto');
   });
 
+  it('描述只含空白（空格 / 换行）→ 也显示「暂无描述」，不渲染空白正文（终审修复波 M4）', async () => {
+    // 只含空格与换行的描述对真值判断为「有内容」——改前会渲染成一张空白卡
+    const BLANK = '  \n ';
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', description: BLANK }));
+    const { unmount } = render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    expect(await screen.findByText('任务描述')).toBeInTheDocument();
+    let card = screen.getByTestId('task-detail-desc-card');
+    expect(within(card).getByText('暂无描述')).toBeInTheDocument();
+    // 卡里只有空态 span：没有落一个只含空白的正文文本节点
+    expect(card.textContent).toBe('暂无描述');
+    expect(card.children).toHaveLength(1);
+    expect(card.firstElementChild).toHaveClass('text-tertiary');
+    unmount();
+
+    // 有非空白内容就渲染正文，且渲染原文——判断用 trim()，首尾空白与换行逐字保留（不被 trim 掉）
+    const PADDED = '  正文首尾的空白要保留\n第二行  ';
+    mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', description: PADDED }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    card = await screen.findByTestId('task-detail-desc-card');
+    expect(card.textContent).toBe(PADDED);
+    expect(within(card).queryByText('暂无描述')).toBeNull();
+  });
+
   it('基本信息分区：meta 网格类名（grid-cols-2 gap-x-4 gap-y-2）', async () => {
     // startedAt 置位：让条件字段「执行进度」也进网格（字段集与条件渲染不变）
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress', startedAt: 1000 }));
@@ -1129,7 +1154,7 @@ describe('单列分区重排（spec 2026-12-15 §5.4）', () => {
     const title = await screen.findByText('基本信息');
     // 分区标题之后紧跟 meta 网格容器
     const grid = title.nextElementSibling as HTMLElement;
-    expect(grid).toHaveClass('grid', 'grid-cols-2', 'gap-x-4', 'gap-y-2');
+    expect(grid).toHaveClass('grid', 'grid-cols-2', 'gap-x-4', 'gap-y-2', 'text-xs');
     // 字段集不变：常驻字段与条件字段的标签都在网格内
     expect(within(grid).getByText('优先级')).toBeInTheDocument();
     expect(within(grid).getByText('创建时间')).toBeInTheDocument();
@@ -1343,6 +1368,8 @@ describe('双栏布局（spec §5.5，阈值 900）', () => {
     const card = within(colDesc).getByTestId('task-detail-desc-card');
     expect(card).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
     expect(card).not.toHaveClass('max-h-[220px]');
+    // 终审修复波 M1：双栏描述卡与单列同款——无空格的长路径 / URL 在卡内折行
+    expect(card).toHaveClass('whitespace-pre-wrap', 'break-words');
     expect(card).toHaveTextContent('修复导出 PDF 中文乱码');
 
     // 头部通栏：头部是体区的前一个兄弟（面板根的直接子节点），不落在任一列内
