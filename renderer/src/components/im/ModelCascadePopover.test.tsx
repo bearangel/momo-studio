@@ -881,6 +881,38 @@ describe('ModelCascadePopover · 可达性：关闭后焦点还给触发件；Es
     expect(document.activeElement).toBe(document.body);
   });
 
+  it('关闭时焦点还指着浮层里的元素（聚焦的元素刚被移除、浏览器还没把 activeElement 修正回 body 的那一拍）→ 照常还给触发件', async () => {
+    render(<Harness />);
+    const trigger = await openFromTrigger();
+    const inside = popover();
+    // jsdom 在聚焦元素被移除的同步段就把 activeElement 修正回 body，造不出那一拍——这里直接桩住读取
+    Object.defineProperty(document, 'activeElement', { configurable: true, get: () => inside });
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    } finally {
+      // 原 getter 在 Document.prototype 上：删掉这层自己的桩即恢复（trigger.focus() 写的是真实焦点，不受桩影响）
+      Reflect.deleteProperty(document, 'activeElement');
+    }
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('关闭前焦点已经去了浮层外的别处（如另一个输入框）→ 不抢回来，焦点留在那里', async () => {
+    render(<Harness />);
+    await openFromTrigger();
+    const elsewhere = document.createElement('input');
+    document.body.appendChild(elsewhere);
+    try {
+      elsewhere.focus();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+      // 改前：清理里无条件把焦点还给触发件——别的界面（如 ⌘N 打开的会话发起器搜索框）刚拿到的焦点被抢走
+      expect(document.activeElement).toBe(elsewhere);
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
   it('Esc：preventDefault + stopPropagation 都被调用（不再往别的 Esc 监听器外传）', async () => {
     render(<Harness />);
     await openFromTrigger();

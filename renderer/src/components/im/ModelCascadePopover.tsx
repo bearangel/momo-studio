@@ -229,14 +229,22 @@ export function ModelCascadePopover({
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   // 打开即把焦点移进浮层——键盘 ↓ / → / Enter / Esc 直接可用；关闭（选完 / Esc / 点遮罩 / 触发件消失）时
-  // 把焦点还给触发件。触发件在关闭前已经不在文档里（如切走了会话）就不还，焦点留在原处
+  // 把焦点还给触发件。两种情况不还、焦点留在原处：触发件在关闭前已经不在文档里（如切走了会话）；
+  // 关闭前焦点已经去了浮层外的别处——如 ⌘N 打开的会话发起器刚聚焦了搜索框，浮层随后才收起，
+  // 这时再还就是把别的界面刚拿到的焦点抢回芯片。只在焦点还在浮层里、或落在 body 上（浮层卸载后
+  // 浏览器把焦点丢回 body）时才还
   useEffect(() => {
     const active = document.activeElement;
     returnFocusRef.current = active instanceof HTMLElement ? active : null;
-    rootRef.current?.focus({ preventScroll: true });
+    const root = rootRef.current;
+    root?.focus({ preventScroll: true });
     return () => {
       const trigger = returnFocusRef.current;
-      if (trigger !== null && trigger.isConnected) trigger.focus({ preventScroll: true });
+      if (trigger === null || !trigger.isConnected) return;
+      const now = document.activeElement;
+      const focusElsewhere = now !== null && now !== document.body && !(root !== null && root.contains(now));
+      if (focusElsewhere) return;
+      trigger.focus({ preventScroll: true });
     };
   }, []);
 

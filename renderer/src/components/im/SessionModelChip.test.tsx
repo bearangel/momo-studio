@@ -22,6 +22,7 @@ import type { ModelProvider, ProviderModel, SessionMemberInfo, SessionSummary } 
 import { useSessionStore } from '../../stores/session.store';
 import { useUiStore } from '../../stores/ui.store';
 import { SessionModelChip } from './SessionModelChip';
+import { SessionLauncher } from './SessionLauncher';
 import { Toast, dismissToast } from '../ui/Toast';
 
 const SESSION_ID = 'sess-1';
@@ -143,6 +144,26 @@ function Harness(): ReactElement {
   );
 }
 
+/** 芯片 + 全局会话发起器同屏：发起器的接线与 MainLayout 相同（open 取自 ui.store） */
+function ChipWithLauncher(): ReactElement {
+  const session = useSessionStore((s) => s.sessions.find((x) => x.id === s.activeSessionId)) ?? null;
+  const sessionLauncher = useUiStore((s) => s.sessionLauncher);
+  const closeSessionLauncher = useUiStore((s) => s.closeSessionLauncher);
+  return (
+    <>
+      {session && <SessionModelChip session={session} />}
+      <SessionLauncher
+        open={sessionLauncher.open}
+        anchorRect={sessionLauncher.anchorRect}
+        targetGroupId={sessionLauncher.targetGroupId}
+        targetGroupName={sessionLauncher.targetGroupName}
+        onClose={closeSessionLauncher}
+      />
+      <Toast />
+    </>
+  );
+}
+
 /** 主进程 setModelOverride 的边界桩：返回更新后的会话成员清单（sessionModel 按入参落） */
 function overrideReducer(sessionId: string, ids: string[], model: { providerId: string; modelName: string } | null) {
   expect(sessionId).toBe(SESSION_ID);
@@ -168,6 +189,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // 发起器是全局单例状态：上一条用例打开过就关掉，别让「发起器开着」漏进下一条（芯片见它开着就收浮层）
+  useUiStore.getState().closeSessionLauncher();
   dismissToast();
 });
 
@@ -772,6 +795,25 @@ describe('SessionModelChip · 显示的是主智能体的模型', () => {
       useUiStore.getState().openSessionLauncher({ anchorRect: null });
     });
     await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+  });
+
+  it('发起器打开、模型浮层随之收起时：焦点留在发起器的搜索框，不被浮层关闭时的「还给触发件」抢回芯片', async () => {
+    seed([LEADER]);
+    render(<ChipWithLauncher />);
+    // 真实鼠标点按钮的顺序：按钮先拿到焦点、click 再打开——浮层记下的「触发件」才是芯片按钮
+    chipMain().focus();
+    fireEvent.click(chipMain());
+    await screen.findByTestId('model-option-glm-4.7');
+    // ⌘N 的入口：MainLayout 调 openSessionLauncher，发起器在 effect 里聚焦搜索框，芯片随后才收起浮层
+    act(() => {
+      useUiStore.getState().openSessionLauncher({ anchorRect: null });
+    });
+    await waitFor(() => expect(screen.queryByTestId('model-cascade-popover')).not.toBeInTheDocument());
+    const search = screen.getByRole('textbox', { name: '搜索智能体、团队或最近使用的组合' });
+    // 发起器确实聚焦了搜索框（否则下面的断言是空转）
+    expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+    expect(document.activeElement).toBe(search);
+    expect(document.activeElement).not.toBe(chipMain());
   });
 });
 
