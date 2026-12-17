@@ -413,8 +413,8 @@ describe('SessionModelChip · 隐形垫片（D‴：吸收芯片的前 4px 收�
 // 给模型名套一条 grid-template-columns: minmax(16px, auto) 的轨道后，模型名元素的最小宽度才是 16px、最大宽度
 // 仍是全文，芯片的下限于是由各状态的固定项自动得出（未切换约 70px、临时态约 104px）。
 // 下限从 40px 降到 16px（终审修复波 R2）：40px 会把模型名窄于 40px 的芯片撑宽——「未配置」90 → 94、
-// 「gpt-5」85.8 → 94、「o3」68.6 → 94，所有列宽下都发生；16px 窄于任何常见的模型名，自然宽回到与 shrink-0
-// 基线逐值相同（task-11-12-evidence/task12-xin16-measure.md）。
+// 「gpt-5」85.8 → 94、「o3」68.6 → 94，所有列宽下都发生；16px 下只有极短的名字（如「o3」）还会被撑宽约 1.4px，
+// 其余模型名的自然宽回到与 shrink-0 基线逐值相同（task-11-12-evidence/task12-xin16-measure.md）。
 describe('SessionModelChip · 模型名网格轨道（候选辛：下限由各状态的固定项自动得出）', () => {
   const TRACK_CLASSES = 'grid grid-cols-[minmax(16px,auto)]';
   const track = (): HTMLElement => {

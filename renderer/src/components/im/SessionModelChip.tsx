@@ -180,7 +180,8 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
               直接放在按钮里时，芯片根（上面不写 min-w-*，下限取内容最小宽度）的下限等于芯片的自然宽，一行都让不动。
               套上这条轨道后模型名元素的最小宽度是 16px、最大宽度仍是全文，芯片的下限于是由各状态的固定项自动得出
               （未切换约 70px、临时态约 104px），改图标或间距不用人工同步。下限不取 40px：那样会把模型名窄于 40px 的
-              芯片撑宽（「未配置」「gpt-5」「o3」都变成 94px）；16px 窄于任何常见的模型名，自然宽与 shrink-0 基线相同。
+              芯片撑宽（「未配置」「gpt-5」「o3」都变成 94px）；16px 下只有极短的名字（如「o3」，文字宽 14.6px）还会被
+              撑宽约 1.4px，其余模型名的自然宽与 shrink-0 基线逐值相同。
               包裹层不加 aria-hidden——里面是可读文字。 */}
           <span className="grid grid-cols-[minmax(16px,auto)]">
             <span data-testid="session-model-chip-name" className="min-w-0 truncate">
