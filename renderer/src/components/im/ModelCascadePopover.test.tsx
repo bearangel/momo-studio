@@ -795,7 +795,7 @@ describe('ModelCascadePopover · 定值契约（设计 §10，逐项落到类名
 });
 
 // ═══════════ 7. 可达性（评审跟进）：焦点归还、Esc 不再外传 ═══════════
-describe('ModelCascadePopover · 可达性：关闭后焦点还给触发件；Esc 不再外传', () => {
+describe('ModelCascadePopover · 可达性：关闭后焦点还给触发件；Esc 不再往更外层传', () => {
   /** 触发件 + 受控开关的浮层：锚就是触发件本身（生产里头部芯片 / 成员行的模型控件） */
   function Harness({ removeTriggerOnClose = false }: { removeTriggerOnClose?: boolean }) {
     const [open, setOpen] = useState(false);
@@ -913,7 +913,7 @@ describe('ModelCascadePopover · 可达性：关闭后焦点还给触发件；Es
     }
   });
 
-  it('Esc：preventDefault + stopPropagation 都被调用（不再往别的 Esc 监听器外传）', async () => {
+  it('Esc：preventDefault + stopPropagation 都被调用（不再传给更外层的 Esc 监听器；同在 window 上的其它监听器不在本用例的保证之内）', async () => {
     render(<Harness />);
     await openFromTrigger();
     const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });

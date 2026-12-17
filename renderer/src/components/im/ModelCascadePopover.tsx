@@ -324,7 +324,10 @@ export function ModelCascadePopover({
       // 输入法组字中的按键不是给浮层的（同 SessionLauncher）
       if (e.isComposing) return;
       if (e.key === 'Escape') {
-        // Esc 归浮层（同 SessionLauncher）：preventDefault + stopPropagation，不再往别的 Esc 监听器外传
+        // Esc 归浮层（同 SessionLauncher）：preventDefault + stopPropagation——不再往更外层
+        //（document 等）的 Esc 监听器传。本监听在 window 冒泡阶段：stopPropagation 拦不住同在
+        // window 上的其它监听器（同一目标上的监听器各自照常触发，与注册先后无关），那些监听器
+        // 得自己看浮层开没开
         e.preventDefault();
         e.stopPropagation();
         onClose();
