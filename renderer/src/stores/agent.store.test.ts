@@ -252,12 +252,12 @@ describe('agent.store — v25 members（spec §5）', () => {
   });
 
   it('updateMemberApiKey(密钥)：成员没有生效模型（或不在清单里）→ providerId 传 null（主进程拒绝设置）', async () => {
-    // 定义与成员都没有模型：effectiveModel 为 null
+    // 旧载荷 / 存量夹具：根本没有 effectiveModel 这个键（默认夹具 MOCK_MEMBER 就没有）
     await useAgentStore.getState().loadMembers('ws-1');
     await useAgentStore.getState().updateMemberApiKey('inst-1', 'sk-x');
     expect(mockApi.agent.setMemberApiKeyOverride).toHaveBeenLastCalledWith('inst-1', 'sk-x', null);
 
-    // 旧载荷 / 存量夹具：根本没有 effectiveModel 这个键
+    // 定义与成员都没有模型：effectiveModel 为 null
     mockApi.agent.listMembers.mockResolvedValue([{ ...MOCK_MEMBER, effectiveModel: null }]);
     await useAgentStore.getState().loadMembers('ws-1');
     await useAgentStore.getState().updateMemberApiKey('inst-1', 'sk-x');
