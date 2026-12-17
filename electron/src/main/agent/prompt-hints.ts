@@ -1,7 +1,7 @@
 // electron/src/main/agent/prompt-hints.ts
 //
 // system prompt 动态注入段构造器（Task 13 自 runtime-entry.ts 迁出）。
-// 三类提示追加在基础 system prompt 之后：工具预算 / PM 任务拆分教学 / task 上下文。
+// 追加在基础 system prompt 之后：工具预算 / PM 任务拆分教学 / task 上下文 / 用户插话回应轮指令。
 
 import type { RuntimeConfig } from './runtime-config';
 import type { TaskContext } from '../memory';
@@ -154,4 +154,19 @@ export function buildMandateHint(opts: {
       '先用 todowrite 修正状态再输出总结结束本轮；严禁仅因列表未更新而重复执行已完成的工作或开启新一轮。',
   );
   return `\n\n${lines.join('\n')}`;
+}
+
+/**
+ * 用户插话回应轮指令（设计 2026-12-16-user-interjection-response「回应轮指令」一节）。
+ * chat loop 的 drain 读到带回应义务的用户插话后，下一次 LLM 请求不带工具——本段
+ * 追加在 system 消息的 mandate 段之后，指示模型只用正文回应插话、下一轮再继续原任务。
+ * 返回值与设计稿引用块逐字相等（不含段落分隔，由调用点在 mandate 段后补 `\n\n`）。
+ */
+export function buildSteerRespondHint(): string {
+  return (
+    '【用户插话】用户在你执行任务期间发来了消息（见对话中最近的 [用户中途补充]）。' +
+    '本轮不提供工具：请直接用正文回应——是问题就回答，是指令或补充就用一两句话确认你的理解和接下来的做法（不认同就说明理由）。' +
+    '不要总结整个任务，不要宣布任务完成；下一轮恢复工具后继续原任务。' +
+    '只依据已掌握的信息作答，不确定的地方直说，并说明你接下来会核实。'
+  );
 }

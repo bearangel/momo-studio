@@ -14,6 +14,8 @@
 //   (a) 无 user 挂靠 → 压缩后下一轮 tools=undefined，回合机械终止（收尾模式）
 //   (b) 有 user 挂靠 → 工具正常（续跑模式），mandate 段跨压缩存活
 //   (c) 收尾模式下 drain 出 steer → 清除收尾、恢复工具（spec §5.1 交互）
+//   (c') 收尾模式下 drain 出带 respond 的插话 → 先回应一轮（无工具）、再恢复工具
+//       （设计 2026-12-16-user-interjection-response R2）
 //   (d) task 域（currentTaskId 非空）compact 行为不变：工具正常、不进收尾
 //   (e) dispatch 子路径（parentStreamSessionId 非空）compact 不进收尾（第三态）
 //   (f) 压缩请求失败 → 报错反馈回填 LLM、messages 原样、不置收尾（可重试）
@@ -106,6 +108,8 @@ type Scripted = {
   text?: string;
   toolCall?: { name: string; arguments: Record<string, unknown> };
   emitSteer?: string;
+  /** emit 的 steer 带回应义务标记（设计 2026-12-16 R1：用户插话）——缺省不带键 */
+  emitSteerRespond?: true;
 };
 let script: Scripted[] = [];
 
@@ -152,7 +156,12 @@ function installScriptedProvider(): void {
         };
         yield { type: 'done', finishReason: 'tool_use' };
         if (step.emitSteer !== undefined) {
-          emitChildIpcMessage({ type: 'steer', streamSessionId: SID, body: step.emitSteer });
+          emitChildIpcMessage({
+            type: 'steer',
+            streamSessionId: SID,
+            body: step.emitSteer,
+            ...(step.emitSteerRespond === true ? { respond: true } : {}),
+          });
         }
       } else {
         yield { type: 'thinking', content: '' };
@@ -336,6 +345,22 @@ describe('compact 双态（chat 路径，spec §5.1/§7-2）', () => {
     const round2 = JSON.stringify(captured[1]!.messages);
     expect(round2).toContain('[用户中途补充] 请追加检查 Y');
     expect(out).toContain('先处理 Y');
+  });
+
+  it("(c') 收尾模式 + 带回应义务的插话 → 下一轮无工具（回应轮），回应后再恢复工具", async () => {
+    // 与 (c) 同一前提：无 user 挂靠，compact 置 wrapUpMode；插话带 respond——
+    // drain 清除收尾的同时登记回应义务，第 2 次请求是回应轮、第 3 次才恢复工具
+    script = [
+      { toolCall: { name: 'compact', arguments: {} }, emitSteer: '请追加检查 Y', emitSteerRespond: true },
+      { text: '收到，我会先检查 Y。' },
+      { text: '已检查 Y。' },
+    ];
+    const out = await runChatLoop('room-t', '压缩上下文', mkConfig(), mkCtx(), undefined, undefined, undefined, SID);
+    expect(captured.length).toBe(3);
+    expect(captured[1]!.tools).toBeUndefined();
+    expect(JSON.stringify(captured[1]!.messages)).toContain('[用户中途补充] 请追加检查 Y');
+    expect(Array.isArray(captured[2]!.tools)).toBe(true);
+    expect(out).toContain('已检查 Y');
   });
 
   it('(d) task 域（currentTaskId 非空）compact 行为不变：工具正常、不进收尾', async () => {

@@ -10,8 +10,10 @@
 //   2. 一次性门：无论模型是否修正，最多注入一次（防循环）
 //   3. 仅顶层 chat 路径触发（currentTaskId / parentStreamSessionId 路径不触发）
 //   4. 预算耗尽不触发（模型需要 todowrite 工具才有意义）
+//   5. 回应先于对账（设计 2026-12-16-user-interjection-response R2）：带回应义务的
+//      用户插话与滞留待办并存时，先走一轮无工具的回应，再带着工具进入校验轮
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { LLMMessage, StreamDelta } from '../../src/main/agent/llm-provider';
+import type { LLMMessage, LLMToolDef, StreamDelta } from '../../src/main/agent/llm-provider';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import type { TodoItem } from '../../src/main/agent/tools/todo-types';
 
@@ -42,6 +44,7 @@ import {
   __resetMemoryProviderForTest,
   type MemoryProvider,
 } from '../../src/main/memory';
+import { emitChildIpcMessage } from './child-ipc-sim';
 
 interface SentChunk {
   type: string;
@@ -54,6 +57,8 @@ const ROOM = '!room:todo-reconcile';
 const sentChunks: unknown[] = [];
 /** 每次 chatStream 调用捕获的 messages（断言合成条注入形态） */
 const capturedCalls: LLMMessage[][] = [];
+/** 每次 chatStream 调用捕获的 tools（回应轮 tools === undefined、恢复后是数组） */
+const capturedTools: Array<LLMToolDef[] | undefined> = [];
 
 function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
   return {
@@ -130,8 +135,12 @@ const stubProvider: MemoryProvider = {
 /** 脚本化 provider：每次调用弹出下一个生成器；同时捕获当次 messages */
 function scriptProvider(scripts: Array<() => AsyncGenerator<StreamDelta>>): ReturnType<typeof vi.fn> {
   let call = 0;
-  return vi.fn(async function* (messages: LLMMessage[]): AsyncGenerator<StreamDelta> {
+  return vi.fn(async function* (
+    messages: LLMMessage[],
+    tools?: LLMToolDef[],
+  ): AsyncGenerator<StreamDelta> {
     capturedCalls.push(messages.map((m) => ({ ...m })));
+    capturedTools.push(tools);
     const gen = scripts[Math.min(call, scripts.length - 1)]!;
     call++;
     yield* gen();
@@ -149,6 +158,7 @@ describe('runChatLoop 收尾校验轮（F1 mandate 死锁）', () => {
   beforeEach(() => {
     sentChunks.length = 0;
     capturedCalls.length = 0;
+    capturedTools.length = 0;
     vi.mocked(createLLMProvider).mockReset();
     __setMemoryProviderForTest(stubProvider);
     process.send = ((msg: unknown): boolean => {
@@ -270,5 +280,45 @@ describe('runChatLoop 收尾校验轮（F1 mandate 死锁）', () => {
         msgs.some((m) => m.role === 'user' && m.content.startsWith('[系统] 待办收尾校验')),
       ),
     ).toBe(false);
+  });
+
+  it('回应先于对账：带回应义务的插话 + 滞留 user 待办 → 先无工具回应一轮，再带工具进入校验轮', async () => {
+    __setTodosForTest(SSI, [
+      { id: 't1', subject: '委派 PixelMuse', status: 'in_progress', source: 'user' },
+    ]);
+    const chatStream = scriptProvider([
+      // 第 1 次：compact 内联工具把回合衔接到下一轮；done 后到达带 respond 的插话
+      async function* (): AsyncGenerator<StreamDelta> {
+        yield { type: 'tool_use', toolCall: { id: 'tc-compact', name: 'compact', arguments: {} } };
+        yield { type: 'done', finishReason: 'tool_use' };
+        emitChildIpcMessage({ type: 'steer', streamSessionId: SSI, body: '进度如何？', respond: true });
+      },
+      finalText('还在进行，委派 PixelMuse 之后会核对。'), // 第 2 次：回应轮
+      finalText('已核对，继续。'), // 第 3 次：恢复工具后的终文——返回后才触发校验
+      finalText('最终总结'), // 第 4 次：校验轮
+    ]);
+    vi.mocked(createLLMProvider).mockReturnValue({ chat: vi.fn(), chatStream } as never);
+
+    await runChatLoop(ROOM, '测试请求', makeConfig(), makeContext(), undefined, undefined, undefined, SSI);
+
+    expect(chatStream).toHaveBeenCalledTimes(4);
+    const hasReconcileNotice = (msgs: LLMMessage[]): boolean =>
+      msgs.some((m) => m.role === 'user' && m.content.startsWith('[系统] 待办收尾校验'));
+    // 第 2 次请求 = 回应轮：无工具，也还没有校验条（回应轮的正文不被当作终文）
+    expect(capturedTools[1]).toBeUndefined();
+    expect(hasReconcileNotice(capturedCalls[1]!)).toBe(false);
+    // 第 3 次请求恢复工具：回应已在上下文里，校验条在它返回之后才注入
+    expect(Array.isArray(capturedTools[2])).toBe(true);
+    const responseIdx = capturedCalls[2]!.findIndex(
+      (m) => m.role === 'assistant' && m.content.includes('还在进行'),
+    );
+    expect(responseIdx).toBeGreaterThan(-1);
+    expect(hasReconcileNotice(capturedCalls[2]!)).toBe(false);
+    // 第 4 次请求 = 校验轮：带工具，校验条排在回应之后（先回应、再对账）
+    expect(Array.isArray(capturedTools[3])).toBe(true);
+    const r4 = capturedCalls[3]!;
+    expect(r4.findIndex((m) => m.role === 'user' && m.content.startsWith('[系统] 待办收尾校验'))).toBeGreaterThan(
+      r4.findIndex((m) => m.role === 'assistant' && m.content.includes('还在进行')),
+    );
   });
 });

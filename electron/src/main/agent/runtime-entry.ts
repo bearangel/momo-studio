@@ -22,7 +22,7 @@ import { DirectContentIo } from '../files/file-io/content-io';
 import { createLLMProvider, toWireToolName, type LLMMessage, type LLMToolCall, type LLMToolDef } from './llm-provider';
 import type { ThinkingRequest } from '../llm/provider-presets';
 import { parseConfig, type RuntimeConfig, type TaskConfig, type ExpandedContext, type ExpandedImageItem } from './runtime-config';
-import { formatBudgetHint, formatDispatchHint, formatTaskHint, buildMandateHint, formatClockHint, formatWorkspaceHygieneHint } from './prompt-hints';
+import { formatBudgetHint, formatDispatchHint, formatTaskHint, buildMandateHint, buildSteerRespondHint, formatClockHint, formatWorkspaceHygieneHint } from './prompt-hints';
 import { logToolCall } from './tools/shared/audit';
 
 import {
@@ -1363,10 +1363,19 @@ export async function runChatLoop(
     userBody: resumeFirst && resumeFirst.role === 'user' ? resumeFirst.content : currentBody,
     steers: [] as string[],
   };
+  // 用户插话回应义务（设计 2026-12-16 R2）：回合级标记——drain 读到带 respond 的
+  // 插话即置位，其后第一次 LLM 请求不带 tools、system 在 mandate 段后追加回应
+  // 指令；回应轮返回即清除。声明必须早于 refreshSystem 的首个调用点（下方
+  // messages 组装后立即调用），故不与循环里的 wrapUpMode 等回合级标记相邻。
+  let respondOwed = false;
   const refreshSystem = (): void => {
     messages[0] = {
       role: 'system',
-      content: staticSystem + buildMandateHint({ ...mandate, streamSessionId }),
+      // 回应轮指令（R2）：只在欠回应时追加在 mandate 段之后（既有 drain 后的调用点原样复用）
+      content:
+        staticSystem +
+        buildMandateHint({ ...mandate, streamSessionId }) +
+        (respondOwed ? `\n\n${buildSteerRespondHint()}` : ''),
     };
   };
   // turn mandate（spec §5.1/§5.2）：与 todo-tools.hasPendingUserTodos 同谓词的本地取数
@@ -1919,7 +1928,11 @@ export async function runChatLoop(
       // 有 forceRoll 项先换行——旧行定格，新行承接本轮（切点安全：drain 在
       // 工具循环结束后，无悬空 tool_call 事件对）。回执行正好落在两行之间。
       const hasForceRoll = pendingSteers.some((s) => s.forceRoll === true);
-      if (hasNewTextSinceLastRoll || hasForceRoll) {
+      // 用户插话回应义务 R3：队列里有带 respond 的插话时同样先换行——不看有没有
+      // 新文本（用户消息行落库在前、换行段创建在后，回应因此显示在用户消息
+      // 下方；不换行则回应并进上方旧段）
+      const hasRespond = pendingSteers.some((s) => s.respond === true);
+      if (hasNewTextSinceLastRoll || hasForceRoll || hasRespond) {
         sendStreamChunk({ type: 'message_roll', streamSessionId });
         hasNewTextSinceLastRoll = false;
       }
@@ -2008,7 +2021,9 @@ export async function runChatLoop(
       // thinking/text/todo_update 同型。回执注入随带 receipt 标记（落库形状
       // 三键，toolCallsUsed 不进历史）——历史重建的标签分流与同键去重输入。
       // respond 标记随带（设计 2026-12-16 R5）：stream-relay 落库 payload.respond，
-      // turn-reconstructor 重放进 steers[] 时透传。
+      // turn-reconstructor 重放进 steers[] 时透传。同一标记在此登记回应义务（R2）
+      // ——本条插话已读入上下文，其后的第一次 LLM 请求不带工具。
+      if (item.respond === true) respondOwed = true;
       sendStreamChunk({
         type: 'steer',
         streamSessionId,
@@ -2085,8 +2100,10 @@ export async function runChatLoop(
 
     // turn mandate（spec §5.1）：收尾模式不传工具——模型无工具可调只能输出终文，
     // finishReason=stop 机械退出（先例：预算耗尽同样传 undefined）
-    const tools = wrapUpMode || budgetRemaining <= 0 ? undefined : chatTools;
+    // 用户插话回应轮（设计 2026-12-16 R2）与之同一出口：欠回应的那一次请求不传工具
+    const tools = respondOwed || wrapUpMode || budgetRemaining <= 0 ? undefined : chatTools;
     trace(`→ LLM #${round + 1}`, { model: config.modelName, msg: messages.length, tools: tools?.length ?? 0 });
+    if (respondOwed) trace('用户插话回应轮：本次请求不提供工具', { round: round + 1 });
 
     const toolCalls: LLMToolCall[] = [];
     let finishReason: 'stop' | 'tool_use' = 'stop';
@@ -2198,6 +2215,21 @@ export async function runChatLoop(
 
     // 本步完整生成（未被中断）→ 重试额度复位，下一步重新享有全额度
     streamRetries = 0;
+
+    // ─── 用户插话回应轮（设计 2026-12-16 R2 / INV-R1 / INV-R2）──────────────────
+    // 欠回应的那一次请求返回即算回应完毕：回应压回上下文（空文本不 push）、清除
+    // 标记、进入下一轮（恢复工具）。必须排在下方回合结束判定与收尾校验（F1 /
+    // 任务对账）之前——否则回应正文会被当作终文或对账材料，下一轮又无工具，模型
+    // 没法调 todowrite。本轮若仍返回 tool_calls，在此丢弃（assistant 消息只保留
+    // 正文）、不重试——回应轮不执行任何工具。
+    if (respondOwed) {
+      if (accumulatedText.trim() !== '') {
+        messages.push({ role: 'assistant', content: accumulatedText });
+      }
+      accumulatedText = '';
+      respondOwed = false;
+      continue;
+    }
 
     if (finishReason === 'stop' || toolCalls.length === 0) {
       // 任务宿主回合开态前置判定：旧 F1 与任务回合对账门禁的分界——任务 open 的
