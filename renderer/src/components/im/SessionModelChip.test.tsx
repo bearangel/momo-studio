@@ -2,7 +2,7 @@
 //
 // 会话头部模型芯片（spec 2026-12-15-member-session-model-override §9.3，定值 §10）：
 //   - 芯片三态：未切换显示配置模型名；临时显示模型名 +「临时」+ ✕；成员未配置模型显示「未配置」
-//     （旧载荷缺键同）；类名契约 max-w-[220px] shrink-[0.01]（根不写 min-w-*）/ 模型名网格轨道下限 40px / 图标 shrink-0 /
+//     （旧载荷缺键同）；类名契约 max-w-[220px] shrink-[0.01]（根不写 min-w-*）/ 模型名网格轨道下限 16px / 图标 shrink-0 /
 //     末尾隐形垫片（Review Focus 1，评审跟进各轮裁定）
 //   - 单人会话选择即生效（[leader]）；多成员会话先切主智能体、再弹「同步到其他成员？」（方案甲）；
 //     「同步到全部」= 其余成员 id；「仅主智能体」/ Esc / 关掉 = 不再调用
@@ -298,8 +298,8 @@ describe('SessionModelChip · 芯片三态', () => {
 describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标题不能被挤没）', () => {
   // 控制者裁定（评审跟进第五轮，候选辛）：标题先让位、芯片后收缩，下限由各状态的固定项自动得出——
   //   芯片根 shrink-[0.01]、不写任何 min-w-*：收缩份额压到约 0.3%，标题（flex-shrink 1）先吸收超约束；
-  //   根上不写 min-width 时下限 = 芯片的内容最小宽度；模型名外套一条最小 40px 的网格轨道（见「模型名网格轨道」一组），
-  //   这个下限才是「固定项 + 40」而不是模型名全文宽度（第四轮实测：不套轨道时芯片一行都让不动）
+  //   根上不写 min-width 时下限 = 芯片的内容最小宽度；模型名外套一条最小 16px 的网格轨道（见「模型名网格轨道」一组），
+  //   这个下限才是「固定项 + 16」而不是模型名全文宽度（第四轮实测：不套轨道时芯片一行都让不动）
   //   芯片末尾的隐形垫片吸收芯片的前 4px 收缩（见下一组用例），所以轻微超约束时模型名不出省略号
   it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + max-w-[220px] shrink-[0.01]，根上没有任何 min-w-*；模型名 truncate；图标 shrink-0', () => {
     seed([LEADER]);
@@ -395,20 +395,23 @@ describe('SessionModelChip · 隐形垫片（D‴：吸收芯片的前 4px 收�
   });
 });
 
-// ═══════════ 模型名网格轨道（控制者裁定候选辛，评审跟进第五轮）═══════════
+// ═══════════ 模型名网格轨道（控制者裁定候选辛，评审跟进第五轮；下限 16px 为 Ruling 41）═══════════
 // 不换行文字的最小宽度就是全文宽度：模型名直接放在按钮里时，芯片根（不写 min-w-*，下限取内容最小宽度）的下限
 // 等于芯片的自然宽，一行都让不动（第四轮实测，task-11-12-evidence/task12-round4-measure.md）。
-// 给模型名套一条 grid-template-columns: minmax(40px, auto) 的轨道后，模型名元素的最小宽度才是 40px、最大宽度
-// 仍是全文，芯片的下限于是由各状态的固定项自动得出（未切换约 94px、临时态约 128px）。
+// 给模型名套一条 grid-template-columns: minmax(16px, auto) 的轨道后，模型名元素的最小宽度才是 16px、最大宽度
+// 仍是全文，芯片的下限于是由各状态的固定项自动得出（未切换约 70px、临时态约 104px）。
+// 下限从 40px 降到 16px（终审修复波 R2）：40px 会把模型名窄于 40px 的芯片撑宽——「未配置」90 → 94、
+// 「gpt-5」85.8 → 94、「o3」68.6 → 94，所有列宽下都发生；16px 窄于任何常见的模型名，自然宽回到与 shrink-0
+// 基线逐值相同（task-11-12-evidence/task12-xin16-measure.md）。
 describe('SessionModelChip · 模型名网格轨道（候选辛：下限由各状态的固定项自动得出）', () => {
-  const TRACK_CLASSES = 'grid grid-cols-[minmax(40px,auto)]';
+  const TRACK_CLASSES = 'grid grid-cols-[minmax(16px,auto)]';
   const track = (): HTMLElement => {
     const parent = screen.getByTestId('session-model-chip-name').parentElement;
     if (!(parent instanceof HTMLElement)) throw new Error('模型名外面没有包裹层');
     return parent;
   };
 
-  it('模型名的父元素是一条网格轨道：类名全集 grid · grid-cols-[minmax(40px,auto)]（多一个少一个都不过）', () => {
+  it('模型名的父元素是一条网格轨道：类名全集 grid · grid-cols-[minmax(16px,auto)]（多一个少一个都不过）', () => {
     seed([LEADER]);
     render(<Harness />);
     expect(track().tagName).toBe('SPAN');

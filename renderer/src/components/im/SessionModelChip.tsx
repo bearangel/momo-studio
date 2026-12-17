@@ -16,7 +16,8 @@
 //   - 刷新：切换 / 恢复 / 同步后 store.setModelOverride 用 IPC 返回的清单更新 members；
 //     浮层打开时无条件后台重拉当前会话成员（空会话上删供应商会清掉临时行但没有任何推送）
 //   - 收缩（控制者裁定，评审跟进第五轮）：标题先让位、芯片后收缩，下限由各状态的固定项自动得出——芯片根
-//     max-w-[220px] shrink-[0.01]、不写 min-w-*；模型名外套一条最小 40px 的网格轨道；末尾一个隐形垫片吸收芯片的
+//     max-w-[220px] shrink-[0.01]、不写 min-w-*；模型名外套一条最小 16px 的网格轨道（下限由各状态的固定项自动得出，
+//     约 70px / 104px——不取 40px，那会把短名芯片撑宽）；末尾一个隐形垫片吸收芯片的
 //     前 4px 收缩（见 JSX 处注释）；真正让位的是模型名（min-w-0 truncate），「临时」标记与 ✕ 保持可见
 //   - 失败：主进程的中文原话经 toast 显示（useModelOverride，与成员面板同一份），不弹同步窗
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
@@ -168,11 +169,13 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
           className="inline-flex min-w-0 items-center gap-1.5 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-focus"
         >
           <Cpu size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
-          {/* 模型名网格轨道（控制者裁定，第五轮）：不换行文字的最小宽度就是全文宽度——模型名直接放在按钮里时，
-              芯片根（上面不写 min-w-*，下限取内容最小宽度）的下限等于芯片的自然宽，一行都让不动。套上这条轨道后
-              模型名元素的最小宽度是 40px、最大宽度仍是全文，芯片的下限于是由各状态的固定项自动得出
-              （未切换约 94px、临时态约 128px），改图标或间距不用人工同步。包裹层不加 aria-hidden——里面是可读文字。 */}
-          <span className="grid grid-cols-[minmax(40px,auto)]">
+          {/* 模型名网格轨道（控制者裁定，第五轮；下限 16px 为 Ruling 41）：不换行文字的最小宽度就是全文宽度——模型名
+              直接放在按钮里时，芯片根（上面不写 min-w-*，下限取内容最小宽度）的下限等于芯片的自然宽，一行都让不动。
+              套上这条轨道后模型名元素的最小宽度是 16px、最大宽度仍是全文，芯片的下限于是由各状态的固定项自动得出
+              （未切换约 70px、临时态约 104px），改图标或间距不用人工同步。下限不取 40px：那样会把模型名窄于 40px 的
+              芯片撑宽（「未配置」「gpt-5」「o3」都变成 94px）；16px 窄于任何常见的模型名，自然宽与 shrink-0 基线相同。
+              包裹层不加 aria-hidden——里面是可读文字。 */}
+          <span className="grid grid-cols-[minmax(16px,auto)]">
             <span data-testid="session-model-chip-name" className="min-w-0 truncate">
               {label}
             </span>
