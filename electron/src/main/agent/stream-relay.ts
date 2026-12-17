@@ -513,6 +513,8 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         // 线协议零变化）——包装在重建消费点 renderTurnBody 渲染，不在落库侧定型。
         // 回执注入（设计 2026-11-26 §6.8）：receipt 标记随 payload 落库——历史
         // 重建的标签分流与同键去重输入（普通 steer 不带，payload 形状零变化）。
+        // respond 标记（设计 2026-12-16 R5）同款条件透传：turn-reconstructor 重放
+        // 进 steers[] 时据此保留回应义务（不带时 payload 形状零变化）。
         const messageId = resolveMessageId(chunk.streamSessionId);
         if (!messageId) return;
         getEventBuffer().append({
@@ -522,6 +524,7 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
             body: chunk.body,
             ...(chunk.context ? { context: chunk.context } : {}),
             ...(chunk.receipt ? { receipt: chunk.receipt } : {}),
+            ...(chunk.respond === true ? { respond: true } : {}),
           },
         });
         return;

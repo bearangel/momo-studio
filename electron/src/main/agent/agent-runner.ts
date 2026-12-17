@@ -188,6 +188,13 @@ export interface SteerOptions {
   };
   /** 强制滚动（D12 / INV-6）：无新文本也先换行——回执行落在两行之间 */
   forceRoll?: true;
+  /**
+   * 回应义务标记（设计 2026-12-16-user-interjection-response R1）：这条 steer 是
+   * 用户插话，子进程读到后必得回应。显式声明、不靠子进程推断（排队提示 / 重复
+   * 派发拒绝提示都是裸 steer，周期超时聚合注入也带 'user_note'）。只在为 true
+   * 时随 IPC 下发——不带时载荷零变化。
+   */
+  respond?: true;
 }
 
 /** AgentRunner 构造选项 */
@@ -1257,6 +1264,7 @@ export class AgentRunner {
         ...(cycleEnded ? { cycleEnded } : {}),
         ...(opts?.receipt ? { receipt: opts.receipt } : {}),
         ...(opts?.forceRoll === true ? { forceRoll: true } : {}),
+        ...(opts?.respond === true ? { respond: true } : {}),
       });
       return true;
     } catch {

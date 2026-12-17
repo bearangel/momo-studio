@@ -620,6 +620,39 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: 'hello', context: ctx });
   });
 
+  it('15b. steer 带 respond 标记（真实落库链）未 drain → 事件 payload 与 steers[] 元素都透传 respond', async () => {
+    // 用户插话回应义务（设计 2026-12-16 R1 / R5）：respond 标记经 stream-relay 落进
+    // 事件 payload，再经 turn-reconstructor 重放进 steers[]——两跳都走真实生产链
+    //（生产者真实产出 → 消费者直接消费，不经手插的中间数据）。
+    insertOwnerMessage(SESSION_ID, '形态校验');
+    startStream('ss-respond-shape');
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-respond-shape', delta: '工作中' });
+    __flushEventBufferForTest();
+    // 其后无输出事件 → 未 drain
+    __routeChunkToBufferForTest({
+      type: 'steer',
+      streamSessionId: 'ss-respond-shape',
+      body: '先回答我',
+      respond: true,
+    });
+    __flushEventBufferForTest();
+
+    // 落库事件 payload：{ body, respond }（摘掉 stream-relay 的透传 → respond 缺失必红）
+    const rows = getDb()
+      .prepare(
+        `SELECT event_type, payload_json FROM message_events
+         WHERE message_id = ? ORDER BY seq ASC`,
+      )
+      .all(streamMessageId('ss-respond-shape')) as Array<{ event_type: string; payload_json: string }>;
+    const steerRow = rows.find((r) => r.event_type === 'steer');
+    expect(steerRow).toBeDefined();
+    expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: '先回答我', respond: true });
+
+    // 重放项透传（摘掉 turn-reconstructor 的透传 → steers[0] 缺 respond 必红）
+    const turn = await rebuildTurn('ss-respond-shape');
+    expect(turn.steers[0]).toEqual({ body: '先回答我', respond: true });
+  });
+
   it('16. 历史载荷兼容：steer 事件 payload 无 context 字段 → 渲染原样不包装', async () => {
     // 本特性未发布、无真实历史数据，但行为必须自洽：无 context 的 steer 事件
     // renderTurnBody(body, undefined) = 原样

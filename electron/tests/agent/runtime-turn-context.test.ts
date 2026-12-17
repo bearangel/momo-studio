@@ -39,6 +39,7 @@ vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runTaskChatLoop, runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import { isExpandedContext } from '../../src/main/agent/turn-context';
+import type { RebuiltTurn } from '../../src/main/agent/turn-reconstructor';
 import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import { closeDb } from '../../src/main/storage/db';
@@ -511,6 +512,76 @@ describe('steer drain 线协议（chunk emit 原文+context）', () => {
     expect(steerChunks).toHaveLength(1);
     expect(steerChunks[0]!.body).toBe('补充说明 X');
     expect('context' in steerChunks[0]!).toBe(false);
+  });
+
+  // === 用户插话回应义务（设计 2026-12-16 R1）：respond 标记沿线透传 ===
+  // 流向：steer IPC 消息 → 子进程入队项 → drain 发出的 steer chunk（重放项则从
+  // resumeTurn.steers 进队列）；respond 仅在为 true 时携带，本组只锁线协议形状。
+  // 流 id：runChatLoop 第 8 参（覆盖值）与 ctx.streamSessionId 必须相等（与生产一致）。
+
+  it('带 respond 的 steer → drain 发的 chunk 透传 respond 标记', async () => {
+    const sid = 's-respond-wire';
+    let callIndex = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        callIndex++;
+        if (callIndex === 1) {
+          yield { type: 'text', content: '先总结' };
+          yield {
+            type: 'tool_use',
+            toolCall: { id: 'c1', name: 'compact', arguments: { summary: 'S'.repeat(60) } },
+          };
+          yield { type: 'done', finishReason: 'tool_use' };
+          emitChildMessage({ type: 'steer', streamSessionId: sid, body: '现在起了哪些服务？', respond: true });
+          return;
+        }
+        yield { type: 'text', content: '现在起了两个服务' };
+        yield { type: 'done', finishReason: 'stop' };
+      }) as never,
+    });
+
+    const stats = { toolCallsUsed: 0 } as { toolCallsUsed: number; aborted?: boolean };
+    await runChatLoop('!room:t', '初始问题', makeConfig(), makeContext({ streamSessionId: sid }), stats, undefined, undefined, sid);
+
+    const steerChunks = wireChunks.filter(
+      (c): c is { type: 'steer'; streamSessionId: string; body: string; respond?: unknown } =>
+        typeof c === 'object' && c !== null && (c as { type?: string }).type === 'steer',
+    );
+    expect(steerChunks).toHaveLength(1);
+    expect(steerChunks[0]).toMatchObject({ type: 'steer', body: '现在起了哪些服务？', respond: true });
+  });
+
+  it('重放项带 respond（resumeTurn.steers）→ chunk 透传 respond；不带的重放项 chunk 无 respond 键', async () => {
+    const sid = 's-respond-replay';
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        yield { type: 'text', content: '收到' };
+        yield { type: 'done', finishReason: 'stop' };
+      }) as never,
+    });
+
+    // 断点前未读完的插话：respond 取自落库事件（turn-reconstructor 重放进 steers[]）
+    const resumeTurn: RebuiltTurn = {
+      messages: [{ role: 'user', content: '原始指令' }],
+      toolCallsUsed: 0,
+      steers: [{ body: '先回答我', respond: true }, { body: '不带标记的补充' }],
+      degenerate: false,
+    };
+
+    const stats = { toolCallsUsed: 0 } as { toolCallsUsed: number; aborted?: boolean };
+    await runChatLoop('!room:t', '原始指令', makeConfig(), makeContext({ streamSessionId: sid }), stats, undefined, undefined, sid, resumeTurn);
+
+    const steerChunks = wireChunks.filter(
+      (c): c is { type: 'steer'; streamSessionId: string; body: string; respond?: unknown } =>
+        typeof c === 'object' && c !== null && (c as { type?: string }).type === 'steer',
+    );
+    expect(steerChunks).toHaveLength(2);
+    expect(steerChunks[0]).toMatchObject({ type: 'steer', body: '先回答我', respond: true });
+    // 不带标记的重放项：chunk 形状不变（无 respond 键——toEqual 忽略 undefined 值的键，靠 in 锁）
+    expect(steerChunks[1]).toEqual({ type: 'steer', streamSessionId: sid, body: '不带标记的补充' });
+    expect('respond' in steerChunks[1]!).toBe(false);
   });
 });
 

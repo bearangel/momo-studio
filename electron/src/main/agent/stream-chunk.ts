@@ -184,6 +184,13 @@ export type StreamChunk =
        * 普通用户补充 steer 不带（线协议零变化）。
        */
       receipt?: { taskId: string; round: number; status: ReceiptStatus };
+      /**
+       * 回应义务标记（设计 2026-12-16-user-interjection-response R1 / R5）：带此标记的
+       * steer 项是用户插话——stream-relay 落库 payload.respond，turn-reconstructor
+       * 重放进 steers[] 时透传（断点续跑的重放项据此仍带回应义务）。只在为 true
+       * 时携带；其余 steer（排队提示 / 裁决材料 / 周期超时聚合等）不带。
+       */
+      respond?: true;
     };
 
 /**

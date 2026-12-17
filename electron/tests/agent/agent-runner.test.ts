@@ -819,7 +819,8 @@ describe('AgentRunner child exit 清理链（C2）', () => {
       forceRoll: true,
     });
 
-    // 缺省 steer（无 injectKind / 无 opts）：载荷无 receipt / forceRoll 键
+    // 缺省 steer（无 injectKind / 无 opts）：载荷无 receipt / forceRoll / respond 键
+    //（respond 只在为 true 时携带——toEqual 忽略值为 undefined 的键，「无此键」靠 in 锁）
     child.send.mockClear();
     expect(runner.steer('ss-i8', '普通补充', undefined)).toBe(true);
     const plain = child.send.mock.calls[0]![0] as Record<string, unknown>;
@@ -830,6 +831,7 @@ describe('AgentRunner child exit 清理链（C2）', () => {
     });
     expect('receipt' in plain).toBe(false);
     expect('forceRoll' in plain).toBe(false);
+    expect('respond' in plain).toBe(false);
 
     // 无活跃流 → false 且不 send
     child.send.mockClear();
@@ -838,6 +840,13 @@ describe('AgentRunner child exit 清理链（C2）', () => {
       forceRoll: true,
     })).toBe(false);
     expect(child.send).not.toHaveBeenCalled();
+
+    // 带回应义务的用户插话（设计 2026-12-16 R1）：respond 仅在为 true 时随 IPC 下发
+    child.send.mockClear();
+    expect(runner.steer('ss-i8', '现在起了哪些服务？', undefined, undefined, undefined, { respond: true })).toBe(true);
+    expect(child.send.mock.calls[0]![0]).toEqual({
+      type: 'steer', streamSessionId: 'ss-i8', body: '现在起了哪些服务？', respond: true,
+    });
   });
 
   it('R1 回归锁（复审）：退出路径 forced 空闲边沿仅在中止活跃任务时触发——崩溃触发、例行退出不触发、关机不触发', async () => {

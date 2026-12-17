@@ -1649,6 +1649,8 @@ export async function runChatLoop(
   // 在每一后续回合的会话重建里重复注入 skill/文件展开（spec D2 一次性注入）。
   // 回执注入（设计 2026-11-26 §6.8）：元素扩 receipt / forceRoll 两个可选字段
   // ——drain 据此贴标签、清本地在途、追扣预算、回已读确认与强制滚动。
+  // 用户插话回应义务（设计 2026-12-16 R1）：元素再扩 respond 可选字段——取自
+  // steer 消息 / 重放项，drain 发 steer chunk 时随带（=== true 才算）。
   const pendingSteers: {
     orig: string;
     context?: ExpandedContext;
@@ -1656,6 +1658,8 @@ export async function runChatLoop(
     receipt?: ReceiptSteerMeta;
     /** 强制滚动（§6.8）：无新文本也先换行——回执行落在两行之间（INV-6） */
     forceRoll?: true;
+    /** 回应义务标记（R1）：这条 steer 是用户插话；只在为 true 时携带 */
+    respond?: true;
   }[] = [];
   // v2.6.0 断点续跑：未消费 steer 重放——断点前到达但从未进入 LLM 上下文的
   // 中途补充重放进 pendingSteers，经既有 drain 路径注入（user 消息 / mandate
@@ -1665,6 +1669,7 @@ export async function runChatLoop(
     // C10（Task 5）：回执标记随重放透传——历史载荷三键（无 toolCallsUsed），
     // 补位 0 成 ReceiptSteerMeta（drain 追扣分支 0 不扣：用量经主进程重投面
     // 记账，此处不凭空补扣）；drain 据此走回执分支（贴标签 / 清在途 / 回已读）
+    // respond 标记同样随项透传（R1）：断点前未读完的用户插话续跑后仍带回应义务
     pendingSteers.push(
       ...resumeTurn.steers.map((s) => ({
         orig: s.body,
@@ -1672,6 +1677,7 @@ export async function runChatLoop(
         ...(s.receipt
           ? { receipt: { ...s.receipt, toolCallsUsed: 0 as number } }
           : {}),
+        ...(s.respond === true ? { respond: s.respond } : {}),
       })),
     );
   }
@@ -1688,6 +1694,7 @@ export async function runChatLoop(
       cycleEnded?: unknown;
       receipt?: unknown;
       forceRoll?: unknown;
+      respond?: unknown;
     };
     if (m.streamSessionId !== streamSessionId) return;
     if (m.type === 'abort') {
@@ -1749,9 +1756,13 @@ export async function runChatLoop(
       // v2.11 输入框上下文（spec 2026-09-16 §5.5）：steer context 与 task-config
       // 同一语义，但包装收口到 drain 消费点——此处只存原文 + 收窄后的 context
       //（isExpandedContext 防漂移载荷注入垃圾块）
+      // respond 标记取自消息、=== true 才算（设计 2026-12-16 R1：显式声明，子进程
+      // 不按 injectKind 推断）。上方回执分支不带——回执不触发回应轮（INV-R5），
+      // 主进程 injectReceipt 也从不下发 respond。
       pendingSteers.push({
         orig: m.body,
         context: isExpandedContext(m.context) ? m.context : undefined,
+        ...(m.respond === true ? { respond: true } : {}),
       });
     }
   };
@@ -1996,6 +2007,8 @@ export async function runChatLoop(
       // drain 由流末判定入 steers[]。纯事件追加（不动消息行状态），与
       // thinking/text/todo_update 同型。回执注入随带 receipt 标记（落库形状
       // 三键，toolCallsUsed 不进历史）——历史重建的标签分流与同键去重输入。
+      // respond 标记随带（设计 2026-12-16 R5）：stream-relay 落库 payload.respond，
+      // turn-reconstructor 重放进 steers[] 时透传。
       sendStreamChunk({
         type: 'steer',
         streamSessionId,
@@ -2010,6 +2023,7 @@ export async function runChatLoop(
               },
             }
           : {}),
+        ...(item.respond === true ? { respond: true } : {}),
       });
       drained = true;
     }

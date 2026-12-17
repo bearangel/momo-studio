@@ -519,13 +519,15 @@ function rebuildStreamMessages(
         } else {
           // 未 drain → 随 resume 载荷重放（C10）：回执标记透传（剥 ReceiptMeta
           // 的 kind 键——与落库 payload 三键同型），drain 走回执分支而非
-          // [用户中途补充] 重放
+          // [用户中途补充] 重放。respond 标记（设计 2026-12-16 R5）同款透传：
+          // 断点前未读完的用户插话续跑后仍带回应义务（=== true 才算，老载荷无此键）
           steers.push({
             body,
             ...(context ? { context } : {}),
             ...(receipt !== null
               ? { receipt: { taskId: receipt.taskId, round: receipt.round, status: receipt.status } }
               : {}),
+            ...(ev.payload.respond === true ? { respond: true } : {}),
           });
         }
         break;

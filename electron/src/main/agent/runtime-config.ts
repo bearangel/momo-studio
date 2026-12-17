@@ -367,6 +367,12 @@ export interface SteerReplayItem {
    * 双份）。历史载荷无此字段 → undefined（向后兼容）。
    */
   receipt?: { taskId: string; round: number; status: import('./receipt-meta').ReceiptStatus };
+  /**
+   * 回应义务标记（设计 2026-12-16-user-interjection-response R1 / R5）：这条未读完
+   * 的 steer 是用户插话——断点续跑重放进 pendingSteers 时随项透传，drain 发的
+   * steer chunk 照带 respond。历史载荷无此字段 → undefined（向后兼容）。
+   */
+  respond?: true;
 }
 
 /**
