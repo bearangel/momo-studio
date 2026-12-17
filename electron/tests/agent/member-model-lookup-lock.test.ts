@@ -16,9 +16,11 @@
 //   - 接收者名字里带 effective：解析链产出（applyMemberModel 的返回值，约定命名 effectiveDef）
 //     ——它就是「成员生效模型」本身，读它不算绕过解析链
 //   - SQL 里解析链的投影写法 CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS
-//     NOT NULL THEN m.model_provider_id ELSE d.model_provider_id END：**按文件登记**（下方
-//     PROJECTION_SITES，任务 5 评审 Minor #2——此前 COALESCE 全局豁免，任何文件写出同形都不受
-//     约束；逐列 COALESCE 在半截行上还与解析链口径不一致，任务 6 统一后不再豁免）
+//     NOT NULL THEN m.<列> ELSE d.<同列> END（列 = model_provider_id 或 model_name，两处常量
+//     同一判据——供应商列与模型名列都算）：**按文件登记**（下方 PROJECTION_SITES，任务 5 评审
+//     Minor #2——此前 COALESCE 全局豁免，任何文件写出同形都不受约束；逐列 COALESCE 在半截行上
+//     还与解析链口径不一致，任务 6 统一后不再豁免）。模型名列的投影也计次：它若被改成逐列
+//     COALESCE 或换了判据，登记的次数对不上即红（终审修复波 M7——此前只登记供应商列）
 //   - 注释
 // 断言**双向**：命中文件集合及各文件的命中数恰为下方允许清单——
 //   - 清单外的文件出现直读即红：新增读取点必须改走解析链（确属「定义」这一层的消费面，
@@ -89,8 +91,8 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
  */
 const PROJECTION_SITES: Record<string, { count: number; note: string }> = {
   'agent/agent-model-ref.ts': {
-    count: 1,
-    note: '判据的唯一一份 SQL 常量 MEMBER_OR_DEFINITION_PROVIDER_SQL——resolveAgentModelRef 与闸门的在跑数 SQL 都引用它',
+    count: 2,
+    note: '判据的两个 SQL 常量——供应商列 MEMBER_OR_DEFINITION_PROVIDER_SQL（resolveAgentModelRef 与闸门的在跑数 SQL 都引用它）与模型名列 MEMBER_OR_DEFINITION_MODEL_NAME_SQL（同一判据）',
   },
 };
 
@@ -171,11 +173,12 @@ const PROP_READ_RE = /\b([A-Za-z_$][\w$]*)\??\.(modelProviderId|modelName|thinki
 
 /**
  * 解析链在 SQL 里的投影写法：成员配置 ?? 定义，两列皆非空才算成员配置（与
- * member-model.ts memberOverrideOf 同判据）。出现处按文件登记（PROJECTION_SITES），
- * 登记过的才从直读里摘出去。
+ * member-model.ts memberOverrideOf 同判据）。列 = model_provider_id 或 model_name，
+ * THEN 与 ELSE 必须是同一列。出现处按文件登记（PROJECTION_SITES），登记过的才从直读里
+ * 摘出去。
  */
 const PROJECTION_RE =
-  /CASE\s+WHEN\s+m\.model_provider_id\s+IS\s+NOT\s+NULL\s+AND\s+m\.model_name\s+IS\s+NOT\s+NULL\s+THEN\s+m\.model_provider_id\s+ELSE\s+d\.model_provider_id\s+END/gi;
+  /CASE\s+WHEN\s+m\.model_provider_id\s+IS\s+NOT\s+NULL\s+AND\s+m\.model_name\s+IS\s+NOT\s+NULL\s+THEN\s+m\.(model_provider_id|model_name)\s+ELSE\s+d\.\1\s+END/gi;
 
 /** 接收者是不是「定义」这个类型的名字（解析链产出 effective* 不算） */
 function isDefinitionReceiver(name: string): boolean {
@@ -236,7 +239,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('扫描器自检（正则失效时这里先红，而不是空集合恒绿）', () => {
-  it('三种直读形态都算命中；写、解析链产出、非定义类型、注释、登记的投影写法、别的表都不算；逐列 COALESCE 算直读', () => {
+  it('三种直读形态都算命中；写、解析链产出、非定义类型、注释、登记的投影写法、别的表都不算；逐列 COALESCE 算直读；投影写法两列都计次、判据或列对不上的不算', () => {
     const src = [
       'const a = def.modelProviderId;', // A
       'const b = existing?.modelName;', // A
@@ -254,6 +257,10 @@ describe('扫描器自检（正则失效时这里先红，而不是空集合恒�
       'const s6 = `SELECT COALESCE(m.model_provider_id, d.model_provider_id) AS p FROM workspace_agent_members m JOIN agent_definitions d`;', // 逐列 COALESCE（半截行口径与解析链不一致）：算直读
       'const s7 = `SELECT COALESCE(m.model_provider_id, d.model_provider_id) AS p, d.model_provider_id AS q FROM workspace_agent_members m JOIN agent_definitions d`;', // 一条语句里直读与别的列并存：算一次
       'const s4 = `SELECT model_provider_id FROM workspace_agent_members`;', // 别的表：不算
+      'const s8 = `SELECT CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_name ELSE d.model_name END AS n FROM workspace_agent_members m JOIN agent_definitions d`;', // 模型名列的投影写法：计一次投影
+      'const s9 = `SELECT COALESCE(m.model_name, d.model_name) AS n FROM workspace_agent_members m JOIN agent_definitions d`;', // 模型名列改成逐列 COALESCE：不是投影写法（登记的次数对不上即红）
+      'const s10 = `SELECT CASE WHEN m.model_name IS NOT NULL THEN m.model_name ELSE d.model_name END AS n FROM workspace_agent_members m JOIN agent_definitions d`;', // 判据只有一列：不是投影写法
+      'const s11 = `SELECT CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_name ELSE d.model_provider_id END AS n FROM workspace_agent_members m JOIN agent_definitions d`;', // THEN / ELSE 不是同一列：不是投影写法，直读定义的供应商列
     ].join('\n');
     const { hits, projections } = scanSource(src);
     expect(hits.map((h) => `${h.kind}:${h.line}`)).toEqual([
@@ -266,8 +273,9 @@ describe('扫描器自检（正则失效时这里先红，而不是空集合恒�
       'sql:12',
       'sql:14',
       'sql:15',
+      'sql:20',
     ]);
-    expect(projections).toBe(1);
+    expect(projections).toBe(2);
   });
 });
 

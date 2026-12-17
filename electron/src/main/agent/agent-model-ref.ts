@@ -29,7 +29,9 @@ import { getDb } from '../storage/db';
 export const MEMBER_OR_DEFINITION_PROVIDER_SQL =
   'CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_provider_id ELSE d.model_provider_id END';
 
-/** 同一判据的模型名列投影（只在本模块的 resolveAgentModelRef 里用） */
+/** 同一判据的模型名列投影（只在本模块的 resolveAgentModelRef 里用）。两个常量的投影写法都登记在
+ *  直读锁 tests/agent/member-model-lookup-lock.test.ts 的 PROJECTION_SITES（两列各一处）——
+ *  改成逐列 COALESCE 或换判据，登记的次数对不上即红 */
 const MEMBER_OR_DEFINITION_MODEL_NAME_SQL =
   'CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_name ELSE d.model_name END';
 
