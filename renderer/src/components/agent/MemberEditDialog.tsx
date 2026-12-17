@@ -41,6 +41,7 @@ import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { isMemberOnline } from '../../lib/member-status';
+import { NO_MODEL_LABEL, modelLabelOf } from '../../lib/session-model-label';
 import { cn } from '../../lib/cn';
 import { Button } from '../ui/Button';
 import { Badge } from '../ui/Badge';
@@ -82,9 +83,6 @@ const EMPTY_PLUGIN_DELTAS: Pick<AssignmentDeltas, 'addedPluginTools' | 'removedP
   addedPluginTools: [],
   removedPluginTools: [],
 };
-
-/** 未配置模型时的占位（跟随定义但定义没有模型 / 生效模型为空） */
-const NO_MODEL_LABEL = '未配置';
 
 /** 思维配置逐值相等（mode 与 effort 都比；null 与任何对象不等） */
 function sameThinking(a: ThinkingConfig | null, b: ThinkingConfig | null): boolean {
@@ -160,11 +158,11 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
   /** 回到跟随定义的草稿（保存时写 null = 恢复跟随定义） */
   const restoreFollow = (): void => setOverriding(false);
 
-  // 跟随定义时显示的模型：成员此刻没有覆盖 → 生效模型就是定义的模型（成员清单带出的现算值）；
-  // 「恢复跟随定义」的草稿 → 成员此刻的生效模型还是它自己的覆盖，要看定义
+  // 跟随定义时显示的模型：成员此刻没有覆盖 → 生效模型就是定义的模型（成员清单带出的现算值；
+  // 空串 / null 都显示「未配置」）；「恢复跟随定义」的草稿 → 成员此刻的生效模型还是它自己的覆盖，要看定义
   const followModelName = member.modelOverride
     ? definitionModelName(def)
-    : (member.effectiveModel?.modelName ?? NO_MODEL_LABEL);
+    : modelLabelOf(member.effectiveModel);
 
   // 密钥覆盖归属提示要把供应商 id 换成显示名；跟随态不挂 picker（它在挂载时才拉供应商列表），
   // 所以有覆盖密钥时按需拉一次。取名失败只是回落显示 id，不让它打断弹窗。

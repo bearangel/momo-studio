@@ -28,6 +28,7 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useSessionStore } from '../../stores/session.store';
 import { useUiStore } from '../../stores/ui.store';
 import { UNAVAILABLE_LABEL, memberStatus } from '../../lib/member-status';
+import { modelLabelOf } from '../../lib/session-model-label';
 import { MemberEditDialog } from './MemberEditDialog';
 import { AgentConfigDialog } from './AgentConfigDialog';
 import { AddAgentDialog } from './AddAgentDialog';
@@ -247,11 +248,9 @@ function MemberCard({
         {/* 模型名格：flex-basis 与 min-width 同为 80px——换行判断按 basis 算，单行时占满操作行以外的宽度。
             里面的文字盒子不撑满：宽度 = 文字自然宽度、超长才截断——与修复前的盒子逐像素相同。
             内容 = 生效模型（成员配置 ?? 定义，2026-12-15 成员级模型配置 §9.2；electron 读清单时现算），
-            为空 =「未配置」 */}
+            空串 / null / 缺键都显示「未配置」（session-model-label 的 modelLabelOf，单一口径） */}
         <span className="flex min-h-[22px] min-w-[80px] grow basis-[80px] items-center">
-          <span className="min-w-0 truncate text-[11px] text-tertiary">
-            {member.effectiveModel?.modelName ?? '未配置'}
-          </span>
+          <span className="min-w-0 truncate text-[11px] text-tertiary">{modelLabelOf(member.effectiveModel)}</span>
         </span>
         {/* 徽标的定位壳：贴底、右缘、22px 高——单行时徽标位置与修复前相同；换行后落在操作行那一行的右端。
             不进文档流，不参与「模型名 + 操作行」的宽度分配；悬停让位（操作行浮现时隐藏） */}

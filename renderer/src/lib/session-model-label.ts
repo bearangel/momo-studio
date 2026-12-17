@@ -34,6 +34,15 @@ function nameOf(model: ModelRefLike | null | undefined): string | null {
   return name ? name : null;
 }
 
+/**
+ * 模型的显示名：模型名非空 → 模型名；空串 / null / 缺键 →「未配置」。
+ * 成员卡片与成员编辑弹窗显示成员生效模型时走这里（与三态判定同一口径）——不各写 `?.modelName ?? '未配置'`，
+ * 那样空串会渲染成一片空白。
+ */
+export function modelLabelOf(model: ModelRefLike | null | undefined): string {
+  return nameOf(model) ?? NO_MODEL_LABEL;
+}
+
 /** 三态判定：有临时 → temp；无临时、成员配置里有 → follow；都没有 → unconfigured */
 export function modelLineState(
   sessionModel: ModelRefLike | null | undefined,

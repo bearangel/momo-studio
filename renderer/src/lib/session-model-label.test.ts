@@ -6,12 +6,15 @@
 //   - 模型名为空（null / 空串）一律按「没有」——任务 10 评审口径，三处显示面共用一个判定点
 //   - 派生：当前生效的模型引用（浮层打勾 / 默认展开的供应商用）、「恢复默认（…）」行文案、主智能体选取
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   modelLineState,
   effectiveModelRef,
   resetLabelOf,
   resetTitleOf,
   leaderOf,
+  modelLabelOf,
   NO_MODEL_LABEL,
 } from './session-model-label';
 
@@ -115,5 +118,36 @@ describe('leaderOf（主智能体选取：带 isLeader 的那个；没有 isLead
 describe('NO_MODEL_LABEL', () => {
   it('占位文案是「未配置」', () => {
     expect(NO_MODEL_LABEL).toBe('未配置');
+  });
+});
+
+describe('modelLabelOf（成员生效 / 配置模型的显示名，单一口径）', () => {
+  it('模型名非空 → 模型名；空串 / null / 缺键 / 模型名缺键 →「未配置」', () => {
+    expect(modelLabelOf(CONFIGURED)).toBe('glm-4.7');
+    expect(modelLabelOf({ providerId: 'p-glm', modelName: '' })).toBe(NO_MODEL_LABEL);
+    expect(modelLabelOf(null)).toBe(NO_MODEL_LABEL);
+    expect(modelLabelOf(undefined)).toBe(NO_MODEL_LABEL);
+    // 模型名缺键（旧载荷 / 手工构造的残缺对象）
+    const missingName: Partial<typeof CONFIGURED> = { providerId: 'p-glm' };
+    expect(modelLabelOf(missingName as typeof CONFIGURED)).toBe(NO_MODEL_LABEL);
+  });
+
+  it('「未配置」的常量只在本模块一份：组件里不再自带 NO_MODEL_LABEL，也不写 `?.modelName ?? \'未配置\'`（空串会渲染成空白）', () => {
+    const root = path.resolve(__dirname, '..');
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(abs);
+        else if (/\.tsx$/.test(entry.name) && !/\.test\.tsx$/.test(entry.name)) {
+          const src = fs.readFileSync(abs, 'utf8');
+          if (/const\s+NO_MODEL_LABEL\s*=/.test(src) || /modelName\s*\?\?\s*['"]未配置['"]/.test(src)) {
+            offenders.push(path.relative(root, abs));
+          }
+        }
+      }
+    };
+    walk(root);
+    expect(offenders).toEqual([]);
   });
 });

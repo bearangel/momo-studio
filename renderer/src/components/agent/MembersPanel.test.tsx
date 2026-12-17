@@ -360,6 +360,23 @@ describe('MembersPanel — 卡片显示生效模型（spec 2026-12-15 §9.2）',
     expect(within(card).queryByText('单独设置')).not.toBeInTheDocument();
   });
 
+  it('生效模型的模型名是空串 → 同样显示「未配置」（空串 / null / 缺键一个口径，经 session-model-label 的 modelLabelOf）', async () => {
+    useAgentStore.setState({
+      members: [
+        {
+          ...MEMBER_NORMAL,
+          instanceId: 'inst-nc2',
+          modelOverride: null,
+          effectiveModel: { providerId: 'p2', modelName: '', thinkingJson: null },
+        },
+      ],
+    });
+    await renderLoaded();
+    const card = cardOf('评审员');
+    expect(within(card).getByText('未配置')).toBeInTheDocument();
+    expect(within(card).queryByText('单独设置')).not.toBeInTheDocument();
+  });
+
   it('徽标是中性档（引徽章同源常量 BADGE_TONE_CLASSES.neutral）：不用强调色 / 状态色', async () => {
     useAgentStore.setState({ members: [MEMBER_OVERRIDE] });
     await renderLoaded();

@@ -541,6 +541,20 @@ describe('MemberEditDialog — 模型区（成员配置，spec 2026-12-15 §9.1�
     expect(screen.getByTestId('member-model-following').textContent).toBe('未配置跟随定义');
   });
 
+  it('跟随定义态 + 生效模型的模型名是空串 → 同样显示「未配置」（空串 / null 一个口径，不留空白）', async () => {
+    render(
+      <MemberEditDialog
+        member={buildMember({
+          modelOverride: null,
+          effectiveModel: { providerId: 'p2', modelName: '', thinkingJson: null },
+        })}
+        def={buildDef({ modelProviderId: 'p2', modelName: '' })}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('member-model-following').textContent).toBe('未配置跟随定义');
+  });
+
   it('跟随定义态只改能力保存 → 不调 setMemberModel / updateDefinition（Review Focus 4），能力照常落库', async () => {
     render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
     await openGroup('Shell');
