@@ -440,3 +440,77 @@
 - 设计覆盖：§4（任务 1）、§5.1–5.2（2）、§5.3 十八处（3–9）、§5.4（3、4、10）、§6（6）、§7（7、8、10、12）、§8（4、8）、§9（10–12）、§10（11、12）、§11（9）、§12（5、8）、§13（1、全任务的旧载荷零变化锁）、§14（各任务）、§15（文档）。
 - Review Focus 五条各有所属任务的测试。
 - 类型一致：`MemberModelRef` / `ResolvedModel` / `TurnModelOverride` / `writeMemberModelOverride` / `setModelOverride` 在各任务间名称一致。
+
+## 执行期核对（2026-12-17 收尾追加）
+
+事实来源：执行台账 `.superpowers/sdd/2026-12-16-member-session-model-override/progress.md`（控制者的裁定与延后项以它为准；下文只做摘要）。设计侧的实施期修订见设计附录 C（R-P1–R-P12）。
+
+### 实际执行顺序
+
+计划 1 → 2 → 3 → 4 …；实际 **1+2 → 4+3 → 5 → 6 → 7+8 → 9 → 10 → 11+12 → 13**。两处调整：
+
+- **合并派单与合并评审**（Ruling 4，为省用量）：批次 = (1+2) (4+3) (5) (6) (7+8) (9) (10) (11+12) (13)，每批一个实现者、一个评审者，每任务仍各一个提交。
+- **任务 4 先于任务 3**（Ruling 2）：任务 3 的渲染层调用点要传 `member.effectiveModel?.providerId`，而 `effectiveModel` 由任务 4 落。
+
+执行期裁定（preflight）：`TurnModelOverride` 类型由任务 2 加进 `runtime-config.ts`、任务 6 只加 `TaskConfig.model?` 与解析器（Ruling 1）；`spawn-helpers.ts` 不得 import `member-model`——会话感知的供应商解析放主进程侧调用方（Ruling 6）；任务 5 的直读锁允许清单先含尚未改造的四个文件，任务 7 / 9 改造时移除（Ruling 3）。
+
+### 各任务提交范围（以 `git log` 为准，BASE `f4929225`）
+
+| 任务 | 提交 | 评审 |
+|---|---|---|
+| 1 迁移 097 | `34db4339`（本体）+ `9b57769d`（修复轮：回填子查询列名带表限定，R-P2） | 1 轮修复后通过 |
+| 2 解析链 | `ccb64091`（本体）+ `90c466e4`（十字段必填、恒发流空闲超时，R-P1）+ `8564f49e` + `6c46f544` | 1 轮修复后通过 |
+| （控制者） | `b60eb2c0` 设计文档同步 R-P1–R-P3 | — |
+| 4 载荷带模型字段 | `8ff8e898` | 通过 |
+| 3 密钥覆盖绑定供应商 | `6264b6eb` | 通过 |
+| 5 成员级读取点 | `f2cc295a`（本体）+ `611cebf0`（直读锁注释与用例名改准） | 通过 |
+| 6 会话临时模型按轮下发 | `8ee8643b`（本体）+ `646a43a7`（即时对话不上抛）+ `93f18036`（错误类挪到零依赖叶子） | 1 轮修复后通过 |
+| 7 后台调用与智能体自改 | `d88197c7` | 1 轮修复后通过（与任务 8 共用修复轮 `58ba10ad`） |
+| 8 写入 IPC 与提示行 | `f1ebedb2` | 同上 |
+| 9 跨节点镜像 | `87b5d268`（本体）+ `a538d2ec`（自愈① 保留思维配置） | 通过 |
+| 10 成员编辑弹窗与成员卡片 | `da176546`（本体）+ `dd4db029`（密钥文案全文扫描锁）+ `d92375f5`（成员卡片修复） | 通过 |
+| 11 两级联动浮层 | `d7883982` | 通过（与任务 12 同批评审） |
+| 12 会话头部入口、同步弹窗、会话成员面板 | `e7a343c7` + 修复轮 `7f5f2101`、`1fc55837`、`65108e5d`、`4b8892ea`（另有一轮 NEEDS_CONTEXT、无提交） | 五轮修复后复审 clean |
+| 13 收尾 | 本次 `docs:` 提交 | — |
+
+### 与计划的出入
+
+- **Task 1+2**：`TurnModelOverride` 十字段全必填、`streamIdleTimeoutMs` 恒发实际供应商的有效值（R-P1）；迁移回填子查询列名带表限定（R-P2）；叶子依赖面与计划写的不一样（R-P3）。实现者五处自定口径经评审接受：成员配置在场 = 两列皆非空；成员行不存在抛人话；叶子锁带正向允许清单；`ResolvedModel extends MemberModelRef`；迁移测试夹具照 089 / 094 / 096 的存量升级先例。
+- **Task 5**：直读锁的允许清单比计划列的多（`spawn-helpers.ts`、`ipc.handlers.ts`、`provider-crud.ts`、`resource-ops.ts`、`agent-queries.ts`），SQL 投影另按文件登记；`COALESCE` 从全局豁免改为按文件登记、逐列 `COALESCE` 算直读（任务 6 统一半截行口径后）。
+- **Task 6**：`isBlockedForResume` 不做会话感知（R-P4）；读库抛错 fail-open（R-P5）；名额 / 视觉位漂移记已知限制（R-P6）；**计划漏了一条**——即时对话回合的临时模型不可用时 `agent-runner` 合成失败气泡后仍上抛到 `session:send`，会多落一条「发送失败」并恢复草稿：类型化错误 + `routeUserChat` 收口（`646a43a7`）；错误类挪到零依赖叶子（Ruling 14——不给 `router-service → agent-runner` 添直接值引用；静态值依赖本就是 `router-service → … → agent-runner` 单向，算上函数体内的动态 `import()` 两者同处既有的大环）。`resolveDispatchProviderId` 删除（零调用点），判据收成一份 SQL 常量；库口径排除集合改为全供应商的闸门在跑集合。
+- **Task 7+8**：`describe_agent` 要拿会话——给 `resource-op` 线协议加可选 `sessionId`，多改 `resource-ops-bridge.ts` / `tools/resource-tools.ts` 两个文件（R-P7）；空会话不落提示行（R-P7）；`update_agent_profile` 不能清除成员配置（R-P8）；**计划漏了确认卡**——`buildConfirmPayload` 对 `updateProfile` 恒标「定义级」，把只带 `model` 的影响面说大（Ruling 16，主进程载荷与 `AgentOpConfirmCard` 一并修）；直读锁 `resource-ops.ts` 条目保留为「定义层合法消费面」（Ruling 18）。
+- **Task 9**：追加一个修复——重镜像复用既有定义时自愈① 把 `thinking_json` 清成 NULL（main 既有缺陷，顺手修，`a538d2ec`）。闭包事实与派单预期相反（算上函数体内动态 `import()` 的口径：`mirror-applier` 在解析链闭包内、`snapshot-builder` 不在；只看静态值导入则两者都不在），镜像侧读 `rowToMember` 投影的 `effectiveModel`。
+- **Task 10**：成员密钥设置的界面入口不存在（R-P9，不恢复）；标记改右缘绝对定位（Ruling 23）；追加成员卡片修复——悬停操作行常驻占位把模型名挤成 0–4px（main 既有 K6，Ruling 24，`d92375f5`）。
+- **Task 11+12**：五轮修复（Ruling 25 → 28 → 29 → 30 → 31，逐轮取代）——头部芯片窄列溢出（R-P10，**待负责人在预览门禁确认**）、浮层落点与预览不一致（R-P11）、同步弹窗排除不可用成员（Ruling 27），以及评审跟进小项（系统行重拉尾部防抖、0 成员时「全部恢复默认」禁用、成员清单归属守卫、浮层关闭还焦点 + Esc `stopPropagation`、变异证明补漏）。`ModelCascadePopover` 的 Props 与计划一致（可达性与定位都在组件内部实现，没有新增入参）；计划外新增 `useModelOverride.ts`（切换 / 恢复的失败文案与在途状态的唯一出处，芯片与成员面板共用）。
+- **Task 13 追加项**（台账）：K4 `manage-agent/SKILL.md` 的过时生效时机说明改准；`agent/turn-model-unavailable-error.ts` 头注改准。
+- **分支本身**：worktree 起初是游离 HEAD、分支不存在，批次 (1+2) 期间 `git switch -c feat/member-session-model-override` 补建，此前提交全部保留。
+
+### 延后项（交终审分诊；编号沿用台账）
+
+**main 既有、本分支不处理**
+
+- K1：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 确定性失败（基线同样失败）。
+- K2：`agent:addMember` / `agent:start` 的模板兜底路径回写后仍用旧 `def` 拉起，`buildSpawnOpts` 必抛「未配置 modelProviderId」（`ipc.handlers.ts:138–150` / `:171`，抛点 `spawn-helpers.ts:485`）——另行立项。
+- K3：`src/main` 值导入图里有 4 个既有环（42 / 8 / 3 / 2 个模块）；本分支只保证不新增直接环边。是否立通用的环检测锁、既有环怎么拆，请负责人裁定。
+- `resource_list` 的 `modelConfigured` 在「定义无模型、成员单独配置了」时为 false，智能体可能误判——另行立项。
+- 会话头部约 540px 以下仍溢出（240px `shrink-0` 的团队胶囊与定宽工具区）——另行立项。
+
+**评审 Minor（未在本分支处理）**
+
+- Task 1+2：契约用例 `llmApiKey` 一项同义反复；叶子锁不分仅类型 import、抓不到 `require`。
+- Task 4+3：`getSessionMembersInfo` 每成员多 1–2 次点查（Ruling 9：留到终审与真机验收，出现可感知回退再立项批量读）；「行 → 模型」映射在 `member-model.ts` 与 `agent-queries.ts` 各一份（台账建议收尾合并——本任务不改产品代码，交终审裁定）；`addMember` 先插行后校验供应商（当前不可达）；`rowToMember` 守卫只查 `def_*` 三列；契约用例的 `check` 只跑三种输入；`agent.store.test.ts:252/:257` 注释与夹具对调。
+- Task 5：直读锁盲区（`def!.x`、解构、`defs[0].modelName`、SQL 只读 `d.model_name` / `d.thinking_json`）；顾虑①的副作用缺用例；`agent:addMember` / `agent:enablePreset` 套解析链后 `ipc.handlers.ts` 可移出清单；`buildSpawnOpts` 的 JSDoc 没写「def 须是有效定义」、调用方现状枚举改为指向锁的过渡条目；一个任务两个提交；`provider-crud.ts` 的清单注记不准确。
+- Task 6：`turn-model-override.test.ts` 近 1400 行七个 suite，建议把 fork 契约与闸门拆到各自模块名下；续跑轮不可用（`task/resume.ts:524-529` 回滚文案）无用例；派发轮启动失败后名额归还没显式断言；`agent-runner.ts:476` 缩进多两格（纯外观）。
+- Task 7+8：`deleteProvider` 清点 O(n²)、每次调用都动态 import `im/session-ops`、`sessionTitle` 无消费方；`resolveSessionLlm` 三层都无模型时静默返回 null；`isDelegationTrackingSession` 两份实现；`thinkingJson` 形状守卫两份包装；`opUpdateProfile` 定义写入与成员写入不在同一事务（实际不可达）；成员目标的确认卡不带生效时机说明（产品取舍，已知）。
+- Task 9：`hub/snapshot-model-binding.ts:32-33` 头注释过期；链③的闸把「定义绑到已删 provider」也算「已有模型」；快照绑定与目标定义同供应商同模型时仍写成员覆盖；自愈①对未绑定的既有定义 `modelName` 仍取 YAML 值；两条改写断言的用例标题未注明「成员级」；「成员加入失败 → 不配平」无用例；缩进与测试文件长度。
+- Task 10：空模型名口径三处不一（新组件已沿用「空串也算未配置」，卡片与跟随态仍是 `??`）；同一行网格可能混排单行卡与两行卡（**验收时看含默认 / 不可用成员的三列布局**）；绑定的模型不在候选里时空下拉能保存；模型换走再换回后思维档位不恢复；提示上的 `role="alert"` 可改 `status`；两处用例缺口；测试手抄 Badge 基类字面量；模型 + 能力同时改且成员在线时仍进待重启提示（文案对模型不准确）；九档长页比法里两列宽卡 6–15 像素差落在未改动的卡片头部（真实 App 截图验收时核）。
+- Task 11+12（评审）：`ModelCascadePopover.tsx` 约 555 行建议拆分；Tab 不圈在浮层内。
+- Task 11+12（定点复审，延后到终审后的修复波）：① 模型名窄于 40px 时芯片被轨道下限撑宽，**所有列宽都发生**（「未配置」+4px、「gpt-5」+8.95px、「o3」+25.39px；临时态同理）——Ruling 32（预备，待实测）：下限降到约 16px；② 焦点归还会抢走发起器的焦点（模型浮层开着时按 ⌘N）——只在 `document.activeElement` 仍在浮层内或为 body 时才归还，成员面板的行浮层同一机制；③ Esc 监听挂在 `window` 冒泡阶段，`stopPropagation` 拦不住同在 `window` 的监听——代码注释与用例标题说过头，待改准；④ `session.store.ts:956-969` JSDoc 错位；⑤ 范围外：`im/MembersPanel.tsx:43-44`、`:72` 的 `openInstanceId` / `anchorEl` 不随会话切换复位（修前就有）。另：提交 `1fc55837` 标 `test:` 但含生产代码删减（不改写历史，终审知悉）。
+- **K7（终审修复波候选）**：列宽紧张时右侧工具按钮文字折成两行（「工具上 / 限」「导 / 出」）——既有问题（评审 Minor 记过「680px 起」），但本特性把阈值推高了（720px 有待办时也出现）。修法候选：`RoomToolBudgetBadge` 与 `ExportChatButton` 的触发按钮加 `shrink-0 whitespace-nowrap`，让标题与芯片吸收；需实测不破坏既有布局。
+- 收尾自查发现：`agent/member-model-store.ts:13` 头注说 `resource-ops` 在解析链闭包内，而 `resource-ops.ts:16` 说不在——按 TypeScript 编译器 API 算静态值导入闭包（241 文件）后者为准，前一句过时（仅注释，未改）。
+
+**待负责人执行**
+
+- 真机验收（`momo-acceptance`，隔离实例）：单人切换、协作会话弹窗两分支、成员面板单独切换与恢复、重启后临时模型仍在、新建会话不带、成员编辑不影响另一工作空间；成员卡片与弹窗的真实 App 截图。
+- R-P10 头部芯片收缩方案的预览门禁确认。
+- 真实双节点镜像与 Windows 真机。

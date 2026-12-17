@@ -1,6 +1,6 @@
 # 成员级模型配置与会话临时模型设计
 
-- 状态：待负责人批准（Builder Check 已做，结果见附录 B）
+- 状态：已实现，待负责人验收（2026-12-17 全量门禁通过，见附录 C 末段；Builder Check 结果见附录 B；实施期修订见附录 C。**头部芯片的收缩方案（R-P10）待负责人在预览门禁确认**；真机验收、真实双节点与 Windows 未验）
 - 日期：2026-12-15
 - 分支：`feat/member-session-model-override`
 - 取舍一句话：**模型从「定义上的一个字段」变成「三层取值」——会话临时模型 > 成员配置 > 资源库定义；成员配置落库、改配置不停机，会话临时模型按轮随 task-config 下发、不动运行时池**
@@ -89,7 +89,9 @@ CREATE TABLE session_model_overrides (
 
 ## 5. 解析链（单一入口）
 
-新模块 `electron/src/main/agent/member-model.ts`，叶子模块（只依赖 `storage/db`、`provider-crud`、`spawn-helpers` 的 resolve 系列与 `agent-queries`），禁止 import 注册表 / 路由 / start-chain。
+新模块 `electron/src/main/agent/member-model.ts`，叶子模块（只依赖 `storage/db`、`provider-crud`、`spawn-helpers` 的 resolve 系列与 `agent-queries`；实施期另含 `llm/model-catalog`〔`resolveMaxTokensParam` 的实际住处〕与仅类型的 `runtime-config` / `types`——R-P3），禁止 import 注册表 / 路由 / start-chain。
+
+叶子纪律由两把源码读取型锁钉死：`tests/agent/member-model.test.ts`「叶子纪律锁」锁 `member-model.ts` 的 import 清单恰为允许清单（7 项）；`tests/agent/member-model-lookup-lock.test.ts`「定义模型直读允许清单」锁全 `src/main` 的直读面（见 §5.3 表后的说明）。两把锁都不算传递闭包——解析链经 `provider-crud` / `spawn-helpers` 连到很大一片（静态值导入闭包 241 文件，含 `dispatch-concurrency-gate`、`task/executor`、`tools/resource-tools`；把函数体内的动态 `import()` 也算上是 385 文件，再多含 `hub/mirror-applier`、`resource-ops`、`router-service`、`agent-runner`、`memory/extraction`）。所以「谁能 import 解析链」分两类：按宽口径在闭包内的三处不 import 它——并发闸门与让位判定用 `agent-model-ref` 的同口径 SQL 投影、镜像落位读 `rowToMember` 投影的 `effectiveModel`（契约用例锁它与 `resolveMemberModel` 逐值一致）；写成员配置一律经零重依赖的叶子 `agent/member-model-store.ts`（`writeMemberModelOverride`，调用方 = `agent:setMemberModel` / `opUpdateProfile` / `mirror-applier`）。其余读取点（`router-service`、`agent-runner`、`memory/extraction`、`im/session-naming`、`im/session-ops`、`compaction` 经 `resolveSessionLlm`、`resource-ops`、`hub/snapshot-builder` 与拉起链四处）直接 import。
 
 ### 5.1 三个函数
 
@@ -121,21 +123,23 @@ applyMemberModel(def: AgentDefinition, memberModel): AgentDefinition
 | 2 | `agent/init-runtime.ts:56-67`（开机恢复） | 同上 | 同上 | 成 |
 | 3 | `agent/ipc.handlers.ts` `agent:start`（:458-484） | 同上 | 同上 | 成 |
 | 4 | `agent/preset-team-bootstrap.ts` `fromWorkspaceDefault`（:103-111） | 读默认成员的定义模型 | `resolveMemberModel` | 成 |
-| 5 | `agent/agent-model-ref.ts` `resolveAgentModelRef` | SQL 直连 `d.model_provider_id` | `COALESCE(m.model_provider_id, d.model_provider_id)` | 成 |
-| 6 | `agent/dispatch-concurrency-gate.ts:140`（在跑数 SQL） | 按 `d.model_provider_id` 计数 | 认实际供应商，见 §6.4 | 成 + 会 |
-| 7 | `agent/spawn-helpers.ts` `resolveDispatchProviderId`（:398）、`isBlockedForResume` | 经 #5 | 改传 `sessionId`，经 `resolveTurnModel` | 成 + 会 |
+| 5 | `agent/agent-model-ref.ts` `resolveAgentModelRef` | SQL 直连 `d.model_provider_id` | 「成员配置 ?? 定义」的 SQL 投影。实施期口径：`CASE WHEN m.model_provider_id IS NOT NULL AND m.model_name IS NOT NULL THEN m.model_provider_id ELSE d.model_provider_id END`（判据收成一份常量 `MEMBER_OR_DEFINITION_PROVIDER_SQL`，闸门的在跑数 SQL 共用）——两列皆非空才算成员配置，半截行跟随定义；逐列 `COALESCE` 会把半截行拼成「成员的供应商 + 定义的模型名」这个从未存在过的组合，不采用 | 成 |
+| 6 | `agent/dispatch-concurrency-gate.ts`（在跑数 SQL） | 按 `d.model_provider_id` 计数 | 认实际供应商，见 §6.4。实施期落法：准入（`admitOrEnqueue`）的供应商由调用方解析好传进来并记在该链的在途登记上；在跑数的库口径只认到「成员配置 ?? 定义」（闸门 import 不到解析链），排除集合改为**全部供应商**的闸门在跑集合 | 成 + 会 |
+| 7 | `agent/dispatch-concurrency-gate.ts` `isBlockedForResume`（原列的 `spawn-helpers.ts` `resolveDispatchProviderId` 已删除——零调用点） | 经 #5 | 派发准入的供应商解析移到 `RouterService.routeDispatch`（调 `admitOrEnqueue` 之前经 `resolveTurnModel` 认会话临时模型）；`isBlockedForResume` **不做会话感知**，仍只认到「成员配置 ?? 定义」（R-P4：它只服务已退役的配额续跑遗留行，调用方 `task/executor` 在解析链闭包内、没有会话上下文可传；判定是公平性优化，读库失败按不让位） | 成（准入：成 + 会） |
 | 8 | `agent/router-service.ts:1561` `resolveTargetVision`、`:1511` 成员模型 SQL | 按定义的模型算视觉能力 | 经 `resolveTurnModel(sessionId, instanceId)` 的模型算 | 成 + 会 |
 | 9 | `im/session-ops.ts:508`（`SessionMemberInfo`） | 按定义的模型算 `vision` | 算法同上，并带上模型字段（§8） | 成 + 会 |
 | 10 | `memory/extraction.ts` `resolveSessionLlm`（:239）、`im/session-naming.ts`（:110-143） | 读接待成员的定义模型 | 读成员配置模型；**不认**会话临时模型 | 成 |
 | 11 | `compaction/service.ts:89`（压缩摘要） | `resolveSessionLlm`（会话主智能体模型） | 跟随发起该回合的成员在本会话的实际模型 | 成 + 会 |
-| 12 | `agent/resource-ops.ts` `opDescribeAgent`、`resolveAgentTarget` 的调用方 | 报定义的模型 | 报 `resolveTurnModel` 的结果 | 成 + 会 |
-| 13 | `hub/snapshot-builder.ts` `memberModelBindingOf`（:266-280） | 按定义的模型导出 | 按成员配置模型导出（不含会话临时） | 成 |
-| 14 | `hub/mirror-applier.ts` `balanceMemberModelBinding`（:158-212）与自愈②（:788-812） | 写定义 | 改写**该成员的覆盖**，见 §11 | 成 |
+| 12 | `agent/resource-ops.ts` `opDescribeAgent`、`resolveAgentTarget` 的调用方 | 报定义的模型 | 报 `resolveTurnModel` 的结果。实施期：`describe_agent` 经 `resource-op` 线协议的**可选** `sessionId` 拿到会话（子进程侧只在 `describeAgent` 时带，R-P7）；ctx 没有会话时只报到成员配置这一层，不报别的会话的临时模型。`resource_list` 的 `modelConfigured` 与 `describe_agent` 的 `definition` 段读的是定义自身的值，留在直读锁允许清单里 | 成 + 会 |
+| 13 | `hub/snapshot-builder.ts` `memberModelBindingOf`（:266-280） | 按定义的模型导出 | 按成员配置模型导出（不含会话临时）；经 `resolveMemberModel`（该模块不在解析链闭包内）。成员配置引用的供应商已删 → 该成员不带段并留一条 warn，不退回定义的模型 | 成 |
+| 14 | `hub/mirror-applier.ts` `balanceMemberModelBinding`（:158-212）与自愈②（:788-812） | 写定义 | 改写**该成员的覆盖**，见 §11。实施期：写经 `member-model-store`、读 `rowToMember` 投影的 `effectiveModel`（该模块按宽口径在解析链闭包内）；自愈①（复用既有定义）同时保留 `thinkingJson`，不再被清成 NULL（既有缺陷，顺手修） | 成 |
 | 16 | `agent/spawn-helpers.ts` `resolveApiKey`（:194-205）、`agent/crud.ts` `updateAssignmentApiKey`（:325-340） | 覆盖密钥与供应商无关 | 绑定供应商，见 §5.4 | 成 + 会 |
 | 17 | `agent/provider-crud.ts` `deleteProvider`（:435-450） | 只列定义引用 | 见 §12 | 成 + 会 |
 | 18 | `agent/agent-queries.ts` `rowToMember`、`WorkspaceMemberRow` | 无模型字段 | 带出覆盖与生效模型（§8） | 成 |
 
 `ipc.handlers.ts:136-148`（加入工作空间时回写默认模型到定义）**不改**：那是给模板补一个默认模型，不是用户在工作空间里做的修改。
+
+**直读锁（实施期）**：上表由源码读取型回归锁 `tests/agent/member-model-lookup-lock.test.ts` 机械强制，与 `tests/agent/runner-lookup-lock.test.ts` 并列。它递归读 `src/main/**/*.ts`（不含 `storage/migrations/`），统计三种「不经解析链、直接拿定义的模型字段」的形态——属性读 `<定义>.modelProviderId / .modelName / .thinkingJson`（接收者名字含 def / definition）、带表别名的 SQL `d.model_provider_id`、`agent_definitions` 与无别名的 `model_provider_id` 同现——并**双向**断言命中文件集合与各文件命中数恰为允许清单：清单外的文件出现直读即红；清单内的文件改走解析链之后必须移除（清单不许过期）；SQL 投影写法另按文件登记（仅 `agent/agent-model-ref.ts` 一处）。清单里只有解析链自身（`agent/member-model.ts`，「成员配置 ?? 定义」那一条 JOIN）与「读写的本来就是定义本身」的消费面：`crud.ts`（定义写入与合并）、`builtin.ts` / `preset.ts` / `plugin/agent-sync.ts`（定义级模板同步）、`hub/publish.ts`（发布模板）、`agent-queries.ts`（成员清单的 `def_*` 投影列，契约用例锁它与解析链逐值一致）、`spawn-helpers.ts`（消费入参的「有效定义」）、`ipc.handlers.ts`（成员刚建立、必然还没有成员配置的两个入口与模板兜底判定）、`provider-crud.ts`（删供应商的引用清点）、`resource-ops.ts`（`modelConfigured` 与 `definition` 段）、`mirror-applier.ts`（自愈①）。已知盲区（正则锁的边界）：`def!.x`、解构、接收者叫别的名字——新增读取点直接走解析链，不要给变量换名字绕锁。
 
 ### 5.4 成员密钥覆盖绑定供应商
 
@@ -147,7 +151,7 @@ applyMemberModel(def: AgentDefinition, memberModel): AgentDefinition
 - `updateAssignmentApiKey(instanceId, apiKey, providerId)`：设置时一并记录供应商；清除时一并清空。为另一个供应商重新设置会覆盖前一把（与今天「一个成员一把」一致）。
 - `resolveApiKey(instanceId, providerId)`：仅当 `api_key_override_provider_id === providerId` 时用覆盖密钥，否则用该供应商自己的密钥。成员配置或会话临时模型换到别的供应商时自然不会错发。
 - 调用方传的供应商一律是**实际使用的供应商**（经 §5.1 解析）。
-- 界面：成员编辑弹窗的密钥区标明「为 {供应商名} 单独设置」。已设密钥的供应商与当前生效模型的供应商不同时提示「已为 {A} 单独设置密钥；当前模型使用 {B}，该密钥不生效」，并允许为 {B} 重设。
+- 界面（**R-P9，实施期改准**）：原定「成员编辑弹窗的密钥区标明『为 {供应商名} 单独设置』……并允许为 {B} 重设」两条**不适用**——成员密钥设置的界面入口不存在（2026-09-06 的 `557175b7` 已移除弹窗密钥区与卡片的「更新密钥」，`updateMemberApiKey` 在渲染层零调用点），本设计不恢复入口，绑定规则只在数据与解析层生效。密钥相关提示只在成员有历史遗留的覆盖密钥（`apiKeyOverrideProviderId` 非空）时出现：归属 = 当前生效模型的供应商 →「为 {供应商名} 单独设置」；不一致 →「已为 {A} 单独设置密钥；当前模型使用 {B}，该密钥不生效」（成员没有生效模型时说「当前未配置模型」）。常态下界面不出现任何密钥文案。
 - `WorkspaceAgentMember.hasApiKeyOverride` 的含义收窄为「对当前生效模型的供应商有覆盖密钥」，另带 `apiKeyOverrideProviderId`。
 - 存量行由迁移回填后行为不变；定义本身没有模型、回填不到的保持 NULL，按不生效处理并留一行日志。
 
@@ -181,7 +185,8 @@ model?: {
 - 全部派生值由主进程用现有 resolve 系列算好：`resolveModelLimits` / `resolveThinkingConfig` / `resolveVisionCapability` / `resolveMaxTokensParam` / `resolveStreamIdleTimeoutMsOverride`；密钥经 `resolveApiKey(instanceId, providerId)`（成员的密钥覆盖照常优先）。
 - `llmApiKey` 走的是和 `AGENT_CONFIG` 同一条父子 IPC，不新增信任边界；不进日志。
 - 接收侧（`runtime-entry.ts` 的 task-config 监听，:608-653）今天**不做**形状校验，且监听里的异常会 `process.exit(1)`，连带杀掉同一常驻进程里其它会话的在跑回合。所以读 `model` 块必须不抛错：字段齐全、类型正确才**整块**采用；否则**整块**忽略（视为未带，回落 `AGENT_CONFIG` 的模型）并向 stderr 写一行告警，回合照常进行。不做部分采用。主进程是唯一生产者，发送前保证形状；契约测试锁两端。
-- 采用时 `runTaskChatLoop` 把它并入本轮配置：`{ ...config, ...cfg.model }`，位置在两个浅拷贝之前（与 `vision` 同处）。主进程是唯一生产者，发送前保证形状；契约测试锁两端。
+- 采用时 `runTaskChatLoop` 把它并入本轮配置：`{ ...config, ...cfg.model }`，位置在两个浅拷贝之前（与 `vision` 同处）；既有的 `vision` 专字段在其后展开——它在场时优先于 `model.vision`（每条消息现解析的视觉位压过按轮下发的快照）。
+- 主进程是唯一生产者，发送前的形状保证不是口头约定（实施期）：`AgentRunner` 组出载荷后用接收侧**同一个守卫** `parseTurnModelOverride` 自检，过不了按「不可用」收尾（§6.5）——子进程对坏块只会整块忽略并静默回落，用户看不到原因；组包与守卫两头的字段清单一旦漂移，在这里暴露比静默回落诚实。契约由两层测试锁：进程内的接线锁（`tests/agent/turn-model-override.test.ts` / `turn-model-override-runtime.test.ts`）与真实 fork dist 产物的跨进程契约（`turn-model-override.test.ts` 末尾 `describe.skipIf(!hasDist)` 两个用例——**改了 `runtime-entry.ts` 要先重建 `electron/dist` 再跑**）。
 - 不带 `model` 的旧载荷零变化。
 - 接收侧解析器 `parseTurnModelOverride`：缺任一字段或类型错即整块拒收（返回 null）；`streamIdleTimeoutMs` 恒在且含合法的 `0`，不能把 `0` 当缺省。
 
@@ -194,13 +199,25 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 // source === 'session' 时组装 §6.2 的载荷并条件展开进 task-config；其余情况不附字段
 ```
 
+解析先于取运行时（此刻没有活跃回合、没有占着的热进程，失败无需收尾）。**两类失败分开处理（R-P5，实施期）**：
+
+- **解析链自身读库抛错**（仅基础设施一类：`getDb()` / SQL 错误——此刻「有没有临时模型」不可判）→ warn 后**不带 `model` 照常派发**，不让一次读库故障卡住全部回合（与工具预算解析的降级同口径）。
+- **临时模型在场但组不出载荷**（供应商已删 / 密钥缺失 / 模型解析失败，§6.5），或载荷过不了接收侧的形状守卫 → 不静默回落到配置模型，该回合以错误收尾。数据与配置问题全部在 `buildTurnModelOverride` 里抛，边界划在「知不知道有临时模型」。
+
 ### 6.4 并发闸门的供应商口径
 
-派发并发上限按供应商计数（`docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`）。链实际使用的供应商可能是成员配置或会话临时模型的，闸门要认实际值：放行时按 `resolveTurnModel(会话, 成员)` 解析供应商；在跑数不能只靠 `d.model_provider_id` 的 SQL 连接。实现方式留给实现者（提示：放行时把解析出的供应商记到该链的在途登记上、计数按登记值；数据库口径的并集如何保持见该设计的「有效在跑数」一节）。要求：同一供应商的成员配置 / 临时模型链与定义模型链计入同一个上限。
+派发并发上限按供应商计数（`docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`）。链实际使用的供应商可能是成员配置或会话临时模型的，闸门要认实际值：放行时按 `resolveTurnModel(会话, 成员)` 解析供应商；在跑数不能只靠 `d.model_provider_id` 的 SQL 连接。要求：同一供应商的成员配置 / 临时模型链与定义模型链计入同一个上限。
+
+实施期落法：闸门 `dispatch-concurrency-gate.ts` 与 `task/executor.ts` 都在解析链的静态 import 闭包里（import 它即成环），所以会话感知的供应商解析放在 `RouterService.routeDispatch`（调 `admitOrEnqueue` 之前），闸门改成**接收已解析的供应商**并把它记在该链的在途登记上（「记在闸门这边」）；库口径按「成员配置 ?? 定义」归账（`agent-model-ref.ts` 的同一份 SQL 判据），排除集合是**全部供应商**的闸门在跑集合——一条已按 prov-b 登记在跑的链，库行即便归在 prov-a，也不能在 prov-a 的库口径里再数一次。让位判定 `isBlockedForResume` 不做会话感知（R-P4）；名额与视觉位在链的两轮之间可能记错一格（R-P6，§15）。
 
 ### 6.5 临时模型不可用时
 
 供应商已删、密钥缺失、模型解析失败：该回合以错误结束，给出人话（例：「本会话临时模型 X 不可用：供应商不存在。请点会话头部的 ✕ 恢复默认，或重新选择。」），不静默回落到配置模型。与 spawn 时「供应商不存在」的现有口径一致。
+
+实施期落法：抛类型化错误 `TurnModelUnavailableError`，住零依赖叶子 `agent/turn-model-unavailable-error.ts`（抛出方 `AgentRunner`、辨认方 `RouterService.routeUserChat`——类住在任一侧都会让两者多一条直接反向值引用；收口只认这一个错误类型，其余错误照旧上抛）。可见性按回合形态分两路：
+
+- **即时对话回合**没有别的上报通道、子进程也不会发 `start` → 主进程自产终态：合成 `start`（建行）+ `end(error)`，走与运行时失败相同的落库路径，界面以既有错误框渲染。用户手输消息的这一路由 `routeUserChat` 收口**不上抛**——气泡已是完整反馈，上抛会让已落库的用户消息被发送方当成「没发出去」（时间线里再多一条「发送失败」、输入框恢复草稿、一回车就重发）。kickoff 轮仍上抛（执行器据此把任务转 `failed`）。
+- **派发轮 / 断点续跑轮**不合成流——调用方照旧按「子 agent 未能启动」落定链并投递失败回执 / 回滚断点行，原因即同一句文案。
 
 ## 7. 写入路径
 
@@ -208,19 +225,19 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 
 新 IPC `agent:setMemberModel`：`{ instanceId, model: { providerId, modelName, thinkingJson } | null }`，`null` = 恢复跟随定义。
 
-- 校验：成员存在；供应商存在；`thinkingJson` 形状经 `assertThinkingConfigShape`。模型名不校验是否在列表里（与 `updateAgentDefinition` 一致）。
-- 写入只落 `workspace_agent_members` 三列。
-- 成员在线时 `reconfigureMemberRuntime(instanceId)`（池内重配置，在跑回合不变）；随后刷新成员列表。
-- handler 在写库前没有 `await`（与 `setSkillCategory` 同款纪律）。
+- 校验：成员存在；供应商存在；`thinkingJson` 形状经 `assertThinkingConfigShape`。模型名不校验是否在列表里（与 `updateAgentDefinition` 一致）。载荷形状先验（IPC 入参不可信）：`model` 非对象 / 缺模型名 / `instanceId` 非字符串 / 缺 `model` 键都报人话错误。
+- 写入只落 `workspace_agent_members` 三列——经叶子 `agent/member-model-store.ts` 的 `writeMemberModelOverride`（三列恒同时写 / 同时清，不留半截行；`UPDATE` 命中 0 行按「成员不存在」抛错，不当写成功）。写入方三处共用它：本 IPC、智能体自改（§7.3）、跨节点镜像落位（§11）。
+- 成员在线时 `reconfigureMemberRuntime(instanceId)`（池内重配置，在跑回合不变）；离线成员不触发。随后广播 `agent:runtimeChanged`（成员列表刷新）；返回值即带现算 `modelOverride` / `effectiveModel` 的成员载荷。
+- handler 在写库前没有 `await`（与 `setSkillCategory` 同款纪律）——IPC 按到达顺序同步写，连续两次设置终值是最后一次。
 
 ### 7.2 会话临时模型
 
 新 IPC `session:setModelOverride`：`{ sessionId, instanceIds: string[], model: { providerId, modelName } | null }`，单事务；`model` 为 `null` = 清除这些成员的临时模型。返回更新后的会话成员清单。
 
 - 校验：会话存在、`kind === 'chat'`、不是只读会话、`instanceIds` 非空且都是该会话成员、供应商存在；清除时只要求会话与成员匹配。
-- 一次调用覆盖三种操作：单个成员切换、「同步到全部」、恢复默认（`instanceIds` 传全部成员）。
+- 一次调用覆盖三种操作：单个成员切换、「同步到全部」、恢复默认（`instanceIds` 传全部成员）。选的就是该成员当前的临时模型（无变化）→ 零写入、无系统行。
 - 不触发任何重配置：下一轮自然生效。
-- 落一条系统行到消息流（§9.7）并推送。
+- 落一条系统行到消息流（§9.7）并推送。**空会话（没有任何消息）不落提示行、不推送（R-P7）**：提示行自己也是 messages 里的一行，空会话落了它就不再是空会话，「空会话换对象」会被已有消息守卫拒掉；时间线里也还没有可标注的对话——表头的模型芯片照常显示状态。「空会话」的判据（`sessionHasMessages`）与换对象守卫共用同一个，判空与写在同一同步事务内，没有并发窗口。
 - 「用相同成员新开会话」得到新会话 id，天然不带。空会话换对象（`session:updateTarget`）时清掉被换出成员的临时模型。
 
 ### 7.3 智能体自改（`update_profile`）
@@ -230,6 +247,12 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 - builtin 智能体今天整个 `update_profile` 被拒（`resource-ops.ts:872`，「预设定义只读」）。改后：**只带 `model` 时放行**（模型已是成员级，和成员级调整能力同性质）；带其它字段仍拒绝。
 - 插件智能体今天可以 `update_profile`，写的也是定义。改后 `model` 落成员配置；其它字段仍写定义，不新增限制。
 - `update_agent_capabilities` 的 `scope: 'definition'` 不在本设计范围，不动。
+
+实施期补充：
+
+- `model` 入参是 `{ providerId, modelName }`，不带思维配置——落成员配置时 `thinkingJson` 恒为 null（跟随模型级）。**没有清除成员配置的入参**：智能体不能经这个工具恢复「跟随定义」（R-P8，已知限制，§15）。
+- 重配置按「改配置不停机」：写了定义级字段 → 该定义的全部运行成员池内重配置（发起者除外，发起者自身即时重配置）；只带 `model`、目标是别的成员 → 目标在线才即时重配置，不在线不触发（下次拉起自然读到）。返回值多一个 `model: { appliedTo: 'member', instanceId, providerId, modelName }`——出现即表示本次写入了，向用户复述时以它为准，不要拿 `definition` 上的模型字段当结果。
+- 确认卡（`AgentOpConfirmCard`）的目标按与写入同一条规则定（`profileTouchesDefinition`）：只带 `model` → **成员目标**（卡片不再说在改预设定义、不再提示「确认后自动重启」）；带任一定义级字段（名称 / 描述 / 提示词 / 图标 / 禁用工具——键在但形状不对也按定义算，宁可把影响面说大）→ 定义目标，其中 `model` 一行标「仅本工作空间该成员，不动定义」。此前对 `updateProfile` 恒标「定义（全部工作空间生效）」，把只带 `model` 的影响面说大（计划漏列这个卡片，评审查出后补）。
 
 ## 8. 类型与 IPC 载荷
 
@@ -250,6 +273,8 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 
 旧载荷兼容：`sessionModel` / `configuredModel` 缺省时界面按「跟随配置、模型名未知」处理，不崩。生效模型为空（未配置）的成员，会话头部的芯片显示「未配置」且浮层可用——会话临时模型正好是给它临时指定一个模型的出路。
 
+实施期：上述新字段在两侧类型里声明为**可选且可空**（`modelOverride?: MemberModelRef | null` 等，沿用 `unavailableReason?` 的先例）——消费方要同时处理缺键与 null：界面缺键按「未配置」处理、浮层可用、选了就调用；模型名为**空串一律按「没有」**（空串的临时不算临时、空串的配置不算配置；`model_name` 列 NOT NULL 但可以是空串，解析链只判两列非 NULL、不判空串——界面自己兜住）。`MemberModelRef` 两侧同型，由契约用例逐字比对（`tests/agent/agent-queries-member-model.test.ts`「跨 workspace 契约」）。
+
 ## 9. 界面
 
 ### 9.1 工作空间成员编辑弹窗（`MemberEditDialog`）
@@ -258,20 +283,34 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 
 - **跟随定义**（无覆盖）：显示定义的模型（置灰）+「跟随定义」字样 +「单独设置」按钮。
 - **已单独设置**：供应商 / 模型可改，思维模式控件编辑的是成员覆盖的 `thinkingJson`；有「恢复跟随定义」。
-- 保存：模型有变 → `ipc.agent.setMemberModel`；不再调 `updateDefinition`。能力 deltas 的保存链不变。
+- 保存：模型有变 → `ipc.agent.setMemberModel`；不再调 `updateDefinition`。能力 deltas 的保存链不变。实施期细化：`setMemberModel` 先于 `setMemberDeltas`（模型写失败则能力 deltas 不落、弹窗不关、错误显示主进程原话）；草稿与成员配置逐值相等（含思维配置，对象引用不同不算变）即无变化、不调 IPC。
 - 删除「模型为全局定义属性，修改对所有工作空间的同名智能体生效。」提示及其回归锁。
-- 待重启提示态里过时的「模型变更」分支（2026-12-03 设计 R22）顺手收窄为「仅能力变更」。
-- 密钥区按 §5.4：标明「为 {供应商名} 单独设置」；已设密钥的供应商与当前生效模型的供应商不同时提示该密钥不生效。
+- 待重启提示态里过时的「模型变更」分支（2026-12-03 设计 R22）顺手收窄为「仅能力变更」。实施期注：只改模型（含恢复跟随）且成员在线 → 保存后直接关闭；**模型 + 能力同时改且成员在线仍进待重启提示态**——提示文案对模型不准确（模型下一轮已生效），留终审分诊。
+- 密钥归属提示按 §5.4（**R-P9**：弹窗没有密钥输入入口；提示只在成员有历史遗留的覆盖密钥时出现，常态下界面不出现任何密钥文案）。
+- 实施期取舍（实现者定夺、评审接受）：点「单独设置」的初值 = 当前生效模型（含思维配置），不改直接保存 = 写入与生效等值的成员配置；单独设置态换模型 → 思维配置重置为 null（旧模型的档位不带到新模型上）；恢复跟随的草稿显示定义的模型；换供应商后模型被清空即保存 → 拦截报错、零写入；定义没有模型时「单独设置」从空值起步，不选就保存同样拦截。
 
 ### 9.2 工作空间成员卡片（`agent/MembersPanel` 的 `MemberCard`）
 
-现在显示 `def.modelName`（:240-241）。改显示生效模型；有成员覆盖时带「单独设置」标记（中性徽标）。
+现在显示 `def.modelName`（:240-241）。改显示生效模型；有成员覆盖时带「单独设置」标记（中性徽标，引徽章同源常量）。生效模型为空（定义与成员都没有模型）→ 显示「未配置」，不带标记。
+
+实施期取舍（Ruling 23 / 24）：
+
+- 标记**不放在徽标行内**：行内放置会把悬停操作行挤出卡片 51–68px（真 Chromium 实测）→ 改为右缘绝对定位、悬停让位；底行布局与改前逐像素一致。
+- 顺带修一个 main 上就有的缺陷（K6）：悬停操作行常驻占位 243px，三列及以上布局下模型名被挤成 0–4px 残笔（`9afe6294` 加「发起会话」之后）——它让「卡片显示生效模型名」形同虚设。按界面 bug 修复处理（不走预览门禁，修完截图证明）：底行允许换行（分界按卡片宽 355px，窄两列布局跟着修）、模型名格保底 80px、占满剩余宽度；静息与悬停两态模型名都可读，一 / 两列布局逐像素不变，按钮数量 / 文案 / 顺序不动。真 Chromium 实测三列 900px 下模型名可见宽 4px → 155px。
+- 验收时留意：同一行网格可能混排单行卡与两行卡（默认成员 4 个按钮、不可用成员 3 个）——看含默认 / 不可用成员的三列布局。
 
 ### 9.3 会话头部模型入口（`MiddlePanel`）
 
 - 位置：对象胶囊右侧（预览场景 ①）。
 - 只在 `kind === 'chat'` 且非只读的会话渲染。
 - 单人会话：选择即生效。多成员会话：先只切主智能体，再弹「同步到其他成员？」（§9.5）。
+
+实施期细化（组件 `renderer/src/components/im/SessionModelChip.tsx`，自身也守一道闸；渲染位置的闸在 `MiddlePanel`）：
+
+- 芯片显示的是**主智能体**的模型（带 `isLeader` 的成员，没有则取第一个）；会话没有任何成员 → 不渲染芯片。主智能体的身份以会话列表行的成员为准（永远属于当前会话）；模型数据只有当 store 里的成员清单确实属于本会话（`membersSessionId`）时才读它——切会话的窗口里清单还是上一个会话的，而同一实例在两个会话里各有各的临时模型。
+- 数据刷新（选择类界面的数据源必须是新鲜的）：切换 / 恢复 / 同步后 `store.setModelOverride` 用 **IPC 返回的清单**更新 `members`；打开浮层时**无条件**后台重拉当前会话成员（先渲染缓存、异步对齐）——空会话上删供应商会清掉临时行却不落提示行，没有任何推送；当前会话的系统行到达时尾部防抖 150ms 重拉成员（一批派发链落定就是一串系统行，只重拉一次；别的会话的行与普通消息行不触发）。
+- 切会话时浮层与同步窗收起，不对已过期的会话提交；全局新建会话发起器打开时收起模型浮层（避免双浮层叠放抢 Enter / Esc，同对象胶囊的 I-2）。
+- 失败：主进程的中文原话经 toast 显示（`useModelOverride`，与成员面板同一份），不弹同步窗、芯片保持原态。
 
 ### 9.4 两级联动浮层（新组件，经 portal 挂载）
 
@@ -281,7 +320,14 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 - 数据：`ipc.provider.list()` + `ipc.provider.listModels(providerId)`，只列已启用的对话模型（与 `ProviderModelPicker` 同一过滤）；多模态取 `ProviderModel.effectiveVision`。同一供应商的列表在一次打开内缓存。
 - 划过延迟：进入约 100ms 切换、离开约 150ms 关闭，避免斜着移向右栏时来回闪。
 - 键盘：↑↓ 选供应商，→ 进入模型列表，Enter 选择，Esc 关闭；点击供应商同样切换右栏。
-- 成员面板里的浮层右缘对齐被点的控件、整体向左展开（面板贴近窗口右缘）。
+- 成员面板里的浮层右缘对齐~~被点的控件~~该成员行**第二行容器**、整体向左展开（面板贴近窗口右缘）。**R-P11（笔误更正）**：原文「右缘对齐被点的控件」按仓库惯例视为笔误——按控件右缘对齐会比已确认的预览截图偏左 109–128px；实施期落点改成与预览一致：成员行贴第二行容器右缘，会话头部的浮层**锚挂芯片根**（芯片左缘，芯片底 + 4px）。
+
+实施期细化（`renderer/src/components/im/ModelCascadePopover.tsx`，经 portal 挂载）：
+
+- 边界：`current` 的供应商不在列表里（已被删）→ 回落第一个供应商；没有任何供应商 → 左栏「暂无模型供应商」；供应商列表拉取失败 → 左栏报「供应商列表加载失败」；`listModels` 失败 → 右栏显示主进程原话、不缓存，重新划过会重试。供应商 store 已有缓存时先渲染缓存，打开时仍无条件后台刷新一次。
+- 定位：左右都钳在视口内；下方放不下 → 上翻到锚的上方；上下都放不下 → 贴视口底。
+- 键盘补充：← 回到供应商栏；进入右栏后 ↑↓ 在模型之间移动（到头不循环）；键盘停在右栏某一行时鼠标划了别的供应商 → 键盘高亮清掉（回车是进入新列表的首个，不选同下标的行）；当前供应商没有可用模型 → 不进入右栏，Enter 也不选；焦点在浮层之外的输入框上时不抢方向键。
+- 可达性：打开即把焦点移进浮层；关闭后焦点还给触发件（触发件已不在文档里则不抛错）；Esc `preventDefault` + `stopPropagation`；输入法组字中的 Esc 不关浮层。两点待改准（定点复审 Minor #2 / #3，终审后的修复波）：Esc 监听挂在 `window` 冒泡阶段，`stopPropagation` **拦不住同在 `window` 上的其它监听**（代码注释与用例标题说得过头）；焦点归还**会抢走发起器的焦点**——模型浮层开着时按 ⌘N，`SessionLauncher` 聚焦搜索框后被浮层卸载的清理抢回芯片按钮（修法：只在 `document.activeElement` 仍在浮层内或为 body 时才归还，成员面板的行浮层同一机制）。
 
 ### 9.5 同步弹窗（方案甲）
 
@@ -292,13 +338,20 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 - 列出受影响成员；其中已有临时模型的成员用强调色并注明模型。
 - 说明行：「会覆盖它们各自单独设置的模型。」
 - 按钮：`ghost`「仅主智能体」+ `primary`「同步到全部」。
-- 只有会话成员数 > 1 时弹。
+- 只有会话成员数 > 1 时弹。实施期（**Ruling 27**）：**其余成员里只有可用的才算「受影响成员」**——插件已停用的成员（`unavailableReason` 非空；旧载荷缺键 = 可用）不列入、不计入「其余 N 个」、不参与「同步到全部」；排除后一个都不剩（单人会话 / 其余全不可用）就不弹。没有成员标 `isLeader` 时取第一个成员为主智能体。
+- 实施期补充：同步在途时两个按钮都禁用、重复点击不重复触发；「同步到全部」失败 → toast 主进程原话、弹窗关闭、不重试；主智能体不在列表首位时仍以它为对象。
 
 ### 9.6 会话成员面板（`im/MembersPanel`）
 
 - 宽度 224 → 288px。每个成员第二行是模型控件：有临时模型显示模型名 +「临时」；否则「跟随配置 + 模型名」。点击展开 §9.4 的浮层。
 - 底部固定一条：「N 个成员临时切换」+「全部恢复默认」。
 - 徽标文案「Leader」→「主智能体」（保留 `Crown` 图标）。
+
+实施期细化：
+
+- 成员没有配置模型 → 第二行显示「未配置」。文案的唯一判定点在 `renderer/src/lib/session-model-label.ts`（`modelLineState` 三态 / `effectiveModelRef` / `resetLabelOf` / `resetTitleOf` / `leaderOf`）。点击某行 → 浮层右缘对齐该行第二行容器、向左展开（R-P11）；至多一行展开，再点同一行收起。
+- 本面板是**管理面**：不可用成员（插件已停用）的模型控件照常可点，不可用的主智能体照常带徽标。
+- 「全部恢复默认」以全部成员 id + `null` 调用；没有任何成员时按钮禁用（空数组会被主进程拒）；失败 toast 主进程原话。
 
 ### 9.7 消息流提示行
 
@@ -308,7 +361,13 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 - 切换，来源模型不同：「本会话模型：Momo glm-4.7 → gpt-5.2；Coder deepseek-chat → gpt-5.2」
 - 恢复默认：「本会话模型已恢复默认（Momo、Coder）」
 
-文案由一个纯函数生成，单测锁定。
+文案由一个纯函数生成，单测锁定（`electron/src/main/im/session-model-notice.ts`：`formatModelSwitchNotice` / `formatModelRestoreNotice`）。
+
+实施期细化：
+
+- **空会话（没有任何消息）不落提示行、不推送（R-P7）**——理由见 §7.2；删供应商清掉空会话上的临时行时同样不落。
+- 括号句式只表示「都切到同一个模型」：成员各自切到不同模型时，即使来源相同也逐成员写；有成员原先没有模型（来源为 null）时，逐成员写法里标「未配置」，不输出 null 字样。没有临时行的成员不出现在恢复文案里；空清单 → 空串（没有变化就不落行）。
+- 已切过一次再切：临时行是覆盖不是两行，提示行记的是上一次的临时模型。
 
 ### 9.8 文案
 
@@ -318,23 +377,33 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 
 | 项 | 定值 |
 |---|---|
-| 头部芯片（默认） | `inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary`；`Cpu` 12px 次要色 + 模型名 + `ChevronDown` 12px 次要色 |
-| 头部芯片（临时） | `border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300`；模型名 +「临时」标记 + `X` |
+| 头部芯片（默认） | `inline-flex h-6 max-w-[220px] shrink-[0.01] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs` + `border-subtle bg-surface-2 text-secondary hover:bg-surface-3 hover:text-primary`；`Cpu` 12px **三级色**（`text-tertiary`）+ 模型名网格轨道 + `ChevronDown` 12px 三级色。**R-P10（待负责人在预览门禁确认）**：根由 `shrink-0` 改为 `shrink-[0.01]`、不写 `min-w-*`；模型名外套 `grid grid-cols-[minmax(40px,auto)]`，模型名 `min-w-0 truncate`；芯片末尾一个隐形垫片（`w-1 min-w-0 shrink-[10000] -ml-2.5`、`aria-hidden`、空元素）吸收芯片的前 4px 收缩。机制、知悉项与回退见本表后的说明 |
+| 头部芯片（临时） | `border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300`；模型名 +「临时」标记 + `X`（无下拉箭头）；根同样是 `max-w-[220px] shrink-[0.01]`、无 `min-w-*`，「临时」标记与 ✕ 均 `shrink-0` 保持可见（临时态下限约 128px） |
 | 「临时」标记 | `inline-flex h-4 items-center rounded border border-accent-500/35 bg-canvas px-1 text-[10px] font-medium` |
-| 芯片上的 ✕ | `X` 12px；`-ml-0.5 -mr-1 rounded p-0.5 text-tertiary hover:bg-surface-3 hover:text-primary`；可访问名「恢复默认模型」 |
+| 芯片上的 ✕ | `X` 12px；`-ml-0.5 -mr-1 shrink-0 rounded p-0.5 text-tertiary hover:bg-surface-3 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50`（在途时禁用）；可访问名「恢复默认模型」，`title` 写明恢复到哪个配置 |
 | 浮层 | 宽 352px；`rounded-lg border border-subtle bg-surface-1 shadow-lg`；头部 `px-3 pt-2 pb-0.5 text-xs text-tertiary`，右侧「下一轮生效」11px |
 | 浮层左栏 | 宽 136px；`border-r border-subtle`；行 `flex items-center gap-1 py-1 pl-3 pr-2 text-[13px] leading-5`；划过的行 `bg-surface-active`；`ChevronRight` 12px 次要色 |
 | 浮层右栏 | 行 `px-2.5 py-1 text-[13px] leading-5`；悬停 `bg-surface-2`；选中 `bg-surface-active` + `Check` 14px 强调色 |
 | 多模态标记 | `Eye` 12px +「多模态」11px，均为次要色；`title="支持图片输入"` |
 | 恢复默认行 | `RotateCcw` 12px；`border-t border-subtle` 之下；未切换时 `text-disabled` |
-| 弹出位置 | 头部：`top-full mt-1 left-0`；成员行：`top-full mt-1 right-0` |
-| 同步弹窗 | `Dialog` 宽 440；正文 13px 次要色；成员胶囊 `h-5 rounded-full bg-surface-3 px-2 text-xs text-secondary`，已有临时的 `bg-surface-active font-medium text-accent-600 dark:text-accent-300`；说明行 12px 三级色 + `Info` 12px |
+| 弹出位置 | 头部：`top-full mt-1 left-0`，锚 = **整块芯片**；成员行：`top-full mt-1 right-0`，锚 = **该成员行第二行容器**（R-P11）；实际落点经 `computeCascadePosition` 左右钳在视口内，下方放不下时上翻 |
+| 同步弹窗 | `Dialog` 宽 440；正文 13px 次要色；成员胶囊 `h-5 rounded-full bg-surface-3 px-2 text-xs text-secondary`，已有临时的 `bg-surface-active font-medium text-accent-600 dark:text-accent-300`；说明行 12px 三级色 + `Info` 12px；受影响成员只列可用的（Ruling 27） |
 | 成员面板 | `w-72`（288px，原 `w-56`）；第二行 `mt-1 pl-5`；控件 `inline-flex items-center gap-1 -ml-1.5 rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-2`，临时态文字用主色；底部 `border-t border-subtle px-3 py-2`，按钮 `h-7 rounded-md px-3 text-[13px] font-medium text-secondary` + `RotateCcw` 12px |
 | 主智能体徽标 | `Crown` 10px 强调色 +「主智能体」10px 强调色 |
 | 图标 | lucide-react：`Cpu` `Eye` `Check` `ChevronDown` `ChevronRight` `X` `RotateCcw` `Users` `Info` `Crown`；全部 `strokeWidth={1.75}`、`shrink-0` |
 | 交互 | 划过 100ms 切换 / 150ms 关闭；键盘 ↑↓ → Enter Esc；同步弹窗关掉 = 仅主智能体 |
 
 自检脚本已验证：图标渲染尺寸等于 svg 属性（无压扁）、芯片与胶囊高度 24px、无文字截断、浮层不伸出画框。
+
+**R-P10：头部芯片可收缩（待负责人在预览门禁确认）**。原定 `shrink-0` 在窄列下有可达性回退：1280 宽窗口 + 左侧栏展开 + 右侧停靠栏 + 长团队名 + 长模型名时，右侧「导出 / 任务进度 / 在途」被推出头部 20–124px（会话列窄到约 700px 以下即开始溢出；改前要到 380px 才溢出）。评审判为 Important 后，五轮实测收敛到现方案：
+
+- **为什么不是固定下限**（候选 `min-w-[96px]` / `min-w-[128px]` 配按比例收缩）：flex 的负空间按「收缩系数 × 基准尺寸」分摊、没有阈值——行哪怕只超约束 0.1px，模型名就从「gpt-5.2」掉成「gpt-…」而标题还有 158–160px；固定下限还会把「未切换 + 短模型名」的芯片从约 97.7px 撑到 128px，与确认过的预览不符。
+- **为什么根上不写 `min-w-*`**：不换行文字的最小宽度就是全文宽度，根的自动最小尺寸 = 芯片的自然宽——等价于 `shrink-0`，一次都让不动。
+- **现方案**（候选辛 + 垫片）：根 `shrink-[0.01]`、不写 `min-w-*`；模型名外套一条最小 40px 的网格轨道，模型名元素的最小宽度变成 40px、最大宽度仍是全文，芯片的下限于是由各状态的固定项自动得出（未切换约 94px、临时态约 128px，改图标或间距不用人工同步）；末尾隐形垫片（宽 4px、`-ml-2.5` 抵消它与前一项的 6px 间距和自身宽度，净占位 0）以 `shrink-[10000]` 吸收芯片的前 4px 收缩——所以标题先让位（标题本来就在截断），标题到 0 之后芯片才开始收缩；真正让位的是模型名（`min-w-0 truncate`），「临时」标记与 ✕ 保持可见。不上 JS（`ResizeObserver` 切换类名需要防抖与滞回，最复杂，未量）。
+- **实测口径**（真实构建 CSS）：≥ 900px 与 `shrink-0` 基线 24 组逐值相同；定值对照表明暗各 144 项不符 0；按放宽口径（外框相差 ≤ 1px、模型名文字与基线完全相同）不符的 90 项全部是下面第一条知悉项。定点复审自建探针复测：不过约束的行上，基线与最终结构的芯片宽逐值相同；落点差 0 / 4px；✕ 与箭头的命中全落在自身。
+- **知悉项**：① 长模型名被 220px 上限截住时，模型名比预览多显示 1 个字符、右侧内容离边框 4px 而非 8px（垫片被压到 0 宽时负外边距仍在，所有列宽）；② 窄于 40px 的模型名会被轨道下限撑宽，**所有列宽都发生**（定点复审实测：「未配置」+4px、「gpt-5」+8.95px、「o3」+25.39px，临时态同理）——是 40px 下限本身带来的；Ruling 32（预备，待实测）：把下限降到约 16px（≤2 字符的模型名才受影响且 ≤ 1.4px），代价是最窄处模型名只剩 1 个字符加省略号——那时标题已为 0、列宽 ≤ 600px，可读性让位于「工具不被推出」；③ 约 540px 以下仍溢出约 32px——来源是 240px `shrink-0` 的团队胶囊（2026-12-14 设计）与定宽工具区，既有问题、另行立项；列宽紧张时右侧工具按钮文字折成两行（「工具上 / 限」「导 / 出」）同样是既有问题，但加了芯片后折行在更宽的列（720px 有待办）就会出现——记 K7，终审修复波候选（修法候选：`RoomToolBudgetBadge` 与 `ExportChatButton` 的触发按钮加 `shrink-0 whitespace-nowrap`，让标题与芯片吸收；需实测不破坏既有布局）。
+- **回退**：退回 `shrink-0`，或改成按状态下限（根 `min-w-[94px]` / `min-w-[128px]`），都是几行。对照表与截图（候选 A / B / D / 现方案与基线并排）在 `.superpowers/sdd/2026-12-16-member-session-model-override/task-11-12-evidence/chip-shrink/`（gitignored，随 worktree）。
+- **预览**：已补进主检出的静态预览——场景 ⑧「会话列变窄时头部模型芯片怎么让位（待你确认）」，改前 / 最终方案并排各 10 格（五种代表格 × 明暗），截图在主检出 `.omo/previews/shots-session-model-switch/chip-shrink/`（gitignored，不入库）。
 
 ## 11. 跨节点镜像（momo-hub）
 
@@ -350,12 +419,23 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 - 快照导出（`hub/snapshot-builder.ts` `memberModelBindingOf`）按成员配置模型，不含会话临时模型。
 - 成员级 `thinkingJson` 不跨节点：快照绑定段只有 `{ providerName, platform, modelName }`，目标端落成的覆盖 `thinking_json` 为 NULL（跟随模型级）。接受为已知限制。
 
+实施期细化：
+
+- 闭包事实与计划预期相反：`mirror-applier.ts` 在解析链的依赖闭包里（经 `task-tools` 对 `hub/dispatch-ports` 的动态 `import()` → `hub/index`），`snapshot-builder.ts` 不在——所以镜像侧读 `rowToMember` 投影的 `effectiveModel`、写经 `member-model-store`；快照导出直接 import `resolveMemberModel`。
+- 自愈①（重镜像复用既有 custom 定义）同时保留 `thinkingJson`——此前只保留供应商与模型名，把用户在定义上调好的思维配置静默清成 NULL（main 既有缺陷，顺手修，`a538d2ec`；与 `builtin.ts` 启动再同步同口径）。
+- 成员覆盖随镜像的**整体置换**消失：重镜像后新成员拿到快照绑定的本机 provider，此前的成员覆盖不保留（既有语义，已写成行为锁）；重镜像前成员覆盖指向的供应商已删 → 置换后不残留。
+- 快照绑定与目标定义同供应商同模型时仍写成员覆盖——定义上的思维配置从此不作用于该成员（已接受限制的延伸；要收窄可在链①②命中且与 `effectiveModel` 相同时跳过）。
+- 链③的闸把「定义绑到已删供应商」也算「已有模型」（既有，非回归）；`defaultChatModel` 指向已删供应商时保持未配置，不把失效的默认模型写到成员上。
+- **真实双节点与 Windows 真机未验证**（只有单测）。
+
 ## 12. 删除供应商的引用阻断
 
 `deleteProvider` 现在只查 `agent_definitions`。改后引用方 = 定义 ∪ 有成员覆盖的成员 ∪ 有会话临时模型的会话成员。
 
 - 定义与成员覆盖的引用：**阻断**，报错列出名字（现状口径）。
 - 会话临时模型的引用：**自动清除后放行**——它本来就是临时的，不该让一个旧会话卡住删供应商。清除时给每个受影响的会话落一条「已恢复默认」系统行。
+
+实施期细化：三类引用在同一次事务里清点、校验、清除、落行、删除，同成同败（提示行与会话成员顺序两个模块经动态 import 取，都在任何读写之前；import 之后到事务结束没有 `await`）。报错只列**阻断方**（定义与成员配置各一句，多类并存时换行分隔）——会话临时模型的引用不阻断、不夹带，定义与临时同时引用时也不再让用户「先去恢复默认模型」。只有成员配置引用该供应商时文案带成员名与工作空间名；半截行不算成员配置引用。**空会话上的临时行被清时不落系统行**（R-P7）。
 
 ## 13. 存量与兼容
 
@@ -384,7 +464,9 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 15. `model` 块坏形状（缺字段 / 类型错）：回合不中断、进程不退出、回落 `AGENT_CONFIG` 的模型；整块忽略、不做部分采用。
 16. 镜像落位四条规则（§11 表）：链①②写成员覆盖且不看定义、链③只在定义无模型时写、自愈②写成员覆盖、定义零写入。
 
-App 级验收走 `momo-acceptance`（隔离实例）：单人切换、协作会话弹窗两分支、成员面板单独切换与恢复、重启后临时模型仍在、新建会话不带、成员编辑不影响另一工作空间。消费面矩阵见 `.omo/feature-matrices/2026-12-15-member-session-model-override.md`（W1–W4 随设计落盘，W5 验收回填）。
+App 级验收走 `momo-acceptance`（隔离实例）：单人切换、协作会话弹窗两分支、成员面板单独切换与恢复、重启后临时模型仍在、新建会话不带、成员编辑不影响另一工作空间。消费面矩阵见 `.omo/feature-matrices/2026-12-15-member-session-model-override.md`（W1–W4 随设计落盘；W5 的自动化证据已于 2026-12-17 回填，App 级验收一栏待真机验收）。**真机验收尚未做**——收尾只跑了全量门禁（结果见附录 C 末段）。
+
+17. 实施期补的锁（不在原清单）：直读锁（`member-model-lookup-lock.test.ts`）与叶子锁（`member-model.test.ts` 末尾）；`routeUserChat` 对临时模型不可用的收口三态（用户手输不上抛 / kickoff 仍上抛 / 别的错误照旧上抛）；`agent:setMemberModel` 写库前无 `await`；生产者侧用接收侧守卫自检；真实 fork dist 产物的跨进程契约（带合法块与坏块各一条）；`session:setModelOverride` 的载荷形状先验与三处成对；系统行重拉的尾部防抖与成员清单归属（`membersSessionId`）；头部芯片收缩的类名契约（根无 `min-w-*`、网格轨道与垫片的类名全集）。
 
 ## 15. 已知限制
 
@@ -396,6 +478,15 @@ App 级验收走 `momo-acceptance`（隔离实例）：单人切换、协作会�
 - 团队管理界面仍写「队长」，与「主智能体」并存，直到另行统一。
 - 成员级思维配置不跨节点：镜像落位时成员覆盖的 `thinking_json` 为空，跟随模型级。
 - 一个成员同时只有一把覆盖密钥：为另一个供应商重设会覆盖前一把。
+- **名额与视觉位可能记错一格（R-P6）**：链在两轮之间换供应商（链进行中用户切了临时模型）、排队链补位时供应商漂移，以及 `cfg.vision` 压过 `model.vision`——并发名额与视觉位在那一格上可能不准，链落定即恢复（只涉及计数与视觉位，不涉及进程回收——判死权仍在链级心跳与 `sweepDead`）。
+- **智能体不能经工具恢复「跟随定义」（R-P8）**：`update_agent_profile` 没有清除成员配置的入参，`model` 只能换、不能清（后续可给 `model: null` 开口）。
+- **镜像时成员覆盖随整体置换消失**：重镜像后新成员拿快照绑定的本机 provider，此前的成员覆盖不保留（既有语义）。
+- 真实双节点与 Windows 真机**未验证**（跨节点镜像、Windows 上换模型后的下一轮都只有单测）。
+- 空会话上删供应商清掉临时行后没有任何推送（空会话不落提示行）：界面靠打开浮层时无条件重拉成员兜底，芯片上的「临时」在下次重拉前可能陈旧。
+- `resource_list` 的 `modelConfigured` 在「定义没有模型、成员单独配置了」时为 false，智能体可能据此误判自己没有模型（另行立项）。
+- `resolveSessionLlm` 在成员三层都没有模型时静默返回 null（后台命名与记忆提取不跑，不报错）。
+- 模型 + 能力同时改且成员在线时仍进「待重启」提示（文案对模型不准确——模型下一轮已生效）；成员目标的确认卡不带生效时机说明。两项留终审分诊。
+- 会话头部约 540px 以下仍溢出约 32px——来源是 240px `shrink-0` 的团队胶囊（2026-12-14 设计）与定宽工具区，既有问题、另行立项；但本设计的芯片让「右侧工具按钮文字折成两行」在更宽的列就出现（720px 有待办时）——记 K7，终审修复波候选（R-P10 知悉项 ③）。
 
 ## 16. 裁定记录
 
@@ -455,3 +546,14 @@ App 级验收走 `momo-acceptance`（隔离实例）：单人切换、协作会�
 | R-P1 | §6.2：`TurnModelOverride` 十个字段全部必填，`streamIdleTimeoutMs` 恒发实际供应商的有效值（缺省 600000、`0` 照发）。原文把三个字段写成可选——可选字段过不了 JSON 传输，接收侧合并会沿用原供应商的旧值 | 任务 1+2 评审 Important #1 |
 | R-P2 | §4：迁移 097 回填语句的列名带表限定（`WHERE d.id = m.agent_definition_id`） | 任务 1+2 评审 Minor #3 |
 | R-P3 | `resolveMaxTokensParam` 实际住 `electron/src/main/llm/model-catalog.ts`（不在 `spawn-helpers` / `provider-crud`）；`member-model.ts` 的叶子依赖随之含 `llm/model-catalog`、`agent-queries`（`rowToDef`、`parseThinkingJsonColumn`），不含 `llm/provider-presets` | 任务 2 实现期 |
+| R-P4 | §5.3 #7：`isBlockedForResume` **不做会话感知**——只服务已退役的配额续跑遗留行（调度入口 2026-11-30 已退役），调用方 `task/executor` 在解析链闭包内、没有会话上下文可传；判定是公平性优化，读库失败按不让位。派发准入的供应商解析另由 `RouterService.routeDispatch` 经 `resolveTurnModel` 认会话临时模型；原列的 `resolveDispatchProviderId` 删除（零调用点） | 任务 6 评审，Ruling 11 |
+| R-P5 | §6.3：`resolveTurnModel` 读库抛错（仅基础设施一类：`getDb()` / SQL 错误）→ 不带 `model` 照常派发并 warn；数据与配置问题全在 `buildTurnModelOverride` 里抛、走报错收尾。边界划在「知不知道有临时模型」 | 任务 6 评审，Ruling 12 |
+| R-P6 | §15：链在两轮之间换供应商 / 排队链补位时供应商漂移 / `cfg.vision` 压过 `model.vision`——名额与视觉位可能记错一格，落定即恢复 | 任务 6 评审，Ruling 13 |
+| R-P7 | §5.3 #12 / §7.2 / §9.7 / §12：① `describe_agent` 经 `resource-op` 线协议的**可选** `sessionId` 拿到会话（子进程侧只在 `describeAgent` 时带；向后兼容——缺键时原对象透传，子进程自报的 id 只是查找键，`resolveTurnModel(会话, 成员)` 双键命中才读得到）；② **空会话（没有任何消息）不落提示行、不推送**——落行会让空会话变「已有消息」、`session:updateTarget` 被守卫拒掉；并发窗口不存在，判空与写在同一同步事务内 | 任务 7+8 评审，Ruling 17 |
+| R-P8 | §7.3 / §15：`update_agent_profile` 没有清除成员配置的入参，智能体不能经工具恢复「跟随定义」（后续可给 `model: null` 开口） | 任务 7+8 评审，Ruling 19 |
+| R-P9 | §5.4：**成员密钥设置的界面入口不存在**（2026-09-06 的 `557175b7` 已移除弹窗密钥区与卡片的「更新密钥」，`updateMemberApiKey` 在渲染层零调用点），本设计不恢复入口；绑定规则只在数据与解析层生效，原定界面两条（「为 {供应商} 单独设置」「允许为 {B} 重设」）不适用；密钥相关提示只在历史遗留的覆盖密钥存在时出现 | 任务 10，Ruling 22 |
+| R-P10 | §10「头部芯片」：芯片根由 `shrink-0` 改为 **`shrink-[0.01]`**（不写 `min-w-*`），模型名外套 `grid grid-cols-[minmax(40px,auto)]`，芯片末尾一个隐形垫片（`w-1`、负外边距抵消、`shrink-[10000]`、`aria-hidden`）吸收前 4px 收缩——标题先让位、标题到 0 后芯片才收缩；各状态下限由固定项自动得出（未切换约 94px / 临时态约 128px）。图标颜色「次要色」改准为「三级色」（以代码为准）。**待负责人在预览门禁确认**（已补进预览场景 ⑧）；知悉项：长模型名被 220px 上限截住时模型名比预览多显示 1 个字符、右侧内容离边框 4px 而非 8px；窄于 40px 的模型名会被下限撑宽——所有列宽都发生（定点复审实测：「未配置」+4px、「gpt-5」+8.95px、「o3」+25.39px），Ruling 32 预备、待实测（下限降到约 16px）。经五轮修复收敛（Ruling 25 → 28 → 29 → 30 → 31，逐轮取代前一轮的数值；否决过的候选与实测数字见 §10 表后的说明） | 任务 11+12 评审 Important ①（窄列头部溢出），Ruling 25–32 |
+| R-P11 | §9.4「成员面板里的浮层右缘对齐被点的控件」为**笔误**：成员行浮层贴**第二行容器**右缘；头部浮层贴**芯片根**（芯片左缘，芯片底 + 4px）。落点与已确认的预览截图一致（按控件右缘对齐会偏左 109–128px） | 任务 11+12 评审 Important ②，Ruling 26 |
+| R-P12 | 其它经评审接受、不另开编号的实施口径。**载荷**：新字段「可选且可空」（Ruling 8）。**口径**：成员配置在场 = 供应商与模型名两列皆非空（半截行跟随定义）；`agent-model-ref.ts` 的投影由逐列 `COALESCE` 改为同口径的 `CASE WHEN`，判据收成一份常量供闸门共用；库口径的在跑集合改为全部供应商的闸门在跑集合。**落点**：会话感知的供应商解析放 `routeDispatch`、闸门接收已解析的供应商（Ruling 6 的延续）。**不可用收口**：`TurnModelUnavailableError` 挪到零依赖叶子 `agent/turn-model-unavailable-error.ts`（Ruling 14），`routeUserChat` 对用户手输不上抛、kickoff 仍上抛。**确认卡**：目标按「是否带定义级字段」判，成员目标不再提示自动重启（Ruling 16）。**同步弹窗**排除不可用成员（Ruling 27）。**成员卡片**：标记右缘绝对定位（Ruling 23）；顺带修「悬停操作行挤没模型名」（K6，Ruling 24）。**镜像自愈①** 保留 `thinkingJson`（K5，Ruling 20）。直读锁的 `resource-ops.ts` 条目保留为「定义层合法消费面」（Ruling 18）。（本行为收尾汇总，编号由收尾任务暂拟，控制者可在终审时改写或拆分） | 执行台账 |
+
+**收尾全量门禁（2026-12-17，最终代码 `4b8892ea`）**：`npx pnpm@9.0.0 build` 退 0（fork 级用例依赖的 `electron/dist` 为新鲜产物）→ `typecheck` / `lint` 退 0 → 两个 workspace **依次**各跑一遍（不并行）：electron `Test Files 1 failed | 789 passed | 3 skipped (793)`、`Tests 1 failed | 9261 passed | 19 skipped (9281)`——唯一失败是 main 既有的 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（基线 `main@b55df70f` 上同样失败、单文件单跑 3 次确定性复现；本分支未触碰 `sandbox/`），3 文件 / 19 用例为平台条件跳过；renderer `Test Files 315 passed (315)`、`Tests 5231 passed (5231)`。较基线（electron 780 文件 / 9017 用例、renderer 310 文件 / 5023 用例）净增 electron 13 文件 / 264 用例、renderer 5 文件 / 208 用例。**真机验收、真实双节点与 Windows 未验。**

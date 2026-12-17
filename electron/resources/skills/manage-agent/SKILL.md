@@ -14,11 +14,11 @@ description: 用户要求修改既有 agent / 成员 / 智能体时使用——�
 3. **复述变更**（改前必做）：向用户复述——加什么 / 去什么、作用域是 member（只改本工作空间这个成员）还是 definition（改定义本身、全局生效）、影响几个工作空间；改 prompt / 模型 / 技能内容 / MCP 配置时同样复述关键值
 4. **调 update 工具**：
    - 加减能力面 → `update_agent_capabilities`（scope 缺省 member，仅用户明确要求改定义本身 / 全局生效才传 definition；restart 缺省 auto）；扩权类变更会弹用户确认卡
-   - 改名称 / 描述 / prompt / 图标 / 模型 / 工具禁用清单 → `update_agent_profile`（恒确认）
+   - 改名称 / 描述 / prompt / 图标 / 模型 / 工具禁用清单 → `update_agent_profile`（恒确认；其中 `model` 只改本工作空间这个成员的配置、不动定义——builtin 预设也只放行「只带 model」）
    - 更新技能内容 → `update_skill`（全量替换，仅自定义源可改；builtin / marketplace 拒绝并引导 UI）
    - 更新 MCP 配置 → `update_mcp`（先测连通再落库；返回 needsAuthorization 时引导用户完成 OAuth 授权后再试）
 5. **确认结果**：确认卡被拒或超时即改道——问清顾虑、换更小的变更方案，不复读重试；工具报错会逐条列出非法引用（拼错的工具名 / skill slug / MCP 名），修正后重试
-6. **如实转告生效时机**：member 级自动重启 → 下一轮生效；definition 级只停运行实例 → 用户重新拉起后生效；更新技能 → 已挂成员不重载，下个会话生效；更新 MCP → 基本即时生效。返回含 otherWorkspaceMembers 提示时转告：「另有 N 个工作空间也有这个 agent，需要在其他工作空间一并处理吗？」返回含 dispatchNotice 时一并转告其原文——目标是团队 leader，其派发（dispatch）工具面随本次重启/respawn 重建生效（若该成员此前无派发工具，重启后即补齐）
+6. **如实转告生效时机**（改配置不停机：以下都是运行时池内重配置，在跑的回合不变）：member 级缺省 → 下一轮生效（自改回 `effectiveFrom: 'next-turn'`；他人在跑回 `restarted: true`，含义是「已重配置」、不是重启；显式传 `restart: 'deferred'` 才延后，回 `needsRestart: true`）；definition 级 → 只重配置不停机，该定义在全部工作空间的在线成员下一轮生效（`restart` 参数被忽略）；`update_agent_profile` 的 `model` 只改本工作空间这个成员、下一轮生效，其余字段改定义（全部工作空间的在线成员下一轮生效）；更新技能 → 已向引用它的在线成员发起池内重配置（后台进行，不承诺已完成），下一轮起读新配置（返回的 `needsRestart` 是兼容字段，不代表需要重启）；更新 MCP → 基本即时生效。返回含 otherWorkspaceMembers 提示时转告：「另有 N 个工作空间也有这个 agent，需要在其他工作空间一并处理吗？」返回含 dispatchNotice 时一并转告其原文——目标是团队 leader，其派发（dispatch）工具面随本次重配置重算、下一回合起生效（若该成员此前无派发工具，重配置后即补齐）
 
 ## 输出规范
 
