@@ -7,6 +7,9 @@
 // 的 steer（裸补充 / 裁决 / 周期超时聚合）不触发回应轮（INV-R5）。回应轮之后压一条
 // 续作提示，使下一次请求以 user 消息收尾（规格 R2 实施期修订）；该提示的前缀登记
 // 进合成条前缀表、不成为压缩锚点——那一半的行为锁在 compact-auto.test.ts (h)。
+// 文件末第二个 describe 锁 R4「回合末不收工」：回合结束判定时队列里仍有带回应
+// 义务的插话 → 不收工、再走一轮（那一轮自然就是回应轮）；不带 respond 的裸 steer
+// 在回合末照旧不触发（09-08 §5.4 旧行为）。
 //
 // 夹具照 runtime-entry-steer.test.ts（逐文件自持，仓库惯例）：真实 runChatLoop +
 // 假 LLM（只 mock 进程 / 网络边界），每次 chatStream 调用把 (messages, tools)
@@ -39,6 +42,7 @@ import {
 } from '../../src/main/agent/runtime-entry';
 import { buildSteerRespondHint } from '../../src/main/agent/prompt-hints';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { RebuiltTurn } from '../../src/main/agent/turn-reconstructor';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import {
   __setMemoryProviderForTest,
@@ -509,5 +513,131 @@ describe('runChatLoop 用户插话回应轮（R2 / R3）', () => {
       injectKind: 'user_note',
       cycleEnded: 'timeout',
     });
+  });
+});
+
+// === 回合末不收工（R4 / INV-R3）=====================================================
+//
+// 与上一段共用文件级夹具（captured / sentChunks / script / 假 LLM）。时序上的
+// 关键差别：插话在 generator 结束前（done 之后）emit、本轮 drain 已经跑过——回合
+// 结束判定时它还躺在队列里，考的是「回合末不收工」那道判定，而不是回应轮本身。
+// vitest 的 hooks 按 describe 作用域生效、不跨 describe 继承；既有 describe 不动，
+// 这里按同款装配一份。
+
+describe('runChatLoop 回合末不收工（R4 / INV-R3）', () => {
+  const originalSend = process.send;
+
+  beforeEach(() => {
+    captured.length = 0;
+    sentChunks.length = 0;
+    script = [];
+    vi.mocked(createLLMProvider).mockReset();
+    installScriptedProvider();
+    __setMemoryProviderForTest(stubProvider);
+    // 真实 Node 的 process.send 读 this.connected——裸调用即崩，桩同样校验绑定
+    process.send = function (this: unknown, msg: unknown): boolean {
+      if (this !== process) throw new Error('process.send 丢失 this 绑定');
+      sentChunks.push(msg);
+      return true;
+    } as NonNullable<typeof process.send>;
+  });
+
+  afterEach(() => {
+    process.send = originalSend;
+    __resetMemoryProviderForTest();
+    // 本段不改退避——无条件还原缺省值，防上一段的流中断用例中途失败时外泄
+    __setStreamRetryDelaysForTest([2_000, 8_000, 30_000]);
+  });
+
+  it('回合末仍有未回应的插话 → 不收工：终文压回上下文、下一轮是回应轮', async () => {
+    script = [
+      // R1 正在写最后一段时到达插话：generator 结束前 emit，回合结束判定时队列里只有它
+      { text: '排查完成', emits: [respondSteer('现在起了哪些服务？')] },
+      { text: '现在跑着 gateway 8000 和 FC 8011' },
+      { text: '继续排查' },
+    ];
+    await runChatLoop(ROOM, '初始任务', makeConfig(), makeContext(), undefined, undefined, undefined, SSI);
+
+    // R1 → 回合末不收工 → R2（回应轮）→ R3（恢复工具后收尾）：LLM 共 3 次
+    expect(captured).toHaveLength(3);
+    // R2 是回应轮：请求不带 tools；终文「排查完成」已压回上下文、插话在其后
+    expect(captured[1]!.tools).toBeUndefined();
+    const r2 = captured[1]!.messages;
+    expect(r2).toContainEqual({ role: 'assistant', content: '排查完成' });
+    const steerIdx = r2.findIndex(
+      (m) => m.role === 'user' && m.content === '[用户中途补充] 现在起了哪些服务？',
+    );
+    expect(steerIdx).toBeGreaterThan(-1);
+    // 终文在前、插话紧随其后——回应轮的请求以这条 user 消息收尾
+    expect(r2[steerIdx - 1]).toEqual({ role: 'assistant', content: '排查完成' });
+    expect(r2).toHaveLength(steerIdx + 1);
+    expect(toolsWithheld()).toEqual([false, true, false]);
+    // 回合只在最后结束一次（R1 之后没有提前发 end）
+    expect(expectSingleEnd()).toBe('stop');
+  });
+
+  it('静默回合末仍有未回应的插话 → 不压空正文的 assistant、照常再走回应轮', async () => {
+    script = [
+      // 只有 done stop：无正文无工具（叫起回合的常见形态）
+      { emits: [respondSteer('进度如何？')] },
+      { text: '还在排查，gateway 已起' },
+      { text: '继续排查' },
+    ];
+    // turnKind 是 runChatLoop 的末位参数（第 12 参）：stats / parent / signal /
+    // SSI / resumeTurn / historyPrefix / imageTurn 在前
+    await runChatLoop(
+      ROOM, '收尾提醒', makeConfig(), makeContext(),
+      undefined, undefined, undefined, SSI, undefined, undefined, undefined, 'wake',
+    );
+
+    expect(captured).toHaveLength(3);
+    expect(captured[1]!.tools).toBeUndefined();
+    // 静默回合不 push 空正文的 assistant（与回执的 C11 守卫同体）；插话照常进上下文
+    expect(
+      captured[1]!.messages.some(
+        (m) => m.role === 'assistant' && (m.content === '' || m.content === undefined),
+      ),
+    ).toBe(false);
+    expect(captured[1]!.messages).toContainEqual({ role: 'user', content: '[用户中途补充] 进度如何？' });
+    expect(expectSingleEnd()).toBe('stop');
+  });
+
+  it('不带 respond 的裸 steer 在回合末 → 不触发：LLM 只调用 1 次、end 恰 1 个（旧行为）', async () => {
+    script = [
+      { text: '排查完成', emits: [{ type: 'steer', streamSessionId: SSI, body: '顺便看看日志' }] },
+    ];
+    await runChatLoop(ROOM, '初始任务', makeConfig(), makeContext(), undefined, undefined, undefined, SSI);
+
+    // 09-08 §5.4：最后一轮自然结束后未消费的补充留在会话历史，不重派发——
+    // 脚本只给 1 轮，若多走一轮假 LLM 会回「(完)」、captured 变 2
+    expect(captured).toHaveLength(1);
+    expect(expectSingleEnd()).toBe('stop');
+  });
+
+  it('续跑首轮重放带 respond 的插话 → 首个请求即回应轮，start 后第一个业务 chunk 是 message_roll', async () => {
+    script = [
+      { text: '先回答：gateway 在 8000' },
+      { text: '继续原任务' },
+    ];
+    const resumeTurn: RebuiltTurn = {
+      messages: [{ role: 'user', content: '原始指令' }],
+      toolCallsUsed: 0,
+      steers: [{ body: '先回答我', respond: true }],
+      degenerate: false,
+    };
+    await runChatLoop(
+      ROOM, '原始指令', makeConfig(), makeContext(),
+      undefined, undefined, undefined, SSI, resumeTurn,
+    );
+
+    expect(captured).toHaveLength(2);
+    expect(captured[0]!.tools).toBeUndefined();
+    expect(captured[0]!.messages).toContainEqual({ role: 'user', content: '[用户中途补充] 先回答我' });
+    // 第一个业务 chunk（start 之后、任何 text / tool_call 之前）是 message_roll：
+    // 续跑首轮的 drain 开头必然先换行（R3——队列里有 respond 项，不看有没有新文本）
+    const startIdx = sentChunks.findIndex((c) => chunkType(c) === 'start');
+    expect(startIdx).toBe(0);
+    expect(sentChunks[startIdx + 1]).toEqual({ type: 'message_roll', streamSessionId: SSI });
+    expect(expectSingleEnd()).toBe('stop');
   });
 });

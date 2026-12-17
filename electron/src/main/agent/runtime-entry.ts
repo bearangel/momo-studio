@@ -2311,16 +2311,23 @@ export async function runChatLoop(
         accumulatedText = '';
         continue;
       }
-      // 回执未读不收工（设计 2026-11-26 §6.8 INV-6）：回合正要结束时队列里
-      // 仍有回执项 → 先把本轮终文压回上下文（不压则本轮
-      // 产物从后续请求的上下文里消失），置「需要滚动」（回执行落新行）后
-      // continue 再走一轮。用户中途补充不触发：流末未消费的补充保留在会话
-      // 历史（消息已落库），下轮对话可见——既有语义不变。
+      // 未读项不收工（设计 2026-11-26 §6.8 INV-6 回执；2026-12-16
+      // user-interjection-response R4 / INV-R3 用户插话——两者同一体）：回合正要
+      // 结束时队列里仍有回执项 **或** 带回应义务的用户插话（respond）→ 先把本轮
+      // 终文压回上下文（不压则本轮产物从后续请求的上下文里消失），置「需要
+      // 滚动」（注入行落新行）后 continue 再走一轮。对插话而言那一轮就是回应轮
+      //（下一轮 drain 读到 respond 项即置 respondOwed，请求不带 tools）——覆盖
+      //「回合正写最后一段时到达的插话」：不收工则插话必得回应，取代 09-08 §5.4
+      //「流末未消费的补充不重派发」与 11-26「用户中途补充不触发」两处裁定。
+      // 不触发（有意，勿扩）：裁决注入、周期超时聚合（cycleEnded）、裸 steer /
+      // 系统提示都不带 respond——流末未消费的照旧保留在会话历史（消息已落库），
+      // 下轮对话可见；它们的消费本就依赖下一轮带工具。
       // C11（Task 5）：静默回合（正文与 toolCalls 皆空——叫起回合的常见形态）
       // 不 push、不置滚动位——push 空正文 assistant 会让下一请求含
       // `assistant content: ''` 并把一个空行定格；回执行自身落新行（下一轮
-      // drain 时 forceRoll 已带滚动语义），无需空 assistant 占位。
-      if (pendingSteers.some((s) => s.receipt !== undefined)) {
+      // drain 时 forceRoll 已带滚动语义；respond 项同理，见上方 R3），无需空
+      // assistant 占位。
+      if (pendingSteers.some((s) => s.receipt !== undefined || s.respond === true)) {
         const silentRound = accumulatedText === '' && toolCalls.length === 0;
         if (!silentRound) {
           messages.push({
