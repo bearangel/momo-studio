@@ -190,7 +190,7 @@ type AgentConfigDialogProps =
 
 ### 3.5 成员编辑（`MemberEditDialog`）
 
-壳与左栏：`AgentFormDialog`；左栏 = 图标静态 + 名称 / 标识符只读文本 + 提示「模型为全局定义属性…」+ 供应商 / 模型 / 思维模式（可改）+ 系统提示词（只读）。右栏 `CapabilityPanel mode="override"` + `markers`（弹窗调用 `deriveOverrideMarkers` 算好传入；面板自身不做换算；原「默认值提示文案」随之删除，面板不再接收 `defaultValue`）。
+壳与左栏：`AgentFormDialog`；左栏 = 图标静态 + 名称 / 标识符只读文本 + 提示「模型为全局定义属性…」+ 供应商 / 模型 / 思维模式（可改）+ 系统提示词（只读）。右栏 `CapabilityPanel mode="override"` + `markers`（弹窗调用 `deriveOverrideMarkers` 算好传入；面板自身不做换算；原「默认值提示文案」随之删除，面板不再接收 `defaultValue`）。**就地加注（2026-12-17）**：「模型为全局定义属性…」提示与可改的供应商 / 模型已随 2026-12-15 设计 §9.1 退场——模型区改为「跟随定义 / 单独设置」两态、写成员配置（`ipc.agent.setMemberModel`），不影响别的工作空间的同名智能体。
 
 例外标记由纯函数换算（放 `capability-helpers.ts`，单测）：
 
@@ -206,7 +206,7 @@ deriveOverrideMarkers(args: {
 - 内置工具 / MCP / 技能：按名字比 `value` 与 `defaultValue`——在 value 不在 default = 追加；在 default 不在 value = 已移除。伴随行按宿主名算。
 - 插件工具：基线 = `effectivePluginGranted(def.deniedTools, { addedPluginTools: [], removedPluginTools: [] }, wsGranted ∪ declaredPluginRefs, fullNames)`（即「无成员覆盖时的授权集」）；`pluginChecked` 比基线得追加 / 已移除。定义级 `deniedTools` 禁掉的不算「已移除」。
 - 面板在目录上方显示一行图例：「无标记 = 跟随默认（定义 + 工作空间）；虚线 = 默认启用但已在此移除；右上 + = 本成员追加」。原三段文字提示（「默认（def + workspace）：… 勾选 = 保留/添加；取消 = 移除」）删除。
-- 保存链不变：模型有变 → 先 `updateDefinition` 再 `setMemberDeltas`；`(模型 || deltas 有变) && member.lastRunning` → 待重启提示态（替换整个 body）——**现状行为原样保留**，既有回归锁（`MemberEditDialog.test.tsx`）不改。已知过时分支：`updateDefinition` 已池内重配置，模型变更不再需要重启；`setMemberDeltas` 仍只写库，deltas 变更仍需要。收窄为「仅 deltas 变更」并改写「稍后」文案是后续任务（R22，非目标）。
+- 保存链不变：模型有变 → 先 `updateDefinition` 再 `setMemberDeltas`；`(模型 || deltas 有变) && member.lastRunning` → 待重启提示态（替换整个 body）——**现状行为原样保留**，既有回归锁（`MemberEditDialog.test.tsx`）不改。已知过时分支：`updateDefinition` 已池内重配置，模型变更不再需要重启；`setMemberDeltas` 仍只写库，deltas 变更仍需要。收窄为「仅 deltas 变更」并改写「稍后」文案是后续任务（R22，非目标）。**就地加注（2026-12-17）**：自 2026-12-15 设计（`2026-12-15-member-session-model-override-design.md` §9.1）起，成员编辑的模型区写的是**成员配置**（`ipc.agent.setMemberModel`，先于 `setMemberDeltas`；`null` = 恢复跟随定义），不再调 `updateDefinition`；待重启提示收窄为「仅能力变更」（R22）的模型那一半已随之落地——只改模型不再提示重启；模型 + 能力同时改且成员在线时仍进提示态（文案对模型不准确，留待后续）。
 
 ### 3.6 详情卡（`AgentCapabilityCard`，只列已启用）
 
