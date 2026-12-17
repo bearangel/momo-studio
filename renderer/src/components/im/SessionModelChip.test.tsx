@@ -2,7 +2,8 @@
 //
 // 会话头部模型芯片（spec 2026-12-15-member-session-model-override §9.3，定值 §10）：
 //   - 芯片三态：未切换显示配置模型名；临时显示模型名 +「临时」+ ✕；成员未配置模型显示「未配置」
-//     （旧载荷缺键同）；类名契约 max-w-[220px] / 模型名 truncate / 图标 shrink-0（Review Focus 1）
+//     （旧载荷缺键同）；类名契约 max-w-[220px] shrink-[0.01]（根不写 min-w-*）/ 模型名网格轨道下限 40px / 图标 shrink-0 /
+//     末尾隐形垫片（Review Focus 1，评审跟进各轮裁定）
 //   - 单人会话选择即生效（[leader]）；多成员会话先切主智能体、再弹「同步到其他成员？」（方案甲）；
 //     「同步到全部」= 其余成员 id；「仅主智能体」/ Esc / 关掉 = 不再调用
 //   - ✕ 与浮层里的「恢复默认」= [leader] + null
@@ -272,21 +273,25 @@ describe('SessionModelChip · 芯片三态', () => {
 });
 
 describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标题不能被挤没）', () => {
-  // 控制者裁定（第三轮，D‴）：标题先让位、芯片后收缩、保底 128px——
-  //   芯片根 min-w-[128px] shrink-[0.01]：收缩份额压到约 0.3%，标题（flex-shrink 1）先吸收超约束；
+  // 控制者裁定（评审跟进第五轮，候选辛）：标题先让位、芯片后收缩，下限由各状态的固定项自动得出——
+  //   芯片根 shrink-[0.01]、不写任何 min-w-*：收缩份额压到约 0.3%，标题（flex-shrink 1）先吸收超约束；
+  //   根上不写 min-width 时下限 = 芯片的内容最小宽度；模型名外套一条最小 40px 的网格轨道（见「模型名网格轨道」一组），
+  //   这个下限才是「固定项 + 40」而不是模型名全文宽度（第四轮实测：不套轨道时芯片一行都让不动）
   //   芯片末尾的隐形垫片吸收芯片的前 4px 收缩（见下一组用例），所以轻微超约束时模型名不出省略号
-  it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + min-w-[128px] max-w-[220px] shrink-[0.01]；模型名 truncate；图标 shrink-0', () => {
+  it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + max-w-[220px] shrink-[0.01]，根上没有任何 min-w-*；模型名 truncate；图标 shrink-0', () => {
     seed([LEADER]);
     render(<Harness />);
     const el = chip();
     expectClasses(
       el,
-      'inline-flex h-6 min-w-[128px] max-w-[220px] shrink-[0.01] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
+      'inline-flex h-6 max-w-[220px] shrink-[0.01] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
     );
-    // 根上不能有 shrink-0（那样标题被挤没了芯片也不让），也不能退回第一轮的保底 96px / 按比例收缩
+    // 根上不能有 shrink-0（那样标题被挤没了芯片也不让），不能按比例收缩（shrink-1）；
+    // 也不能写任何 min-w-*：写死下限会把自然宽度不足的芯片撑宽（第三轮的 min-w-[128px]），
+    // 写 min-w-0 会让芯片被压到内容以下、内部溢出边框（第四轮的候选丁）
     expect(el).not.toHaveClass('shrink-0');
-    expect(el).not.toHaveClass('min-w-[96px]');
     expect(el).not.toHaveClass('shrink-1');
+    expect(classes(el.getAttribute('class') ?? '').some((c) => c.startsWith('min-w-'))).toBe(false);
     expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
     const cpu = el.querySelector('svg.lucide-cpu') as Element;
     expectClasses(cpu, 'shrink-0 text-tertiary');
@@ -296,12 +301,13 @@ describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标�
     expect(chevron).toHaveAttribute('width', '12');
   });
 
-  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；根同样是 min-w-[128px] max-w-[220px] shrink-[0.01]；「临时」标记与 ✕ 的定值（两者 shrink-0 保持可见）', () => {
+  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；根同样是 max-w-[220px] shrink-[0.01]、没有任何 min-w-*；「临时」标记与 ✕ 的定值（两者 shrink-0 保持可见）', () => {
     seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
     render(<Harness />);
     const el = chip();
-    expectClasses(el, 'min-w-[128px] max-w-[220px] shrink-[0.01]');
+    expectClasses(el, 'max-w-[220px] shrink-[0.01]');
     expect(el).not.toHaveClass('shrink-0');
+    expect(classes(el.getAttribute('class') ?? '').some((c) => c.startsWith('min-w-'))).toBe(false);
     // 芯片收缩时让位的是模型名（min-w-0 truncate），标记与 ✕ 不被压缩
     expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
     expectClasses(screen.getByText('临时'), 'shrink-0');
@@ -363,6 +369,55 @@ describe('SessionModelChip · 隐形垫片（D‴：吸收芯片的前 4px 收�
     render(<Harness />);
     expectClasses(slack(), SLACK_CLASSES);
     expect(classes(slack().getAttribute('class') ?? '')).toEqual(classes(SLACK_CLASSES));
+  });
+});
+
+// ═══════════ 模型名网格轨道（控制者裁定候选辛，评审跟进第五轮）═══════════
+// 不换行文字的最小宽度就是全文宽度：模型名直接放在按钮里时，芯片根（不写 min-w-*，下限取内容最小宽度）的下限
+// 等于芯片的自然宽，一行都让不动（第四轮实测，task-11-12-evidence/task12-round4-measure.md）。
+// 给模型名套一条 grid-template-columns: minmax(40px, auto) 的轨道后，模型名元素的最小宽度才是 40px、最大宽度
+// 仍是全文，芯片的下限于是由各状态的固定项自动得出（未切换约 94px、临时态约 128px）。
+describe('SessionModelChip · 模型名网格轨道（候选辛：下限由各状态的固定项自动得出）', () => {
+  const TRACK_CLASSES = 'grid grid-cols-[minmax(40px,auto)]';
+  const track = (): HTMLElement => {
+    const parent = screen.getByTestId('session-model-chip-name').parentElement;
+    if (!(parent instanceof HTMLElement)) throw new Error('模型名外面没有包裹层');
+    return parent;
+  };
+
+  it('模型名的父元素是一条网格轨道：类名全集 grid · grid-cols-[minmax(40px,auto)]（多一个少一个都不过）', () => {
+    seed([LEADER]);
+    render(<Harness />);
+    expect(track().tagName).toBe('SPAN');
+    expectClasses(track(), TRACK_CLASSES);
+    expect(classes(track().getAttribute('class') ?? '')).toEqual(classes(TRACK_CLASSES));
+  });
+
+  it('轨道里只有模型名这一个子元素；不加 aria-hidden（里面是可读文字，不能从可访问树里拿掉）', () => {
+    seed([LEADER]);
+    render(<Harness />);
+    const t = track();
+    expect(t.children).toHaveLength(1);
+    expect(t.firstElementChild).toBe(screen.getByTestId('session-model-chip-name'));
+    expect(t.hasAttribute('aria-hidden')).toBe(false);
+  });
+
+  it('轨道是芯片主体按钮的子元素，夹在图标与下拉箭头之间', () => {
+    seed([LEADER]);
+    render(<Harness />);
+    const t = track();
+    expect(t.parentElement).toBe(chipMain());
+    expect(t.previousElementSibling).toBe(chip().querySelector('svg.lucide-cpu'));
+    expect(t.nextElementSibling).toBe(chip().querySelector('svg.lucide-chevron-down'));
+  });
+
+  it('临时态同样套着（没有下拉箭头时轨道是按钮的最后一个子元素）', () => {
+    seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
+    render(<Harness />);
+    const t = track();
+    expectClasses(t, TRACK_CLASSES);
+    expect(t.parentElement).toBe(chipMain());
+    expect(t.nextElementSibling).toBe(null);
   });
 });
 

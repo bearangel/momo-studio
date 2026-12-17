@@ -15,9 +15,9 @@
 //     同一实例在两个会话里各有各的临时模型
 //   - 刷新：切换 / 恢复 / 同步后 store.setModelOverride 用 IPC 返回的清单更新 members；
 //     浮层打开时无条件后台重拉当前会话成员（空会话上删供应商会清掉临时行但没有任何推送）
-//   - 收缩（控制者裁定 D‴，第三轮）：标题先让位、芯片后收缩、保底 128px——芯片根
-//     min-w-[128px] max-w-[220px] shrink-[0.01]，末尾一个隐形垫片吸收芯片的前 4px 收缩（见 JSX 处注释）；
-//     真正让位的是模型名（min-w-0 truncate），「临时」标记与 ✕ 保持可见
+//   - 收缩（控制者裁定，评审跟进第五轮）：标题先让位、芯片后收缩，下限由各状态的固定项自动得出——芯片根
+//     max-w-[220px] shrink-[0.01]、不写 min-w-*；模型名外套一条最小 40px 的网格轨道；末尾一个隐形垫片吸收芯片的
+//     前 4px 收缩（见 JSX 处注释）；真正让位的是模型名（min-w-0 truncate），「临时」标记与 ✕ 保持可见
 //   - 失败：主进程的中文原话经 toast 显示（useModelOverride，与成员面板同一份），不弹同步窗
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Cpu, ChevronDown, X } from 'lucide-react';
@@ -153,7 +153,7 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
         data-state={state.kind}
         title={title}
         className={cn(
-          'inline-flex h-6 min-w-[128px] max-w-[220px] shrink-[0.01] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs',
+          'inline-flex h-6 max-w-[220px] shrink-[0.01] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs',
           isTemp
             ? 'border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300'
             : 'border-subtle bg-surface-2 text-secondary hover:bg-surface-3 hover:text-primary',
@@ -168,8 +168,14 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
           className="inline-flex min-w-0 items-center gap-1.5 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-focus"
         >
           <Cpu size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
-          <span data-testid="session-model-chip-name" className="min-w-0 truncate">
-            {label}
+          {/* 模型名网格轨道（控制者裁定，第五轮）：不换行文字的最小宽度就是全文宽度——模型名直接放在按钮里时，
+              芯片根（上面不写 min-w-*，下限取内容最小宽度）的下限等于芯片的自然宽，一行都让不动。套上这条轨道后
+              模型名元素的最小宽度是 40px、最大宽度仍是全文，芯片的下限于是由各状态的固定项自动得出
+              （未切换约 94px、临时态约 128px），改图标或间距不用人工同步。包裹层不加 aria-hidden——里面是可读文字。 */}
+          <span className="grid grid-cols-[minmax(40px,auto)]">
+            <span data-testid="session-model-chip-name" className="min-w-0 truncate">
+              {label}
+            </span>
           </span>
           {!isTemp && (
             <ChevronDown size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
@@ -199,7 +205,9 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
             ② 垫片吸收芯片的前 4px 收缩（shrink-[10000]：份额 99.8%），所以标题先让位（标题本来就在截断），
                标题到 0 之后芯片才开始收缩。-ml-2.5（−10px）抵消它与前一项的 6px 间距和自身 4px 宽度，
                净占位 0、外观不变。
-            ③ 保底 128px（芯片根 min-w-[128px]）让临时态的模型名在最窄时仍有 4–5 个字符可读。 */}
+            ③ 已知偏差（控制者裁定维持现状）：垫片被压到 0 宽时负外边距仍在——芯片被 220px 上限截住、
+               或被行挤掉 ≥ 4px 时，右侧内容比 shrink-0 基线靠右 4px、模型名多显示 1 个字符
+               （task-11-12-evidence/task12-round4-measure.md「垫片负外边距的放法」）。 */}
         <span
           data-testid="session-model-chip-slack"
           aria-hidden="true"
