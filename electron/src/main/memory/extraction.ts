@@ -312,7 +312,13 @@ export async function resolveSessionLlm(sessionId: string): Promise<LLMProvider 
  */
 export async function resolveTurnLlm(sessionId: string, instanceId: string): Promise<LLMProvider | null> {
   const model = resolveTurnModel(sessionId, instanceId);
-  if (!model) return null;
+  if (!model) {
+    logger.warn('压缩摘要：成员在本会话没有可用模型（会话临时、成员配置、定义三层都没有），跳过', {
+      sessionId,
+      instanceId,
+    });
+    return null;
+  }
   return createLlmForMemberModel({ instanceId, model, sessionId });
 }
 
