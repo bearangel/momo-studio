@@ -465,7 +465,8 @@ export class AgentRunner {
 
     // 会话临时模型按轮下发（spec 2026-12-15-member-session-model-override §6.3：解析点只有
     // 一个——task-config 只在本方法发送，五个调用方〔用户消息 / 人工答复 / 叫起 / 派发 /
-    // 断点续跑〕都经这里，在调用方各自解析必漏）。先于取运行时解析：临时模型不可用时
+    // 断点续跑〕——4 个已接线，task/dispatcher.ts 那一处所在的模块生产未接线（2.1 预留）——
+    // 都经这里，在调用方各自解析必漏）。先于取运行时解析：临时模型不可用时
     // 这一轮不占热进程、不登记活跃回合（§6.5）。
     const turnModel = await this.resolveTurnModelOverride(task);
 

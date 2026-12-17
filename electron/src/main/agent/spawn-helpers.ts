@@ -429,7 +429,21 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
 // 派发目标的供应商解析（原 resolveDispatchProviderId）已移至 RouterService.routeDispatch——经解析链认会话临时模型。
 
 /**
+ * 组⑤启停：spawn 时过滤 mcpNames——已注册且 enabled=false 的排除（禁用 MCP
+ * 不进 agent 工具面）；未注册名保留（悬空引用语义归 listDanglingMcpRefs，
+ * 不在 spawn 层吞掉）。
+ */
+export function filterEnabledMcps(names: string[]): string[] {
+  return names.filter((name) => getMcpConfig(name)?.enabled !== false);
+}
+
+/**
  * 构建完整的 AgentRuntimeOpts，供 spawnAgent 使用。
+ *
+ * 入参 def 须是**有效定义**（spec 2026-12-15-member-session-model-override §5.3）：
+ * 拉起链已把成员配置压在定义的模型三字段上（applyMemberModel 的产出），本函数不再读
+ * 成员配置。直接传定义本身只适用于刚建立的成员（agent:addMember / agent:enablePreset
+ * ——成员刚建立，必然还没有成员配置）。
  *
  * v1.3 改造：
  *   1. role 来自 assignment（外部传入）；subAgents 按 main 的 instanceId 查同 ws subs；
@@ -447,15 +461,6 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
  * 的读取与校验一概不做。手动启动 / 开机恢复 / 消息与任务懒拉起 / 配置变更重配置
  * 都经本函数取 opts，闸只设这一处。
  */
-/**
- * 组⑤启停：spawn 时过滤 mcpNames——已注册且 enabled=false 的排除（禁用 MCP
- * 不进 agent 工具面）；未注册名保留（悬空引用语义归 listDanglingMcpRefs，
- * 不在 spawn 层吞掉）。
- */
-export function filterEnabledMcps(names: string[]): string[] {
-  return names.filter((name) => getMcpConfig(name)?.enabled !== false);
-}
-
 export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentRuntimeOpts> {
   const {
     instanceId,
