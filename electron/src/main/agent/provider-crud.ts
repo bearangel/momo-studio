@@ -443,7 +443,7 @@ export interface ProviderReferrers {
    * 按会话临时模型引用（session_model_overrides）。不阻断——删除时自动清除，这里清点是为了
    * 给每个受影响的会话落「已恢复默认」系统行（成员名按会话成员顺序排，要 instanceId）
    */
-  sessionOverrides: Array<{ sessionId: string; instanceId: string; sessionTitle: string; memberName: string }>;
+  sessionOverrides: Array<{ sessionId: string; instanceId: string; memberName: string }>;
 }
 
 /**
@@ -467,8 +467,7 @@ function listProviderReferrers(id: string): ProviderReferrers {
     .all(id) as Array<{ memberName: string; workspaceName: string }>;
   const sessionOverrides = db
     .prepare(
-      `SELECT o.session_id AS sessionId, o.instance_id AS instanceId,
-              s.title AS sessionTitle, d.name AS memberName
+      `SELECT o.session_id AS sessionId, o.instance_id AS instanceId, d.name AS memberName
          FROM session_model_overrides o
          JOIN sessions s ON s.id = o.session_id
          JOIN workspace_agent_members m ON m.instance_id = o.instance_id
@@ -476,7 +475,7 @@ function listProviderReferrers(id: string): ProviderReferrers {
         WHERE o.model_provider_id = ?
         ORDER BY s.created_at, s.id`,
     )
-    .all(id) as Array<{ sessionId: string; instanceId: string; sessionTitle: string; memberName: string }>;
+    .all(id) as ProviderReferrers['sessionOverrides'];
   return { definitions, memberOverrides, sessionOverrides };
 }
 
@@ -511,34 +510,46 @@ export function formatProviderInUseError(referrers: ProviderReferrers): string {
  *   - 会话临时模型的引用：**自动清除后放行**——它本来就是临时的，不该让一个旧会话卡住删供应商。
  *     每个受影响的会话落一条「已恢复默认」系统行（成员名按会话成员顺序，与切换提示行同序；
  *     会话还没有任何消息时不落——与 setSessionModelOverride 同一规则）。
+ *   - 清掉过会话临时行 → 事务提交后广播一次 `session:listChanged`（实施期修订，设计 §12）：
+ *     空会话不落系统行、也就没有消息推送，而头部芯片与成员面板读的是各自重拉的成员清单——
+ *     不广播就一直停在旧值。渲染层的既有处理会重拉列表与激活会话成员（与插件启停同一通道）。
  *
- * 提示行与会话成员顺序两个模块经动态 import 取（都在任何读写之前）：本模块在解析链
- * agent/member-model 的静态闭包里，消息落库 / renderer 推送那一侧不能成为它的静态依赖。
+ * 提示行、会话成员顺序、会话列表广播三个模块经动态 import 取（都在任何读写之前）：本模块在
+ * 解析链 agent/member-model 的静态闭包里，消息落库 / renderer 推送那一侧不能成为它的静态依赖。
  * 动态 import 之后到事务结束没有 await：清点、校验、清除、落行、删供应商同成同败。
  */
 export async function deleteProvider(id: string): Promise<void> {
   const db = getDb();
   const notice = await import('../im/session-model-notice');
   const { getSessionMembersInfo, sessionHasMessages } = await import('../im/session-ops');
+  const { broadcastSessionListChanged } = await import('../im/session-service');
   const referrers = listProviderReferrers(id);
   if (referrers.definitions.length > 0 || referrers.memberOverrides.length > 0) {
     throw new Error(formatProviderInUseError(referrers));
   }
 
   // 受影响的会话 → 被清掉临时模型的成员（按会话成员顺序排；不在会话里的成员排在最后）。
-  // 空会话（还没有任何消息）不落提示行——与 setSessionModelOverride 同一规则：落了它就不再是空会话
+  // 空会话（还没有任何消息）不落提示行——与 setSessionModelOverride 同一规则：落了它就不再是空会话。
+  // 先按会话分组再逐会话取成员顺序：成员顺序每个会话只查一次
   const restoredNames = new Map<string, string[]>();
+  const rowsBySession = new Map<string, ProviderReferrers['sessionOverrides']>();
   for (const r of referrers.sessionOverrides) {
-    if (!sessionHasMessages(r.sessionId)) continue;
+    const rows = rowsBySession.get(r.sessionId);
+    if (rows) rows.push(r);
+    else rowsBySession.set(r.sessionId, [r]);
+  }
+  for (const [sessionId, rows] of rowsBySession) {
+    if (!sessionHasMessages(sessionId)) continue;
     const order = new Map(
-      getSessionMembersInfo(r.sessionId).map((m, index) => [m.instanceId, index] as const),
+      getSessionMembersInfo(sessionId).map((m, index) => [m.instanceId, index] as const),
     );
-    const names = referrers.sessionOverrides
-      .filter((x) => x.sessionId === r.sessionId)
-      .map((x) => ({ name: x.memberName, at: order.get(x.instanceId) ?? Number.MAX_SAFE_INTEGER }))
-      .sort((a, b) => a.at - b.at)
-      .map((x) => x.name);
-    restoredNames.set(r.sessionId, names);
+    restoredNames.set(
+      sessionId,
+      rows
+        .map((x) => ({ name: x.memberName, at: order.get(x.instanceId) ?? Number.MAX_SAFE_INTEGER }))
+        .sort((a, b) => a.at - b.at)
+        .map((x) => x.name),
+    );
   }
 
   const tx = db.transaction((): MessageRow[] => {
@@ -556,6 +567,8 @@ export async function deleteProvider(id: string): Promise<void> {
   const notices = tx();
   // 推送只对已提交的行做（推送不能回滚，所以不放进事务）
   for (const row of notices) notice.pushModelNotice(row);
+  // 清掉过会话临时行 → 让界面重拉（一次删除只广播一次，不是每个会话一次）
+  if (referrers.sessionOverrides.length > 0) broadcastSessionListChanged();
   await deleteSecret(providerApiKeyRef(id));
   logger.info('供应商已删除', { id, clearedSessionOverrides: referrers.sessionOverrides.length });
 }

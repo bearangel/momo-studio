@@ -222,6 +222,16 @@ function tempRow(sessionId: string, instanceId: string): { model_provider_id: st
     .get(sessionId, instanceId) as { model_provider_id: string; model_name: string } | undefined;
 }
 
+/** 推给 renderer 的 'session:listChanged' 次数（删供应商清掉会话临时行后的刷新广播） */
+function listChangedCount(): number {
+  return pushed.filter(([channel]) => channel === 'session:listChanged').length;
+}
+
+/** 推给 renderer 的 'session:message' 载荷（系统行） */
+function pushedMessageRows(): MessageRow[] {
+  return pushed.filter(([channel]) => channel === 'session:message').map(([, row]) => row as MessageRow);
+}
+
 function tempRowsOf(sessionId: string): Array<{ instance_id: string; model_provider_id: string; model_name: string }> {
   return getDb()
     .prepare(
@@ -580,8 +590,10 @@ describe('删供应商清会话临时', () => {
     expect(systemBodies(sid).slice(-1)).toEqual(['本会话模型已恢复默认（Momo、Coder）']);
     expect(systemBodies(other).slice(-1)).toEqual(['本会话模型已恢复默认（Coder）']);
     // 两个会话各推一条（会话先后由创建时间定——同毫秒创建时顺序不定，这里只比内容）
-    const pushedBodies = pushed.map(([, row]) => (row as MessageRow).body).sort();
+    const pushedBodies = pushedMessageRows().map((row) => row.body).sort();
     expect(pushedBodies).toEqual(['本会话模型已恢复默认（Coder）', '本会话模型已恢复默认（Momo、Coder）'].sort());
+    // 会话列表刷新广播：一次删除只广播一次（不是每个会话一次）
+    expect(listChangedCount()).toBe(1);
   });
 
   it('空会话上的临时行被清时不落系统行（落了就不再是空会话）', async () => {
@@ -594,10 +606,30 @@ describe('删供应商清会话临时', () => {
     expect(systemBodies(empty)).toEqual([]);
   });
 
+  it('只有空会话引用 → 删除成功、临时行被清、广播一次 session:listChanged（空会话没有系统行可推，不广播头部芯片与成员面板就一直停在旧值）', async () => {
+    const empty = createCollabSession(WS, '空会话', { type: 'agent', instanceId: M_CODER }).id;
+    setSessionModelOverride({ sessionId: empty, instanceIds: [M_CODER], model: GPT });
+    pushed.length = 0;
+
+    await deleteProvider(PROV_GPT);
+
+    expect(getProvider(PROV_GPT)).toBeNull();
+    expect(tempRowsOf(empty)).toEqual([]);
+    // 成员回到配置模型（Coder 的定义模型在别的供应商）——界面要靠这次广播重拉才看得到
+    expect(resolveTurnModel(empty, M_CODER)).toEqual({
+      source: 'definition', providerId: PROV_DS, modelName: 'deepseek-chat', thinkingJson: null,
+    });
+    expect(systemBodies(empty)).toEqual([]);
+    expect(listChangedCount()).toBe(1);
+    expect(pushedMessageRows()).toEqual([]);
+  });
+
   it('没有任何引用 → 照旧删除，不落系统行', async () => {
     await deleteProvider(PROV_GPT);
     expect(getProvider(PROV_GPT)).toBeNull();
     expectNoNotice(sid);
+    // 没清任何会话临时行 → 不广播
+    expect(listChangedCount()).toBe(0);
   });
 
   it('定义或成员配置仍引用 → 照旧阻断、零写入：供应商在、临时行不动、无系统行', async () => {
