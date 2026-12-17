@@ -1,6 +1,6 @@
 # 成员级模型配置与会话临时模型设计
 
-- 状态：已实现，待负责人验收（2026-12-17 全量门禁：electron 793 文件 / 9281 用例里 **1 条失败**——`tests/sandbox/win-process-view.test.ts` 的断言对检出路径长度的脆弱依赖〔K1，不是 main 的缺陷〕——其余通过，renderer 315 文件 / 5231 用例全绿，见附录 C 末段；**终审修复波（2026-12-17）之后的全量门禁数字待控制者回填**，见附录 C 末段。Builder Check 结果见附录 B；实施期修订见附录 C。**头部芯片的收缩方案（R-P10，含 Ruling 41 的 16px 下限）待负责人在预览门禁确认**；真机验收、真实双节点与 Windows 未验）
+- 状态：已实现，待负责人验收（2026-12-17 全量门禁：electron 793 文件 / 9281 用例里 **1 条失败**——`tests/sandbox/win-process-view.test.ts` 的断言对检出路径长度的脆弱依赖〔K1，不是 main 的缺陷〕——其余通过，renderer 315 文件 / 5231 用例全绿，见附录 C 末段；**终审修复波（2026-12-17，最终代码 `1ee02c4c`）之后重跑的全量门禁**：electron 793 文件 / 9288 用例里仍是那 1 条失败，renderer 315 文件 / 5240 用例全绿，见附录 C 末段。Builder Check 结果见附录 B；实施期修订见附录 C。**头部芯片的收缩方案（R-P10，含 Ruling 41 的 16px 下限）待负责人在预览门禁确认**；真机验收、真实双节点与 Windows 未验）
 - 行号总注：正文里的行号是**设计时**的位置，此后代码几经改动已经漂移——一律以当前代码为准；要定位时按函数名 / 符号名查。
 - 日期：2026-12-15
 - 分支：`feat/member-session-model-override`
@@ -142,7 +142,7 @@ applyMemberModel(def: AgentDefinition, memberModel): AgentDefinition
 
 `ipc.handlers.ts` 的 `agent:addMember`（加入工作空间时回写默认模型到定义；设计时 `:136-148`，现在是 handler 里的 `if (!def.modelProviderId)` 分支）**不改语义**：那是给模板补一个默认模型，不是用户在工作空间里做的修改。终审修复波（Ruling 37）只修了它后面的一个 main 既有缺陷（K2）：兜底回写之后拉起仍用回写前读的 `def`，`buildSpawnOpts` 必抛「未配置 modelProviderId」、成员行却已插入——现在用带上回写值的有效定义拉起（`agent:start` 同款兜底同修）；「兜底改写成员覆盖而不是定义」的语义变体另行立项。
 
-**直读锁（实施期）**：上表由源码读取型回归锁 `tests/agent/member-model-lookup-lock.test.ts` 机械强制，与 `tests/agent/runner-lookup-lock.test.ts` 并列。它递归读 `src/main/**/*.ts`（不含 `storage/migrations/`），统计三种「不经解析链、直接拿定义的模型字段」的形态——属性读 `<定义>.modelProviderId / .modelName / .thinkingJson`（接收者名字含 def / definition）、带表别名的 SQL `d.model_provider_id`、`agent_definitions` 与无别名的 `model_provider_id` 同现——并**双向**断言命中文件集合与各文件命中数恰为允许清单：清单外的文件出现直读即红；清单内的文件改走解析链之后必须移除（清单不许过期）；SQL 投影写法另按文件登记（仅 `agent/agent-model-ref.ts` 一处）。清单里只有解析链自身（`agent/member-model.ts`，「成员配置 ?? 定义」那一条 JOIN）与「读写的本来就是定义本身」的消费面：`crud.ts`（定义写入与合并）、`builtin.ts` / `preset.ts` / `plugin/agent-sync.ts`（定义级模板同步）、`hub/publish.ts`（发布模板）、`agent-queries.ts`（成员清单的 `def_*` 投影列，契约用例锁它与解析链逐值一致）、`spawn-helpers.ts`（消费入参的「有效定义」）、`ipc.handlers.ts`（成员刚建立、必然还没有成员配置的两个入口与模板兜底判定）、`provider-crud.ts`（删供应商的引用清点）、`resource-ops.ts`（`modelConfigured` 与 `definition` 段）、`mirror-applier.ts`（自愈①）。已知盲区（正则锁的边界）：`def!.x`、解构、接收者叫别的名字——新增读取点直接走解析链，不要给变量换名字绕锁。
+**直读锁（实施期）**：上表由源码读取型回归锁 `tests/agent/member-model-lookup-lock.test.ts` 机械强制，与 `tests/agent/runner-lookup-lock.test.ts` 并列。它递归读 `src/main/**/*.ts`（不含 `storage/migrations/`），统计三种「不经解析链、直接拿定义的模型字段」的形态——属性读 `<定义>.modelProviderId / .modelName / .thinkingJson`（接收者名字含 def / definition）、带表别名的 SQL `d.model_provider_id`、`agent_definitions` 与无别名的 `model_provider_id` 同现——并**双向**断言命中文件集合与各文件命中数恰为允许清单：清单外的文件出现直读即红；清单内的文件改走解析链之后必须移除（清单不许过期）；SQL 投影写法另按文件登记（`agent/agent-model-ref.ts` 的供应商列与模型名列两个投影常量）。清单里只有解析链自身（`agent/member-model.ts`，「成员配置 ?? 定义」那一条 JOIN）与「读写的本来就是定义本身」的消费面：`crud.ts`（定义写入与合并）、`builtin.ts` / `preset.ts` / `plugin/agent-sync.ts`（定义级模板同步）、`hub/publish.ts`（发布模板）、`agent-queries.ts`（成员清单的 `def_*` 投影列，契约用例锁它与解析链逐值一致）、`spawn-helpers.ts`（消费入参的「有效定义」）、`ipc.handlers.ts`（成员刚建立、必然还没有成员配置的两个入口与模板兜底判定）、`provider-crud.ts`（删供应商的引用清点）、`resource-ops.ts`（`modelConfigured` 与 `definition` 段）、`mirror-applier.ts`（自愈①）。已知盲区（正则锁的边界）：`def!.x`、解构、接收者叫别的名字——新增读取点直接走解析链，不要给变量换名字绕锁。
 
 ### 5.4 成员密钥覆盖绑定供应商
 
@@ -494,7 +494,7 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 - 模型 + 能力同时改且成员在线时仍进「待重启」提示（文案对模型不准确——模型下一轮已生效）；成员目标的确认卡不带生效时机说明。两项留终审分诊。
 - 会话头部约 540px 以下仍溢出约 32px——来源是 240px `shrink-0` 的团队胶囊（2026-12-14 设计）与定宽工具区，既有问题、另行立项；本设计的芯片还让「右侧工具按钮文字折成两行」在更宽的列就出现（720px 有待办时）——记 **K7，不在本分支修、另行立项**（Ruling 40，R-P10 知悉项 ③）：给触发按钮加 `shrink-0 whitespace-nowrap` 的修法候选**不可用**（实测把「任务 / 在途」推出头部），方向是「标签整体换到图标下方」或「窄时只留图标」，硬约束是工具不被推出头部。
 - Tab 不圈在浮层内（两级浮层与同步弹窗都是——`Dialog` 原子件同样不圈 Tab）：按 Tab 可以走到浮层后面的页面上；`SyncModelDialog` 关闭后焦点还会落到 `body`。
-- `loadMembers` 没有「过期回包」守卫（后发先至的回包会覆盖新会话的成员清单）——既有的竞态，本分支多了两个触发源（打开浮层时的无条件重拉、系统行到达的防抖重拉）；另行立项。
+- `loadMembers` 没有「过期回包」守卫（后发先至的回包会覆盖新会话的成员清单）——既有的竞态，本分支多了触发源（浮层打开、系统行重拉、删供应商后的会话列表广播）（打开浮层时的无条件重拉、系统行到达的防抖重拉）；另行立项。
 
 ## 16. 裁定记录
 
@@ -518,7 +518,7 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 | D16 | 供应商删除：定义与成员覆盖阻断，会话临时自动清除 | 设计者 |
 | D17 | 临时模型不可用时回合报错，不静默回落 | 设计者 |
 | D18 | 成员密钥覆盖绑定「成员 + 供应商」：新列记录归属、存量回填到定义的供应商、不匹配时不使用 | 设计者（Builder Check 问题 1；三选一里取「绑定」，否决「照发」〔会把 A 的密钥发给 B〕与「只在等于定义供应商时生效」〔成员换了供应商就没法有自己的密钥〕） |
-| D19 | 镜像落位写成员覆盖、定义零写入；配平链①②不看定义是否已有模型，链③只在定义无模型时写 | 设计者（Builder Check 问题 2） |
+| D19 | 镜像落位写成员覆盖、定义零写入；配平链①②不看定义是否已有模型（R-P13 例外：选中的就是目标定义已有的供应商与模型 → 不写、成员跟随定义），链③只在定义无模型时写 | 设计者（Builder Check 问题 2） |
 | D20 | 运行时读 `model` 块不抛错：坏形状整块忽略并回落，不让一个坏载荷杀掉共用进程里的其它回合 | 设计者（Builder Check 核对出的现状：监听无校验且异常即 `process.exit(1)`） |
 
 ## 附录 A：消费面矩阵
@@ -566,5 +566,7 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 | R-P13 | §5.3 表下说明 / §11 表与实施期细化 / §14 第 16 条：镜像配平链①②选中的供应商与模型**正是目标定义已绑定的**（同 `providerId` 同 `modelName`）→ **不写成员覆盖、成员跟随定义**。原文「链①②命中不看定义有没有模型」对这种情形是过度覆盖——写了模型也不会变，却把定义的思维配置换成 null（成员覆盖不继承定义的），相对 main 是回退，且与链③「定义已有模型则成员跟随定义」自相矛盾。同供应商不同模型照常写；「成员跟随定义」日志与链③同形态 | 整分支终审 A Important #1，Ruling 36 |
 
 **收尾全量门禁（2026-12-17，最终代码 `4b8892ea`）**：`npx pnpm@9.0.0 build` 退 0（fork 级用例依赖的 `electron/dist` 为新鲜产物）→ `typecheck` / `lint` 退 0 → 两个 workspace **依次**各跑一遍（不并行）：electron `Test Files 1 failed | 789 passed | 3 skipped (793)`、`Tests 1 failed | 9261 passed | 19 skipped (9281)`——唯一失败是 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`，**不是 main 的缺陷**：实现把 stderr 摘要截到 200 字符（`win-process-view.ts` 的 `STDERR_SUMMARY_MAX_CHARS`），本 worktree 的 Electron 二进制路径有 190 字符，`bad option` 被截成 `bad opti`、断言落空；主检出的路径 142 字符，断言落在截断点之前（按字符串算术推算，未在主检出实测）。同一 worktree 的基线（`main@b55df70f`）同样失败、单文件单跑 3 次确定性复现；本分支未触碰 `sandbox/`，不修——要修的是这条断言对截断点附近片段的依赖，另行立项。3 文件 / 19 用例为平台条件跳过；renderer `Test Files 315 passed (315)`、`Tests 5231 passed (5231)`。较基线（electron 780 文件 / 9017 用例、renderer 310 文件 / 5023 用例）净增 electron 13 文件 / 264 用例、renderer 5 文件 / 208 用例。**真机验收、真实双节点与 Windows 未验。**
+
+**终审修复波之后的收尾全量门禁（2026-12-17，在 `fa29bc18` 上取数——最终代码为 `1ee02c4c`，其后只有文档提交）**：build / typecheck / lint 退 0；electron `Test Files 1 failed | 789 passed | 3 skipped (793)`、`Tests 1 failed | 9268 passed | 19 skipped (9288)`（唯一失败仍是上面那条断言）；renderer `Test Files 315 passed (315)`、`Tests 5240 passed (5240)`。较基线净增 electron 13 文件 / 271 用例、renderer 5 文件 / 217 用例。
 
 **终审修复波（2026-12-17；三份整分支终审 A 主进程 / B 渲染层 / C 文档的发现合成一次处理，清单与报告在 `.superpowers/sdd/2026-12-16-member-session-model-override/final-fix-wave-findings.md` / `final-fix-wave-report.md`）**：主进程——镜像链①②与目标定义同模型时不写覆盖（R-P13）、模板兜底回写后用新定义拉起（K2 最小修法，Ruling 37）、删供应商清临时行后广播 `session:listChanged`（Ruling 38）、压缩摘要解析不到模型时补 warn、直读锁把模型名投影也登记进投影写法；渲染层——浮层关闭时不抢别处的焦点（Ruling 39）、模型名轨道下限 16px（Ruling 41）、成员卡片与成员编辑弹窗的空串模型名走单点、芯片主体按钮可访问名、「临时」标记定值单一出处、若干注释与用例改准；文档——K7 改为另行立项（Ruling 40）、验收清单落计划文末、数字与行号改准。**修复波之后的全量门禁数字与最终提交：待控制者回填。**
