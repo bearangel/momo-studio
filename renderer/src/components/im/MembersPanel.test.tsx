@@ -462,7 +462,7 @@ describe('MembersPanel · 成员行单独切换（§9.6：点击展开两级联�
     expect(popover.style.top).toBe('124px');
     // portal：不在面板里
     expect(screen.getByTestId('members-panel-footer').closest('aside')).not.toContainElement(popover);
-    // 无条件后台重拉（空会话上删供应商清掉临时行时没有任何推送——靠这一步对齐）
+    // 无条件后台重拉（空会话上删供应商清掉临时行时不落提示行——靠这一步与主进程的会话列表广播对齐）
     expect(getSession).toHaveBeenCalledWith(SESSION_ID);
     expect(control).toHaveAttribute('aria-expanded', 'true');
   });
