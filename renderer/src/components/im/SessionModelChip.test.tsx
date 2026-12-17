@@ -246,6 +246,18 @@ describe('SessionModelChip · 芯片三态', () => {
     expect(chip()).toHaveAttribute('title', '本会话模型：gpt-5.2（临时），点击切换');
   });
 
+  it('芯片主体按钮自己带可访问名（aria-label 与根上的 title 同一句；临时态写明「临时」）——读屏软件落到按钮上听得到它是什么', () => {
+    seed([LEADER]);
+    const first = render(<Harness />);
+    expect(chipMain()).toHaveAttribute('aria-label', '本会话模型：glm-4.7（跟随配置），点击切换');
+    expect(screen.getByRole('button', { name: '本会话模型：glm-4.7（跟随配置），点击切换' })).toBe(chipMain());
+    first.unmount();
+    seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
+    render(<Harness />);
+    expect(chipMain()).toHaveAttribute('aria-label', '本会话模型：gpt-5.2（临时），点击切换');
+    expect(screen.getByRole('button', { name: '本会话模型：gpt-5.2（临时），点击切换' })).toBe(chipMain());
+  });
+
   it('成员未配置模型：显示「未配置」，仍可点开浮层给它指定一个模型', async () => {
     seed([mkMember('inst-1', 'Momo', { isLeader: true })]);
     render(<Harness />);

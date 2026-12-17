@@ -165,6 +165,8 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
           data-testid="session-model-chip-main"
           aria-haspopup="dialog"
           aria-expanded={open}
+          // 可访问名落在按钮自己身上：根上的 title 只是悬停提示，不进按钮的可访问名
+          aria-label={title}
           onClick={handleOpen}
           className="inline-flex min-w-0 items-center gap-1.5 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-focus"
         >
