@@ -434,6 +434,11 @@ describe('turn-reconstructor：九场景矩阵', async () => {
   });
 
   // === T2 接线回归锁（v2.6.0 Task 2）：steer chunk 走真实生产链落库 ===
+  //
+  // 场景 10–17 经真实链发的 steer chunk 一律带 respond（用户插话）：设计
+  // 2026-12-16 R5 起 stream-relay 的 steer 分支只落带 respond / receipt 的两类，
+  // 裸 steer（排队提示 / 周期超时聚合等）到了主进程也不落。读取侧对不带标记的
+  // 历史行的兼容仍由手插行锁（场景 16）。
 
   it('10. steer 真实落库链（routeChunkToBuffer → steer 事件）已 drain → 重建为 [用户中途补充] user 消息', async () => {
     // 区别于场景 6（手插事件行）：本场景使用 __routeChunkToBufferForTest 真实生产链
@@ -464,6 +469,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       type: 'steer',
       streamSessionId: 'ss-t2-drained',
       body: '优先修这个',
+      respond: true,
     });
     __flushEventBufferForTest();
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-t2-drained', delta: '好的先修这个' });
@@ -497,6 +503,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       type: 'steer',
       streamSessionId: 'ss-t2-pending',
       body: '记得补测试',
+      respond: true,
     });
     __flushEventBufferForTest();
 
@@ -508,7 +515,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       { role: 'assistant', content: '工作中' },
     ]);
     // Task 6 审查修复：steers[] 元素 = {body} 形状（原文 + 可选 context 元数据）
-    expect(turn.steers).toEqual([{ body: '记得补测试' }]);
+    expect(turn.steers).toEqual([{ body: '记得补测试', respond: true }]);
     expect(turn.degenerate).toBe(false);
   });
 
@@ -522,6 +529,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       type: 'steer',
       streamSessionId: 'ss-t2-shape',
       body: 'hello',
+      respond: true,
     });
     __flushEventBufferForTest();
 
@@ -536,7 +544,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     const steerRow = rows.find((r) => r.event_type === 'steer');
     expect(steerRow).toBeDefined();
     expect(steerRow?.event_type).toBe('steer');
-    expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: 'hello' });
+    expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: 'hello', respond: true });
   });
 
   // === Task 6 审查修复回归锁（v2.11）：steer 线协议原文 + context，展开收口消费点 ===
@@ -556,6 +564,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       streamSessionId: 'ss-ctx-drained',
       body: '补充说明 Y',
       context: ctx,
+      respond: true,
     });
     __flushEventBufferForTest();
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-drained', delta: '收到' });
@@ -574,7 +583,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     expect(turn.steers).toEqual([]);
   });
 
-  it('14. steer 带 context 未 drain → steers[] 元素形状 {body, context}（原文+元数据，非包装体）', async () => {
+  it('14. steer 带 context 未 drain → steers[] 元素形状 {body, context, respond}（原文+元数据，非包装体）', async () => {
     const ctx = { skills: [], files: [{ path: 'src/a.ts', content: 'const a = 1;' }], images: [], droppedImages: [] };
     insertOwnerMessage(SESSION_ID, '继续优化');
     startStream('ss-ctx-pending');
@@ -585,16 +594,17 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       streamSessionId: 'ss-ctx-pending',
       body: '记得补测试',
       context: ctx,
+      respond: true,
     });
     __flushEventBufferForTest();
 
     const turn = await rebuildTurn('ss-ctx-pending');
 
     // resume 重放载荷形状锁：原文 + context 元数据（消费点渲染），绝无包装体字符串
-    expect(turn.steers).toEqual([{ body: '记得补测试', context: ctx }]);
+    expect(turn.steers).toEqual([{ body: '记得补测试', context: ctx, respond: true }]);
   });
 
-  it('15. steer 事件 payload 落库形态（带 context）：{body, context}——context 经 stream-relay 透传', async () => {
+  it('15. steer 事件 payload 落库形态（带 context）：{body, context, respond}——context 经 stream-relay 透传', async () => {
     const ctx = { skills: [{ slug: 's', name: 'n', body: 'b' }], files: [], images: [], droppedImages: [] };
     insertOwnerMessage(SESSION_ID, '形态校验');
     startStream('ss-ctx-shape');
@@ -604,6 +614,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       streamSessionId: 'ss-ctx-shape',
       body: 'hello',
       context: ctx,
+      respond: true,
     });
     __flushEventBufferForTest();
 
@@ -617,7 +628,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     const steerRow = rows.find((r) => r.event_type === 'steer');
     expect(steerRow).toBeDefined();
     // body=原文 + context 元数据整体落库（摘掉 stream-relay 透传 → context 缺失必红）
-    expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: 'hello', context: ctx });
+    expect(JSON.parse(steerRow!.payload_json)).toEqual({ body: 'hello', context: ctx, respond: true });
   });
 
   it('15b. steer 带 respond 标记（真实落库链）未 drain → 事件 payload 与 steers[] 元素都透传 respond', async () => {
@@ -690,6 +701,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       streamSessionId: 'ss-ctx-r2',
       body: '补充说明 Z',
       context: ctx,
+      respond: true,
     });
     __flushEventBufferForTest();
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-r2', delta: '收到' });

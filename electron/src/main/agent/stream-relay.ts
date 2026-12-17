@@ -515,6 +515,11 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         // 重建的标签分流与同键去重输入（普通 steer 不带，payload 形状零变化）。
         // respond 标记（设计 2026-12-16 R5）同款条件透传：turn-reconstructor 重放
         // 进 steers[] 时据此保留回应义务（不带时 payload 形状零变化）。
+        // 落库闸门（同设计 R5）：只落该进历史的两类——带 respond 的用户插话与带
+        // receipt 的回执注入。排队提示 / 重复派发拒绝提示 / 周期超时聚合 / 裁决
+        // 材料这些裸 steer 照常到达主进程，但不落事件（会话重建会把 steer 之后有
+        // 输出的事件渲染成用户轮——系统的耳语不该进后续上下文）。
+        if (chunk.respond !== true && chunk.receipt === undefined) return;
         const messageId = resolveMessageId(chunk.streamSessionId);
         if (!messageId) return;
         getEventBuffer().append({

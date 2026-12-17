@@ -760,8 +760,9 @@ describe('I2：steer 事件 egress 投影（wire 剥离 context / DB 保留）',
     });
     __flushEventBufferForTest();
     const ctx = { skills: [{ slug: 's', name: 'n', body: '技能正文' }], files: [{ path: 'a.ts', content: '文件内容' }], images: [], droppedImages: [] };
+    // 带 respond（用户插话）：R5 起落库闸门只放行带 respond / receipt 的 steer（见文末选择性用例）
     __routeChunkToBufferForTest({
-      type: 'steer', streamSessionId: 'ss-egress-1', body: '补充', context: ctx,
+      type: 'steer', streamSessionId: 'ss-egress-1', body: '补充', context: ctx, respond: true,
     });
     mockSend.mockClear();
     __flushEventBufferForTest();
@@ -787,7 +788,7 @@ describe('I2：steer 事件 egress 投影（wire 剥离 context / DB 保留）',
       type: 'start', streamSessionId: 'ss-egress-2', sessionId: '!room:e', senderAgentId: '@bot:localhost',
     });
     __flushEventBufferForTest();
-    __routeChunkToBufferForTest({ type: 'steer', streamSessionId: 'ss-egress-2', body: '纯文本补充' });
+    __routeChunkToBufferForTest({ type: 'steer', streamSessionId: 'ss-egress-2', body: '纯文本补充', respond: true });
     mockSend.mockClear();
     __flushEventBufferForTest();
 
@@ -796,7 +797,7 @@ describe('I2：steer 事件 egress 投影（wire 剥离 context / DB 保留）',
       .map((c) => c[1] as Array<{ eventType: string; payload: Record<string, unknown> }>);
     const steer = batches.flat().find((e) => e.eventType === 'steer');
     expect(steer).toBeDefined();
-    expect(steer!.payload).toEqual({ body: '纯文本补充' });
+    expect(steer!.payload).toEqual({ body: '纯文本补充', respond: true });
   });
 });
 
@@ -844,12 +845,99 @@ describe('回执 steer 事件落库带 receipt 标记（DB 形状锁）', () => 
       type: 'start', streamSessionId: 'ss-receipt-db-2', sessionId: '!room:e', senderAgentId: '@bot:localhost',
     });
     __flushEventBufferForTest();
-    __routeChunkToBufferForTest({ type: 'steer', streamSessionId: 'ss-receipt-db-2', body: '用户插话' });
+    // 用户插话带 respond（R1）：不带 receipt——回执标记只随回执注入走
+    __routeChunkToBufferForTest({ type: 'steer', streamSessionId: 'ss-receipt-db-2', body: '用户插话', respond: true });
     __flushEventBufferForTest();
 
     const msg = getMessageByStreamSessionId('ss-receipt-db-2')!;
     const dbSteer = listEventsByMessage(msg.id).find((e) => e.eventType === 'steer');
     expect(dbSteer).toBeDefined();
-    expect(dbSteer!.payload).toEqual({ body: '用户插话' });
+    expect(dbSteer!.payload).toEqual({ body: '用户插话', respond: true });
+  });
+});
+
+// === steer 落库选择性（设计 2026-12-16 用户插话回应义务 R5） ===
+//
+// 背景：runtime-spawner 的转发白名单补了 'steer' 之后，所有 steer chunk 都能到
+// 主进程。会话重建会把 steer 事件之后有输出的事件渲染成用户轮——排队提示、重复
+// 派发拒绝提示、周期超时聚合、裁决材料这些裸 steer 是系统的耳语，不该进后续
+// 上下文。落库侧只认两类：带 respond 的（用户插话）与带 receipt 的（回执注入）。
+// 本组锁 routeChunkToBuffer steer 分支的闸门，建流方式同上方 ss-egress-1 用例。
+
+describe('steer 落库选择性：只落带 respond（用户插话）与带 receipt（回执）的两类（R5）', () => {
+  beforeEach(() => {
+    setupDb();
+    __resetEventBufferForTest();
+  });
+
+  afterEach(() => {
+    __resetEventBufferForTest();
+    teardownDb();
+  });
+
+  it('带 respond 的 steer（用户插话）→ message_events 多一行 steer，payload.respond === true', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-r5-respond', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    const msg = getMessageByStreamSessionId('ss-r5-respond')!;
+    const before = listEventsByMessage(msg.id).length;
+
+    __routeChunkToBufferForTest({
+      type: 'steer', streamSessionId: 'ss-r5-respond', body: '现在起了哪些服务？', respond: true,
+    });
+    __flushEventBufferForTest();
+
+    const events = listEventsByMessage(msg.id);
+    expect(events).toHaveLength(before + 1);
+    const steerRows = events.filter((e) => e.eventType === 'steer');
+    expect(steerRows).toHaveLength(1);
+    expect(steerRows[0]!.payload).toEqual({ body: '现在起了哪些服务？', respond: true });
+  });
+
+  it('不带 respond / receipt 的裸 steer（排队提示 / 周期超时聚合等）→ 不新增事件行', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-r5-bare', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    const msg = getMessageByStreamSessionId('ss-r5-bare')!;
+    const before = listEventsByMessage(msg.id).length;
+
+    __routeChunkToBufferForTest({
+      type: 'steer', streamSessionId: 'ss-r5-bare', body: '请聚合收尾',
+    });
+    __flushEventBufferForTest();
+
+    // 行数不变：裸 steer 到了主进程也不落（闸门缺失时裸 steer 照落——摘掉闸门本条必红）
+    const events = listEventsByMessage(msg.id);
+    expect(events).toHaveLength(before);
+    expect(events.some((e) => e.eventType === 'steer')).toBe(false);
+  });
+
+  it('带 receipt 的 steer（回执注入）→ 新增一行，payload.receipt 在', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-r5-receipt', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    const msg = getMessageByStreamSessionId('ss-r5-receipt')!;
+    const before = listEventsByMessage(msg.id).length;
+
+    __routeChunkToBufferForTest({
+      type: 'steer',
+      streamSessionId: 'ss-r5-receipt',
+      body: '回执全文',
+      receipt: { taskId: 't-9', round: 1, status: 'completed' },
+    });
+    __flushEventBufferForTest();
+
+    const events = listEventsByMessage(msg.id);
+    expect(events).toHaveLength(before + 1);
+    const steerRows = events.filter((e) => e.eventType === 'steer');
+    expect(steerRows).toHaveLength(1);
+    // 闸门不得误伤回执项：不带 respond 的回执照落，receipt 三键原样在
+    expect(steerRows[0]!.payload).toEqual({
+      body: '回执全文',
+      receipt: { taskId: 't-9', round: 1, status: 'completed' },
+    });
   });
 });

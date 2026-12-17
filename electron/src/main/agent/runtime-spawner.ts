@@ -598,7 +598,10 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     }
     // StreamChunk 类型的消息转发给 wrappedOnChunk（先触发下游 routeChunkToBuffer，
     // 再 flush 待发的 MCP 发现失败事件挂到该消息行——P1 注入点）
-    if (m.type && ['start', 'thinking', 'text', 'tool_call', 'tool_result', 'todo_update', 'end', 'segment_boundary', 'message_roll'].includes(m.type)) {
+    // 'steer'（设计 2026-12-16 R5）：子进程读完插话 / 回执后发出的 drain 事件——
+    // 此前漏在白名单外，事件在主进程被静默丢弃（生产库 steer 事件 0 条）。放行后
+    // 落不落库由 stream-relay 的 steer 分支决定（只落带 respond / receipt 的两类）。
+    if (m.type && ['start', 'thinking', 'text', 'tool_call', 'tool_result', 'todo_update', 'steer', 'end', 'segment_boundary', 'message_roll'].includes(m.type)) {
       wrappedOnChunk(msg as StreamChunk);
     }
     // 其他类型的消息（task-end 等）由调用方在 child.on('message') 内处理
