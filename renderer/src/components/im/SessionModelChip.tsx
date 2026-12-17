@@ -15,8 +15,9 @@
 //     同一实例在两个会话里各有各的临时模型
 //   - 刷新：切换 / 恢复 / 同步后 store.setModelOverride 用 IPC 返回的清单更新 members；
 //     浮层打开时无条件后台重拉当前会话成员（空会话上删供应商会清掉临时行但没有任何推送）
-//   - 收缩（评审跟进，控制者裁定）：芯片根 min-w-[96px] max-w-[220px]、不带 shrink-0——行过约束时
-//     让位给标题（Review Focus 1），让出去的是模型名（min-w-0 truncate），「临时」标记与 ✕ 保持可见
+//   - 收缩（控制者裁定 D‴，第三轮）：标题先让位、芯片后收缩、保底 128px——芯片根
+//     min-w-[128px] max-w-[220px] shrink-[0.01]，末尾一个隐形垫片吸收芯片的前 4px 收缩（见 JSX 处注释）；
+//     真正让位的是模型名（min-w-0 truncate），「临时」标记与 ✕ 保持可见
 //   - 失败：主进程的中文原话经 toast 显示（useModelOverride，与成员面板同一份），不弹同步窗
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Cpu, ChevronDown, X } from 'lucide-react';
@@ -152,7 +153,7 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
         data-state={state.kind}
         title={title}
         className={cn(
-          'inline-flex h-6 min-w-[96px] max-w-[220px] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs',
+          'inline-flex h-6 min-w-[128px] max-w-[220px] shrink-[0.01] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-xs',
           isTemp
             ? 'border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300'
             : 'border-subtle bg-surface-2 text-secondary hover:bg-surface-3 hover:text-primary',
@@ -191,6 +192,19 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
             </button>
           </>
         )}
+        {/* 隐形垫片（控制者裁定 D‴）——必须是芯片的最后一个子元素。
+            ① 弹性布局的负空间按「收缩系数 × 基准尺寸」分摊、没有阈值：芯片根的 shrink-[0.01] 只是把它的份额
+               压到约 0.3%，不是 0——没有垫片时头部哪怕只超约束 0.1px，模型名就会被截成省略号
+               （真 Chromium 实测，task-11-12-evidence/task12-round2-measure.md）。
+            ② 垫片吸收芯片的前 4px 收缩（shrink-[10000]：份额 99.8%），所以标题先让位（标题本来就在截断），
+               标题到 0 之后芯片才开始收缩。-ml-2.5（−10px）抵消它与前一项的 6px 间距和自身 4px 宽度，
+               净占位 0、外观不变。
+            ③ 保底 128px（芯片根 min-w-[128px]）让临时态的模型名在最窄时仍有 4–5 个字符可读。 */}
+        <span
+          data-testid="session-model-chip-slack"
+          aria-hidden="true"
+          className="w-1 min-w-0 shrink-[10000] -ml-2.5"
+        />
       </span>
 
       {open && anchorEl !== null && (

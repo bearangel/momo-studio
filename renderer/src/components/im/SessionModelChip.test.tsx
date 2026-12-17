@@ -272,16 +272,21 @@ describe('SessionModelChip · 芯片三态', () => {
 });
 
 describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标题不能被挤没）', () => {
-  it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + min-w-[96px] max-w-[220px]（可收缩、保底 96px，不再 shrink-0）；模型名 truncate；图标 shrink-0', () => {
+  // 控制者裁定（第三轮，D‴）：标题先让位、芯片后收缩、保底 128px——
+  //   芯片根 min-w-[128px] shrink-[0.01]：收缩份额压到约 0.3%，标题（flex-shrink 1）先吸收超约束；
+  //   芯片末尾的隐形垫片吸收芯片的前 4px 收缩（见下一组用例），所以轻微超约束时模型名不出省略号
+  it('默认态：inline-flex h-6 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary + min-w-[128px] max-w-[220px] shrink-[0.01]；模型名 truncate；图标 shrink-0', () => {
     seed([LEADER]);
     render(<Harness />);
     const el = chip();
     expectClasses(
       el,
-      'inline-flex h-6 min-w-[96px] max-w-[220px] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
+      'inline-flex h-6 min-w-[128px] max-w-[220px] shrink-[0.01] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary',
     );
-    // 控制者裁定（评审跟进）：行过约束时芯片让位给标题——根上不能有 shrink-0
+    // 根上不能有 shrink-0（那样标题被挤没了芯片也不让），也不能退回第一轮的保底 96px / 按比例收缩
     expect(el).not.toHaveClass('shrink-0');
+    expect(el).not.toHaveClass('min-w-[96px]');
+    expect(el).not.toHaveClass('shrink-1');
     expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
     const cpu = el.querySelector('svg.lucide-cpu') as Element;
     expectClasses(cpu, 'shrink-0 text-tertiary');
@@ -291,16 +296,15 @@ describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标�
     expect(chevron).toHaveAttribute('width', '12');
   });
 
-  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；「临时」标记与 ✕ 的定值（两者 shrink-0 保持可见，让位的是模型名）', () => {
+  it('临时态：border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300；根同样是 min-w-[128px] max-w-[220px] shrink-[0.01]；「临时」标记与 ✕ 的定值（两者 shrink-0 保持可见）', () => {
     seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
     render(<Harness />);
     const el = chip();
-    expectClasses(el, 'min-w-[96px] max-w-[220px]');
+    expectClasses(el, 'min-w-[128px] max-w-[220px] shrink-[0.01]');
     expect(el).not.toHaveClass('shrink-0');
     // 芯片收缩时让位的是模型名（min-w-0 truncate），标记与 ✕ 不被压缩
     expectClasses(screen.getByTestId('session-model-chip-name'), 'min-w-0 truncate');
     expectClasses(screen.getByText('临时'), 'shrink-0');
-    expectClasses(el, 'border-accent-500/40 bg-surface-active font-medium text-accent-600 dark:text-accent-300');
     // 经 cn（twMerge）合并：默认态的类被临时态顶掉，不残留（否则谁赢取决于 CSS 顺序）
     expect(classes(el.getAttribute('class') ?? '')).not.toContain('border-subtle');
     expect(classes(el.getAttribute('class') ?? '')).not.toContain('bg-surface-2');
@@ -323,6 +327,42 @@ describe('SessionModelChip · 类名契约（设计 §10 + Review Focus 1：标�
       expect(svg.getAttribute('stroke-width')).toBe('1.75');
       expect(svg.getAttribute('class') ?? '').toContain('shrink-0');
     }
+  });
+});
+
+// ═══════════ 隐形垫片（控制者裁定 D‴，第三轮）═══════════
+// 弹性布局的负空间按「收缩系数 × 基准尺寸」分摊、没有阈值：没有垫片时头部哪怕只超约束 0.1px，
+// 模型名就会被截成省略号（真 Chromium 实测，task-11-12-evidence/task12-round2-measure.md）。
+// 垫片宽 4px、收缩系数极大，芯片的前 4px 收缩由它吸收；-ml-2.5（−10px）抵消它与前一项的 6px 间距
+// 和自身 4px 宽度——净占位 0，外观不变。
+describe('SessionModelChip · 隐形垫片（D‴：吸收芯片的前 4px 收缩）', () => {
+  const SLACK_CLASSES = 'w-1 min-w-0 shrink-[10000] -ml-2.5';
+  const slack = (): HTMLElement => screen.getByTestId('session-model-chip-slack');
+
+  it('垫片是芯片的最后一个子元素：aria-hidden、空元素（不进可访问树、不占内容）', () => {
+    seed([LEADER]);
+    render(<Harness />);
+    const s = slack();
+    expect(chip().lastElementChild).toBe(s);
+    expect(s.tagName).toBe('SPAN');
+    expect(s).toHaveAttribute('aria-hidden', 'true');
+    expect(s.children).toHaveLength(0);
+    expect(s.textContent).toBe('');
+  });
+
+  it('临时态同样在末尾（✕ 之后）', () => {
+    seed([mkMember('inst-1', 'Momo', { isLeader: true, configuredModel: CFG, sessionModel: TEMP })]);
+    render(<Harness />);
+    const s = slack();
+    expect(chip().lastElementChild).toBe(s);
+    expect(s.previousElementSibling).toBe(screen.getByRole('button', { name: '恢复默认模型' }));
+  });
+
+  it('定值（类名全集，多一个少一个都不过）：w-1（4px）· min-w-0 · shrink-[10000] · -ml-2.5（−10px）', () => {
+    seed([LEADER]);
+    render(<Harness />);
+    expectClasses(slack(), SLACK_CLASSES);
+    expect(classes(slack().getAttribute('class') ?? '')).toEqual(classes(SLACK_CLASSES));
   });
 });
 
