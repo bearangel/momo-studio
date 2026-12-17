@@ -954,6 +954,12 @@ function activateNewSession(
 }
 
 /**
+ * 系统行到达后重拉当前会话成员的尾部防抖窗口（评审跟进）：协作会话里一批派发链落定就是一串
+ * 系统行（回执 / 里程碑 / 模型提示行）——逐行重拉会连续发 IPC 并让订阅 members 的界面反复重渲染。
+ */
+export const MEMBERS_REFRESH_DEBOUNCE_MS = 150;
+
+/**
  * 全局会话通道订阅（在 App.tsx 顶层调用一次）。
  * 订阅 session 命名空间两条通道：
  *   - session:message             → 实时消息行（session-service / p2p 发送方统一走此通道）
@@ -962,12 +968,6 @@ function activateNewSession(
  * 和 stream.store（聚合到 streams，UI 实时渲染用），保证两条路径数据一致。
  * 返回 unsubscribe 函数。
  */
-/**
- * 系统行到达后重拉当前会话成员的尾部防抖窗口（评审跟进）：协作会话里一批派发链落定就是一串
- * 系统行（回执 / 里程碑 / 模型提示行）——逐行重拉会连续发 IPC 并让订阅 members 的界面反复重渲染。
- */
-export const MEMBERS_REFRESH_DEBOUNCE_MS = 150;
-
 export function subscribeSessionChannels(): () => void {
   // 模型提示行（spec 2026-12-15 §9.7：切换 / 恢复默认 / 删供应商清会话临时模型时落的系统行，
   // 主进程 insertModelNotice 恒 sender='system'）到达 → 重拉当前会话成员：头部芯片与会话成员面板
