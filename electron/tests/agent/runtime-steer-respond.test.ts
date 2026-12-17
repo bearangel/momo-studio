@@ -4,7 +4,9 @@
 // chat loop 的 drain 读到带 respond 标记的插话（Task 1 已从主进程透传到子进程
 // 队列）后，下一次 LLM 请求不带 tools、system 在 mandate 段之后追加回应指令；
 // 回应轮返回后回合不结束、下一次请求恢复 tools（INV-R1 / INV-R2）。不带 respond
-// 的 steer（裸补充 / 裁决 / 周期超时聚合）不触发回应轮（INV-R5）。
+// 的 steer（裸补充 / 裁决 / 周期超时聚合）不触发回应轮（INV-R5）。回应轮之后压一条
+// 续作提示，使下一次请求以 user 消息收尾（规格 R2 实施期修订）；该提示的前缀登记
+// 进合成条前缀表、不成为压缩锚点——那一半的行为锁在 compact-auto.test.ts (h)。
 //
 // 夹具照 runtime-entry-steer.test.ts（逐文件自持，仓库惯例）：真实 runChatLoop +
 // 假 LLM（只 mock 进程 / 网络边界），每次 chatStream 调用把 (messages, tools)
@@ -55,6 +57,14 @@ const SPEC_RESPOND_HINT =
   '本轮不提供工具：请直接用正文回应——是问题就回答，是指令或补充就用一两句话确认你的理解和接下来的做法（不认同就说明理由）。' +
   '不要总结整个任务，不要宣布任务完成；下一轮恢复工具后继续原任务。' +
   '只依据已掌握的信息作答，不确定的地方直说，并说明你接下来会核实。';
+
+/**
+ * 回应轮之后的续作提示（规格 R2 实施期修订）——回应压回上下文后再压这一条，使
+ * 下一次请求以 user 消息收尾（不以 assistant 收尾：Anthropic 方言下那是 prefill，
+ * 且显式提示对「答完就停」的模型更稳）。文案逐字。
+ */
+const STEER_RESPONDED_NOTICE =
+  '[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。';
 
 /**
  * 标记工具：只进请求的 tools 列表（无对应模块，假 LLM 不会调）——「恢复工具」
@@ -264,14 +274,16 @@ describe('runChatLoop 用户插话回应轮（R2 / R3）', () => {
     // INV-R2：回应轮返回后回合不结束，下一次请求恢复 tools、回应指令撤下
     expectToolsRestored(2);
     expect(captured[2]!.messages[0]!.content).not.toContain('【用户插话】');
-    // 回应压回上下文，紧跟在插话 user 消息之后（回应轮后的最后一条）
+    // 回应压回上下文，紧跟在插话 user 消息之后；其后是续作提示——下一次请求
+    // 以 user 消息收尾（不以 assistant 收尾），提示是最后一条
     const r3 = captured[2]!.messages;
     const steerIdx = r3.findIndex(
       (m) => m.role === 'user' && m.content.endsWith('[用户中途补充] 现在起了哪些服务？'),
     );
     expect(steerIdx).toBeGreaterThan(-1);
     expect(r3[steerIdx + 1]).toEqual({ role: 'assistant', content: '现在跑着 gateway 8000 和 FC 8011' });
-    expect(r3[r3.length - 1]).toEqual(r3[steerIdx + 1]);
+    expect(r3[steerIdx + 2]).toEqual({ role: 'user', content: STEER_RESPONDED_NOTICE });
+    expect(r3).toHaveLength(steerIdx + 3);
     // 回合只在最后结束一次
     expect(expectSingleEnd()).toBe('stop');
   });
@@ -336,6 +348,11 @@ describe('runChatLoop 用户插话回应轮（R2 / R3）', () => {
     expect(
       r3.filter((m) => m.role === 'user' && m.content.startsWith('[用户中途补充]')),
     ).toHaveLength(1);
+    // 空回应也压续作提示：它是最后一条，紧跟在插话之后（中间没有 assistant）
+    expect(r3.slice(-2)).toEqual([
+      { role: 'user', content: '[用户中途补充] 现在起了哪些服务？' },
+      { role: 'user', content: STEER_RESPONDED_NOTICE },
+    ]);
     expect(expectSingleEnd()).toBe('stop');
   });
 
@@ -375,12 +392,14 @@ describe('runChatLoop 用户插话回应轮（R2 / R3）', () => {
     expect(captured).toHaveLength(4);
     expect(toolsWithheld()).toEqual([false, true, true, false]);
     expectToolsRestored(3);
-    // 两条回应各压回上下文，且各自落在对应插话之后
-    expect(captured[3]!.messages.slice(-4)).toEqual([
+    // 两条回应各压回上下文，且各自落在对应插话之后；每次回应之后跟一条续作提示
+    expect(captured[3]!.messages.slice(-6)).toEqual([
       { role: 'user', content: '[用户中途补充] 现在起了哪些服务？' },
       { role: 'assistant', content: '现在跑着 gateway 8000 和 FC 8011' },
+      { role: 'user', content: STEER_RESPONDED_NOTICE },
       { role: 'user', content: '[用户中途补充] 日志在哪？' },
       { role: 'assistant', content: '日志在 /var/log/app.log' },
+      { role: 'user', content: STEER_RESPONDED_NOTICE },
     ]);
   });
 

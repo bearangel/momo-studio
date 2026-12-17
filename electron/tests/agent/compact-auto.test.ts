@@ -79,6 +79,9 @@ const BIG_TOOL_RESULT = '果'.repeat(1_600);
  * 恰好使切点落在 assistant 与其 tool 结果之间：1000+6 ≤ 8000 < 1006+7502） */
 const BIG_TOOL_ARGS = '参'.repeat(12_000);
 const MOCK_SUMMARY = '结构化摘要MOCK-目标与工作状态';
+/** 回应轮之后的续作提示（规格 R2 实施期修订，逐字）——(h) 的锚点跳过对象 */
+const STEER_RESPONDED_NOTICE =
+  '[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。';
 
 type Captured = { messages: LLMMessage[]; tools: LLMToolDef[] | undefined };
 const captured: Captured[] = [];
@@ -88,6 +91,8 @@ type Scripted = {
   toolCall?: { name: string; arguments: Record<string, unknown> };
   /** done 产出后（工具循环处理前）emit steer——下一轮 loop 顶部 drain 消费 */
   emitSteer?: string;
+  /** emit 的 steer 带回应义务标记（设计 2026-12-16 R1：用户插话）——缺省不带键 */
+  emitSteerRespond?: true;
 };
 let script: Scripted[] = [];
 
@@ -111,7 +116,12 @@ function installScriptedProvider(): void {
         };
         yield { type: 'done', finishReason: 'tool_use' };
         if (step.emitSteer !== undefined) {
-          emitChildIpcMessage({ type: 'steer', streamSessionId: SID, body: step.emitSteer });
+          emitChildIpcMessage({
+            type: 'steer',
+            streamSessionId: SID,
+            body: step.emitSteer,
+            ...(step.emitSteerRespond === true ? { respond: true } : {}),
+          });
         }
       } else {
         yield { type: 'thinking', content: '' };
@@ -452,5 +462,41 @@ describe('auto 阈值自动压缩（spec §6.2）', () => {
     const conversation = requestCompactionMock.mock.calls[0] as unknown as [string, string, number];
     expect(conversation[1]).not.toContain('真实请求-分析报告');
     expect(conversation[1]).toContain(BIG);
+  });
+
+  it('(h) 锚点跳过末尾合成条：回应轮之后的续作提示不成为压缩锚点（规格 R2 实施期修订）', async () => {
+    // 与 (g) 同构：末尾是一条合成 user 消息（回应轮之后压回的续作提示），其前隔着
+    // 一条 >KEEP 的大消息（回应轮的正文）才是真实 user 消息（插话）——锚点必须跳过
+    // 续作提示落在插话上，否则插话与回应被划入可压缩区（回应刚发出就从上下文消失）。
+    // 时序：第 1 轮 compact 衔接 + 插话；第 2 轮回应轮的大正文把估算顶过阈值；
+    // 第 3 轮请求前发生 auto 压缩（此前两轮都在阈值下，IPC 恰一次）。
+    script = [
+      { toolCall: { name: 'compact', arguments: {} }, emitSteer: '进度如何？', emitSteerRespond: true },
+      { text: BIG },
+      { text: '已继续处理。' },
+    ];
+    await runChatLoop(
+      ROOM, '请继续处理任务', mkConfig({ contextWindow: 1000 }), mkCtx(),
+      undefined, undefined, undefined, SID,
+    );
+    expect(requestCompactionMock).toHaveBeenCalledTimes(1);
+    // 前提自检：第 2 次请求是回应轮（无工具）
+    expect(captured[1]!.tools).toBeUndefined();
+    // 锚点跳过证明：压缩后的请求 = [system, 摘要条, 插话, 大回应, 续作提示]——
+    // 插话（真实 user 消息）与其后的大回应 verbatim 保留在尾部（只看非 system
+    // 消息：system 的 mandate 段本来就带「中途补充」，整串 toContain 是盲的）
+    const after = captured[2]!.messages;
+    expect(after[0]!.role).toBe('system');
+    expect(after[1]!.role).toBe('user');
+    expect(after[1]!.content).toContain('[历史压缩摘要]');
+    expect(after.slice(2)).toEqual([
+      { role: 'user', content: '[用户中途补充] 进度如何？' },
+      { role: 'assistant', content: BIG },
+      { role: 'user', content: STEER_RESPONDED_NOTICE },
+    ]);
+    // 若锚点误落在续作提示上：插话与回应会进 head 被摘要
+    const conversation = requestCompactionMock.mock.calls[0] as unknown as [string, string, number];
+    expect(conversation[1]).not.toContain('进度如何？');
+    expect(conversation[1]).not.toContain(BIG);
   });
 });

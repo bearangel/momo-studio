@@ -330,6 +330,7 @@ const COMPACTION_SYNTHETIC_USER_PREFIXES = [
   '[系统] 上下文已自动压缩', // auto 压缩后的续行合成条（spec §6.2）
   '[系统] 待办收尾校验',  // F1 收尾校验轮注入的合成条（见 buildTodoReconcileNotice）
   '[系统] 回合收尾核对',  // 任务回合对账门禁注入的合成条（见 buildTurnReconcileNotice）
+  '[系统] 上述回应已发给用户',  // 用户插话回应轮之后的续作提示（见 STEER_RESPONDED_NOTICE）
 ] as const;
 
 /** mandate 锚点/序列化共用的合成条判定：role=user 且 content 命中任一前缀 */
@@ -343,6 +344,17 @@ function isSyntheticUserMessage(m: LLMMessage): boolean {
 /** auto 压缩后的续行合成条全文（spec §6.2 逐字） */
 const AUTO_COMPACT_NOTICE =
   '[系统] 上下文已自动压缩。若仍有未完成的用户请求步骤请继续；否则输出总结并停下。';
+
+/**
+ * 用户插话回应轮之后的续作提示（设计 2026-12-16 R2 实施期修订）：回应轮分支把回应
+ * 压回上下文后再压这一条，使下一次 LLM 请求以 user 消息收尾——不以 assistant 收尾
+ *（runChatLoop 里其余的请求都以 user / tool 消息收尾；Anthropic 方言下尾部 assistant
+ * 是 prefill、与 thinking 同开时供应商可能拒收），显式提示对「答完就停」的模型也更
+ * 稳。回应为空时同样压（分支里「空文本不 push assistant」不变）。前缀登记在
+ * COMPACTION_SYNTHETIC_USER_PREFIXES（防成为压缩锚点）。
+ */
+const STEER_RESPONDED_NOTICE =
+  '[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。';
 
 /**
  * F1（mandate 死锁）收尾校验合成条：终文前仍有 user-source in_progress 待办时注入。
@@ -2222,12 +2234,15 @@ export async function runChatLoop(
     // 任务对账）之前——否则回应正文会被当作终文或对账材料，下一轮又无工具，模型
     // 没法调 todowrite。本轮若仍返回 tool_calls，在此丢弃（assistant 消息只保留
     // 正文）、不重试——回应轮不执行任何工具。
+    // 回应之后再压一条续作提示（空回应也压）：下一次请求以 user 消息收尾，而不是
+    // 以无 tool_calls 的 assistant 收尾（见 STEER_RESPONDED_NOTICE）。
     if (respondOwed) {
       if (accumulatedText.trim() !== '') {
         messages.push({ role: 'assistant', content: accumulatedText });
       }
       accumulatedText = '';
       respondOwed = false;
+      messages.push({ role: 'user', content: STEER_RESPONDED_NOTICE });
       continue;
     }
 
