@@ -487,9 +487,9 @@
 
 ### 延后项（交终审分诊；编号沿用台账）
 
-**main 既有、本分支不处理**
+**既有问题、本分支不处理**
 
-- K1：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 确定性失败（基线同样失败）。
+- K1（收尾更正定性：**不是 main 的缺陷**）：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 只在深路径的检出里失败——实现把 stderr 摘要截到 200 字符（`STDERR_SUMMARY_MAX_CHARS`），本 worktree 的 Electron 二进制路径有 190 字符，`bad option` 被截成 `bad opti`；主检出的路径 142 字符，断言落在截断点之前（按字符串算术推算，未在主检出实测）。台账把它记为「main 既有」是因为基线也在本 worktree 取数。这是测试对检出路径长度的脆弱依赖（用例注释「只断言截断点之前一定在的部分」在深路径下不成立），本分支不修，另行处理。
 - K2：`agent:addMember` / `agent:start` 的模板兜底路径回写后仍用旧 `def` 拉起，`buildSpawnOpts` 必抛「未配置 modelProviderId」（`ipc.handlers.ts:138–150` / `:171`，抛点 `spawn-helpers.ts:485`）——另行立项。
 - K3：`src/main` 值导入图里有 4 个既有环（42 / 8 / 3 / 2 个模块）；本分支只保证不新增直接环边。是否立通用的环检测锁、既有环怎么拆，请负责人裁定。
 - `resource_list` 的 `modelConfigured` 在「定义无模型、成员单独配置了」时为 false，智能体可能误判——另行立项。
