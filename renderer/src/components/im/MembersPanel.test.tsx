@@ -19,6 +19,7 @@ import { useSessionStore } from '../../stores/session.store';
 import { Toast, dismissToast } from '../ui/Toast';
 
 import { MembersPanel } from './MembersPanel';
+import { TEMP_TAG_CLASS } from './SessionModelChip';
 
 const SESSION_ID = 'sess-1';
 
@@ -336,6 +337,16 @@ describe('MembersPanel · 第二行模型控件三态（§9.6）', () => {
     expect(control).toHaveClass('text-primary');
     expect(control).not.toHaveClass('text-secondary');
     expect(within(control).queryByText('跟随配置')).not.toBeInTheDocument();
+  });
+
+  it('「临时」标记与头部芯片是同一份定值（TEMP_TAG_CLASS 从 SessionModelChip 导出，两个显示面不各写一份）', () => {
+    syncStore([
+      mkMember('inst-online', '在线Agent', { sessionModel: TEMP, configuredModel: CFG }),
+      ...mockMembers.slice(1),
+    ]);
+    render(<MembersPanel />);
+    const tag = within(controlOf('在线Agent')).getByText('临时');
+    expect(tag.getAttribute('class')).toBe(TEMP_TAG_CLASS);
   });
 
   it('定值：第二行 mt-1 pl-5；控件 inline-flex items-center gap-1 -ml-1.5 rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-2', () => {

@@ -29,11 +29,8 @@ import {
   type ModelRefLike,
 } from '../../lib/session-model-label';
 import { ModelCascadePopover } from './ModelCascadePopover';
+import { TEMP_TAG_CLASS } from './SessionModelChip';
 import { useModelOverride } from './useModelOverride';
-
-/** 「临时」标记（与头部芯片同一定值，设计 §10） */
-const TEMP_TAG_CLASS =
-  'inline-flex h-4 shrink-0 items-center rounded border border-accent-500/35 bg-canvas px-1 text-[10px] leading-none font-medium';
 
 export function MembersPanel(): ReactElement {
   const members = useSessionStore((s) => s.members);

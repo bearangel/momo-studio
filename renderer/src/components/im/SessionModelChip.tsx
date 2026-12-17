@@ -44,6 +44,10 @@ export interface SessionModelChipProps {
   session: SessionSummary;
 }
 
+/** 「临时」标记的定值（设计 §10）——头部芯片与会话成员面板共用这一份，不各写一份 */
+export const TEMP_TAG_CLASS =
+  'inline-flex h-4 shrink-0 items-center rounded border border-accent-500/35 bg-canvas px-1 text-[10px] leading-none font-medium';
+
 /** 主智能体切换成功后待同步的其余成员 */
 interface PendingSync {
   model: ModelRefLike;
@@ -188,9 +192,7 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
         </button>
         {isTemp && (
           <>
-            <span className="inline-flex h-4 shrink-0 items-center rounded border border-accent-500/35 bg-canvas px-1 text-[10px] leading-none font-medium">
-              临时
-            </span>
+            <span className={TEMP_TAG_CLASS}>临时</span>
             <button
               type="button"
               aria-label="恢复默认模型"
