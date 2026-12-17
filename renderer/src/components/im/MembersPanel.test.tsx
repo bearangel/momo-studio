@@ -148,6 +148,9 @@ beforeEach(() => {
 
 afterEach(() => {
   dismissToast();
+  // 还原 mockRect 装在 Element.prototype 上的 getBoundingClientRect 间谍——不还原会漏进后面的用例文件
+  //（vitest 3 下只还原 vi.spyOn 的间谍，不动 window.api 那些 vi.fn 桩的实现）
+  vi.restoreAllMocks();
 });
 
 /** 类名按空白拆开排序后比对（与类名书写顺序无关） */
