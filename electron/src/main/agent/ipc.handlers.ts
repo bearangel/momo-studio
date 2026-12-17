@@ -182,12 +182,19 @@ export function registerAgentHandlers(): void {
       if (!def) throw new Error(`未找到 agent 定义: ${agentDefinitionId}`);
       // 插件总闸的入口拒绝：必须在这里拦——往下走先改写模型绑定、再写成员行，才轮到拉起总闸
       assertDefJoinable(def, workspaceId);
+      // 拉起用的定义。成员刚建立、必然还没有成员配置，所以它就是「有效定义」——不另走
+      // applyMemberModel（buildSpawnOpts 要的是有效定义；直接传定义只适用于刚建立的成员）
+      let effectiveDef = def;
       // 插件 agent（yaml 预配模型非宿主 provider，注册落 null）：消费全局默认模型兜底并回写
       // 定义——「设置 → 默认模型」已配即可直接添加（装即用；与 createCustomDef P3 语义对齐）
       if (!def.modelProviderId) {
         const ref = getGlobalSettings().defaultChatModel;
         if (ref && getProvider(ref.providerId)) {
           updateAgentDefinition({ id: def.id, modelProviderId: ref.providerId, modelName: ref.modelId });
+          // 回写值并入拉起用的定义：手上的 def 是回写前读的（modelProviderId 仍为空），拿它去
+          // buildSpawnOpts 必抛「未配置 modelProviderId」——成员行此时已经插入，用户得再点一次
+          // 启动才成功
+          effectiveDef = { ...def, modelProviderId: ref.providerId, modelName: ref.modelId };
           logger.info('addMember 消费 defaultChatModel 兜底（插件/预配 agent）', {
             defId: def.id, providerId: ref.providerId, modelId: ref.modelId,
           });
@@ -207,9 +214,10 @@ export function registerAgentHandlers(): void {
         workspaceId, agentDefinitionId, generateAgentUserId(def.slug), apiKeyOverride,
       );
 
+      // 密钥按 effectiveDef 的供应商解析；后面的兜底链与回写值是同一个供应商（类型上仍可能为 null）
       const apiKey = await resolveApiKey(
         member.instanceId,
-        def.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
+        effectiveDef.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
       );
       await startAgentRuntime(
         await buildSpawnOpts({
@@ -217,7 +225,7 @@ export function registerAgentHandlers(): void {
           agentUserId: member.agentUserId,
           workspaceId,
           workspaceDir: workspace.directoryPath,
-          def,
+          def: effectiveDef,
           llmApiKey: apiKey,
         }),
       );
@@ -557,6 +565,8 @@ export function registerAgentHandlers(): void {
       // 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：成员在本工作空间
       // 自己配了模型时，拉起与密钥都用它的
       const memberOverride = readMemberModelOverride(member.instanceId);
+      // 有效定义：成员配置压在定义的模型三字段上（没有成员配置时就是定义本身）
+      let effectiveDef = applyMemberModel(def, memberOverride);
       // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）。
       // 成员自己配了模型时不需要兜底——拉起用得上的是成员配置，不要求设过默认模型，
       // 也不替模板补一个用不上的默认模型
@@ -564,6 +574,9 @@ export function registerAgentHandlers(): void {
         const ref = getGlobalSettings().defaultChatModel;
         if (ref && getProvider(ref.providerId)) {
           updateAgentDefinition({ id: def.id, modelProviderId: ref.providerId, modelName: ref.modelId });
+          // 回写值并入有效定义（走进这个分支时没有成员配置，有效定义就是定义本身）：手上的 def 是
+          // 回写前读的（modelProviderId 仍为空），拿它去 buildSpawnOpts 必抛「未配置 modelProviderId」
+          effectiveDef = { ...effectiveDef, modelProviderId: ref.providerId, modelName: ref.modelId };
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
@@ -576,12 +589,9 @@ export function registerAgentHandlers(): void {
         throw new Error(`未找到 workspace: ${workspaceId}`);
       }
 
-      // 有效定义：成员配置压在定义的模型三字段上（没有成员配置时就是定义本身）
-      const effectiveDef = applyMemberModel(def, memberOverride);
-
       // 密钥按实际使用的供应商解析（spec 2026-12-15 §5.4）：成员配置的供应商；没有成员
-      // 配置时是定义的供应商——兜底刚把默认模型回写进定义时，手上的 def 对象还是回写前
-      // 读的（modelProviderId 仍为空），密钥取刚回写的那个默认模型的供应商（既有行为）
+      // 配置时是定义的供应商（兜底回写后有效定义已带上回写值，与下面 buildSpawnOpts 用的是
+      // 同一个对象；类型上 modelProviderId 仍可能为 null，兜底链只为收窄类型）
       const llmApiKey = await resolveApiKey(
         member.instanceId,
         effectiveDef.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',

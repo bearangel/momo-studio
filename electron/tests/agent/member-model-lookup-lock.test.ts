@@ -68,8 +68,9 @@ const ALLOWED: Record<string, { hits: number; note: string }> = {
     note: 'buildSpawnOpts / resolveThinkingConfig 消费入参的「有效定义」——拉起链已先把成员配置压上去',
   },
   'agent/ipc.handlers.ts': {
-    hits: 4,
-    note: '成员刚建立、必然还没有成员配置的两个入口（agent:addMember / agent:enablePreset），以及 agent:start 的模板兜底判定',
+    hits: 3,
+    note: '成员刚建立、必然还没有成员配置的两个入口（agent:addMember / agent:enablePreset），以及 agent:start 的模板兜底判定；'
+      + '兜底回写后拉起与密钥解析用的都是带上回写值的有效定义（effectiveDef，不算直读）',
   },
   'agent/provider-crud.ts': {
     hits: 3,

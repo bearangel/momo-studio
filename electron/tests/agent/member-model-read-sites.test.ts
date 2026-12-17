@@ -78,6 +78,7 @@ import { setBuiltinAgentsDir, clearBuiltinSuggestionsForTest } from '../../src/m
 import { assemblePresetTeam, SHANHAI_ROSTER } from '../../src/main/agent/preset-team';
 import { ensureShanhaiTeamsBootstrapped } from '../../src/main/agent/preset-team-bootstrap';
 import { setDefaultAgent } from '../../src/main/workspace/crud';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { logger } from '../../src/main/logger';
 import { mkSpawnChild } from './availability-runtime-stubs';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
@@ -451,6 +452,60 @@ describe('#3 agent:start：成员配了模型就用它的', () => {
     expect(cfg.modelName).toBe('m-def');
     expect(cfg.llmApiKey).toBe('key-a');
     expect(resolveApiKey).toHaveBeenCalledWith('m-1', 'prov-a');
+  });
+});
+
+// ─── 模板兜底后的拉起（K2 最小修法）──────────────────────────────────────────
+
+// 定义没有模型、成员也没配、已设全局默认模型：兜底把默认模型回写进定义是既有语义；回写之后
+// 拉起必须用回写后的定义。改前两个入口都拿回写前读的 def 去 buildSpawnOpts——必抛
+// 「未配置 modelProviderId」，成员行却已经插入，用户得再点一次启动才成功。
+describe('模板兜底：兜底回写后用回写后的定义拉起（一次成功）', () => {
+  it('agent:addMember：定义没有模型 + 已设全局默认 → 回写定义、一次拉起成功（子进程拿到默认模型与它的密钥）', async () => {
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-b', modelId: 'm-default' } });
+
+    const res = (await handlerOf('agent:addMember')(null, {
+      workspaceId: 'ws2',
+      agentDefinitionId: 'def-nomodel',
+    })) as { instanceId: string };
+
+    // 定义被兜底回写（既有语义）
+    expect(getAgentDefinition('def-nomodel')!.modelProviderId).toBe('prov-b');
+    expect(getAgentDefinition('def-nomodel')!.modelName).toBe('m-default');
+    // 拉起用的就是回写后的模型——定义刚回写、库里还没有成员配置，密钥按默认模型的供应商解析
+    const cfg = runtimeConfigGivenTo(res.instanceId);
+    expect(cfg.modelName).toBe('m-default');
+    expect(cfg.modelBaseUrl).toBe('https://prov-b.test/v1');
+    expect(cfg.llmApiKey).toBe('key-b');
+    expect(resolveApiKey).toHaveBeenCalledWith(res.instanceId, 'prov-b');
+  });
+
+  it('agent:start：定义没有模型 + 成员没配 + 已设全局默认 → 回写定义、一次启动成功', async () => {
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-b', modelId: 'm-default' } });
+
+    await expect(
+      handlerOf('agent:start')(null, { member: getMemberByInstanceId('m-nm'), workspaceId: 'ws1' }),
+    ).resolves.toEqual({ instanceId: 'm-nm' });
+
+    expect(getAgentDefinition('def-nomodel')!.modelProviderId).toBe('prov-b');
+    const cfg = runtimeConfigGivenTo('m-nm');
+    expect(cfg.modelName).toBe('m-default');
+    expect(cfg.modelBaseUrl).toBe('https://prov-b.test/v1');
+    expect(cfg.llmApiKey).toBe('key-b');
+    expect(resolveApiKey).toHaveBeenCalledWith('m-nm', 'prov-b');
+  });
+
+  it('兜底不可用（没设全局默认）→ 两个入口照旧拒绝、不插成员行、不拉起', async () => {
+    const errAdd = await errorOf(
+      handlerOf('agent:addMember')(null, { workspaceId: 'ws2', agentDefinitionId: 'def-nomodel' }),
+    );
+    expect((errAdd as Error).message).toContain('未配置模型');
+    const errStart = await errorOf(
+      handlerOf('agent:start')(null, { member: getMemberByInstanceId('m-nm'), workspaceId: 'ws1' }),
+    );
+    expect((errStart as Error).message).toContain('未配置模型');
+    expect(getDb().prepare(`SELECT COUNT(*) AS n FROM workspace_agent_members WHERE workspace_id = 'ws2'`).get()).toEqual({ n: 1 });
+    expect(vi.mocked(spawnForAgent)).not.toHaveBeenCalled();
   });
 });
 
