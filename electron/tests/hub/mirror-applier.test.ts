@@ -1336,7 +1336,8 @@ describe('契约：buildWorkspaceSnapshot 产出 → applyMirrorSnapshot 消费'
 
 // ── M5.3 F2：成员模型配平链（四级）——写成员覆盖、定义零写入 ─────────────────
 // spec docs/specs/2026-12-15-member-session-model-override-design.md §11：
-//   链①②命中写成员覆盖、不看目标定义有没有模型；链③只在目标定义无模型时写成员覆盖；
+//   链①②命中写成员覆盖、不看目标定义有没有模型——唯一例外：选中的供应商与模型正是目标定义
+//   已绑定的 → 不写（实施期修订 R-P13）；链③只在目标定义无模型时写成员覆盖；
 //   任何一级都不写定义。断言对象因此是「该成员实际使用的模型」（resolveMemberModel），
 //   定义只断言「不变」。
 
@@ -1372,6 +1373,8 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', ()
   }
 
   it('成员级 · 镜像链①②写成员覆盖：链①同名 provider 命中（目标定义已有模型）→ 定义不变，成员覆盖为快照绑定', async () => {
+    // 快照绑定（智谱 / glm-5.3）与目标定义已有的模型（本机已配供 / preset-model）**不同**——
+    // 链①照常写覆盖；相同的情况见下面的「就是目标定义已有的」用例
     const zhipu = await createProvider({
       name: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas',
       apiKey: 'sk-f2-key-111111111', platform: 'openai',
@@ -1398,6 +1401,8 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', ()
   });
 
   it('成员级 · 镜像链①②写成员覆盖：链②同 platform 命中（同名在场但缺该模型，目标定义已有模型）→ 定义不变，成员覆盖为快照绑定', async () => {
+    // 快照绑定（备用通道 / claude-x）与目标定义已有的模型（本机已配供 / preset-model）**不同**——
+    // 链②照常写覆盖
     const preset = await createProvider({
       name: '本机已配供', baseUrl: 'https://preset.example/v1',
       apiKey: 'sk-f2-key-cccccccccc', platform: 'openai',
@@ -1424,6 +1429,69 @@ describe('applyMirrorSnapshot 成员模型配平（M5.3 F2 → 成员级）', ()
     expect(def?.modelProviderId).toBe(preset.id);
     expect(def?.modelName).toBe('preset-model');
     expect(memberModelOf('兜底手')).toEqual({ source: 'member', providerId: samePlatform.id, modelName: 'claude-x', thinkingJson: null });
+  });
+
+  it('成员级 · 链①命中的供应商与模型就是目标定义已有的 → 不写成员覆盖，成员跟随定义（定义的思维配置仍生效）', async () => {
+    const zhipu = await createProvider({
+      name: '智谱开放平台', baseUrl: 'https://same-a.example/v1',
+      apiKey: 'sk-f2-key-a1a1a1a1a1', platform: 'openai',
+    });
+    upsertProviderModel(zhipu.id, 'glm-5.3');
+    seedConfiguredDef('同模手', 'balance-coder', zhipu.id, 'glm-5.3');
+    // 定义带思维配置——「仍生效」的断言才有非空值可比（否则 null === null 空转）
+    updateAgentDefinition({ id: defOfSlug('balance-coder')!.id, thinkingJson: { mode: 'on', effort: 'high' } });
+
+    const archive = await makeArchive(memberManifest('同模手', {
+      providerName: '智谱开放平台', platform: 'openai', modelName: 'glm-5.3',
+    }));
+    const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
+    expect(outcome.ok).toBe(true);
+
+    // 改前：链①无条件写成员覆盖（thinkingJson: null），模型没变、定义的思维配置却对这个成员静默失效
+    expect(memberModelOf('同模手')).toEqual({
+      source: 'definition', providerId: zhipu.id, modelName: 'glm-5.3', thinkingJson: { mode: 'on', effort: 'high' },
+    });
+  });
+
+  it('成员级 · 链②命中的供应商与模型就是目标定义已有的 → 不写成员覆盖，成员跟随定义', async () => {
+    const preset = await createProvider({
+      name: '定义已配供', baseUrl: 'https://same-b.example/v1',
+      apiKey: 'sk-f2-key-b2b2b2b2b2', platform: 'anthropic',
+    });
+    upsertProviderModel(preset.id, 'claude-x');
+    seedConfiguredDef('同模手', 'balance-coder', preset.id, 'claude-x');
+    // 同名 provider 在场但缺该模型——链①不命中，落到链②，选中的正是定义绑定的那个供应商
+    await createProvider({
+      name: '智谱开放平台', baseUrl: 'https://same-b-zhipu.example/v1',
+      apiKey: 'sk-f2-key-b3b3b3b3b3', platform: 'anthropic',
+    });
+
+    const archive = await makeArchive(memberManifest('同模手', {
+      providerName: '智谱开放平台', platform: 'anthropic', modelName: 'claude-x',
+    }));
+    const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
+    expect(outcome.ok).toBe(true);
+
+    expect(memberModelOf('同模手')).toEqual({ source: 'definition', providerId: preset.id, modelName: 'claude-x', thinkingJson: null });
+  });
+
+  it('成员级 · 链①命中的供应商与目标定义相同、模型不同 → 照常写成员覆盖（「跟随定义」要同供应商**且**同模型）', async () => {
+    const zhipu = await createProvider({
+      name: '智谱开放平台', baseUrl: 'https://same-c.example/v1',
+      apiKey: 'sk-f2-key-c4c4c4c4c4', platform: 'openai',
+    });
+    upsertProviderModel(zhipu.id, 'glm-5.3');
+    seedConfiguredDef('异模手', 'balance-coder', zhipu.id, 'glm-4.5');
+
+    const archive = await makeArchive(memberManifest('异模手', {
+      providerName: '智谱开放平台', platform: 'openai', modelName: 'glm-5.3',
+    }));
+    const outcome = await applyMirrorSnapshot(applyPayload({}), makeDeps(archive));
+    expect(outcome.ok).toBe(true);
+
+    expect(memberModelOf('异模手')).toEqual({ source: 'member', providerId: zhipu.id, modelName: 'glm-5.3', thinkingJson: null });
+    // 定义不变
+    expect(defOfSlug('balance-coder')?.modelName).toBe('glm-4.5');
   });
 
   it('配平排序（经链②多候选）：isDefault 优先胜出（创建序在后也胜）', async () => {

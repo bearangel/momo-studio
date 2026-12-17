@@ -156,6 +156,8 @@ function listTarMembers(archivePath: string): string[] {
  *   ①同名 provider 且 provider_models 含 modelName → 写成员覆盖；
  *   ②同 platform 且含 modelName → 写成员覆盖。①②命中**不看目标定义有没有模型**：成员覆盖
  *     只影响这一个成员，改写它的顾虑不存在（镜像本来就会整体置换该工作空间的成员）；
+ *     **例外**（实施期修订 R-P13）：选中的供应商与模型正是目标定义已绑定的（同 providerId
+ *     同 modelName）→ 不写、成员跟随定义——写了模型也不会变，只会把定义的思维配置换成 null；
  *   ③目标 defaultChatModel 存在且 provider 行在 → **只在目标定义无模型时**写成员覆盖
  *     （定义已有模型则成员跟随定义、不写——保持「别用目标默认覆盖一个已可用的配置」的原意）；
  *   ④保持未配置（spawn 人话报错兜底）。
@@ -169,6 +171,15 @@ function balanceMemberModelBinding(
   binding: SnapshotMemberModelBinding | undefined,
 ): void {
   if (binding === undefined) return;
+  // 链①②选中的供应商与模型 = 目标定义已有的 → 不写成员覆盖。成员刚落位、还没有成员覆盖，
+  // effectiveModel 就是定义的模型；写了模型不变，思维配置却被换成 null（成员覆盖不继承定义的）
+  const followsDefinition = (p: ModelProvider): boolean =>
+    member.effectiveModel != null &&
+    member.effectiveModel.providerId === p.id &&
+    member.effectiveModel.modelName === binding.modelName;
+  const writeOverride = (p: ModelProvider): void => {
+    writeMemberModelOverride(member.instanceId, { providerId: p.id, modelName: binding.modelName, thinkingJson: null });
+  };
   const pickBy = (pred: (p: ModelProvider) => boolean): ModelProvider | null => {
     const candidates = listProviders()
       .filter(pred)
@@ -182,7 +193,15 @@ function balanceMemberModelBinding(
   };
   const byName = pickBy((p) => p.name === binding.providerName);
   if (byName) {
-    writeMemberModelOverride(member.instanceId, { providerId: byName.id, modelName: binding.modelName, thinkingJson: null });
+    if (followsDefinition(byName)) {
+      logger.info('镜像成员模型配平：链①同名 provider 命中，与目标定义同供应商同模型，成员跟随定义（不写覆盖）', {
+        agent: member.agentName,
+        provider: byName.name,
+        model: binding.modelName,
+      });
+      return;
+    }
+    writeOverride(byName);
     logger.info('镜像成员模型配平：链①同名 provider 命中', {
       agent: member.agentName,
       provider: byName.name,
@@ -192,7 +211,15 @@ function balanceMemberModelBinding(
   }
   const byPlatform = pickBy((p) => p.platform === binding.platform);
   if (byPlatform) {
-    writeMemberModelOverride(member.instanceId, { providerId: byPlatform.id, modelName: binding.modelName, thinkingJson: null });
+    if (followsDefinition(byPlatform)) {
+      logger.info('镜像成员模型配平：链②同 platform 命中，与目标定义同供应商同模型，成员跟随定义（不写覆盖）', {
+        agent: member.agentName,
+        provider: byPlatform.name,
+        model: binding.modelName,
+      });
+      return;
+    }
+    writeOverride(byPlatform);
     logger.info('镜像成员模型配平：链②同 platform 命中', {
       agent: member.agentName,
       provider: byPlatform.name,
