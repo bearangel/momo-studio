@@ -487,6 +487,9 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(pm.steer).toHaveBeenCalledTimes(1);
     const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
     expect(sEnded).toBe('timeout');
+    // 调用点矩阵第 1 行「否」（设计 2026-12-16 测试面）：周期超时聚合注入是系统
+    // 收尾指令，不带回应义务——五参而止、无第 6 参（误加 respond 即红）
+    expect((pm.steer.mock.calls[0] as unknown[]).length).toBe(5);
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
   });
 

@@ -1110,6 +1110,9 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     // 走既有重复轮拒绝：steer 提示 PM（不静默丢）
     expect(pm.steer).toHaveBeenCalledTimes(1);
     expect(pm.steer.mock.calls[0]![1]).toContain('已有在途轮次');
+    // 调用点矩阵第 5 行「否」（设计 2026-12-16 测试面）：拒绝提示是系统耳语，
+    // 不带回应义务——两参而止（误加 respond 即红）
+    expect((pm.steer.mock.calls[0] as unknown[]).length).toBe(2);
     // L18（Task 13）：拒绝提示整句逐字（目标 runner 缺失分支——router-service
     // routeDispatch 的 register 被拒路径）。文案漂移（哪怕只动一个词）即红
     expect(pm.steer.mock.calls[0]![1]).toBe(
@@ -1154,6 +1157,8 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(pm.steer.mock.calls[0]![1]).toBe(
       '【系统提示】任务链 t-dup2 已有在途轮次，本次重复派发被拒绝——该链仍在执行，结果到了系统会自动通知你，无需重发。',
     );
+    // 调用点矩阵第 6 行「否」（设计 2026-12-16 测试面）：同上——两参而止
+    expect((pm.steer.mock.calls[0] as unknown[]).length).toBe(2);
     // 零落行、零叫起（拒绝只是提示，不产生投递面副作用）
     expect(hasReceiptRowIn(sess1, 't-dup2')).toBe(false);
     await expectWakeCount(0);

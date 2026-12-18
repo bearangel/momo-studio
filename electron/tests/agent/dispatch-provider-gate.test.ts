@@ -346,6 +346,9 @@ describe('routeDispatch 接入供应商并发闸门（Task 6A）', () => {
     await route(h, dispatchContent('t6', { title: '排队文档' }));
 
     expect(h.pmSteer).toHaveBeenCalledTimes(3);
+    // 调用点矩阵第 7 行「否」（设计 2026-12-16 测试面）：排队提示是系统耳语，
+    // 不带回应义务——每条两参而止（误加 respond 即红）
+    for (const c of h.pmSteer.mock.calls) expect(c).toHaveLength(2);
     const texts = h.pmSteer.mock.calls.map((c) => String(c[1]));
     expect(texts.some((t) => t.includes('t4（') === false && t.includes('t4') && t.includes('下一个开始'))).toBe(true);
     expect(texts.some((t) => t.includes('t5') && t.includes('前面还有 1 个'))).toBe(true);
