@@ -646,8 +646,15 @@ export interface SessionContextOptions {
   /** 窗口内「回合单位」数上限（owner 单位与流族单位同权计数），默认 20 */
   limitTurns?: number;
   /**
-   * 丢弃时序最后的 owner 行（= 当前轮输入，runtime-entry 的 turnMessages 已含，
-   * 不剔除则当前指令双拼）。顶层 chat / resume 路径恒传 true。
+   * 剔除当前轮输入（runtime-entry 的 turnMessages 已含，不剔除则当前指令双拼）。
+   * 剔谁按形态分两种（步骤③）：
+   *   - 普通形态（未传 excludeFamilySsi）：rendered 里时序最后的 owner 单位
+   *     （基线口径，不跳过任何行——窗内、无事件的行分不出没被读到的插话和
+   *     当前轮输入：事件批量落盘，当前轮输入行同样会落在上一族窗内）；
+   *   - 续跑形态（excludeFamilySsi 有值）：被续跑回合自己的输入行，即
+   *     resumeTurn 首条 user 携带的那条（族基行之前最近的一条 sender='owner'
+   *     行）；rendered 里没有它则什么都不剔。
+   * 顶层 chat / resume 路径恒传 true。
    */
   excludeTrailingOwnerRow?: boolean;
   /**
@@ -658,6 +665,7 @@ export interface SessionContextOptions {
    * 时间窗与族内 steer 事件正文清单保留参与步骤② 的证据式去重（R8）——族内
    * 有事件的 steer 内容已随 resumeTurn（drain 渲染 / steers[] 重放）呈现，
    * owner 行再渲染 = 双份。seenFamilies 照常登记（防后续 #roll 行复活该族）。
+   * 步骤③ 据该族单位定位被续跑回合的输入行（excludeTrailingOwnerRow 同为真时）。
    */
   excludeFamilySsi?: string;
 }
@@ -666,7 +674,13 @@ export interface SessionContextOptions {
 export interface RebuiltSessionContext {
   /** LLM 消息序列（含 tool 角色），可直接拼进 LLM 请求 */
   messages: LLMMessage[];
-  /** 与 messages 平行的 DB createdAt（合成条取语义等价值）；供 compaction coveredUntil 精确化 */
+  /**
+   * 与 messages 平行的时刻，供 compaction coveredUntil 精确化；序列单调不减。
+   * 不恒等于行的 DB created_at：族消息统一取族末事件时刻 endTs（I1）；owner
+   * 单位取 max(行的 created_at, 前一条已压入的时刻) 的单调钳制值（被证据式
+   * 去重保留的窗内行排在族之后、created_at 却早于族的 endTs）；合成条取语义
+   * 等价值。
+   */
   timestamps: number[];
   /**
    * owner 轮 user 消息的定位元数据（Task 9 D1，spec §9 近 2 轮重发窗口输入）。
@@ -693,17 +707,7 @@ const DEFAULT_LIMIT_TURNS = 20;
 
 /** 回合单位：user 轮消息行（owner / system 等，kind 名沿用 owner）| agent 流族（base + #roll，#seg 排除） */
 type SessionUnit =
-  | {
-      kind: 'owner';
-      row: MessageRow;
-      /**
-       * 证据式去重救回的行（窗内、无证据而保留的 owner 行，R8）。救回行排在
-       * 它的族之后、比原指令行晚，不是当前轮输入——步骤③ 剔「时序最后的 owner
-       * 单位」时跳过它，否则续跑形态下它会顶替原指令行被剔（原指令行反而留下、
-       * 与 resumeTurn 首条 user 双拼，救回的插话又丢一次）。
-       */
-      rescued?: true;
-    }
+  | { kind: 'owner'; row: MessageRow }
   | {
       kind: 'family';
       baseSsi: string;
@@ -731,11 +735,12 @@ type SessionUnit =
  * 窗内没有这样的证据（没被读到的插话——没有事件）或落在全部族窗之外 → 只剩
  * owner 行，照常渲染。system 等非 owner 行维持「窗内即跳过 + 交接行豁免」。
  *
- * 被救回的行（窗内、无证据而保留的 owner 行）带来两处收口：
- *   - 步骤③ trailing 剔除跳过它（rescued 标记）——它排在族之后、晚于原指令行，
- *     续跑形态下不跳过就会顶替原指令行被剔（原指令行与 resumeTurn 双拼）；
- *   - 步骤⑤ 平行时间戳对 owner 单位单调钳制（max(自身, 前一条)）——它的
- *     created_at 小于族的 endTs，不钳制则压缩游标落进族窗内、已摘要族复活。
+ * 窗内、无事件而被保留的 owner 行（下称「救回」）排在族之后、created_at 却落在
+ * 族窗内，带来一处收口：步骤⑤ 平行时间戳对 owner 单位单调钳制
+ *（max(自身, 前一条)）——不钳制则序列回落，压缩游标落进族窗内、已摘要族复活。
+ * 当前轮输入的剔除（步骤③）不靠位置或标记区分救回行：事件批量落盘使当前轮
+ * 输入行同样会落在上一族窗内，普通形态只能照基线剔时序最后一条，续跑形态靠
+ * 被排除的族定位（见步骤③ 注释与 excludeTrailingOwnerRow 选项注释）。
  *
  * 降级：单族重建抛错跳过该族（warn）；整体抛错返回空上下文（fresh-session 形态，
  * 安全方向）。
@@ -845,27 +850,24 @@ export function rebuildSessionContext(
         // - 空正文（只带引用、无文字的消息）按相等判定——空串是任何字符串的子串；
         // - 只认窗内的族：别的族的同文事件不替它渲染；
         // - 回执注入事件不是证据：它渲染成回执标签，替不了用户行。
+        // 时间窗谓词（owner / 非 owner 两支共用）：行落在族的 [族首行 created_at,
+        // 族末事件 created_at] 内。事件的 created_at 是批量落盘时刻——回合进行中
+        // 插入的用户行，时刻必然早于该族之后任何一次落盘，所以「窗内」远比字面
+        // 上宽：没被读到的插话、乃至当前轮输入行（周期注入回落 / 并行派发）都在内
+        const inWindow = (f: Extract<SessionUnit, { kind: 'family' }>): boolean =>
+          u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs;
         if (u.row.sender === 'owner') {
-          const hosts = families.filter(
-            (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
-          );
+          const hosts = families.filter(inWindow);
           if (hosts.length === 0) return true;
           const body = u.row.body;
           const evidenced = hosts.some((f) =>
             f.steerBodies.some((s) => (body === '' ? s === '' : s.includes(body))),
           );
-          if (evidenced) return false;
-          // 窗内且无证据 → 救回：打标记，步骤③ 的 trailing 剔除跳过它（当前轮
-          // 输入永远是新发的行——在全部族窗之外，不会是被救回的行）
-          u.rescued = true;
-          return true;
+          return !evidenced;
         }
         // 非 owner 的行（system 等：交接行、周期顺延行、【需裁决】等）维持既有
         // 「窗内即跳过 + 交接行豁免」——它们的豁免另有专门裁定（AL-R23）
-        const inWindow = families.some(
-          (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
-        );
-        if (!inWindow) return true;
+        if (!families.some(inWindow)) return true;
         // 收尾交接行豁免（AL-R23，修复环 1）：交接行（sender='system'、无流 id、
         // context_json 带 handoff 标记）在收尾调用链里**同步**落库，常与前一流族
         // 末事件同一毫秒——窗内判定会把它误当 steer 消息行跳过，从主 agent 后续
@@ -878,14 +880,36 @@ export function rebuildSessionContext(
       return u.messages.length > 0; // 零输出事件的族（含 aborted 空转）整体跳过
     });
 
-    // ③ 剔除时序最后的 owner 单位（当前轮输入，turnMessages 已含）。被证据式
-    // 去重救回的行跳过（rescued 标记，R8）：它排在族之后、晚于原指令行，续跑
-    // 形态下（excludeFamilySsi）若不跳过，被剔的会是救回的插话行而不是原指令行
+    // ③ 剔除当前轮输入（turnMessages 已含，不剔则当前指令双拼）。按形态分两种——
+    // 「窗内、无证据」的 owner 行分不出没被读到的插话和当前轮输入（事件批量落盘：
+    // 回合进行中插入的行必落在上一族窗内），靠位置或标记都区分不了。
+    //   · 普通形态（未传 excludeFamilySsi）：照基线——剔 rendered 里时序最后的
+    //     owner 单位，不跳过任何行；
+    //   · 续跑形态（excludeFamilySsi 有值）：剔被续跑回合自己的输入行，即
+    //     resumeTurn 首条 user 携带的那条——findTurnUserRow 取族基行之前最近的
+    //     一条 sender='owner' 行，这里在 units 序里从被排除的族单位往前找同一个
+    //     目标（只认 sender='owner'：族的基行之前可能紧邻着 human_answer 等系统
+    //     行，剔它原指令就与 resumeTurn 双拼、答复反而丢失）。族之后被救回的
+    //     插话行照常渲染。rendered 里没有它（已被证据式判定为已渲染），或被排除
+    //     族之前没有这样的单位（如原指令已被压缩游标滤掉）→ 什么都不剔。
     if (opts?.excludeTrailingOwnerRow) {
-      for (let i = rendered.length - 1; i >= 0; i--) {
-        const unit = rendered[i]!;
-        if (unit.kind === 'owner' && unit.rescued !== true) {
-          rendered = rendered.slice(0, i).concat(rendered.slice(i + 1));
+      const excludedSsi = opts.excludeFamilySsi;
+      if (excludedSsi === undefined) {
+        for (let i = rendered.length - 1; i >= 0; i--) {
+          if (rendered[i]!.kind === 'owner') {
+            rendered = rendered.slice(0, i).concat(rendered.slice(i + 1));
+            break;
+          }
+        }
+      } else {
+        const excludedIdx = units.findIndex(
+          (u) => u.kind === 'family' && u.baseSsi === excludedSsi,
+        );
+        for (let i = excludedIdx - 1; i >= 0; i--) {
+          const unit = units[i]!;
+          if (unit.kind !== 'owner' || unit.row.sender !== 'owner') continue;
+          const at = rendered.indexOf(unit);
+          if (at >= 0) rendered = rendered.slice(0, at).concat(rendered.slice(at + 1));
           break;
         }
       }

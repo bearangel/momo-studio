@@ -29,6 +29,7 @@ import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { buildReceiptMeta, buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
   rebuildSessionContext,
+  rebuildTurn,
   applyRecentImageReplay,
   INTERRUPTED_TOOL_RESULT,
 } from '../../src/main/agent/turn-reconstructor';
@@ -632,11 +633,13 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => b === '[用户中途补充] 服务起了吗')).toHaveLength(1);
   });
 
-  // === 证据式救回的行的两处收口（评审前裁定 1 / 2）+ 回执不计证据（裁定 3）===
+  // === 证据式去重保留下来的窗内行（「救回」= 窗内、无事件而被保留的 owner 行）
+  // 的两处收口（评审前裁定 2 / 3）+ 当前轮输入的剔除（修复环第 1 轮）===
   //
-  // 「救回」= 窗内、无证据而被保留的 owner 行。它排在族之后，带来两个此前不存在的
-  // 形态：③ 步会把它当成「时序最后的 owner 单位（= 当前轮输入）」剔掉；它的
-  // createdAt 小于族的 endTs，平行时间戳非单调，压缩游标因此落进族窗内。
+  // 注意「窗内、无事件」分不出没被读到的插话和当前轮输入：事件的 created_at 是
+  // 批量落盘时刻，回合进行中插入的用户行时刻必然早于其后的落盘——当前轮输入行
+  // 也会落在上一族的窗内。所以 ③ 步不能靠位置或标记区分，只分两种形态：普通
+  // 形态照基线剔时序最后的 owner 单位；续跑形态剔紧邻被排除族之前的那个单位。
 
   /** 救回行夹具：族 [T0+200, T0+280] 输出一段，窗内插话行（T0+240）没有 steer 事件 */
   function rescuedRowFixture(ssi: string, T0: number, finish: 'stop' | 'interrupted'): void {
@@ -763,6 +766,146 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => b === '继续')).toHaveLength(1);
     expect(bodies.filter((b) => b.startsWith('[子 agent 已返回]'))).toHaveLength(1);
     expect(bodies.some((b) => b.startsWith('[用户中途补充]'))).toBe(false);
+  });
+
+  it('R8-11 普通形态：当前轮输入行落在上一族窗内（事件批量落盘使然）→ 照基线被剔', () => {
+    const T0 = Date.now();
+    ownerRow('上一轮指令', T0 + 100);
+    startStream('sx', T0 + 200);
+    // 周期注入回落形态：上一回合还在跑时用户发来跟进，行先落库（T0+240）；
+    // 其后族事件才批量落盘（时刻抬到 T0+280）→ 这一行落在族窗内，且没有
+    // steer 事件（回合已结束，没被读到）——与没被读到的插话形状完全一样
+    ownerRow('跟进：也查一下 Y', T0 + 240);
+    bumpStreamEventTs('sx', T0 + 280);
+    endStream('sx', 'stop');
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 8 秒合批到期、车道已空 → 用这条输入派发新回合：它是本回合的输入
+    //（turnMessages 已含）——窗内、无证据也照样剔，否则当前指令双拼
+    expect(bodies).not.toContain('跟进：也查一下 Y');
+    expect(bodies).toContain('上一轮指令');
+  });
+
+  /** 评审点名的 (c)：经回落起的回合中断后续跑——夹具（s0 窗 [T0+200, T0+280]） */
+  function fallbackTurnThenInterrupt(T0: number): void {
+    ownerRow('上一轮指令', T0 + 100);
+    startStream('s0', T0 + 200);
+    // 回合还在跑时用户发来一条；8 秒合批到期时车道已空 → 用它派发新回合 sx
+    ownerRow('回落起的指令', T0 + 240);
+    bumpStreamEventTs('s0', T0 + 280);
+    endStream('s0', 'stop');
+    startStream('sx', T0 + 300);
+    bumpStreamEventTs('sx', T0 + 320);
+    endStream('sx', 'interrupted');
+  }
+
+  it('R8-12 续跑形态：经回落起的回合中断后续跑 → 剔的是紧邻被排除族的输入行，不是更早的行', async () => {
+    const T0 = Date.now();
+    fallbackTurnThenInterrupt(T0);
+
+    // resumeTurn 首条 user 携带的正是「回落起的指令」（族基行之前最近的一条
+    // owner 行）——convCtx 里要剔的就是它
+    const turn = await rebuildTurn('sx');
+    expect(turn.messages[0]).toEqual({ role: 'user', content: '回落起的指令' });
+
+    const bodies = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 'sx',
+    }).messages.map((m) => m.content);
+    expect(bodies).not.toContain('回落起的指令');
+    expect(bodies).toContain('上一轮指令');
+  });
+
+  it('R8-13 续跑形态：被排除族之后还有更晚的用户行 → 仍剔紧邻该族的输入行，更晚的行保留', async () => {
+    const T0 = Date.now();
+    fallbackTurnThenInterrupt(T0);
+    ownerRow('中断后又发的一条', T0 + 400);
+
+    const turn = await rebuildTurn('sx');
+    expect(turn.messages[0]).toEqual({ role: 'user', content: '回落起的指令' });
+
+    const bodies = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 'sx',
+    }).messages.map((m) => m.content);
+    // 全局最后一个 owner 单位是「中断后又发的一条」——剔它就错了：输入行留在
+    // convCtx 里与 resumeTurn.messages[0] 双拼，用户后发的那条反而被丢掉
+    expect(bodies).not.toContain('回落起的指令');
+    expect(bodies).toContain('上一轮指令');
+    expect(bodies.filter((b) => b === '中断后又发的一条')).toHaveLength(1);
+  });
+
+  it('R8-14 续跑形态：人工答复起的回合（族基行之前紧邻的是 human_answer 系统行）→ 剔的是 resumeTurn 携带的那条 owner 行，答复行保留', async () => {
+    const T0 = Date.now();
+    ownerRow('原始指令', T0 + 100);
+    startStream('s0', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's0', delta: '请选择方案' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s0', T0 + 220);
+    endStream('s0', 'stop');
+    setStreamEventTs('s0', T0 + 280);
+    // 人工答复（deliverHumanAnswer 落库形态）：sender='system' + human_answer +
+    // 自带 streamSessionId。队长闲 → routeHumanAnswer 直接派发，答复回合的流 id
+    // 就是它（与 agent 流行同 ssi 共存）；随后回合中断、任务被续跑
+    const answer = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'human_answer',
+      body: '答复：选方案 A',
+      streamSessionId: 'sx',
+    });
+    startStream('sx', T0 + 350);
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 300, answer.id);
+    bumpStreamEventTs('sx', T0 + 370);
+    endStream('sx', 'interrupted');
+
+    // resumeTurn 首条 user 携带的不是答复行（findTurnUserRow 只认 sender='owner'），
+    // 是更早的「原始指令」——convCtx 里要剔的只能是它
+    const turn = await rebuildTurn('sx');
+    expect(turn.messages[0]).toEqual({ role: 'user', content: '原始指令' });
+
+    const bodies = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 'sx',
+    }).messages.map((m) => m.content);
+    // 只按「紧邻该族的第一个 owner 单位」找，剔掉的是答复行：原指令与
+    // resumeTurn.messages[0] 双拼，用户刚给的答复反而从续跑上下文里消失
+    expect(bodies).not.toContain('原始指令');
+    expect(bodies.filter((b) => b === '答复：选方案 A')).toHaveLength(1);
+  });
+
+  it('R8-15 续跑形态：被排除族之前没有可剔的 owner 单位（原指令已被压缩游标滤掉）→ 什么都不剔', () => {
+    // session_compactions 有 FK → sessions（照 T5 前置 seed）
+    getDb().prepare(
+      `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+       VALUES ('ws-ctx', 'WS', '', '/tmp', 0, '@owner:s', 'x')`,
+    ).run();
+    getDb().prepare(
+      `INSERT INTO sessions (id, workspace_id, title, kind, created_at, updated_at)
+       VALUES (?, 'ws-ctx', 't', 'chat', 1000, 1000)`,
+    ).run(SESSION_ID);
+
+    const T0 = Date.now();
+    ownerRow('原始指令', T0 + 100);
+    startStream('sx', T0 + 200);
+    bumpStreamEventTs('sx', T0 + 220);
+    endStream('sx', 'interrupted');
+    setStreamEventTs('sx', T0 + 280);
+    ownerRow('中断后又发的一条', T0 + 300);
+    // 压缩游标落在原指令之后、被中断族之前：下一轮拉到的行里，被排除族是第一个
+    // 单位——它前面没有可剔的 owner 单位
+    getDb().prepare(
+      `INSERT INTO session_compactions (session_id, summary, covered_until, updated_at)
+       VALUES (?, '已压缩', ?, ?)`,
+    ).run(SESSION_ID, T0 + 150, T0 + 150);
+
+    // 什么都不剔：不回退去剔「时序最后的 owner 单位」（那是用户中断后发的消息）
+    const bodies = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 'sx',
+    }).messages.map((m) => m.content);
+    expect(bodies).toEqual(['[此前对话压缩摘要]\n已压缩', '中断后又发的一条']);
   });
 
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {
