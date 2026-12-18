@@ -17,6 +17,8 @@
 //   ② 成员之后配上模型 → 重配置把底座换成成员配置的模型（不再钉住）
 //   ③ 钉住的模型密钥解析失败 / 供应商已不存在 → 走现有 warn 分支、返回失败作用域；池保持旧代际
 //   ④ 钉住只对「成员配置与定义都没有模型」的池：有模型的池第一次重算就成功，重算链不带 keepModel
+//   ⑤ 「沿用现有底座的模型」的留痕与确实生效同点（定点复审 Minor ③）：第二次重算期间作用域被停掉
+//      → 不留这条痕、配置不写入、不算失败
 //
 // 保真度（momo-test-rules）：真库 + 真注册表 + 真重算链 + 真 WarmPool（走到真实的 doReconfigureScope
 // 与 pool.reconfigure）；只替身进程边界（runtime-spawner 的假子进程）与 RouterService 懒启动。
@@ -52,6 +54,7 @@ import {
   agentWarmPools,
   reconfigureAllRunningMembers,
   reconfigureMemberRuntime,
+  destroyScopeRuntime,
   __clearRuntimeRegistryForTest,
 } from '../../src/main/agent/runtime-registry';
 import { ensureMemberRuntime } from '../../src/main/agent/start-chain';
@@ -316,5 +319,25 @@ describe('靠会话临时模型拉起的池收得到池内重配置（真实 doR
     expect(spy).toHaveBeenCalledTimes(2);
     expect(spy.mock.calls[0]).toEqual([INST, null]);
     expect(spy.mock.calls[1]).toEqual([INST, null, { keepModel: { providerId: 'prov-b', modelName: TEMP_MODEL } }]);
+  });
+
+  it('⑤ 第二次重算期间作用域被停掉 → 不留「沿用现有底座的模型」的痕（留痕与确实生效同点）；配置不写入、不算失败', async () => {
+    await pullUpBySessionTemp();
+    const real = memberRuntimeOptsMod.buildMemberRuntimeOpts;
+    vi.spyOn(memberRuntimeOptsMod, 'buildMemberRuntimeOpts').mockImplementation(async (instanceId, teamId, opts) => {
+      // 钉住的那一次重算（带 keepModel）在途时，这个作用域被停掉——走真实停止的同一条出口
+      //（destroyScopeRuntime：摘配置、销毁 runner 与池）
+      if (opts?.keepModel !== undefined) destroyScopeRuntime(baseScope(INST));
+      return real(instanceId, teamId, opts);
+    });
+
+    const failed = await reconfigureMemberRuntime(INST);
+
+    // 放弃而非失败：不在失败清单里、没有 warn；「沿用」那条留痕不打——它并没有生效
+    expect(failed).toEqual([]);
+    expect(warnCallsWith(RECONFIGURE_FAILED_WARN)).toEqual([]);
+    expect(infoCallsWith(PINNED_LOG)).toEqual([]);
+    expect(agentWarmPools.has(INST)).toBe(false);
+    expect(agentRunners.has(INST)).toBe(false);
   });
 });

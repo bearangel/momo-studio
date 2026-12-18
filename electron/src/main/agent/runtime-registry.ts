@@ -452,6 +452,7 @@ async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
   if (!pool) return true; // 未建立的作用域首次拉起自然读到新配置——无需重配即成功
   try {
     let newOpts: AgentRuntimeOpts;
+    let pinned = false; // 新配置是不是以钉住的底座模型算出来的——「沿用」的留痕等复核之后再打
     try {
       // 重算链走叶子模块 member-runtime-opts（T6 迁出）：静态 import 不成环（见
       // 顶部 import 处注释）；start-chain 不再承载重算函数，registry 也不经由它取。
@@ -464,10 +465,12 @@ async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
       newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId, {
         keepModel: { providerId: base.modelProviderId, modelName: base.modelName },
       });
-      logger.info('成员未配置模型，池内重配置沿用现有底座的模型', { key });
+      pinned = true;
     }
     // await 之后复核：期间该作用域已被停止 / 解散（不在册）→ 放弃，不凭空喂配置
     if (agentWarmPools.get(key) !== pool) return true;
+    // 「沿用」的留痕与确实生效同点：第二次重算在途时作用域被停掉的不留这条（它并没有生效）
+    if (pinned) logger.info('成员未配置模型，池内重配置沿用现有底座的模型', { key });
     scopeConfigs.set(key, newOpts); // 先写配置（D4——顺序不可反）
     await pool.reconfigure(); // 再抬代际
     // 之后同样复核池仍在册（不在也无妨：reconfigure 自身不再依赖注册表——
