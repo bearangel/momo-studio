@@ -14,7 +14,7 @@ import { closeDb } from '../../src/main/storage/db';
 import { handleResourceOpMessage, notifyResourceOpSucceeded, MEMBER_AFFECTING_OPS, confirmWaitBudgetMs, memberAffecting } from '../../src/main/agent/resource-ops-bridge';
 import { confirmTierForOp, buildConfirmPayload } from '../../src/main/agent/resource-ops';
 import { getSkillsDir } from '../../src/main/skill/zip-uploader';
-import { broadcastRuntimeChanged } from '../../src/main/im/session-service';
+import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../../src/main/im/session-service';
 import { broadcastResourceChanged } from '../../src/main/resource/changed-emit';
 
 // 确认通道 mock（momo-test-rules：只 mock 进程边界，桥逻辑全真）。hoisted 可变
@@ -37,6 +37,8 @@ vi.mock('../../src/main/agent/runtime-registry', () => ({
 }));
 vi.mock('../../src/main/im/session-service', () => ({
   broadcastRuntimeChanged: vi.fn(),
+  // 验收缺陷 D3（2026-12-17）：updateProfile 成功后叠加的一条——行为不变，只看有没有发
+  broadcastSessionListChanged: vi.fn(),
 }));
 vi.mock('../../src/main/resource/changed-emit', () => ({
   broadcastResourceChanged: vi.fn(),
@@ -365,5 +367,66 @@ describe('resource-ops-bridge 确认门（spec §7/§10）', () => {
   it('buildConfirmPayload：免确认 op 返回 null', () => {
     expect(buildConfirmPayload('describeAgent', {}, 'ws-1')).toBeNull();
     expect(buildConfirmPayload('createAgent', {}, 'ws-1')).toBeNull();
+  });
+});
+
+// ── 验收缺陷 D3（2026-12-17）同机制：update_profile 改了成员生效模型 → 广播会话列表 ──
+// update_profile 的 model 块落在成员配置（spec 2026-12-15 §7.3）。激活会话里会话头部的模型芯片与
+// 成员面板读的是会话成员清单——主进程在 op 成功后叠加一次既有的 session:listChanged，渲染层既有
+// 的处理器据此重拉（与 agent:setMemberModel / agent:updateDefinition / 删供应商同一条通道）。
+describe('updateProfile 成功后广播会话列表（验收缺陷 D3 同机制）', () => {
+  const executor = vi.fn(async (op: string) => ({ ok: op }));
+  const send = vi.fn();
+
+  beforeEach(() => {
+    // 共享 fake 跨用例清账（momo-test-rules：断言「未调用」前必须清历史）——三个广播桩都要清
+    executor.mockClear();
+    send.mockClear();
+    vi.mocked(broadcastSessionListChanged).mockClear();
+    vi.mocked(broadcastRuntimeChanged).mockClear();
+    vi.mocked(broadcastResourceChanged).mockClear();
+  });
+
+  it('带 model 的 updateProfile 经确认门放行、执行成功 → session:listChanged 恰好广播一次', async () => {
+    confirmMock.requestAgentOpConfirm.mockResolvedValueOnce({ allowed: true, reason: '' });
+    await handleResourceOpMessage(
+      { type: 'resource-op', id: 'r-model', op: 'updateProfile', args: { agent: 'x', model: { providerId: 'p', modelName: 'm' } } },
+      'ws-1', send, executor, { background: false },
+    );
+    expect(executor).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'resource-op', id: 'r-model', result: { ok: 'updateProfile' } }));
+    expect(vi.mocked(broadcastSessionListChanged)).toHaveBeenCalledTimes(1);
+  });
+
+  it('用户拒绝 / 执行抛错 → 不广播；只读 op 与其它 member 类 op 不发这一条', async () => {
+    // 拒绝：executor 不执行
+    confirmMock.requestAgentOpConfirm.mockResolvedValueOnce({ allowed: false, reason: '用户在确认卡上拒绝了本次变更' });
+    await handleResourceOpMessage({ type: 'resource-op', id: 'r-deny', op: 'updateProfile', args: {} }, 'ws-1', send, executor, { background: false });
+    expect(executor).not.toHaveBeenCalled();
+    expect(vi.mocked(broadcastSessionListChanged)).not.toHaveBeenCalled();
+
+    // 执行抛错：错误回子进程，不广播
+    confirmMock.requestAgentOpConfirm.mockResolvedValueOnce({ allowed: true, reason: '' });
+    await handleResourceOpMessage({ type: 'resource-op', id: 'r-fail', op: 'updateProfile', args: {} }, 'ws-1', send, async () => { throw new Error('供应商不存在: p'); }, { background: false });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ id: 'r-fail', error: '供应商不存在: p' }));
+    expect(vi.mocked(broadcastSessionListChanged)).not.toHaveBeenCalled();
+
+    // 其它 op：member 类的 createTeam 只发 resource:changed + runtimeChanged；只读的 list 零广播
+    await handleResourceOpMessage({ type: 'resource-op', id: 'r-team', op: 'createTeam', args: {} }, 'ws-1', send, executor);
+    expect(vi.mocked(broadcastRuntimeChanged)).toHaveBeenCalledTimes(1);
+    await handleResourceOpMessage({ type: 'resource-op', id: 'r-list', op: 'list', args: {} }, 'ws-1', send, executor);
+    expect(vi.mocked(broadcastSessionListChanged)).not.toHaveBeenCalled();
+  });
+
+  it('广播矩阵单点：notifyResourceOpSucceeded——updateProfile 发 session:listChanged；updateCapabilities / createTeam / updateSkill / describeAgent 不发', () => {
+    vi.mocked(broadcastSessionListChanged).mockClear();
+    notifyResourceOpSucceeded('updateProfile');
+    expect(vi.mocked(broadcastSessionListChanged)).toHaveBeenCalledTimes(1);
+
+    for (const op of ['updateCapabilities', 'createTeam', 'addMember', 'createAgent', 'updateSkill', 'describeAgent']) {
+      vi.mocked(broadcastSessionListChanged).mockClear();
+      notifyResourceOpSucceeded(op);
+      expect(vi.mocked(broadcastSessionListChanged), op).not.toHaveBeenCalled();
+    }
   });
 });

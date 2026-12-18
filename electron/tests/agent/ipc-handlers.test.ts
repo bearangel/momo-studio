@@ -19,7 +19,7 @@
 // → null」的静默分支保持绿（那条分支只该服务没跑迁移的测试库）。现在每个用例一个跑完迁移的临时库、
 // 用完关库：团队用例里的成员行不存在 → 走的是生产的「成员行不存在 → null」；文末另有一条正例锁住
 // 「成员在且不可用 → 真的被闸拒」，删掉迁移那条就红。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -159,6 +159,7 @@ vi.mock('../../src/main/agent/manifest-parser', () => ({
 }));
 
 import { registerAgentHandlers } from '../../src/main/agent/ipc.handlers';
+import * as sessionServiceMod from '../../src/main/im/session-service';
 import { closeDb, runMigrations, tableExists } from '../../src/main/storage/db';
 import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
 import {
@@ -492,5 +493,58 @@ describe('agent:updateDefinition deniedTools 透传（终审 C1）', () => {
     expect(crudMocks.updateAgentDefinition).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'def-1', deniedTools: ['plugin:codegraph/*'] }),
     );
+  });
+});
+
+// ── 验收缺陷 D3（2026-12-17）同机制：定义模型被改 → 广播会话列表 ──
+// 智能体配置弹窗 / 资源库的定义编辑保存走 agent:updateDefinition。跟随定义的成员在激活会话里
+// 的生效模型随之改变——会话头部的模型芯片与成员面板读的是会话成员清单，主进程写后广播既有的
+// session:listChanged，渲染层既有的处理器据此重拉（与 agent:setMemberModel / 删供应商同一条通道）。
+describe('agent:updateDefinition 改了模型 → 写后广播会话列表（验收缺陷 D3 同机制）', () => {
+  const handler = (): ((evt: unknown, input: unknown) => Promise<unknown>) =>
+    ipcHandlers.get('agent:updateDefinition') as (evt: unknown, input: unknown) => Promise<unknown>;
+  let spy: MockInstance<typeof sessionServiceMod.broadcastSessionListChanged>;
+
+  beforeEach(() => {
+    spy = vi.spyOn(sessionServiceMod, 'broadcastSessionListChanged').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    spy.mockRestore();
+  });
+
+  it('入参带模型三字段任一（供应商 / 模型名 / 思维配置）→ 写后恰好广播一次', async () => {
+    await handler()({} as never, { id: 'def-1', modelProviderId: 'prov-1', modelName: 'm' });
+    expect(crudMocks.updateAgentDefinition).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    spy.mockClear();
+    await handler()({} as never, { id: 'def-1', thinkingJson: null });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('不带模型字段（只改名称 / 能力）→ 不广播；写入抛错 → 不广播', async () => {
+    await handler()({} as never, { id: 'def-1', name: '新名字', deniedTools: [] });
+    expect(crudMocks.updateAgentDefinition).toHaveBeenCalledTimes(1);
+    expect(spy).not.toHaveBeenCalled();
+
+    crudMocks.updateAgentDefinition.mockImplementationOnce(() => {
+      throw new Error('Agent 定义不存在: def-gone');
+    });
+    await expect(
+      handler()({} as never, { id: 'def-gone', modelProviderId: 'prov-1', modelName: 'm' }),
+    ).rejects.toThrow('Agent 定义不存在: def-gone');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('广播发生在写入之后：广播被调用的那一刻 updateAgentDefinition 已经被调过', async () => {
+    const writesAtBroadcast: number[] = [];
+    spy.mockImplementation(() => {
+      writesAtBroadcast.push(crudMocks.updateAgentDefinition.mock.calls.length);
+    });
+
+    await handler()({} as never, { id: 'def-1', modelProviderId: 'prov-1', modelName: 'm' });
+
+    expect(writesAtBroadcast).toEqual([1]);
   });
 });

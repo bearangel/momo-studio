@@ -351,6 +351,17 @@ export function registerAgentHandlers(): void {
         thinkingJson: input.thinkingJson,
         deniedTools: input.deniedTools,
       });
+      // 改了模型三字段任一（供应商 / 模型名 / 思维配置）→ 让激活会话重拉成员（验收缺陷 D3 同机制，
+      // 2026-12-17）：跟随定义的成员在会话头部的芯片与会话成员面板上显示的就是定义的模型——
+      // 智能体配置弹窗 / 定义编辑保存之后，此前同样停在旧值。不带模型字段的保存（只改名称 / 能力）
+      // 不广播；写入抛错时走不到这里
+      if (
+        input.modelProviderId !== undefined ||
+        input.modelName !== undefined ||
+        input.thinkingJson !== undefined
+      ) {
+        broadcastSessionListChanged();
+      }
       // 定义级配置变更（2026-12-02 池内换芯设计 §3.3 / D10 / D18）：运行实例池内
       // 重配置、不再停机——stoppedInstanceIds 恒空数组（字段名保留，renderer
       // 契约不变）；reconfiguredInstanceIds 返回**候选**清单（在线成员），重配置
@@ -509,6 +520,12 @@ export function registerAgentHandlers(): void {
     }
     // 刷新成员列表（成员卡 / 选择类界面显示的生效模型跟着变）
     broadcastRuntimeChanged();
+    // 让激活会话重拉成员（验收缺陷 D3，2026-12-17）：会话头部的模型芯片与会话成员面板读的是
+    // 会话成员清单（sessionModel / configuredModel），agent:runtimeChanged 只重拉工作空间成员——
+    // 此前在成员编辑弹窗改了模型之后，仍处于激活态的会话里芯片停在旧值，切一次会话才变。
+    // 渲染层既有的 session:listChanged 处理器会重拉会话列表与激活会话的成员（与删供应商清临时行
+    // 同一个先例）。写在写库之后、与之同一个同步段——重拉读到的就是新值
+    broadcastSessionListChanged();
     return getMemberByInstanceId(normalized.instanceId)!;
   });
 

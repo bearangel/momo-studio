@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { executeResourceOp, RESOURCE_OP_NAMES, confirmTierForOp, buildConfirmPayload, validateCapabilityRefs, type OpContext, type ResourceOpDeps } from './resource-ops';
 import { requestAgentOpConfirm } from './agent-op-confirm';
-import { broadcastRuntimeChanged } from '../im/session-service';
+import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../im/session-service';
 import { broadcastResourceChanged } from '../resource/changed-emit';
 
 const RESOURCE_OP_TIMEOUT_MS = 30_000;
@@ -191,11 +191,16 @@ export async function handleResourceOpMessage(
 }
 
 /** op 成功后的刷新广播：只读 op（list / listModels / describeAgent）不广播；
- *  写 op 恒发 resource:changed，member 类叠加 agent:runtimeChanged */
+ *  写 op 恒发 resource:changed，member 类叠加 agent:runtimeChanged；
+ *  updateProfile 另叠加 session:listChanged——成员档案变了（update_profile 的 model 落成员配置，
+ *  名称等定义级字段也会改会话成员清单上的显示名），激活会话里会话头部的模型芯片与成员面板读的
+ *  就是这份清单，让界面重拉（验收缺陷 D3 同机制，2026-12-17；与 agent:setMemberModel /
+ *  agent:updateDefinition / 删供应商清临时行是同一条通道，渲染层既有的处理器） */
 export function notifyResourceOpSucceeded(op: string): void {
   if (READ_ONLY_OPS.has(op)) return;
   broadcastResourceChanged();
   if (memberAffecting(op)) {
     broadcastRuntimeChanged();
   }
+  if (op === 'updateProfile') broadcastSessionListChanged();
 }
