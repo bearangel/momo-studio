@@ -6,6 +6,7 @@
 //   工具配对     callId 配对回填 / 无 callId 栈序配对 / result 截断 truncated /
 //                argsExcerpt 截 200
 //   steer 帧     steer 事件 → kind='steer' role='user' content=body
+//   远端面板去重  里程碑文本帧与 steer 帧同文 → 丢弃 steer 帧（设计 2026-12-16 R7）
 //   健壮性       payload 非对象行跳过不断流 / 未知事件类型丢弃
 //   tail 伴生    aggregateTail 输出 openStarts（未终态帧 → 帧首 rowid）
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -203,6 +204,41 @@ describe('steer 帧', () => {
   it('steer 事件带 context 不外泄（只投影 body）', () => {
     const rows = [row({ eventType: 'steer', payload: { body: 'b', context: { files: ['秘密'] } } })];
     expect(aggregateFrames(rows)[0]?.content).toBe('b');
+  });
+});
+
+describe('远端面板去重（R7）', () => {
+  // hub 委派任务里发起方发「补充指令」：执行方先落一条里程碑行（system 行、
+  // body 承载正文），再把同一正文注入在途回合（steer 事件挂在在途 agent 消息
+  // 上）。里程碑行的夹具形态同「健壮性」的 system 里程碑行用例（body 承载事件）。
+  const NOTICE = '【发起方指令】先补测试';
+  const noticeRow = (): FrameEventRow =>
+    row({ eventType: 'message', messageId: 'mNotice', sender: 'system', payload: { body: NOTICE } });
+
+  it('里程碑行与 steer 帧同文 → 丢弃 steer 帧，只留里程碑文本帧', () => {
+    const rows = [noticeRow(), row({ eventType: 'steer', payload: { body: NOTICE } })];
+    expect(aggregateFrames(rows)).toEqual([
+      { frameId: 'mNotice', seq: rows[0]!.seq, at: rows[0]!.at, role: 'assistant', kind: 'text', content: NOTICE },
+    ]);
+  });
+
+  it('对照组：里程碑行与 steer 帧不同文 → 两帧都保留', () => {
+    const rows = [noticeRow(), row({ eventType: 'steer', payload: { body: '另一条指令' } })];
+    expect(aggregateFrames(rows)).toEqual([
+      { frameId: 'mNotice', seq: rows[0]!.seq, at: rows[0]!.at, role: 'assistant', kind: 'text', content: NOTICE },
+      {
+        frameId: `m1:steer:${rows[1]!.seq}`, seq: rows[1]!.seq, at: rows[1]!.at,
+        role: 'user', kind: 'steer', content: '另一条指令',
+      },
+    ]);
+  });
+
+  it('steer 行先于里程碑行同样去重（rows 顺序不保证——判定在成帧后）；aggregateTail 出口同享', () => {
+    const rows = [row({ eventType: 'steer', payload: { body: NOTICE } }), noticeRow()];
+    expect(aggregateTail(rows).frames).toEqual([
+      { frameId: 'mNotice', seq: rows[1]!.seq, at: rows[1]!.at, role: 'assistant', kind: 'text', content: NOTICE },
+    ]);
+    expect(aggregateFrames(rows).filter((f) => f.kind === 'steer')).toHaveLength(0);
   });
 });
 

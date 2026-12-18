@@ -106,6 +106,9 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
   const unpairedStack: string[] = [];
   /** steer 帧（独立于消息帧：frameId = messageId:steer:rowid） */
   const steers: ViewFrame[] = [];
+  /** 里程碑正文（system 行 body 承载的直落行，过 clamp——与帧正文同界）：
+   *  同文的 steer 帧在并入 frames 时丢弃（设计 2026-12-16 R7） */
+  const milestoneBodies = new Set<string>();
   /** 同消息活动段号（工具边界递增——正文分段聚合） */
   const curSeg = new Map<string, number>();
   /** final 全文（消息级单一真相源：分段一致性校验用） */
@@ -196,6 +199,7 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
         // body 承载的直落行：owner=任务书原文（user 帧）；system=里程碑行
         // （【发起方指令】/【打回理由】等——legacy 投影可见，wire2 对齐不丢行）
         if (typeof p?.body === 'string' && (r.sender === 'owner' || r.sender === 'system')) {
+          if (r.sender === 'system') milestoneBodies.add(clamp(p.body));
           const agg = texts.get(r.messageId) ?? {
             frameId: r.messageId, messageId: r.messageId, seg: 0, firstRowid: r.seq, lastRowid: r.seq, at: r.at,
             owner: r.sender === 'owner', deltas: [], finalized: null, terminal: true,
@@ -267,7 +271,13 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
   }
   // steer 帧单行自终态：不入 openStarts（终审 C2——入列会永久锚定 tick 重读窗口，
   // 窗口一旦超 TAIL_BATCH_MAX 即冻结实时流）
+  // 远端面板去重（设计 2026-12-16 R7）：hub 委派任务里发起方的「补充指令」在
+  // 执行方先落一条里程碑行、再把同一正文注入在途回合——里程碑文本帧与 steer 帧
+  // 同文时丢弃 steer 帧。按成帧后的正文比较（两边都过 clamp）、完全相等才丢；
+  // 判定放在并入 frames 的这一步——里程碑行可能排在 steer 行之后，rows 的顺序
+  // 不保证，收集阶段判不到后到的里程碑行。
   for (const f of steers) {
+    if (f.content !== undefined && milestoneBodies.has(f.content)) continue;
     frames.push(f);
   }
   frames.sort((a, b) => a.seq - b.seq);
