@@ -443,7 +443,10 @@ export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<bool
  *  ——成员配置与定义此刻都没有模型的池必抛「未配置」，此前之后**所有**池内重配置都到不了它
  *  （技能、MCP、钩子、成员能力，不只是模型；要等池回收后下一次按需拉起才读到新配置）。走到这里的
  *  有两种池：靠会话临时模型拉起的（成员配置与定义一直没有模型），和建模时成员 / 定义**曾有**模型、
- *  之后被清掉的（定义的模型写空、marketplace 重装置 null——定点复审 Minor ②）。
+ *  之后三层里都没有模型了的（定点复审 Minor ②）。后一种的入口按界面上走不走得到排：成员配置恢复
+ *  跟随而定义也没有模型（成员编辑弹窗的「恢复跟随定义」）；marketplace 重装把定义模型置 null（同 id
+ *  的 saveAgentDefinition upsert）；清空定义的模型不是界面路径（智能体配置弹窗要求供应商与模型名
+ *  非空、updateAgentDefinition 的入参类型不收 null）。
  *  常规重算抛 ModelNotConfiguredError、且该作用域已有带供应商的配置可钉时，以现有底座的模型为
  *  「钉住的模型」再算一次：其余配置按当前状态重算，模型沿用底座的。底座只是兜底——轮级显带模型
  *  或失败关闭的保证在回合起点（AgentRunner.resolveTurnModelOverride），两种池都一样安全；唯一
