@@ -6,6 +6,23 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 用户插话回应义务（插话必得回应）
+
+依据 spec `docs/specs/2026-12-16-user-interjection-response-design.md`（规则 R1–R8、不变量 INV-R1–R8；附录 A 为 Builder Check 裁定、附录 B 为实施期修订 B1–B10 与测试落地事实）与计划 `docs/plans/2026-12-16-user-interjection-response.md`（10 个任务；执行期修订见文末）。分支 `fix/user-interjection-response`（基线 `main@f2a49d1c`，代码提交 `5d5283ca` … `19f32f48`）；消费面矩阵 `.omo/feature-matrices/2026-12-16-user-interjection-response.md`（gitignored，W1–W4 已回填，W5 已回填全量门禁与一次性核对、隔离实例验收待 Task 10）；执行台账 `.superpowers/sdd/2026-12-16-user-interjection-response/progress.md`。**本批未动版本号（修复类，三处 `package.json` 仍为 `2.1.0-alpha.98`）。** 背景（2026-12-15 / 16 生产实录，Windows alpha.98）：agent 回合进行中用户插话，agent 照原样继续干活、正文 0 条——两例都在下一个工具边界被读入（思考里逐字引用了原话），缺的是「读到了」之后的回应；排查顺带发现插话 drain 的 `steer` 事件自 9 月起从未落库，插话因此从后续回合的模型上下文里消失。
+
+### 改动
+
+- **协议字段 `respond`（R1）**（`agent-runner.ts` / `stream-chunk.ts` / `runtime-entry.ts` / `runtime-config.ts` / `stream-relay.ts` / `turn-reconstructor.ts`）：「这条 steer 是用户插话」由发送方显式声明，沿 `SteerOptions` → IPC → 子进程 `pendingSteers` → drain 的 `steer` chunk → `message_events` 的 payload → 续跑重放项 `SteerReplayItem` 一线透传；只在为 `true` 时携带，不带时载荷零变化。子进程不从 `injectKind` 推断。
+- **回应轮（R2 / R3）**（`runtime-entry.ts` `runChatLoop`、`prompt-hints.ts` `buildSteerRespondHint`）：drain 读到带 `respond` 的插话 → 先强制换行（回应落在用户消息下方的新段）→ 其后第一次模型请求不带工具、system 追加回应指令 → 返回即压回正文、丢弃本轮 tool_calls、不重试；分支排在回合结束判定与收尾校验（F1 / 任务对账）之前，回应轮不扣工具预算。**实施期修订（附录 B1）**：回应之后再压一条合成 user 续作提示（`[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。`），请求不以 assistant 收尾；前缀登记进合成条前缀表，不成为压缩锚点。
+- **回合末不收工（R4）**：既有「未读回执不收工」的判定扩为「回执或带 `respond` 的插话」——取代 09-08 §5.4「流末未消费的补充不重派发」对用户插话的那一半；裁决、周期超时聚合、裸 steer / 系统提示不触发。
+- **`steer` 事件落库（R5 / INV-R6）**（`runtime-spawner.ts` / `stream-relay.ts`）：转发白名单补 `'steer'`（此前漏项——子进程发的事件在主进程被静默丢弃，生产库 `steer` 事件 0 条）；`stream-relay` 的 steer 分支只落带 `respond`（用户插话）与带 `receipt`（回执注入）的两类，子进程照发其余 chunk、到了主进程不落事件。回执注入事件自此恢复落库，11-26 设计的「每条回执在后续回合上下文里恰好一次」的去重键这才真正生效。
+- **调用点接线与日志（R1 / R6）**（`router-service.ts` / `task/ipc.handlers.ts`）：三个用户输入调用点带回应义务——`dispatchClaimingLane` a 步（非叫起回合；`turnKind === 'wake'` 维持三参）、`fireCycleUserInject`、`steerTaskRouted` 本机分支；普通插话注入成功记 info `用户消息已注入当前回合`（`sessionId` / `streamSessionId`）。
+- **会话重建窗内用户行去重改证据式（R8）**（`turn-reconstructor.ts` `rebuildSessionContext`）：`sender='owner'` 的行只有在「时间窗包含它的流族里确有 steer 事件正文包含它的正文」时才跳过（包含匹配、空正文按相等、只认窗内的族、回执注入事件不计证据）——没被读到的插话自此留在后续回合的模型上下文里（此前只认时间窗：窗内即跳过，又没有事件替它渲染）。随带三条细则：当前轮输入的剔除分普通 / 续跑两种形态（事件的落库时刻是批量落盘时刻，当前轮输入行同样落在上一族窗内，分不出它与没被读到的插话）；平行时间戳对 owner 单位单调钳制（防压缩游标落进族窗内、已摘要族复活）；续跑重放带 `respond` 的插话时首轮即回应轮。
+- **远端面板去重（R7）**（`hub/view-frames.ts`）：同一聚合内 steer 帧与里程碑文本帧同文 → 丢弃 steer 帧。**实施期订正（附录 B3）**：防御性规则——执行方的里程碑行没有事件行、进不了帧聚合，真实链路不触发。
+- **不变项**：投递时机、8 秒合批窗口、人工答复的排队 + 空闲叫起、回执 / 裁决 / 周期超时聚合 / 系统提示的 steer 形状、system 行的窗内去重（AL-R23）、收尾模式与自动压缩逻辑均不变；renderer 零改动。已知限制（设计稿有全表）：不带工具的回应可能未经核实；每次插话多一轮模型调用；回合最后一瞬的窄窗口仍在；压缩切点落在救回行之前时救回行压缩后丢失（根治要改压缩尾选，另立项）；由叫起 / 任务启动触发的回合里时序最后的未读插话被剔；「包含」匹配对短正文误判；发起方面板上本地镜像里程碑与远端 steer 帧可能并存（待双实例目视）。
+- **文档同步**：五份上游 spec 就地加注（09-08 §5.4 / 11-26 §6.8 与 §6.9 / 09-10 重建矩阵与 §5.4 / 09-14 §4.1、§4.2、§4.5-3 / 11-17 §4.2）；设计稿状态改「已实施（待合入）」并新增附录 B；计划就地订正 5 处并加「执行期修订」。
+- **门禁与悬置**：typecheck / lint 双绿，22 个动过的测试文件手工 eslint 零告警；electron 783 文件 / 9067 用例〔780 文件 / 9048 用例通过，3 文件 / 19 用例为平台条件跳过〕、renderer 310 文件 / 5069 用例全绿；生产库副本一次性核对——T-126 那句插话在重建上下文里 1 次（改前 0 次），T-046 两条同文的「任务补充」合计 2 次（改前 1 次）。**隔离实例回归验收（Task 10）与生产网关那个模型在新机制下的实际回应质量待负责人执行；代码注释类的小项留整分支评审后的修复波。**
+
 ## [未发布] — 任务看板 UI 优化（新建 / 编辑任务弹窗双栏 + 任务详情抽屉拖宽切双栏）
 
 依据 spec `docs/specs/2026-12-15-task-board-ui-design.md`（附录 A 为负责人裁定、附录 B 为 Builder Check 评审裁定 R1–R6、附录 C 为实施期修订 C1–C23）与计划 `docs/plans/2026-12-15-task-board-ui.md`（8 个任务；执行期修订见文末）。分支 `feat/task-board-ui`（基线 `main@b55df70f`，合并提交 `7b61b043`）；消费面矩阵 `.omo/feature-matrices/2026-12-15-task-board-ui.md`（gitignored，W1–W5 已回填）；真机验收报告 `.omo/qa-reports/2026-12-15-task-board-ui/report.md`（gitignored；隔离实例 34 个测试点 pass 30 / fail 1〔spec §6 图标表述，已改准〕/ n-a 3，P0–P2 为零）；执行台账 `.superpowers/sdd/2026-12-15-task-board-ui/progress.md`。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.98`）。** 背景：负责人反馈新建任务表单一列字段过多、经常超出一屏且描述框只有 80px；任务详情是 380px 窄抽屉，长描述没法正常看、布局杂乱。

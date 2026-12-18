@@ -86,7 +86,7 @@ interface RebuiltTurn {
 | 回合内累积 text_delta | `assistant` 消息 | 半截文本收尾为完整消息（协议合法） |
 | tool_call + tool_result 成对 | `assistant(toolCalls)` + `tool` 消息对 | verbatim 保真（截断口径与 LLM 实际所见一致，无损） |
 | **孤儿 tool_call**（含 dispatch） | 补 `tool` 消息：`[执行中断：进程重启，该工具未完成或结果未知。请自行判断是否重试]` | 断点核心技巧——LLM 看到事实自行决策 |
-| steer 已 drain | 随消息重建 | 需实现首步验证 steer 是否已落库；无则补落（小改） |
+| steer 已 drain | 随消息重建 | 需实现首步验证 steer 是否已落库；无则补落（小改）。**〔2026-12-16 核实，见 §9 第 1 条加注〕** 此前从未在生产链落库，自用户插话回应义务设计起只落用户插话与回执两类 |
 | steer 未 drain | 进 `steers[]` 随载荷重放 | |
 | thinking / message_roll | 跳过 | 不进 LLM 上下文 |
 | **未知事件类型** | 跳过 | 前向兼容（schema 演进时旧中断任务安全退化） |
@@ -96,7 +96,7 @@ interface RebuiltTurn {
 ### 5.4 恢复链
 
 - `runChatLoop` 新增可选参数 `resumeTurn?: RebuiltTurn`（最小侵入，不动既有 11 个调用点语义）：messages = system（照常组装：staticSystem + mandate 重建——userBody 取重建段首条 user 消息）+ convCtx（照常拉，coveredUntil 游标零改动生效）+ 重建段；**不重发 currentBody**（已在重建段内）
-- 预算：`budgetRemaining = max − toolCallsUsed`（`-1` 无限语义保留）；steers 重放进 pendingSteers + mandate.steers
+- 预算：`budgetRemaining = max − toolCallsUsed`（`-1` 无限语义保留）；steers 重放进 pendingSteers + mandate.steers（2026-12-16 起：重放项带 `respond` 时——断点前未读完的用户插话——续跑后的第一个模型请求是回应轮〔不带工具〕，回应完再恢复工具；见 `docs/specs/2026-12-16-user-interjection-response-design.md` 的「已接受的取舍与已知限制」）
 - 并发：经既有 executor 派发路径，maxConcurrentTasks 天然生效
 - scheduler 边界回归锁：boot 后 scheduler 仍只提升 pending→assigned，不抢 in_progress（防未来改动与恢复链竞争）
 
@@ -140,6 +140,7 @@ interface RebuiltTurn {
 ## 9. 风险与开放问题
 
 1. **steer 事件落库现状待验证**（实现首步）：若 steer 注入未产生事件，需补落（改 runChatLoop steer drain 处追加事件写入——小改，注意只补「中断恢复可见性」所需，不扩 scope）
+   **[订正 2026-12-16]** 「待验证」已有结论，且比预想的严重：steer 事件**自 9 月起从未在生产链落库**——子进程 drain 完确实发了 `steer` chunk，但主进程转发 chunk 的白名单（`runtime-spawner.ts`）漏了 `'steer'`，事件在主进程被静默丢弃（生产库 `message_events` 里 `steer` 事件 0 条）；单测没发现是因为夹具手插事件。自 `docs/specs/2026-12-16-user-interjection-response-design.md`（R5）起白名单补上，且**只落两类**——带 `respond` 的用户插话与带 `receipt` 的回执注入。对本设计的影响：上表「steer 已 drain → 随消息重建」自此才对用户插话与回执成立；其余 steer（排队提示、重复派发拒绝提示、周期超时聚合、裁决材料）照旧不落——被读到只在该回合内生效、不进后续上下文，崩溃后也不重放（与此前一致）。没被读到的用户插话没有事件，靠会话重建的证据式去重留在后续上下文里（见 09-14 设计 §4.2 加注）。
 2. runChatLoop 可选参数对 11 个调用点的影响面——typecheck 兜底 + 既有 runtime 测试零改动为验收线
 3. 中断恰逢压缩请求 in-flight：coveredUntil upsert 可能未发生——重建按当前游标走，最坏是下轮多拉已摘要消息（被合成摘要条过滤），语义安全
 4. 子进程事件读取：rebuildTurn 在主进程执行（resume.ts），读 DB 无跨进程问题；恢复载荷经既有 task-config IPC 通道传递

@@ -96,6 +96,8 @@ interface ViewFrame {
 | `steer` 事件（payload.body） | **steer 帧**（role=user，kind 即去重标记；leader 按 kind+content 消解，§8.4） |
 | 其余（todo_update / dispatch / segment_boundary / status_change…） | 丢弃（notice 类暂不设——最小面起步，需要再议） |
 
+**[修订 2026-12-16]** `steer` 帧并入 frames 之前多一步去重（`hub/view-frames.ts` 的 `aggregate`）：同一聚合内 steer 帧的正文与里程碑文本帧（`sender='system'`、body 承载的直落行）完全相同（两边都过 `clamp`）→ 丢弃 steer 帧，只留里程碑文本帧；正文不同 → 两帧都保留；判定放在成帧之后（里程碑行可能排在 steer 行之后，rows 顺序不保证）。依据 `docs/specs/2026-12-16-user-interjection-response-design.md` 的 R7。**实施期订正（2026-12-18）**：这是**防御性规则**——执行方的里程碑行只 `insertMessage`、没有 `message_events` 行，进不了 `aggregate`（§7.3 的 E2E 实录早已写明），真实链路上不触发；规则零成本、有用例锁，保留。§12 D1 第 2 条「本地镜像里程碑与远端帧纯穿插零去重」说的是 renderer 一侧的合并，不受影响。
+
 ### 4.3 查询与分页
 
 `sessionEvents` JOIN messages 的既有查询不变；帧化在投影层完成（按 message_id 分组 + 组内事件归并）。`view.messages` 分页语义从「事件页」变为「帧页」（fromSeq 对帧末 seq，hasMore 判定同款）。

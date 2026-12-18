@@ -1,8 +1,8 @@
 # 用户插话回应义务（监督控制）设计
 
 - 日期：2026-12-16
-- 状态：已批准（负责人 2026-12-16），待实施；计划 `docs/plans/2026-12-16-user-interjection-response.md`
-- 上游：`docs/specs/2026-09-08-session-lane-steer-design.md` §5.4「steer 未消费边界」（**被本设计取代**，实施时就地加注）；`docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` §6.8 INV-6「回执未读不收工」（本设计是它在用户插话上的同构扩展，就地加注）；`docs/specs/2026-09-10-task-resume-design.md`（steer 事件落库自 9 月起从未在生产链生效，见 R5，实施时加注）；`docs/specs/2026-09-14-session-continuity-design.md` §4.2「steer 行去重」（被 R8 改为证据式，实施时加注）
+- 状态：**已实施（分支 `fix/user-interjection-response`，待合入）**——设计 2026-12-16 批准（负责人 2026-12-16）；Task 1–8 已完成并通过评审（代码提交 `5d5283ca` … `19f32f48`），实施期对设计的修订、订正与落地事实见**附录 B**，实施期新知的限制已并入「已接受的取舍与已知限制」；隔离实例回归验收（Task 10）待执行。计划 `docs/plans/2026-12-16-user-interjection-response.md`（执行期修订见其文末）
+- 上游：`docs/specs/2026-09-08-session-lane-steer-design.md` §5.4「steer 未消费边界」（**被本设计 R4 取代**——只对不带回应义务的裸 steer 维持原裁定；已就地加注，2026-12-18）；`docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` §6.8 INV-6「回执未读不收工」（本设计是它在用户插话上的同构扩展，已就地加注，2026-12-18）；`docs/specs/2026-09-10-task-resume-design.md`（steer 事件落库自 9 月起从未在生产链生效，见 R5，已就地加注，2026-12-18）；`docs/specs/2026-09-14-session-continuity-design.md` §4.2「steer 行去重」（被 R8 改为证据式，已就地加注，2026-12-18）；`docs/specs/2026-11-17-remote-session-view-redesign-design.md` §4.2 聚合规则（R7 的同文去重，已就地加注，2026-12-18）
 - 分支预命名：`fix/user-interjection-response`（fix 口径：不动版本号）
 
 ## 问题（生产实录 2026-12-15 / 16，Windows alpha.98）
@@ -66,12 +66,13 @@
 - 回应轮不执行任何工具：模型若仍返回 tool_calls，丢弃调用（assistant 消息只保留正文），不重试。
 - 回应文本为空：同样清标记继续，不循环强制（该插话仍在上下文里，回合末的总结会看到）。
 - 回应轮不扣工具预算（没有工具调用）。中止 / 出错 / 预算耗尽 / 循环检测路径不经回应轮，行为不变。
+- **〔2026-12-17 实施期修订，见附录 B1〕** 回应轮分支在压回 assistant 回应之后再压一条合成 user 提示（续作提示，文案见下「回应轮指令」一节末），使下一次请求以 user 消息收尾、不以 assistant 收尾。
 
 **R3 强制换行**。drain 里有 `respond` 项时先发 `message_roll`（不看 `hasNewTextSinceLastRoll`）。用户消息行落库在前、换行段创建在后，回应因此显示在用户消息下方；不换行则回应并进上方旧段，读起来像「没头没尾冒出一句」。`stream-relay` 的 `message_roll` 处理与时间线渲染零改动（12-13 生产实录：换行段的文字正常显示）。
 
 **R4 回合末不收工**。既有分支「`pendingSteers` 里有回执项 → 压回终文、`continue`」（INV-6）的判定扩为「有回执项 **或** 有 `respond` 项」。裁决 / 周期超时聚合 / 系统提示的未读项**不**触发（它们的消费本就依赖下一轮带工具，维持现状）。这取代 09-08 §5.4「最后一轮自然结束后未消费的补充不重派发」与 11-26「用户中途补充不触发」两处裁定——覆盖「回合正写最后一段时到达的插话」。
 
-**R5 steer 事件落库——只落该进历史的两类**。`runtime-spawner.ts:601` 白名单加 `'steer'`；同时 `stream-relay` 的 `steer` 分支**只在 chunk 带 `respond` 或带 `receipt` 时落库**（其余 chunk 照常到达主进程但不落事件——子进程侧线协议零变化，既有 drain 用例不动）。随带把 `respond` 写进事件：`stream-chunk.ts` 的 `steer` chunk 加 `respond?: true`，`stream-relay` 落 `payload.respond`，`turn-reconstructor` 重放进 `steers[]` 时透传（`runtime-config.ts` 的 `SteerReplayItem` 加 `respond?: true`）。
+**R5 steer 事件落库——只落该进历史的两类**。`runtime-spawner.ts:601` 白名单加 `'steer'`；同时 `stream-relay` 的 `steer` 分支**只在 chunk 带 `respond` 或带 `receipt` 时落库**（其余 chunk 照常到达主进程但不落事件——子进程侧线协议零变化，既有 drain 用例不动）。随带把 `respond` 写进事件：`stream-chunk.ts` 的 `steer` chunk 加 `respond?: true`，`stream-relay` 落 `payload.respond`，`turn-reconstructor` 重放进 `steers[]` 时透传（`runtime-config.ts` 的 `SteerReplayItem` 加 `respond?: true`）。（落地位置，见附录 B2：落库闸在主进程一侧的 `stream-relay.ts` `routeChunkToBuffer` steer 分支首行；子进程的 drain 对所有 drain 项照发 `steer` chunk，裸 steer 也照发，只是到了主进程不落事件。）
 
 为什么不全部落库：白名单一开，所有 steer chunk 都会落库，而会话重建（`rebuildSessionContext`）会把其后有输出的事件一律渲染成用户轮、非回执的都贴 `[用户中途补充]` 标签——排队提示、重复派发拒绝提示、周期超时的「请聚合收尾」指令、子 agent 的裁决材料就会在之后约 20 个回合单位的上下文里反复出现。这些是系统的耳语，不是用户说的话，三个月来从未进过后续上下文，不该从本分支起进去。
 
@@ -79,7 +80,7 @@
 
 **R6 可观测性**。普通插话注入成功时主进程记一行 info（`用户消息已注入当前回合`，带 `sessionId` / `streamSessionId`）——现在这条路径零日志，排查只能靠读思考内容。周期注入（`周期用户输入已注入挂起回合`）与补充指令（`本机补充指令已注入执行回合`）已有日志，不动。
 
-**R7 远端面板不重复显示**。hub 委派任务里，发起方发「补充指令」时执行方先落一条里程碑行（`remote-intervene-bridge.ts` `injectExecutionSessionNotice`），再经调用点 2 注入在途回合。里程碑行与这条注入正文相同，R5 生效后发起方的远端会话面板会同时出现「里程碑文本帧」和「steer 帧」，同一条指令显示两遍。处理在主进程投影 `hub/view-frames.ts`：同一聚合内，steer 帧正文与里程碑文本帧正文完全相同 → 丢弃 steer 帧。renderer 与面板外观零变化。
+**R7 远端面板不重复显示**。hub 委派任务里，发起方发「补充指令」时执行方先落一条里程碑行（`remote-intervene-bridge.ts` `injectExecutionSessionNotice`），再经调用点 2 注入在途回合。里程碑行与这条注入正文相同，R5 生效后发起方的远端会话面板会同时出现「里程碑文本帧」和「steer 帧」，同一条指令显示两遍。处理在主进程投影 `hub/view-frames.ts`：同一聚合内，steer 帧正文与里程碑文本帧正文完全相同 → 丢弃 steer 帧。renderer 与面板外观零变化。**〔2026-12-18 实施期订正，见附录 B3〕** 上文「R5 生效后会同时出现两遍」的前提在真实链路上不成立——执行方的里程碑行没有事件行、进不了帧聚合，R7 不触发；保留为防御性规则。
 
 **R8 窗内用户行去重改证据式**（负责人裁定 2026-12-16：拉进本分支）。`rebuildSessionContext` 现行规则是「owner 行落在某流族时间窗内就跳过」，不看族内有没有替它渲染的 steer 事件。改为：**`sender='owner'` 的行，只有在某个「时间窗包含它」的流族里确有 steer 事件正文包含它的正文时才跳过，否则照常渲染。**
 
@@ -88,13 +89,14 @@
 - 这正是 09-14 会话连续性设计 §4.5 第 3 条写明的口径（「未 drain steer（无事件）由 owner 行渲染」），实现从来没有做到——只认时间窗。R8 是让实现回到原设计。
 - 流族需要多带一份「族内 steer 事件正文清单」供判定（`rebuildStreamMessages` 的返回值加一个字段，随 `SessionUnit` 的 family 单位透传； drained 与未 drain 的事件都算——两者的 `undrainedSteersAsUser` 语义下都会渲染）。
 - 存量效果：此前被丢掉的历史插话（没有事件）回到各会话最近 20 个回合单位的上下文里；像 T-126「同一句发了两遍」会在上下文里出现两份——如实呈现，不合并。
+- **〔2026-12-17 / 18 实施期细则，见附录 B4–B6〕** ① 回执注入事件的正文不计证据；② 「剔除当前轮输入」分普通 / 续跑两种形态（事件批量落盘使当前轮输入行也会落在上一族窗内，靠位置或标记都区分不了没被读到的插话与当前轮输入）；③ 平行时间戳对 owner 单位单调钳制。实施期新知的限制并入「已接受的取舍与已知限制」。
 
 ### 调用点矩阵（steer 的全部生产调用点）
 
 | # | 调用点 | 性质 | 带 `respond` |
 |---|---|---|---|
 | 1 | `cycle-lifecycle.ts:394` 周期超时聚合注入 | 系统收尾指令（`'user_note'` + `cycleEnded`） | 否 |
-| 2 | `router-service.ts:916` `dispatchClaimingLane` a 步 | 经 `routeUserChat` 到达的全部输入：用户手输消息、启动期补派发、人工答复叫起、hub 远端介入（【发起方指令】含 L1 超时保守指令 / 【发起方打回】 / 【发起方要求继续】）、内部事件桥 `m.room.message`、周期注入回落、收尾提醒与超时收尾的叫起 | `input.turnKind !== 'wake'` 时是（前六类都是人的指令或答复，先确认再动手）；叫起回合否 |
+| 2 | `router-service.ts:916` `dispatchClaimingLane` a 步 | 经 `routeUserChat` 到达的全部输入：用户手输消息、启动期补派发、人工答复叫起、hub 远端介入（【发起方指令】含 L1 超时保守指令 / 【发起方打回】 / 【发起方要求继续】）、周期注入回落、收尾提醒与超时收尾的叫起（**2026-12-17 实施期订正，见附录 B7**：初稿还列了「内部事件桥 `m.room.message`」——该分支在生产不可达，已从本行去掉） | `input.turnKind !== 'wake'` 时是（前五类都是人的指令或答复，先确认再动手）；叫起回合否 |
 | 3 | `router-service.ts:1092` `injectReceipt` | 回执 | 否 |
 | 4 | `router-service.ts:1363` `fireCycleUserInject` | 周期进行中的用户输入（8 秒合批） | 是 |
 | 5、6 | `router-service.ts:1690` / `1740` 重复派发拒绝提示 | 系统提示 | 否 |
@@ -108,6 +110,12 @@
 ### 回应轮指令（系统消息追加段）
 
 > 【用户插话】用户在你执行任务期间发来了消息（见对话中最近的 [用户中途补充]）。本轮不提供工具：请直接用正文回应——是问题就回答，是指令或补充就用一两句话确认你的理解和接下来的做法（不认同就说明理由）。不要总结整个任务，不要宣布任务完成；下一轮恢复工具后继续原任务。只依据已掌握的信息作答，不确定的地方直说，并说明你接下来会核实。
+
+**续作提示（2026-12-17 实施期修订，见附录 B1）**——回应轮返回后、紧跟 assistant 回应压入上下文的合成 user 消息，逐字：
+
+> [系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。
+
+回应为空时同样压（此时它是紧跟插话的下一条）。它的前缀 `[系统] 上述回应已发给用户` 登记进 `runtime-entry.ts` 的合成条前缀表 `COMPACTION_SYNTHETIC_USER_PREFIXES`——不成为压缩锚点。
 
 ### 形状小结
 
@@ -141,6 +149,21 @@
 - **续跑回合里的换行编号不跨重启（既有隐患，备案）**：`stream-relay` 的换行计数是主进程内存态，重启后从 `#roll1` 重新数；续跑回合若在断点前已有换行段，再换行会出现同号的两行。本设计让续跑首轮更常换行（重放插话带回应义务时），修法是计数现读库里最新一行，另立项。
 - **断点续跑首轮变成回应轮**：续跑时先回应断点前未读完的插话，再恢复工具——与首次读取同规则，属有意。
 
+**实施期新知（2026-12-17 / 18）**——以下是 Task 1–8 落地与评审中才看清的限制与取舍：多为窄窗口，或与改动前同形。本计划不处理，是否加固留整分支评审裁定。
+
+- **压缩切点落在救回行之前时，救回行压缩后丢失**。被证据式去重保留下来的窗内插话行——没被读到的插话，下称「救回行」——排在所属流族之后，落库时刻却早于族的末尾。自动压缩若恰好切在「救回行之前、族末之后」（大工具结果撑爆尾部保留预算时才会出现），救回行这一轮可见、却没进摘要，下一轮被压缩游标滤掉，插话在压缩后消失。已堵住的是另一半（切点在救回行之后 → 已摘要的族复活，靠平行时间戳单调钳制）；根治要改自动压缩的尾部选取（不让救回行与其族切开），超出本计划范围，列入后续项。
+- **由叫起、任务启动这类非用户行触发的回合里，时序最后的一条未读插话被剔掉**。会话重建默认剔除「时序最后的 owner 单位」，因为它通常就是当前轮输入——请求里已另带一份，不剔则当前指令出现两遍。事件的落库时刻是批量落盘的时刻，回合进行中插入的用户行必然早于其后的落盘，当前轮输入行同样落在上一个流族的窗口内，和没被读到的插话形状完全一样，靠位置或标记都区分不了。所以普通形态只能照旧剔时序最后的那条：若上一条恰好是没被读到的插话，而新回合是由叫起、任务启动这类非用户行触发的（没有新的用户输入行垫在它后面），这条插话在该回合的上下文里被剔掉（改动前同样如此；之后的用户触发回合里仍可见）。断点续跑是例外——续跑形态按被续跑的流族定位、只剔它自己的输入行，救回的插话不受影响。
+- **周期注入回落多条合并时，更早的各条与合并后的当前指令内容重叠**。周期会话里连发几条插话、8 秒合批到期时回合已结束，就用合并后的正文回落派发新回合：合并指令作为新回合的输入行被剔（当前轮输入），更早的各条原行在族窗内没有对应事件（没被读到）、作为历史渲染——上下文里既有拆开的几条原文、又有合并后的那一份（改动前这些原行全部丢弃）。
+- **「包含」匹配对很短的正文会误判**。去重证据用「事件正文包含行的正文」判定（为了让合批拼接的事件也认得出原文）。一句很短又没被读到的插话（如「继续」）恰好是同一流族里另一条 steer 事件正文的子串时，会被当成已渲染而跳过。规格内的取舍，实现无误。
+- **续跑请求里救回的插话位置偏早**。断点续跑时，救回行排在「原指令与被中断族的内容」（由续跑重建段携带）之前——内容在、份数对，只是比真实时序早。
+- **续跑形态在「被排除的流族单位晚锚」时可能剔掉一条未读插话**。续跑形态从被排除流族的单位往前找要剔的输入行；该族的基行已被压缩游标或 200 行拉取上限滤掉、族单位锚在幸存的 `#roll` 行上时，往前找到的第一条 owner 行可能是一条未读插话而被误剔。未加固（最小加固：候选行的时刻不得晚于该族基行）。
+- **回应轮那次请求若触发自动压缩且没有 user 消息可挂靠，回应完走收尾而不是恢复工具**。自动压缩逻辑不变（见「不变项」）；回应轮的请求形状特殊（上一条是 user 插话），裸 steer 今天同样如此。回合仍正常收尾。
+- **续作请求本身不带工具时，续作提示与收尾指令的措辞打架**。回应轮之后的续作请求若恰好因自动压缩进入收尾模式、或工具预算已耗尽，它本身不带工具——上下文里续作提示说「请继续完成原任务」，收尾指令说「总结后结束」。回合仍按 stop 正常闭合，只是两句话并存；是否给续作提示加例外，留整分支评审后的修复波裁定。
+- **进程在「回应正文已落库、下一次请求之前」崩溃时，续跑的重建段以裸 assistant 收尾**。断点重建会把流末已输出的半截文本收尾成一条 assistant 消息，这里就是那条回应，其后的请求以 assistant 收尾（续作提示正为避免这种形状而设，见附录 B1）。续跑路径上「中断在最后一段文字中途」本来就会产生同样形状，非本分支引入；窗口极窄。
+- **强制换行在空回合上的两处同形表现**（与回执注入的强制换行走同一条既有路径）：回合开头既无正文也无工具调用时，回应轮的强制换行会把首行定格成空正文；静默的叫起回合在回合末收到插话时，下一轮 drain 的强制换行把上一条空正文的行定格。界面上是否看得到一条空行，带进 Task 10 测试点 2 真机看。
+- **发起方面板上可能同时看到「本地镜像里程碑」与「远端 steer 帧」两条指向同一条指令的条目（待双实例目视）**。hub 委派任务里发起方发「补充指令」后，发起方的跟踪会话面板有本地镜像里程碑（文字 `已下发指令：X`）；落库链接通后，执行方回流的 steer 帧（正文 `X`）也进了同一个面板。两条文字不同，投影层的同文去重（R7）管不到。需接 hub 的双实例目视一次（Task 10 测试点 7），没有 hub 实例则判 blocked。
+- **流族基行被滤掉时，早于首个幸存族行的插话行落在窗口之外**（改动前即如此，不立项）。流族窗口的起点是族单位锚定的那一行的时刻；基行被压缩游标或行数上限滤掉、族单位锚在幸存的 `#roll` 行上时，早于这条行的插话行落在窗外——即使它已被读到（族内有它的事件），也照样渲染成一条独立的 user 行，与事件渲染的那份并存。
+
 ## 测试面
 
 - 回应轮矩阵（`runChatLoop`，沿 `runtime-entry-steer.test.ts` / `runtime-turn-context.test.ts` 的夹具形态）：
@@ -167,11 +190,11 @@
   5. 时间窗包含它的族没有事件、别的族有 → 渲染（只认窗内的族）；
   6. system 行规则不变（AL-R23 两条保持）；
   7. `excludeFamilySsi` 下同规则。
-- 端到端一次性核对（不进套件）：隔离实例、真实链新造一次插话 → `message_events` 出现 `steer` 行，下一回合的重建上下文里恰一次；对生产库副本跑 `rebuildSessionContext`，T-126 那句「目前系统是否已经启动一些服务？」从 0 次 → 1 次。
+- 端到端一次性核对（不进套件）：隔离实例、真实链新造一次插话 → `message_events` 出现 `steer` 行，下一回合的重建上下文里恰一次；对生产库副本跑 `rebuildSessionContext`，T-126 那句「目前系统是否已经启动一些服务？」从 0 次 → 1 次。**〔2026-12-18 已执行，见附录 B10 ⑤〕** 生产库副本上：T-126 那句出现 **1 次**；T-046 两条同文的「任务补充…」各出现 1 次、合计 **2 次**（改前合计 1 次）。隔离实例那一半待 Task 10。
 
-行为锁迁移（预期受影响，计划期逐条核对）：a 步 / 合批注入 / 补充指令三处的 `toHaveBeenCalledWith` 形状锁（`router-steer.test.ts`、`router-context.test.ts` 等——多出第 6 参 `{ respond: true }`）；`agent-runner.test.ts` I-8 载荷形状锁（加 `respond` 键的用例）。子进程侧既有 drain 用例不带 `respond`、照发 chunk，应保持绿（`runtime-entry-steer.test.ts`、`runtime-turn-context.test.ts` 483、`runtime-resume.test.ts` 461 / 496、`cycle-inject.test.ts` ① / ④）；带 `respond` 的续跑重放首轮变回应轮，另加用例。`session-context-reconstructor.test.ts` C1（437，「族窗内 steer 行仍去重」的夹具若无事件需补事件或改断言）与 `llm-history-repair.test.ts` 295（含 steer 行的重建）随 R8 核对。
+行为锁迁移（预期受影响，计划期逐条核对）：a 步 / 合批注入 / 补充指令三处的 `toHaveBeenCalledWith` 形状锁（`router-steer.test.ts`、`router-context.test.ts` 等——多出第 6 参 `{ respond: true }`）；`agent-runner.test.ts` I-8 载荷形状锁（加 `respond` 键的用例）。子进程侧既有 drain 用例不带 `respond`、照发 chunk，应保持绿（`runtime-entry-steer.test.ts`、`runtime-turn-context.test.ts` 483、`runtime-resume.test.ts` 461 / 496、`cycle-inject.test.ts` ① / ④）；带 `respond` 的续跑重放首轮变回应轮，另加用例。`session-context-reconstructor.test.ts` C1（437，「族窗内 steer 行仍去重」的夹具若无事件需补事件或改断言）与 `llm-history-repair.test.ts` 295（含 steer 行的重建）随 R8 核对。（实施期实际迁移范围比这里预估的大——经 `RouterService` 驱动真实循环的集成用例多出一个无工具的回应轮，另有 7 条经真实落库链发 steer chunk 的既有用例要加 `respond: true`；清单见附录 B10。）
 
-## Builder Check 裁定记录（2026-12-16）
+## 附录 A：Builder Check 裁定记录（2026-12-16）
 
 独立评审（实施者视角）核过设计引用的全部位置，提出三条：
 
@@ -184,6 +207,32 @@
 
 评审同时纠正了初稿两处不实：「生产库回放 0 → 1」对存量数据不成立（历史插话没有事件，改白名单不会让它们回来——现为 R8 的效果）；「没被读到只剩崩溃一种来路」不准确（实为三条，见已知限制）。
 
+## 附录 B：实施期修订（2026-12-17 / 18）
+
+执行中对本稿的修订、订正与落地事实，编号 B 起（区别于规则 R1–R8、不变量 INV-R1–R8 与附录 A 的评审裁定），每条写清「原稿怎么说 → 落地怎么样 → 依据」。事实依据：执行台账 `.superpowers/sdd/2026-12-16-user-interjection-response/progress.md`（gitignored）。正文被取代处已就地加注、原文未删；实施期新知的限制并入「已接受的取舍与已知限制」。门禁与一次性核对见 B10 ⑤。
+
+**规则与形状**
+
+- **B1（R2 的续作提示：回应之后的请求以 user 消息收尾）** 原稿 R2：回应轮返回 → 把回应压回上下文（`messages.push({ role: 'assistant', content })`）、`continue`——这样下一次请求以 assistant 消息收尾，是 `runChatLoop` 里首次出现的请求形状。落地（Task 2 评审修复环）：压回回应之后再压一条合成 user 提示（文案见「回应轮指令」一节末；回应为空时同样压，「空文本不 push assistant」不变）。依据：`llm-provider` 两种方言都不处理尾部 assistant；Anthropic 方言与 thinking 同开时尾部 assistant 是 prefill、供应商可能拒收；平台模型无关，显式续作提示对「答完就停」的模型更稳。配套：提示的前缀登记进合成条前缀表 `COMPACTION_SYNTHETIC_USER_PREFIXES`（单处定义、无镜像）——不成为压缩锚点。代价：多一条合成消息进入上下文；措辞打架的情形见已知限制。锁：`runtime-steer-respond.test.ts` 的主路、空回应、回应轮进行中再来一条三例断言续作提示的位置；`compact-auto.test.ts` 的「(h) 锚点跳过末尾合成条」。
+- **B2（R5：落库闸在主进程的 `stream-relay`，子进程照发）** 原稿 R5：「`stream-relay` 的 `steer` 分支只在 chunk 带 `respond` 或带 `receipt` 时落库（其余 chunk 照常到达主进程但不落事件）」。落地确认：闸是 `stream-relay.ts` `routeChunkToBuffer` 的 steer 分支首行（`chunk.respond !== true` 且 `chunk.receipt === undefined` 即返回）；`runtime-spawner.ts` 的转发白名单放行 `'steer'` 之后，所有 steer chunk 都到达主进程的 `onChunk`；子进程 `runtime-entry.ts` 的 drain 对所有 drain 项照发 chunk——裸 steer 也发，只是到了主进程不落事件。子进程侧线协议零变化、既有 drain 用例不动。连带：`turn-reconstructor.test.ts` 里经真实落库链发 steer chunk 的 7 条既有用例加 `respond: true`（落库闸落地后裸 steer 不再落库——行为锁迁移）。锁：`stream-relay.test.ts`「steer 落库选择性」三例、`runtime-spawner-steer-forward.test.ts` 的转发锁、fork 级 `runtime-steer-respond-fork.test.ts`。
+- **B3（R7 前提订正：防御性规则）** 原稿 R7：R5 生效后，hub 委派任务里发起方发「补充指令」时，发起方的远端会话面板会同时出现里程碑文本帧与 steer 帧。订正（Task 7 探针实证）：执行方的里程碑行（`remote-intervene-bridge.ts` `injectExecutionSessionNotice`）只 `insertMessage`、没有 `message_events` 行，进不了帧聚合 `hub/view-frames.ts` 的 `aggregate`——11-17 设计 §7.3 的 E2E 实录早已写明（「直接 insertMessage、无事件行——事件读取器的 view 协议不可见」）。所以 R7 在真实链路上不触发；保留为**防御性规则**（里程碑行将来带上事件行时生效；零成本、有用例锁）。落地形状：收集 `sender='system'` 且 body 为字符串的行正文（过 `clamp`）进集合，steer 帧并入 frames 时正文在集合里（完全相等）即丢弃；判定放在成帧之后（里程碑行可能排在 steer 行之后，rows 顺序不保证）。真实链路上另一处可能的重复（本地镜像里程碑与回流的 steer 帧文字不同）见已知限制，待 Task 10 测试点 7 目视。锁：`view-frames.test.ts`「远端面板去重（R7）」三例。
+- **B4（R8 细则一：回执注入事件的正文不计证据）** 原稿 R8：「族内 steer 事件正文清单」drained 与未 drain 的事件都算，没说回执注入事件算不算。落地：`steerBodies` 只收不带回执标记的 steer 事件（`rebuildStreamMessages`）。依据：回执注入事件渲染成 `[子 agent 已返回]` 等回执标签，替不了用户行；它的正文内嵌子 agent 的输出全文，一句很短的插话（如「继续」）恰是它的子串时会被误判成已渲染而跳过。只会让更多行被如实渲染。锁：`session-context-reconstructor.test.ts` 的 `R8-10`。
+- **B5（R8 细则二：「剔除当前轮输入」分普通 / 续跑两种形态）** 原稿没动 ③ 步（`excludeTrailingOwnerRow`：剔时序最后的 owner 单位）。实施中发现：续跑形态下时序最后的 owner 单位可能正是被证据式救回的窗内插话，剔掉它、原指令反而留下并与续跑重建段的首条 user 双拼。落地（Task 6 评审修复环，取代首版「救回行免剔」的修法）：③ 步按形态分两种——**普通形态**（未传 `excludeFamilySsi`）照基线剔 `rendered` 里时序最后的 owner 单位、不跳过任何行；**续跑形态**（`excludeFamilySsi` 有值）剔「被续跑回合自己的输入行」，即在单位序里紧邻被排除族之前的那个 `sender='owner'` 单位（与 `findTurnUserRow` 给续跑重建段选的是同一条行；只认 owner 行——族的基行之前可能紧邻着 `human_answer` 等系统行，剔它原指令就与重建段双拼、答复反而丢失）；`rendered` 里没有它、或被排除族之前没有这样的单位（原指令已被压缩游标滤掉）→ 什么都不剔。族之后被救回的插话行照常渲染。为什么不能靠标记区分：事件的 `created_at` 是批量落盘时刻，回合进行中插入的用户行时刻必然早于该族其后的落盘——「周期注入回落」「@ 其他成员并行派发」起的回合，其输入行就在上一族窗内，与没被读到的插话形状完全一样；首版「救回即免剔」把它也放过，当前指令双拼（相对基线的回归，评审 Important）。锁：`R8-6`、`R8-7`、`R8-11` 至 `R8-15`。
+- **B6（R8 细则三：平行时间戳单调钳制）** 原稿沿 09-14 设计 §4.2 第 8 步：owner 单位取行的 `created_at`。落地：取 `max(行的 created_at, 前一条已压入的时刻)`（首条取自身）。依据：救回行排在族之后、`created_at` 却小于族的 `endTs`，不钳制则时间戳序列回落（如 `[280, 240]`）；自动压缩的游标取 head 末条真实消息的已知时刻，切点落在救回行之后时游标落进族窗内，下一轮 `#roll` 行幸存 → 已摘要的整族经事件级重建复活、与摘要头双内容。与 I1「压缩游标粒度与族对齐、多排除不少排除」同一口径。代价：按钳制后的时刻落游标，族窗内更晚落库的其它行可能被一并排除（与 I1 的取舍同类）。只堵住「切点在救回行之后」这一半；「切点在救回行之前」见已知限制。生产库副本旁证：T-126 那句插话（行时刻 08:31:48）在重建结果的平行时间戳里是被中止回合的族末时刻 08:51:00。锁：`R8-8`、`R8-9`。
+- **B7（调用点矩阵第 2 行订正：内部事件桥不可达）** 原稿第 2 行把「内部事件桥 `m.room.message`」列为经 `routeUserChat` 到达的输入之一。订正（Task 5 读码）：该分支在生产不可达——`handleChildMessage` 不传 `directTargetAssignmentId`，走不到这条 steer；属过度列举，已从矩阵去掉，「前六类」相应改为「前五类」。调用点集合与「是 / 否」结论不变（主进程 9 个 steer 调用点全部对上）。
+- **B8（R6：日志只在非叫起分支记）** 原稿 R6：「普通插话注入成功时主进程记一行 info」。落地确认：`用户消息已注入当前回合` 只在 `dispatchClaimingLane` a 步的非叫起分支（带 `respond` 的那次 steer 返回 true）记录，字段 `sessionId` / `streamSessionId`；叫起回合（收尾提醒 / 超时收尾撞上在跑回合，`turnKind === 'wake'`）维持三参 steer、不记——文案说的是用户消息，叫起不是；注入失败（死通道）不记。锁：`router-steer.test.ts` 三例（叫起回合三参无 respond / 注入成功记 info / 注入失败不记）；「叫起分支不记」只有正向锁、没有反向锁（见 B10 ⑥）。
+- **B9（续跑重放首轮即回应轮——落地确认）** 原稿的已知限制与测试面第 10 条已写明。落地：`steer` 事件 payload 的 `respond` 经 `turn-reconstructor` 重放进 `steers[]`（`SteerReplayItem.respond`，`=== true` 才算，历史载荷无此键），续跑时重放进 `pendingSteers`、首次 drain 即置回应义务——续跑后的第一个模型请求不带工具；先换行（`start` 之后第一个业务 chunk 是 `message_roll`）。锁：`turn-reconstructor.test.ts` 的 `15b`（payload 与 `steers[]` 两跳透传）、`runtime-turn-context.test.ts`「重放项带 respond…」、`runtime-steer-respond.test.ts`「续跑首轮重放带 respond 的插话…」。
+
+**测试与夹具的落地事实**
+
+- **B10（断言与夹具按实际形态落地；计划文本已就地订正，见实施计划文末「执行期修订」）**
+  1. `turnKind` 是 `runChatLoop` 的第 12 参（末位），不是计划写的第 14 参。
+  2. Task 8 的 fork 级断言做成**位置无关**：插话在服务端收到第 1 个模型请求时下发，被哪一轮 drain 读到由事件循环决定（R1 之后的下一轮，或多跑一个普通轮才读到——回合末不收工），所以只断言不变量（不带 `tools` 键的请求恰一次、其前一次带 tools、其后一次恢复 tools、system 带回应指令、messages 含插话），不断言「回应轮是第几个请求」。
+  3. Task 7 的里程碑行夹具是 `eventType: 'message'`（body 承载事件），不是计划写的 `'final'`。
+  4. 行为锁迁移的实际范围比计划列的大。三处调用的形状锁落在计划点名的 `router-steer` / `router-context` / `cycle-inject` / `steer-ipc`，另加计划漏列的 `receipt-delivery-flow` / `session-lane-claim` / `task-scope` 与集成用例 `cycle-sync-roundtrip`（经 `RouterService` 驱动真实循环的用例多出一个无工具的回应轮，脚本夹具要为它补一轮纯文本）；调用点矩阵的「否」另补断言——提交 `07e3988a` 在 `cycle-lifecycle` / `dispatch-provider-gate` / `receipt-delivery-flow` 给周期超时聚合（第 1 行）、两处重复派发拒绝提示（第 5、6 行）、排队提示（第 7 行）加「不带 respond」，回执通道（第 3 行）由既有逐字形状锁承担（`agent-runner.test.ts` I-8、`receipt-delivery-flow.test.ts` 的三处回执 steer 断言）。
+  5. 一次性核对（2026-12-18，不进套件）：桌面生产库副本（`momo-studio-调试/state.db`，整库 `steer` 事件 0 条、迁移到 096）以 `AP_USER_DATA_DIR` 指向临时目录、`getDb()` 打开后置 `query_only`（只读、不跑迁移），对两个会话跑 `rebuildSessionContext(…, { excludeTrailingOwnerRow: true, limitTurns: 500 })`，数目标正文在 user 消息里的出现条数——T-126（`d7c96a45…`）「目前系统是否已经启动一些服务？」**1 次**（改前 0 次），排在被中止回合之后、重发那条之前；T-046（`aa4270dc…`）两条同文的「任务补充，dape研发助手可以调用测试环境dape-mcp工具…」**各 1 次、合计 2 次**（改前合计 1 次）。副本与临时文件核对后已删除。同分支全量门禁：typecheck / lint 双绿；electron 783 文件 / 9067 用例〔780 文件 / 9048 用例通过，3 文件 / 19 用例为平台条件跳过；较基线 `main@f2a49d1c` 净增 3 个测试文件〕，renderer 310 文件 / 5069 用例。
+  6. 未上锁或只被间接锁住的路径（各任务评审的 minor，记录在案，留整分支评审后的修复波裁定是否补）：回应轮内触发溢出恢复（自动压缩）的路径没有专项锁；落库闸的位置没有被用例锁住（把闸挪到转发处不会红）；「叫起分支不记 R6 日志」没有反向锁；回合末判定对裁决 / `cycleEnded` 不触发只有裸 steer 一条间接锁，「回合末插话 + 待办收尾校验」没有回合末版本的锁；R7 防御规则的集合记的是行正文而非实际发出的帧正文（里程碑消息带 `final` 行、同一 messageId 多条 system body 行、空正文三种形态下「集合里有、帧里没有」）；fork 级锁没有端到端覆盖「裸 steer 不落库」的闸门，「普通轮带非空 tools」的前提没被钉住；`cycle-sync-roundtrip.test.ts` 的「回应轮（不带工具）」标题没有 tools 断言。
+
 ## 文档同步
 
 - 09-08 steer 设计 §5.4：就地加注「2026-12-16 起被本设计取代」。
@@ -193,13 +242,17 @@
 - `docs/specs/2026-11-17-remote-session-view-redesign-design.md`：加注远端面板对里程碑同文的 steer 帧去重（R7）。
 - `AGENTS.md` 架构关键点加一条；`CHANGELOG.md` 未发布小节。
 
+（2026-12-18：以上五处加注与 `AGENTS.md` / `CHANGELOG.md` 已随文档同步提交落地；五份旧 spec 里其余复述同一裁定或同一主题的位置——09-08 §8 测试策略、11-26 §6.9「用户插话」、09-10 的重建矩阵表与 §5.4 恢复链、09-14 的状态行与 §4.1——各加了一句指向加注的括注或修订。）
+
 ## 留给实施者
 
-- `respondOwed` 的命名与声明位置（须早于 `refreshSystem` 的调用点）、trace 文案。
-- 回应轮丢弃 tool_calls 的具体写法（只保留正文的 assistant 消息）。
-- 测试夹具的具体脚本与 fork 级端到端锁是否落在既有文件。
-- R6 日志的字段名。
-- R8 里「族内 steer 事件正文清单」的字段名与透传形状；R7 去重落在 `aggregate` 的哪一步。
+（落地结果随条附注，2026-12-18 回填。）
+
+- `respondOwed` 的命名与声明位置（须早于 `refreshSystem` 的调用点）、trace 文案。（落地：即名 `respondOwed`，声明在 `mandate` 状态对象之后、`refreshSystem` 定义之前——不与循环里的 `wrapUpMode` 等回合级标记相邻；trace 文案「用户插话回应轮：本次请求不提供工具」。）
+- 回应轮丢弃 tool_calls 的具体写法（只保留正文的 assistant 消息）。（落地：回应轮分支只压回 `{ role: 'assistant', content }`，本轮的 `toolCalls` 不执行、不进上下文。）
+- 测试夹具的具体脚本与 fork 级端到端锁是否落在既有文件。（落地：`runChatLoop` 测试夹具沿用仓库惯例逐文件自持、不抽共享夹具模块；fork 级锁落新文件 `runtime-steer-respond-fork.test.ts`，`describe.skipIf(!hasDist)`。）
+- R6 日志的字段名。（落地：`sessionId` / `streamSessionId`。）
+- R8 里「族内 steer 事件正文清单」的字段名与透传形状；R7 去重落在 `aggregate` 的哪一步。（落地：`StreamRebuildResult.steerBodies: string[]`，随族单位 `SessionUnit` 的 `steerBodies` 透传；R7 在 steer 帧并入 frames 的那一步判定。）
 
 ## 反目标
 
@@ -217,5 +270,5 @@
 
 ## 验收
 
-- 单测与全量门禁（electron / renderer 两个 workspace 依次各跑一遍）。
+- 单测与全量门禁（electron / renderer 两个 workspace 依次各跑一遍）。（2026-12-18 分支 `19f32f48` 上取数：electron 783 文件 / 9067 用例〔780 文件 / 9048 用例通过，3 文件 / 19 用例为平台条件跳过〕、renderer 310 文件 / 5069 用例全绿。）
 - App 级回归走 `momo-acceptance`（隔离实例）：真实工具任务中途插话 → 回应出现在用户消息下方的新段、回合不结束、随后恢复工具；重启后历史里回应与插话都在；库里能看到 `steer` 事件。「生产网关那个模型在新机制下的实际回应质量」只能由负责人在原环境确认。

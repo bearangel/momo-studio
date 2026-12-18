@@ -123,7 +123,7 @@ expect(child.send.mock.calls[0]![0]).toEqual({
 
 - [ ] **Step 1: 写失败的用例**（同一文件，新 describe）
   1. 回合末仍有 `respond` 项：R1 `text '排查完成'` + stop，generator 结束前 emit `respond` → R2（回应轮）text + stop，R3 text + stop；`captured[1].tools === undefined`，其 messages 含 `{ role: 'assistant', content: '排查完成' }` 与 `[用户中途补充]`；`end` 恰 1 个。
-  2. 静默回合：`turnKind: 'wake'`（`runChatLoop` 第 14 参，前面用 `undefined` 占位），R1 只有 stop（无正文）+ emit → `captured[1].messages` 里没有空正文的 assistant 消息，`captured[1].tools === undefined`。
+  2. 静默回合：`turnKind: 'wake'`（`runChatLoop` 第 12 参〔末位〕，前面用 `undefined` 占位；计划初稿误写「第 14 参」，见文末「执行期修订」1），R1 只有 stop（无正文）+ emit → `captured[1].messages` 里没有空正文的 assistant 消息，`captured[1].tools === undefined`。
   3. 不带 `respond` 的裸 steer 在回合末（R1 text + stop，结束前 emit 裸 steer）→ LLM 只调用 1 次、`end` 恰 1 个（09-08 §5.4 的旧行为，对裸 steer 保持）。
   4. 续跑首轮重放：`resumeTurn.steers = [{ body: '先回答我', respond: true }]`，假 LLM 第一次回 text + stop、第二次回 text + stop → `captured[0].tools === undefined`，`captured[0].messages` 含 `[用户中途补充] 先回答我`，`sentChunks` 的第一个业务 chunk 是 `message_roll`；`runtime-resume.test.ts` 461 / 496（不带 `respond` 的重放）保持绿。
 - [ ] **Step 2: 跑 → 红**（第 1、2、4 条）
@@ -159,7 +159,7 @@ setInterval(() => {}, 60_000);
 - [ ] **Step 2: 跑 → 红**（白名单没放行，onChunk 收不到）
 - [ ] **Step 3: 白名单加 `'steer'` → 绿**
 - [ ] **Step 4: 写落库选择性的三条并实现**（`stream-relay.test.ts`，建流方式照该文件 `ss-egress-1` 用例）：带 `respond` 的 steer → `message_events` 多一行 `event_type='steer'` 且 `payload.respond === true`；不带 `respond` 的裸 steer → 不新增行；带 `receipt` 的 steer → 新增行且 `payload.receipt` 在。先红（第二条：现状裸 steer 也会落）后绿。
-- [ ] **Step 5: 跑 `tests/agent/turn-reconstructor.test.ts`、`session-context-reconstructor.test.ts`、`tests/task/resume*.test.ts`——绿**（它们手插事件，不经这条链）
+- [ ] **Step 5: 跑 `tests/agent/turn-reconstructor.test.ts`、`session-context-reconstructor.test.ts`、`tests/task/resume*.test.ts`——绿**（`session-context-reconstructor.test.ts` 与 `tests/task/resume*.test.ts` 手插事件、不经这条链；`turn-reconstructor.test.ts` 手插与真实链混用——场景 10–15 与 17 里经真实落库链发 steer chunk 的 7 条既有用例须加 `respond: true`，落库闸落地后裸 steer 不再落库。计划初稿写「它们手插事件，不经这条链」有误，见文末「执行期修订」2）
 - [ ] **Step 6: Commit** `fix(agent): steer 事件落库——补转发白名单并只落用户插话与回执`
 
 ---
@@ -169,7 +169,7 @@ setInterval(() => {}, 60_000);
 **Files:**
 - Modify: `electron/src/main/agent/router-service.ts`（`dispatchClaimingLane` a 步、`fireCycleUserInject`）
 - Modify: `electron/src/main/task/ipc.handlers.ts`（`steerTaskRouted` 本机分支）
-- Test: `electron/tests/agent/router-steer.test.ts`、`router-context.test.ts`、`cycle-inject.test.ts`、`electron/tests/task/steer-ipc.test.ts`
+- Test: `electron/tests/agent/router-steer.test.ts`、`router-context.test.ts`、`cycle-inject.test.ts`、`electron/tests/task/steer-ipc.test.ts`（计划点名的四个；实施期行为锁迁移实际涉及 8 个文件，另加「否」锁 3 个文件——见文末「执行期修订」5）
 
 **Interfaces:**
 - Consumes: Task 1 的 `SteerOptions.respond`。
@@ -235,7 +235,7 @@ return !rendered;
 **Interfaces:**
 - Produces（`aggregate` 内）：`default` 分支里 `r.sender === 'system'` 且 `p.body` 为字符串的行，把 `clamp(p.body)` 记进一个 `Set<string>`（里程碑正文）；把 `steers` 并入 `frames` 的那一步，丢弃正文已在该集合里的 steer 帧。
 
-- [ ] **Step 1: 写失败的用例**（照该文件 `row()` 夹具）：rows = 系统行 `{ sender: 'system', eventType: 'final', payload: { body: '【发起方指令】先补测试' } }` + steer 行 `{ eventType: 'steer', payload: { body: '【发起方指令】先补测试' } }` → `aggregateFrames` 里 `kind === 'steer'` 的帧 0 个、里程碑文本帧 1 个；对照组 steer 正文为 `'另一条指令'` → 两帧都在。既有「steer 帧」两条保持绿。
+- [ ] **Step 1: 写失败的用例**（照该文件 `row()` 夹具）：rows = 系统行 `{ sender: 'system', eventType: 'message', payload: { body: '【发起方指令】先补测试' } }`（body 承载事件；计划初稿误写 `'final'`，见文末「执行期修订」3） + steer 行 `{ eventType: 'steer', payload: { body: '【发起方指令】先补测试' } }` → `aggregateFrames` 里 `kind === 'steer'` 的帧 0 个、里程碑文本帧 1 个；对照组 steer 正文为 `'另一条指令'` → 两帧都在。既有「steer 帧」两条保持绿。
 - [ ] **Step 2: 跑 `node scripts/test.mjs tests/hub/view-frames.test.ts` → 红**
 - [ ] **Step 3: 实现 → 绿**
 - [ ] **Step 4: 跑 `tests/hub/` 里引用 `view-frames` 的用例（`grep -l view-frames tests/hub/*.ts`）——绿**
@@ -254,7 +254,7 @@ return !rendered;
 - Consumes: Task 2–4 的全部行为；`spawnForAgent`、`__setRuntimeEntryPathForTest`（`runtime-spawner.ts`）。
 
 - [ ] **Step 1: 写用例**（照 `runtime-history-toolcalls.test.ts`：`describe.skipIf(!hasDist)`、临时 `AP_USER_DATA_DIR` + `runMigrations()`、本地 OpenAI 兼容 SSE 服务端。**`onChunk` 必须同时调 `handleStreamChunk`**——生产接线就是它（`runtime-registry.ts` 的 `onChunk: (chunk) => handleStreamChunk(chunk)`），只收集不落库测不到落库链。服务端在收到第 1 个请求时经回调通知测试，测试此刻 `runtime.child.send({ type: 'steer', streamSessionId: 'ss-respond-fork', body: '现在起了哪些服务？', respond: true })`——子进程监听器在首个请求前已注册，这样不靠时序。）服务端脚本：R1 回 `text` + `task_complete` 工具调用；其后每个请求都回 `text '收到，现在跑着 gateway 8000'` + stop。等到 `end` chunk 后断言：
-  - 捕获的请求里存在一个**不带 `tools` 键**的请求，其 system 消息含 `'【用户插话】'`、messages 含 `'[用户中途补充] 现在起了哪些服务？'`；它之后有带 `tools` 数组的请求。
+  - 捕获的请求里存在一个**不带 `tools` 键**的请求，其 system 消息含 `'【用户插话】'`、messages 含 `'[用户中途补充] 现在起了哪些服务？'`；它之后有带 `tools` 数组的请求。（落地为位置无关断言：不断言「回应轮是第几个请求」，见文末「执行期修订」4）
   - 落盘后（轮询至多 2 秒）`message_events` 里 `event_type='steer'` 恰 1 行，`json_extract(payload_json,'$.respond') = 1`。
 - [ ] **Step 2: 跑 `node scripts/test.mjs tests/agent/runtime-steer-respond-fork.test.ts` → 绿**（此时 Task 2–4 已实现；若红按 layered 断言定位：请求形状 → chunk → 落库）
 - [ ] **Step 3: 把 `runtime-spawner.ts` 白名单里的 `'steer'` 临时去掉 → 红**（证明锁有牙），还原 → 绿。
@@ -294,3 +294,23 @@ return !rendered;
 - [ ] **Step 2: 启动、执行、落证据**（截图 + a11y 快照 + 库查询）
 - [ ] **Step 3: 出报告并收尾**（停实例、清端口残留；`.omo/qa-reports/` 目录保留并告知路径）
 - [ ] **Step 4: 报告结论回填矩阵 W5；有缺陷先入报告，不越界修**
+
+---
+
+## 执行期修订（2026-12-17 / 18）
+
+执行中对计划文本的就地订正与范围出入。事实依据：执行台账 `.superpowers/sdd/2026-12-16-user-interjection-response/progress.md`（gitignored）；设计事实的变化见设计稿附录 B。Task 1–8 均已完成并通过评审（代码提交 `5d5283ca` … `19f32f48`）。
+
+1. **Task 3 测试 2：`turnKind` 是 `runChatLoop` 第 12 参（末位）**，计划初稿写「第 14 参」有误——已就地改准。实现者按真实签名传参，正确。
+2. **Task 4 Step 5：`turn-reconstructor.test.ts` 并非「手插事件、不经这条链」**——该文件手插与真实链混用，场景 10–15 与 17 里有 7 条既有用例经 `routeChunkToBuffer` 真实落库链发 steer chunk；落库闸（只落带 `respond` / `receipt` 的两类）落地后裸 steer 不再落库，这 7 条须加 `respond: true`，属必要的行为锁迁移（提交 `bb868da8`）。其余两个文件照旧手插事件。
+3. **Task 7 Step 1：里程碑行夹具是 `eventType: 'message'`**（body 承载事件），不是计划写的 `'final'`——已就地改准。另补第三例「steer 行先于里程碑行同样去重（rows 顺序不保证——判定在成帧后）；aggregateTail 出口同享」。
+4. **Task 8 Step 1：断言做成位置无关**。插话在服务端收到第 1 个模型请求时下发，被哪一轮 drain 读到由事件循环决定（R1 之后的下一轮，或多跑一个普通轮才读到——回合末不收工）；只断言不变量：不带 `tools` 键的请求恰一次、其前一次带 tools、其后的请求恢复 tools、system 带回应指令、messages 含插话且以它收尾，`message_events` 里 `steer` 事件恰 1 行。不断言「回应轮是第几个请求」。
+5. **Task 5：行为锁迁移的范围比计划列的大**。计划点名四个文件（`router-steer` / `router-context` / `cycle-inject` / `steer-ipc`）；实际另迁 `session-lane-claim`（两例）、`receipt-delivery-flow`（队长有在途流时 a 步六参）、`task-scope`（两例）与集成用例 `tests/integration/cycle-sync-roundtrip` 的 ②（经 `RouterService` 驱动真实循环的用例多出一个无工具的回应轮，脚本夹具补一轮纯文本）——合计 8 个测试文件（提交 `a32b9016`）。调用点矩阵的「否」另补断言：提交 `07e3988a` 在 `cycle-lifecycle` / `dispatch-provider-gate` / `receipt-delivery-flow` 给周期超时聚合、两处重复派发拒绝提示、排队提示加「不带 respond」；回执通道由既有逐字形状锁承担。
+6. **Task 9 Step 1 / Step 5**：设计稿状态行写成「已实施（分支 `fix/user-interjection-response`，待合入）」；一次性核对没有「照 `turn-reconstructor.test.ts` 的夹具方式起库」——那份夹具会跑迁移。实际做法：副本放临时目录、`AP_USER_DATA_DIR` 指过去、`getDb()` 打开后立即 `PRAGMA query_only = ON`（`getDb()` 本身是读写打开、没有只读参数），不调 `runMigrations()`，并用一次被拒的写证明只读生效。结果：T-126 那句 → 1 次；T-046 两条同文的「任务补充」各 1 次、合计 2 次（改前合计 1 次）。
+
+**其余与计划的出入（记录；设计侧见设计稿附录 B）**
+
+- Task 2：评审修复环补了续作提示（附录 B1）——回应轮之后的请求以合成 user 消息收尾；`runtime-steer-respond.test.ts` 比计划多一条「回应轮不扣工具预算」（共 13 条），`compact-auto.test.ts` 多一条「(h) 锚点跳过末尾合成条」。
+- Task 4：转发夹具 `emit-steer-chunk.runtime.js` 与计划一致，只发 `runtime-ready` 即满足 `spawnForAgent` 的握手。
+- Task 6：实施期落地三条细则（回执注入事件不计证据、当前轮输入的剔除分普通 / 续跑两种形态、平行时间戳单调钳制——附录 B4–B6），用例从计划的 7 条扩到 `R8-1` 至 `R8-15`（没有 `R8-2`：「同文事件 → 跳过」由既有 T3a 承担），分三个提交（`e8e01c06` / `4bddf179` / `3134b6d9`）。
+- 全流程：`runChatLoop` 测试夹具沿用仓库惯例逐文件自持，不抽共享夹具模块；工作区基线用定向 10 文件而非全量，全量门禁在 Task 9 取数。

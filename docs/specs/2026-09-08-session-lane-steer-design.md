@@ -188,6 +188,8 @@ steer 到达时流恰好结束（`ERR_IPC_CHANNEL_CLOSED`）：catch 后回退�
 
 steer 已入 `pendingSteers` 但 chat loop 在最后一轮（无后续 LLM 请求）自然结束：**不重派发**——消息已在会话历史（落库于发送时），agent 下一轮对话自然可见。接受此边界（实现零成本，语义可解释：「补充已入档，下次回答会考虑」）。
 
+**[修订 2026-12-16]** 上段「最后一轮自然结束后未消费的补充不重派发」自此只对**不带回应义务**的 steer 成立——排队提示、重复派发拒绝提示、周期超时聚合注入、裁决材料这些系统的耳语，流末未消费照旧留在会话历史。**用户插话**（主进程三个用户输入调用点显式带 `respond: true` 的 steer）被 `docs/specs/2026-12-16-user-interjection-response-design.md` 的 R4 / INV-R3 取代：回合正要结束时队列里仍有未读的用户插话 → 不收工，再走一轮，而那一轮不带工具（回应轮）——覆盖「回合正写最后一段时到达的插话」。同节前一段（流恰好结束时的死通道回退）不变。
+
 ## 6. K7-3 精确中止修复
 
 任务暂停/取消联动中止（`task/ipc.handlers.ts` 的 `abortTasksBySessionEverywhere` 调用点）改为：
@@ -224,7 +226,7 @@ steer 已入 `pendingSteers` 但 chat loop 在最后一轮（无后续 LLM 请�
 - routeUserChat 分流：活跃手输 → steer；空闲手输 → 正常派发；@ 他成员 → 正常派发；systemKickoff → 无条件派发
 - steer 注入：pendingSteers FIFO；注入消息格式（`[用户中途补充]` 前缀 user message）；多条独立注入；不触发 abort；死通道回退重派发
 - K7-3 回归锁：暂停任务 A 不中止 dispatch 子流；无车道记录时回退广播
-- runtime-entry：chat loop 每轮构建请求前 drain pendingSteers；最后一轮结束后未消费 steer 自然沉淀（不重派发）
+- runtime-entry：chat loop 每轮构建请求前 drain pendingSteers；最后一轮结束后未消费 steer 自然沉淀（不重派发）（2026-12-16 起对带 `respond` 的用户插话不再沉淀——回合末未读则不收工，见 §5.4 加注）
 
 **renderer**：
 
