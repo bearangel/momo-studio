@@ -442,10 +442,11 @@ interface StreamRebuildResult {
    */
   receiptSteerKeys: string[];
   /**
-   * 族内每条 steer 事件的正文字符串（payload.body 为字符串的都算；drained 与
-   * 未 drain 都算——会话重建模式下两者都会渲染成 user 消息）。步骤② 窗内
-   * owner 行去重的证据输入（设计 2026-12-16 用户插话回应义务 R8）：行只有在
-   * 时间窗包含它的族里确有事件正文包含它时才跳过。
+   * 族内每条用户 steer 事件的正文字符串（payload.body 为字符串、且不带回执
+   * 标记的都算；drained 与未 drain 都算——会话重建模式下两者都会渲染成
+   * [用户中途补充] user 消息）。步骤② 窗内 owner 行去重的证据输入（设计
+   * 2026-12-16 用户插话回应义务 R8）：行只有在时间窗包含它的族里确有事件
+   * 正文包含它时才跳过。回执注入事件不计（它渲染成回执标签，替不了用户行）。
    */
   steerBodies: string[];
 }
@@ -507,11 +508,6 @@ function rebuildStreamMessages(
       case 'steer': {
         const body = ev.payload.body;
         if (typeof body !== 'string') break;
-        // R8 证据：drained 与未 drain 的事件都计入——会话重建模式下两者都会
-        // 渲染成 user 消息（其后有输出按位渲染；流末未 drain 也渲染），窗内的
-        // owner 行均无需再出现。回执注入事件的正文一并计入（payload.body 为
-        // 字符串的都算）
-        steerBodies.push(body);
         // Task 6 二轮：线协议携带原文 + context 元数据（历史载荷无 context
         // 字段 → undefined，renderTurnBody 原样回退）。展开按重建模式分流：
         // resume 同回合重放展开（expandSteerContext=true）；session 后续
@@ -525,6 +521,13 @@ function rebuildStreamMessages(
         if (receipt !== null) {
           receiptSteerKeys.push(receiptIdentity(receipt.taskId, receipt.round, receipt.status));
         }
+        // R8 证据：drained 与未 drain 的用户 steer 事件都计入——会话重建模式下
+        // 两者都会渲染成 [用户中途补充] user 消息（其后有输出按位渲染；流末
+        // 未 drain 也渲染），窗内的 owner 行无需再出现。回执注入事件不计：
+        // 它渲染成 [子 agent 已返回] 等回执标签，替不了用户行；其正文内嵌子
+        // agent 的输出全文，一句很短的插话（如「继续」）恰是它的子串时会被
+        // 误判成已渲染而被跳过
+        if (receipt === null) steerBodies.push(body);
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
         const drained = events.slice(i + 1).some(isOutputEvent);
@@ -690,7 +693,17 @@ const DEFAULT_LIMIT_TURNS = 20;
 
 /** 回合单位：user 轮消息行（owner / system 等，kind 名沿用 owner）| agent 流族（base + #roll，#seg 排除） */
 type SessionUnit =
-  | { kind: 'owner'; row: MessageRow }
+  | {
+      kind: 'owner';
+      row: MessageRow;
+      /**
+       * 证据式去重救回的行（窗内、无证据而保留的 owner 行，R8）。救回行排在
+       * 它的族之后、比原指令行晚，不是当前轮输入——步骤③ 剔「时序最后的 owner
+       * 单位」时跳过它，否则续跑形态下它会顶替原指令行被剔（原指令行反而留下、
+       * 与 resumeTurn 首条 user 双拼，救回的插话又丢一次）。
+       */
+      rescued?: true;
+    }
   | {
       kind: 'family';
       baseSsi: string;
@@ -713,10 +726,16 @@ type SessionUnit =
  *
  * steer 行去重（证据式，设计 2026-12-16 用户插话回应义务 R8）：owner 行落在某族
  * 时间窗 [族首行 created_at, 族末事件 created_at] 内、**且该族的 steer 事件正文
- * 包含它的正文** = 已由事件渲染 [用户中途补充]（已 drain 与未 drain 的事件都算），
- * walk 层跳过防双渲染；窗内没有这样的证据（没被读到的插话——没有事件）或落在
- * 全部族窗之外 → 只剩 owner 行，照常渲染。system 等非 owner 行维持「窗内即跳过
- * + 交接行豁免」。
+ * 包含它的正文** = 已由事件渲染 [用户中途补充]（已 drain 与未 drain 的事件都算；
+ * 回执注入事件不计——它渲染成回执标签，替不了用户行），walk 层跳过防双渲染；
+ * 窗内没有这样的证据（没被读到的插话——没有事件）或落在全部族窗之外 → 只剩
+ * owner 行，照常渲染。system 等非 owner 行维持「窗内即跳过 + 交接行豁免」。
+ *
+ * 被救回的行（窗内、无证据而保留的 owner 行）带来两处收口：
+ *   - 步骤③ trailing 剔除跳过它（rescued 标记）——它排在族之后、晚于原指令行，
+ *     续跑形态下不跳过就会顶替原指令行被剔（原指令行与 resumeTurn 双拼）；
+ *   - 步骤⑤ 平行时间戳对 owner 单位单调钳制（max(自身, 前一条)）——它的
+ *     created_at 小于族的 endTs，不钳制则压缩游标落进族窗内、已摘要族复活。
  *
  * 降级：单族重建抛错跳过该族（warn）；整体抛错返回空上下文（fresh-session 形态，
  * 安全方向）。
@@ -824,7 +843,8 @@ export function rebuildSessionContext(
         // - 匹配用「包含」不用「相等」：周期合批注入的事件正文是
         //   `[用户补充 i/n] 原文` 按 `\n\n` 拼接，原文仍是它的子串；
         // - 空正文（只带引用、无文字的消息）按相等判定——空串是任何字符串的子串；
-        // - 只认窗内的族：别的族的同文事件不替它渲染。
+        // - 只认窗内的族：别的族的同文事件不替它渲染；
+        // - 回执注入事件不是证据：它渲染成回执标签，替不了用户行。
         if (u.row.sender === 'owner') {
           const hosts = families.filter(
             (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
@@ -834,7 +854,11 @@ export function rebuildSessionContext(
           const evidenced = hosts.some((f) =>
             f.steerBodies.some((s) => (body === '' ? s === '' : s.includes(body))),
           );
-          return !evidenced;
+          if (evidenced) return false;
+          // 窗内且无证据 → 救回：打标记，步骤③ 的 trailing 剔除跳过它（当前轮
+          // 输入永远是新发的行——在全部族窗之外，不会是被救回的行）
+          u.rescued = true;
+          return true;
         }
         // 非 owner 的行（system 等：交接行、周期顺延行、【需裁决】等）维持既有
         // 「窗内即跳过 + 交接行豁免」——它们的豁免另有专门裁定（AL-R23）
@@ -854,10 +878,13 @@ export function rebuildSessionContext(
       return u.messages.length > 0; // 零输出事件的族（含 aborted 空转）整体跳过
     });
 
-    // ③ 剔除时序最后的 owner 单位（当前轮输入，turnMessages 已含）
+    // ③ 剔除时序最后的 owner 单位（当前轮输入，turnMessages 已含）。被证据式
+    // 去重救回的行跳过（rescued 标记，R8）：它排在族之后、晚于原指令行，续跑
+    // 形态下（excludeFamilySsi）若不跳过，被剔的会是救回的插话行而不是原指令行
     if (opts?.excludeTrailingOwnerRow) {
       for (let i = rendered.length - 1; i >= 0; i--) {
-        if (rendered[i]!.kind === 'owner') {
+        const unit = rendered[i]!;
+        if (unit.kind === 'owner' && unit.rescued !== true) {
           rendered = rendered.slice(0, i).concat(rendered.slice(i + 1));
           break;
         }
@@ -873,13 +900,22 @@ export function rebuildSessionContext(
     // afterTs 严格大于使整族（含 #roll 行 / steer 行）干净出局，防已摘要族
     // 经 roll 行复活；runCompaction 的 turnStart-1 兜底语义不受影响——endTs
     // 只会更保守，多排除不会少排除）
+    // owner 单位的时刻单调钳制：取 max(自身 created_at, 前一条已压入的时刻)
+    //（首条取自身）。被证据式去重救回的行排在族之后、created_at 却小于族的
+    // endTs——不钳制则序列回落（[280, 240]），而 runCompaction 的 coveredUntil
+    // 取 head 末条真实消息的已知时刻：切点落在救回行之后时游标落进族窗内，
+    // 下一轮 afterTs 过滤后族里更晚的 #roll 行幸存 → walk 复活已摘要的整族
+    //（与摘要头双内容）。窗内被保留的 system 行（回执行 / 交接行）同受钳制
     const messages: LLMMessage[] = [];
     const timestamps: number[] = [];
     const imageReplayTargets: SessionImageReplayTarget[] = [];
     for (const u of windowed) {
       if (u.kind === 'owner') {
         messages.push({ role: 'user', content: u.row.body });
-        timestamps.push(u.row.createdAt);
+        const prevTs = timestamps[timestamps.length - 1];
+        timestamps.push(
+          prevTs === undefined ? u.row.createdAt : Math.max(u.row.createdAt, prevTs),
+        );
         // 回执行也是用户轮，但它的 context_json 是回执结构化标记（§8）而非
         // MessageContext——不得占「近 2 轮图片重发」窗口位（I-2：否则用户带图
         // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）。

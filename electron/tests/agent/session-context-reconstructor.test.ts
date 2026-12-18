@@ -102,6 +102,16 @@ function steerEvent(ssi: string, body: string): void {
   __flushEventBufferForTest();
 }
 
+/** 回执注入事件（同一落库链的另一类：带 receipt 才落库，payload = { body, receipt }） */
+function receiptSteerEvent(
+  ssi: string,
+  body: string,
+  receipt: { taskId: string; round: number; status: 'completed' },
+): void {
+  __routeChunkToBufferForTest({ type: 'steer', streamSessionId: ssi, body, receipt });
+  __flushEventBufferForTest();
+}
+
 /** 族事件时刻整体锚定（exact set 含 final 事件；族 endTs 断言确定性用——
  *  bump 只抬不压，final 事件真实时刻漂移会使 endTs 不可断言） */
 function setStreamEventTs(ssi: string, ts: number): void {
@@ -620,6 +630,139 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => b === '服务起了吗')).toHaveLength(1);
     // 乙族的那条行：乙族窗内有同文事件 → 跳过，只留事件渲染的那一条
     expect(bodies.filter((b) => b === '[用户中途补充] 服务起了吗')).toHaveLength(1);
+  });
+
+  // === 证据式救回的行的两处收口（评审前裁定 1 / 2）+ 回执不计证据（裁定 3）===
+  //
+  // 「救回」= 窗内、无证据而被保留的 owner 行。它排在族之后，带来两个此前不存在的
+  // 形态：③ 步会把它当成「时序最后的 owner 单位（= 当前轮输入）」剔掉；它的
+  // createdAt 小于族的 endTs，平行时间戳非单调，压缩游标因此落进族窗内。
+
+  /** 救回行夹具：族 [T0+200, T0+280] 输出一段，窗内插话行（T0+240）没有 steer 事件 */
+  function rescuedRowFixture(ssi: string, T0: number, finish: 'stop' | 'interrupted'): void {
+    ownerRow('原始指令', T0 + 100);
+    startStream(ssi, T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: ssi, delta: '第一段' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs(ssi, T0 + 220);
+    ownerRow('中途插话', T0 + 240);
+    bumpStreamEventTs(ssi, T0 + 260);
+    endStream(ssi, finish);
+    setStreamEventTs(ssi, T0 + 280);
+  }
+
+  it('R8-6 续跑形态：被证据式救回的插话行不被 trailing 剔除，原指令行照常剔除', () => {
+    const T0 = Date.now();
+    rescuedRowFixture('s-r8-6', T0, 'interrupted');
+
+    // resume 路径形态：原指令由 resumeTurn 首条 user 携带，convCtx 再渲染即双拼
+    const bodies = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 's-r8-6',
+    }).messages.map((m) => m.content);
+    // 救回行不是当前轮输入（当前轮输入永远是新发的行）——不得被 ③ 步剔掉
+    expect(bodies.filter((b) => b === '中途插话')).toHaveLength(1);
+    // 被剔的仍是原指令行（否则它与 resumeTurn.messages[0] 双拼）
+    expect(bodies).not.toContain('原始指令');
+  });
+
+  it('R8-7 普通形态对照：救回行之后还有一条新发的当前输入 → 当前输入被剔、救回行保留', () => {
+    const T0 = Date.now();
+    rescuedRowFixture('s-r8-7', T0, 'stop');
+    ownerRow('继续', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    expect(bodies).not.toContain('继续');
+    expect(bodies).toContain('原始指令');
+    expect(bodies.filter((b) => b === '中途插话')).toHaveLength(1);
+  });
+
+  it('R8-8 平行时间戳单调：救回行紧跟族之后 → 它的时刻钳到该族 endTs，序列不减', () => {
+    const T0 = Date.now();
+    rescuedRowFixture('s-r8-8', T0, 'stop');
+    ownerRow('继续', T0 + 300);
+
+    const ctx = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true });
+    expect(ctx.messages.map((m) => m.content)).toEqual(['原始指令', '第一段', '中途插话']);
+    // 救回行的 createdAt 是 T0+240，但它排在族（endTs = T0+280）之后——不钳制
+    // 则时间戳序列出现 [280, 240] 的回落，压缩游标会落进族窗内
+    expect(ctx.timestamps).toEqual([T0 + 100, T0 + 280, T0 + 280]);
+    for (let i = 1; i < ctx.timestamps.length; i++) {
+      expect(ctx.timestamps[i]).toBeGreaterThanOrEqual(ctx.timestamps[i - 1]!);
+    }
+  });
+
+  it('R8-9 压缩切点落在救回行之后 → 下一轮已摘要族不经 #roll 行复活（I1 口径）', () => {
+    // session_compactions 有 FK → sessions（照 T5 前置 seed）
+    getDb().prepare(
+      `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+       VALUES ('ws-ctx', 'WS', '', '/tmp', 0, '@owner:s', 'x')`,
+    ).run();
+    getDb().prepare(
+      `INSERT INTO sessions (id, workspace_id, title, kind, created_at, updated_at)
+       VALUES (?, 'ws-ctx', 't', 'chat', 1000, 1000)`,
+    ).run(SESSION_ID);
+
+    const T0 = Date.now();
+    ownerRow('原始指令', T0 + 100);
+    startStream('s-r8-9', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-9', delta: '第一段' });
+    __flushEventBufferForTest();
+    // 换行：其后事件落 #roll 行（行时刻 T0+250——晚于救回行的 T0+240）
+    __routeChunkToBufferForTest({ type: 'message_roll', streamSessionId: 's-r8-9' });
+    __flushEventBufferForTest();
+    getDb().prepare(
+      `UPDATE messages SET created_at = ? WHERE stream_session_id LIKE 's-r8-9#%'`,
+    ).run(T0 + 250);
+    ownerRow('中途插话', T0 + 240); // 救回行：无事件
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-9', delta: '第二段' });
+    __flushEventBufferForTest();
+    endStream('s-r8-9', 'stop');
+    setStreamEventTs('s-r8-9', T0 + 280);
+    ownerRow('继续', T0 + 300);
+
+    // 本轮 convCtx；模拟 runCompaction：尾部只有当前指令、切点落在「中途插话」
+    // 之后 → coveredUntil = head 末条真实消息（救回行）的已知时刻
+    const ctx1 = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true });
+    const coveredUntil = ctx1.timestamps[ctx1.timestamps.length - 1]!;
+    expect(coveredUntil).toBe(T0 + 280);
+    getDb().prepare(
+      `INSERT INTO session_compactions (session_id, summary, covered_until, updated_at)
+       VALUES (?, '已压缩', ?, ?)`,
+    ).run(SESSION_ID, coveredUntil, coveredUntil);
+
+    // 下一轮：救回行的时刻若仍是 T0+240，游标早于 #roll 行（T0+250）→ walk 复活
+    // 整族，与摘要头双内容（I1 那个洞）
+    const ctx2 = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true });
+    expect(ctx2.messages).toEqual([{ role: 'user', content: '[此前对话压缩摘要]\n已压缩' }]);
+  });
+
+  it('R8-10 回执注入事件的正文不计证据：窗内 owner 行是回执正文的子串 → 仍渲染', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-10', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-10', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-10', T0 + 220);
+    // 一句很短的插话（没被读到：没有它自己的 steer 事件）
+    ownerRow('继续', T0 + 240);
+    // 同族一条回执注入事件：正文内嵌的子 agent 输出里恰好有「继续」二字
+    receiptSteerEvent(
+      's-r8-10',
+      '【dispatch 回执自动送达】任务链 T-r（第 1 轮）已完成。\n--- 回执正文 ---\n已按计划继续推进\n--- 回执结束 ---\n',
+      { taskId: 'T-r', round: 1, status: 'completed' },
+    );
+    bumpStreamEventTs('s-r8-10', T0 + 260);
+    endStream('s-r8-10', 'stop');
+    ownerRow('下一句', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 回执事件渲染成回执标签，替不了用户行——「继续」不算已被渲染
+    expect(bodies.filter((b) => b === '继续')).toHaveLength(1);
+    expect(bodies.filter((b) => b.startsWith('[子 agent 已返回]'))).toHaveLength(1);
+    expect(bodies.some((b) => b.startsWith('[用户中途补充]'))).toBe(false);
   });
 
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {
