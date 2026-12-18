@@ -37,6 +37,7 @@ import {
   createCustomDef,
   listReconfigurableInstanceIdsByDefinition,
   reconfigureInstanceRuntimes,
+  reconfigureRunningInstancesByDefinition,
 } from './crud';
 import {
   createTeam,
@@ -161,6 +162,37 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   return result;
 }
 
+/**
+ * 模板兜底回写之后的收尾（验收缺陷修复波，设计 2026-12-15-member-session-model-override 附录 C
+ * R-P14）：定义被回写了模型 → 对该定义的**全部在线实例**池内重配置（fire-and-forget；与定义编辑
+ * 路径 `agent:updateDefinition` 同一个入口，不排除任何实例）。
+ *
+ * 为什么现在需要：没配模型的定义此前不可能有在线运行时，「回写不重配置」无伤大雅。未配置成员可以
+ * 靠会话临时模型被拉起（拉起链会话感知）之后，这样的池底座是临时模型——兜底回写让定义有了模型，
+ * 池却不换底座：该会话的临时模型一清，回合解析到的是定义上刚补的模型（不按轮下发），子进程实际
+ * 用的仍是底座上的临时模型。
+ *
+ * 失败只留痕（与 agent:setMemberModel 对 reconfigureMemberRuntime 的处理同款）：定义已写入、
+ * handler 不报错不回滚——旧代际继续服务，下一次变更 / 下一次拉起自愈。
+ */
+function reconfigureDefinitionAfterTemplateFallback(defId: string): void {
+  void reconfigureRunningInstancesByDefinition(defId)
+    .then(({ failedScopes }) => {
+      if (failedScopes.length === 0) return;
+      logger.warn('模板兜底回写后的重配置部分失败（定义已写入，受影响的在线成员下一回合可能仍用旧底座）', {
+        defId,
+        failedScopeCount: failedScopes.length,
+        failedScopes: failedScopes.slice(0, 3),
+      });
+    })
+    .catch((err: unknown) =>
+      logger.warn('模板兜底回写后的重配置失败（定义已写入）', {
+        defId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /*
  * 加入工作空间 / 团队入口的闸（设计 2026-12-05-plugin-master-switch-agents §3.3(b)）：
  * assertDefJoinable（「无法加入」那句，agent:addMember / agent:assign）与 assertTeamEntrantsAvailable
@@ -198,6 +230,10 @@ export function registerAgentHandlers(): void {
           logger.info('addMember 消费 defaultChatModel 兜底（插件/预配 agent）', {
             defId: def.id, providerId: ref.providerId, modelId: ref.modelId,
           });
+          // 回写等于「定义被改了」→ 重配置该定义的全部在线实例（见 reconfigureDefinitionAfterTemplateFallback）。
+          // 发起在插成员行之前：候选清单在调用那一刻同步取定，新成员此刻还不存在——既不跟自己随后的
+          // 拉起抢同一个作用域键，也不会被重复重配置一遍（它的底座本来就是回写值）
+          reconfigureDefinitionAfterTemplateFallback(def.id);
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
@@ -594,6 +630,11 @@ export function registerAgentHandlers(): void {
           // 回写值并入有效定义（走进这个分支时没有成员配置，有效定义就是定义本身）：手上的 def 是
           // 回写前读的（modelProviderId 仍为空），拿它去 buildSpawnOpts 必抛「未配置 modelProviderId」
           effectiveDef = { ...effectiveDef, modelProviderId: ref.providerId, modelName: ref.modelId };
+          // 回写等于「定义被改了」→ 重配置该定义的全部在线实例（见 reconfigureDefinitionAfterTemplateFallback）。
+          // 被启动的成员若已有池（靠会话临时模型拉起的那种），startAgentRuntime 对它是 no-op、不会换
+          // 底座——它是在线成员、在候选清单内，必须落在这次重配置里；没有池的成员不在候选里，
+          // 照旧由下面的拉起用带上回写值的有效定义
+          reconfigureDefinitionAfterTemplateFallback(def.id);
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
