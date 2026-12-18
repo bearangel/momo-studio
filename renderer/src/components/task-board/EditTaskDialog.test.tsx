@@ -7,8 +7,8 @@
 //   - 目标类型选了但未选对象 → 保存禁用
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：委派目标候选不列
 //     不可用的插件智能体；当前指派不可用时下拉以中性占位选项选中态占位（value = 当前指派 id）
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { EditTaskDialog } from './EditTaskDialog';
 import type { TaskRow } from '../../ipc/types';
 import { useTaskStore } from '../../stores/task.store';
@@ -665,12 +665,177 @@ describe('EditTaskDialog 保存失败提示（F4 修复环）', () => {
   });
 });
 
-// D2（2026-12-09 真机验收修订）：滚动条槽只在任务弹窗这一层传，Dialog 原子件不全局加。
-// 否则两个 1000px 双栏壳（内容区 overflow-hidden）右侧各多出 8px 槽，内边距不对称。
-describe('EditTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落在 Dialog 原子件）', () => {
-  it('内容区（表单的父级）带 [scrollbar-gutter:stable]', async () => {
+// D2（2026-12-09 真机验收修订）：滚动条槽只在任务弹窗这一层传，Dialog 原子件不全局加
+// （1000px 双栏壳右侧会多出 8px 槽）。任务看板 UI 优化（spec 2026-12-15 §4.6，Task 7）：
+// 编辑弹窗套双栏壳后滚动条槽随滚动容器迁移——内容区壳改 overflow-hidden（壳带槽 = 右侧
+// 多出 8px 空槽，正是 D2 当初要堵的形态），栏内滚动的只有左栏，槽落左栏容器。
+describe('EditTaskDialog 滚动条槽（D2：落在左栏滚动容器，不落在 Dialog 原子件与内容区壳）', () => {
+  it('左栏容器（双栏的滚动容器）带 [scrollbar-gutter:stable]；内容区壳不带', async () => {
     renderDialog(makeTask({ status: 'draft' }));
     await screen.findByText('编辑任务 #T-001');
-    expect(getForm().parentElement).toHaveClass('[scrollbar-gutter:stable]');
+    expect(screen.getByTestId('edit-task-left-col')).toHaveClass('[scrollbar-gutter:stable]');
+    // 内容区壳（表单的父级）自己不滚、也不带槽
+    const body = screen.getByRole('dialog').querySelector('form')!.parentElement!;
+    expect(body).not.toHaveClass('[scrollbar-gutter:stable]');
+  });
+});
+
+// ═══ 任务看板 UI 优化（spec 2026-12-15 §4.5）：编辑任务弹窗套新建同款双栏壳 ═══
+// 左栏承载表单字段（栏内滚动），右栏 = 描述撑满整高（label 与新建同款，评审 R3 同壳原则）。
+// jsdom 量不了布局——这里锁结构契约（壳类 / 两栏 testid / 字段落栏与 DOM 序 / 描述 textarea
+// 是右栏的直属 flex 子项）；「定高 600 / 右栏整高 / 左栏可滚」由真 Chromium 测量坐实。
+// 字段状态机零改动：F4 的 footer form 关联与错误位、K8 快照语义由各自既有 describe 守
+//（任务书用例 4 / 5 = 那两个 describe 零改动跑绿），本 describe 不重复它们的断言，只加布局锁。
+describe('EditTaskDialog 双栏布局（spec §4.5）', () => {
+  beforeEach(() => {
+    // 默认不走执行位置预检（工作空间夹具是模块级状态，别的 describe 会留下）；路由场景在用例内自己种
+    useWorkspaceStore.setState({ workspaces: [] });
+  });
+  afterEach(() => {
+    useWorkspaceStore.setState({ workspaces: [] });
+  });
+
+  /** 把 [名称, 节点] 列表按文档序排好后回名称序列——断言它等于传入序即「按该序出现」；
+   *  失败信息直接给出实际序（compareDocumentPosition 对 portal 进 body 的节点同样可用） */
+  function documentOrder(entries: ReadonlyArray<readonly [string, Element]>): string[] {
+    return entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => {
+        if (a.entry[1] === b.entry[1]) return a.index - b.index;
+        const pos = a.entry[1].compareDocumentPosition(b.entry[1]);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        return a.index - b.index;
+      })
+      .map(({ entry }) => entry[0]);
+  }
+
+  /** 直接渲染（要 unmount 句柄：一个用例内先后渲染多个任务） */
+  function mount(task: TaskRow): ReturnType<typeof render> {
+    return render(
+      <EditTaskDialog open onClose={() => {}} onSaved={vi.fn()} task={task} workspaceId="ws-1" />,
+    );
+  }
+
+  /** 路由环境（与「执行位置（编辑对齐）」describe 同款夹具）：工作空间有名 → 弹窗拉执行位置预检 */
+  function seedRoutingEnv(): void {
+    useWorkspaceStore.setState({ workspaces: [{ id: 'ws-1', name: 'dev-ws' } as never] });
+    mockApi.hub = {
+      routingPrecheck: vi.fn().mockResolvedValue(peerPrecheck),
+      retryDispatch: vi.fn().mockResolvedValue({ dispatched: true, nodeId: 'node-peer-1', delegationId: 'hub-x' }),
+    } as never;
+  }
+
+  /** 左栏字段锚点，按 spec §4.5 的序排好；withRouting = 「执行位置」在场（标题之后、
+   *  委派目标类型之前）。夹具的委派目标是 agent（assigneeAgentId: inst-1），「委派目标」下拉在场 */
+  function leftAnchors(left: HTMLElement, withRouting: boolean): ReadonlyArray<readonly [string, Element]> {
+    const anchors: Array<readonly [string, Element]> = [['标题*', within(left).getByLabelText('标题*')]];
+    if (withRouting) {
+      anchors.push(['执行位置', within(left).getByRole('radiogroup', { name: '执行位置' })]);
+    }
+    anchors.push(
+      ['委派目标类型', within(left).getByLabelText('委派目标类型')],
+      ['委派目标', within(left).getByLabelText('委派目标')],
+      ['优先级', within(left).getByLabelText('优先级')],
+      ['循环规则', within(left).getByRole('radiogroup', { name: '循环规则' })],
+      ['计划开始', within(left).getByLabelText('计划开始')],
+      ['验收方式', within(left).getByText('验收方式')],
+    );
+    return anchors;
+  }
+
+  const names = (anchors: ReadonlyArray<readonly [string, Element]>): string[] =>
+    anchors.map(([name]) => name);
+
+  it('Dialog width=840 + 定高 600 壳，左右两列', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.style.width).toBe('840px');
+    const form = getForm();
+    const body = form.parentElement!;
+    // 壳：定高 600、自己不滚（overflow-hidden 盖掉 Dialog 默认的 overflow-auto），滚动下沉到左栏
+    expect(body).toHaveClass('flex-initial', 'h-[600px]', 'overflow-hidden', 'min-h-0', 'flex', 'flex-col');
+    expect(body).not.toHaveClass('overflow-auto');
+    // Dialog 默认的 flex-1 必须被覆盖成 flex-initial（0 1 auto）：留 flex-1 则栅格的 h-full 无处解析
+    //（左栏不滚）；换 flex-none 则矮窗口下 footer 被顶出视口（真 Chromium 实测，与新建弹窗同款裁定）
+    expect(body).not.toHaveClass('flex-1');
+    // 栅格：两栏等分、h-full 吃满定高壳
+    expect(form).toHaveClass('grid', 'h-full', 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)]', 'gap-5');
+    // 左右两列 = 栅格的恰好两个直属子项，先左后右
+    const left = screen.getByTestId('edit-task-left-col');
+    const right = screen.getByTestId('edit-task-desc-col');
+    expect(Array.from(form.children)).toEqual([left, right]);
+    // 左栏自己滚（栏内滚动）；右栏是 flex 列（label → 框 4px，描述框吃满其余整高）
+    expect(left).toHaveClass('flex', 'min-h-0', 'flex-col', 'gap-3', 'overflow-y-auto', 'pr-1');
+    expect(right).toHaveClass('flex', 'min-h-0', 'flex-col', 'gap-1');
+  });
+
+  it('左栏字段序：标题→（执行位置 canRoute 时）→委派目标类型→委派目标→优先级→循环规则→计划开始→验收方式；右栏描述整高（预填 task.description）', async () => {
+    // ── 无路由预检（本机场景）：执行位置不在场 ──
+    const first = mount(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    let left = screen.getByTestId('edit-task-left-col');
+    const anchors = leftAnchors(left, false);
+    expect(documentOrder(anchors)).toEqual(names(anchors));
+    expect(within(left).queryByRole('radiogroup', { name: '执行位置' })).not.toBeInTheDocument();
+    // 描述不在左栏；右栏 = label + 描述框（预填 task.description）+ 提示行，描述框是右栏的直属子项
+    expect(within(left).queryByLabelText(/描述/)).not.toBeInTheDocument();
+    const right = screen.getByTestId('edit-task-desc-col');
+    const desc = within(right).getByLabelText('描述 · 任务书全文，会原样发给执行 agent');
+    expect((desc as HTMLTextAreaElement).value).toBe('原始描述');
+    // 整高 = textarea 是右栏（flex 列容器）的直属子项，flex-1 + min-h-0 吃满 label 与提示行之间的整高；
+    // resize-none：框已吃满整高，纵向拉伸手柄拉不动它（与新建弹窗描述框同款）
+    expect(desc).toHaveClass('w-full', 'flex-1', 'min-h-0', 'resize-none', 'leading-relaxed');
+    expect(desc).toHaveAttribute('id', 'edit-task-desc');
+    expect(desc.parentElement).toBe(right);
+    // 右栏底部提示行（文案定值，spec §4.2——与新建同款）
+    expect(right.lastElementChild).toHaveTextContent('支持长任务书直接粘贴；右栏随弹窗高度自适应。');
+    first.unmount();
+
+    // ── 可改道（canRoute）且预检到场：执行位置插在标题之后、委派目标类型之前 ──
+    seedRoutingEnv();
+    const second = mount(makeTask({ status: 'draft', delegationId: null }));
+    left = await screen.findByTestId('edit-task-left-col');
+    await within(left).findByRole('radiogroup', { name: '执行位置' });
+    const routingAnchors = leftAnchors(left, true);
+    expect(documentOrder(routingAnchors)).toEqual(names(routingAnchors));
+    second.unmount();
+
+    // ── 在账行（已派发，不可改道）：同一路由环境下执行位置不渲染，序回到无执行位置的那一条 ──
+    mount(makeTask({ status: 'pending', delegationId: 'hub-1' }));
+    left = await screen.findByTestId('edit-task-left-col');
+    await within(left).findByLabelText('标题*');
+    const ledgerAnchors = leftAnchors(left, false);
+    expect(documentOrder(ledgerAnchors)).toEqual(names(ledgerAnchors));
+    expect(within(left).queryByRole('radiogroup', { name: '执行位置' })).not.toBeInTheDocument();
+  });
+
+  it('右栏 label 与新建同款（R3 同壳原则）', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    const right = screen.getByTestId('edit-task-desc-col');
+    // getByLabelText 走 label[for] → textarea[id]：htmlFor="edit-task-desc" 保留，不靠包裹 / aria-label
+    const desc = within(right).getByLabelText('描述 · 任务书全文，会原样发给执行 agent');
+    expect(desc.tagName).toBe('TEXTAREA');
+    expect(desc).toHaveAttribute('id', 'edit-task-desc');
+    // 文案逐字（与新建任务弹窗同一段 JSX 形状）：主体「描述」是 label 自己的文本（吃 label 的
+    // text-sm text-secondary），后缀在 span 里（text-xs text-tertiary）
+    const label = within(right).getByText('描述');
+    expect(label.tagName).toBe('LABEL');
+    expect(label).toHaveAttribute('for', 'edit-task-desc');
+    expect(label).toHaveClass('text-sm', 'text-secondary');
+    expect(label.textContent).toBe('描述 · 任务书全文，会原样发给执行 agent');
+    const suffix = within(right).getByText('· 任务书全文，会原样发给执行 agent');
+    expect(suffix.tagName).toBe('SPAN');
+    expect(suffix.parentElement).toBe(label);
+    expect(suffix).toHaveClass('text-xs', 'text-tertiary');
+    // label → 框 4px：间距只由右栏容器的 gap-1 给，textarea 不带旧的 mt-1（否则叠加成 8px，
+    // 也与新建弹窗的描述框不一致）
+    expect(right).toHaveClass('gap-1');
+    expect(desc).not.toHaveClass('mt-1');
+    // label 是右栏首子项、紧接描述框
+    expect(right.firstElementChild).toBe(label);
+    expect(label.nextElementSibling).toBe(desc);
   });
 });

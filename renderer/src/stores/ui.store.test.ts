@@ -245,3 +245,85 @@ describe('ui.store 发起器高度持久化与面板开关态', () => {
     });
   });
 });
+
+// ═══ 任务详情抽屉宽度持久化（spec 2026-12-15 任务看板 UI §5.1：480–1200、默认 640） ═══
+describe('ui.store 任务详情抽屉宽度持久化', () => {
+  const DETAIL_KEY = 'ui.taskDetail.v1';
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('默认宽度 640，常量边界与设计一致；无持久化/损坏 JSON/超界值/非数值回落默认 640', async () => {
+    const mod = await loadStore();
+    expect(mod.TASK_DETAIL_WIDTH_MIN).toBe(480);
+    expect(mod.TASK_DETAIL_WIDTH_DEFAULT).toBe(640);
+    expect(mod.TASK_DETAIL_WIDTH_MAX).toBe(1200);
+    expect(mod.TASK_DETAIL_DUAL_THRESHOLD).toBe(900);
+    expect(mod.TASK_DETAIL_VIEWPORT_RATIO).toBe(0.8);
+    expect(mod.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    localStorage.setItem(DETAIL_KEY, '{broken');
+    const modBroken = await loadStore();
+    expect(modBroken.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 低于下限 480 的持久化值不信任、不钳制补救，回落默认 640
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: 200 }));
+    const modTooSmall = await loadStore();
+    expect(modTooSmall.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 高于上限 1200 的持久化值同款纪律
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: 20000 }));
+    const modTooLarge = await loadStore();
+    expect(modTooLarge.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 读取侧的类型守卫（typeof number + isFinite）：三种非数值一律回默认 640，不信任、不转换补救
+    // width 为 null（旧数据 / 手改 localStorage）
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: null }));
+    const modNull = await loadStore();
+    expect(modNull.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // width 是数字字符串（"780" 不是 780——不隐式转换）
+    localStorage.setItem(DETAIL_KEY, JSON.stringify({ width: '780' }));
+    const modString = await loadStore();
+    expect(modString.useUiStore.getState().taskDetailWidth).toBe(640);
+
+    // 整个 JSON 不是对象（数组能过 typeof 守卫，靠取不到 width 落到默认）
+    localStorage.setItem(DETAIL_KEY, '[1,2]');
+    const modNonObject = await loadStore();
+    expect(modNonObject.useUiStore.getState().taskDetailWidth).toBe(640);
+  });
+
+  it('setTaskDetailWidth(780) 钳制取整并持久化到 ui.taskDetail.v1', async () => {
+    const { useUiStore } = await loadStore();
+    useUiStore.getState().setTaskDetailWidth(780.6);
+
+    // 四舍五入（R-P7：与 spec §5.1 及 Interfaces 注释 Math.round 一致）
+    expect(useUiStore.getState().taskDetailWidth).toBe(781);
+    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 781 });
+
+    // 重新加载 store 后仍恢复用户保存的 781
+    const reloaded = await loadStore();
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(781);
+
+    // 超上限钳 1200、低于下限钳 480
+    reloaded.useUiStore.getState().setTaskDetailWidth(2000);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(1200);
+    reloaded.useUiStore.getState().setTaskDetailWidth(100);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(480);
+
+    // 非有限输入回落默认 640（R-P8：照 setLauncherHeight 防御形态）
+    reloaded.useUiStore.getState().setTaskDetailWidth(Number.NaN);
+    expect(reloaded.useUiStore.getState().taskDetailWidth).toBe(640);
+  });
+
+  it('resetTaskDetailWidth() 恢复 640 并写回持久化', async () => {
+    const { useUiStore } = await loadStore();
+    useUiStore.getState().setTaskDetailWidth(900);
+    expect(useUiStore.getState().taskDetailWidth).toBe(900);
+
+    useUiStore.getState().resetTaskDetailWidth();
+    expect(useUiStore.getState().taskDetailWidth).toBe(640);
+    expect(JSON.parse(localStorage.getItem(DETAIL_KEY) ?? '{}')).toEqual({ width: 640 });
+  });
+});

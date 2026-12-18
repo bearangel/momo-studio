@@ -122,7 +122,10 @@ describe('Dialog', () => {
   // 就被顶到折叠线下；内容区没有 scrollbar-gutter，切换模式时滚动条出现 / 消失把整张
   // 表单挤动 8px。真机验收修订（D2）：滚动条槽只属于那两个弹窗，Dialog 原子件恢复原样
   // ——加回全局会让两个 1000px 双栏壳（内容区 overflow-hidden）右侧多出 8px 槽。
-  it('原子件内容区不带 [scrollbar-gutter:stable]（槽由需要的弹窗经 bodyClassName 传入）', () => {
+  // 现状口径：Dialog 原子件的 body 默认带 overflow-auto、不全局加滚动条槽；需要防横移的弹窗
+  // （新建 / 编辑任务）由自己的左栏滚动容器带 [scrollbar-gutter:stable]——2026-12-15 任务看板
+  // UI 分支起 bodyClassName 传的是内容区壳类名（壳 overflow-hidden、不带槽），不再经它传槽
+  it('原子件 body 默认 overflow-auto、不带 [scrollbar-gutter:stable]（槽由需要防横移的弹窗自己的滚动容器带）', () => {
     render(
       <Dialog open onClose={() => {}} title="T">
         <p data-testid="body-copy">正文</p>
