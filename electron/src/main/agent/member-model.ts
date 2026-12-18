@@ -154,6 +154,19 @@ export function resolveTurnModel(sessionId: string, instanceId: string): Resolve
 }
 
 /**
+ * 成员行在不在。resolveMemberModel / resolveTurnModel 对「成员行不存在」与「成员在、三层都没有
+ * 模型」都回 null——回合起点的失败关闭（AgentRunner.failTurnOnNoModel）只针对后者：成员行不在
+ * 的 runner（被移出的成员留下的运行时、不经成员表构造的测试夹具）维持「不带 model 照常派发」的
+ * 既有行为。只看成员行自身，不 JOIN 定义、不读模型列。
+ */
+export function hasMemberRow(instanceId: string): boolean {
+  const row = getDb()
+    .prepare('SELECT 1 FROM workspace_agent_members WHERE instance_id = ?')
+    .get(instanceId);
+  return row !== undefined;
+}
+
+/**
  * 给 spawn / 重配置链用的「有效定义」：成员有配置时把定义的模型三字段（modelProviderId /
  * modelName / thinkingJson）换掉，其余字段原样；override 为 null 时原样返回同一个对象。
  * 换掉的 thinkingJson 含 null——留空表示跟随模型级，不保留定义的那份。

@@ -390,7 +390,9 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
     });
   }
   const scope = resolvedScope ?? baseScope(assignmentId);
-  await ensureMemberRuntime(assignmentId, scope);
+  // 带上任务的执行会话（2026-12-17 验收缺陷修复波）：未配置模型的成员据此按该会话的临时模型
+  // 拉起（冷启动出路，spec 2026-12-15 附录 C R-P14）；executionSessionId 在上面的守卫里已确认非空
+  await ensureMemberRuntime(assignmentId, scope, { sessionId: task.executionSessionId });
   const runner = agentRunners.get(runtimeKey(scope));
   if (!runner) {
     throw new Error(`resumeTask：runner 拉起失败（instance=${assignmentId}）`);

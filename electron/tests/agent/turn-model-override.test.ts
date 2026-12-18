@@ -18,6 +18,10 @@
 //   - routeUserChat 的收口（与拉起失败同口径）：用户手输消息的回合不可用时只留时间线里的
 //     失败气泡、不向发送方上抛（上抛会让已落库的用户消息被恢复进输入框）；无残留车道 / 占道；
 //     kickoff 轮与其余错误照旧上抛
+//   - 成员三层都没有模型（回合起点的失败关闭，验收缺陷修复波 R-P14）：即时对话回合合成
+//     start + end(error) 文案逐字、不发 task-config、routeUserChat 不上抛；派发轮 / 断点续跑轮
+//     照旧上抛同一个错误类、不合成流；source !== 'session' 与解析抛错两支行为不变（上面的
+//     「不带」与「解析链自身读库失败」用例即是那两支的锁）
 //   - 视觉能力按实际模型（§5.3 #8）：resolveTargetVision 与 buildVisionHint 在
 //     有会话临时 / 有成员覆盖 / 都没有三种输入下的取值，含派发附图的调用处
 //   - 并发闸门认实际供应商（§6.4）：会话临时 / 成员配置在 prov-b 的链计入 prov-b 的上限、
@@ -130,6 +134,8 @@ const WS_ID = 'ws1';
 const SESSION_MAIN = 's-1';
 const SESSION_CONTROL = 's-2';
 const SESSION_TEAM = 'team-sess';
+/** 队长 inst-pm 与「三层都没有模型」的成员 inst-nomodel 的会话（回合起点失败关闭的用例专用） */
+const SESSION_NO_MODEL = 's-nomodel';
 
 // ─── 夹具 ───────────────────────────────────────────────────────────────────
 
@@ -189,16 +195,22 @@ function seedModelRow(providerId: string, modelId: string, contextWindow: number
     .run(providerId, modelId, contextWindow);
 }
 
-function seedDefinition(defId: string, name: string, modelName: string): void {
-  // 定义一律挂在 prov-a / openai 上——会话临时与成员配置换到别的供应商才看得出差别
+function seedDefinition(
+  defId: string,
+  name: string,
+  modelName: string,
+  providerId: string | null = 'prov-a',
+): void {
+  // 定义默认挂在 prov-a / openai 上——会话临时与成员配置换到别的供应商才看得出差别；
+  // providerId 传 null = 定义没有模型（agent_definitions.model_provider_id 可空）
   getDb()
     .prepare(
       `INSERT INTO agent_definitions
         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps, default_skills,
          source, description, icon_emoji, model_provider_id, model_name, task_driven)
-      VALUES (?, ?, ?, '1', 'declarative', 'p', '[]', '[]', '[]', 'custom', 'd', '🤖', 'prov-a', ?, 1)`,
+      VALUES (?, ?, ?, '1', 'declarative', 'p', '[]', '[]', '[]', 'custom', 'd', '🤖', ?, ?, 1)`,
     )
-    .run(defId, name, defId, modelName);
+    .run(defId, name, defId, providerId, modelName);
 }
 
 function seedMember(instanceId: string, defId: string): void {
@@ -286,12 +298,15 @@ function seedBase(): void {
   seedDefinition('def-seer', '千里眼', 'plain-model');
   seedDefinition('def-plain', '老实人', 'plain-model');
   seedDefinition('def-eagle', '大鹏', 'glm-4.6v');
+  // 定义没有模型的成员（成员配置也为空）——三层皆空的唯一来源
+  seedDefinition('def-nomodel', '未配置', 'm-x', null);
   seedMember('m-1', 'def-1');
   seedMember('inst-pm', 'def-pm');
   seedMember('inst-sub', 'def-sub');
   seedMember('inst-seer', 'def-seer');
   seedMember('inst-plain', 'def-plain');
   seedMember('inst-eagle', 'def-eagle');
+  seedMember('inst-nomodel', 'def-nomodel');
 
   seedSession(SESSION_MAIN, [['m-1', true]]);
   seedSession(SESSION_CONTROL, [['m-1', true]]);
@@ -301,6 +316,10 @@ function seedBase(): void {
     ['inst-seer', false],
     ['inst-plain', false],
     ['inst-eagle', false],
+  ]);
+  seedSession(SESSION_NO_MODEL, [
+    ['inst-pm', true],
+    ['inst-nomodel', false],
   ]);
 }
 
@@ -405,8 +424,13 @@ function mkCaptureRunner(): { runner: AgentRunner; executeTask: ReturnType<typeo
   return { runner, executeTask };
 }
 
-/** 经真实 routeEvent 路由一条 dispatch（队长 inst-pm → 目标 to，默认 inst-sub） */
-async function routeDispatch(svc: RouterService, taskId: string, to = 'inst-sub'): Promise<void> {
+/** 经真实 routeEvent 路由一条 dispatch（队长 inst-pm → 目标 to，默认 inst-sub；缺省在团队会话里） */
+async function routeDispatch(
+  svc: RouterService,
+  taskId: string,
+  to = 'inst-sub',
+  roomId: string = SESSION_TEAM,
+): Promise<void> {
   await svc.routeEvent(
     {
       getType: () => 'io.momo-studio.dispatch',
@@ -419,7 +443,7 @@ async function routeDispatch(svc: RouterService, taskId: string, to = 'inst-sub'
         tool_stream_session_id: `ss-pm-${taskId}`,
       }),
       getSender: () => 'agent-inst-pm',
-      getRoomId: () => SESSION_TEAM,
+      getRoomId: () => roomId,
     },
     'owner',
     null,
@@ -436,9 +460,9 @@ function pmRunner(): AgentRunner {
   } as unknown as AgentRunner;
 }
 
-/** 某条链的回执行（「【dispatch 回执自动送达】」开头的系统行） */
-function receiptBodies(taskId: string): string[] {
-  return listMessagesBySession(SESSION_TEAM)
+/** 某条链的回执行（「【dispatch 回执自动送达】」开头的系统行）；缺省查团队会话 */
+function receiptBodies(taskId: string, sessionId: string = SESSION_TEAM): string[] {
+  return listMessagesBySession(sessionId)
     .filter((r) => r.taskId === taskId && r.body.includes('【dispatch 回执自动送达】'))
     .map((r) => r.body);
 }
@@ -993,6 +1017,237 @@ describe('routeUserChat 收口：即时对话回合不可用时只写气泡、�
       }),
     ).rejects.toThrow('模拟运行时拉起失败');
     expect(hasLaneClaim(SESSION_MAIN, 'm-1')).toBe(false);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 成员三层都没有模型：回合以明确错误收尾（回合起点的失败关闭，验收缺陷修复波 R-P14）
+//
+// 未配置成员可以靠会话临时模型被拉起来（拉起链会话感知），运行时的底座模型就是那个临时模型。
+// 临时模型清掉之后这一轮若照旧「不带 model」派发，子进程会静默用底座上的旧临时模型——所以
+// 解析链回 null（三层皆空）时这一轮必须以明确错误收尾。两路可见性与「临时模型不可用」同一条。
+// ══════════════════════════════════════════════════════════════════════════════
+
+/** 回合起点失败关闭的文案（逐字） */
+const NO_MODEL_TURN_TEXT =
+  '该智能体没有配置模型，本轮未启动。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发。';
+
+describe('成员三层都没有模型：回合以明确错误收尾，不静默用运行时里的底座（spec 附录 C R-P14）', () => {
+  it('即时对话回合 → 不发 task-config；合成 start + end(error) 文案逐字；失败消息行 + final 事件落库；runner 无在跑回合', async () => {
+    const { runner, child } = await mkRunner('inst-nomodel');
+    const chunkSpy = vi.spyOn(streamRelay, 'handleStreamChunk');
+
+    await expect(
+      runner.executeTask({
+        taskId: null,
+        executionSessionId: SESSION_NO_MODEL,
+        body: '你好',
+        streamSessionId: 'ss-nomodel',
+      }),
+    ).rejects.toThrow(NO_MODEL_TURN_TEXT);
+
+    // 子进程不会起回合：一个 task-config 都没有发
+    expect(taskConfigPayloads(child)).toEqual([]);
+    expect(child.send).not.toHaveBeenCalled();
+    // 合成的流：start（建行）→ end(error)
+    const chunks = chunkSpy.mock.calls.map((c) => c[0]);
+    expect(chunks.map((c) => c.type)).toEqual(['start', 'end']);
+    expect(chunks[0]).toEqual({
+      type: 'start',
+      streamSessionId: 'ss-nomodel',
+      sessionId: SESSION_NO_MODEL,
+      senderAgentId: 'agent-inst-nomodel',
+    });
+    expect(chunks[1]).toEqual({
+      type: 'end',
+      streamSessionId: 'ss-nomodel',
+      finishReason: 'error',
+      error: NO_MODEL_TURN_TEXT,
+    });
+    // 落库：失败行 + 一条 final（renderer 以既有错误框渲染）
+    const row = getMessageByStreamSessionId('ss-nomodel');
+    expect(row?.status).toBe('failed');
+    const finals = listEventsByMessage(row!.id).filter((e) => e.eventType === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0]!.payload).toMatchObject({ status: 'failed', error: NO_MODEL_TURN_TEXT });
+    // 解析先于取运行时：没有活跃回合、没有占着的热进程
+    expect(runner.activeTaskCount()).toBe(0);
+    expect(runner.busy).toBe(false);
+  });
+
+  it('抛出的是 TurnModelUnavailableError（调用方按它收口——不新增错误类）', async () => {
+    const { runner } = await mkRunner('inst-nomodel');
+
+    const err = await runner
+      .executeTask({
+        taskId: null,
+        executionSessionId: SESSION_NO_MODEL,
+        body: '你好',
+        streamSessionId: 'ss-nomodel-type',
+      })
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+
+    expect(err).toBeInstanceOf(TurnModelUnavailableError);
+    expect((err as Error).message).toBe(NO_MODEL_TURN_TEXT);
+  });
+
+  it('用户手输消息：routeUserChat 不上抛（与临时模型不可用同一条收口）；车道干净；之后给成员配上模型，同一会话照常派发', async () => {
+    const { runner, child } = await mkRunner('inst-nomodel');
+    const svc = new RouterService({ runners: new Map([['inst-nomodel', runner]]) });
+    activeSvc = svc;
+
+    await expect(
+      svc.routeUserChat({
+        sessionId: SESSION_NO_MODEL,
+        assignmentId: 'inst-nomodel',
+        body: '你好',
+        streamSessionId: 'ss-route-nomodel',
+      }),
+    ).resolves.toBeUndefined();
+
+    // 失败提示只此一处：会话里的失败行 + final 事件
+    expect(taskConfigPayloads(child)).toEqual([]);
+    const row = getMessageByStreamSessionId('ss-route-nomodel');
+    expect(row?.status).toBe('failed');
+    expect(listEventsByMessage(row!.id).find((e) => e.eventType === 'final')?.payload).toMatchObject({
+      status: 'failed',
+      error: NO_MODEL_TURN_TEXT,
+    });
+    // 车道干净：没登记车道（登记只在成功路径）、占道已释放；runner 没有在跑回合
+    expect(getLaneOf(SESSION_NO_MODEL, 'inst-nomodel')).toBeNull();
+    expect(hasLaneClaim(SESSION_NO_MODEL, 'inst-nomodel')).toBe(false);
+    expect(runner.activeTaskCount()).toBe(0);
+
+    // kickoff 轮不在收口范围：照旧上抛（executor 据此把任务转 failed）
+    await expect(
+      svc.routeUserChat({
+        sessionId: SESSION_NO_MODEL,
+        assignmentId: 'inst-nomodel',
+        body: '【任务启动】做点事',
+        systemKickoff: true,
+        sourceTaskId: 'T-KICK-NOMODEL',
+        streamSessionId: 'ss-kick-nomodel',
+      }),
+    ).rejects.toThrow(TurnModelUnavailableError);
+    expect(getMessageByStreamSessionId('ss-kick-nomodel')?.status).toBe('failed');
+
+    // 会话没被卡住：成员配上模型后（source 变成 'member'，不走失败关闭），下一条消息照常派发——
+    // 成员配置在 AGENT_CONFIG 那一层，载荷不带 model
+    setMemberOverride('inst-nomodel', { providerId: 'prov-c', modelName: 'm-member' });
+    await svc.routeUserChat({
+      sessionId: SESSION_NO_MODEL,
+      assignmentId: 'inst-nomodel',
+      body: '配好了再试',
+      streamSessionId: 'ss-route-ok',
+    });
+    const payload = taskConfigPayloads(child)[0];
+    expect(payload?.streamSessionId).toBe('ss-route-ok');
+    expect(Object.hasOwn(payload!, 'model')).toBe(false);
+    expect(getLaneOf(SESSION_NO_MODEL, 'inst-nomodel')?.streamSessionId).toBe('ss-route-ok');
+  });
+
+  it('派发轮 → 不发 task-config、不合成子流；同一个错误类上抛，链以 failed 落定、回执原因即这句文案', async () => {
+    const sub = await mkRunner('inst-nomodel');
+    const chunkSpy = vi.spyOn(streamRelay, 'handleStreamChunk');
+    const svc = new RouterService({
+      runners: new Map([
+        ['inst-pm', pmRunner()],
+        ['inst-nomodel', sub.runner],
+      ]),
+    });
+    svc.start();
+    activeSvc = svc;
+
+    await routeDispatch(svc, 't-nomodel', 'inst-nomodel', SESSION_NO_MODEL);
+
+    expect(taskConfigPayloads(sub.child)).toEqual([]);
+    // 派发子流没有别的展示面需要主进程自产终态——与「runner 不可用」同口径：不合成流
+    expect(chunkSpy).not.toHaveBeenCalled();
+    // 链以 failed 落定、账本行 failed（原因逐字）、回执已投递
+    expect(dispatchRegistry.get('t-nomodel')?.status).not.toBe('in_flight');
+    expect(getTask('t-nomodel')?.status).toBe('failed');
+    expect(getTask('t-nomodel')?.errorMessage).toContain(NO_MODEL_TURN_TEXT);
+    const receipts = receiptBodies('t-nomodel', SESSION_NO_MODEL);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toContain('子 agent 未能启动，任务未执行。原因：' + NO_MODEL_TURN_TEXT);
+  });
+
+  it('断点续跑轮 → 不发 task-config、不合成流；resumeTask 上抛同一个错误类，断点行回滚、车道清掉', async () => {
+    // in_progress 任务 + 断点流（App 崩溃后被 sweep 收尾的形态——上方续跑用例同款）
+    insertTask({
+      id: 'T-RESUME-NOMODEL',
+      workspaceId: WS_ID,
+      title: '续跑任务',
+      description: '描述',
+      creatorUserId: 'owner',
+      status: 'in_progress',
+      assigneeAgentId: 'inst-nomodel',
+      executionSessionId: SESSION_NO_MODEL,
+    });
+    insertMessage({
+      sessionId: SESSION_NO_MODEL,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '原 user 指令',
+      status: 'done',
+    });
+    streamRelay.__routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-resume-nomodel',
+      sessionId: SESSION_NO_MODEL,
+      senderAgentId: 'agent-inst-nomodel',
+      taskId: 'T-RESUME-NOMODEL',
+    });
+    streamRelay.__routeChunkToBufferForTest({
+      type: 'text',
+      streamSessionId: 'ss-resume-nomodel',
+      delta: '完成一半',
+    });
+    streamRelay.__flushEventBufferForTest();
+    updateMessageStatus(getMessageByStreamSessionId('ss-resume-nomodel')!.id, 'failed');
+    const { runner, child } = await mkRunner('inst-nomodel');
+    agentRunners.set('inst-nomodel', runner);
+    const chunkSpy = vi.spyOn(streamRelay, 'handleStreamChunk');
+
+    const err = await resumeTask('T-RESUME-NOMODEL').then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(TurnModelUnavailableError);
+    expect((err as Error).message).toBe(NO_MODEL_TURN_TEXT);
+    expect(taskConfigPayloads(child)).toEqual([]);
+    // 任务轮（taskId 非空）不合成流——失败由调用方的回滚路径呈现
+    expect(chunkSpy).not.toHaveBeenCalled();
+    // 调用方的回滚路径不变：断点行退回 failed（原因带文案）、车道清掉
+    const row = getMessageByStreamSessionId('ss-resume-nomodel');
+    expect(row?.status).toBe('failed');
+    expect(listEventsByMessage(row!.id).find((e) => e.eventType === 'final')?.payload).toMatchObject({
+      status: 'failed',
+      error: `恢复派发失败：${NO_MODEL_TURN_TEXT}`,
+    });
+    expect(getLaneOf(SESSION_NO_MODEL, 'inst-nomodel')).toBeNull();
+  });
+
+  it('成员行不在的 runner（解析链同样回 null）不在此列：不带 model 照常派发（既有行为）', async () => {
+    // 「三层皆空」说的是成员在、却没有模型；成员行不存在是另一回事（被移出的成员留下的运行时、
+    // 不经成员表构造的夹具）——整仓几十条 AgentRunner 用例是这种形态，它们锁的就是这一支
+    const { runner, child } = await mkRunner('inst-not-a-member');
+
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: SESSION_NO_MODEL,
+      body: '你好',
+      streamSessionId: 'ss-not-a-member',
+    });
+
+    const payload = taskConfigPayloads(child)[0];
+    expect(payload?.streamSessionId).toBe('ss-not-a-member');
+    expect(Object.hasOwn(payload!, 'model')).toBe(false);
+    expect(getMessageByStreamSessionId('ss-not-a-member')).toBeNull();
   });
 });
 

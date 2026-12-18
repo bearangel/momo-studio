@@ -51,6 +51,7 @@ import {
 // 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db。
 // 同一模块的 agentUnavailableReason 给派发快照做名单排除（§3.3(c)）：可用性判定只此一个入口
 import { agentUnavailableReason, assertAgentDefAvailable } from './definition-availability';
+import { ModelNotConfiguredError } from './model-not-configured-error';
 import { getSecret } from '../storage/keychain';
 import { getDb, tableExists } from '../storage/db';
 import { logger } from '../logger';
@@ -476,9 +477,10 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   // 不是缺 provider 之类的次生错误
   assertAgentDefAvailable(def.id, workspaceId, def.name);
 
-  // 校验 def 已配置 provider
+  // 校验 def 已配置 provider。类型化错误（ModelNotConfiguredError）：接待路由的失败气泡按它
+  // 换标题——「未配置模型」不再说成「模型服务不可用」（2026-12-17 真机验收 D2）；message 不变
   if (!def.modelProviderId) {
-    throw new Error(
+    throw new ModelNotConfiguredError(
       `agent 定义「${def.name}」未配置 modelProviderId，请到 Agent 库配置`,
     );
   }

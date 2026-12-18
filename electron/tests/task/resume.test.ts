@@ -115,7 +115,10 @@ function insertAgentDef(id: string, name: string): void {
     description: '',
     iconEmoji: '🤖',
     workspaceId: null,
-    modelProviderId: null,
+    // 定义带模型 = 配置过的成员（本文件的续跑用例都以「成员有可用模型」为前提）。回合起点对
+    // 「成员在、三层都没有模型」失败关闭（spec 2026-12-15 附录 C R-P14）——定义留空的话
+    // executeTask 会在派发前以明确错误收尾
+    modelProviderId: 'prov-resume-test',
     modelName: 'gpt-4o',
   });
 }

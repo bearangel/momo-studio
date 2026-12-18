@@ -61,6 +61,8 @@ import { closeSessionHumanRequests } from '../task/lifecycle-runs';
 // 不从 agent-runner 取值：agent-runner 依赖本模块（memory/extraction → crud →
 // runtime-registry → 本模块），反向值引用即成环；下一条对 agent-runner 只取类型
 import { TurnModelUnavailableError } from './turn-model-unavailable-error';
+import { ModelNotConfiguredError } from './model-not-configured-error';
+import type { MemberRuntimeOptsContext } from './member-runtime-opts';
 import type { AgentRunner, TaskConfig, FinishReason } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import {
@@ -544,9 +546,15 @@ export interface RouterServiceOpts {
    * 未注入（测试/旧构造）时保持旧语义：runner 缺失 → warn 跳过。
    * scope 由 RouterService 按会话解析后传入（团队会话拉起团队作用域，2026-12-01
    * 团队作用域设计 §4.2）；生产接线 router-bootstrap → start-chain 的
-   * ensureMemberRuntime(instanceId, scope?)。
+   * ensureMemberRuntime(instanceId, scope, opts)。RouterService 两种作用域都显式传 scope；
+   * 第三参是这次拉起所在的会话（2026-12-17 验收缺陷修复波）：未配置模型的成员据此按该会话
+   * 的临时模型拉起（spec 2026-12-15 附录 C R-P14）。
    */
-  ensureRunner?: (assignmentId: string, scope?: RuntimeScope) => Promise<void>;
+  ensureRunner?: (
+    assignmentId: string,
+    scope?: RuntimeScope,
+    opts?: MemberRuntimeOptsContext,
+  ) => Promise<void>;
 }
 
 /** routeUserChat 的 plain 入参——任意输入源（event shape 适配、IPC、CLI）共用 */
@@ -655,6 +663,11 @@ export class RouterService {
    * runner 缺失时的自动拉起（同 runnerFor 的作用域解析）。作用域解析不出 → 不拉起、返回 false；
    * ensureRunner 未注入 → false；拉起抛错 → 原样上抛给调用方（调用方已有各自的 warn / 回执路径）。
    * 返回 true 仅表示 ensureRunner 已调用。
+   *
+   * 两种作用域都显式带上 scope 与 `{ sessionId }`（2026-12-17 验收缺陷修复波）：会话 id 是
+   * 未配置成员的冷启动出路的查找键（重算链按它查本会话对该成员的临时模型，spec 2026-12-15
+   * 附录 C R-P14）——四个自动拉起点（routeUserChat / 叫起 / routeDispatch / 补位启动）
+   * 都经这里，会话 id 在调用栈上现成带着。
    */
   private async pullUpRunner(sessionId: string, instanceId: string): Promise<boolean> {
     const scope = scopeForSession(sessionId, instanceId);
@@ -664,13 +677,7 @@ export class RouterService {
     }
     const { ensureRunner } = this.opts;
     if (!ensureRunner) return false;
-    if (scope.teamId === null) {
-      // 基础作用域单参调用——形状与改动前逐字节一致（既有测试的
-      // toHaveBeenCalledWith(assignmentId) 断言与 ensureMemberRuntime 的缺省参数都不受影响）
-      await ensureRunner(instanceId);
-    } else {
-      await ensureRunner(instanceId, scope);
-    }
+    await ensureRunner(instanceId, scope, { sessionId });
     return true;
   }
 
@@ -681,8 +688,9 @@ export class RouterService {
    * 不经过 TaskDispatcher——ephemeral chat 是即时响应，不走 assigned 任务队列。
    *
    * @returns 派发完成（runner.executeTask 自身 resolve 后本方法 resolve）；
-   *          runner 不存在时静默跳过并 warn 日志，不抛错；会话临时模型不可用时同样
-   *          不抛错（失败气泡已写入会话，见方法尾部的收口；kickoff 轮除外——照旧上抛）。
+   *          runner 不存在时静默跳过并 warn 日志，不抛错；本回合的模型不可用时
+   *          （会话临时模型不可用，或成员三层都没有模型）同样不抛错（失败气泡已写入会话，
+   *          见方法尾部的收口；kickoff 轮除外——照旧上抛）。
    */
   async routeUserChat(input: RouteUserChatInput): Promise<void> {
     let runner = this.runnerFor(input.sessionId, input.assignmentId);
@@ -759,16 +767,16 @@ export class RouterService {
     try {
       await this.dispatchClaimingLane(runner, input, expandedContext);
     } catch (err) {
-      // 会话临时模型不可用（spec 2026-12-15 §6.5）：用户手输消息的回合没有启动，AgentRunner
-      // 已把失败气泡写进会话——这里收口、不上抛，与拉起失败同口径（writeSpawnFailureBubble
-      // 只写气泡、不向调用方抛）。上抛的话 session:send 拒绝，renderer 会把已经落库的
-      // 用户消息恢复进输入框：时间线里有正文和气泡、输入框里又出现同一段正文，修好模型
-      // 后一回车就重发一遍。只认这一个错误类：其余失败语义不变。kickoff 轮走上面的分支
-      // 不经此处，照旧上抛（executor 据此把任务转 failed）；回执叫起 / 周期注入回落 /
-      // 人工答复叫起各有 catch，只留气泡。车道无需收拾：登记只在派发成功之后，占道由
-      // dispatchChatTask 的 catch 释放。
+      // 本回合的模型不可用（spec 2026-12-15 §6.5 与附录 C R-P14）：会话临时模型组不出载荷，或
+      // 成员三层都没有模型——用户手输消息的回合没有启动，AgentRunner 已把失败气泡写进会话。
+      // 这里收口、不上抛，与拉起失败同口径（writeSpawnFailureBubble 只写气泡、不向调用方抛）。
+      // 上抛的话 session:send 拒绝，renderer 会把已经落库的用户消息恢复进输入框：时间线里有
+      // 正文和气泡、输入框里又出现同一段正文，修好模型后一回车就重发一遍。只认这一个错误类：
+      // 其余失败语义不变。kickoff 轮走上面的分支不经此处，照旧上抛（executor 据此把任务转
+      // failed）；回执叫起 / 周期注入回落 / 人工答复叫起各有 catch，只留气泡。车道无需收拾：
+      // 登记只在派发成功之后，占道由 dispatchChatTask 的 catch 释放。
       if (err instanceof TurnModelUnavailableError) {
-        logger.info('会话临时模型不可用：用户消息的回合未启动，失败提示已写入会话（不向发送方上抛）', {
+        logger.info('本回合的模型不可用（会话临时模型不可用，或成员没有配置模型）：用户消息的回合未启动，失败提示已写入会话（不向发送方上抛）', {
           sessionId: input.sessionId,
           assignmentId: input.assignmentId,
           error: err.message,
@@ -1418,14 +1426,21 @@ export class RouterService {
    * （AgentUnavailableError——所属插件在本工作空间已停用）换成对应的标题，不再一律
    * 说「模型服务不可用」；其余错误（含「runner 未找到」的说明文字）标题与正文逐字
    * 不变。正文形状恒为 `${标题}\n||details||\n${detail}`。
+   * 第二个类型分支（2026-12-17 真机验收 D2）：成员配置与定义都没有模型
+   * （ModelNotConfiguredError——重算链 / buildSpawnOpts 抛出的类型化错误）单独一个标题——
+   * 真实原因是「未配置」，供应商没被删、密钥也没丢，把用户引向 设置 → 模型服务 查不出问题。
    *
    * @param err 拉起失败的原因：Error 取 message、其它值取 String()，落 details 段
    */
   private writeSpawnFailureBubble(input: RouteUserChatInput, err: unknown): void {
     const detailText = err instanceof Error ? err.message : String(err);
-    const title = err instanceof AgentUnavailableError
-      ? '智能体未能启动：所属插件在本工作空间已停用'
-      : '智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发';
+    let title = '智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发';
+    if (err instanceof AgentUnavailableError) {
+      title = '智能体未能启动：所属插件在本工作空间已停用';
+    } else if (err instanceof ModelNotConfiguredError) {
+      title =
+        '智能体未能启动：该智能体没有配置模型。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发';
+    }
     let agentUserId: string | undefined;
     try {
       agentUserId = (
