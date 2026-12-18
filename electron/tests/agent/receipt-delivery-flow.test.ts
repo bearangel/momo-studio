@@ -583,7 +583,10 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-leader', assignmentId: 'inst-pm' });
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-other', assignmentId: 'inst-sub' });
     await svc.routeUserChat({ sessionId: sess1, assignmentId: 'inst-pm', body: '给队长的补充' });
-    expect(pm.steer).toHaveBeenCalledWith('ssi-leader', '给队长的补充', undefined);
+    // 2026-12-16 回应义务（R1，调用点矩阵第 2 行）：a 步用户 steer 六参、第 6 参带 respond
+    expect(pm.steer).toHaveBeenCalledWith('ssi-leader', '给队长的补充', undefined, undefined, undefined, {
+      respond: true,
+    });
     expect(pm.executeTask).not.toHaveBeenCalled(); // 不另开队长回合（INV-2）
     expect(sub.executeTask).not.toHaveBeenCalled();
   });

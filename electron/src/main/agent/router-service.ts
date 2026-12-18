@@ -884,8 +884,12 @@ export class RouterService {
         // 注入并登记待确认（D19：注入不登记 = 丢已读确认与空闲重投）；任一
         // 失败落回 b/c/d（死通道收条目 / 占道派发——失败条目由新回合从历史
         // 读到；极端时序下已成功条目会与清单行并存，可接受——同一流同一时刻
-        // 的 steer 成败一致，常态是全部成功或全部失败）。routeUserChat 与
-        // 周期注入回落不带 receipts，走既有三参 steer（行为不变）
+        // 的 steer 成败一致，常态是全部成功或全部失败）。
+        // 回应义务（设计 2026-12-16-user-interjection-response R1，调用点矩阵第 2
+        // 行）：不带 receipts 的输入里，经 routeUserChat 到达的都是人的指令或
+        // 答复 → steer 显式带 respond，子进程读到后下一轮不带工具、先回应再继续
+        // 干活；叫起回合（turnKind='wake'——收尾提醒 / 超时收尾撞上在跑回合）不是
+        // 用户插话，维持三参、不带（上面的回执通道同样不带）
         if (opts?.receipts && opts.receipts.length > 0) {
           const items = opts.receipts;
           let allInjected = true;
@@ -913,7 +917,19 @@ export class RouterService {
             this.receiptDelivery.markInjected(items);
             return;
           }
-        } else if (runner.steer(mineEntry.streamSessionId, input.body, expandedContext)) {
+        } else if (input.turnKind === 'wake') {
+          if (runner.steer(mineEntry.streamSessionId, input.body, expandedContext)) return;
+        } else if (
+          runner.steer(mineEntry.streamSessionId, input.body, expandedContext, undefined, undefined, {
+            respond: true,
+          })
+        ) {
+          // R6 可观测性：普通插话注入成功留痕（此前这条路径零日志，排查只能靠
+          // 读思考内容）；叫起回合撞车不记——文案说的是用户消息
+          logger.info('用户消息已注入当前回合', {
+            sessionId: input.sessionId,
+            streamSessionId: mineEntry.streamSessionId,
+          });
           return;
         }
       }
@@ -1356,11 +1372,16 @@ export class RouterService {
     const targetAssignmentId = entries[entries.length - 1]!.input.assignmentId;
     const lane = getLaneOf(sessionId, targetAssignmentId);
     const laneRunner = lane ? this.runnerFor(sessionId, lane.assignmentId) : undefined;
+    // 回应义务（设计 2026-12-16-user-interjection-response R1，调用点矩阵第 4 行）：
+    // 周期进行中的用户输入（含人工答复）带 respond——子进程读到后先回应、再用
+    // 工具处理；不带 cycleEnded（那是周期超时聚合注入，在 cycle-lifecycle）
     if (
       lane &&
       laneRunner &&
       typeof laneRunner.steer === 'function' &&
-      laneRunner.steer(lane.streamSessionId, mergedInjectBody(entries), mergedContext, 'user_note')
+      laneRunner.steer(lane.streamSessionId, mergedInjectBody(entries), mergedContext, 'user_note', undefined, {
+        respond: true,
+      })
     ) {
       logger.info('周期用户输入已注入挂起回合', {
         sessionId,

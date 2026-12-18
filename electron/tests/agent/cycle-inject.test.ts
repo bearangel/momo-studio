@@ -858,6 +858,8 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(body).toContain('[用户补充 1/3] 第一条修正');
     expect(body).toContain('[用户补充 2/3] 第二条补充');
     expect(body).toContain('[用户补充 3/3] 第三条紧急');
+    // 回应义务（2026-12-16 R1，调用点矩阵第 4 行）：周期进行中的用户输入带 respond
+    expect((steer.mock.calls[0] as unknown[])[5]).toEqual({ respond: true });
     expect(exec).not.toHaveBeenCalled(); // 零新回合
   });
 
@@ -903,6 +905,8 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(stream).toBe('ssi-leader');
     expect(kind).toBe('user_note');
     expect(leader.steer.mock.calls[0]![1]).toBe('给队长的修正');
+    // 回应义务（2026-12-16 R1）：注入队长的流同样带 respond
+    expect(leader.steer.mock.calls[0]![5]).toEqual({ respond: true });
     // 不落到成员的流、不派发新回合
     expect(other.steer).not.toHaveBeenCalled();
     expect(leader.executeTask).not.toHaveBeenCalled();
@@ -1030,9 +1034,13 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     // 防抖窗口未开（无定时器残留）——到期后无第二次派发、无延迟注入
     await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
     expect(exec).toHaveBeenCalledTimes(1);
-    // 仅 steer 分流对死流的一次 no-op 尝试（既有死通道回退路径），非 user_note 注入
+    // 仅 steer 分流对死流的一次 no-op 尝试（既有死通道回退路径），非 user_note 注入：
+    // a 步形状（无 injectKind；2026-12-16 R1 起六参、带 respond），不是合批的 user_note 注入
     expect(steer).toHaveBeenCalledTimes(1);
-    expect((steer.mock.calls[0] as unknown[]).length).toBe(3);
+    const deadAttempt = steer.mock.calls[0] as unknown[];
+    expect(deadAttempt.length).toBe(6);
+    expect(deadAttempt[3]).toBeUndefined();
+    expect(deadAttempt[5]).toEqual({ respond: true });
   });
 
   it('C2-② 活流（探活命中）→ 防抖语义不变：窗口内不派发，8s 到期单发 user_note 注入', async () => {
@@ -1051,6 +1059,8 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(stream).toBe('ss-lane-probe');
     expect(body).toBe('活流修正');
     expect(kind).toBe('user_note');
+    // 回应义务（2026-12-16 R1，调用点矩阵第 4 行）：第 6 参带 respond
+    expect((steer.mock.calls[0] as unknown[])[5]).toEqual({ respond: true });
   });
 });
 

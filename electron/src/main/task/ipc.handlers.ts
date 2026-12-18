@@ -417,6 +417,9 @@ export async function steerTaskRouted(taskId: string, rawMessage: string): Promi
   // 本机执行分支（2026-11-19 任务会话形态分流）：执行节点==本节点（mode local /
   // group·node 调度落本机）→ 直接注入本机执行回合（AgentRunner.steer → 子进程
   // pendingSteers drain 统一落库），不经 hub、不要求 delegationRole out。
+  // 回应义务（设计 2026-12-16-user-interjection-response R1，调用点矩阵第 8 行）：
+  // 补充指令是用户的指令，steer 显式带 respond——子进程读到后下一轮不带工具、
+  // 先确认理解再继续
   if (isLocalExecution(task, createHubConfigStore(getDb()).read()?.nodeId ?? null)) {
     if (task.status === 'submitted') {
       // DEC-11 同语义：待裁决期 steer 会开出与验收单不一致的僵尸回合
@@ -434,7 +437,9 @@ export async function steerTaskRouted(taskId: string, rawMessage: string): Promi
         : null;
     const runner = laneScope !== null ? agentRunners.get(runtimeKey(laneScope)) : undefined;
     const steered =
-      lane !== null && runner !== undefined && runner.steer(lane.streamSessionId, message) === true;
+      lane !== null &&
+      runner !== undefined &&
+      runner.steer(lane.streamSessionId, message, undefined, undefined, undefined, { respond: true }) === true;
     if (!steered) {
       throw new Error('任务当前无执行回合（排队中或已结束），无法补充指令');
     }

@@ -85,8 +85,11 @@ describe('会话车道同步占道（routeUserChat 派发前）', () => {
     const p2 = router.routeUserChat({ sessionId: 's', assignmentId: 'a', body: '第二条' });
     await Promise.all([p1, p2]);
     expect(h.executeTask).toHaveBeenCalledTimes(1);
-    // 第二条等车道登记完成后注入第一回合（steer 恒 3 参：流 id / 正文 / 上下文）
-    expect(h.steer).toHaveBeenCalledWith(h.lastStreamSessionId, '第二条', undefined);
+    // 第二条等车道登记完成后注入第一回合（steer 六参：流 id / 正文 / 上下文 /
+    // 缺省 / 缺省 / 回应义务——2026-12-16 R1 起 a 步用户 steer 带 respond）
+    expect(h.steer).toHaveBeenCalledWith(h.lastStreamSessionId, '第二条', undefined, undefined, undefined, {
+      respond: true,
+    });
   });
 
   it('占道在派发失败时释放', async () => {
@@ -147,7 +150,9 @@ describe('会话车道同步占道（routeUserChat 派发前）', () => {
     await Promise.all([p1, p2]);
     // 死条目被收掉：两条消息只开一个回合，第二条注入第一条的流
     expect(h.executeTask).toHaveBeenCalledTimes(1);
-    expect(h.steer).toHaveBeenCalledWith(h.lastStreamSessionId, '第二条', undefined);
+    expect(h.steer).toHaveBeenCalledWith(h.lastStreamSessionId, '第二条', undefined, undefined, undefined, {
+      respond: true,
+    });
     expect(getLane('s')?.streamSessionId).toBe(h.lastStreamSessionId);
   });
 

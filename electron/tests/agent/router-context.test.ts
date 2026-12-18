@@ -78,10 +78,15 @@ describe('routeUserChat context 接线', () => {
     const ctx = { skills: [], files: [{ path: 'a.ts' }] };
     registerLane('s2', { taskId: null, streamSessionId: 'str-1', assignmentId: 'a1' }, { kickoff: false });
     await svc.routeUserChat({ sessionId: 's2', assignmentId: 'a1', body: '补充', context: ctx });
+    // 2026-12-16 用户插话回应义务（R1）：a 步 steer 六参——第 6 参带 respond、
+    // 第 4 / 5 参缺省
     expect(runner.steer).toHaveBeenCalledWith(
       'str-1',
       '补充',
       expect.objectContaining({ files: expect.any(Array) }),
+      undefined,
+      undefined,
+      { respond: true },
     );
   });
 
@@ -204,6 +209,16 @@ describe('周期合批合并 ExpandedContext（folders / sessions 透传）', ()
       ExpandedContext | undefined,
       string,
     ];
+    // 合批注入的 steer 形状（2026-12-16 R1，调用点矩阵第 4 行）：user_note +
+    // 无 cycleEnded + 第 6 参带 respond
+    expect(runner.steer).toHaveBeenCalledWith(
+      'ss-cycle-1',
+      body,
+      merged,
+      'user_note',
+      undefined,
+      { respond: true },
+    );
     expect(streamId).toBe('ss-cycle-1');
     expect(kind).toBe('user_note');
     expect(body).toContain('先看目录A和需求讨论');

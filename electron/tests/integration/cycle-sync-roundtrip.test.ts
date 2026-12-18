@@ -805,7 +805,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(killCalls(rigs.pmRigs[0]!.child)).toBe(0);
   });
 
-  it('② 中途修正：wait_chains 挂住回合 → 用户 8s 合批注入 → 等待 injected 解除 → 决策轮重派（锚点追加）→ 攒齐叫起交回即完成闭合（全程同一回合 + wake）', async () => {
+  it('② 中途修正：wait_chains 挂住回合 → 用户 8s 合批注入 → 等待 injected 解除 → 回应轮（不带工具）→ 决策轮重派（锚点追加）→ 攒齐叫起交回即完成闭合（全程同一回合 + wake）', async () => {
     installLlm([
       [
         {
@@ -830,6 +830,13 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
           { type: 'done', finishReason: 'tool_use' } as StreamDelta,
         ];
       },
+      // 回应轮（2026-12-16 用户插话回应义务 R2，调用点矩阵第 4 行）：8s 合批注入带
+      // respond——队长读到修正后的下一轮不提供工具、只能出文字；本轮不执行工具、
+      // 不结束回合，回应压回上下文后恢复工具进入决策轮
+      [
+        { type: 'text', content: '收到：FE 改用方案B，我来重派' },
+        { type: 'done', finishReason: 'stop' },
+      ],
       // 决策轮：用户方向修正已注入（[用户中途补充]），等待被 injected 解除——
       // B 链按修正重派（锚点追加）
       (msgs) => {
@@ -891,10 +898,33 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(pmChatCalls).toHaveLength(2); // 窗口内不打扰
     await vi.advanceTimersByTimeAsync(1);
 
-    // 注入 → 在册等待以 injected 解除（AL-R15）→ 队长决策轮（上下文含注入行）
+    // 真实链（2026-12-16 R1，调用点矩阵第 4 行）：合批注入经真实 AgentRunner.steer
+    // 下发到子进程——载荷精确形状：user_note、无 context / cycleEnded、带 respond
+    const injectSteer = rigs.pmRigs.flatMap((r) => r.sent).find((m) => m?.type === 'steer');
+    expect(injectSteer).toEqual({
+      type: 'steer',
+      streamSessionId: 'ss-pm-cyc2',
+      body: '方向修正：FE 改用方案B',
+      injectKind: 'user_note',
+      respond: true,
+    });
+
+    // 注入 → 在册等待以 injected 解除（AL-R15）→ 队长回应轮（不带工具）→ 决策轮
     await settleUntil(() => dispatchWaitMod.__pendingWaitCountForTest() === 0, '等待被注入解除');
-    await settleUntil(() => pmChatCalls.length >= 3, '队长进入决策轮');
-    const decisionRound = pmChatCalls[2]!;
+    // 回应轮（2026-12-16 R2）：注入后的第一次请求——上下文含注入行，脚本回纯文本
+    await settleUntil(() => pmChatCalls.length >= 3, '队长进入回应轮');
+    const respondRound = pmChatCalls[2]!;
+    expect(
+      respondRound.some(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('方向修正'),
+      ),
+    ).toBe(true);
+    // 决策轮（回应轮之后的那一拍）：回应已压回上下文（assistant 行），工具恢复
+    await settleUntil(() => pmChatCalls.length >= 4, '队长进入决策轮');
+    const decisionRound = pmChatCalls[3]!;
+    expect(
+      decisionRound.some((m) => m.role === 'assistant' && m.content.includes('收到：FE 改用方案B，我来重派')),
+    ).toBe(true);
     expect(
       decisionRound.some(
         (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('方向修正'),

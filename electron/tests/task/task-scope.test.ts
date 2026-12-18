@@ -125,7 +125,10 @@ describe('steerTaskRouted 车道 runner 按会话作用域取（§7.2）', () =>
     });
 
     await expect(steerTaskRouted(taskId, '补充指令')).resolves.toEqual({ ok: true });
-    expect(teamRunner.steer).toHaveBeenCalledWith('ss-team-lane', '补充指令');
+    // 2026-12-16 回应义务（R1，调用点矩阵第 8 行）：本机补充指令的 steer 六参、第 6 参带 respond
+    expect(teamRunner.steer).toHaveBeenCalledWith('ss-team-lane', '补充指令', undefined, undefined, undefined, {
+      respond: true,
+    });
     expect(baseRunner.steer).not.toHaveBeenCalled();
   });
 
@@ -147,7 +150,9 @@ describe('steerTaskRouted 车道 runner 按会话作用域取（§7.2）', () =>
     });
 
     await expect(steerTaskRouted(taskId, '补充指令')).resolves.toEqual({ ok: true });
-    expect(baseRunner.steer).toHaveBeenCalledWith('ss-base-lane', '补充指令');
+    expect(baseRunner.steer).toHaveBeenCalledWith('ss-base-lane', '补充指令', undefined, undefined, undefined, {
+      respond: true,
+    });
     expect(teamRunner.steer).not.toHaveBeenCalled();
   });
 });

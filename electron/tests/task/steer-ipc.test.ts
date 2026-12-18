@@ -264,7 +264,8 @@ describe('成功里程碑（跟踪会话本地写）', () => {
 // ── 本机 steer（2026-11-19 任务会话形态分流配套） ────────────────────────────
 // 执行节点==本节点（mode local / group·node 落本机）→ 直接注入本机执行回合
 // （AgentRunner.steer → 子进程 pendingSteers drain，落库由子进程统一），
-// 不经 hub、不需 delegationRole out。
+// 不经 hub、不需 delegationRole out。2026-12-16 起本机注入带回应义务
+// （steer 第 6 参 { respond: true }，设计 2026-12-16-user-interjection-response R1）。
 describe('steerTaskRouted 本机分支', () => {
   const steerCalls: Array<{ streamSessionId: string; body: string }> = [];
   // 执行会话必须是真实会话行（2026-12-01 团队作用域设计 §7.2：车道 runner 查找
@@ -306,6 +307,32 @@ describe('steerTaskRouted 本机分支', () => {
     const r = await steerTaskRouted(id, '先 ls -la 再总结');
     expect(r).toEqual({ ok: true });
     expect(steerCalls).toEqual([{ streamSessionId: 'stream-1', body: '先 ls -la 再总结' }]);
+    expect(forwarderMock).not.toHaveBeenCalled();
+  });
+
+  it('本机注入带回应义务：steer 六参、第 6 参 { respond: true }（设计 2026-12-16 R1，调用点矩阵第 8 行）', async () => {
+    const id = seedLocalTask({ status: 'in_progress' });
+    // runner 是进程边界 mock——断言 steer 收到的真实实参形状（上面的 armRunner
+    // 只记流 id 与正文两参，看不到回应义务标记）
+    const steer = vi.fn().mockReturnValue(true);
+    agentRunners.set('inst-exec', { steer } as unknown as AgentRunner);
+    registerLane(execSessionId, {
+      taskId: null,
+      streamSessionId: 'stream-respond',
+      assignmentId: 'inst-exec',
+    });
+
+    await expect(steerTaskRouted(id, '  先 ls -la 再总结  ')).resolves.toEqual({ ok: true });
+
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer).toHaveBeenCalledWith(
+      'stream-respond',
+      '先 ls -la 再总结',
+      undefined,
+      undefined,
+      undefined,
+      { respond: true },
+    );
     expect(forwarderMock).not.toHaveBeenCalled();
   });
 
