@@ -439,12 +439,16 @@ export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<bool
 
 /** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。返回是否成功（D19）。
  *
- *  钉住的模型（评审 Minor 8 / 控制者裁定 46，设计附录 C R-P14 ⑥）：靠会话临时模型拉起的池，
- *  成员配置与定义都没有模型——常规重算必抛「未配置」，此前之后**所有**池内重配置都到不了它
- *  （技能、MCP、钩子、成员能力，不只是模型；要等池回收后下一次按需拉起才读到新配置）。
- *  常规重算抛 ModelNotConfiguredError、且该作用域已有配置（底座就是当时的临时模型）时，以
- *  底座的模型为「钉住的模型」再算一次：其余配置按当前状态重算，模型沿用底座的。底座只是兜底
- *  ——轮级显带模型或失败关闭的保证在回合起点（AgentRunner.resolveTurnModelOverride）。
+ *  钉住的模型（评审 Minor 8 / 控制者裁定 46，设计附录 C R-P14 ⑥）：常规重算只认「成员配置 ?? 定义」
+ *  ——成员配置与定义此刻都没有模型的池必抛「未配置」，此前之后**所有**池内重配置都到不了它
+ *  （技能、MCP、钩子、成员能力，不只是模型；要等池回收后下一次按需拉起才读到新配置）。走到这里的
+ *  有两种池：靠会话临时模型拉起的（成员配置与定义一直没有模型），和建模时成员 / 定义**曾有**模型、
+ *  之后被清掉的（定义的模型写空、marketplace 重装置 null——定点复审 Minor ②）。
+ *  常规重算抛 ModelNotConfiguredError、且该作用域已有带供应商的配置可钉时，以现有底座的模型为
+ *  「钉住的模型」再算一次：其余配置按当前状态重算，模型沿用底座的。底座只是兜底——轮级显带模型
+ *  或失败关闭的保证在回合起点（AgentRunner.resolveTurnModelOverride），两种池都一样安全；唯一
+ *  差别在后一种池：钉住后底座的思维配置回落到模型级（keepModel 不带思维配置），只在解析链抛错、
+ *  不带 model 派发（R-P5）时可观测。
  *  两次都不成才走下面的 warn 并返回 false；成功时与其余成员一致，不再有「部分失败」的返回。 */
 async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
   const key = runtimeKey(scope);
