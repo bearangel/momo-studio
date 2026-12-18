@@ -1,6 +1,6 @@
 # 成员级模型配置与会话临时模型设计
 
-- 状态：已实现，待负责人验收（2026-12-17 全量门禁：electron 793 文件 / 9281 用例里 **1 条失败**——`tests/sandbox/win-process-view.test.ts` 的断言对检出路径长度的脆弱依赖〔K1，不是 main 的缺陷〕——其余通过，renderer 315 文件 / 5231 用例全绿，见附录 C 末段；**终审修复波（2026-12-17，最终代码 `1ee02c4c`）之后重跑的全量门禁**：electron 793 文件 / 9288 用例里仍是那 1 条失败，renderer 315 文件 / 5240 用例全绿，见附录 C 末段。Builder Check 结果见附录 B；实施期修订见附录 C。**头部芯片的收缩方案（R-P10，含 Ruling 41 的 16px 下限）待负责人在预览门禁确认**；真机验收、真实双节点与 Windows 未验）
+- 状态：已实现，待负责人验收（2026-12-17 全量门禁：electron 793 文件 / 9281 用例里 **1 条失败**——`tests/sandbox/win-process-view.test.ts` 的断言对检出路径长度的脆弱依赖〔K1，不是 main 的缺陷〕——其余通过，renderer 315 文件 / 5231 用例全绿，见附录 C 末段；**终审修复波（2026-12-17，最终代码 `1ee02c4c`）之后重跑的全量门禁**：electron 793 文件 / 9288 用例里仍是那 1 条失败，renderer 315 文件 / 5240 用例全绿，见附录 C 末段。Builder Check 结果见附录 B；实施期修订见附录 C。**头部芯片的收缩方案（R-P10，含 Ruling 41 的 16px 下限）待负责人在预览门禁确认**；隔离真机验收已于 2026-12-17 做过（报告 `.omo/qa-reports/2026-12-17-member-session-model-override/report.md`，pass 22 / 总 27；查出的 D1 / D2 / D3 已在验收缺陷修复波修掉——附录 C R-P14，修复后的回归验收待做）；真实双节点与 Windows 未验）
 - 行号总注：正文里的行号是**设计时**的位置，此后代码几经改动已经漂移——一律以当前代码为准；要定位时按函数名 / 符号名查。
 - 日期：2026-12-15
 - 分支：`feat/member-session-model-override`
@@ -120,7 +120,7 @@ applyMemberModel(def: AgentDefinition, memberModel): AgentDefinition
 
 | # | 位置 | 现状 | 改法 | 层 |
 |---|---|---|---|---|
-| 1 | `agent/member-runtime-opts.ts` `buildMemberRuntimeOpts` | 读定义的模型 | `applyMemberModel` 后再走原校验链 | 成 |
+| 1 | `agent/member-runtime-opts.ts` `buildMemberRuntimeOpts` | 读定义的模型 | `applyMemberModel` 后再走原校验链。验收缺陷修复波（R-P14）补：带 `opts.sessionId` 时未配置成员按本会话的临时模型拉起（仅拉起链——会话 id 由 `pullUpRunner` / `task/resume.ts` 透传；重配置不带会话，照旧抛「未配置 modelProviderId」） | 成（拉起链另认会话临时，仅此一条出路） |
 | 2 | `agent/init-runtime.ts:56-67`（开机恢复） | 同上 | 同上 | 成 |
 | 3 | `agent/ipc.handlers.ts` `agent:start`（:458-484） | 同上 | 同上 | 成 |
 | 4 | `agent/preset-team-bootstrap.ts` `fromWorkspaceDefault`（:103-111） | 读默认成员的定义模型 | `resolveMemberModel` | 成 |
@@ -206,6 +206,7 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 
 - **解析链自身读库抛错**（仅基础设施一类：`getDb()` / SQL 错误——此刻「有没有临时模型」不可判）→ warn 后**不带 `model` 照常派发**，不让一次读库故障卡住全部回合（与工具预算解析的降级同口径）。
 - **临时模型在场但组不出载荷**（供应商已删 / 密钥缺失 / 模型解析失败，§6.5），或载荷过不了接收侧的形状守卫 → 不静默回落到配置模型，该回合以错误收尾。数据与配置问题全部在 `buildTurnModelOverride` 里抛，边界划在「知不知道有临时模型」。
+- **三层都没有模型**（验收缺陷修复波，R-P14）：`resolveTurnModel` 回 null 且成员行在——未配置成员靠会话临时模型拉起来之后，运行时的底座就是当时的临时模型；临时模型清掉之后再「不带 `model`」派发，子进程会静默用底座上的旧模型。所以这一轮同样以错误收尾（可见性与上一条同两路）。成员行不存在不在其列（解析链对它同样回 null，维持不带 `model` 照常派发的既有行为）。
 
 ### 6.4 并发闸门的供应商口径
 
@@ -230,7 +231,7 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 
 - 校验：成员存在；供应商存在；`thinkingJson` 形状经 `assertThinkingConfigShape`。模型名不校验是否在列表里（与 `updateAgentDefinition` 一致）。载荷形状先验（IPC 入参不可信）：`model` 非对象 / 缺模型名 / `instanceId` 非字符串 / 缺 `model` 键都报人话错误。
 - 写入只落 `workspace_agent_members` 三列——经叶子 `agent/member-model-store.ts` 的 `writeMemberModelOverride`（三列恒同时写 / 同时清，不留半截行；`UPDATE` 命中 0 行按「成员不存在」抛错，不当写成功）。写入方三处共用它：本 IPC、智能体自改（§7.3）、跨节点镜像落位（§11）。
-- 成员在线时 `reconfigureMemberRuntime(instanceId)`（池内重配置，在跑回合不变）；离线成员不触发。随后广播 `agent:runtimeChanged`（成员列表刷新）；返回值即带现算 `modelOverride` / `effectiveModel` 的成员载荷。
+- 成员在线时 `reconfigureMemberRuntime(instanceId)`（池内重配置，在跑回合不变）；离线成员不触发。随后广播 `agent:runtimeChanged`（成员列表刷新）与一次 `session:listChanged`（激活会话重拉成员——验收缺陷 D3，R-P14；渲染层既有的处理器，零改动）；返回值即带现算 `modelOverride` / `effectiveModel` 的成员载荷。
 - handler 在写库前没有 `await`（与 `setSkillCategory` 同款纪律）——IPC 按到达顺序同步写，连续两次设置终值是最后一次。
 
 ### 7.2 会话临时模型
@@ -254,7 +255,7 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 实施期补充：
 
 - `model` 入参是 `{ providerId, modelName }`，不带思维配置——落成员配置时 `thinkingJson` 恒为 null（跟随模型级）。**没有清除成员配置的入参**：智能体不能经这个工具恢复「跟随定义」（R-P8，已知限制，§15）。
-- 重配置按「改配置不停机」：写了定义级字段 → 该定义的全部运行成员池内重配置（发起者除外，发起者自身即时重配置）；只带 `model`、目标是别的成员 → 目标在线才即时重配置，不在线不触发（下次拉起自然读到）。返回值多一个 `model: { appliedTo: 'member', instanceId, providerId, modelName }`——出现即表示本次写入了，向用户复述时以它为准，不要拿 `definition` 上的模型字段当结果。
+- 重配置按「改配置不停机」：写了定义级字段 → 该定义的全部运行成员池内重配置（发起者除外，发起者自身即时重配置）；只带 `model`、目标是别的成员 → 目标在线才即时重配置，不在线不触发（下次拉起自然读到）。返回值多一个 `model: { appliedTo: 'member', instanceId, providerId, modelName }`——出现即表示本次写入了，向用户复述时以它为准，不要拿 `definition` 上的模型字段当结果。op 成功后经 `resource-ops-bridge` 广播一次 `session:listChanged`（验收缺陷 D3，R-P14——按 op 判，`updateProfile` 成功即发；激活会话的头部芯片与成员面板据此不切会话就刷新）。
 - 确认卡（`AgentOpConfirmCard`）的目标按与写入同一条规则定（`profileTouchesDefinition`）：只带 `model` → **成员目标**（卡片不再说在改预设定义、不再提示「确认后自动重启」）；带任一定义级字段（名称 / 描述 / 提示词 / 图标 / 禁用工具——键在但形状不对也按定义算，宁可把影响面说大）→ 定义目标，其中 `model` 一行标「仅本工作空间该成员，不动定义」。此前对 `updateProfile` 恒标「定义（全部工作空间生效）」，把只带 `model` 的影响面说大（计划漏列这个卡片，评审查出后补）。
 
 ## 8. 类型与 IPC 载荷
@@ -277,6 +278,8 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 旧载荷兼容：`sessionModel` / `configuredModel` 缺省时界面按「跟随配置、模型名未知」处理，不崩。生效模型为空（未配置）的成员，会话头部的芯片显示「未配置」且浮层可用——会话临时模型正好是给它临时指定一个模型的出路。
 
 实施期：上述新字段在两侧类型里声明为**可选且可空**（`modelOverride?: MemberModelRef | null` 等，沿用 `unavailableReason?` 的先例）——消费方要同时处理缺键与 null：界面缺键按「未配置」处理、浮层可用、选了就调用；模型名为**空串一律按「没有」**（空串的临时不算临时、空串的配置不算配置；`model_name` 列 NOT NULL 但可以是空串，解析链只判两列非 NULL、不判空串——界面自己兜住）。`MemberModelRef` 两侧同型，由契约用例逐字比对（`tests/agent/agent-queries-member-model.test.ts`「跨 workspace 契约」）。
+
+验收缺陷修复波（附录 C R-P14）——上面那句「出路」此前落不了地：未配置成员的运行时由**首个带临时模型的回合**按需拉起（拉起链会话感知；开机初始化照旧跳过这类成员，所以首个回合含一次冷启动耗时）；临时模型清掉之后该成员的回合以明确错误收尾（回合起点的失败关闭），不会静默用运行时里残留的旧底座模型。
 
 ## 9. 界面
 
@@ -315,6 +318,7 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 - 芯片显示的是**主智能体**的模型（带 `isLeader` 的成员，没有则取第一个）；会话没有任何成员 → 不渲染芯片。主智能体的身份以会话列表行的成员为准（永远属于当前会话）；模型数据只有当 store 里的成员清单确实属于本会话（`membersSessionId`）时才读它——切会话的窗口里清单还是上一个会话的，而同一实例在两个会话里各有各的临时模型。
 - 数据刷新（选择类界面的数据源必须是新鲜的）：切换 / 恢复 / 同步后 `store.setModelOverride` 用 **IPC 返回的清单**更新 `members`；打开浮层时**无条件**后台重拉当前会话成员（先渲染缓存、异步对齐）——空会话上删供应商会清掉临时行却不落提示行、没有消息推送（终审修复波起主进程在清除后广播一次 `session:listChanged`，界面重拉列表与激活会话成员，芯片与成员面板不再停在旧值；浮层打开时的重拉仍保留）；当前会话的系统行到达时尾部防抖 150ms 重拉成员（一批派发链落定就是一串系统行，只重拉一次；别的会话的行与普通消息行不触发）。
 - 切会话时浮层与同步窗收起，不对已过期的会话提交；全局新建会话发起器打开时收起模型浮层（避免双浮层叠放抢 Enter / Esc，同对象胶囊的 I-2）。
+- 成员配置或它跟随的定义模型在别处被改（验收缺陷 D3，附录 C R-P14）：成员编辑弹窗（`agent:setMemberModel`）、智能体配置弹窗 / 定义编辑（`agent:updateDefinition` 带模型三字段任一）、`update_profile` 工具——主进程写后广播一次 `session:listChanged`，界面重拉会话列表与激活会话的成员，芯片与成员面板**不切会话**就显示新值。此前这三处只刷新（或不刷新）工作空间成员清单，会话成员清单没人重拉，芯片停在旧值直到切会话 / 打开浮层 / 来系统行。
 - 失败：主进程的中文原话经 toast 显示（`useModelOverride`，与成员面板同一份），不弹同步窗、芯片保持原态。
 
 ### 9.4 两级联动浮层（新组件，经 portal 挂载）
@@ -470,9 +474,11 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 15. `model` 块坏形状（缺字段 / 类型错）：回合不中断、进程不退出、回落 `AGENT_CONFIG` 的模型；整块忽略、不做部分采用。
 16. 镜像落位规则（§11 表）：链①②写成员覆盖且不看定义（**例外 R-P13**：链①②选中的供应商与模型就是目标定义已有的 → 不写、成员跟随定义）、链③只在定义无模型时写、自愈②写成员覆盖、定义零写入。
 
-App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、预期与要留的证据见计划文末「验收清单」**（`docs/plans/2026-12-16-member-session-model-override.md`；12 个场景，除单人 / 协作切换、成员编辑、重启保留之外，还有存量会话升级后行为不变、builtin 预设成员单独设置模型、空会话上删供应商、1440 宽头部工具区等）。消费面矩阵见 `.omo/feature-matrices/2026-12-15-member-session-model-override.md`（W1–W4 随设计落盘；W5 的自动化证据已于 2026-12-17 回填，App 级验收一栏待真机验收）。**真机验收尚未做**——收尾只跑了全量门禁（结果见附录 C 末段）。
+App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、预期与要留的证据见计划文末「验收清单」**（`docs/plans/2026-12-16-member-session-model-override.md`；12 个场景，除单人 / 协作切换、成员编辑、重启保留之外，还有存量会话升级后行为不变、builtin 预设成员单独设置模型、空会话上删供应商、1440 宽头部工具区等）。消费面矩阵见 `.omo/feature-matrices/2026-12-15-member-session-model-override.md`（W1–W4 随设计落盘；W5 的自动化证据已于 2026-12-17 回填，App 级验收一栏待真机验收）。**真机验收尚未做**——收尾只跑了全量门禁（结果见附录 C 末段）。*（2026-12-17 更正：隔离真机验收此后已做过，查出 D1 / D2 / D3 三条缺陷并在验收缺陷修复波修掉——见附录 C 末段与 R-P14；修复后的回归验收待做。）*
 
 17. 实施期补的锁（不在原清单）：直读锁（`member-model-lookup-lock.test.ts`）与叶子锁（`member-model.test.ts` 末尾）；`routeUserChat` 对临时模型不可用的收口三态（用户手输不上抛 / kickoff 仍上抛 / 别的错误照旧上抛）；`agent:setMemberModel` 写库前无 `await`；生产者侧用接收侧守卫自检；真实 fork dist 产物的跨进程契约（带合法块与坏块各一条）；`session:setModelOverride` 的载荷形状先验与三处成对；系统行重拉的尾部防抖与成员清单归属（`membersSessionId`）；头部芯片收缩的类名契约（根无 `min-w-*`、网格轨道与垫片的类名全集）。终审修复波补的锁：镜像链①②与目标定义同模型时不写覆盖（三种变异各自有牙）；模板兜底回写后用新定义拉起（`agent:addMember` / `agent:start` 各一条 + 兜底不可用的零写入对照）；删供应商清临时行后广播一次（不广播 / 无条件广播 / 按会话各广播 / 去掉成员排序四种变异）；直读锁的投影写法两列都计次（模型名投影改成逐列 `COALESCE` 即红）；浮层关闭时不抢别处的焦点（去掉判断 / 漏掉 body / 漏掉「仍在浮层里」三种变异）；成员卡片与成员编辑弹窗的空串模型名、`modelLabelOf` 与「常量只留一份」的源码锁；芯片主体按钮的可访问名；「临时」标记定值单一出处。
+
+18. **验收缺陷修复波的锁**（隔离真机验收 D1 / D2 / D3，附录 C R-P14；每条新锁都有变异证明，见 `.superpowers/sdd/2026-12-16-member-session-model-override/acceptance-fix-report.md`）：`tests/agent/unconfigured-member-pullup.test.ts`——`拉起链会话感知：未配置成员按会话临时模型拉起（buildMemberRuntimeOpts）`（7 条：临时模型拉起成功 / 没带 sessionId 抛原句 / 该会话没有临时行抛原句 / 成员自己有配置时不走回落 / 解析链读库抛错抛原句且有 warn / 解析链报出的不是会话临时这一层不采用 / 抛出的是 `ModelNotConfiguredError` 本身）、`透传：会话 id 从拉起点一路带到重算链`（4 条：`ensureMemberRuntime` 基础 / 团队作用域、不传 opts 的既有形状、`task/resume.ts`）、`生产接线：未配置成员的会话发消息（运行时不在位）`（3 条：有临时模型即按需拉起且回合载荷带 `model` / 没有临时模型时失败气泡标题指向真实原因 / 临时模型清掉后再发消息以明确错误收尾、不静默用旧底座）；`tests/agent/turn-model-override.test.ts` › `成员三层都没有模型：回合以明确错误收尾，不静默用运行时里的底座（spec 附录 C R-P14）`（6 条：即时对话回合合成 `start` + `end(error)` / 抛的是 `TurnModelUnavailableError` / `routeUserChat` 不上抛且 kickoff 仍上抛 / 派发轮 / 断点续跑轮 / 成员行不在的 runner 不在此列）；`tests/agent/router-service.test.ts` › `routeUserChat spawn 失败 → 错误气泡（D2）` 补「未配置模型错误（`ModelNotConfiguredError`）→ 气泡标题指向真实原因」；`tests/agent/dispatch-provider-gate.test.ts` 补「补位启动的自动拉起带会话 id」；既有七处 `ensureRunner` 调用形状断言改准（第三实参 = `{ sessionId }`：`router-leader` 2 处、`router-scope` 1 处、`router-dispatch-pullup` 2 处、`receipt-delivery-flow` 2 处、`cycle-idle-edge` 1 处）；`tests/task/resume.test.ts` 与 `task-scope.test.ts` 的夹具给定义补上模型（它们的续跑用例以「成员有可用模型」为前提）。D3：`tests/agent/set-member-model.test.ts` › `agent:setMemberModel 写后广播 session:listChanged`（2 条）与 `写库前没有 await（回归锁）` 补 1 条；`tests/agent/ipc-handlers.test.ts` › `agent:updateDefinition 改了模型 → 写后广播会话列表`（3 条）；`tests/agent/resource-ops-bridge.test.ts` › `updateProfile 成功后广播会话列表`（3 条）；渲染层集成用例 `renderer/src/components/im/SessionModelChip.refresh.test.tsx`（3 条：真实 `subscribeSessionChannels` + 真实芯片与成员面板，广播到达后不切会话显示新模型名、`membersSessionId` 不变、没有广播就不重拉）。
 
 ## 15. 已知限制
 
@@ -494,7 +500,8 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 - 模型 + 能力同时改且成员在线时仍进「待重启」提示（文案对模型不准确——模型下一轮已生效）；成员目标的确认卡不带生效时机说明。两项留终审分诊。
 - 会话头部约 540px 以下仍溢出约 32px——来源是 240px `shrink-0` 的团队胶囊（2026-12-14 设计）与定宽工具区，既有问题、另行立项；本设计的芯片还让「右侧工具按钮文字折成两行」在更宽的列就出现（720px 有待办时）——记 **K7，不在本分支修、另行立项**（Ruling 40，R-P10 知悉项 ③）：给触发按钮加 `shrink-0 whitespace-nowrap` 的修法候选**不可用**（实测把「任务 / 在途」推出头部），方向是「标签整体换到图标下方」或「窄时只留图标」，硬约束是工具不被推出头部。
 - Tab 不圈在浮层内（两级浮层与同步弹窗都是——`Dialog` 原子件同样不圈 Tab）：按 Tab 可以走到浮层后面的页面上；`SyncModelDialog` 关闭后焦点还会落到 `body`。
-- `loadMembers` 没有「过期回包」守卫（后发先至的回包会覆盖新会话的成员清单）——既有的竞态，本分支多了触发源（浮层打开、系统行重拉、删供应商后的会话列表广播）（打开浮层时的无条件重拉、系统行到达的防抖重拉）；另行立项。
+- `loadMembers` 没有「过期回包」守卫（后发先至的回包会覆盖新会话的成员清单）——既有的竞态，本分支多了触发源（浮层打开、系统行重拉、删供应商后的会话列表广播）（打开浮层时的无条件重拉、系统行到达的防抖重拉）；另行立项。验收缺陷修复波又多一个触发源（生效模型写入后的一次 `session:listChanged`，R-P14）——刻意没有走「`onRuntimeChanged` 里顺带重拉」那条路，免得运行时每次启停都给这个竞态加一次机会。
+- **未配置成员的冷启动出路带来的三条（R-P14）**：① 开机初始化照旧跳过这类成员——重启后它的首个带临时模型的回合含一次冷启动耗时（与「零 runner 重启后的第一条消息」同款，不是回归）；② 靠临时模型拉起来的池在池内重配置里仍然算「未配置」（`doReconfigureScope` 不带会话）——全量重配置的触发源（供应商更新、技能安装 / 更新等）每来一次，这个作用域就 warn 一句「运行时重配置失败（旧代际继续服务）」，调用方那里表现为「部分失败」，旧代际继续用临时模型服务；给成员配上模型（`agent:setMemberModel` / `agent:updateDefinition`）之后下一次重配置即自愈；③ 模板兜底回写（`agent:addMember` / `agent:start` 把全局默认模型写进没有模型的定义）**不重配置该定义的其它在线成员**（既有行为）——若其中一个成员此刻正靠会话临时模型运行，它的运行时底座仍是临时模型；之后它所在会话的临时模型被清掉，回合解析到的是定义上刚补的模型（`source === 'definition'`，不按轮下发），子进程实际用的却还是底座上的临时模型，直到下一次重配置才对齐。窗口很窄（未配置成员 + 临时模型拉起 + 定义经兜底回写获得模型 + 清掉临时模型），记为已知限制；`agent:updateDefinition` 会重配置该定义的全部在线成员，不走兜底的那条路没有这个问题。
 
 ## 16. 裁定记录
 
@@ -564,9 +571,12 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 | R-P11 | §9.4「成员面板里的浮层右缘对齐被点的控件」为**笔误**：成员行浮层贴**第二行容器**右缘；头部浮层贴**芯片根**（芯片左缘，芯片底 + 4px）。落点与已确认的预览截图一致（按控件右缘对齐会偏左 109–128px） | 任务 11+12 评审 Important ②，Ruling 26 |
 | R-P12 | 其它经评审接受、不另开编号的实施口径。**载荷**：新字段「可选且可空」（Ruling 8）。**口径**：成员配置在场 = 供应商与模型名两列皆非空（半截行跟随定义）；`agent-model-ref.ts` 的投影由逐列 `COALESCE` 改为同口径的 `CASE WHEN`，判据收成一份常量供闸门共用；库口径的在跑集合改为全部供应商的闸门在跑集合。**落点**：会话感知的供应商解析放 `routeDispatch`、闸门接收已解析的供应商（Ruling 6 的延续）。**不可用收口**：`TurnModelUnavailableError` 挪到零依赖叶子 `agent/turn-model-unavailable-error.ts`（Ruling 14），`routeUserChat` 对用户手输不上抛、kickoff 仍上抛。**确认卡**：目标按「是否带定义级字段」判，成员目标不再提示自动重启（Ruling 16）。**同步弹窗**排除不可用成员（Ruling 27）。**成员卡片**：标记右缘绝对定位（Ruling 23）；顺带修「悬停操作行挤没模型名」（K6，Ruling 24）。**镜像自愈①** 保留 `thinkingJson`（K5，Ruling 20）。直读锁的 `resource-ops.ts` 条目保留为「定义层合法消费面」（Ruling 18）。终审后定稿（原「编号暂拟」一句作废）。 | 执行台账 |
 | R-P13 | §5.3 表下说明 / §11 表与实施期细化 / §14 第 16 条：镜像配平链①②选中的供应商与模型**正是目标定义已绑定的**（同 `providerId` 同 `modelName`）→ **不写成员覆盖、成员跟随定义**。原文「链①②命中不看定义有没有模型」对这种情形是过度覆盖——写了模型也不会变，却把定义的思维配置换成 null（成员覆盖不继承定义的），相对 main 是回退，且与链③「定义已有模型则成员跟随定义」自相矛盾。同供应商不同模型照常写；「成员跟随定义」日志与链③同形态 | 整分支终审 A Important #1，Ruling 36 |
+| R-P14 | **未配置成员的冷启动出路 + 回合起点的失败关闭 + 失败气泡按错误类型分流 + 生效模型写入后的刷新**（隔离真机验收缺陷 D1 / D2 / D3，2026-12-17 修复波）。① **拉起链会话感知**（§5.3 #1 / §8 末段）：§8 承诺「会话临时模型正好是给未配置成员临时指定一个模型的出路」，但拉起链只认「成员配置 ?? 定义」——未配置成员永远起不了池（开机初始化跳过它），临时模型救不了冷启动。改：`buildMemberRuntimeOpts(instanceId, teamId, opts?: { sessionId? })`——成员配置与定义都没有模型时，带了会话 id 且本会话对它有临时模型（解析链报 `source === 'session'`）→ 按临时模型装配（密钥按临时模型的供应商解析）；会话 id 由 `RouterService.pullUpRunner`（routeUserChat / 叫起 / routeDispatch / 补位启动四个自动拉起点）与 `task/resume.ts`（任务的执行会话）显式透传到 `ensureMemberRuntime`；其余情形逐字保持原句「未配置 modelProviderId」（没带会话 / 该会话没有临时行 / 解析链读库抛错——warn 后按「没有」处理 / 解析链报出的不是会话临时这一层）。重配置（`doReconfigureScope`）与开机初始化不带会话，照旧抛错——**临时模型的写入与清除仍然不触发任何重配置**，这里的拉起是用户发消息引起的按需冷启动。② **回合起点的失败关闭**（§6.3 / §6.5）：未配置成员的运行时底座就是拉起时的临时模型；临时模型清掉之后若照旧不带 `model` 派发，子进程会静默用底座上的旧模型。改：`resolveTurnModel` 回 null 且成员行在（成员配置 / 定义 / 会话临时三层皆空）→ 复用「临时模型不可用」的两路可见性（即时对话回合合成 `start` + `end(error)`、`routeUserChat` 收口不上抛；派发轮 / 断点续跑轮照旧上抛 `TurnModelUnavailableError`），文案逐字「该智能体没有配置模型，本轮未启动。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发。」。**成员行不存在不在失败关闭之列**——解析链对「成员行不存在」与「三层皆空」都回 null，前者维持「不带 model 照常派发」的既有行为（整仓几十条不经成员表构造 runner 的用例锁的就是这一支；新增 `hasMemberRow` 探针区分，只看成员行、不读模型列）。③ **失败气泡标题分流**（D2）：两处「未配置 modelProviderId」抛点改抛零依赖叶子 `ModelNotConfiguredError`（message 逐字不变），`writeSpawnFailureBubble` 对它换标题「智能体未能启动：该智能体没有配置模型。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发」——此前一律说「模型服务不可用（供应商已删除或密钥丢失）」，把用户引向设置 → 模型服务；`AgentUnavailableError` 与其余分支逐字不变。④ **生效模型写入后的刷新**（§9.3 / D3）：成员配置或它跟随的定义模型在别处被改之后，激活会话的头部芯片停在旧值。机制取主进程侧——三个写入点写后广播既有的 `session:listChanged`（`agent:setMemberModel` 写库之后、与之同一个同步段；`agent:updateDefinition` 入参带模型三字段任一；`update_profile` 经 `resource-ops-bridge` 在 `updateProfile` 成功后——按 op 判、不细分是否带 `model`，定义级字段也会改会话成员清单上的显示名），渲染层零改动。不选渲染层侧（在 `onRuntimeChanged` 里顺带重拉）的理由：那条通道在运行时每次启停 / 开机都会发，会平白给 `loadMembers` 的过期回包竞态（§15）加触发源，且 `agent:updateDefinition` 根本不发 `runtimeChanged`。其余写入点的逐点裁定见消费面矩阵「验收缺陷修复波」一节 | 隔离真机验收 D1 / D2 / D3，2026-12-17 修复波 |
 
 **收尾全量门禁（2026-12-17，最终代码 `4b8892ea`）**：`npx pnpm@9.0.0 build` 退 0（fork 级用例依赖的 `electron/dist` 为新鲜产物）→ `typecheck` / `lint` 退 0 → 两个 workspace **依次**各跑一遍（不并行）：electron `Test Files 1 failed | 789 passed | 3 skipped (793)`、`Tests 1 failed | 9261 passed | 19 skipped (9281)`——唯一失败是 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`，**不是 main 的缺陷**：实现把 stderr 摘要截到 200 字符（`win-process-view.ts` 的 `STDERR_SUMMARY_MAX_CHARS`），本 worktree 的 Electron 二进制路径有 190 字符，`bad option` 被截成 `bad opti`、断言落空；主检出的路径 142 字符，断言落在截断点之前（按字符串算术推算，未在主检出实测）。同一 worktree 的基线（`main@b55df70f`）同样失败、单文件单跑 3 次确定性复现；本分支未触碰 `sandbox/`，不修——要修的是这条断言对截断点附近片段的依赖，另行立项。3 文件 / 19 用例为平台条件跳过；renderer `Test Files 315 passed (315)`、`Tests 5231 passed (5231)`。较基线（electron 780 文件 / 9017 用例、renderer 310 文件 / 5023 用例）净增 electron 13 文件 / 264 用例、renderer 5 文件 / 208 用例。**真机验收、真实双节点与 Windows 未验。**
 
 **终审修复波之后的收尾全量门禁（2026-12-17，在 `fa29bc18` 上取数——最终代码为 `1ee02c4c`，其后只有文档提交）**：build / typecheck / lint 退 0；electron `Test Files 1 failed | 789 passed | 3 skipped (793)`、`Tests 1 failed | 9268 passed | 19 skipped (9288)`（唯一失败仍是上面那条断言）；renderer `Test Files 315 passed (315)`、`Tests 5240 passed (5240)`。较基线净增 electron 13 文件 / 271 用例、renderer 5 文件 / 217 用例。
 
 **终审修复波（2026-12-17；三份整分支终审 A 主进程 / B 渲染层 / C 文档的发现合成一次处理，清单与报告在 `.superpowers/sdd/2026-12-16-member-session-model-override/final-fix-wave-findings.md` / `final-fix-wave-report.md`）**：主进程——镜像链①②与目标定义同模型时不写覆盖（R-P13）、模板兜底回写后用新定义拉起（K2 最小修法，Ruling 37）、删供应商清临时行后广播 `session:listChanged`（Ruling 38）、压缩摘要解析不到模型时补 warn、直读锁把模型名投影也登记进投影写法；渲染层——浮层关闭时不抢别处的焦点（Ruling 39）、模型名轨道下限 16px（Ruling 41）、成员卡片与成员编辑弹窗的空串模型名走单点、芯片主体按钮可访问名、「临时」标记定值单一出处、若干注释与用例改准；文档——K7 改为另行立项（Ruling 40）、验收清单落计划文末、数字与行号改准。**修复波之后的全量门禁数字与最终提交：待控制者回填。**
+
+**验收缺陷修复波（2026-12-17 / 18；隔离真机验收报告 `.omo/qa-reports/2026-12-17-member-session-model-override/report.md` 的 D1 / D2 / D3，附录 C R-P14；任务书与报告在 `.superpowers/sdd/2026-12-16-member-session-model-override/acceptance-fix-brief.md` / `acceptance-fix-report.md`）**：主进程——拉起链会话感知（`buildMemberRuntimeOpts` 收 `opts.sessionId`，`RouterService.pullUpRunner` 的四个自动拉起点与 `task/resume.ts` 透传会话 id）、回合起点失败关闭（成员在、三层皆空 → 复用「临时模型不可用」的两路可见性；成员行不在维持原行为）、两处「未配置 modelProviderId」抛点改抛零依赖叶子 `ModelNotConfiguredError` + 失败气泡按类型换标题（`53ec5c18`）；D3——三个生效模型写入点（`agent:setMemberModel` / `agent:updateDefinition` 带模型字段 / `update_profile`）写后广播 `session:listChanged`，渲染层零改动（`9822ddba`）。与任务书的两处出入（都是读码 / 跑既有套件之后定的，报告里记了理由）：失败关闭对「成员行不存在」留了口子——解析链对它同样回 null，而整仓几十条既有用例锁的是「成员行不在 → 照常派发」，新增 `hasMemberRow` 探针把两种 null 分开；`update_profile` 的广播按 op 判、不细分是否带 `model`。`src/main` 静态值导入图的环边集合与 HEAD 相同（不新增直接环边；新增四条边全部指向零依赖叶子或本就在闭包里的 `logger`）。**修复波之后的全量门禁数字：待控制者回填。**
