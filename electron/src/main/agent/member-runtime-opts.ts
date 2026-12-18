@@ -16,10 +16,19 @@
 // 显式透传——重配置（doReconfigureScope）与开机初始化不带会话，照旧抛「未配置」。其余情形
 // 逐字保持原句：没带会话 / 该会话没有临时行 / 解析链读库抛错（warn 留痕后按「没有」处理）。
 //
+// 钉住的模型（keepModel，评审 Minor 8 / 裁定 46，R-P14 ⑥）：池内重配置专用的第二个兜底。靠会话
+// 临时模型拉起的池在池内重配置里恒失败（成员配置与定义都没有模型），此后所有池内重配置都到不了
+// 它——技能、MCP、钩子、成员能力，不只是模型。doReconfigureScope 在常规重算抛「未配置」且该作用域
+// 已有配置时，以现有底座的模型为钉住的模型再算一次：其余配置按当前状态重算，模型沿用底座的。
+// 同样只在成员配置与定义都没有模型时才用；sessionId 与 keepModel 同时给时会话临时优先（会话
+// 临时是用户此刻为这个会话挑的模型，钉住只是兜底）、该会话没有临时行才落到 keepModel。带
+// keepModel 时走同一条校验链（密钥按钉住的供应商解析、供应商校验照旧）。底座模型仍然只是兜底：
+// 轮级显带模型或失败关闭的保证在回合起点（AgentRunner.resolveTurnModelOverride），不在这里。
+//
 // 叶子纪律（T6 迁出）：本模块不得 import runtime-registry / start-chain / router-***——注册表侧
 // 经静态 import 本模块取重算链（迁出前是「调用期动态 import start-chain」，迁移同时删除该
 // 动态边与「物化次序」纪律）。静态依赖七个：storage/db、workspace/crud、agent-queries、
-// member-model、spawn-helpers、logger、model-not-configured-error——后两个是 2026-12-17 验收
+// member-model、spawn-helpers、logger、model-not-configured-error——后两个是 2026-12-18 验收
 // 缺陷修复波加的（logger 本就在前五个的静态闭包里；错误类是零依赖叶子）。前五个依赖的静态
 // 闭包（只算静态边，不含仅类型的 import 与动态 import）不触及注册表 / start-chain / router-*
 // ——member-model 是解析链叶子，2026-12-16 加入时 depwalk 复核（242 文件 CLEAN，与加入前只差
@@ -32,7 +41,7 @@ import { getAgentDefinition } from './agent-queries';
 import { applyMemberModel, readMemberModelOverride, resolveTurnModel } from './member-model';
 import { ModelNotConfiguredError } from './model-not-configured-error';
 import { resolveApiKey, buildSpawnOpts } from './spawn-helpers';
-import type { AgentDefinition } from './types';
+import type { AgentDefinition, MemberModelRef } from './types';
 import type { AgentRuntimeOpts } from './runtime-config';
 
 interface MemberRow {
@@ -42,11 +51,18 @@ interface MemberRow {
 }
 
 /**
- * 拉起链的可选上下文。sessionId 在场时，未配置模型的成员可以按该会话的临时模型拉起
- * （冷启动出路）；缺省 = 不带会话，行为与此前逐字相同。
+ * 重算链的可选上下文。两个兜底都只在成员配置与定义都没有模型时才用；缺省 = 都不带，行为与
+ * 此前逐字相同。
  */
 export interface MemberRuntimeOptsContext {
+  /** 这次拉起所在的会话：未配置模型的成员据此按该会话的临时模型拉起（冷启动出路，拉起点透传） */
   sessionId?: string;
+  /**
+   * 池内重配置专用的「钉住的模型」= 该作用域现有底座的供应商与模型名（doReconfigureScope 传）。
+   * 只带供应商与模型名：思维配置跟随模型级——靠会话临时模型拉起的底座，思维配置本来就是这个口径
+   * （会话临时行不带思维配置），opts 上留存的也是已解析的请求形态、还原不成配置
+   */
+  keepModel?: Pick<MemberModelRef, 'providerId' | 'modelName'>;
 }
 
 /**
@@ -98,9 +114,13 @@ export async function buildMemberRuntimeOpts(
   if (!def) throw new Error(`未找到 agent 定义: ${row.agent_definition_id}`);
   let effectiveDef = applyMemberModel(def, readMemberModelOverride(instanceId));
   if (!effectiveDef.modelProviderId) {
-    // 冷启动出路（见模块头注）：成员配置与定义都没有模型时，看本会话有没有给它临时模型
+    // 两个兜底（见模块头注），会话临时优先：成员配置与定义都没有模型时，先看本会话有没有给它
+    // 临时模型（冷启动出路），没有再看有没有钉住的模型（池内重配置）
     const bySession = sessionModelDefOf(def, instanceId, opts.sessionId);
     if (bySession !== null) effectiveDef = bySession;
+    else if (opts.keepModel !== undefined) {
+      effectiveDef = applyMemberModel(def, { ...opts.keepModel, thinkingJson: null });
+    }
   }
   if (!effectiveDef.modelProviderId) {
     throw new ModelNotConfiguredError(

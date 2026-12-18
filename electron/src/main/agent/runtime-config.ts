@@ -47,6 +47,15 @@ export interface AgentRuntimeOpts {
   systemPrompt: string;
   /** v1.3：传 modelName + modelBaseUrl + llmApiKey 给 runtime */
   modelName: string;
+  /**
+   * 有效定义的模型供应商 id——**主进程侧元数据，子进程不消费**（同 instanceId 的先例：随
+   * AGENT_CONFIG 下发，runtime-entry 的 parseConfig 不读它）。buildSpawnOpts 从「成员配置 ??
+   * 定义 ?? 会话临时 / 钉住的模型」压出来的有效定义上取。池内重配置给靠会话临时模型拉起的池
+   * 钉住底座模型时（runtime-registry.doReconfigureScope）从该作用域现有配置上读它——opts 此前
+   * 只带端点与模型名，而同一端点可以有多家供应商（各自的密钥），按端点反查会认错。
+   * 旧构造 / 测试里手写的 opts 可以没有这个字段。
+   */
+  modelProviderId?: string;
   modelBaseUrl?: string;
   /**
    * P3 Task 1：显式透传供应商 platform（'openai' | 'anthropic'），

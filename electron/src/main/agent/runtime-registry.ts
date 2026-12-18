@@ -54,10 +54,13 @@ import { resolvePendingByChildExit } from './agent-op-confirm';
 import { AgentUnavailableError, memberUnavailableReason } from './definition-availability';
 import { ensureSandboxProbe, sandboxProbeInFlight } from '../sandbox/probe';
 import { ProviderTokenBucket } from './llm/token-bucket';
-// AGENT_CONFIG 重算链（T6 迁出）：叶子模块，静态依赖只有四个纯读 / 装配模块，
-// 不触及 start-chain / router-*——静态 import 不引入新模块环（迁出前的
-// 「调用期动态 import start-chain + 物化次序纪律」随动态边一并删除）
+// AGENT_CONFIG 重算链（T6 迁出）：叶子模块，静态依赖只有若干纯读 / 装配模块与零依赖叶子
+//（清单以 member-runtime-opts.ts 头注为准，2026-12-18 起七个），不触及 start-chain / router-*
+// ——静态 import 不引入新模块环（迁出前的「调用期动态 import start-chain + 物化次序纪律」
+// 随动态边一并删除）
 import { buildMemberRuntimeOpts } from './member-runtime-opts';
+// 「未配置 modelProviderId」的类型化错误（辨认钉住模型的触发条件）取自零依赖叶子
+import { ModelNotConfiguredError } from './model-not-configured-error';
 
 // ─── 全局注册表 ───────────────────────────────────────────────────────────
 
@@ -434,15 +437,35 @@ export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<bool
   }
 }
 
-/** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。返回是否成功（D19）。 */
+/** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。返回是否成功（D19）。
+ *
+ *  钉住的模型（评审 Minor 8 / 控制者裁定 46，设计附录 C R-P14 ⑥）：靠会话临时模型拉起的池，
+ *  成员配置与定义都没有模型——常规重算必抛「未配置」，此前之后**所有**池内重配置都到不了它
+ *  （技能、MCP、钩子、成员能力，不只是模型；要等池回收后下一次按需拉起才读到新配置）。
+ *  常规重算抛 ModelNotConfiguredError、且该作用域已有配置（底座就是当时的临时模型）时，以
+ *  底座的模型为「钉住的模型」再算一次：其余配置按当前状态重算，模型沿用底座的。底座只是兜底
+ *  ——轮级显带模型或失败关闭的保证在回合起点（AgentRunner.resolveTurnModelOverride）。
+ *  两次都不成才走下面的 warn 并返回 false；成功时与其余成员一致，不再有「部分失败」的返回。 */
 async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
   const key = runtimeKey(scope);
   const pool = agentWarmPools.get(key);
   if (!pool) return true; // 未建立的作用域首次拉起自然读到新配置——无需重配即成功
   try {
-    // 重算链走叶子模块 member-runtime-opts（T6 迁出）：静态 import 不成环（见
-    // 顶部 import 处注释）；start-chain 不再承载重算函数，registry 不经由它取。
-    const newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId);
+    let newOpts: AgentRuntimeOpts;
+    try {
+      // 重算链走叶子模块 member-runtime-opts（T6 迁出）：静态 import 不成环（见
+      // 顶部 import 处注释）；start-chain 不再承载重算函数，registry 也不经由它取。
+      newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId);
+    } catch (err) {
+      // 只认「未配置」这一种失败，且该作用域得有带供应商的现有配置可钉（旧构造的 opts 没有
+      // modelProviderId）；其余错误原样上抛，走下面的 warn
+      const base = scopeConfigs.get(key);
+      if (!(err instanceof ModelNotConfiguredError) || base?.modelProviderId === undefined) throw err;
+      newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId, {
+        keepModel: { providerId: base.modelProviderId, modelName: base.modelName },
+      });
+      logger.info('成员未配置模型，池内重配置沿用现有底座的模型', { key });
+    }
     // await 之后复核：期间该作用域已被停止 / 解散（不在册）→ 放弃，不凭空喂配置
     if (agentWarmPools.get(key) !== pool) return true;
     scopeConfigs.set(key, newOpts); // 先写配置（D4——顺序不可反）

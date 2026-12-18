@@ -11,6 +11,9 @@
 //      该会话对它有临时模型 → 按临时模型装配（密钥按临时模型的供应商解析）；其余情形逐字保持
 //      原句——没带 sessionId / 该会话没有临时行 / 成员自己有配置（不走回落）/ 解析链读库抛错
 //      （warn 后按「没有」处理）/ 解析链报出的不是会话临时这一层
+//   A'. keepModel（池内重配置专用的「钉住的模型」，评审 Minor 8 / 裁定 46）：同样只在成员配置与
+//      定义都没有模型时才用；sessionId 与 keepModel 同时给时会话临时优先、会话没有临时行才落到
+//      keepModel；走同一条校验链；opts 带有效定义的供应商（modelProviderId）
 //   B. 透传：会话 id 从拉起点一路带到重算链——ensureMemberRuntime（基础 / 团队作用域）与
 //      task/resume.ts（任务的执行会话）。RouterService 四个自动拉起点（routeUserChat / 叫起 /
 //      routeDispatch / 补位启动）的第三实参锁在各自既有用例里（断言改准）与
@@ -408,6 +411,74 @@ describe('拉起链会话感知：未配置成员按会话临时模型拉起（b
     expect(resolveApiKey).toHaveBeenCalledWith(INST_NM, 'prov-a');
     expect(lastSpawnInput().def.modelName).toBe('m-member');
     expect(logCallsWith('info', PULLED_UP_BY_SESSION_LOG)).toEqual([]);
+  });
+
+  // ─── keepModel：池内重配置专用的「钉住的模型」（裁定 46）────────────────────
+  // 靠会话临时模型拉起的池，成员配置与定义都没有模型——池内重配置（doReconfigureScope 不带会话）
+  // 常规重算必抛「未配置」。以现有底座的模型为钉住的模型再算一次，让能力 / 技能 / MCP / 钩子的变更
+  // 到达这类池；底座模型仍然只是兜底（轮级显带模型或失败关闭的保证在回合起点，不在这里）。
+
+  it('keepModel：成员配置与定义都没有模型 → 按钉住的模型装配，走同一条校验链；密钥按钉住的供应商解析；不是冷启动出路那条日志', async () => {
+    const opts = await buildMemberRuntimeOpts(INST_NM, null, {
+      keepModel: { providerId: 'prov-b', modelName: 'm-pinned' },
+    });
+
+    expect(opts.modelName).toBe('m-pinned');
+    expect(opts.modelBaseUrl).toBe('https://prov-b.test/v1');
+    expect(opts.modelPlatform).toBe('anthropic');
+    expect(opts.llmApiKey).toBe('key-b');
+    // opts 带有效定义的供应商（主进程侧元数据：池内重配置钉住底座模型时要靠它，子进程不消费）
+    expect(opts.modelProviderId).toBe('prov-b');
+    expect(resolveApiKey).toHaveBeenCalledWith(INST_NM, 'prov-b');
+    // buildSpawnOpts 收到的有效定义：模型三字段换成钉住的（思维配置留空 = 跟随模型级），其余原样
+    const raw = getAgentDefinition('def-nomodel')!;
+    expect(lastSpawnInput().def).toEqual({
+      ...raw,
+      modelProviderId: 'prov-b',
+      modelName: 'm-pinned',
+      thinkingJson: null,
+    });
+    expect(logCallsWith('info', PULLED_UP_BY_SESSION_LOG)).toEqual([]);
+  });
+
+  it('keepModel 对「成员自己有配置」与「定义有模型」都不生效（只在成员配置与定义都没有模型时才用）；这两种池的 opts 也带有效定义的供应商', async () => {
+    setMemberOverride('prov-a', 'm-member');
+
+    const byMember = await buildMemberRuntimeOpts(INST_NM, null, {
+      keepModel: { providerId: 'prov-b', modelName: 'm-pinned' },
+    });
+    expect(byMember.modelName).toBe('m-member');
+    expect(byMember.modelProviderId).toBe('prov-a');
+
+    // 对照：定义有模型的普通成员
+    const byDef = await buildMemberRuntimeOpts(INST_CFG, null, {
+      keepModel: { providerId: 'prov-b', modelName: 'm-pinned' },
+    });
+    expect(byDef.modelName).toBe('m-def');
+    expect(byDef.modelProviderId).toBe('prov-a');
+    expect(byDef.llmApiKey).toBe('key-a');
+  });
+
+  it('sessionId 与 keepModel 同时给：会话有临时模型时会话临时优先；该会话没有临时行时才落到 keepModel', async () => {
+    setSessionOverride(SESS_NM, TEMP_B);
+
+    const bySession = await buildMemberRuntimeOpts(INST_NM, null, {
+      sessionId: SESS_NM,
+      keepModel: { providerId: 'prov-a', modelName: 'm-pinned' },
+    });
+    expect(bySession.modelName).toBe('m-temp');
+    expect(logCallsWith('info', PULLED_UP_BY_SESSION_LOG)).toEqual([
+      [PULLED_UP_BY_SESSION_LOG, { instanceId: INST_NM, sessionId: SESS_NM }],
+    ]);
+
+    // 同一成员的另一个会话（没有临时行）：会话临时查不到 → 钉住的模型兜底
+    const byKeep = await buildMemberRuntimeOpts(INST_NM, null, {
+      sessionId: SESS_OTHER,
+      keepModel: { providerId: 'prov-a', modelName: 'm-pinned' },
+    });
+    expect(byKeep.modelName).toBe('m-pinned');
+    expect(byKeep.modelProviderId).toBe('prov-a');
+    expect(resolveApiKey).toHaveBeenLastCalledWith(INST_NM, 'prov-a');
   });
 
   it('解析链读库抛错 → 抛原句且有 warn（按「没有临时模型」处理，不把读库故障包装成别的错误）', async () => {

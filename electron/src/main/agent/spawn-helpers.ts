@@ -478,7 +478,7 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   assertAgentDefAvailable(def.id, workspaceId, def.name);
 
   // 校验 def 已配置 provider。类型化错误（ModelNotConfiguredError）：接待路由的失败气泡按它
-  // 换标题——「未配置模型」不再说成「模型服务不可用」（2026-12-17 真机验收 D2）；message 不变
+  // 换标题——「未配置模型」不再说成「模型服务不可用」（真机验收 D2 的修复，2026-12-18）；message 不变
   if (!def.modelProviderId) {
     throw new ModelNotConfiguredError(
       `agent 定义「${def.name}」未配置 modelProviderId，请到 Agent 库配置`,
@@ -577,6 +577,9 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     // runtime-entry runChatLoop 把此字段原样塞给 createLLMProvider 的 model.provider；
     // 非 anthropic.com 域名的 Anthropic 兼容供应商不再被 baseUrl 启发式误判为 openai。
     modelName: def.modelName,
+    // 有效定义的供应商（主进程侧元数据，子进程不消费）：池内重配置钉住底座模型时靠它。
+    // 取已解析出的 provider 的 id（不另读定义的模型字段——直读锁的命中数不变）
+    modelProviderId: provider.id,
     modelBaseUrl: provider.baseUrl,
     modelPlatform: provider.platform,
     llmApiKey,
