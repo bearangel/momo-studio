@@ -11,7 +11,7 @@
 //     零写入、零重配置
 //   - 写库前没有 await（回归锁，照 resource:setSkillCategory 的做法：调用 handler 后不 await
 //     立即断言已写）——IPC 按到达顺序同步写，连续两次改的终值 = 最后一次
-//   - 写后广播 session:listChanged（验收缺陷 D3，2026-12-17）：设置与恢复恰好一次、校验失败零次、
+//   - 写后广播 session:listChanged（验收缺陷修复波，2026-12-18）：设置与恢复恰好一次、校验失败零次、
 //     广播发生在写库之后且与写库同一个同步段——渲染层既有的处理器据此重拉会话列表与激活会话的
 //     成员，会话头部的模型芯片与成员面板不切会话就显示新值
 //   - 三处成对：主进程 handler / preload / 渲染层类型对同一通道的入参与返回形状一致
@@ -24,7 +24,7 @@ import { ipcMain } from 'electron';
 
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn() } }));
 // 「随后刷新成员列表」的边界（spec §7.1）：agent:runtimeChanged 广播——行为不变，只看有没有发。
-// 「让激活会话重拉成员」的边界（验收缺陷 D3，2026-12-17）：session:listChanged 广播——同样只看
+// 「让激活会话重拉成员」的边界（验收缺陷修复波，2026-12-18）：session:listChanged 广播——同样只看
 // 有没有发、发了几次、发出那一刻库里是什么
 const { broadcastRuntimeChangedSpy, broadcastSessionListChangedSpy } = vi.hoisted(() => ({
   broadcastRuntimeChangedSpy: vi.fn(),

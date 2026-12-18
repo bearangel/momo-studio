@@ -140,7 +140,7 @@ describe('RouterService', () => {
   // 契约（failed 消息行 + final{status:'failed',error} 事件），renderer 经既有
   // StreamErrorBox 渲染。锁四态：成员存在写气泡 / 无 runner 写气泡 / 身份反查
   // 落空保持 warn-only / 标题按错误类型分流（总闸、未配置模型各有对应的标题，
-  // 其余错误逐字不变——2026-12-17 真机验收 D2）。
+  // 其余错误逐字不变——真机验收 D2 的修复，2026-12-18）。
   describe('routeUserChat spawn 失败 → 错误气泡（D2）', () => {
     function readAgentErrorRow(): {
       row: { id: string; status: string; workspace_id: string; stream_session_id: string; body: string } | undefined;
@@ -190,7 +190,7 @@ describe('RouterService', () => {
     });
 
     it('未配置模型错误（ModelNotConfiguredError）→ 气泡标题指向真实原因，不再说「模型服务不可用」；details 段是主进程原话', async () => {
-      // 验收 D2（2026-12-17）：成员配置与定义都没有模型时拉起抛的就是这个类型——此前一律落进
+      // 验收 D2 的修复（2026-12-18）：成员配置与定义都没有模型时拉起抛的就是这个类型——此前一律落进
       // 「供应商已删除或密钥丢失」那个标题，把用户引向设置 → 模型服务，而那里查不出问题
       const notConfigured = new ModelNotConfiguredError(
         'agent 定义「无模型助手」未配置 modelProviderId，请到 Agent 库配置',

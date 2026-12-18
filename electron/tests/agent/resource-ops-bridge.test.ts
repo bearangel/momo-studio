@@ -37,7 +37,7 @@ vi.mock('../../src/main/agent/runtime-registry', () => ({
 }));
 vi.mock('../../src/main/im/session-service', () => ({
   broadcastRuntimeChanged: vi.fn(),
-  // 验收缺陷 D3（2026-12-17）：updateProfile 成功后叠加的一条——行为不变，只看有没有发
+  // 验收缺陷修复波（2026-12-18）：updateProfile 成功后叠加的一条——行为不变，只看有没有发
   broadcastSessionListChanged: vi.fn(),
 }));
 vi.mock('../../src/main/resource/changed-emit', () => ({
@@ -370,7 +370,7 @@ describe('resource-ops-bridge 确认门（spec §7/§10）', () => {
   });
 });
 
-// ── 验收缺陷 D3（2026-12-17）同机制：update_profile 改了成员生效模型 → 广播会话列表 ──
+// ── 验收缺陷修复波（2026-12-18）同机制：update_profile 改了成员生效模型 → 广播会话列表 ──
 // update_profile 的 model 块落在成员配置（spec 2026-12-15 §7.3）。激活会话里会话头部的模型芯片与
 // 成员面板读的是会话成员清单——主进程在 op 成功后叠加一次既有的 session:listChanged，渲染层既有
 // 的处理器据此重拉（与 agent:setMemberModel / agent:updateDefinition / 删供应商同一条通道）。

@@ -27,7 +27,7 @@ import { logger } from '../logger';
  * startAgentRuntime 内部会写 last_running=1（registerTaskDrivenRuntime），
  * 与用户手动 start 的运行态语义完全一致。
  *
- * opts.sessionId（可选，2026-12-17 验收缺陷修复波）：这次拉起所在的会话——原样交给重算链，
+ * opts.sessionId（可选，验收缺陷修复波 2026-12-18）：这次拉起所在的会话——原样交给重算链，
  * 未配置模型的成员据此按该会话的临时模型拉起（冷启动出路，spec 2026-12-15 附录 C R-P14）。
  * 不带时重算链的行为与此前逐字相同（未配置照旧抛错）。
  */

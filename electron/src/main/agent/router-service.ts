@@ -547,7 +547,7 @@ export interface RouterServiceOpts {
    * scope 由 RouterService 按会话解析后传入（团队会话拉起团队作用域，2026-12-01
    * 团队作用域设计 §4.2）；生产接线 router-bootstrap → start-chain 的
    * ensureMemberRuntime(instanceId, scope, opts)。RouterService 两种作用域都显式传 scope；
-   * 第三参是这次拉起所在的会话（2026-12-17 验收缺陷修复波）：未配置模型的成员据此按该会话
+   * 第三参是这次拉起所在的会话（验收缺陷修复波，2026-12-18）：未配置模型的成员据此按该会话
    * 的临时模型拉起（spec 2026-12-15 附录 C R-P14）。
    */
   ensureRunner?: (
@@ -664,7 +664,7 @@ export class RouterService {
    * ensureRunner 未注入 → false；拉起抛错 → 原样上抛给调用方（调用方已有各自的 warn / 回执路径）。
    * 返回 true 仅表示 ensureRunner 已调用。
    *
-   * 两种作用域都显式带上 scope 与 `{ sessionId }`（2026-12-17 验收缺陷修复波）：会话 id 是
+   * 两种作用域都显式带上 scope 与 `{ sessionId }`（验收缺陷修复波，2026-12-18）：会话 id 是
    * 未配置成员的冷启动出路的查找键（重算链按它查本会话对该成员的临时模型，spec 2026-12-15
    * 附录 C R-P14）——四个自动拉起点（routeUserChat / 叫起 / routeDispatch / 补位启动）
    * 都经这里，会话 id 在调用栈上现成带着。
@@ -1426,7 +1426,7 @@ export class RouterService {
    * （AgentUnavailableError——所属插件在本工作空间已停用）换成对应的标题，不再一律
    * 说「模型服务不可用」；其余错误（含「runner 未找到」的说明文字）标题与正文逐字
    * 不变。正文形状恒为 `${标题}\n||details||\n${detail}`。
-   * 第二个类型分支（2026-12-17 真机验收 D2）：成员配置与定义都没有模型
+   * 第二个类型分支（真机验收 D2 的修复，2026-12-18）：成员配置与定义都没有模型
    * （ModelNotConfiguredError——重算链 / buildSpawnOpts 抛出的类型化错误）单独一个标题——
    * 真实原因是「未配置」，供应商没被删、密钥也没丢，把用户引向 设置 → 模型服务 查不出问题。
    *
