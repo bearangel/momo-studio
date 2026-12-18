@@ -95,6 +95,13 @@ function bumpStreamEventTs(ssi: string, floorTs: number): void {
   ).run(floorTs, floorTs, ssi, ssi);
 }
 
+/** 用户插话被读到后的 steer 事件——走 R5 起的真实落库链（stream-relay 的 steer
+ *  分支：带 respond 才落库，payload = { body, respond: true }），不手插行 */
+function steerEvent(ssi: string, body: string): void {
+  __routeChunkToBufferForTest({ type: 'steer', streamSessionId: ssi, body, respond: true });
+  __flushEventBufferForTest();
+}
+
 /** 族事件时刻整体锚定（exact set 含 final 事件；族 endTs 断言确定性用——
  *  bump 只抬不压，final 事件真实时刻漂移会使 endTs 不可断言） */
 function setStreamEventTs(ssi: string, ts: number): void {
@@ -470,6 +477,149 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     // 净效果：空上下文（本会话唯一回合即断点族）
     expect(ctx.messages).toEqual([]);
     expect(ctx.timestamps).toEqual([]);
+  });
+
+  // === 窗内用户行去重改证据式（设计 2026-12-16 用户插话回应义务 R8）===
+  //
+  // 生产实录：steer 事件自 9 月起从未落库，而窗内去重只认时间窗——用户在回合进行中
+  // 插的话只有 owner 行、族内没有任何事件，却被当成「已由事件渲染」跳过，又没有
+  // 东西替它渲染，从之后每个回合的模型上下文里消失。新规则：sender='owner' 的行，
+  // 只有在某个「时间窗包含它」的流族里确有 steer 事件正文包含它的正文时才跳过。
+  // 既有对照：T3a（同文事件 → 跳过）、AL-R23 两条（system 行规则不变）、C1
+  //（excludeFamilySsi 下同规则——断点族的事件清单随零消息族单位照常透传）。
+
+  it('R8-1 窗内 owner 行 + 族内无 steer 事件 → 仍渲染为 user 正文（主锁）', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-1', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-1', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-1', T0 + 220);
+    // 回合进行中的插话：owner 行先落（T0+240）。没被读到（预算耗尽 / 循环检测
+    // 终止 / 进程崩溃这些出口不产生 steer 事件）——族内没有事件替它渲染
+    ownerRow('目前系统是否已经启动一些服务？', T0 + 240);
+    // 族内其后仍有输出 → 行落在族窗 [族首行 T0+200, 族末事件 T0+280] 之内
+    toolCall('s-r8-1', 'c-r8-1', 'bash', { command: 'ls' });
+    toolResult('s-r8-1', 'c-r8-1', 'bash', 'a.ts b.ts');
+    bumpStreamEventTs('s-r8-1', T0 + 260);
+    endStream('s-r8-1', 'stop');
+    setStreamEventTs('s-r8-1', T0 + 280);
+    // 之后的回合：用户又发了一条（生产调用形态——当前轮输入由 trailing 剔除）
+    ownerRow('继续', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 旧规则：窗内即跳过 → 0 次（插话从后续回合的上下文里消失）
+    expect(bodies.filter((b) => b === '目前系统是否已经启动一些服务？')).toHaveLength(1);
+    // 没有事件替它渲染：不以 [用户中途补充] 形态出现；当前轮输入照常剔除
+    expect(bodies.some((b) => b.startsWith('[用户中途补充]'))).toBe(false);
+    expect(bodies).not.toContain('继续');
+  });
+
+  it('R8-3 族内事件正文是合批拼接（[用户补充 i/n] 原文）→ 按包含匹配：跳过且 [用户中途补充] 恰 1 条', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-3', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-3', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-3', T0 + 220);
+    // 周期 8 秒合批窗口内来了两条插话：两条 owner 行先落库
+    const SECOND = '顺便看看服务起了没';
+    ownerRow('先查资料', T0 + 240);
+    ownerRow(SECOND, T0 + 245);
+    // 合批注入后被读到：一条 steer 事件，正文照抄 router-service.mergedInjectBody
+    // 的形状（单条原文；多条按窗口内顺序合成带序号）——两条原行都是它的子串
+    steerEvent('s-r8-3', `[用户补充 1/2] 先查资料\n\n[用户补充 2/2] ${SECOND}`);
+    // 其后有输出 = 已 drain（事件位渲染）
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-3', delta: '收到' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-3', T0 + 260);
+    endStream('s-r8-3', 'stop');
+    ownerRow('继续', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 两条原行都不再渲染（按「相等」匹配会把原行再渲染一遍）
+    expect(bodies.filter((b) => b === '先查资料')).toHaveLength(0);
+    expect(bodies.filter((b) => b === SECOND)).toHaveLength(0);
+    // 事件渲染的那一条补充消息恰 1 条
+    expect(bodies.filter((b) => b.startsWith('[用户中途补充]'))).toHaveLength(1);
+    expect(bodies).toContain(`[用户中途补充] [用户补充 1/2] 先查资料\n\n[用户补充 2/2] ${SECOND}`);
+  });
+
+  it('R8-4a 空正文：owner 行 body 为空 + 族内有空正文的 steer 事件 → 按相等判定，跳过', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-4a', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-4a', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-4a', T0 + 220);
+    // 只带引用、无文字的插话：owner 行正文为空
+    ownerRow('', T0 + 240);
+    steerEvent('s-r8-4a', '');
+    bumpStreamEventTs('s-r8-4a', T0 + 260);
+    endStream('s-r8-4a', 'stop');
+    ownerRow('继续', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 空正文按相等判定：族内恰有空正文事件才算已被渲染
+    expect(bodies.filter((b) => b === '')).toHaveLength(0);
+    expect(bodies.filter((b) => b === '[用户中途补充] ')).toHaveLength(1);
+  });
+
+  it('R8-4b 空正文：族内只有非空 steer 事件 → 空正文行不算已被渲染，照常渲染', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-4b', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-4b', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-4b', T0 + 220);
+    ownerRow('', T0 + 240);
+    steerEvent('s-r8-4b', '别的补充');
+    bumpStreamEventTs('s-r8-4b', T0 + 260);
+    endStream('s-r8-4b', 'stop');
+    ownerRow('继续', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 空串是任何字符串的子串——若空正文也按包含判定，这条行会被「别的补充」
+    // 那条事件误判成已渲染；旧规则下窗内即跳过，同样 0 次
+    expect(bodies.filter((b) => b === '')).toHaveLength(1);
+    expect(bodies.filter((b) => b === '[用户中途补充] 别的补充')).toHaveLength(1);
+  });
+
+  it('R8-5 两个流族：行只落在甲族窗口内、同文 steer 事件在乙族 → 只认窗内的族，甲族的行照常渲染', () => {
+    const T0 = Date.now();
+    ownerRow('第一问', T0 + 100);
+    startStream('s-r8-5a', T0 + 200); // 甲族窗 [T0+200, T0+280]
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-5a', delta: '第一段回应' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-5a', T0 + 220);
+    // 甲族进行中的插话：没被读到，甲族没有 steer 事件
+    ownerRow('服务起了吗', T0 + 240);
+    bumpStreamEventTs('s-r8-5a', T0 + 260);
+    endStream('s-r8-5a', 'stop');
+    setStreamEventTs('s-r8-5a', T0 + 280);
+    // 乙族：用户下一轮又问了同一句，这次被读到——同文的事件落在乙族
+    ownerRow('第二问', T0 + 300);
+    startStream('s-r8-5b', T0 + 400); // 乙族窗 [T0+400, T0+480]
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-5b', delta: '第二段回应' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-5b', T0 + 420);
+    ownerRow('服务起了吗', T0 + 440);
+    // 其后没有输出事件 = 未 drain（会话重建模式下仍渲染为 [用户中途补充]）
+    steerEvent('s-r8-5b', '服务起了吗');
+    bumpStreamEventTs('s-r8-5b', T0 + 460);
+    endStream('s-r8-5b', 'stop');
+    setStreamEventTs('s-r8-5b', T0 + 480);
+
+    const bodies = rebuildSessionContext(SESSION_ID).messages.map((m) => m.content);
+    // 甲族的那条行：窗内（甲族）没有事件 → 渲染（旧规则：窗内即跳过 → 0 次；
+    // 若不认时间窗、拿全部族当证据 → 乙族的事件误判它已渲染，同样 0 次）
+    expect(bodies.filter((b) => b === '服务起了吗')).toHaveLength(1);
+    // 乙族的那条行：乙族窗内有同文事件 → 跳过，只留事件渲染的那一条
+    expect(bodies.filter((b) => b === '[用户中途补充] 服务起了吗')).toHaveLength(1);
   });
 
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {

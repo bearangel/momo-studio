@@ -441,6 +441,13 @@ interface StreamRebuildResult {
    * 回执行同键也去重，防双份呈现）。
    */
   receiptSteerKeys: string[];
+  /**
+   * 族内每条 steer 事件的正文字符串（payload.body 为字符串的都算；drained 与
+   * 未 drain 都算——会话重建模式下两者都会渲染成 user 消息）。步骤② 窗内
+   * owner 行去重的证据输入（设计 2026-12-16 用户插话回应义务 R8）：行只有在
+   * 时间窗包含它的族里确有事件正文包含它时才跳过。
+   */
+  steerBodies: string[];
 }
 
 /**
@@ -455,13 +462,23 @@ function rebuildStreamMessages(
   // 流行定位失败 = 从未执行（assigned 等）→ 纯重派降级
   const baseRow = getMessageByStreamSessionId(streamSessionId);
   if (!baseRow) {
-    return { messages: [], toolCallsUsed: 0, steers: [], degenerate: true, endTs: 0, receiptSteerKeys: [] };
+    return {
+      messages: [],
+      toolCallsUsed: 0,
+      steers: [],
+      degenerate: true,
+      endTs: 0,
+      receiptSteerKeys: [],
+      steerBodies: [],
+    };
   }
 
   const agg = createAssistantRoundAggregator();
   const steers: SteerReplayItem[] = [];
   /** 族内回执注入事件的同键清单（步骤② 回执行去重输入） */
   const receiptSteerKeys: string[] = [];
+  /** 族内 steer 事件正文字符串清单（步骤② 窗内 owner 行去重的证据输入，R8） */
+  const steerBodies: string[] = [];
   let endTs = baseRow.createdAt;
 
   if (opts.includeUser) {
@@ -490,6 +507,11 @@ function rebuildStreamMessages(
       case 'steer': {
         const body = ev.payload.body;
         if (typeof body !== 'string') break;
+        // R8 证据：drained 与未 drain 的事件都计入——会话重建模式下两者都会
+        // 渲染成 user 消息（其后有输出按位渲染；流末未 drain 也渲染），窗内的
+        // owner 行均无需再出现。回执注入事件的正文一并计入（payload.body 为
+        // 字符串的都算）
+        steerBodies.push(body);
         // Task 6 二轮：线协议携带原文 + context 元数据（历史载荷无 context
         // 字段 → undefined，renderTurnBody 原样回退）。展开按重建模式分流：
         // resume 同回合重放展开（expandSteerContext=true）；session 后续
@@ -547,7 +569,15 @@ function rebuildStreamMessages(
   // toolCalls 而无对应 tool 响应」被 OpenAI 兼容供应商整请求 400 拒收。
   const messages = repairDanglingToolCalls(agg.messages);
   const degenerate = !messages.some((m) => m.role !== 'user');
-  return { messages, toolCallsUsed: agg.toolCallsUsed, steers, degenerate, endTs, receiptSteerKeys };
+  return {
+    messages,
+    toolCallsUsed: agg.toolCallsUsed,
+    steers,
+    degenerate,
+    endTs,
+    receiptSteerKeys,
+    steerBodies,
+  };
 }
 
 /**
@@ -622,9 +652,9 @@ export interface SessionContextOptions {
    * 被中断族已由 resumeTurn（rebuildTurn 产物）verbatim 携带，convCtx 再展开
    * 即整族双拼 + user 指令时序倒置（C1）。实现上该族以零消息族单位入场：
    * 内容经步骤② 的 messages.length>0 过滤天然剔除，但 [startTs, endTs]
-   * 时间窗保留参与 steer 行去重——族内 steer 内容已随 resumeTurn（drain
-   * 渲染 / steers[] 重放）呈现，owner 行再渲染 = 双份。seenFamilies 照常
-   * 登记（防后续 #roll 行复活该族）。
+   * 时间窗与族内 steer 事件正文清单保留参与步骤② 的证据式去重（R8）——族内
+   * 有事件的 steer 内容已随 resumeTurn（drain 渲染 / steers[] 重放）呈现，
+   * owner 行再渲染 = 双份。seenFamilies 照常登记（防后续 #roll 行复活该族）。
    */
   excludeFamilySsi?: string;
 }
@@ -669,6 +699,8 @@ type SessionUnit =
       messages: LLMMessage[];
       /** 族内回执注入事件的同键清单（步骤② 回执行同键去重输入） */
       receiptSteerKeys: string[];
+      /** 族内 steer 事件正文字符串清单（步骤② 窗内 owner 行证据式去重的输入，R8） */
+      steerBodies: string[];
     };
 
 /**
@@ -679,9 +711,12 @@ type SessionUnit =
  * #roll 后续行、子 agent 流行（parent 非空且非 owner——子 agent 回复经父流 dispatch
  * 工具结果事件进入上下文）跳过。
  *
- * steer 行去重：owner 行落在某族时间窗 [族首行 created_at, 族末事件 created_at] 内
- * = steer 消息行（先落库、后由族内 steer 事件渲染 [用户中途补充]），walk 层跳过防
- * 双渲染；未 drain 的 steer（子进程死前未消费，无事件）只剩 owner 行，正常渲染。
+ * steer 行去重（证据式，设计 2026-12-16 用户插话回应义务 R8）：owner 行落在某族
+ * 时间窗 [族首行 created_at, 族末事件 created_at] 内、**且该族的 steer 事件正文
+ * 包含它的正文** = 已由事件渲染 [用户中途补充]（已 drain 与未 drain 的事件都算），
+ * walk 层跳过防双渲染；窗内没有这样的证据（没被读到的插话——没有事件）或落在
+ * 全部族窗之外 → 只剩 owner 行，照常渲染。system 等非 owner 行维持「窗内即跳过
+ * + 交接行豁免」。
  *
  * 降级：单族重建抛错跳过该族（warn）；整体抛错返回空上下文（fresh-session 形态，
  * 安全方向）。
@@ -736,8 +771,8 @@ export function rebuildSessionContext(
           // expandSteerContext 不传（缺省 false）：后续回合重建 steer 仅原文
           //（一次性注入，spec D2——resume 轮已展开过，此处再展开即跨回合泄漏）
         });
-        // C1：resume 断点族排除——零消息族单位（时间窗保留供步骤② 的 steer
-        // 行去重，内容侧复用零输出族的既成剔除路径）
+        // C1：resume 断点族排除——零消息族单位（时间窗与 steer 事件正文清单保留
+        // 供步骤② 的证据式去重，内容侧复用零输出族的既成剔除路径）
         const excluded =
           opts?.excludeFamilySsi !== undefined && baseSsi === opts.excludeFamilySsi;
         units.push({
@@ -747,6 +782,7 @@ export function rebuildSessionContext(
           endTs: rebuilt.endTs,
           messages: excluded ? [] : rebuilt.messages,
           receiptSteerKeys: rebuilt.receiptSteerKeys,
+          steerBodies: rebuilt.steerBodies,
         });
       } catch (err) {
         logger.warn('rebuildSessionContext 单族重建失败，跳过该族', {
@@ -777,6 +813,31 @@ export function rebuildSessionContext(
           const key = receiptIdentity(receipt.taskId, receipt.round, receipt.status);
           return !families.some((f) => f.receiptSteerKeys.includes(key));
         }
+        // 用户插话行去重改证据式（设计 2026-12-16 用户插话回应义务 R8）——只对
+        // sender='owner' 的行。此前只认时间窗：行落在某族 [族首行, 族末事件] 内
+        // 就当成「已由族内 steer 事件渲染」跳过，不看族内有没有事件。生产实录：
+        // steer 事件自 9 月起从未落库，用户在回合进行中插的话只有这一行，被跳过
+        // 后又没有任何东西替它渲染，从之后每个回合的模型上下文里消失；没被读到
+        // 的插话（预算耗尽 / 循环检测终止 / 进程崩溃——不产生事件）至今仍是只有
+        // 行、没有事件。改为：只有在某个「时间窗包含它」的族里确有 steer 事件
+        // 正文包含它的正文时才跳过。
+        // - 匹配用「包含」不用「相等」：周期合批注入的事件正文是
+        //   `[用户补充 i/n] 原文` 按 `\n\n` 拼接，原文仍是它的子串；
+        // - 空正文（只带引用、无文字的消息）按相等判定——空串是任何字符串的子串；
+        // - 只认窗内的族：别的族的同文事件不替它渲染。
+        if (u.row.sender === 'owner') {
+          const hosts = families.filter(
+            (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
+          );
+          if (hosts.length === 0) return true;
+          const body = u.row.body;
+          const evidenced = hosts.some((f) =>
+            f.steerBodies.some((s) => (body === '' ? s === '' : s.includes(body))),
+          );
+          return !evidenced;
+        }
+        // 非 owner 的行（system 等：交接行、周期顺延行、【需裁决】等）维持既有
+        // 「窗内即跳过 + 交接行豁免」——它们的豁免另有专门裁定（AL-R23）
         const inWindow = families.some(
           (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
         );
@@ -787,8 +848,7 @@ export function rebuildSessionContext(
         // 上下文消失。带标记即保留（无注入事件可对账——它本来就不走注入通道，
         // 落库行是唯一呈现形态）
         if (parseHandoffContext(u.row.contextJson) !== null) return true;
-        // 既有 steer 行去重：窗内 owner 行 = steer 消息行（先落库、后由族内
-        // steer 事件渲染 [用户中途补充]），跳过防双渲染
+        // 非 owner 行的既有窗内去重：窗内 system 行跳过
         return false;
       }
       return u.messages.length > 0; // 零输出事件的族（含 aborted 空转）整体跳过
