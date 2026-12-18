@@ -496,7 +496,7 @@ describe('agent:updateDefinition deniedTools 透传（终审 C1）', () => {
   });
 });
 
-// ── 验收缺陷 D3（2026-12-17）同机制：定义模型被改 → 广播会话列表 ──
+// ── 验收缺陷修复波（2026-12-18）同机制：定义模型被改 → 广播会话列表 ──
 // 智能体配置弹窗 / 资源库的定义编辑保存走 agent:updateDefinition。跟随定义的成员在激活会话里
 // 的生效模型随之改变——会话头部的模型芯片与成员面板读的是会话成员清单，主进程写后广播既有的
 // session:listChanged，渲染层既有的处理器据此重拉（与 agent:setMemberModel / 删供应商同一条通道）。
@@ -520,6 +520,15 @@ describe('agent:updateDefinition 改了模型 → 写后广播会话列表（验
 
     spy.mockClear();
     await handler()({} as never, { id: 'def-1', thinkingJson: null });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('三个子句各自有鉴别力：只带 modelName → 广播一次；只带 modelProviderId → 广播一次（评审 Minor 3）', async () => {
+    await handler()({} as never, { id: 'def-1', modelName: 'm-only' });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    spy.mockClear();
+    await handler()({} as never, { id: 'def-1', modelProviderId: 'prov-only' });
     expect(spy).toHaveBeenCalledTimes(1);
   });
 

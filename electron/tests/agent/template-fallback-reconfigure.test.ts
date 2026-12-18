@@ -17,6 +17,12 @@
 //   C. agent:start 对「已有池的成员自己」也落在重配置里（它不在候选里的话，startAgentRuntime 对已有池
 //      是 no-op、底座不会换）
 //   D. 失败不伤 handler：重配置 reject / 返回失败作用域 → handler 照常成功、定义与新成员照常，只留 warn
+//   E. 兜底回写之后的界面刷新（评审 Minor 1 / 控制者裁定 47）：两处兜底分支回写之后各广播一次
+//      session:listChanged（agent:start 的被启动成员自己就是从「未配置」变成默认模型的那一个，它就在
+//      当前工作空间、可能是激活会话的成员——不广播的话芯片与成员面板第二行仍是「未配置」）；定义本来
+//      就有模型、或成员自己有配置的分支零广播
+//   F. 「被启动成员落在候选清单里」的前提不靠夹具预置（评审 Minor 4）：INST 种成 last_running = 0，
+//      拉起之后由注册表写 1（runtime-registry.registerTaskDrivenRuntime）——pullUpBySessionTemp 里断言
 //
 // 保真度（momo-test-rules）：真库 + 真 handler + 真重配置链（crud → runtime-registry.doReconfigureScope →
 // WarmPool.reconfigure）；只替身进程边界（runtime-spawner 的假子进程）、RouterService 懒启动。
@@ -57,6 +63,8 @@ import { RouterService } from '../../src/main/agent/router-service';
 import { spawnForAgent } from '../../src/main/agent/runtime-spawner';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
+import * as sessionServiceMod from '../../src/main/im/session-service';
+import { writeMemberModelOverride } from '../../src/main/agent/member-model-store';
 import { logger } from '../../src/main/logger';
 import { mkSpawnChild } from './availability-runtime-stubs';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
@@ -69,8 +77,10 @@ const WS2 = 'ws2';
 const INST = 'm-nm';
 /** 没有模型的定义——模板兜底回写的对象 */
 const DEF = 'def-nomodel';
-/** 本来就有模型的定义（对照：不走兜底、不发重配置） */
+/** 本来就有模型的定义（对照：不走兜底、不发重配置、不广播） */
 const DEF_CFG = 'def-cfg';
+/** 该定义的对照成员（工作空间 ws1） */
+const INST_CFG = 'm-cfg';
 /** INST 的会话：带临时模型的那个，与不带临时模型的那个（后者用来验证「底座」） */
 const SESS_TEMP = 's-temp';
 const SESS_PLAIN = 's-plain';
@@ -162,13 +172,22 @@ function seedDefinition(db: DB, defId: string, name: string, providerId: string 
   ).run(defId, name, defId, providerId, modelName);
 }
 
-/** 成员行（last_running 缺省 1——与列默认同一口径） */
-function seedMember(db: DB, instanceId: string, wsId: string, defId: string): void {
+/** 成员行：last_running 显式给（INST 种 0——「被启动成员落在候选清单里」的前提要由注册表写 1，不靠夹具预置） */
+function seedMember(db: DB, instanceId: string, wsId: string, defId: string, lastRunning: 0 | 1): void {
   db.prepare(
     `INSERT INTO workspace_agent_members
        (instance_id, workspace_id, agent_definition_id, agent_user_id, last_running)
-     VALUES (?, ?, ?, ?, 1)`,
-  ).run(instanceId, wsId, defId, `agent-${instanceId}`);
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(instanceId, wsId, defId, `agent-${instanceId}`, lastRunning);
+}
+
+/** 成员行的 last_running（拉起之后由注册表写 1） */
+function lastRunningOf(instanceId: string): number {
+  return (
+    getDb().prepare('SELECT last_running FROM workspace_agent_members WHERE instance_id = ?').get(instanceId) as {
+      last_running: number;
+    }
+  ).last_running;
 }
 
 /** 单成员会话（基础作用域）；withTemp = 给该会话落一行临时模型 */
@@ -198,7 +217,8 @@ function seedBase(): void {
   secrets.set('provider.prov-b.api_key', 'key-b');
   seedDefinition(db, DEF, '无模型助手', null, 'm-x');
   seedDefinition(db, DEF_CFG, '有模型助手', 'prov-a', 'm-cfg');
-  seedMember(db, INST, WS1, DEF);
+  seedMember(db, INST, WS1, DEF, 0);
+  seedMember(db, INST_CFG, WS1, DEF_CFG, 1);
   seedSession(db, SESS_TEMP, INST, true);
   seedSession(db, SESS_PLAIN, INST, false);
 }
@@ -235,7 +255,11 @@ function warnCallsWith(message: string): unknown[][] {
  * 返回拉起时子进程拿到的 AGENT_CONFIG（钉住前提：底座确实是临时模型）。
  */
 async function pullUpBySessionTemp(): Promise<AgentRuntimeOpts> {
+  // 前提：这个成员种的时候是离线的（last_running = 0）——不在重配置候选清单里
+  expect(lastRunningOf(INST)).toBe(0);
   await ensureMemberRuntime(INST, baseScope(INST), { sessionId: SESS_TEMP });
+  // 注册即在线：registerTaskDrivenRuntime 写 last_running = 1——「在线成员」正是重配置候选清单的判据
+  expect(lastRunningOf(INST)).toBe(1);
   const configs = [...childConfig.values()];
   expect(configs.length).toBeGreaterThan(0);
   for (const c of configs) expect(c.modelName).toBe(TEMP_MODEL);
@@ -419,5 +443,58 @@ describe('重配置失败不让 handler 报错、不回滚——只留 warn', ()
 
     expect(warnCallsWith(REJECT_WARN)).toEqual([]);
     expect(warnCallsWith(PARTIAL_FAILURE_WARN)).toEqual([]);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// E. 兜底回写之后的界面刷新（评审 Minor 1 / 控制者裁定 47）
+// ══════════════════════════════════════════════════════════════════════════════
+
+describe('模板兜底回写之后广播 session:listChanged（被改的成员可能就在激活会话里）', () => {
+  /** 给 broadcastSessionListChanged 装透传 spy，并记下每次广播那一刻定义的供应商（锁「写后才广播」） */
+  function spyBroadcast(): MockInstance<typeof sessionServiceMod.broadcastSessionListChanged> & {
+    seen: string[];
+  } {
+    const seen: string[] = [];
+    const spy = vi.spyOn(sessionServiceMod, 'broadcastSessionListChanged').mockImplementation(() => {
+      seen.push(getAgentDefinition(DEF)!.modelProviderId ?? '（未回写）');
+    });
+    return Object.assign(spy, { seen });
+  }
+
+  it('agent:addMember 兜底回写之后 → 恰好广播一次，广播时定义已回写；定义本来就有模型 → 零广播', async () => {
+    const spy = spyBroadcast();
+
+    await addMemberOf(DEF);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.seen).toEqual(['prov-a']);
+
+    spy.mockClear();
+    spy.seen.length = 0;
+    await addMemberOf(DEF_CFG);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('agent:start 兜底回写之后 → 恰好一次（被启动的成员自己从「未配置」变成默认模型）', async () => {
+    const spy = spyBroadcast();
+
+    await startMember();
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.seen).toEqual(['prov-a']);
+  });
+
+  it('不走兜底的分支零广播：agent:start 时成员自己有配置 / 定义本来就有模型', async () => {
+    const spy = spyBroadcast();
+    writeMemberModelOverride(INST, { providerId: 'prov-a', modelName: 'm-member', thinkingJson: null });
+
+    await startMember();
+    expect(spy).not.toHaveBeenCalled();
+
+    await Promise.resolve(
+      handlerOf('agent:start')(null, { member: getMemberByInstanceId(INST_CFG), workspaceId: WS1 }),
+    );
+    expect(spy).not.toHaveBeenCalled();
+    expect(getAgentDefinition(DEF_CFG)!.modelName).toBe('m-cfg');
   });
 });

@@ -234,6 +234,10 @@ export function registerAgentHandlers(): void {
           // 发起在插成员行之前：候选清单在调用那一刻同步取定，新成员此刻还不存在——既不跟自己随后的
           // 拉起抢同一个作用域键，也不会被重复重配置一遍（它的底座本来就是回写值）
           reconfigureDefinitionAfterTemplateFallback(def.id);
+          // 回写也等于「跟随该定义的成员生效模型变了」→ 让界面重拉会话列表与激活会话的成员
+          //（与 agent:setMemberModel 同一条通道，评审 Minor 1 / 裁定 47）：头部的模型芯片与成员面板
+          // 第二行读的是会话成员清单，不广播就停在「未配置」直到切会话 / 打开浮层 / 来系统行
+          broadcastSessionListChanged();
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
@@ -387,8 +391,8 @@ export function registerAgentHandlers(): void {
         thinkingJson: input.thinkingJson,
         deniedTools: input.deniedTools,
       });
-      // 改了模型三字段任一（供应商 / 模型名 / 思维配置）→ 让激活会话重拉成员（验收缺陷 D3 同机制，
-      // 2026-12-17）：跟随定义的成员在会话头部的芯片与会话成员面板上显示的就是定义的模型——
+      // 改了模型三字段任一（供应商 / 模型名 / 思维配置）→ 让激活会话重拉成员（验收缺陷修复波，
+      // 2026-12-18）：跟随定义的成员在会话头部的芯片与会话成员面板上显示的就是定义的模型——
       // 智能体配置弹窗 / 定义编辑保存之后，此前同样停在旧值。不带模型字段的保存（只改名称 / 能力）
       // 不广播；写入抛错时走不到这里
       if (
@@ -556,7 +560,7 @@ export function registerAgentHandlers(): void {
     }
     // 刷新成员列表（成员卡 / 选择类界面显示的生效模型跟着变）
     broadcastRuntimeChanged();
-    // 让激活会话重拉成员（验收缺陷 D3，2026-12-17）：会话头部的模型芯片与会话成员面板读的是
+    // 让激活会话重拉成员（验收缺陷修复波，2026-12-18）：会话头部的模型芯片与会话成员面板读的是
     // 会话成员清单（sessionModel / configuredModel），agent:runtimeChanged 只重拉工作空间成员——
     // 此前在成员编辑弹窗改了模型之后，仍处于激活态的会话里芯片停在旧值，切一次会话才变。
     // 渲染层既有的 session:listChanged 处理器会重拉会话列表与激活会话的成员（与删供应商清临时行
@@ -635,6 +639,10 @@ export function registerAgentHandlers(): void {
           // 底座——它是在线成员、在候选清单内，必须落在这次重配置里；没有池的成员不在候选里，
           // 照旧由下面的拉起用带上回写值的有效定义
           reconfigureDefinitionAfterTemplateFallback(def.id);
+          // 回写让**被启动的成员自己**从「未配置」变成默认模型（分支条件含 !memberOverride）——它就在
+          // 当前工作空间、可能正是激活会话的成员：让界面重拉会话列表与激活会话的成员，否则芯片与
+          // 成员面板第二行仍是「未配置」（与 agent:setMemberModel 同一条通道，评审 Minor 1 / 裁定 47）
+          broadcastSessionListChanged();
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
