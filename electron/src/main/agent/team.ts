@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
-import { rowToMember, type WorkspaceMemberRow } from './agent-queries';
+import { MEMBER_ROW_SELECT, rowToMember, type WorkspaceMemberRow } from './agent-queries';
 import type { Team, WorkspaceAgentMember } from './types';
 
 /** teams 行的弱类型映射 */
@@ -47,7 +47,7 @@ function loadMembersByTeam(teamIds: string[]): Map<string, WorkspaceAgentMember[
   const placeholders = teamIds.map(() => '?').join(', ');
   const rows = getDb()
     .prepare(
-      `SELECT tm.team_id, wam.*, d.name, d.icon_emoji FROM team_members tm
+      `SELECT tm.team_id, ${MEMBER_ROW_SELECT} FROM team_members tm
        JOIN workspace_agent_members wam ON wam.instance_id = tm.instance_id
        JOIN agent_definitions d ON d.id = wam.agent_definition_id
        WHERE tm.team_id IN (${placeholders})

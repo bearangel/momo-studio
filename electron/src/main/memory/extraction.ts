@@ -3,8 +3,10 @@
 // v2.2 记忆 P2 Task 3：自动提取管线核心 + 会话压缩（spec §6.4 / §6.5）。
 //
 // 设计要点：
-//   - LLM 解析链复刻 session-naming 的 fire-and-forget 范本（findReceptionAgent →
-//     getAgentDefinition → getProvider → resolveApiKey → createLLMProvider → chat）。
+//   - LLM 解析链与会话命名同一取法（findReceptionAgent → 成员配置模型〔解析链〕→
+//     getProvider → resolveApiKey → createLLMProvider → chat）。模型只经解析链取
+//     （spec 2026-12-15-member-session-model-override §5.3 #10 / #11）：记忆提取用成员配置
+//     模型、不认会话临时；压缩摘要（resolveTurnLlm）跟随发起回合的成员在本会话的实际模型。
 //   - ADD-only prompt（Mem0 模式）：只产出候选，不下达更新/删除指令，降低幻觉成本。
 //   - 9 步行为（spec §6.4 逐条）：gate → debounce → window → single LLM chat →
 //     ADD-only JSON → fault-tolerant parse → BM25 dedup → insertMemory(source='auto') →
@@ -16,7 +18,8 @@
 //     本模块按 `getGlobalSettings()` 直接读取 + 缺省 ?? true 兜底，未写入时视为启用。
 import { getDb } from '../storage/db';
 import { getSession } from '../storage/sessions/repo';
-import { getAgentDefinition } from '../agent/crud';
+// 模型解析链（叶子模块；传递依赖不含本模块，不构成环）
+import { resolveMemberModel, resolveTurnModel, type ResolvedModel } from '../agent/member-model';
 import { getProvider, resolveBoundedStreamIdleTimeoutMsOverride } from '../agent/provider-crud';
 import { resolveApiKey } from '../agent/spawn-helpers';
 import { createLLMProvider, type LLMMessage, type LLMProvider } from '../agent/llm-provider';
@@ -143,7 +146,7 @@ async function runExtractionInner(sessionId: string, opts?: { taskId?: string | 
   // 后续 LLM/解析/落库任一抛错由 runExtraction 兜底并 delete 本 mark。
   lastRunAtBySession.set(sessionId, Date.now());
 
-  // 4. LLM：解析链复刻 session-naming（leader → def → provider → key → chat）
+  // 4. LLM：接待成员的成员配置模型（解析链；不认会话临时）
   const llm = await resolveSessionLlm(sessionId);
   if (!llm) return; // resolveSessionLlm 已 warn；不解 mark——10 分钟内的重复触发同样会因同一 leader
   // / provider 配置缺失而失败，连续打满错误日志与无谓 DB 查询；防锤击有意保留去抖 mark。
@@ -208,33 +211,77 @@ async function runExtractionInner(sessionId: string, opts?: { taskId?: string | 
   });
 }
 
-// ─── LLM 解析链（复刻 session-naming） ────────────────────────────────────────
+// ─── LLM 解析链（与会话命名同一取法：接待成员 → 模型解析链 → 建客户端） ──────────
 
-interface ReceptionAgent {
-  instanceId: string;
-  agentDefinitionId: string;
-}
-
-/** 接待成员 = session_members.is_leader JOIN 出 def 引用（与 session-naming.findReceptionAgent 同源） */
-function findReceptionAgent(sessionId: string): ReceptionAgent | null {
+/** 接待成员 = session_members.is_leader 建会快照（与 session-naming.findReceptionAgent 同源） */
+function findReceptionAgent(sessionId: string): { instanceId: string } | null {
   const row = getDb()
     .prepare(
-      `SELECT m.instance_id AS instanceId, a.agent_definition_id AS agentDefinitionId
+      `SELECT m.instance_id AS instanceId
        FROM session_members m
        JOIN workspace_agent_members a ON m.instance_id = a.instance_id
        WHERE m.session_id = ? AND m.is_leader = 1
        ORDER BY m.added_at ASC
        LIMIT 1`,
     )
-    .get(sessionId) as ReceptionAgent | undefined;
+    .get(sessionId) as { instanceId: string } | undefined;
   return row ?? null;
 }
 
 /**
- * 复刻 session-naming.generateLlmTitle 的解析链（findReceptionAgent → getAgentDefinition →
- * getProvider → resolveApiKey → createLLMProvider）。任一环节缺失/抛错返回 null 并 warn；
- * extraction 调用方据此静默跳过本轮提取；/compact 命令（session-service）则转显式报错
- * 「未配置可用模型服务」。导出供两处共用（spec §5.4）。
+ * 按解析链得出的模型建后台调用的 LLM 客户端（记忆提取 / 压缩摘要共用）。
+ *   - 模型所在供应商不存在、密钥解析失败 → 返回 null 并 warn（调用方决定跳过还是报错）
+ *   - 密钥经 resolveApiKey(instanceId, 实际供应商)：成员的覆盖密钥只在绑定该供应商时才用
+ *     （spec 2026-12-15 §5.4——换到别的供应商的模型不会带出为原供应商录的密钥）
+ *   - 后台调用无前端取消入口，流空闲超时按有界解析：30–3600s 透传，0 / null / 脏值回落 600s 兜底
+ */
+async function createLlmForMemberModel(input: {
+  instanceId: string;
+  model: ResolvedModel;
+  sessionId: string;
+}): Promise<LLMProvider | null> {
+  const { instanceId, model, sessionId } = input;
+  const provider = getProvider(model.providerId);
+  if (!provider) {
+    logger.warn('后台调用：模型所在供应商不存在（ghost provider），跳过', {
+      sessionId,
+      instanceId,
+      providerId: model.providerId,
+      modelName: model.modelName,
+    });
+    return null;
+  }
+  try {
+    const apiKey = await resolveApiKey(instanceId, model.providerId);
+    const streamIdleTimeoutMs = resolveBoundedStreamIdleTimeoutMsOverride(
+      provider.streamIdleTimeoutSec,
+    );
+    return createLLMProvider(
+      { provider: provider.platform, model: model.modelName, baseUrl: provider.baseUrl },
+      apiKey,
+      // 内网「仅流式」网关只接受 stream:true（非流式 400/11101）；本链同时
+      // 服务记忆提取与压缩摘要，统一强制流式
+      {
+        forceStreaming: true,
+        ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+      },
+    );
+  } catch (err) {
+    logger.warn('后台调用：解析 API key 失败，跳过', {
+      sessionId,
+      instanceId,
+      providerId: model.providerId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+/**
+ * 记忆提取用的 LLM：接待成员的**成员配置模型**（成员配置 ?? 定义，经解析链
+ * resolveMemberModel），**不认会话临时模型**（spec 2026-12-15 §5.3 #10、D7——会话里临时
+ * 切到别的模型，记忆提取照旧用成员自己的配置）。
+ * 任一环节缺失/抛错返回 null 并 warn；调用方据此静默跳过本轮提取。
  */
 export async function resolveSessionLlm(sessionId: string): Promise<LLMProvider | null> {
   const reception = findReceptionAgent(sessionId);
@@ -242,47 +289,37 @@ export async function resolveSessionLlm(sessionId: string): Promise<LLMProvider 
     logger.warn('记忆提取：会话无接待成员（is_leader），跳过', { sessionId });
     return null;
   }
-  const def = getAgentDefinition(reception.agentDefinitionId);
-  if (!def?.modelProviderId) {
-    logger.warn('记忆提取：接待 agent 缺失或未配置供应商，跳过', {
+  const model = resolveMemberModel(reception.instanceId);
+  if (!model) {
+    logger.warn('记忆提取：接待成员没有配置模型（成员配置与定义都没有），跳过', {
       sessionId,
       instanceId: reception.instanceId,
     });
     return null;
   }
-  const provider = getProvider(def.modelProviderId);
-  if (!provider) {
-    logger.warn('记忆提取：供应商不存在（ghost provider），跳过', {
+  return createLlmForMemberModel({
+    instanceId: reception.instanceId,
+    model,
+    sessionId,
+  });
+}
+
+/**
+ * 压缩摘要用的 LLM：**发起该回合的成员在本会话的实际模型**（会话临时 ?? 成员配置 ??
+ * 定义，经解析链 resolveTurnModel；spec 2026-12-15 §5.3 #11、D7——回合用哪个模型跑，
+ * 摘要就用哪个模型生成）。成员三层都没有模型、供应商不存在、密钥解析失败 → null；
+ * 调用方（compaction/service）转显式报错「未配置可用模型服务」。
+ */
+export async function resolveTurnLlm(sessionId: string, instanceId: string): Promise<LLMProvider | null> {
+  const model = resolveTurnModel(sessionId, instanceId);
+  if (!model) {
+    logger.warn('压缩摘要：成员在本会话没有可用模型（会话临时、成员配置、定义三层都没有），跳过', {
       sessionId,
-      providerId: def.modelProviderId,
+      instanceId,
     });
     return null;
   }
-  try {
-    const apiKey = await resolveApiKey(reception.instanceId, def.modelProviderId);
-    // 主进程后台/命令调用（记忆提取与 /compact 压缩）无前端取消入口，按有界解析：
-    // 30–3600s 透传，0 / null / 脏值回落 600s 兜底（spec §5.2，防死连接锁死）
-    const streamIdleTimeoutMs = resolveBoundedStreamIdleTimeoutMsOverride(
-      provider.streamIdleTimeoutSec,
-    );
-    return createLLMProvider(
-      { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
-      apiKey,
-      // 内网「仅流式」网关只接受 stream:true（非流式 400/11101）；本链同时
-      // 服务记忆提取与 /compact 压缩，统一强制流式
-      {
-        forceStreaming: true,
-        ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
-      },
-    );
-  } catch (err) {
-    logger.warn('记忆提取：解析 API key 失败，跳过', {
-      sessionId,
-      providerId: def.modelProviderId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
-  }
+  return createLlmForMemberModel({ instanceId, model, sessionId });
 }
 
 // ─── prompt 拼装 ─────────────────────────────────────────────────────────────

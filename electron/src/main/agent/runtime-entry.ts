@@ -21,7 +21,14 @@ import { BridgeContentIo, handleFileIoResp } from '../files/file-io/file-io-brid
 import { DirectContentIo } from '../files/file-io/content-io';
 import { createLLMProvider, toWireToolName, type LLMMessage, type LLMToolCall, type LLMToolDef } from './llm-provider';
 import type { ThinkingRequest } from '../llm/provider-presets';
-import { parseConfig, type RuntimeConfig, type TaskConfig, type ExpandedContext, type ExpandedImageItem } from './runtime-config';
+import {
+  parseConfig,
+  parseTurnModelOverride,
+  type RuntimeConfig,
+  type TaskConfig,
+  type ExpandedContext,
+  type ExpandedImageItem,
+} from './runtime-config';
 import { formatBudgetHint, formatDispatchHint, formatTaskHint, buildMandateHint, formatClockHint, formatWorkspaceHygieneHint } from './prompt-hints';
 import { logToolCall } from './tools/shared/audit';
 
@@ -604,6 +611,10 @@ export function createStandbyWatchdog(
  * 生产实体。
  * 工厂形态使 main() 之外的宿主（测试进程 process.on('message', ...)）能注册
  * 与生产逐字节一致的分发面，IPC 消费链路不再依赖 main() 才可达。
+ *
+ * task-config 的 `model` 块（会话临时模型，spec 2026-12-15 §6.2）在 runTaskChatLoop 入口
+ * 经 parseTurnModelOverride 整块采用——该守卫对任何输入不抛错，坏块不会走到下方
+ * process.exit(1)（D20：一个坏载荷不得杀掉共用进程里其它会话的在跑回合）。
  */
 export function createTaskMessageListener(
   config: RuntimeConfig,
@@ -2986,6 +2997,21 @@ export async function runTaskChatLoop(
       abortLatch.detach();
     }
 
+    // 会话临时模型（spec 2026-12-15-member-session-model-override §6.2）：主进程按轮下发的
+    // model 块整块并入本轮配置——模型不是绑在子进程上的：runChatLoop 每轮用该轮 config
+    // 新建 LLM 客户端、自动压缩阈值读该轮 config.contextWindow，所以同一个常驻进程并发
+    // 服务多个会话互不串扰。必须早于下方 taskConfig 的浅拷贝（本回合才用得上）。
+    // 接收侧不抛错（D20）：本函数跑在 task-config 监听里，监听里的异常会 process.exit(1)、
+    // 连带杀掉同进程其它会话的在跑回合——形状守卫（parseTurnModelOverride）失败即整块
+    // 忽略、回落 AGENT_CONFIG 的模型、stderr 一行告警，回合照常进行；不做部分采用。
+    // 告警不写块的内容（llmApiKey 在里面）。
+    const turnModel = parseTurnModelOverride(cfg.model);
+    if (cfg.model !== undefined && turnModel === null) {
+      process.stderr.write(
+        '[会话临时模型] task-config 的 model 块形状不合法（缺字段或类型错），已整块忽略，本回合回落 AGENT_CONFIG 的模型\n',
+      );
+    }
+
     // 1. 构造 task-driven 专用的 RuntimeConfig：
     //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）
     //    - hostTaskId：kickoff 委派回合的宿主任务标记（turn reconciliation spec
@@ -2998,15 +3024,19 @@ export async function runTaskChatLoop(
     //      会话/全局预算，v2.2 接线；2026-11-22 起子任务预算跟随用户预设，不再被
     //      dispatchContext.tool_budget 覆盖——该字段废弃仅兼容），缺省时沿用
     //      config（AGENT_CONFIG 默认）
+    //    - 十个模型字段：会话临时模型在场时压过 AGENT_CONFIG 快照（modelName / 端点 /
+    //      平台 / 密钥 / 思维配置 / 窗口 / 输出上限 / 输出上限参数名 / 流空闲超时 / vision）
     const taskConfig: RuntimeConfig = {
       ...config,
+      ...(turnModel ?? {}),
       ...(taskId ? { currentTaskId: taskId } : {}),
       ...(hostTaskId ? { hostTaskId } : {}),
       ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
       ...(dispatchContext?.adjudicationClosed === true ? { adjudicationClosed: true } : {}),
       ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
       // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
-      // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
+      // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）。
+      // 排在 model 块之后：同在时每消息现解析的 vision 专字段优先
       ...(cfg.vision !== undefined ? { vision: cfg.vision } : {}),
     };
 

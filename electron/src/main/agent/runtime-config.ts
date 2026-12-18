@@ -47,6 +47,15 @@ export interface AgentRuntimeOpts {
   systemPrompt: string;
   /** v1.3：传 modelName + modelBaseUrl + llmApiKey 给 runtime */
   modelName: string;
+  /**
+   * 有效定义的模型供应商 id——**主进程侧元数据，子进程不消费**（同 instanceId 的先例：随
+   * AGENT_CONFIG 下发，runtime-entry 的 parseConfig 不读它）。buildSpawnOpts 从「成员配置 ??
+   * 定义 ?? 会话临时 / 钉住的模型」压出来的有效定义上取。池内重配置给靠会话临时模型拉起的池
+   * 钉住底座模型时（runtime-registry.doReconfigureScope）从该作用域现有配置上读它——opts 此前
+   * 只带端点与模型名，而同一端点可以有多家供应商（各自的密钥），按端点反查会认错。
+   * 旧构造 / 测试里手写的 opts 可以没有这个字段。
+   */
+  modelProviderId?: string;
   modelBaseUrl?: string;
   /**
    * P3 Task 1：显式透传供应商 platform（'openai' | 'anthropic'），
@@ -370,6 +379,41 @@ export interface SteerReplayItem {
 }
 
 /**
+ * 本轮使用的模型（spec 2026-12-15-member-session-model-override §6.2）：会话临时模型在场时由
+ * 主进程解析（member-model.ts 的 buildTurnModelOverride）并随 task-config 按轮下发；缺省 =
+ * 用 AGENT_CONFIG 的模型。字段名与 AGENT_CONFIG（AgentRuntimeOpts）的同名字段一致，接收侧
+ * 把它并入本轮配置（`{ ...config, ...model }`）。
+ *
+ * 十个字段**全部必填**（评审 Important #1）：接收侧的形状守卫按「缺任一字段即整块拒收」
+ * 处理，主进程是唯一生产者、发送前保证形状齐全。全部派生值由主进程用 spawn 同一套
+ * resolve 系列算好；`llmApiKey` 走的是和 AGENT_CONFIG 同一条父子 IPC，不新增信任边界，
+ * 不进日志。
+ */
+export interface TurnModelOverride {
+  modelName: string;
+  modelBaseUrl: string;
+  modelPlatform: 'openai' | 'anthropic';
+  llmApiKey: string;
+  /** 思维配置（resolveThinkingConfig 产出；mode=auto 请求层不发参数） */
+  thinking: ThinkingRequest;
+  /** 模型上下文窗口（token）；0=未知（fail-safe：不做自动阈值压缩） */
+  contextWindow: number;
+  /** 模型最大输出 token；0=未知 */
+  outputTokens: number;
+  /** OpenAI 输出上限参数名（官方 reasoning 模型 → max_completion_tokens） */
+  modelMaxTokensParam: 'max_tokens' | 'max_completion_tokens';
+  /**
+   * 供应商流空闲超时的有效值（毫秒）：**恒发**——0=不限制，正数=自定义或默认；缺省 = 600000。
+   * 并入本轮配置时要压过 AGENT_CONFIG 里配置模型供应商的那一份，所以临时模型换到别的
+   * 供应商也不会沿用原供应商的超时。线协议是 JSON，值为 undefined 的键会被丢掉，
+   * 「不带键」表达不了「用默认」——这也是它不能是可选字段的原因。
+   */
+  streamIdleTimeoutMs: number;
+  /** vision 能力（运行时图片剥除 / 降级注入的唯一判定位） */
+  vision: boolean;
+}
+
+/**
  * v2（task-driven 切换 Task T3）：task-config IPC 消息体。
  *
  * 由主进程 AgentRunner.executeTask 通过 child.send({ type: 'task-config', ... }) 注入，
@@ -412,10 +456,19 @@ export interface TaskConfig {
    */
   context?: ExpandedContext;
   /**
+   * 本轮使用的模型（spec 2026-12-15-member-session-model-override §6.2）：会话临时模型在场时
+   * 由主进程 AgentRunner.executeTask 解析（解析点只有一个，§6.3）并随 task-config 按轮下发。
+   * 缺省 = 用 AGENT_CONFIG 的模型——不带该键的旧载荷零变化。接收侧（runtime-entry
+   * runTaskChatLoop）只经 parseTurnModelOverride 整块采用：形状不合法整块忽略并回落，
+   * 绝不因本字段抛错（D20）。
+   */
+  model?: TurnModelOverride;
+  /**
    * 多模态团队路由提示（spec 2026-09-26-image-input-multimodal §8 场景 2）：
    * 团队协作会话 + 接待者模型非 vision + 消息带图 + 存在其它 vision 成员时由
-   * routeUserChat 构造（成员 vision 与 session-ops 同源 resolveVisionCapability
-   * 解析）。runtime 据此向 leader 注入一次性系统提示（不落库）。缺省不附。
+   * routeUserChat 构造（成员 vision 经解析链 resolveTurnModel 取该会话里各成员的实际
+   * 模型，再按 resolveVisionCapability 解析）。runtime 据此向 leader 注入一次性系统
+   * 提示（不落库）。缺省不附。
    */
   visionHint?: { members: Array<{ name: string; model: string }> };
   /**
@@ -490,6 +543,59 @@ export interface TaskConfig {
    * 普通回合，旧线协议零变化。与 agent-runner.ts 的 TaskConfig.turnKind 同型。
    */
   turnKind?: 'wake';
+}
+
+/**
+ * task-config 的 `model` 块的接收侧形状守卫（spec 2026-12-15 §6.2 / D20）。
+ *
+ * **对任何输入都不抛错**：task-config 监听（runtime-entry createTaskMessageListener）里的
+ * 异常会 `process.exit(1)`，连带杀掉同一常驻进程里其它会话的在跑回合——所以读 model 块
+ * 只能经由本函数。十个字段**全部必填**（R-P1）：任一字段缺失或类型错即整块拒收（返回
+ * null），由调用方回落 AGENT_CONFIG 的模型，不做部分采用（半块并入会沿用原供应商的旧值：
+ * 比如 key 换了、超时还是原供应商的）。主进程是唯一生产者，发送前保证形状。
+ *
+ * 只查缺字段与类型错，不查取值是否合理（空串按类型合法放行，与 parseConfig 对
+ * AGENT_CONFIG 的口径一致）；数值须为非负有限数。`streamIdleTimeoutMs` 恒在且合法的
+ * `0`（不限制）照常接受——不能把 0 当缺省。
+ *
+ * @returns 形状合法时返回只含十个字段的新对象（块外的键不透传）；否则 null
+ */
+export function parseTurnModelOverride(raw: unknown): TurnModelOverride | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.modelName !== 'string' ||
+    typeof o.modelBaseUrl !== 'string' ||
+    typeof o.llmApiKey !== 'string'
+  ) {
+    return null;
+  }
+  if (o.modelPlatform !== 'openai' && o.modelPlatform !== 'anthropic') return null;
+  if (!isThinkingRequest(o.thinking)) return null;
+  if (!isNonNegativeFinite(o.contextWindow)) return null;
+  if (!isNonNegativeFinite(o.outputTokens)) return null;
+  if (!isNonNegativeFinite(o.streamIdleTimeoutMs)) return null;
+  if (o.modelMaxTokensParam !== 'max_tokens' && o.modelMaxTokensParam !== 'max_completion_tokens') {
+    return null;
+  }
+  if (typeof o.vision !== 'boolean') return null;
+  return {
+    modelName: o.modelName,
+    modelBaseUrl: o.modelBaseUrl,
+    modelPlatform: o.modelPlatform,
+    llmApiKey: o.llmApiKey,
+    thinking: o.thinking,
+    contextWindow: o.contextWindow,
+    outputTokens: o.outputTokens,
+    modelMaxTokensParam: o.modelMaxTokensParam,
+    streamIdleTimeoutMs: o.streamIdleTimeoutMs,
+    vision: o.vision,
+  };
+}
+
+/** 形状守卫用：非负有限数（NaN / Infinity / 负数都不算） */
+function isNonNegativeFinite(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
 /**

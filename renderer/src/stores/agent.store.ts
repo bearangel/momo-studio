@@ -23,6 +23,7 @@ import type {
   TeamCapabilityType,
   Team,
   WorkspaceAgentMember,
+  MemberModelRef,
 } from '../ipc/types';
 
 /** team:create 入参（与 types.d.ts team.create 对齐） */
@@ -57,6 +58,11 @@ interface AgentState {
   ) => Promise<{ ok: true } | { ok: false; blockedTeams: string[] }>;
   deleteDefinition: (defId: string) => Promise<void>;
   updateMemberApiKey: (instanceId: string, apiKey: string | null) => Promise<void>;
+  /**
+   * 成员配置模型（2026-12-15 成员级模型配置，spec §7.1）：model 为 null = 恢复跟随定义。
+   * 只落该成员的配置（不动定义）；成功后刷新成员清单——成员卡显示的生效模型来自清单。
+   */
+  setMemberModel: (instanceId: string, model: MemberModelRef | null) => Promise<void>;
   /** v1.6：读取某成员的能力 delta（Layer 3） */
   getMemberDeltas: (instanceId: string) => Promise<AssignmentDeltas>;
   /** v1.6：全量替换某成员的能力 delta（幂等） */
@@ -184,7 +190,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   updateMemberApiKey: async (instanceId, apiKey) => {
     set({ error: null });
     try {
-      await ipc.agent.setMemberApiKeyOverride(instanceId, apiKey);
+      // 覆盖密钥绑定「成员 + 供应商」（2026-12-15 成员级模型配置，spec §5.4）：传该成员当前生效模型的
+      // 供应商（定义与成员都没有模型 → null，主进程拒绝设置；清除不受影响）
+      const providerId =
+        get().members.find((m) => m.instanceId === instanceId)?.effectiveModel?.providerId ?? null;
+      await ipc.agent.setMemberApiKeyOverride(instanceId, apiKey, providerId);
       const wsId = get().members.find((m) => m.instanceId === instanceId)?.workspaceId;
       if (wsId) await get().loadMembers(wsId);
     } catch (err) {
@@ -197,6 +207,19 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set({ error: null });
     try {
       return await ipc.agent.getMemberDeltas(instanceId);
+    } catch (err) {
+      set({ error: (err as Error).message });
+      throw err;
+    }
+  },
+
+  setMemberModel: async (instanceId, model) => {
+    set({ error: null });
+    try {
+      await ipc.agent.setMemberModel({ instanceId, model });
+      // 与 updateMemberApiKey 同款：IPC 成功后重拉成员清单（单一真相源 = DB，不做本地 patch）
+      const wsId = get().members.find((m) => m.instanceId === instanceId)?.workspaceId;
+      if (wsId) await get().loadMembers(wsId);
     } catch (err) {
       set({ error: (err as Error).message });
       throw err;

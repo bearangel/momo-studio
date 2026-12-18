@@ -18,7 +18,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // vi.hoisted：vi.mock 工厂先于 import 执行，夹具须经 hoisted 提升后才对工厂可见。
-const { historyFixture } = vi.hoisted((): { historyFixture: import('../../src/main/storage/messages/repo').MessageRow[] } => ({
+const { historyFixture, getSessionMembersInfoMock } = vi.hoisted(() => ({
+  // 会话成员清单（session-ops 边界）：缺省无成员；接待成员用例按需注入
+  getSessionMembersInfoMock: vi.fn(
+    (): Array<{ instanceId: string; isLeader: boolean }> => [],
+  ),
   // 默认 3 条历史：[agent, owner, agent]——最后一条 user 在 index 1，
   // 头部 = [m0]（agent），覆盖游标 = m0.createdAt = 1000
   historyFixture: Array.from({ length: 3 }, (_, i) => ({
@@ -39,7 +43,7 @@ const { historyFixture } = vi.hoisted((): { historyFixture: import('../../src/ma
     createdAt: 1000 + i,
     updatedAt: 1000 + i,
     rowId: i + 1,
-  })),
+  })) as import('../../src/main/storage/messages/repo').MessageRow[],
 }));
 
 vi.mock('../../src/main/storage/sessions/repo', () => ({
@@ -55,7 +59,8 @@ vi.mock('../../src/main/storage/messages/repo', () => ({
   listRecentMessagesBySession: vi.fn(() => historyFixture),
   insertMessage: vi.fn((m: { body: string }) => ({ ...m, id: 'm-new' })),
 }));
-vi.mock('../../src/main/im/session-ops', () => ({ getSessionMembersInfo: () => [] }));
+// 会话成员（接待成员）：缺省无成员——/compact 没有接待成员时按「未配置」路径由服务层报错
+vi.mock('../../src/main/im/session-ops', () => ({ getSessionMembersInfo: getSessionMembersInfoMock }));
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   isSessionRunning: vi.fn((id: string) => id === 'busy'),
 }));
@@ -86,6 +91,7 @@ import { insertMessage, listRecentMessagesBySession } from '../../src/main/stora
 describe('handleSessionCommand(compact)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getSessionMembersInfoMock.mockReturnValue([]);
   });
 
   it('happy path：最近一轮排除 → 头部序列化进 generateCompaction → 写 session_compactions + 确认消息落库（不路由）', async () => {
@@ -94,9 +100,12 @@ describe('handleSessionCommand(compact)', () => {
     // 取数契约：最近 COMPACT_WINDOW=200 条（DESC 取数语义，非最早 N 条切片）
     expect(listRecentMessagesBySession).toHaveBeenCalledWith('s1', 200);
     // 头部 = m0（agent 消息，经 messageToContext 映射 assistant + serializeMessages 风格拉平）
+    // 没有接待成员 → instanceId 为空串（/compact 没有发起回合，按主智能体算；真实解析链的
+    // 用例见 tests/agent/background-model-resolution.test.ts）
     expect(generateCompaction).toHaveBeenCalledWith({
       sessionId: 's1',
       conversation: '[助手]: 消息0',
+      instanceId: '',
     });
     // covered_until = 最后一条被覆盖消息（头部末条 m0）的 createdAt
     expect(upsertSessionCompaction).toHaveBeenCalledWith('s1', '测试摘要', 1000);
@@ -116,6 +125,19 @@ describe('handleSessionCommand(compact)', () => {
   it('运行中回查拒绝', async () => {
     await expect(handleSessionCommand({ sessionId: 'busy', command: 'compact' }))
       .rejects.toThrow('正在执行中');
+  });
+
+  // /compact 没有发起回合：摘要按会话接待成员（主智能体）在本会话的实际模型生成
+  // （spec 2026-12-15-member-session-model-override §5.3 #11）——接待成员的 instanceId 传给服务
+  it('接待成员存在 → instanceId 传接待成员（isLeader 那个，不是清单第一个）', async () => {
+    getSessionMembersInfoMock.mockReturnValueOnce([
+      { instanceId: 'm-sub', isLeader: false },
+      { instanceId: 'm-lead', isLeader: true },
+    ]);
+    await handleSessionCommand({ sessionId: 's1', command: 'compact' });
+    expect(generateCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 's1', instanceId: 'm-lead' }),
+    );
   });
 
   // 历史中的 compact ack（上一轮压缩的 UI 通知，sender='owner'）不是对话内容：
@@ -138,7 +160,7 @@ describe('handleSessionCommand(compact)', () => {
     const r = await handleSessionCommand({ sessionId: 's1', command: 'compact' });
     // 过滤后 history = [m0, m1, m2]：最后 user = m1 → head = [m0]；
     // 若未过滤，ack 会被当最后 user → head = [m0, m1]（conversation 多一条 + 游标漂移）
-    expect(generateCompaction).toHaveBeenCalledWith({ sessionId: 's1', conversation: '[助手]: 消息0' });
+    expect(generateCompaction).toHaveBeenCalledWith({ sessionId: 's1', conversation: '[助手]: 消息0', instanceId: '' });
     expect(upsertSessionCompaction).toHaveBeenCalledWith('s1', '测试摘要', 1000);
     expect(r.message).toBe('已压缩 3 条历史消息（摘要自下轮生效）');
   });

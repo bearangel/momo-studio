@@ -11,7 +11,7 @@
 // provider 为 platform 形态（与 providerRefs 同口径——providerId 是本机 DB 行 id，
 // 跨节点无意义）；model 对齐设置域 DefaultModelRef.modelId。不含 key（红线）。
 //
-// M5.3 F2 新增 member 级段：SnapshotAgentMember.modelBinding?（每 agent 模型绑定
+// M5.3 F2 新增 member 级段：SnapshotAgentMember.modelBinding?（每成员的模型绑定
 // 跨节点按名对齐——providerName/platform/modelName 三键）。pin 校验器对成员条目
 // 未知字段剥除（agentMembersFrom 白名单重建，无 modelBinding 键）——与全局段同款
 // 「原始 manifest 提取」补位纪律：builder 原样携带、applier 从 rawConfig 提取。
@@ -29,8 +29,9 @@ export type SnapshotConfigWithModelBinding = WorkspaceSnapshotConfig & {
 };
 
 /**
- * M5.3 F2 member 级模型绑定段：源 agent 定义的每-agent 绑定（modelProviderId 是
- * 本机 DB 行 id，跨节点无意义——按 providerName/platform 双键对齐）。
+ * M5.3 F2 member 级模型绑定段：源成员的模型绑定 = 成员配置 ?? 定义的模型（spec
+ * 2026-12-15 §11，经解析链 resolveMemberModel 取，**不含会话临时模型**——它是会话运行态，
+ * 不跨节点；modelProviderId 是本机 DB 行 id，跨节点无意义——按 providerName/platform 双键对齐）。
  * 不含 key（红线，key 永在 keychain）。
  */
 export interface SnapshotMemberModelBinding {

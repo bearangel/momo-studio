@@ -10,11 +10,14 @@
 //     renderer；子进程 IPC 路径由 runtime-spawner 分支捕获后回写 ok:false
 //   - covered_until 由调用方决定（/compact 命令传最后被覆盖消息 createdAt；子进程
 //     请求自带尾部起始消息 createdAt）——本模块不猜测游标语义
-//   - LLM 解析链复用 extraction 的 resolveSessionLlm（会话 leader 模型，与记忆
-//     提取/会话命名同源，spec §1 非目标「不引入 compaction 专用模型」）
+//   - LLM 解析链复用 extraction 的 resolveTurnLlm：跟随**发起本次压缩的成员在本会话的
+//     实际模型**（会话临时 ?? 成员配置 ?? 定义，spec 2026-12-15-member-session-model-
+//     override §5.3 #11 / D7——回合用哪个模型跑，摘要就用哪个模型生成；不引入 compaction
+//     专用模型）。两个调用方各自给出成员：子进程压缩请求 = 发起请求的子进程所属成员
+//     （runtime-spawner），/compact 命令没有发起回合 = 会话接待成员（session-service）
 
 import { getDb } from '../storage/db';
-import { resolveSessionLlm } from '../memory/extraction';
+import { resolveTurnLlm } from '../memory/extraction';
 import { buildCompactionMessages } from './prompt';
 
 /**
@@ -70,23 +73,33 @@ export function upsertSessionCompaction(sessionId: string, summary: string, cove
     .run(sessionId, summary.slice(0, COMPACTION_SUMMARY_MAX_LEN), coveredUntil, Date.now());
 }
 
+/** generateCompaction 的入参 */
+export interface CompactionInput {
+  sessionId: string;
+  /** 已序列化的头部对话（serializeMessages 产出） */
+  conversation: string;
+  /**
+   * 发起本次压缩的成员（workspace_agent_members.instance_id）：摘要跟随它在**本会话**的
+   * 实际模型（会话临时 ?? 成员配置 ?? 定义）。子进程的压缩请求传发起请求的子进程所属
+   * 成员；/compact 命令没有发起回合，传会话接待成员（没有接待成员时传空串——三层都
+   * 解析不出模型，按「未配置可用模型服务」报错）。
+   */
+  instanceId: string;
+}
+
 /**
  * 生成结构化压缩摘要（spec §4.3）。
  *
- * 流程：读 prior（getSessionCompaction）→ resolveSessionLlm（null → throw 指向
+ * 流程：读 prior（getSessionCompaction）→ resolveTurnLlm（null → throw 指向
  * 模型服务配置）→ buildCompactionMessages（system + user；prior 滚动合并指令）→
  * llm.chat → 空/失败 throw → slice(0, COMPACTION_SUMMARY_MAX_LEN) 硬帽。
  *
  * 注意：本函数只生成不落库——covered_until 由调用方决定后自行 upsert。
  */
-export async function generateCompaction(input: {
-  sessionId: string;
-  /** 已序列化的头部对话（serializeMessages 产出） */
-  conversation: string;
-}): Promise<{ summary: string }> {
+export async function generateCompaction(input: CompactionInput): Promise<{ summary: string }> {
   const prior = getSessionCompaction(input.sessionId);
 
-  const llm = await resolveSessionLlm(input.sessionId);
+  const llm = await resolveTurnLlm(input.sessionId, input.instanceId);
   if (!llm) {
     throw new Error('未配置可用模型服务（设置 → 模型服务），无法生成压缩摘要');
   }

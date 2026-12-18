@@ -11,7 +11,9 @@
 // 清单七子段（spec §5.2.1 清单权威，全部来自既有域查询入口——无旁路 SQL）：
 //   agentMembers  ——listMembers + getAgentDefinition（agent-queries；引用/内嵌分流见
 //                    splitAgentMember）；custom 定义经 agentManifestYaml 内嵌且先过
-//                    parseAgentManifest 反序列化校验（历史脏定义穿透防线）
+//                    parseAgentManifest 反序列化校验（历史脏定义穿透防线）；成员条目的
+//                    modelBinding 段按成员配置模型导出（resolveMemberModel：成员配置 ??
+//                    定义，不含会话临时模型，见 memberModelBindingOf）
 //   teams         ——listTeams（agent/team）
 //   mcpEnabled    ——listRegistered（mcp/host-manager）过滤：enabled && stdio && 无 url
 //                    && 非 plugin 来源（红线：url 形态/凭证头零进快照；plugin 来源
@@ -50,6 +52,7 @@ import path from 'node:path';
 import { logger } from '../logger';
 import { getWorkspace } from '../workspace/crud';
 import { listMembers, getAgentDefinition } from '../agent/agent-queries';
+import { resolveMemberModel } from '../agent/member-model';
 import type { AgentDefinition } from '../agent/types';
 import { listTeams } from '../agent/team';
 import { listProviders, getProvider } from '../agent/provider-crud';
@@ -262,22 +265,31 @@ function snapshotVersion(): string {
 }
 
 /**
- * M5.3 F2：成员级模型绑定收集——源 def 有 modelProviderId 时经 getProvider 解析
- * name/platform + def.modelName（provider 行悬空/modelName 空 → 不带段，warn 可见）。
+ * M5.3 F2：成员级模型绑定收集——按**成员配置模型**导出（spec
+ * 2026-12-15-member-session-model-override-design.md §11）：resolveMemberModel = 成员配置 ??
+ * 定义，**不含会话临时模型**（它是会话运行态，不跨节点）。同一个定义（同名成员）在不同
+ * 工作空间配了不同模型，各自的快照段就不同。有模型时经 getProvider 解析 name/platform +
+ * modelName；没有模型（成员与定义都没配）或 modelName 空 → 不带段；provider 行悬空 →
+ * 不带段并 warn（ghost 绑定——不退回定义的模型：成员实际跑的也是这条失效的配置）。
  * 段挂 member 条目（三态行同构：引用行与 custom 行一致）；pin 校验器对成员条目
  * 未知字段剥除——段只经原始 manifest.json 送达目标（全局 modelBinding 段同款纪律）。
  */
-function memberModelBindingOf(def: AgentDefinition): SnapshotMemberModelBinding | undefined {
-  if (!def.modelProviderId || !def.modelName) return undefined;
-  const provider = getProvider(def.modelProviderId);
+function memberModelBindingOf(
+  instanceId: string,
+  memberName: string,
+): SnapshotMemberModelBinding | undefined {
+  const model = resolveMemberModel(instanceId);
+  if (!model || !model.modelName) return undefined;
+  const provider = getProvider(model.providerId);
   if (!provider) {
     logger.warn('成员模型绑定引用的 provider 不存在（ghost 绑定），快照不发该成员 modelBinding 段', {
-      agent: def.name,
-      modelProviderId: def.modelProviderId,
+      agent: memberName,
+      modelProviderId: model.providerId,
+      source: model.source,
     });
     return undefined;
   }
-  return { providerName: provider.name, platform: provider.platform, modelName: def.modelName };
+  return { providerName: provider.name, platform: provider.platform, modelName: model.modelName };
 }
 
 /**
@@ -324,9 +336,9 @@ function splitAgentMember(
   def: AgentDefinition | null,
   fallbackName: string,
   acc: HubAccounting,
+  modelBinding: SnapshotMemberModelBinding | undefined,
 ): { member: SnapshotAgentMember & { modelBinding?: SnapshotMemberModelBinding }; resource: SnapshotResourceRef | null } {
   if (!def) return { member: { name: fallbackName }, resource: null }; // 并发删除防御：引用键悬空退化为名字行
-  const modelBinding = memberModelBindingOf(def);
   if (def.source === 'custom') {
     return embedMember(def, modelBinding);
   }
@@ -524,6 +536,8 @@ export async function buildWorkspaceSnapshot(workspaceId: string): Promise<Works
       getAgentDefinition(m.agentDefinitionId),
       m.agentName,
       acc,
+      // 模型绑定按成员取（成员配置 ?? 定义）——定义被并发删除时解析链 JOIN 不到行，自然不带段
+      memberModelBindingOf(m.instanceId, m.agentName),
     );
     agentMembers.push(member);
     if (resource) resourceRefs.push(resource);

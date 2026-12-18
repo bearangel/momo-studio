@@ -15,12 +15,16 @@ import { reconfigureMemberRuntime, stopAgentRuntime } from './runtime-registry';
 import { SAFE_MINIMUM_TOOLS } from './tools/catalog';
 import { getGlobalSettings } from '../settings/crud';
 import { getProvider } from './provider-crud';
+// 密钥覆盖绑定供应商（spec 2026-12-15-member-session-model-override §5.4）：addMember 取成员当时的
+// 生效供应商。member-model 是叶子，传递依赖不含本模块（不反向依赖 crud），此处引入不构成环。
+import { resolveMemberModel } from './member-model';
 import { parseThinkingConfig, type ThinkingConfig } from '../llm/provider-presets';
 import type { AgentDefinition, WorkspaceAgentMember, ToolRef, McpRef, SkillRef } from './types';
 import {
   rowToMember,
   getAgentDefinition,
   listAgentDefinitions,
+  MEMBER_ROW_SELECT,
   type WorkspaceMemberRow,
 } from './agent-queries';
 
@@ -242,6 +246,9 @@ export type RemoveMemberResult = { ok: true } | { ok: false; blockedTeams: strin
  *
  * 注：brief 接口原文为同步签名，但 keychain setSecret 仅异步实现（keytar），
  * 故为 async——见 task-3-report 偏离记录。
+ * apiKeyOverride 绑定到成员**当时的生效供应商**（spec 2026-12-15 §5.4）：刚加入的成员没有成员
+ * 配置，即定义此刻在库里的供应商（agent:addMember 处理器回写默认模型之后读，不用处理器早先
+ * 取到的旧 def 对象）。定义没有模型时没有可绑定的供应商，updateAssignmentApiKey 拒绝设置。
  */
 export async function addMember(
   workspaceId: string,
@@ -267,12 +274,16 @@ export async function addMember(
   ).run(instanceId, workspaceId, agentDefinitionId, agentUserId);
 
   if (apiKeyOverride) {
-    await updateAssignmentApiKey(instanceId, apiKeyOverride);
+    await updateAssignmentApiKey(
+      instanceId,
+      apiKeyOverride,
+      resolveMemberModel(instanceId)?.providerId ?? null,
+    );
   }
 
   const row = db
     .prepare(
-      `SELECT wam.*, d.name, d.icon_emoji FROM workspace_agent_members wam
+      `SELECT ${MEMBER_ROW_SELECT} FROM workspace_agent_members wam
        JOIN agent_definitions d ON d.id = wam.agent_definition_id
        WHERE wam.instance_id = ?`,
     )
@@ -318,24 +329,34 @@ export function removeMember(instanceId: string): RemoveMemberResult {
 }
 
 /**
- * 设置/清除成员的 API key override。
- *  - 非空 apiKey：写入 keychain 'agent.<instanceId>.api_key_override' + DB 标志=1
- *  - null：删除 keychain + DB 标志=0（回退到供应商默认 key）
+ * 设置/清除成员的 API key override（覆盖密钥绑定「成员 + 供应商」，spec
+ * 2026-12-15-member-session-model-override §5.4）。
+ *  - 非空 apiKey：写入 keychain 'agent.<instanceId>.api_key_override' + DB 标志=1 + 归属=providerId。
+ *    一个成员同时只有一把：为另一个供应商重设会覆盖前一把。
+ *  - null：删除 keychain + DB 标志=0 + 归属=NULL（回退到供应商默认 key）。
+ * providerId 是这把密钥属于哪个供应商——设置时必填：没有可绑定的供应商就不落密钥（未绑定的覆盖
+ * 密钥按规则不生效，不制造这种半截状态），校验先于任何写入；清除时传 null。
  */
 export async function updateAssignmentApiKey(
   instanceId: string,
   apiKey: string | null,
+  providerId: string | null,
 ): Promise<void> {
   const key = `agent.${instanceId}.api_key_override`;
   const db = getDb();
   if (apiKey === null) {
     await deleteSecret(key);
-    db.prepare('UPDATE workspace_agent_members SET api_key_override = 0 WHERE instance_id = ?')
-      .run(instanceId);
+    db.prepare(
+      'UPDATE workspace_agent_members SET api_key_override = 0, api_key_override_provider_id = NULL WHERE instance_id = ?',
+    ).run(instanceId);
   } else {
+    if (!providerId) {
+      throw new Error('设置成员的密钥覆盖必须指定它属于哪个供应商（成员没有生效模型时无法绑定）');
+    }
     await setSecret(key, apiKey);
-    db.prepare('UPDATE workspace_agent_members SET api_key_override = 1 WHERE instance_id = ?')
-      .run(instanceId);
+    db.prepare(
+      'UPDATE workspace_agent_members SET api_key_override = 1, api_key_override_provider_id = ? WHERE instance_id = ?',
+    ).run(providerId, instanceId);
   }
 }
 

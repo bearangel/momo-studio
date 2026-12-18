@@ -57,6 +57,10 @@
 //       逐字段一致）；子 agent 运行时被停止 → failed（可续派原因）；未识别的终态
 //       （句柄已驱逐 / settle 出口）不投影、记一条 warn
 //
+// 验收缺陷修复波（2026-12-18，未配置成员的冷启动出路）追加：
+//   24. 补位启动的自动拉起带会话 id：ensureRunner 收到 (成员, 基础作用域, { sessionId })
+//       ——RouterService 四个自动拉起点里只有补位启动在此前没有断言调用形状
+//
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / dispatchGate / 账本
 // 投影；mock 只落在 runner（进程边界）与 electron 推送。上限均为 3（除另说）。
@@ -84,7 +88,7 @@ import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
-import * as spawnHelpers from '../../src/main/agent/spawn-helpers';
+import * as memberModel from '../../src/main/agent/member-model';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { listUndecidedCycleChains } from '../../src/main/agent/cycle-guard';
 import {
@@ -98,6 +102,7 @@ import {
   __resetDispatchGateForTest,
 } from '../../src/main/agent/dispatch-concurrency-gate';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
+import { baseScope, type RuntimeScope } from '../../src/main/agent/runtime-scope';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -565,6 +570,59 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
       warnSpy.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+
+  it('补位启动的自动拉起带会话 id（未配置成员冷启动出路的前提，spec 2026-12-15 附录 C R-P14）：ensureRunner 收到 (inst-sub, 基础作用域, { sessionId })，补位照常启动', async () => {
+    capToOne();
+    const sub = mkSubRunner(); // t1 的 runner（随后从 Map 删掉）
+    const replacement = mkSubRunner(); // ensureRunner 放进 Map 的 runner
+    const pmExecute = vi.fn(async (t: { streamSessionId: string }) => ({
+      streamSessionId: t.streamSessionId,
+    }));
+    const pmSteer = vi.fn(() => true);
+    const runners = new Map<string, AgentRunner>([
+      [
+        'inst-pm',
+        {
+          executeTask: pmExecute,
+          steer: pmSteer,
+          abortTasksBySession: vi.fn(() => 0),
+        } as unknown as AgentRunner,
+      ],
+      ['inst-sub', sub.runner],
+    ]);
+    const ensureCalls: unknown[][] = [];
+    const svc = new RouterService({
+      runners,
+      ensureRunner: async (assignmentId: string, scope?: RuntimeScope, opts?: { sessionId?: string }) => {
+        ensureCalls.push([assignmentId, scope, opts]);
+        runners.set(assignmentId, replacement.runner);
+      },
+    });
+    svc.start();
+    activeSvc = svc;
+    const h: Harness = {
+      svc,
+      exec: (id) => (id === 'inst-sub' ? sub.executeTask : replacement.executeTask),
+      pmSteer,
+      pmExecute,
+    };
+
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    await route(h, dispatchContent('t3'));
+    expect(executedTaskIds(sub.executeTask)).toEqual(['t1']);
+    // 删 runner：补位启动只能靠 ensureRunner 重新拉起
+    runners.delete('inst-sub');
+
+    await reply(h, 't1', 'completed', 't1 交付完成');
+    await flush();
+
+    // 恰好拉起一次；三个实参逐个对上——会话 id 是这条派发所在的会话
+    expect(ensureCalls).toEqual([['inst-sub', baseScope('inst-sub'), { sessionId: sessChatId }]]);
+    // 补位的那条（t2）在拉起来的 runner 上照常启动
+    expect(executedTaskIds(replacement.executeTask)).toEqual(['t2']);
+    expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
   });
 
   it('settleChainsOnAgentStop 遇到排队中的链：行 failed（可续派）、回执写明尚未开始执行', async () => {
@@ -1913,9 +1971,10 @@ describe('整分支评审修复波：降级分支的专项用例（供应商解�
 
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    // 解析函数只对下一次调用抛错（模块导出可 spy——同 tests/hub/tracking-session.test.ts 的写法）
+    // 解析函数只对下一次调用抛错（模块导出可 spy——同 tests/hub/tracking-session.test.ts 的写法）。
+    // 2026-12-15 起 routeDispatch 的供应商经解析链 resolveTurnModel 认会话临时模型（任务 6）
     const resolveSpy = vi
-      .spyOn(spawnHelpers, 'resolveDispatchProviderId')
+      .spyOn(memberModel, 'resolveTurnModel')
       .mockImplementationOnce(() => {
         throw new Error('模拟供应商解析失败');
       });

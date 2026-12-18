@@ -26,6 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RouterService } from '../../src/main/agent/router-service';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import { baseScope } from '../../src/main/agent/runtime-scope';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 
@@ -122,8 +123,9 @@ describe('routeDispatch 目标成员无 runner → 自动拉起（D1 回归锁�
 
     await svc.routeEvent(mkDispatch('task-d1-pull'), 'inst-pm', '!room:home', 'inst-sub');
 
-    // 主断言：不允许「warn 后静默丢弃」——必须先尝试拉起
-    expect(ensureRunner).toHaveBeenCalledWith('inst-sub');
+    // 主断言：不允许「warn 后静默丢弃」——必须先尝试拉起。第三实参是这条派发所在的会话
+    // （未配置成员的冷启动出路按它查会话临时模型，spec 2026-12-15 附录 C R-P14）
+    expect(ensureRunner).toHaveBeenCalledWith('inst-sub', baseScope('inst-sub'), { sessionId: '!room:home' });
     // 拉起成功 → dispatch 任务照常派发到子 agent（dispatchContext 完整）
     expect(subRunner.executeTask).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -151,7 +153,7 @@ describe('routeDispatch 目标成员无 runner → 自动拉起（D1 回归锁�
     ).resolves.toBeUndefined();
 
     // 拉起尝试必须发生（现状红：直接 warn 跳过，ensureRunner 从未被调）
-    expect(ensureRunner).toHaveBeenCalledWith('inst-sub');
+    expect(ensureRunner).toHaveBeenCalledWith('inst-sub', baseScope('inst-sub'), { sessionId: '!room:home' });
     // 无 runner 注册 → 子任务不派发
     expect(runners.has('inst-sub')).toBe(false);
     // PM 知晓失败（2026-11-26 统一投递：notifyTaskReply 通道退役——派发不再

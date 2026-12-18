@@ -131,9 +131,9 @@ describe('routeUserChat 按会话作用域取 runner（§4.2）', () => {
     expect(teamRunner.executeTask).not.toHaveBeenCalled();
   });
 
-  it('用例 3：团队作用域缺失时按团队作用域拉起（ensureRunner 收到 (instanceId, scope)）', async () => {
+  it('用例 3：团队作用域缺失时按团队作用域拉起（ensureRunner 收到 (instanceId, scope, { sessionId })）', async () => {
     // runners 里只放基础 runner；ensureRunner 模拟 start 链——按收到的 scope 把
-    // 团队 runner 注册进共享 Map（生产接线 = ensureMemberRuntime(instanceId, scope)）
+    // 团队 runner 注册进共享 Map（生产接线 = ensureMemberRuntime(instanceId, scope, opts)）
     const onlyBase = new Map<string, AgentRunner>([
       ['m1', baseRunner as unknown as AgentRunner],
     ]);
@@ -145,7 +145,8 @@ describe('routeUserChat 按会话作用域取 runner（§4.2）', () => {
     await svc.routeUserChat({ sessionId: teamSessionId, assignmentId: 'm1', body: '你好' });
 
     expect(ensureRunner).toHaveBeenCalledTimes(1);
-    expect(ensureRunner).toHaveBeenCalledWith('m1', M1_TEAM_SCOPE);
+    // 第三实参是这条消息所在的会话（未配置成员的冷启动出路按它查会话临时模型，spec 2026-12-15 附录 C R-P14）
+    expect(ensureRunner).toHaveBeenCalledWith('m1', M1_TEAM_SCOPE, { sessionId: teamSessionId });
     // 拉起把团队 runner 放进 Map → 消息落到团队 runner、基础 runner 0 次
     expect(teamRunner.executeTask).toHaveBeenCalledTimes(1);
     expect(baseRunner.executeTask).not.toHaveBeenCalled();

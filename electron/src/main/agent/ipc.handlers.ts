@@ -37,6 +37,7 @@ import {
   createCustomDef,
   listReconfigurableInstanceIdsByDefinition,
   reconfigureInstanceRuntimes,
+  reconfigureRunningInstancesByDefinition,
 } from './crud';
 import {
   createTeam,
@@ -66,9 +67,15 @@ import {
   reconfigureMemberRuntime,
 } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
+// 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：agent:start 按成员生效模型拉起
+import { applyMemberModel, readMemberModelOverride } from './member-model';
+// 成员配置模型的写入（同 spec §7.1）：agent:setMemberModel 只落成员行三列
+import { writeMemberModelOverride } from './member-model-store';
+// 成员行点查（listMembers 等仍从 ./crud 的再导出取；这个不在再导出面上）
+import { getMemberByInstanceId } from './agent-queries';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
-import { broadcastSessionListChanged } from '../im/session-service';
+import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../im/session-service';
 import {
   getAssignmentDeltas,
   setAssignmentDeltas,
@@ -80,7 +87,7 @@ import { toolCatalogPayload } from './tools/catalog';
 // assertAgentDefAvailable；加入工作空间 / 团队入口的两个闸（唯一实现）在 availability-gates
 import { assertAgentDefAvailable } from './definition-availability';
 import { assertDefJoinable, assertTeamEntrantsAvailable } from './availability-gates';
-import type { WorkspaceAgentMember } from './types';
+import type { MemberModelRef, WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
 /** agent:addMember 入参（v25 spec §5：AddMemberInput；无 role/parent；同 ws 同 def 重复加入由 UNIQUE 约束报错） */
@@ -89,6 +96,51 @@ export interface AddMemberInput {
   agentDefinitionId: string;
   /** 可选；非空 = 写 keychain override；空 = 用供应商 key */
   apiKeyOverride?: string;
+}
+
+/** agent:setMemberModel 入参（spec 2026-12-15-member-session-model-override §7.1）。IPC 载荷不可信——形状先验见 normalizeSetMemberModelInput */
+export interface SetMemberModelInput {
+  instanceId: string;
+  /** 成员配置的模型；null = 恢复跟随定义 */
+  model: MemberModelRef | null;
+}
+
+/**
+ * agent:setMemberModel 入参的形状先验（IPC 载荷不可信）：非法即抛人话错误、零写入。
+ * 归一：model.thinkingJson 缺省（键不在）= null（跟随模型级）。思维配置的形状不在这里判——
+ * 写入模块 member-model-store 是唯一校验点（所有写入方共用）。
+ */
+function normalizeSetMemberModelInput(input: unknown): SetMemberModelInput {
+  const bad = (why: string): string => `入参格式不正确（应为 { instanceId, model }）：${why}`;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error(bad('不是对象'));
+  }
+  const o = input as Record<string, unknown>;
+  if (typeof o.instanceId !== 'string' || !o.instanceId) {
+    throw new Error(bad('instanceId 须为非空字符串'));
+  }
+  const instanceId: string = o.instanceId;
+  if (!('model' in o)) throw new Error(bad('缺 model（null = 恢复跟随定义）'));
+  if (o.model === null) return { instanceId, model: null };
+  const m = o.model;
+  if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+    throw new Error('model 须为 { providerId, modelName, thinkingJson } 对象或 null');
+  }
+  const mm = m as Record<string, unknown>;
+  if (typeof mm.providerId !== 'string' || !mm.providerId) {
+    throw new Error(bad('model.providerId 须为非空字符串'));
+  }
+  if (typeof mm.modelName !== 'string' || !mm.modelName) {
+    throw new Error(bad('model.modelName 须为非空字符串'));
+  }
+  const providerId: string = mm.providerId;
+  const modelName: string = mm.modelName;
+  // 思维配置的形状不在这里判——写入模块 member-model-store 是唯一校验点（所有写入方共用）
+  const thinkingJson: unknown = mm.thinkingJson ?? null;
+  return {
+    instanceId,
+    model: { providerId, modelName, thinkingJson: thinkingJson as MemberModelRef['thinkingJson'] },
+  };
 }
 
 /**
@@ -108,6 +160,37 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   await deleteSecret(`agent.${instanceId}.api_key_override`).catch(() => {});
   logger.info('Agent 成员已移除', { instanceId });
   return result;
+}
+
+/**
+ * 模板兜底回写之后的收尾（验收缺陷修复波，设计 2026-12-15-member-session-model-override 附录 C
+ * R-P14）：定义被回写了模型 → 对该定义的**全部在线实例**池内重配置（fire-and-forget；与定义编辑
+ * 路径 `agent:updateDefinition` 同一个入口，不排除任何实例）。
+ *
+ * 为什么现在需要：没配模型的定义此前不可能有在线运行时，「回写不重配置」无伤大雅。未配置成员可以
+ * 靠会话临时模型被拉起（拉起链会话感知）之后，这样的池底座是临时模型——兜底回写让定义有了模型，
+ * 池却不换底座：该会话的临时模型一清，回合解析到的是定义上刚补的模型（不按轮下发），子进程实际
+ * 用的仍是底座上的临时模型。
+ *
+ * 失败只留痕（与 agent:setMemberModel 对 reconfigureMemberRuntime 的处理同款）：定义已写入、
+ * handler 不报错不回滚——旧代际继续服务，下一次变更 / 下一次拉起自愈。
+ */
+function reconfigureDefinitionAfterTemplateFallback(defId: string): void {
+  void reconfigureRunningInstancesByDefinition(defId)
+    .then(({ failedScopes }) => {
+      if (failedScopes.length === 0) return;
+      logger.warn('模板兜底回写后的重配置部分失败（定义已写入，受影响的在线成员下一回合可能仍用旧底座）', {
+        defId,
+        failedScopeCount: failedScopes.length,
+        failedScopes: failedScopes.slice(0, 3),
+      });
+    })
+    .catch((err: unknown) =>
+      logger.warn('模板兜底回写后的重配置失败（定义已写入）', {
+        defId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
 }
 
 /*
@@ -131,15 +214,30 @@ export function registerAgentHandlers(): void {
       if (!def) throw new Error(`未找到 agent 定义: ${agentDefinitionId}`);
       // 插件总闸的入口拒绝：必须在这里拦——往下走先改写模型绑定、再写成员行，才轮到拉起总闸
       assertDefJoinable(def, workspaceId);
+      // 拉起用的定义。成员刚建立、必然还没有成员配置，所以它就是「有效定义」——不另走
+      // applyMemberModel（buildSpawnOpts 要的是有效定义；直接传定义只适用于刚建立的成员）
+      let effectiveDef = def;
       // 插件 agent（yaml 预配模型非宿主 provider，注册落 null）：消费全局默认模型兜底并回写
       // 定义——「设置 → 默认模型」已配即可直接添加（装即用；与 createCustomDef P3 语义对齐）
       if (!def.modelProviderId) {
         const ref = getGlobalSettings().defaultChatModel;
         if (ref && getProvider(ref.providerId)) {
           updateAgentDefinition({ id: def.id, modelProviderId: ref.providerId, modelName: ref.modelId });
+          // 回写值并入拉起用的定义：手上的 def 是回写前读的（modelProviderId 仍为空），拿它去
+          // buildSpawnOpts 必抛「未配置 modelProviderId」——成员行此时已经插入，用户得再点一次
+          // 启动才成功
+          effectiveDef = { ...def, modelProviderId: ref.providerId, modelName: ref.modelId };
           logger.info('addMember 消费 defaultChatModel 兜底（插件/预配 agent）', {
             defId: def.id, providerId: ref.providerId, modelId: ref.modelId,
           });
+          // 回写等于「定义被改了」→ 重配置该定义的全部在线实例（见 reconfigureDefinitionAfterTemplateFallback）。
+          // 发起在插成员行之前：候选清单在调用那一刻同步取定，新成员此刻还不存在——既不跟自己随后的
+          // 拉起抢同一个作用域键，也不会被重复重配置一遍（它的底座本来就是回写值）
+          reconfigureDefinitionAfterTemplateFallback(def.id);
+          // 回写也等于「跟随该定义的成员生效模型变了」→ 让界面重拉会话列表与激活会话的成员
+          //（与 agent:setMemberModel 同一条通道，评审 Minor 1 / 裁定 47）：头部的模型芯片与成员面板
+          // 第二行读的是会话成员清单，不广播就停在「未配置」直到切会话 / 打开浮层 / 来系统行
+          broadcastSessionListChanged();
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
@@ -156,9 +254,10 @@ export function registerAgentHandlers(): void {
         workspaceId, agentDefinitionId, generateAgentUserId(def.slug), apiKeyOverride,
       );
 
+      // 密钥按 effectiveDef 的供应商解析；后面的兜底链与回写值是同一个供应商（类型上仍可能为 null）
       const apiKey = await resolveApiKey(
         member.instanceId,
-        def.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
+        effectiveDef.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
       );
       await startAgentRuntime(
         await buildSpawnOpts({
@@ -166,7 +265,7 @@ export function registerAgentHandlers(): void {
           agentUserId: member.agentUserId,
           workspaceId,
           workspaceDir: workspace.directoryPath,
-          def,
+          def: effectiveDef,
           llmApiKey: apiKey,
         }),
       );
@@ -292,6 +391,17 @@ export function registerAgentHandlers(): void {
         thinkingJson: input.thinkingJson,
         deniedTools: input.deniedTools,
       });
+      // 改了模型三字段任一（供应商 / 模型名 / 思维配置）→ 让激活会话重拉成员（验收缺陷修复波，
+      // 2026-12-18）：跟随定义的成员在会话头部的芯片与会话成员面板上显示的就是定义的模型——
+      // 智能体配置弹窗 / 定义编辑保存之后，此前同样停在旧值。不带模型字段的保存（只改名称 / 能力）
+      // 不广播；写入抛错时走不到这里
+      if (
+        input.modelProviderId !== undefined ||
+        input.modelName !== undefined ||
+        input.thinkingJson !== undefined
+      ) {
+        broadcastSessionListChanged();
+      }
       // 定义级配置变更（2026-12-02 池内换芯设计 §3.3 / D10 / D18）：运行实例池内
       // 重配置、不再停机——stoppedInstanceIds 恒空数组（字段名保留，renderer
       // 契约不变）；reconfiguredInstanceIds 返回**候选**清单（在线成员），重配置
@@ -384,11 +494,14 @@ export function registerAgentHandlers(): void {
     return isAgentRunning(instanceId);
   });
 
-  // 设置/清除成员的 API key override（原 agent:updateAssignmentApiKey 平移更名）
+  // 设置/清除成员的 API key override（原 agent:updateAssignmentApiKey 平移更名）。
+  // providerId = 这把密钥属于哪个供应商（覆盖密钥绑定「成员 + 供应商」，spec
+  // 2026-12-15-member-session-model-override §5.4）：设置时必填（缺了由 updateAssignmentApiKey
+  // 拒绝，密钥环零写入），清除时忽略、传 null
   ipcMain.handle(
     'agent:setMemberApiKeyOverride',
-    async (_evt, instanceId: string, apiKey: string | null) => {
-      await crudUpdateAssignmentApiKey(instanceId, apiKey);
+    async (_evt, instanceId: string, apiKey: string | null, providerId: string | null) => {
+      await crudUpdateAssignmentApiKey(instanceId, apiKey, apiKey === null ? null : providerId);
       // 写成功才重配置（key 已落 keychain + DB 标志）；该成员池内重配置后台进行，
       // 不阻塞 IPC（team:addCapability 同款 fire-and-forget；触发源补全——override
       // key 此前只靠冷启动生效）。逐作用域失败已在 runtime-registry 留痕，这里补
@@ -411,6 +524,50 @@ export function registerAgentHandlers(): void {
       return { ok: true };
     },
   );
+
+  // 成员配置模型（spec 2026-12-15-member-session-model-override §7.1）：model 为 null = 恢复跟随定义。
+  // 只落 workspace_agent_members 的模型三列，定义零写入；模型名不校验是否在供应商的模型列表里
+  //（与 updateAgentDefinition 一致）。
+  // 写库前没有 await（与 resource:setSkillCategory 同款纪律）：IPC 按到达顺序同步写，连续两次改的
+  // 终值 = 最后一次——回归锁在 tests/agent/set-member-model.test.ts。
+  ipcMain.handle('agent:setMemberModel', async (_evt, input: SetMemberModelInput) => {
+    const normalized = normalizeSetMemberModelInput(input);
+    const member = getMemberByInstanceId(normalized.instanceId);
+    if (!member) throw new Error(`成员不存在: ${normalized.instanceId}`);
+    if (normalized.model !== null && !getProvider(normalized.model.providerId)) {
+      throw new Error(`供应商不存在: ${normalized.model.providerId}`);
+    }
+    writeMemberModelOverride(normalized.instanceId, normalized.model);
+
+    // 写成功才重配置（成员在线 = 用户最近启动过）：池内重配置后台进行，不阻塞 IPC；在跑回合不变，
+    // 下一轮生效（team:addCapability 同款 fire-and-forget）。失败只留痕、不回滚、不让 IPC 报错
+    if (member.lastRunning) {
+      void reconfigureMemberRuntime(normalized.instanceId)
+        .then((failed) => {
+          if (failed.length === 0) return;
+          logger.warn('成员模型配置更新后的重配置部分失败（已写入，下一回合可能仍是旧模型）', {
+            instanceId: normalized.instanceId,
+            failedScopeCount: failed.length,
+            failedScopes: failed.slice(0, 3),
+          });
+        })
+        .catch((err) =>
+          logger.warn('成员模型配置更新后的重配置失败（已写入）', {
+            instanceId: normalized.instanceId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+    }
+    // 刷新成员列表（成员卡 / 选择类界面显示的生效模型跟着变）
+    broadcastRuntimeChanged();
+    // 让激活会话重拉成员（验收缺陷修复波，2026-12-18）：会话头部的模型芯片与会话成员面板读的是
+    // 会话成员清单（sessionModel / configuredModel），agent:runtimeChanged 只重拉工作空间成员——
+    // 此前在成员编辑弹窗改了模型之后，仍处于激活态的会话里芯片停在旧值，切一次会话才变。
+    // 渲染层既有的 session:listChanged 处理器会重拉会话列表与激活会话的成员（与删供应商清临时行
+    // 同一个先例）。写在写库之后、与之同一个同步段——重拉读到的就是新值
+    broadcastSessionListChanged();
+    return getMemberByInstanceId(normalized.instanceId)!;
+  });
 
   // 返回 builtin 建议 Map（UI 添加 builtin 时预填 platform）
   ipcMain.handle('agent:getBuiltinSuggestions', async () => {
@@ -462,11 +619,30 @@ export function registerAgentHandlers(): void {
       // 插件总闸的入口拒绝：与 buildSpawnOpts 首行同一句判定，提前到这里——不可用就先拒，
       // 下面的模型兜底不改写定义（拉起总闸仍兜底）
       assertAgentDefAvailable(def.id, workspaceId, def.name);
-      // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）
-      if (!def.modelProviderId) {
+      // 成员配置模型（spec 2026-12-15-member-session-model-override §5.3 #3）：成员在本工作空间
+      // 自己配了模型时，拉起与密钥都用它的
+      const memberOverride = readMemberModelOverride(member.instanceId);
+      // 有效定义：成员配置压在定义的模型三字段上（没有成员配置时就是定义本身）
+      let effectiveDef = applyMemberModel(def, memberOverride);
+      // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）。
+      // 成员自己配了模型时不需要兜底——拉起用得上的是成员配置，不要求设过默认模型，
+      // 也不替模板补一个用不上的默认模型
+      if (!def.modelProviderId && !memberOverride) {
         const ref = getGlobalSettings().defaultChatModel;
         if (ref && getProvider(ref.providerId)) {
           updateAgentDefinition({ id: def.id, modelProviderId: ref.providerId, modelName: ref.modelId });
+          // 回写值并入有效定义（走进这个分支时没有成员配置，有效定义就是定义本身）：手上的 def 是
+          // 回写前读的（modelProviderId 仍为空），拿它去 buildSpawnOpts 必抛「未配置 modelProviderId」
+          effectiveDef = { ...effectiveDef, modelProviderId: ref.providerId, modelName: ref.modelId };
+          // 回写等于「定义被改了」→ 重配置该定义的全部在线实例（见 reconfigureDefinitionAfterTemplateFallback）。
+          // 被启动的成员若已有池（靠会话临时模型拉起的那种），startAgentRuntime 对它是 no-op、不会换
+          // 底座——它是在线成员、在候选清单内，必须落在这次重配置里；没有池的成员不在候选里，
+          // 照旧由下面的拉起用带上回写值的有效定义
+          reconfigureDefinitionAfterTemplateFallback(def.id);
+          // 回写让**被启动的成员自己**从「未配置」变成默认模型（分支条件含 !memberOverride）——它就在
+          // 当前工作空间、可能正是激活会话的成员：让界面重拉会话列表与激活会话的成员，否则芯片与
+          // 成员面板第二行仍是「未配置」（与 agent:setMemberModel 同一条通道，评审 Minor 1 / 裁定 47）
+          broadcastSessionListChanged();
         } else {
           throw new Error(
             `agent 定义「${def.name}」未配置模型——请在「设置 → 默认模型」设置后重试，或先编辑该 agent 选择供应商`,
@@ -479,9 +655,12 @@ export function registerAgentHandlers(): void {
         throw new Error(`未找到 workspace: ${workspaceId}`);
       }
 
+      // 密钥按实际使用的供应商解析（spec 2026-12-15 §5.4）：成员配置的供应商；没有成员
+      // 配置时是定义的供应商（兜底回写后有效定义已带上回写值，与下面 buildSpawnOpts 用的是
+      // 同一个对象；类型上 modelProviderId 仍可能为 null，兜底链只为收窄类型）
       const llmApiKey = await resolveApiKey(
         member.instanceId,
-        def.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
+        effectiveDef.modelProviderId ?? getGlobalSettings().defaultChatModel?.providerId ?? '',
       );
 
       await startAgentRuntime(
@@ -490,7 +669,7 @@ export function registerAgentHandlers(): void {
           agentUserId: member.agentUserId,
           workspaceId,
           workspaceDir: workspace.directoryPath,
-          def,
+          def: effectiveDef,
           llmApiKey,
         }),
       );

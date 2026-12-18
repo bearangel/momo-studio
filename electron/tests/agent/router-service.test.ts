@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RouterService } from '../../src/main/agent/router-service';
 import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { ModelNotConfiguredError } from '../../src/main/agent/model-not-configured-error';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -137,8 +138,9 @@ describe('RouterService', () => {
 
   // D2（走查 2026-10-12）：spawn 失败不再静默——复刻 finalizeStreamOnCrash 落库
   // 契约（failed 消息行 + final{status:'failed',error} 事件），renderer 经既有
-  // StreamErrorBox 渲染。锁三态：成员存在写气泡 / 无 runner 写气泡 / 身份反查
-  // 落空保持 warn-only。
+  // StreamErrorBox 渲染。锁四态：成员存在写气泡 / 无 runner 写气泡 / 身份反查
+  // 落空保持 warn-only / 标题按错误类型分流（总闸、未配置模型各有对应的标题，
+  // 其余错误逐字不变——真机验收 D2 的修复，2026-12-18）。
   describe('routeUserChat spawn 失败 → 错误气泡（D2）', () => {
     function readAgentErrorRow(): {
       row: { id: string; status: string; workspace_id: string; stream_session_id: string; body: string } | undefined;
@@ -185,6 +187,19 @@ describe('RouterService', () => {
       await svc.routeUserChat({ sessionId: '!room:home', assignmentId: 'inst-pm', body: 'hi' });
       expect(readAgentErrorRow().finalPayload!.error)
         .toBe(`智能体未能启动：所属插件在本工作空间已停用\n||details||\n${gate.message}`);
+    });
+
+    it('未配置模型错误（ModelNotConfiguredError）→ 气泡标题指向真实原因，不再说「模型服务不可用」；details 段是主进程原话', async () => {
+      // 验收 D2 的修复（2026-12-18）：成员配置与定义都没有模型时拉起抛的就是这个类型——此前一律落进
+      // 「供应商已删除或密钥丢失」那个标题，把用户引向设置 → 模型服务，而那里查不出问题
+      const notConfigured = new ModelNotConfiguredError(
+        'agent 定义「无模型助手」未配置 modelProviderId，请到 Agent 库配置',
+      );
+      const svc = new RouterService({ runners: new Map(), dispatcher: { tryPickup: vi.fn() } as never,
+        ensureRunner: vi.fn().mockRejectedValue(notConfigured) });
+      await svc.routeUserChat({ sessionId: '!room:home', assignmentId: 'inst-pm', body: 'hi' });
+      expect(readAgentErrorRow().finalPayload!.error)
+        .toBe('智能体未能启动：该智能体没有配置模型。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发\n||details||\nagent 定义「无模型助手」未配置 modelProviderId，请到 Agent 库配置');
     });
 
     it('无 runner 且无 ensureRunner（成员存在）→ 同样写错误气泡', async () => {

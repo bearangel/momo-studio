@@ -12,7 +12,8 @@
 //   - title 语义（spec D4）：占位标题（'新会话'）配 title_auto=1（命名服务
 //     可接管）；用户实名配 title_auto=0（永不自动改名）。
 //   - getSessionMembersInfo 三表 JOIN（session_members/workspace_agent_members +
-//     agent_definitions）；isLeader 读 session_members.is_leader 建会快照（spec §3.3）。
+//     agent_definitions）；isLeader 读 session_members.is_leader 建会快照（spec §3.3）；
+//     模型字段与 vision 走解析链 agent/member-model（按本会话实际使用的模型算）。
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3）：所属插件在本工作空间已停用的
 //     插件智能体进不了快速 / 协作会话（入口拒绝、零建会副作用）；判定只有一个入口
 //     （agent/definition-availability——这里要么直接调它，要么读它附在成员行上的
@@ -47,6 +48,21 @@ import {
   type AgentUnavailableReason,
 } from '../agent/definition-availability';
 import { resolveVisionCapability } from '../agent/spawn-helpers';
+// 模型解析链（spec 2026-12-15-member-session-model-override §5）：会话成员的模型字段与 vision
+// 按本会话实际使用的模型算。member-model 是叶子，传递依赖不含 im（不反向依赖本模块），
+// 此处引入不构成环。
+import { resolveMemberModel, resolveTurnModel } from '../agent/member-model';
+// 会话临时模型设置时校验供应商存在（与 agent:setMemberModel 同一口径）
+import { getProvider } from '../agent/provider-crud';
+// 会话模型提示行（spec 2026-12-15 §9.7）：文案纯函数 + 落库 / 推送两步。其依赖 stream-relay
+// 的传递依赖不含本模块，此处引入不构成环
+import {
+  formatModelRestoreNotice,
+  formatModelSwitchNotice,
+  insertModelNotice,
+  pushModelNotice,
+} from './session-model-notice';
+import type { MessageRow } from '../storage/messages/repo';
 // 周期注入合批清理钩子 + 人工答复排队清理钩子（agent/router-service 模块级
 // 状态——无实例依赖；其传递依赖不含 im/session-ops，不构成环）
 import { clearPendingCycleInject, clearPendingHumanAnswers } from '../agent/router-service';
@@ -84,9 +100,11 @@ export interface SessionMemberInfo {
   isLeader: boolean;
   /**
    * 视觉输入能力（spec 2026-09-26-image-input-multimodal §8）：与 spawn 同源
-   * resolveVisionCapability 解析（provider_models.vision → 预设表 → false）。
+   * resolveVisionCapability 解析（provider_models.vision → 预设表 → false），
+   * 算的是**本会话实际使用的模型**（spec 2026-12-15-member-session-model-override §5.3 #9：
+   * 会话临时 ?? 成员配置 ?? 定义，经 resolveTurnModel）。
    * 仅 UX 提示用；运行时以 AGENT_CONFIG.vision 快照为准（防换模型竞态）。
-   * def 未配置 provider（model_provider_id NULL）时恒 false。
+   * 成员没有可用模型（三层都没有）时恒 false。
    */
   vision: boolean;
   /**
@@ -95,6 +113,15 @@ export interface SessionMemberInfo {
    * 每次读会话成员时现算，不落库。可选只为兼容旧载荷与存量夹具——缺省 = 可用。
    */
   unavailableReason?: AgentUnavailableReason | null;
+  /**
+   * 本会话给这个成员设的临时模型（spec 2026-12-15-member-session-model-override §8）；null = 没有。
+   * 随会话存盘，只对「会话」生效。
+   * 下面两个字段可选只为兼容旧载荷与存量夹具：主进程读会话成员时恒带键，缺键时界面按
+   * 「跟随配置、模型名未知」处理（spec §8）。
+   */
+  sessionModel?: { providerId: string; modelName: string } | null;
+  /** 成员配置模型（成员配置 ?? 定义）；null = 未配置 */
+  configuredModel?: { providerId: string; modelName: string } | null;
 }
 
 export interface SessionSummary {
@@ -350,6 +377,7 @@ export function createCollabSession(
  *   3. messages 表中该会话无任何消息
  *   4. tasks 表中无 execution_session_id 指向该会话的任务
  *   5. resolveTargetMembers 全部合法性与插件总闸校验通过
+ * 替换成员时一并清掉被换出成员的会话临时模型（spec 2026-12-15 §7.2，同一事务）。
  */
 export function updateEmptySessionTarget(sessionId: string, target: CollabTarget): SessionRow {
   const db = getDb();
@@ -359,10 +387,7 @@ export function updateEmptySessionTarget(sessionId: string, target: CollabTarget
     if (session.kind !== 'chat') {
       throw new Error('任务执行会话不支持更换成员');
     }
-    const hasMessage = db
-      .prepare('SELECT 1 FROM messages WHERE session_id = ? LIMIT 1')
-      .get(sessionId);
-    if (hasMessage) {
+    if (sessionHasMessages(sessionId)) {
       throw new Error('已有消息的会话不支持更换成员，请使用「用相同成员新开会话」');
     }
     const hasTask = db
@@ -372,9 +397,32 @@ export function updateEmptySessionTarget(sessionId: string, target: CollabTarget
       throw new Error('已关联任务的会话不支持更换成员');
     }
     const { members, teamId, sessionType } = resolveTargetMembers(session.workspaceId, target);
+    // 被换出成员的会话临时模型一并清掉（spec 2026-12-15-member-session-model-override §7.2）——
+    // 与成员替换同一事务
+    clearSwappedOutSessionModels(sessionId, members.map((m) => m.instanceId));
     return replaceSessionMembersAndMeta(sessionId, { members, sessionType, teamId });
   });
   return tx();
+}
+
+/**
+ * 空会话换对象时清掉被换出成员的会话临时模型（spec 2026-12-15-member-session-model-override
+ * §7.2）：临时模型跟着「这个会话里的这个成员」走，成员不在会话里了那一行就没有意义；
+ * 新旧名单里都有的成员保留自己的。只动本会话的行——同一个成员在别的会话的临时模型不受影响。
+ * 调用方须在替换会话成员的同一事务内调用（先读旧名单、再由调用方替换）。
+ */
+function clearSwappedOutSessionModels(sessionId: string, nextInstanceIds: readonly string[]): void {
+  const db = getDb();
+  const before = db
+    .prepare('SELECT instance_id FROM session_members WHERE session_id = ?')
+    .all(sessionId) as Array<{ instance_id: string }>;
+  const staying = new Set(nextInstanceIds);
+  const swappedOut = before.map((r) => r.instance_id).filter((id) => !staying.has(id));
+  if (swappedOut.length === 0) return;
+  db.prepare(
+    `DELETE FROM session_model_overrides
+      WHERE session_id = ? AND instance_id IN (${swappedOut.map(() => '?').join(',')})`,
+  ).run(sessionId, ...swappedOut);
 }
 
 /**
@@ -493,7 +541,10 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
 /**
  * 读会话成员信息：JOIN session_members → workspace_agent_members → agent_definitions；
  * isLeader 读 session_members.is_leader 快照列（建会时写入，spec §3.3）；
- * vision 按成员 def 的 (model_provider_id, model_name) 同源 resolve（spec §8）；
+ * 模型字段与 vision 走解析链（spec 2026-12-15-member-session-model-override §5.3 #9）：
+ *   - vision 按**本会话实际使用的模型**算——resolveTurnModel(会话, 成员)：
+ *     会话临时 ?? 成员配置 ?? 定义（此前按成员 def 的模型算，成员配置 / 会话临时换了模型就算错）
+ *   - sessionModel = 会话临时模型（没有 = null）；configuredModel = 成员配置模型（成员配置 ?? 定义）
  * unavailableReason 按成员 def 的 id 与所在工作空间现算（spec 2026-12-05 §3.2——
  * 判定的唯一入口在 agent/definition-availability）。
  *
@@ -505,7 +556,7 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
   const rows = db
     .prepare(
       `SELECT m.instance_id, m.is_leader, a.last_running, d.name, d.icon_emoji,
-              d.model_provider_id, d.model_name, a.workspace_id, d.id AS agent_definition_id
+              a.workspace_id, d.id AS agent_definition_id
        FROM session_members m
        JOIN workspace_agent_members a ON m.instance_id = a.instance_id
        JOIN agent_definitions d ON a.agent_definition_id = d.id
@@ -518,24 +569,219 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
     last_running: number;
     name: string;
     icon_emoji: string;
-    model_provider_id: string | null;
-    model_name: string;
     workspace_id: string;
     agent_definition_id: string;
   }>;
 
-  return rows.map((r) => ({
-    instanceId: r.instance_id,
-    agentName: r.name,
-    iconEmoji: r.icon_emoji,
-    lastRunning: r.last_running === 1,
-    isLeader: r.is_leader === 1,
-    vision:
-      r.model_provider_id !== null
-        ? resolveVisionCapability(r.model_provider_id, r.model_name)
+  return rows.map((r) => {
+    const turnModel = resolveTurnModel(sessionId, r.instance_id);
+    // 本会话实际模型不是会话临时时，它本身就是成员配置模型，不必再查一次
+    const configured =
+      turnModel?.source === 'session' ? resolveMemberModel(r.instance_id) : turnModel;
+    return {
+      instanceId: r.instance_id,
+      agentName: r.name,
+      iconEmoji: r.icon_emoji,
+      lastRunning: r.last_running === 1,
+      isLeader: r.is_leader === 1,
+      vision: turnModel
+        ? resolveVisionCapability(turnModel.providerId, turnModel.modelName)
         : false,
-    unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
-  }));
+      unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
+      sessionModel: turnModel?.source === 'session' ? modelRefOf(turnModel) : null,
+      configuredModel: modelRefOf(configured),
+    };
+  });
+}
+
+/** 解析链结果 → 载荷带的两项（source / thinkingJson 不下发：界面只认供应商与模型名） */
+function modelRefOf(model: { providerId: string; modelName: string } | null): {
+  providerId: string;
+  modelName: string;
+} | null {
+  return model ? { providerId: model.providerId, modelName: model.modelName } : null;
+}
+
+/** 会话临时模型的选择（供应商 + 模型名；思维配置跟随模型级）——IPC session:setModelOverride 第三参 */
+export interface SessionModelRef {
+  providerId: string;
+  modelName: string;
+}
+
+/** setSessionModelOverride 的入参（IPC session:setModelOverride 的三个位置参数） */
+export interface SetSessionModelOverrideInput {
+  sessionId: string;
+  /** 要设置的会话成员；一次调用覆盖单个成员切换、「同步到全部」、恢复默认三种操作 */
+  instanceIds: string[];
+  /** null = 清除这些成员的临时模型（恢复默认） */
+  model: SessionModelRef | null;
+}
+
+/**
+ * 委派跟踪会话（只读）：与 getSessionsForWorkspace 派生 readOnly 同口径——该会话最新的
+ * 非终态任务的 delegation_role === 'out'。这里是单会话的点查（列表是批量 IN 查询），
+ * 两处口径由 tests/im/set-model-override.test.ts 的契约用例绑在一起。
+ */
+function isDelegationTrackingSession(sessionId: string): boolean {
+  const row = getDb()
+    .prepare(
+      `SELECT delegation_role FROM tasks
+        WHERE execution_session_id = ?
+          AND status NOT IN ('completed', 'failed', 'cancelled')
+        ORDER BY created_at DESC
+        LIMIT 1`,
+    )
+    .get(sessionId) as { delegation_role: string | null } | undefined;
+  return row?.delegation_role === 'out';
+}
+
+/**
+ * 会话在 messages 表里有没有任何一行——「空会话」的判据。换对象守卫与模型提示行共用（删供应商
+ * 清会话临时模型时落不落提示行也看它）：提示行自己也是 messages 里的一行，空会话上落了它就
+ * 不再是空会话（见 setSessionModelOverride）。
+ */
+export function sessionHasMessages(sessionId: string): boolean {
+  return getDb().prepare('SELECT 1 FROM messages WHERE session_id = ? LIMIT 1').get(sessionId) !== undefined;
+}
+
+/**
+ * session:setModelOverride 入参的形状先验（IPC 载荷不可信，与 agent:setMemberModel 同款）：
+ * 非法即抛人话错误、零写入——不给调用方裸 TypeError 或「会话不存在: undefined」。
+ * 只判形状；会话 / 成员 / 供应商是否存在由 setSessionModelOverride 判。
+ */
+function assertSessionModelOverrideInput(input: SetSessionModelOverrideInput): void {
+  const bad = (why: string): string => `入参格式不正确（应为 { sessionId, instanceIds, model }）：${why}`;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error(bad('不是对象'));
+  }
+  if (typeof input.sessionId !== 'string' || !input.sessionId) {
+    throw new Error(bad('sessionId 须为非空字符串'));
+  }
+  if (!Array.isArray(input.instanceIds)) {
+    throw new Error(bad('instanceIds 须为成员 id 数组'));
+  }
+  if (!input.instanceIds.every((id) => typeof id === 'string' && id)) {
+    throw new Error(bad('instanceIds 须为成员 id 数组（非空字符串）'));
+  }
+  const model = input.model;
+  if (model === null) return;
+  if (model === undefined) throw new Error(bad('缺 model（null = 恢复默认）'));
+  if (typeof model !== 'object' || Array.isArray(model)) {
+    throw new Error('model 须为 { providerId, modelName } 对象或 null（null = 恢复默认）');
+  }
+  if (typeof model.providerId !== 'string' || !model.providerId) {
+    throw new Error(bad('model.providerId 须为非空字符串'));
+  }
+  if (typeof model.modelName !== 'string' || !model.modelName) {
+    throw new Error(bad('model.modelName 须为非空字符串'));
+  }
+}
+
+/**
+ * 设置 / 清除会话临时模型（spec 2026-12-15-member-session-model-override §7.2）。单事务：
+ * 校验、写临时行、落提示行同成同败；提交后才推送提示行。
+ *
+ * 校验（全部通过才写）：载荷形状（sessionId 非空字符串、instanceIds 成员 id 数组、model 为
+ * null 或 { providerId, modelName }——IPC 载荷不可信，人话报错而不是裸 TypeError）、会话存在、
+ * kind === 'chat'、不是只读（委派跟踪）会话、instanceIds 非空且都是该会话成员；设置时供应商
+ * 须存在（清除时只要求会话与成员匹配——供应商已被删的残留临时行也要清得掉）。
+ *
+ * 每个被选中的成员按下面判定（不产生变更的成员跳过）：
+ *   - 清除：有临时行 → 删，计入「已恢复默认」
+ *   - 设置：选的是该成员的配置模型 → **清掉临时行**（等同恢复默认——不留一行与配置相同的
+ *            临时模型），计入「已恢复默认」；本来就没有临时行则不变
+ *            选的就是当前的临时模型 → 不变
+ *            其它 → 写 / 覆盖临时行，计入「切换」（来源 = 本会话此前的实际模型，没有则 null）
+ * 有变更才落系统行（文案见 session-model-notice，spec §9.7）：有切换落一条切换行、有恢复落一条
+ * 恢复行。**会话还没有任何消息时不落**：提示行本身是一条消息，空会话落了它就不再是空会话，
+ * 「空会话换对象」会被已有消息守卫拒掉；时间线里也还没有可标注的对话（表头的模型芯片照常显示）。
+ *
+ * 不触发任何重配置：会话临时模型按轮下发（spec §6），下一轮自然生效。
+ * 返回更新后的会话成员清单（会话成员顺序）。
+ */
+export function setSessionModelOverride(input: SetSessionModelOverrideInput): SessionMemberInfo[] {
+  assertSessionModelOverrideInput(input);
+  const sessionId = input.sessionId;
+  const requested: string[] = input.instanceIds;
+  const model = input.model;
+  const notices: MessageRow[] = [];
+  const tx = getDb().transaction((): SessionMemberInfo[] => {
+    const session = getSession(sessionId);
+    if (!session) throw new Error(`会话不存在: ${sessionId}`);
+    if (session.kind !== 'chat') throw new Error('任务执行会话不支持切换模型');
+    if (isDelegationTrackingSession(sessionId)) throw new Error('只读会话（委派跟踪）不支持切换模型');
+    if (requested.length === 0) throw new Error('请至少选择一个成员');
+    const members = getSessionMembersInfo(sessionId);
+    const memberById = new Map(members.map((m) => [m.instanceId, m]));
+    for (const id of requested) {
+      if (typeof id !== 'string' || !memberById.has(id)) {
+        throw new Error(`成员不在本会话中: ${String(id)}`);
+      }
+    }
+    if (model !== null && !getProvider(model.providerId)) {
+      throw new Error(`供应商不存在: ${model.providerId}`);
+    }
+    // 在写之前判（提示行自己算消息）
+    const hasMessages = sessionHasMessages(sessionId);
+    const targets = new Set(requested);
+
+    // 按会话成员顺序处理（提示行里的成员名也按这个顺序，不按入参顺序）
+    const switches: Array<{ name: string; from: string | null; to: string }> = [];
+    const restored: string[] = [];
+    for (const member of members) {
+      if (!targets.has(member.instanceId)) continue;
+      const before = resolveTurnModel(sessionId, member.instanceId);
+      if (model === null) {
+        if (before?.source !== 'session') continue;
+        getDb()
+          .prepare('DELETE FROM session_model_overrides WHERE session_id = ? AND instance_id = ?')
+          .run(sessionId, member.instanceId);
+        restored.push(member.agentName);
+        continue;
+      }
+      // 与配置相同：不留临时行（成员配置后来改成与临时行一样时，这一行也成了多余的）；
+      // 本来就没有临时行则无事可做
+      const configured = resolveMemberModel(member.instanceId);
+      if (configured?.providerId === model.providerId && configured.modelName === model.modelName) {
+        if (before?.source === 'session') {
+          getDb()
+            .prepare('DELETE FROM session_model_overrides WHERE session_id = ? AND instance_id = ?')
+            .run(sessionId, member.instanceId);
+          restored.push(member.agentName);
+        }
+        continue;
+      }
+      if (
+        before?.source === 'session' &&
+        before.providerId === model.providerId &&
+        before.modelName === model.modelName
+      ) {
+        continue; // 选的就是当前的临时模型
+      }
+      getDb()
+        .prepare(
+          `INSERT INTO session_model_overrides (session_id, instance_id, model_provider_id, model_name, thinking_json)
+           VALUES (?, ?, ?, ?, NULL)
+           ON CONFLICT(session_id, instance_id) DO UPDATE SET
+             model_provider_id = excluded.model_provider_id,
+             model_name = excluded.model_name,
+             thinking_json = NULL,
+             updated_at = datetime('now')`,
+        )
+        .run(sessionId, member.instanceId, model.providerId, model.modelName);
+      switches.push({ name: member.agentName, from: before?.modelName ?? null, to: model.modelName });
+    }
+    if (hasMessages) {
+      for (const body of [formatModelSwitchNotice(switches), formatModelRestoreNotice(restored)]) {
+        if (body) notices.push(insertModelNotice(sessionId, body));
+      }
+    }
+    return getSessionMembersInfo(sessionId);
+  });
+  const result = tx();
+  // 推送只对已提交的行做（推送不能回滚，所以不放进事务）
+  for (const row of notices) pushModelNotice(row);
+  return result;
 }
 
 /**

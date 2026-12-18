@@ -17,7 +17,6 @@ import { insertTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun, updateRun } from '../../src/main/storage/tasks/runs-repo';
 import { startRun, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
 import { updateProvider } from '../../src/main/agent/provider-crud';
-import { resolveDispatchProviderId } from '../../src/main/agent/spawn-helpers';
 import { resolveAgentModelRef } from '../../src/main/agent/agent-model-ref';
 import { logger } from '../../src/main/logger';
 import {
@@ -914,15 +913,6 @@ describe('dispatchGate 监听器与辅助查询', () => {
     dispatchGate.setQueueChangedListener(null);
     dispatchGate.release('t4');
     expect(events).toEqual(['prov-a', 'prov-a', 'prov-a']);
-  });
-
-  it('resolveDispatchProviderId：查得到返回 id，成员行缺失返回 null', () => {
-    insertProviderRow('prov-a', null);
-    seedMember('inst-a', 'prov-a');
-    seedMember('inst-nullp', null);
-    expect(resolveDispatchProviderId('inst-a')).toBe('prov-a');
-    expect(resolveDispatchProviderId('inst-nullp')).toBeNull();
-    expect(resolveDispatchProviderId('inst-missing')).toBeNull();
   });
 
   it('updateProvider 成功后调用 providerCapChanged', async () => {

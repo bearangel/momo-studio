@@ -75,6 +75,7 @@ import {
 } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import { registerLane, clearLaneIfMatch, tryClaimLane, getLaneOf, hasLaneClaim, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { baseScope } from '../../src/main/agent/runtime-scope';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
@@ -519,7 +520,8 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     });
     await dispatchOne();
     await settleIn(sess1, 't-1');
-    expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
+    // 第三实参是叫起回合所在的会话（未配置成员的冷启动出路按它查会话临时模型，spec 2026-12-15 附录 C R-P14）
+    expect(ensureRunner).toHaveBeenCalledWith('inst-pm', baseScope('inst-pm'), { sessionId: sess1 });
     await expectWakeCount(1);
   });
 
@@ -545,7 +547,7 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     await expectWakeCount(0);
     await expectWakeCount(0);
     // 队列确实被清过、ensureRunner 确实被调（双前提自证——排除假绿）
-    expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
+    expect(ensureRunner).toHaveBeenCalledWith('inst-pm', baseScope('inst-pm'), { sessionId: sess1 });
   });
 
   it('叫起回合里再派发：新链结果回来再次叫起，旧回执不重复', async () => {

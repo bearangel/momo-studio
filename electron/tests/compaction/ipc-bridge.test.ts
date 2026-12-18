@@ -6,7 +6,7 @@
 //     { type:'compaction:request', streamSessionId, sessionId, conversation, coveredUntil }
 //   - 主进程分支（runtime-spawner.handleCompactionRequestMsg）→ generateCompaction
 //     + upsertSessionCompaction 参数 + 回写 { type:'compaction:result', streamSessionId,
-//     ok, summary|error }
+//     ok, summary|error }；发起压缩的成员由调用方从 spawn 闭包传入（第三参），不取消息体
 //   - 子进程接收（runtime-entry.handleCompactionResultIpc）→ 按 streamSessionId 配对
 //     resolve/reject；30s 超时；未知 id 迟到结果不崩
 //
@@ -108,15 +108,16 @@ describe('compaction:request 线协议（子→主）', () => {
 // ─── 主进程分支：compaction:request → 服务调用 + 回写 ────────────────────────
 
 describe('spawner compaction:request 分支（主→子回写）', () => {
-  it('成功：generateCompaction({sessionId,conversation}) + upsert(sessionId,summary,coveredUntil) + ok:true 回写', async () => {
+  it('成功：generateCompaction({sessionId,instanceId,conversation}) + upsert(sessionId,summary,coveredUntil) + ok:true 回写', async () => {
     generateCompactionMock.mockResolvedValue({ summary: '结构化摘要' });
     const respond = vi.fn();
     const handled = await handleCompactionRequestMsg(
       { type: 'compaction:request', streamSessionId: 'ss-1', sessionId: 's-ipc-1', conversation: '对话', coveredUntil: 777 },
       respond,
+      'm-ipc',
     );
     expect(handled).toBe(true);
-    expect(generateCompactionMock).toHaveBeenCalledWith({ sessionId: 's-ipc-1', conversation: '对话' });
+    expect(generateCompactionMock).toHaveBeenCalledWith({ sessionId: 's-ipc-1', instanceId: 'm-ipc', conversation: '对话' });
     expect(upsertMock).toHaveBeenCalledWith('s-ipc-1', '结构化摘要', 777);
     expect(respond).toHaveBeenCalledWith({
       type: 'compaction:result',
@@ -126,12 +127,28 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
     });
   });
 
+  // 发起压缩的成员取 spawn 闭包（哪个子进程发的请求就是哪个成员发起的），摘要跟随它在
+  // 本会话的实际模型（spec 2026-12-15-member-session-model-override §5.3 #11）。消息体里
+  // 即使出现同名字段也不采信——子进程不可自报身份（与 workspaceId 同款纪律）。
+  it('instanceId 取调用方传入的成员；消息体里的 instanceId 不采信', async () => {
+    generateCompactionMock.mockResolvedValue({ summary: 's' });
+    await handleCompactionRequestMsg(
+      { type: 'compaction:request', streamSessionId: 'ss-6', sessionId: 's-ipc-1', conversation: '对话', coveredUntil: 1, instanceId: 'forged' },
+      vi.fn(),
+      'm-ipc',
+    );
+    expect(generateCompactionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 's-ipc-1', instanceId: 'm-ipc' }),
+    );
+  });
+
   it('失败：generateCompaction throw → ok:false + error 文本回写（不 upsert）', async () => {
     generateCompactionMock.mockRejectedValue(new Error('未配置可用模型服务（设置 → 模型服务）'));
     const respond = vi.fn();
     const handled = await handleCompactionRequestMsg(
       { type: 'compaction:request', streamSessionId: 'ss-2', sessionId: 's-ipc-1', conversation: '对话', coveredUntil: 1 },
       respond,
+      'm-ipc',
     );
     expect(handled).toBe(true);
     expect(upsertMock).not.toHaveBeenCalled();
@@ -149,6 +166,7 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
     await handleCompactionRequestMsg(
       { type: 'compaction:request', streamSessionId: 'ss-3', sessionId: 's', conversation: 'x', coveredUntil: 1 },
       respond,
+      'm-ipc',
     );
     expect(respond).toHaveBeenCalledWith(
       expect.objectContaining({ ok: false, error: '裸字符串错误' }),
@@ -161,6 +179,7 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
     await handleCompactionRequestMsg(
       { type: 'compaction:request', streamSessionId: 'ss-4', sessionId: 's', conversation: 'x', coveredUntil: '777' },
       respond,
+      'm-ipc',
     );
     expect(upsertMock).toHaveBeenCalledWith('s', 's', 777);
   });
@@ -172,6 +191,7 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
     await handleCompactionRequestMsg(
       { type: 'compaction:request', streamSessionId: 'ss-5', sessionId: 's', conversation: 'x', coveredUntil: 'not-a-number' },
       respond,
+      'm-ipc',
     );
     const covered = upsertMock.mock.calls[0]![2] as number;
     expect(covered).toBeGreaterThanOrEqual(before);
@@ -180,8 +200,8 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
 
   it('非 compaction 消息 / 缺 streamSessionId → 不处理（返回 false，不触碰服务）', async () => {
     const respond = vi.fn();
-    expect(await handleCompactionRequestMsg({ type: 'text', content: 'hi' }, respond)).toBe(false);
-    expect(await handleCompactionRequestMsg({ type: 'compaction:request', sessionId: 's', conversation: 'x' }, respond)).toBe(false);
+    expect(await handleCompactionRequestMsg({ type: 'text', content: 'hi' }, respond, 'm-ipc')).toBe(false);
+    expect(await handleCompactionRequestMsg({ type: 'compaction:request', sessionId: 's', conversation: 'x' }, respond, 'm-ipc')).toBe(false);
     expect(generateCompactionMock).not.toHaveBeenCalled();
     expect(respond).not.toHaveBeenCalled();
   });

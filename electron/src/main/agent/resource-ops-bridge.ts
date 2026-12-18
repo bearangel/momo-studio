@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { executeResourceOp, RESOURCE_OP_NAMES, confirmTierForOp, buildConfirmPayload, validateCapabilityRefs, type OpContext, type ResourceOpDeps } from './resource-ops';
 import { requestAgentOpConfirm } from './agent-op-confirm';
-import { broadcastRuntimeChanged } from '../im/session-service';
+import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../im/session-service';
 import { broadcastResourceChanged } from '../resource/changed-emit';
 
 const RESOURCE_OP_TIMEOUT_MS = 30_000;
@@ -21,8 +21,17 @@ export function confirmWaitBudgetMs(op: string, args?: Record<string, unknown>):
   return confirmTierForOp(op, args ?? {}) === 'required' ? CONFIRM_OP_WAIT_MS : RESOURCE_OP_TIMEOUT_MS;
 }
 
-/** 子进程侧：请求主进程执行一个 resource op */
-export function requestResourceOp(op: string, args: Record<string, unknown>): Promise<unknown> {
+/** 子进程侧：请求主进程执行一个 resource op。
+ *  sessionId（可选）= 发起本次 op 的回合所在会话（spec 2026-12-15-member-session-model-override
+ *  §5.3 #12）：只有 describeAgent 带（ResourceTools.execute 收窄到这一个 op），主进程据此让它报
+ *  该成员在**本会话**的实际模型。它只当读取 session_model_overrides 的查找键，不是归属凭据——
+ *  归属（workspaceId / callerInstanceId / background）仍一律取主进程的 spawn 闭包态。
+ *  不带时消息形状与此前逐字相同。 */
+export function requestResourceOp(
+  op: string,
+  args: Record<string, unknown>,
+  sessionId?: string,
+): Promise<unknown> {
   // 铁律：process.send 必须以方法调用形式调用（this=undefined 会炸——§8.4 教训）
   const send = (process as { send?: (m: unknown) => void }).send?.bind(process);
   if (typeof send !== 'function') {
@@ -45,7 +54,13 @@ export function requestResourceOp(op: string, args: Record<string, unknown>): Pr
       else resolve(m.result ?? null);
     };
     process.on('message', handler);
-    send({ type: 'resource-op', id, op, args });
+    send({
+      type: 'resource-op',
+      id,
+      op,
+      args,
+      ...(typeof sessionId === 'string' && sessionId ? { sessionId } : {}),
+    });
   });
 }
 
@@ -95,6 +110,11 @@ export interface BridgeOpContext {
  * 确认门（spec §7）：required 档 op 先经 requestAgentOpConfirm 裁决——后台链
  * fail-closed 不弹卡直接拒；拒绝/超时回错误不执行。返回是否消费（false = 交还
  * 其它分支）。可注入 executor 供测试。
+ *
+ * 消息体里的 sessionId（可选，spec 2026-12-15-member-session-model-override §5.3 #12）=
+ * 发起本次 op 的回合所在会话，并入传给 executor 的 ctx：只有它是字符串时才动 ctx
+ * （不带时 ctx 原样透传——旧消息形状与不带的调用零变化）。它只是读取会话临时模型的
+ * 查找键；归属三件套（background / callerInstanceId / childKey）仍全部取自调用方闭包。
  */
 export async function handleResourceOpMessage(
   msg: unknown,
@@ -103,7 +123,7 @@ export async function handleResourceOpMessage(
   executor: OpExecutor = executeResourceOp,
   ctx?: BridgeOpContext,
 ): Promise<boolean> {
-  const m = msg as { type?: string; id?: unknown; op?: unknown; args?: unknown };
+  const m = msg as { type?: string; id?: unknown; op?: unknown; args?: unknown; sessionId?: unknown };
   if (m?.type !== 'resource-op' || typeof m.id !== 'string') return false;
   const op = typeof m.op === 'string' ? m.op : '';
   if (!(RESOURCE_OP_NAMES as readonly string[]).includes(op)) {
@@ -111,6 +131,10 @@ export async function handleResourceOpMessage(
     return true;
   }
   const args = (m.args ?? {}) as Record<string, unknown>;
+  const sessionId = typeof m.sessionId === 'string' && m.sessionId ? m.sessionId : undefined;
+  // 展开调用方的 ctx（保留 childKey 等本桥自己的字段），只补 sessionId；background 缺省归 false
+  const opCtx: OpContext | undefined =
+    sessionId === undefined ? ctx : { ...ctx, background: ctx?.background === true, sessionId };
   if (confirmTierForOp(op, args) === 'required') {
     if (ctx?.background) {
       childSend({
@@ -156,7 +180,7 @@ export async function handleResourceOpMessage(
   }
   try {
     // 测试注入点不得来自不可信输入：deps 恒 undefined（仅测试注入），ctx 透传
-    const result = await executor(op, args, workspaceId, undefined, ctx);
+    const result = await executor(op, args, workspaceId, undefined, opCtx);
     notifyResourceOpSucceeded(op);
     childSend({ type: 'resource-op', id: m.id, result: result ?? null });
   } catch (err) {
@@ -167,11 +191,16 @@ export async function handleResourceOpMessage(
 }
 
 /** op 成功后的刷新广播：只读 op（list / listModels / describeAgent）不广播；
- *  写 op 恒发 resource:changed，member 类叠加 agent:runtimeChanged */
+ *  写 op 恒发 resource:changed，member 类叠加 agent:runtimeChanged；
+ *  updateProfile 另叠加 session:listChanged——成员档案变了（update_profile 的 model 落成员配置，
+ *  名称等定义级字段也会改会话成员清单上的显示名），激活会话里会话头部的模型芯片与成员面板读的
+ *  就是这份清单，让界面重拉（验收缺陷修复波，2026-12-18；与 agent:setMemberModel /
+ *  agent:updateDefinition / 删供应商清临时行是同一条通道，渲染层既有的处理器） */
 export function notifyResourceOpSucceeded(op: string): void {
   if (READ_ONLY_OPS.has(op)) return;
   broadcastResourceChanged();
   if (memberAffecting(op)) {
     broadcastRuntimeChanged();
   }
+  if (op === 'updateProfile') broadcastSessionListChanged();
 }

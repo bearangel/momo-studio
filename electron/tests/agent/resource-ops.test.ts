@@ -27,7 +27,8 @@ import { scanGitRepoSkills, importGitRepoSkills } from '../../src/main/skill/git
 import { setSkillCategory } from '../../src/main/skill/category';
 import type { McpToolInfo } from '../../src/main/mcp/types';
 import { McpHttpError } from '../../src/main/mcp/http-client';
-import { executeResourceOp } from '../../src/main/agent/resource-ops';
+import { executeResourceOp, buildConfirmPayload } from '../../src/main/agent/resource-ops';
+import type { AgentOpConfirmPayload } from '../../src/main/agent/agent-op-confirm';
 import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps, ResourceListResult } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
@@ -927,6 +928,91 @@ describe('describeAgent（读面）', () => {
     expect(r.attribution.memberAdded).toContain('weather');
     expect(r.effective.skills).toContain('weather');
   });
+
+  // ── 模型字段报实际模型（spec 2026-12-15-member-session-model-override §5.3 #12）──
+
+  it('describe 报实际模型：有会话临时 → 会话临时；有成员配置 → 成员配置；都没有 → 定义', async () => {
+    const sid = insertSession({ workspaceId: wsId, title: 'T', titleAuto: true, kind: 'chat' }).id;
+    addSessionMember(sid, m1, true);
+    const ctx = { background: false, sessionId: sid };
+    const defRow = (): { model_provider_id: string | null; model_name: string } =>
+      getDb()
+        .prepare('SELECT model_provider_id, model_name FROM agent_definitions WHERE id = ?')
+        .get('def-a') as { model_provider_id: string | null; model_name: string };
+    // 夹具 def-a 的 model_name 是 'm'、没有供应商——给定义一个自己的模型，三层才分得开
+    getDb().prepare(`UPDATE agent_definitions SET model_provider_id = ?, model_name = 'm-def' WHERE id = 'def-a'`).run(provId);
+
+    // ① 三层只有定义：报定义的模型
+    const none = (await executeResourceOp('describeAgent', { agent: m1 }, wsId, undefined, ctx)) as DescribeAgentResult;
+    expect(none.model).toEqual({
+      source: 'definition',
+      providerId: provId,
+      modelName: 'm-def',
+      thinkingJson: null,
+    });
+    expect(none.modelOverride).toBeNull();
+
+    // ② 有成员配置（供应商与模型名都换了）→ 报成员配置；定义自身的模型字段照旧是定义的
+    getDb()
+      .prepare(
+        `UPDATE workspace_agent_members SET model_provider_id = ?, model_name = 'm-member', thinking_json = '{"mode":"on","effort":"high"}'
+          WHERE instance_id = ?`,
+      )
+      .run(provId, m1);
+    const overridden = (await executeResourceOp('describeAgent', { agent: m1 }, wsId, undefined, ctx)) as DescribeAgentResult;
+    expect(overridden.model).toEqual({
+      source: 'member',
+      providerId: provId,
+      modelName: 'm-member',
+      thinkingJson: { mode: 'on', effort: 'high' },
+    });
+    expect(overridden.modelOverride).toEqual({
+      providerId: provId,
+      modelName: 'm-member',
+      thinkingJson: { mode: 'on', effort: 'high' },
+    });
+    expect(overridden.definition).toMatchObject({ modelProviderId: provId, modelName: 'm-def' });
+    expect(defRow()).toEqual({ model_provider_id: provId, model_name: 'm-def' });
+
+    // ③ 本会话另有临时模型 → 报会话临时（发起 op 的回合所在会话，经 ctx.sessionId 带入）
+    getDb()
+      .prepare(
+        `INSERT INTO session_model_overrides (session_id, instance_id, model_provider_id, model_name)
+         VALUES (?, ?, ?, 'm-session')`,
+      )
+      .run(sid, m1, provId);
+    const temped = (await executeResourceOp('describeAgent', { agent: m1 }, wsId, undefined, ctx)) as DescribeAgentResult;
+    expect(temped.model).toMatchObject({ source: 'session', providerId: provId, modelName: 'm-session' });
+    // 成员配置不因会话临时而变
+    expect(temped.modelOverride).toMatchObject({ modelName: 'm-member' });
+  });
+
+  it('describe 不知道会话（ctx 没有 sessionId）时不报别的会话的临时模型：只到成员配置这一层', async () => {
+    const sid = insertSession({ workspaceId: wsId, title: 'T', titleAuto: true, kind: 'chat' }).id;
+    addSessionMember(sid, m1, true);
+    getDb().prepare(`UPDATE agent_definitions SET model_provider_id = ?, model_name = 'm-def' WHERE id = 'def-a'`).run(provId);
+    getDb()
+      .prepare(
+        `INSERT INTO session_model_overrides (session_id, instance_id, model_provider_id, model_name)
+         VALUES (?, ?, ?, 'm-session')`,
+      )
+      .run(sid, m1, provId);
+
+    const r = (await executeResourceOp('describeAgent', { agent: m1 }, wsId)) as DescribeAgentResult;
+
+    expect(r.model).toMatchObject({ source: 'definition', modelName: 'm-def' });
+  });
+
+  it('describe 的成员三层都没有模型 → model 与 modelOverride 都是 null（不冒充定义的）', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES ('def-nomodel', '无模型', 'agent-nomodel', '1', 'p', 'whatever', 'custom')`).run();
+    const nm = (await addMember(wsId, 'def-nomodel', '@nm:1')).instanceId;
+
+    const r = (await executeResourceOp('describeAgent', { agent: nm }, wsId)) as DescribeAgentResult;
+
+    expect(r.model).toBeNull();
+    expect(r.modelOverride).toBeNull();
+  });
 });
 
 describe('updateCapabilities', () => {
@@ -1201,16 +1287,179 @@ describe('updateCapabilities', () => {
 });
 
 describe('updateProfile', () => {
-  it('custom def 改 name/systemPrompt/model：落库 + 停机计数', async () => {
+  /** 成员行的模型配置三列（断言成员配置的终态） */
+  function memberModelRow(instanceId: string): {
+    model_provider_id: string | null;
+    model_name: string | null;
+    thinking_json: string | null;
+  } {
+    return getDb()
+      .prepare(
+        'SELECT model_provider_id, model_name, thinking_json FROM workspace_agent_members WHERE instance_id = ?',
+      )
+      .get(instanceId) as {
+      model_provider_id: string | null;
+      model_name: string | null;
+      thinking_json: string | null;
+    };
+  }
+
+  it('custom def 改 name/systemPrompt/model：档案字段落定义 + 停机计数；model 落成员配置、不写定义', async () => {
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-p', '改前', 'agent-p', '1', 'p0', 'm0', 'custom')`).run();
     const pm = (await addMember(wsId, 'def-p', '@p:1')).instanceId;
     const r = (await executeResourceOp('updateProfile',
       { agent: pm, name: '改后', systemPrompt: 'p1', model: { providerId: provId, modelName: 'glm-5' } }, wsId)) as UpdateProfileResult;
     expect(r.definition.name).toBe('改后');
-    const row = getDb().prepare('SELECT name, system_prompt, model_provider_id FROM agent_definitions WHERE id = ?').get('def-p') as { name: string; system_prompt: string; model_provider_id: string };
-    expect(row).toMatchObject({ name: '改后', system_prompt: 'p1', model_provider_id: provId });
+    const row = getDb().prepare('SELECT name, system_prompt, model_provider_id, model_name FROM agent_definitions WHERE id = ?').get('def-p') as { name: string; system_prompt: string; model_provider_id: string | null; model_name: string };
+    // 名称与提示词照旧写定义；模型是成员级配置（spec 2026-12-15 §7.3）——定义的模型三字段不变
+    expect(row).toMatchObject({ name: '改后', system_prompt: 'p1', model_provider_id: null, model_name: 'm0' });
+    expect(memberModelRow(pm)).toMatchObject({ model_provider_id: provId, model_name: 'glm-5' });
+    expect(r.model).toMatchObject({ appliedTo: 'member', instanceId: pm, providerId: provId, modelName: 'glm-5' });
     expect(typeof r.stoppedInstances).toBe('number');
+  });
+
+  // ── 智能体自改模型落成员配置（spec 2026-12-15-member-session-model-override §7.3）──
+
+  it('只带 model：写成员配置、定义的模型三字段不变；发起者在线时即时重配置发起者（下一轮生效）', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source, model_provider_id, thinking_json)
+                     VALUES ('def-m', '模型', 'agent-m', '1', 'p', 'm-old', 'custom', ?, '{"mode":"on","effort":"high"}')`).run(provId);
+    const mm = (await addMember(wsId, 'def-m', '@m:1')).instanceId;
+    const defBefore = getDb()
+      .prepare('SELECT model_provider_id, model_name, thinking_json FROM agent_definitions WHERE id = ?')
+      .get('def-m') as { model_provider_id: string | null; model_name: string; thinking_json: string | null };
+    const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
+    const { reconfigureMemberRuntime, reconfigureAllRunningMembers } = await import('../../src/main/agent/runtime-registry');
+    vi.mocked(isAgentRunning).mockReturnValue(true);
+    vi.mocked(reconfigureMemberRuntime).mockClear();
+    vi.mocked(reconfigureAllRunningMembers).mockClear();
+    try {
+      const other = await createProvider({ name: '别的供应商', baseUrl: 'https://other/v1', apiKey: 'k2' });
+      const r = (await executeResourceOp('updateProfile',
+        { agent: mm, model: { providerId: other.id, modelName: 'glm-9' } }, wsId, undefined,
+        { background: false, callerInstanceId: mm })) as UpdateProfileResult;
+
+      // 定义零写入：模型三字段逐值不变
+      const defAfter = getDb()
+        .prepare('SELECT model_provider_id, model_name, thinking_json FROM agent_definitions WHERE id = ?')
+        .get('def-m') as typeof defBefore;
+      expect(defAfter).toEqual(defBefore);
+      // 成员配置 = 入参；思维配置留空（跟随模型级，不继承定义的）
+      expect(memberModelRow(mm)).toEqual({
+        model_provider_id: other.id,
+        model_name: 'glm-9',
+        thinking_json: null,
+      });
+      // 自改：即时重配置发起者自己（在跑回合不变，下一轮生效）；不做定义级批量重配置
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(mm);
+      expect(vi.mocked(reconfigureAllRunningMembers)).not.toHaveBeenCalled();
+      expect(r.effectiveFrom).toBe('next-turn');
+      expect(r.stoppedInstances).toBe(0);
+      expect(r.model).toEqual({ appliedTo: 'member', instanceId: mm, providerId: other.id, modelName: 'glm-9' });
+    } finally {
+      vi.mocked(isAgentRunning).mockReturnValue(false);
+    }
+  });
+
+  it('只带 model、改的是别的成员：目标在线 → 重配置目标成员；不重配置发起者', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES ('def-t', '目标', 'agent-t', '1', 'p', 'm', 'custom')`).run();
+    const tm = (await addMember(wsId, 'def-t', '@t:1')).instanceId;
+    const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
+    const { reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
+    vi.mocked(reconfigureMemberRuntime).mockClear();
+    // 只有目标在线（isAgentRunning 按实例区分）
+    vi.mocked(isAgentRunning).mockImplementation((id: string) => id === tm);
+    try {
+      await executeResourceOp('updateProfile',
+        { agent: tm, model: { providerId: provId, modelName: 'glm-9' } }, wsId, undefined,
+        { background: false, callerInstanceId: m1 });
+
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(tm);
+      expect(memberModelRow(tm)).toMatchObject({ model_provider_id: provId, model_name: 'glm-9' });
+      // 发起者（m1，另一个定义的成员）的模型配置不受影响
+      expect(memberModelRow(m1)).toMatchObject({ model_provider_id: null, model_name: null });
+    } finally {
+      vi.mocked(isAgentRunning).mockReturnValue(false);
+    }
+  });
+
+  it('只带 model、目标不在线：不触发任何重配置（下次拉起自然读到新配置）', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES ('def-off', '离线', 'agent-off', '1', 'p', 'm', 'custom')`).run();
+    const om = (await addMember(wsId, 'def-off', '@off:1')).instanceId;
+    const { reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
+    vi.mocked(reconfigureMemberRuntime).mockClear();
+
+    const r = (await executeResourceOp('updateProfile',
+      { agent: om, model: { providerId: provId, modelName: 'glm-9' } }, wsId)) as UpdateProfileResult;
+
+    expect(vi.mocked(reconfigureMemberRuntime)).not.toHaveBeenCalled();
+    expect(r.stoppedInstances).toBe(0);
+    expect(r.effectiveFrom).toBeUndefined();
+    expect(memberModelRow(om)).toMatchObject({ model_provider_id: provId, model_name: 'glm-9' });
+  });
+
+  it('带其它字段（插件智能体）：名称照旧写定义；model 不写定义、落成员配置', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source, model_provider_id)
+                     VALUES ('def-plug', '插件旧名', 'agent-plug', '1', 'p', 'm-plug', 'plugin', ?)`).run(provId);
+    const plug = (await addMember(wsId, 'def-plug', '@plug:1')).instanceId;
+
+    await executeResourceOp('updateProfile',
+      { agent: plug, name: '插件新名', model: { providerId: provId, modelName: 'glm-6' } }, wsId);
+
+    const row = getDb()
+      .prepare('SELECT name, source, model_provider_id, model_name FROM agent_definitions WHERE id = ?')
+      .get('def-plug') as { name: string; source: string; model_provider_id: string | null; model_name: string };
+    // 其它字段仍写定义、不新增限制（spec §7.3）；model 不写定义
+    expect(row).toEqual({ name: '插件新名', source: 'plugin', model_provider_id: provId, model_name: 'm-plug' });
+    expect(memberModelRow(plug)).toMatchObject({ model_provider_id: provId, model_name: 'glm-6' });
+  });
+
+  it('builtin 只带 model 放行（定义零写入）；带其它字段仍拒', async () => {
+    getDb().prepare(`UPDATE agent_definitions SET source = 'builtin' WHERE id = 'def-a'`).run();
+    const defBefore = getDb()
+      .prepare('SELECT name, system_prompt, model_name, model_provider_id FROM agent_definitions WHERE id = ?')
+      .get('def-a') as { name: string; system_prompt: string; model_name: string; model_provider_id: string | null };
+
+    // 只带 model：放行，写的是成员配置
+    const r = (await executeResourceOp('updateProfile',
+      { agent: m1, model: { providerId: provId, modelName: 'glm-5' } }, wsId)) as UpdateProfileResult;
+    expect(memberModelRow(m1)).toMatchObject({ model_provider_id: provId, model_name: 'glm-5' });
+    expect(r.model).toMatchObject({ appliedTo: 'member', instanceId: m1 });
+    const defAfter = getDb()
+      .prepare('SELECT name, system_prompt, model_name, model_provider_id FROM agent_definitions WHERE id = ?')
+      .get('def-a') as typeof defBefore;
+    expect(defAfter).toEqual(defBefore);
+
+    // model 之外带了别的字段：仍是「预设定义只读」——拒绝理由在 model 校验之前就定了，
+    // 不因 model 写得对不对而变（此前 builtin 拒绝在最前，这里保持同序）
+    await expect(executeResourceOp('updateProfile',
+      { agent: m1, model: { providerId: 'nope', modelName: 'm' }, name: 'x' }, wsId))
+      .rejects.toThrow('builtin 预设定义只读');
+  });
+
+  it('builtin 不带任何字段：仍拒（放行的只有「只带 model」）', async () => {
+    getDb().prepare(`UPDATE agent_definitions SET source = 'builtin' WHERE id = 'def-a'`).run();
+    await expect(executeResourceOp('updateProfile', { agent: m1 }, wsId))
+      .rejects.toThrow('builtin 预设定义只读');
+    expect(memberModelRow(m1)).toMatchObject({ model_provider_id: null, model_name: null });
+  });
+
+  it('model 校验失败（供应商不存在）→ 零写入：成员配置与定义都不动', async () => {
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES ('def-bad', '坏', 'agent-bad', '1', 'p', 'm', 'custom')`).run();
+    const bm = (await addMember(wsId, 'def-bad', '@bad:1')).instanceId;
+
+    await expect(executeResourceOp('updateProfile',
+      { agent: bm, name: '不该落下', model: { providerId: 'nope', modelName: 'm' } }, wsId))
+      .rejects.toThrow('供应商不存在');
+
+    expect(memberModelRow(bm)).toMatchObject({ model_provider_id: null, model_name: null });
+    const row = getDb().prepare('SELECT name FROM agent_definitions WHERE id = ?').get('def-bad') as { name: string };
+    expect(row.name).toBe('坏');
   });
 
   it('builtin 定义拒绝（含指路文案）', async () => {
@@ -1301,6 +1550,94 @@ describe('updateProfile', () => {
     expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(om);
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
+  });
+});
+
+// ─── updateProfile 的确认载荷：目标与字段行说准影响面（spec 2026-12-15 §7.3）──────────
+// model 落的是**成员配置**（不动定义）。卡片此前恒写「定义（全部工作空间生效）」——只带 model
+// 时把影响面说大了，builtin 只带 model 这条放行路径看着像在改预设定义，混合调用也分不清
+// 哪个字段改定义、哪个改成员。
+describe('updateProfile 确认载荷（buildConfirmPayload）', () => {
+  /** 造一个成员并返回 { instanceId, defId }；定义名即成员名（addMember 取定义的 name） */
+  async function seedProfileMember(defId: string, source: 'custom' | 'builtin' = 'custom'): Promise<{ instanceId: string; defId: string; name: string }> {
+    const name = `成员-${defId}`;
+    getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
+                     VALUES (?, ?, ?, '1', 'p', 'm', ?)`).run(defId, name, defId, source);
+    const instanceId = (await addMember(wsId, defId, `@${defId}:1`)).instanceId;
+    return { instanceId, defId, name };
+  }
+
+  it('只带 model → 目标是成员（kind=member，带工作空间名）；model 行只写模型', async () => {
+    const m = await seedProfileMember('def-cm-only');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toEqual({ kind: 'member', name: m.name, workspaceName: '测试空间' });
+    expect(p.diff.scope).toBeUndefined();
+    expect(p.diff.fieldChanges).toEqual([{ field: 'model', after: `${provId} / glm-5` }]);
+  });
+
+  it('builtin 只带 model → 目标同样是成员（卡片不再说在改预设定义）', async () => {
+    const m = await seedProfileMember('def-cm-builtin', 'builtin');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toMatchObject({ kind: 'member', name: m.name });
+  });
+
+  it('混合（名称 + model）→ 目标仍是定义；model 行标「仅本工作空间该成员，不动定义」', async () => {
+    const m = await seedProfileMember('def-cm-mixed');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, name: '新名', model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toEqual({ kind: 'definition', name: m.name, workspaceName: '测试空间' });
+    expect(p.diff.fieldChanges).toEqual([
+      { field: 'name', after: '新名' },
+      { field: 'model', after: `${provId} / glm-5（仅本工作空间该成员，不动定义）` },
+    ]);
+  });
+
+  it('五个定义级字段单独出现都算「带定义级字段」：目标 = 定义', async () => {
+    const m = await seedProfileMember('def-cm-each');
+    const cases: Array<Record<string, unknown>> = [
+      { description: 'd' },
+      { systemPrompt: 'p' },
+      { iconEmoji: '🤖' },
+      { deniedTools: ['bash'] },
+    ];
+    for (const extra of cases) {
+      const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' }, ...extra }, wsId)!;
+      expect(p.diff.target, JSON.stringify(extra)).toMatchObject({ kind: 'definition' });
+      expect(p.diff.fieldChanges?.find((fc) => fc.field === 'model')?.after).toBe(`${provId} / glm-5（仅本工作空间该成员，不动定义）`);
+    }
+  });
+
+  it('定义级字段键在但形状不对（执行时会被拒）→ 目标仍按定义算：宁可把影响面说大', async () => {
+    const m = await seedProfileMember('def-cm-bad');
+
+    const p = buildConfirmPayload('updateProfile', { agent: m.instanceId, name: 123, model: { providerId: provId, modelName: 'glm-5' } }, wsId)!;
+
+    expect(p.diff.target).toMatchObject({ kind: 'definition' });
+  });
+
+  it('目标规则与 opUpdateProfile 的写入规则同源：卡片说是「成员目标」的那次调用，定义零写入', async () => {
+    const m = await seedProfileMember('def-cm-tie');
+    const args = { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } };
+    const defBefore = getDb().prepare('SELECT name, model_name FROM agent_definitions WHERE id = ?').get(m.defId);
+    expect(buildConfirmPayload('updateProfile', args, wsId)!.diff.target.kind).toBe('member');
+
+    await executeResourceOp('updateProfile', args, wsId);
+
+    expect(getDb().prepare('SELECT name, model_name FROM agent_definitions WHERE id = ?').get(m.defId)).toEqual(defBefore);
+    expect(getDb()
+      .prepare('SELECT model_name FROM workspace_agent_members WHERE instance_id = ?')
+      .get(m.instanceId)).toEqual({ model_name: 'glm-5' });
+  });
+
+  it('载荷类型不变：target.kind 仍是既有四态之一（渲染层按 member 画「成员 @ 工作空间」）', async () => {
+    const m = await seedProfileMember('def-cm-type');
+    const p: Omit<AgentOpConfirmPayload, 'requestId' | 'expiresAt'> | null = buildConfirmPayload('updateProfile', { agent: m.instanceId, model: { providerId: provId, modelName: 'glm-5' } }, wsId);
+    expect(p?.diff.target.kind).toBe('member');
   });
 });
 
