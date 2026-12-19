@@ -66,6 +66,15 @@ import type { MessageRow } from '../storage/messages/repo';
 // 周期注入合批清理钩子 + 人工答复排队清理钩子（agent/router-service 模块级
 // 状态——无实例依赖；其传递依赖不含 im/session-ops，不构成环）
 import { clearPendingCycleInject, clearPendingHumanAnswers } from '../agent/router-service';
+import { logger } from '../logger';
+// 解散会话真删数据（设计 2026-12-19-workspace-delete-teardown §5.4）：流中继的会话墓碑与两个整理
+// 入口、成批删行的唯一写者。这两个模块都不反向 import im/，此处引入不构成环
+import {
+  dropPendingEventsForMessages,
+  flushEventBuffer,
+  markSessionsDeleted,
+} from '../agent/stream-relay';
+import { listSessionMessageIds, purgeSessionRows } from '../storage/workspace-teardown';
 
 /** 协作会话目标（spec §4.4 + 2026-10-22 §5.1）：
  *  单 agent / 团队快照展开 / 建会临时组队（members 多选 + 主 agent） */
@@ -433,14 +442,62 @@ export function renameSession(id: string, title: string): void {
 }
 
 /**
- * 解散会话。非保护会话级联清理 session_members（DB ON DELETE CASCADE）。
- * C1 Task 3：先清周期注入合批窗口（缓冲 + 定时器——防到期向死会话注入/派发）。
- * 2026-12-10 Task 4：同时清人工答复排队（防空闲边沿向已解散会话叫起/派发）。
+ * 解散会话里失败只留痕的整理步骤（设计 2026-12-19-workspace-delete-teardown §5.8 / 附录 C8 ③，
+ * 与删除工作空间同款）：排空缓冲、丢弃残留都不是正确性前提——迟到的流事件另有流中继的
+ * 会话墓碑与缓冲区自愈两层防护兜住。
+ */
+function tidyStep(sessionId: string, what: string, step: () => void): void {
+  try {
+    step();
+  } catch (err) {
+    logger.warn(`解散会话：${what}失败（不阻塞删除）`, {
+      sessionId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * 解散会话——真正删掉它的数据（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.4）。
+ *
+ * 此前只删会话行：`messages.session_id` 没有外键，消息与事件谁都不删（孤儿数据的主要来源）。
+ * 现在的顺序：
+ *   1. 两个挂起清理——周期注入合批窗口（C1 Task 3，防到期向死会话注入 / 派发）与人工答复排队
+ *      （2026-12-10 Task 4，防空闲边沿向已解散会话叫起 / 派发）
+ *   2. 打墓碑——此后该会话的流 chunk（迟到的 text / end、新开的 start）在流中继入口被丢弃
+ *   3. 排空缓冲区——让已停的流的事件随消息一起被删，少走一遍缓冲区自愈
+ *   4. 一个事务：会话族（会话级记忆索引 → 记忆主表 → 压缩事件 → 消息 → 文件读记录，**必须先于
+ *      删会话行**——级联先带走记忆主表行，索引里的词就删不掉）+ 删会话行（`session_members`
+ *      随外键级联；会话授权与 `sessionEnded` 事件在 `deleteSession` 里，随之进事务）。
+ *      任一步失败整体回滚、错误原样抛出，此时不丢弃缓冲事件
+ *   5. 提交之后丢弃缓冲区里这些消息的残留事件（兜住打墓碑之前已在 pending 里的）
+ *
+ * 停该会话的活跃流与在途链（`RouterService.stopAll`）不在这里——`im/` 不依赖
+ * `agent/router-bootstrap`，由 `session:delete` 处理器经装配注入的回调在调用本函数之前完成。
  */
 export function deleteSessionOp(id: string): void {
   clearPendingCycleInject(id);
   clearPendingHumanAnswers(id);
-  deleteSession(id);
+  markSessionsDeleted([id]);
+  let flushed = true;
+  tidyStep(id, '事件缓冲区排空', () => {
+    flushed = flushEventBuffer();
+  });
+  if (!flushed) {
+    logger.warn('解散会话：事件缓冲区排空未完成（保留的待重试项由删除后的丢弃与缓冲自愈兜底）', {
+      sessionId: id,
+    });
+  }
+  // 删行之前读出该会话的消息 id——删完就查不到了
+  const messageIds = listSessionMessageIds([id]);
+  getDb()
+    .transaction(() => {
+      purgeSessionRows([id]);
+      deleteSession(id);
+    })();
+  tidyStep(id, '丢弃缓冲区里已删消息的残留事件', () => {
+    dropPendingEventsForMessages(messageIds);
+  });
 }
 
 /**

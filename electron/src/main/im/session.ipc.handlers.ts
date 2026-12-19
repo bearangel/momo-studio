@@ -233,8 +233,19 @@ function maybeReconfigureBaseLeader(summary: SessionSummary): void {
   });
 }
 
+/** `registerSessionIpcHandlers` 的注入依赖（装配处：`ipc/index.ts`） */
+export interface SessionIpcOpts {
+  /**
+   * 解散会话前停该会话的活跃流与在途链（设计 2026-12-19-workspace-delete-teardown §5.4）：
+   * 装配处注入 `getRouterService()?.stopAll(sessionId)`——`im/` 不依赖 `agent/router-bootstrap`
+   * （附录 C2）。缺省 = 没有停流入口（RouterService 未启动的装配 / 测试）。抛错原样传播、
+   * 不删会话（停不住就不删）。
+   */
+  stopSessionStreams?: (sessionId: string) => void;
+}
+
 /** 注册全部 session: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
-export function registerSessionIpcHandlers(): void {
+export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   // 会话列表（含成员）。workspaceId 缺省 → 全部 workspace（仅迁移/调试用）。
   ipcMain.handle('session:list', async (_evt, workspaceId?: string) => {
     return getSessionsForWorkspace(workspaceId);
@@ -305,12 +316,14 @@ export function registerSessionIpcHandlers(): void {
     return { ok: true } as const;
   });
 
-  // 解散会话。删除前守卫（spec 2026-11-13-task-human-loop-lifecycle §5.4）：
-  // 有活跃任务（in_progress/waiting_human/submitted）关联 → 人话错误拦截；
-  // 非保护会话级联清理成员；错误原样传播给 renderer
-  //（v25 过渡态：团队会话保护待 Task 7 按新会话模型重接，见 session-ops）。
+  // 解散会话（设计 2026-12-19-workspace-delete-teardown §5.4）：守卫（spec 2026-11-13-task-human-loop-
+  // lifecycle §5.4，不变）→ 停该会话的活跃流与在途链（经装配注入，缺省跳过）→ 真删会话族与数据
+  //（`session-ops.deleteSessionOp`：打墓碑 → 排空 → 单事务删行）。
+  // 有活跃任务（in_progress/waiting_human/submitted）关联 → 人话错误拦截，不停流、不删；
+  // 错误原样传播给 renderer
   ipcMain.handle('session:delete', async (_evt, sessionId: string) => {
     assertSessionDeletable(sessionId);
+    opts.stopSessionStreams?.(sessionId);
     deleteSessionOp(sessionId);
     return { ok: true } as const;
   });

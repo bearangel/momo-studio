@@ -12,6 +12,10 @@
 //   - createQuickSession：默认 agent 直达（无默认 throw NoDefaultAgentError）
 //   - createCollabSession：单 agent / 团队快照展开 + leader 标记 + title_auto 语义
 //   - 团队后续变更不影响已建会话（快照铁律，spec §7 错误处理表「团队编辑」行）
+// 2026-12-19 解散会话真正删数据（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.4）：
+//   - deleteSessionOp 真删会话族：消息 / 事件 / 压缩事件 / 文件读记录 / 会话级记忆与索引（记忆按词断言）
+//   - 删前打墓碑：之后该会话的流 chunk 在流中继入口丢弃（stream-relay 用真实的，不 mock）
+//   - 删行是单事务：中途失败整体回滚；排空未完成 / 抛错不阻塞删除，提交后丢弃残留事件
 //
 // DB 隔离沿用 sessions-repo.test.ts 模式：
 //   - process.env.AP_USER_DATA_DIR 指向临时目录
@@ -58,6 +62,21 @@ import {
 import { createTeam, setLeader, addTeamMember, listTeams } from '../../src/main/agent/team';
 import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
 import { setPluginEnabled } from '../../src/main/plugin/registry';
+// 解散会话真删数据（2026-12-19）：流中继用真实的——墓碑、缓冲区排空、残留丢弃都是被测行为
+import {
+  __flushEventBufferForTest,
+  __resetDeletedSessionsForTest,
+  __resetEventBufferForTest,
+  __routeChunkToBufferForTest,
+  getEventBuffer,
+  isSessionDeleted,
+} from '../../src/main/agent/stream-relay';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
+import { logger } from '../../src/main/logger';
+// 会话族的夹具：消息 / 事件 / 记忆走各自仓库的生产 API；压缩快照与文件读记录直接写最小行（见下方夹具）
+import { insertMessage } from '../../src/main/storage/messages/repo';
+import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
+import { insertMemory } from '../../src/main/storage/memories/repo';
 // 插件总闸用例的种子（文件末尾「会话类入口」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具；
 // 夹具的 seedMember 与本文件同名的既有 seed 形参不同（本文件的带 db 与 agentUserId），别名区分
 import {
@@ -116,6 +135,66 @@ function seedMember(
   ).run(instanceId, workspaceId, defId, agentUserId, lastRunning);
 }
 
+// ── 解散会话真删数据的夹具与量尺（2026-12-19）───────────────────────────────
+
+/** 表里某列命中给定值的行数（空名单 = 0） */
+function countRowsWhere(table: string, column: string, values: readonly string[]): number {
+  if (values.length === 0) return 0;
+  const row = getDb()
+    .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} IN (${values.map(() => '?').join(',')})`)
+    .get(...values) as { n: number };
+  return row.n;
+}
+
+/** 表的总行数 */
+function tableCount(table: string): number {
+  return (getDb().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+}
+
+/** 记忆索引按词检索命中的 rowid（升序）——主表行没了索引项还在时，行查询看不见、按词仍命中 */
+function matchMemoryWord(word: string): Array<{ rowid: number }> {
+  return getDb()
+    .prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rowid')
+    .all(word) as Array<{ rowid: number }>;
+}
+
+/** 记忆索引漂移：影子表 memories_fts_docsize 里有、主表 memories 里没有的 rowid 数 */
+function memoryIndexDrift(): number {
+  return (
+    getDb()
+      .prepare('SELECT COUNT(*) AS n FROM memories_fts_docsize WHERE rowid NOT IN (SELECT rowid FROM memories)')
+      .get() as { n: number }
+  ).n;
+}
+
+// 下面两张表都没有外键。生产写入方分别是 `storage/messages/event-compaction.ts` 与
+// `agent/tools/shared/read-tracker.ts`；本组用例只要有一行归属被解散的会话 / 消息，照裁定按
+// NOT NULL 列直接写最小行（行在不在是本组关心的，正文形状归各自的测试）
+
+/** 写一条压缩快照最小行（message_compact_events） */
+function insertCompactEvent(messageId: string): void {
+  getDb()
+    .prepare('INSERT INTO message_compact_events (message_id, events_json, created_at) VALUES (?, ?, 1)')
+    .run(messageId, '[]');
+}
+
+/** 写一条文件读记录最小行（session_file_reads） */
+function insertFileRead(sessionId: string, path: string): void {
+  getDb()
+    .prepare('INSERT INTO session_file_reads (session_id, path, content_hash, read_at) VALUES (?, ?, ?, 1)')
+    .run(sessionId, path, 'h');
+}
+
+/** 经流中继的真实入口发一个流 chunk */
+function routeChunk(chunk: StreamChunk): void {
+  __routeChunkToBufferForTest(chunk);
+}
+
+/** 经流中继的真实入口开一条流：插一条 streaming 消息行 + 缓冲里一条 status_change + 登记该流的归属 */
+function routeStreamStart(sessionId: string, streamSessionId: string): void {
+  routeChunk({ type: 'start', streamSessionId, sessionId, senderAgentId: 'agent-dissolve' });
+}
+
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -123,6 +202,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // 流中继的缓冲区与墓碑是模块级状态：先销毁缓冲区（排空计时器不得在关库之后开火）、清墓碑，再关库
+  vi.restoreAllMocks();
+  __resetEventBufferForTest();
+  __resetDeletedSessionsForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -242,6 +325,263 @@ describe('session-ops', () => {
     expect(clearAnswersSpy).toHaveBeenCalledWith(row.id);
     // 会话行照常删除（清队列不减损既有删除行为）
     expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(row.id)).toBeUndefined();
+  });
+
+  // ── 2026-12-19 解散会话真正删数据（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.4）──
+  // 背景：messages.session_id 没有外键，此前解散会话只删会话行——消息与事件谁都不删（负责人库里
+  // 355 条孤儿消息拖着约 16 万条事件）。记忆一律经生产 insertMemory 落库：主表与索引同步写，
+  // 「按词 MATCH」的断言才有牙（直接写主表不写索引，词不命中是假绿）。
+
+  it('deleteSessionOp 真删数据：消息 / 事件 / 压缩事件 / 文件读记录 / 会话级记忆与索引全部清空（记忆按词断言）', () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    const victim = insertSession({ workspaceId: 'ws1', title: '待解散' });
+    // 对照会话在同一个工作空间：解散只动被解散的那个
+    const keeper = insertSession({ workspaceId: 'ws1', title: '对照会话' });
+    // 记忆词取纯字母：分词后是单个 token
+    const words = { victim: 'dissolvevictim', keeper: 'dissolvekeeper', workspace: 'dissolveworkspace' };
+
+    // 被解散会话的消息族：两条消息、三条事件、一条压缩快照、一条文件读记录
+    const victimMsg1 = insertMessage({ sessionId: victim.id, sender: 'user', eventType: 'message', body: '一' });
+    const victimMsg2 = insertMessage({ sessionId: victim.id, sender: 'assistant', eventType: 'message', body: '二' });
+    const victimMessageIds = [victimMsg1.id, victimMsg2.id];
+    insertEventBatch([
+      { messageId: victimMsg1.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a' } },
+      { messageId: victimMsg2.id, seq: 0, eventType: 'text_delta', payload: { delta: 'b' } },
+      { messageId: victimMsg2.id, seq: 1, eventType: 'final', payload: {} },
+    ]);
+    insertCompactEvent(victimMsg2.id);
+    insertFileRead(victim.id, '/tmp/victim.ts');
+    const victimMemory = insertMemory({
+      scope: 'session',
+      workspaceId: 'ws1',
+      sessionId: victim.id,
+      kind: 'summary',
+      content: `待解散会话的摘要 ${words.victim}`,
+      source: 'auto',
+    });
+
+    // 对照会话：四张表各一行 + 一条会话级记忆；另有工作空间级记忆一条
+    const keeperMessage = insertMessage({ sessionId: keeper.id, sender: 'user', eventType: 'message', body: '三' });
+    insertEventBatch([{ messageId: keeperMessage.id, seq: 0, eventType: 'text_delta', payload: { delta: 'c' } }]);
+    insertCompactEvent(keeperMessage.id);
+    insertFileRead(keeper.id, '/tmp/keeper.ts');
+    const keeperMemory = insertMemory({
+      scope: 'session',
+      workspaceId: 'ws1',
+      sessionId: keeper.id,
+      kind: 'summary',
+      content: `对照会话的摘要 ${words.keeper}`,
+      source: 'auto',
+    });
+    const workspaceMemory = insertMemory({
+      scope: 'workspace',
+      workspaceId: 'ws1',
+      kind: 'rule',
+      content: `空间规则 ${words.workspace}`,
+      source: 'user',
+    });
+
+    // 夹具自检：被解散会话在每张表上都有行、记忆词在索引里命中——否则下面的「清空」是空转
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(2);
+    expect(countRowsWhere('message_events', 'message_id', victimMessageIds)).toBe(3);
+    expect(countRowsWhere('message_compact_events', 'message_id', victimMessageIds)).toBe(1);
+    expect(countRowsWhere('session_file_reads', 'session_id', [victim.id])).toBe(1);
+    expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(1);
+    expect(matchMemoryWord(words.victim)).toEqual([{ rowid: victimMemory.rowid }]);
+
+    deleteSessionOp(victim.id);
+
+    // 会话行与随它级联的成员行
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeUndefined();
+    expect(countRowsWhere('session_members', 'session_id', [victim.id])).toBe(0);
+    // 会话族四张表 + 会话级记忆：该会话的行为 0
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(0);
+    expect(countRowsWhere('message_events', 'message_id', victimMessageIds)).toBe(0);
+    expect(countRowsWhere('message_compact_events', 'message_id', victimMessageIds)).toBe(0);
+    expect(countRowsWhere('session_file_reads', 'session_id', [victim.id])).toBe(0);
+    expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(0);
+    // 记忆按词：被解散会话的词不再命中；对照会话与工作空间级的词照常命中
+    expect(matchMemoryWord(words.victim)).toEqual([]);
+    expect(matchMemoryWord(words.keeper)).toEqual([{ rowid: keeperMemory.rowid }]);
+    expect(matchMemoryWord(words.workspace)).toEqual([{ rowid: workspaceMemory.rowid }]);
+    // 索引零漂移：影子表里的 rowid 都还在主表——会话行先删、级联带走记忆主表行的话索引项会留下来
+    expect(memoryIndexDrift()).toBe(0);
+
+    // 对照会话一行不动
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(keeper.id)).toBeDefined();
+    expect(countRowsWhere('messages', 'session_id', [keeper.id])).toBe(1);
+    expect(countRowsWhere('message_events', 'message_id', [keeperMessage.id])).toBe(1);
+    expect(countRowsWhere('message_compact_events', 'message_id', [keeperMessage.id])).toBe(1);
+    expect(countRowsWhere('session_file_reads', 'session_id', [keeper.id])).toBe(1);
+
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    expect(db.inTransaction).toBe(false);
+  });
+
+  it('deleteSessionOp 先打墓碑：之后该会话的流 chunk 被丢弃', () => {
+    // 墓碑入口的 debug 留痕静音（本用例的断言读库与缓冲区）
+    vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    const victim = insertSession({ workspaceId: 'ws1', title: '流式中被解散' });
+    const keeper = insertSession({ workspaceId: 'ws1', title: '对照会话' });
+    const victimStream = 'ss-dissolve-victim';
+    const keeperStream = 'ss-dissolve-keeper';
+    // 两条流都开着：各一条 streaming 消息行，status_change 还在缓冲里；中继已登记两条流的归属
+    routeStreamStart(victim.id, victimStream);
+    routeStreamStart(keeper.id, keeperStream);
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(1);
+    expect(getEventBuffer().pendingCount()).toBe(2);
+
+    deleteSessionOp(victim.id);
+
+    // 排空之后随消息一起被删：该会话的消息与会话行都没了，缓冲里的东西都落了盘；墓碑已打
+    expect(isSessionDeleted(victim.id)).toBe(true);
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(0);
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeUndefined();
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    // 落盘的只剩对照会话那一条
+    expect(tableCount('messages')).toBe(1);
+    expect(tableCount('message_events')).toBe(1);
+
+    // 迟到的 text / end 与给已删会话新开的 start：入口丢弃——不进缓冲、不落行
+    routeChunk({ type: 'text', streamSessionId: victimStream, delta: '迟到的正文' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    routeChunk({ type: 'end', streamSessionId: victimStream, finishReason: 'stop' });
+    routeStreamStart(victim.id, 'ss-dissolve-late');
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    __flushEventBufferForTest();
+    expect(tableCount('messages')).toBe(1);
+    expect(tableCount('message_events')).toBe(1);
+
+    // 对照会话没被墓碑波及：它的事件照常进缓冲、照常落盘（缓冲没堵）
+    expect(isSessionDeleted(keeper.id)).toBe(false);
+    routeChunk({ type: 'text', streamSessionId: keeperStream, delta: '对照的正文' });
+    expect(getEventBuffer().pendingCount()).toBe(1);
+    __flushEventBufferForTest();
+    expect(tableCount('message_events')).toBe(2);
+  });
+
+  it('deleteSessionOp 排空未完成 / 排空抛错都不阻塞删除：提交后丢弃该会话消息的残留事件，别的会话的照常落盘', () => {
+    // warn 留痕收进 spy：既静音输出，也断言排空失败有迹可循
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    /** 该会话唯一那条消息的 id（开一条流 = 一条消息行） */
+    const onlyMessageId = (sessionId: string): string =>
+      (db.prepare('SELECT id FROM messages WHERE session_id = ?').get(sessionId) as { id: string }).id;
+    const victim = insertSession({ workspaceId: 'ws1', title: '排空未完成' });
+    const keeper = insertSession({ workspaceId: 'ws1', title: '对照会话' });
+    routeStreamStart(victim.id, 'ss-flush-victim');
+    routeStreamStart(keeper.id, 'ss-flush-keeper');
+    const victimMessageId = onlyMessageId(victim.id);
+    const keeperMessageId = onlyMessageId(keeper.id);
+    expect(getEventBuffer().pendingCount()).toBe(2);
+    const flushSpy = vi.spyOn(getEventBuffer(), 'flush');
+    // 排空这一轮没落盘：flush 返回 false = pending 原样保留待重试（缓冲区落库失败时的真实语义）
+    flushSpy.mockReturnValueOnce(false);
+
+    expect(() => deleteSessionOp(victim.id)).not.toThrow();
+
+    // 删除照常完成；排空未完成有 warn 留痕
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeUndefined();
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(0);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/排空未完成/), { sessionId: victim.id });
+    // 提交后丢弃：被删消息的残留事件不留在缓冲里（再落盘会撞外键），对照会话的原样保留、照常落盘
+    expect(getEventBuffer().pendingCount()).toBe(1);
+    __flushEventBufferForTest();
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    expect(countRowsWhere('message_events', 'message_id', [victimMessageId])).toBe(0);
+    expect(countRowsWhere('message_events', 'message_id', [keeperMessageId])).toBe(1);
+
+    // 排空自身抛错：同样只留痕、不阻塞
+    const throwing = insertSession({ workspaceId: 'ws1', title: '排空抛错' });
+    routeStreamStart(throwing.id, 'ss-flush-throw');
+    expect(getEventBuffer().pendingCount()).toBe(1);
+    flushSpy.mockImplementationOnce(() => {
+      throw new Error('缓冲区落盘失败');
+    });
+
+    expect(() => deleteSessionOp(throwing.id)).not.toThrow();
+
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(throwing.id)).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(/排空失败/),
+      expect.objectContaining({ sessionId: throwing.id, error: '缓冲区落盘失败' }),
+    );
+    // 抛错时 pending 还在 → 事务提交之后照样被丢弃
+    expect(getEventBuffer().pendingCount()).toBe(0);
+  });
+
+  it('deleteSessionOp 删行是单事务：中途失败整体回滚（已删的消息与记忆索引一起回来），错误原样抛出、不丢弃缓冲事件', () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    const victim = insertSession({ workspaceId: 'ws1', title: '删到一半失败' });
+    const message = insertMessage({
+      sessionId: victim.id,
+      sender: 'user',
+      eventType: 'message',
+      body: '在',
+      streamSessionId: 'ss-rollback',
+    });
+    insertEventBatch([{ messageId: message.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a' } }]);
+    insertCompactEvent(message.id);
+    insertFileRead(victim.id, '/tmp/rollback.ts');
+    const memory = insertMemory({
+      scope: 'session',
+      workspaceId: 'ws1',
+      sessionId: victim.id,
+      kind: 'summary',
+      content: '回滚会话的摘要 rollbackword',
+      source: 'auto',
+    });
+    expect(matchMemoryWord('rollbackword')).toEqual([{ rowid: memory.rowid }]);
+    // 缓冲区里给这条消息留一条排不掉的事件（排空恒返回 false）：事务失败时它必须原样留着——
+    // 丢弃只在提交之后做，提前丢会丢掉活事件（设计附录 B · R1）
+    routeChunk({ type: 'text', streamSessionId: 'ss-rollback', delta: '残留的增量' });
+    vi.spyOn(getEventBuffer(), 'flush').mockReturnValue(false);
+    expect(getEventBuffer().pendingCount()).toBe(1);
+
+    // 事务靠后的语句（DELETE FROM sessions）抛错——会话族的删行在此之前已经执行
+    const realPrepare = db.prepare.bind(db);
+    const issued: string[] = [];
+    vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      issued.push(sql);
+      if (/^\s*DELETE\s+FROM\s+sessions\b/i.test(sql)) throw new Error('注入失败');
+      return realPrepare(sql);
+    }) as unknown as typeof db.prepare);
+
+    expect(() => deleteSessionOp(victim.id)).toThrow('注入失败');
+    vi.restoreAllMocks();
+
+    // 确实走到了事务深处才失败：记忆索引与消息的删行语句都已发出，且早于删会话行（会话族必须先于删会话行）
+    const issuedAt = (pattern: RegExp): number => issued.findIndex((sql) => pattern.test(sql));
+    expect(issuedAt(/^\s*DELETE\s+FROM\s+memories_fts\b/i)).toBeGreaterThanOrEqual(0);
+    expect(issuedAt(/^\s*DELETE\s+FROM\s+messages\b/i)).toBeGreaterThanOrEqual(0);
+    expect(issuedAt(/^\s*DELETE\s+FROM\s+messages\b/i)).toBeLessThan(issuedAt(/^\s*DELETE\s+FROM\s+sessions\b/i));
+
+    // 整体回滚：会话行、消息、事件、压缩快照、文件读记录、记忆（索引按词仍命中）原样保留，事务没有悬着
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeDefined();
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(1);
+    expect(countRowsWhere('message_events', 'message_id', [message.id])).toBe(1);
+    expect(countRowsWhere('message_compact_events', 'message_id', [message.id])).toBe(1);
+    expect(countRowsWhere('session_file_reads', 'session_id', [victim.id])).toBe(1);
+    expect(matchMemoryWord('rollbackword')).toEqual([{ rowid: memory.rowid }]);
+    expect(memoryIndexDrift()).toBe(0);
+    expect(db.inTransaction).toBe(false);
+    // 没丢弃缓冲事件：那条事件还在缓冲里；撤掉排空替身之后它照常落盘（消息行还在——是活事件）
+    expect(getEventBuffer().pendingCount()).toBe(1);
+    __flushEventBufferForTest();
+    expect(countRowsWhere('message_events', 'message_id', [message.id])).toBe(2);
+
+    // 注入撤掉之后同一份夹具照常删得掉（失败不是夹具本身删不动）
+    deleteSessionOp(victim.id);
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeUndefined();
+    expect(countRowsWhere('messages', 'session_id', [victim.id])).toBe(0);
+    expect(countRowsWhere('message_events', 'message_id', [message.id])).toBe(0);
+    expect(matchMemoryWord('rollbackword')).toEqual([]);
+    expect(memoryIndexDrift()).toBe(0);
   });
 
   it('getSessionsForWorkspace 按 workspace 过滤 + titleAuto 映射；无参返全部', () => {

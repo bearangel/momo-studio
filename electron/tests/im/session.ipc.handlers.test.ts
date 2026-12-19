@@ -7,6 +7,8 @@
 // 转调 session-ops / session-service，参数透传正确。双流程行为（默认 agent /
 // 团队快照 / title_auto / is_leader）由 session-ops.test.ts 对真实 DB 锁定。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fsSync from 'node:fs';
+import path from 'node:path';
 
 // 可变桩需 vi.hoisted 提前声明（vi.mock 工厂提升到 import 之前）
 const {
@@ -364,6 +366,75 @@ describe('session:delete handler', () => {
     await expect(
       ipcHandlers.get('session:delete')!({} as never, 'sess-x'),
     ).rejects.toThrow('解散失败');
+  });
+
+  // ── 2026-12-19 解散会话真正删数据（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md
+  // §5.4 / 附录 C2）：删前先停该会话的活跃流与在途链（RouterService.stopAll）。停流入口不在 im/ 里
+  // 直接取，经 opts.stopSessionStreams 由 ipc/index.ts 装配时注入——im/ 不依赖
+  // agent/router-bootstrap，不新增值导入环。
+
+  it('删除前先停该会话的活跃流（stopSessionStreams），守卫拒绝时不停', async () => {
+    const stopSessionStreams = vi.fn<(sessionId: string) => void>();
+    registerSessionIpcHandlers({ stopSessionStreams });
+
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-1');
+    expect(res).toEqual({ ok: true });
+    // 守卫 → 停流 → 删会话：停流一次、同一个会话 id、排在守卫之后与删会话之前
+    expect(stopSessionStreams).toHaveBeenCalledTimes(1);
+    expect(stopSessionStreams).toHaveBeenCalledWith('sess-1');
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-1');
+    const guardAt = tasksRepoMocks.assertSessionDeletable.mock.invocationCallOrder[0]!;
+    const stopAt = stopSessionStreams.mock.invocationCallOrder[0]!;
+    const deleteAt = sessionOpsMocks.deleteSessionOp.mock.invocationCallOrder[0]!;
+    expect(guardAt).toBeLessThan(stopAt);
+    expect(stopAt).toBeLessThan(deleteAt);
+
+    // 守卫拒绝：不停流、不删（有关联任务的会话连流都不碰）
+    tasksRepoMocks.assertSessionDeletable.mockImplementationOnce(() => {
+      throw new Error('任务进行中，请先取消或完结');
+    });
+    stopSessionStreams.mockClear();
+    await expect(
+      ipcHandlers.get('session:delete')!({} as never, 'sess-active'),
+    ).rejects.toThrow('任务进行中，请先取消或完结');
+    expect(stopSessionStreams).not.toHaveBeenCalled();
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledTimes(1);
+
+    // 停不住就不删：停流抛错原样传播，不触达 deleteSessionOp
+    stopSessionStreams.mockImplementationOnce(() => {
+      throw new Error('停止失败');
+    });
+    await expect(
+      ipcHandlers.get('session:delete')!({} as never, 'sess-stuck'),
+    ).rejects.toThrow('停止失败');
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledTimes(1);
+  });
+
+  it('未注入 stopSessionStreams（RouterService 未启动的装配）照常删除', async () => {
+    // beforeEach 已按无参注册：opts 缺省 = 没有停流入口，守卫与删除照旧
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-1');
+    expect(res).toEqual({ ok: true });
+    expect(tasksRepoMocks.assertSessionDeletable).toHaveBeenCalledWith('sess-1');
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-1');
+  });
+
+  it('装配源码锁：ipc/index.ts 给 session:delete 注入停流回调（RouterService.stopAll），im/ 不直连 router-bootstrap', () => {
+    // ipc/index.ts 没有测试入口（Electron 装配），照 journal/ipc.handlers.test.ts 的 boot 接线
+    // 源码锁先例做源码扫描：停流回调那一行被无声删掉时此用例红——上面的用例只锁处理器
+    // 认得这个入口，锁不住装配处真的注入了它。
+    const ipcSrc = fsSync.readFileSync(path.join(__dirname, '../../src/main/ipc/index.ts'), 'utf-8');
+    const callAt = ipcSrc.indexOf('registerSessionIpcHandlers({');
+    expect(callAt).toBeGreaterThan(-1);
+    const call = ipcSrc.slice(callAt, ipcSrc.indexOf('});', callAt));
+    expect(call).toContain('stopSessionStreams:');
+    expect(call).toContain('getRouterService()?.stopAll(sessionId)');
+    // 附录 C2：停流经装配注入，im/ 不依赖 agent/router-bootstrap（值导入环零新增）——只看导入
+    // 语句的形态，注释里提到它不算
+    const handlersSrc = fsSync.readFileSync(
+      path.join(__dirname, '../../src/main/im/session.ipc.handlers.ts'),
+      'utf-8',
+    );
+    expect(handlersSrc).not.toMatch(/(?:from|import)\s*\(?\s*['"][^'"]*router-bootstrap['"]/);
   });
 });
 
