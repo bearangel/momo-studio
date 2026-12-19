@@ -9,6 +9,10 @@
 //   - 授权回滚：删除事务失败 → 会话授权与工作空间授权两把 KV 键随事务一起回来（设计 §5.8「整体回滚，
 //     工作空间原样保留」；经生产 deleteWorkspace + 真实 write-grant，不 mock）
 //   - 会话族：purgeSessionRows 先于删会话行，调用方随后删会话行不报错
+//   - 启动清扫（sweepOrphanRows，设计 §5.5）：每类历史孤儿各种一行 → 全部清零、合法行逐列不动；
+//     记忆索引无条件重建（被 rowid 复用掩盖的漂移也清掉——影子表对照与 integrity-check 都查不出，
+//     执行期裁定 R-1）；影子表对照两个方向只记日志；影子表不可读 / 索引重建失败只 warn、其余照常、
+//     不抛错；index.ts 启动接线源码锁
 //
 // 夹具说明：记忆一律经生产 insertMemory 落库（主表与索引同步写，「按词 MATCH」的断言才有牙——
 // 直接写主表不写索引，词不命中是假绿）；会话 / 分组 / 消息 / 事件 / 压缩快照 / 任务走各自的
@@ -25,6 +29,7 @@ import {
   listSessionMessageIds,
   listWorkspaceMessageIds,
   purgeSessionRows,
+  sweepOrphanRows,
   teardownWorkspaceRows,
 } from '../../src/main/storage/workspace-teardown';
 import {
@@ -36,10 +41,11 @@ import {
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
 import { writeCompactSnapshot } from '../../src/main/storage/messages/event-compaction';
-import { insertMemory } from '../../src/main/storage/memories/repo';
+import { getMemory, insertMemory } from '../../src/main/storage/memories/repo';
 import { insertTask } from '../../src/main/storage/tasks/repo';
 import { deleteWorkspace } from '../../src/main/workspace/crud';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
+import { logger } from '../../src/main/logger';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -650,5 +656,422 @@ describe('storage/workspace-teardown', () => {
     expect(tableCounts(db)).toEqual(before);
     expect(residueByTable(db, control.allIds)).toEqual(controlBefore);
     expect(db.inTransaction).toBe(false);
+  });
+});
+
+// ─── 历史孤儿清扫（sweepOrphanRows，设计 §5.5）────────────────────────────────
+//
+// 夹具自己造、不借上面的满载夹具（那份是「归属都在」的形态）。孤儿行直接 SQL 造「归属已不存在」；
+// 断言不抄谓词——「全部清零」由残留扫描器 `residueByTable` 判（全库任何归属键列上命中已不存在的 id
+// 的行为 0，不依赖「这张表该按哪列删」的先验），「合法行一行不动」由清单各表的整行快照逐列比。
+
+/** 表的归属键列（与残留扫描器同一口径） */
+function ownershipKeyColumnsOf(db: Db, table: string): string[] {
+  const columns = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+  return columns.map(({ name }) => name).filter((name) => (OWNERSHIP_KEY_COLUMNS as readonly string[]).includes(name));
+}
+
+/** 清单各表的整行快照（按 rowid；`ids` 给定时只取任何归属键列都不命中它们的行 = 合法行） */
+function snapshotOwnedTables(db: Db, excludeIds: readonly string[] = []): Record<string, unknown[]> {
+  const out: Record<string, unknown[]> = {};
+  if (excludeIds.length === 0) {
+    for (const { table } of OWNED_ROWS) out[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all();
+    return out;
+  }
+  const placeholders = excludeIds.map(() => '?').join(',');
+  for (const { table } of OWNED_ROWS) {
+    const keyColumns = ownershipKeyColumnsOf(db, table);
+    // 逐列取反（NULL 安全）：`NOT (a IN … OR b IN …)` 在 b 为 NULL 时整行得 NULL，可空键的合法行会被漏掉
+    const where = keyColumns
+      .map((column) => `("${column}" IS NULL OR "${column}" NOT IN (${placeholders}))`)
+      .join(' AND ');
+    out[table] = db.prepare(`SELECT * FROM "${table}" WHERE ${where} ORDER BY rowid`).all(...keyColumns.flatMap(() => excludeIds));
+  }
+  return out;
+}
+
+interface OrphanFixture {
+  /** 已不存在的归属 id（扫描器的 needles）：工作空间 / 会话 / 两个任务 + 会话或空间已不存在的三条消息
+   *  + 从未存在过的消息 id（压缩事件「消息不存在」的独立样本） */
+  goneIds: string[];
+  /** 记忆按词断言：幽灵空间一条、活空间一条、全局一条 */
+  words: { ghost: string; alive: string; global: string };
+}
+
+/**
+ * 造「历史孤儿」：清单 13 张表每张至少一行归属已不存在，另造合法行每张至少一行（含归属标注悬空的账）。
+ * `session_groups` / `memories` 对 workspaces 是 NO ACTION 外键，外键开着时悬空行根本写不进去——
+ * 历史库里有这种行只可能是外键没开时写的：夹具关掉外键造、马上恢复。
+ */
+function seedOrphans(db: Db): OrphanFixture {
+  const ws = 'ws-alive';
+  const ghostWs = 'ws-ghost';
+  const ghostSession = 's-ghost';
+  const ghostTaskA = 't-ghost-a';
+  const ghostTaskB = 't-ghost-b';
+  // 归属标注悬空的 id：不进扫描器的 needles——账归工作空间，任务 / 会话没了账还在
+  const vanishedTask = 't-vanished';
+  const vanishedSession = 's-vanished';
+  const words = { ghost: 'zzzghostws', alive: 'zzzalivews', global: 'zzzaliveglobal' };
+
+  // ── 合法侧：活空间 + 活会话 + 两个活任务 ──
+  db.prepare(
+    `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+     VALUES (?, ?, '', '/tmp/none', 0, '@owner', '📁')`,
+  ).run(ws, '活空间');
+  const session = insertSession({ workspaceId: ws, title: '活会话' });
+  insertSessionGroup(ws, '活分组');
+  const t1 = insertTask({ workspaceId: ws, title: '活任务一', creatorUserId: '@owner' });
+  const t2 = insertTask({ workspaceId: ws, title: '活任务二', creatorUserId: '@owner' });
+  // 存量形态：workspace_id 为 NULL（可空的归属列只在非空时判——NULL 不是孤儿）
+  const alive1 = insertMessage({ sessionId: session.id, sender: 'user', eventType: 'message', body: '活一' });
+  const alive2 = insertMessage({
+    sessionId: session.id,
+    sender: 'assistant',
+    eventType: 'message',
+    body: '活二',
+    workspaceId: ws,
+    taskId: t1.id,
+  });
+  insertEventBatch([
+    { messageId: alive1.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a' } },
+    { messageId: alive1.id, seq: 1, eventType: 'final', payload: {} },
+    { messageId: alive2.id, seq: 0, eventType: 'final', payload: {} },
+  ]);
+  writeCompactSnapshot(alive1.id);
+  writeCompactSnapshot(alive2.id);
+  db.prepare('INSERT INTO session_file_reads (session_id, path, content_hash, read_at) VALUES (?, ?, ?, 1)').run(
+    session.id,
+    'alive-read',
+    'h',
+  );
+  db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at) VALUES (?, ?, 1)').run(t1.id, t2.id);
+  // 归属标注悬空的账（任务已删、会话已散）：工作空间还在，账就还在——清扫不动它们
+  db.prepare(
+    `INSERT INTO journal_entries (id, workspace_id, task_id, session_id, stream_session_id, tool_name, path, op, created_at)
+     VALUES ('je-alive', ?, ?, ?, 'stream-alive', 'edit_file', 'alive-path', 'modify', 1)`,
+  ).run(ws, vanishedTask, vanishedSession);
+  db.prepare(
+    'INSERT INTO tool_calls (id, workspace_id, agent_bot_user_id, task_id, tool_name) VALUES (?, ?, ?, ?, ?)',
+  ).run('tc-alive', ws, 'agent-alive', vanishedTask, 'read_file');
+  db.prepare('INSERT INTO task_scan_baseline (workspace_id, task_id, captured_at, degraded) VALUES (?, ?, 1, 0)').run(ws, t1.id);
+  db.prepare('INSERT INTO task_scan_baseline_path (workspace_id, task_id, path, content_hash) VALUES (?, ?, ?, ?)').run(
+    ws,
+    t1.id,
+    'alive-baseline-path',
+    'h',
+  );
+  db.prepare('INSERT INTO task_groups (id, workspace_id, name, position, created_at, updated_at) VALUES (?, ?, ?, 1024, 1, 1)').run(
+    'tg-alive',
+    ws,
+    '活任务分组',
+  );
+  db.prepare('INSERT INTO git_policies (workspace_id, config_json) VALUES (?, ?)').run(ws, '{}');
+  db.prepare('INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES (?, ?, 1)').run('hub-alive', ws);
+  insertMemory({ scope: 'workspace', workspaceId: ws, kind: 'rule', content: `活空间规则 ${words.alive}`, source: 'user' });
+  insertMemory({ scope: 'global', kind: 'rule', content: `全局规则 ${words.global}`, source: 'user' });
+
+  // ── 孤儿侧 ──
+  // 会话不存在的消息三种形态：存量（workspace_id 为 NULL）、空间还在会话没了、会话还在但行上标的空间没了
+  //（多个所属键取「或」——任一把悬空即孤儿）
+  const orphan1 = insertMessage({ sessionId: ghostSession, sender: 'user', eventType: 'message', body: '孤一' });
+  const orphan2 = insertMessage({
+    sessionId: ghostSession,
+    sender: 'assistant',
+    eventType: 'message',
+    body: '孤二',
+    workspaceId: ws,
+  });
+  const orphan3 = insertMessage({ sessionId: session.id, sender: 'user', eventType: 'message', body: '孤三', workspaceId: ghostWs });
+  insertEventBatch([
+    { messageId: orphan1.id, seq: 0, eventType: 'text_delta', payload: { delta: 'x' } },
+    { messageId: orphan1.id, seq: 1, eventType: 'final', payload: {} },
+    { messageId: orphan2.id, seq: 0, eventType: 'final', payload: {} },
+    { messageId: orphan3.id, seq: 0, eventType: 'final', payload: {} },
+  ]);
+  // 孤儿消息的压缩事件（要靠清扫顺序「先消息后压缩事件」才一遍清得掉）+ 消息从未存在的压缩事件
+  writeCompactSnapshot(orphan1.id);
+  writeCompactSnapshot(orphan2.id);
+  const neverMessage = 'm-never';
+  writeCompactSnapshot(neverMessage);
+  db.prepare('INSERT INTO session_file_reads (session_id, path, content_hash, read_at) VALUES (?, ?, ?, 1)').run(
+    ghostSession,
+    'ghost-read',
+    'h',
+  );
+  // 依赖边任一端任务不存在：两种各一条
+  db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at) VALUES (?, ?, 1)').run(ghostTaskA, t1.id);
+  db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at) VALUES (?, ?, 1)').run(t1.id, ghostTaskB);
+  db.prepare(
+    `INSERT INTO journal_entries (id, workspace_id, stream_session_id, tool_name, path, op, created_at)
+     VALUES ('je-ghost', ?, 'stream-ghost', 'edit_file', 'ghost-path', 'modify', 1)`,
+  ).run(ghostWs);
+  db.prepare('INSERT INTO tool_calls (id, workspace_id, agent_bot_user_id, tool_name) VALUES (?, ?, ?, ?)').run(
+    'tc-ghost',
+    ghostWs,
+    'agent-ghost',
+    'read_file',
+  );
+  // 扫描基线两种：空间不存在、任务不存在（空间仍在）
+  db.prepare('INSERT INTO task_scan_baseline (workspace_id, task_id, captured_at, degraded) VALUES (?, ?, 1, 0)').run(ghostWs, t1.id);
+  db.prepare('INSERT INTO task_scan_baseline (workspace_id, task_id, captured_at, degraded) VALUES (?, ?, 1, 0)').run(ws, ghostTaskA);
+  db.prepare('INSERT INTO task_scan_baseline_path (workspace_id, task_id, path, content_hash) VALUES (?, ?, ?, ?)').run(
+    ghostWs,
+    t1.id,
+    'ghost-baseline-path-1',
+    'h',
+  );
+  db.prepare('INSERT INTO task_scan_baseline_path (workspace_id, task_id, path, content_hash) VALUES (?, ?, ?, ?)').run(
+    ws,
+    ghostTaskA,
+    'ghost-baseline-path-2',
+    'h',
+  );
+  db.prepare('INSERT INTO task_groups (id, workspace_id, name, position, created_at, updated_at) VALUES (?, ?, ?, 1024, 1, 1)').run(
+    'tg-ghost',
+    ghostWs,
+    '幽灵任务分组',
+  );
+  db.prepare('INSERT INTO git_policies (workspace_id, config_json) VALUES (?, ?)').run(ghostWs, '{}');
+  db.prepare('INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES (?, ?, 1)').run('hub-ghost', ghostWs);
+  // 外键关着才写得进去的两张表：分组与记忆指向不存在的工作空间
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.prepare(
+      'INSERT INTO session_groups (id, workspace_id, name, position, color, created_at) VALUES (?, ?, ?, 1024, ?, 1)',
+    ).run('sg-ghost', ghostWs, '幽灵会话分组', '#888888');
+    insertMemory({
+      scope: 'workspace',
+      workspaceId: ghostWs,
+      kind: 'knowledge',
+      content: `幽灵空间知识 ${words.ghost}`,
+      source: 'agent',
+    });
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
+
+  return {
+    goneIds: [ghostWs, ghostSession, ghostTaskA, ghostTaskB, orphan1.id, orphan2.id, orphan3.id, neverMessage],
+    words,
+  };
+}
+
+describe('sweepOrphanRows（历史孤儿清扫）', () => {
+  it('sweepOrphanRows：每类孤儿各种一行 → 全部清零；再跑一遍全为 0；合法行一行不动', () => {
+    const db = getDb();
+    const fx = seedOrphans(db);
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+
+    // 夹具自检：清单每张表至少一行命中已不存在的 id、至少一行合法（合法侧含归属标注悬空的账）；
+    // 清单加了表而夹具没跟上，这里先红。两张带 NO ACTION 外键的表的悬空行，外键检查清扫前看得见
+    const orphansBefore = residueByTable(db, fx.goneIds);
+    for (const { table } of OWNED_ROWS) {
+      expect(orphansBefore[table] ?? 0, `${table} 夹具缺孤儿行`).toBeGreaterThan(0);
+    }
+    expect(countWhere(db, 'message_events', 'message_id', fx.goneIds)).toBe(4);
+    expect(countWhere(db, 'message_compact_events', 'message_id', fx.goneIds)).toBe(3);
+    expect(matchWord(db, fx.words.ghost)).toHaveLength(1);
+    expect(db.pragma('foreign_key_check')).toHaveLength(2);
+    const legalBefore = snapshotOwnedTables(db, fx.goneIds);
+    for (const { table } of OWNED_ROWS) {
+      expect(legalBefore[table]?.length ?? 0, `${table} 夹具缺合法行`).toBeGreaterThan(0);
+    }
+    // 归属标注悬空的账在合法侧（任务 / 会话已不在、工作空间还在）
+    expect((legalBefore.journal_entries ?? []).map((row) => (row as { id: string }).id)).toEqual(['je-alive']);
+    expect((legalBefore.tool_calls ?? []).map((row) => (row as { id: string }).id)).toEqual(['tc-alive']);
+
+    const report = sweepOrphanRows();
+
+    // 返回值：13 张表各一句删除、逐表真实行数；级联带走的事件不计（与拆除口径相同）
+    expect(report).toEqual({
+      deleted: 20,
+      ftsRebuilt: true,
+      byTable: {
+        memories: 1,
+        session_groups: 1,
+        messages: 3,
+        message_compact_events: 3,
+        session_file_reads: 1,
+        journal_entries: 1,
+        tool_calls: 1,
+        task_scan_baseline: 2,
+        task_scan_baseline_path: 2,
+        task_dependencies: 2,
+        task_groups: 1,
+        git_policies: 1,
+        hub_group_bindings: 1,
+      },
+    });
+
+    // 全部清零：全库任何归属键列上都不再命中这些 id（孤儿消息的事件随级联一并没了）；外键检查为空
+    expect(residueByTable(db, fx.goneIds)).toEqual({});
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    // 合法行一行不动：清单各表现在的全部行 = 清扫前的合法行快照（逐列）；记忆按词仍命中
+    expect(snapshotOwnedTables(db)).toEqual(legalBefore);
+    expect(matchWord(db, fx.words.ghost)).toEqual([]);
+    expect(matchWord(db, fx.words.alive)).toHaveLength(1);
+    expect(matchWord(db, fx.words.global)).toHaveLength(1);
+    expect(indexDrift(db)).toBe(0);
+    expect(db.inTransaction).toBe(false);
+
+    // 再跑一遍：全为 0（幂等），索引照常重建，合法行照旧
+    const again = sweepOrphanRows();
+    expect(again.deleted).toBe(0);
+    expect(again.ftsRebuilt).toBe(true);
+    expect(Object.keys(again.byTable).sort()).toEqual(Object.keys(report.byTable).sort());
+    expect(Object.values(again.byTable).every((n) => n === 0)).toBe(true);
+    expect(snapshotOwnedTables(db)).toEqual(legalBefore);
+  });
+
+  it('sweepOrphanRows：记忆索引无条件重建——被 rowid 复用掩盖的漂移也清掉，活着的记忆仍命中', () => {
+    const db = getDb();
+    // 库里先只有一条记忆：只删主表行（历史库里级联先带走主表行就是这个形态），留下缺主表行的孤儿索引项
+    const ghost = insertMemory({ scope: 'global', kind: 'rule', content: '旧规则 zzzghostold', source: 'user' });
+    db.prepare('DELETE FROM memories WHERE id = ?').run(ghost.id);
+    expect(matchWord(db, 'zzzghostold')).toEqual([{ rowid: ghost.rowid }]);
+    expect(indexDrift(db)).toBe(1);
+    // 再插一条：SQLite 取 max(rowid)+1，新行复用被删掉的 rowid → 影子表对照归零，而旧词仍被命中
+    const live = insertMemory({ scope: 'global', kind: 'rule', content: '新规则 zzzlivenew', source: 'user' });
+    expect(live.rowid).toBe(ghost.rowid);
+    expect(indexDrift(db)).toBe(0);
+    expect(matchWord(db, 'zzzghostold')).toEqual([{ rowid: ghost.rowid }]);
+    expect(matchWord(db, 'zzzlivenew')).toEqual([{ rowid: live.rowid }]);
+
+    const report = sweepOrphanRows();
+
+    expect(report.deleted).toBe(0);
+    expect(report.ftsRebuilt).toBe(true);
+    // 旧词不再命中（「有漂移才重建」在这里会漏掉），新词仍命中，rowid 保持
+    expect(matchWord(db, 'zzzghostold')).toEqual([]);
+    expect(matchWord(db, 'zzzlivenew')).toEqual([{ rowid: live.rowid }]);
+    expect(getMemory(live.id)?.rowid).toBe(ghost.rowid);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 1 });
+    expect(indexDrift(db)).toBe(0);
+    expect(db.inTransaction).toBe(false);
+  });
+
+  it('sweepOrphanRows：影子表对照只用于日志——两个方向的差值各记一次，重建后两个方向都对上', () => {
+    const db = getDb();
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    // 索引有、主表没有：只删主表行，留下两条孤儿索引项（两个方向的差值故意不相等——方向写反了这里看得见）。
+    // 先造「主表有、索引没有」的那条再删——删了再插，新行会复用被删的 rowid，对照就又被掩盖了
+    const ghost1 = insertMemory({ scope: 'global', kind: 'knowledge', content: '只剩索引一 zzzidxone', source: 'agent' });
+    const ghost2 = insertMemory({ scope: 'global', kind: 'knowledge', content: '只剩索引二 zzzidxtwo', source: 'agent' });
+    db.prepare(
+      `INSERT INTO memories (id, scope, kind, content, tags, source, created_at, updated_at)
+       VALUES ('mem-raw', 'global', 'knowledge', '只剩主表 zzzcontentonly', '[]', 'user', 1, 1)`,
+    ).run();
+    db.prepare('DELETE FROM memories WHERE id IN (?, ?)').run(ghost1.id, ghost2.id);
+    const rawRowid = (db.prepare("SELECT rowid FROM memories WHERE id = 'mem-raw'").get() as { rowid: number }).rowid;
+    expect(rawRowid).not.toBe(ghost1.rowid);
+    // 孤儿索引项的词仍命中；没进索引的词搜不到
+    expect(matchWord(db, 'zzzidxone')).toEqual([{ rowid: ghost1.rowid }]);
+    expect(matchWord(db, 'zzzidxtwo')).toEqual([{ rowid: ghost2.rowid }]);
+    expect(matchWord(db, 'zzzcontentonly')).toEqual([]);
+
+    const report = sweepOrphanRows();
+
+    expect(report.deleted).toBe(0);
+    expect(report.ftsRebuilt).toBe(true);
+    // 对照：索引多 2、主表多 1，记一条日志；重建后孤儿索引项的词不再命中、没进索引的词搜得到
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    expect(infoSpy.mock.calls[0]).toEqual([
+      expect.stringMatching(/rowid 对照有差/),
+      { table: 'memories_fts', indexOnly: 2, contentOnly: 1 },
+    ]);
+    expect(matchWord(db, 'zzzidxone')).toEqual([]);
+    expect(matchWord(db, 'zzzidxtwo')).toEqual([]);
+    expect(matchWord(db, 'zzzcontentonly')).toEqual([{ rowid: rawRowid }]);
+    expect(indexDrift(db)).toBe(0);
+    // 没有差值就不记对照日志：每次启动都跑这一段，零漂移是常态
+    sweepOrphanRows();
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('sweepOrphanRows：影子表不可读 → 跳过对照日志、照常重建，其余照常、不抛错', () => {
+    const db = getDb();
+    const fx = seedOrphans(db);
+    const legalBefore = snapshotOwnedTables(db, fx.goneIds);
+    // 影子表「不可读」在语句层造：SQLite 3.53 不许对 FTS5 影子表 DROP / ALTER / 改写（报 may not be
+    // dropped），库文件坏到读不出这张表的状态造不出来——按本文件注入失败的先例，在 prepare 上抛，
+    // 错误文案取 SQLite 对「表不在」的原话
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const originalPrepare = db.prepare.bind(db);
+    vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+      if (sql.includes('memories_fts_docsize')) throw new Error('no such table: memories_fts_docsize');
+      return originalPrepare(sql);
+    });
+
+    // 抛了本用例直接红（Review Focus 3：不抛错）。注入只作用于清扫这一下——收手后再量，
+    // 否则量尺自己读影子表（PRAGMA table_info）也会撞上注入
+    const report = sweepOrphanRows();
+    const warnCalls = [...warnSpy.mock.calls];
+    vi.restoreAllMocks();
+
+    // 对照读不到：跳过并 warn 一次（错误原话随行）；重建照常；孤儿行照常清、合法行照旧
+    expect(report.ftsRebuilt).toBe(true);
+    expect(report.deleted).toBe(20);
+    expect(warnCalls).toHaveLength(1);
+    expect(String(warnCalls[0]?.[0])).toMatch(/影子表不可读/);
+    expect(String((warnCalls[0]?.[1] as { error?: unknown } | undefined)?.error)).toBe(
+      'no such table: memories_fts_docsize',
+    );
+    expect(residueByTable(db, fx.goneIds)).toEqual({});
+    expect(snapshotOwnedTables(db)).toEqual(legalBefore);
+    expect(matchWord(db, fx.words.alive)).toHaveLength(1);
+    expect(matchWord(db, fx.words.global)).toHaveLength(1);
+    expect(db.inTransaction).toBe(false);
+  });
+
+  it('sweepOrphanRows：索引重建失败 → 只 warn、ftsRebuilt = false，已删的孤儿行照常提交、不抛错', () => {
+    const db = getDb();
+    const fx = seedOrphans(db);
+    const legalBefore = snapshotOwnedTables(db, fx.goneIds);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const originalPrepare = db.prepare.bind(db);
+    vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+      if (/INSERT INTO memories_fts \(memories_fts\) VALUES \('rebuild'\)/.test(sql)) {
+        throw new Error('no such module: fts5');
+      }
+      return originalPrepare(sql);
+    });
+
+    // 抛了本用例直接红——重建失败不许带走已删的孤儿行，也不许阻塞启动
+    const report = sweepOrphanRows();
+
+    expect(report.ftsRebuilt).toBe(false);
+    expect(report.deleted).toBe(20);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0]?.[0])).toMatch(/重建失败/);
+    // 清扫事务照常提交：孤儿行没了、合法行照旧、事务没悬着；索引保持原样（重建中途的改动已回滚）
+    expect(residueByTable(db, fx.goneIds)).toEqual({});
+    expect(snapshotOwnedTables(db)).toEqual(legalBefore);
+    expect(matchWord(db, fx.words.alive)).toHaveLength(1);
+    expect(matchWord(db, fx.words.global)).toHaveLength(1);
+    expect(matchWord(db, fx.words.ghost)).toEqual([]);
+    expect(indexDrift(db)).toBe(0);
+    expect(db.inTransaction).toBe(false);
+  });
+
+  it('启动接线（源码锁）：index.ts 在 bash 日志清扫之后、setImmediate + try/catch 里调用 sweepOrphanRows', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/index.ts'), 'utf8');
+    // 锚点先锁住：锚点文本变了（indexOf 为 -1）后面的大小比较会恒真，锁就退化成「存在即可」
+    const bash = src.indexOf('startBashBgLogSweeper();');
+    expect(bash).toBeGreaterThan(-1);
+    const call = src.indexOf('sweepOrphanRows();');
+    expect(call).toBeGreaterThan(bash);
+    expect(src.match(/sweepOrphanRows\(\)/g)).toHaveLength(1);
+
+    // 调用点包在 setImmediate(() => { try { … } catch (err) { logger.warn( … 里：
+    // 从调用点往前找最近的 setImmediate，中间不许出现 }（不许先关掉 try 或回调再调用）
+    const open = src.lastIndexOf('setImmediate(() => {', call);
+    expect(open).toBeGreaterThan(bash);
+    expect(src.slice(open + 'setImmediate(() => {'.length, call)).not.toContain('}');
+    expect(src.slice(open, call)).toContain('try {');
+    const close = src.indexOf('});', call);
+    const tail = src.slice(call, close);
+    expect(tail).toMatch(/\} catch \(err\) \{\s*logger\.warn\(/);
+    expect(tail).toContain('不阻塞启动');
   });
 });

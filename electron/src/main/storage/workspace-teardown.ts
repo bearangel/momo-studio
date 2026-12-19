@@ -11,12 +11,15 @@
 //   - 除此之外只删库里的行。不发事件、不碰运行时、不清钥匙串 / 磁盘 / 进程——那些归三段编排
 //     （先停 → 再删 → 后收尾，`workspace/delete-workspace.ts`）。
 //   - 依赖额度：`storage/db`、`storage/memories/repo`（记忆主表只经记忆仓库写——项目惯例）、
-//     `sandbox/write-grant`（两把授权键的键名与清理语句只在那里）、`logger`（额度内，本文件未用——
-//     日志归调用方）。`workspace/crud.ts` 会被几十个测试文件引入，这里不拖别的依赖、也不反向
+//     `sandbox/write-grant`（两把授权键的键名与清理语句只在那里）、`logger`（额度内，只有启动清扫用：
+//     索引对照的差值、对照读不到与索引重建失败两处降级；拆除 / 解散的日志归调用方）。
+//     `workspace/crud.ts` 会被几十个测试文件引入，这里不拖别的依赖、也不反向
 //     import `workspace/`。
 //   - 删除工作空间（`workspace/crud.ts` 的 `deleteWorkspace`）与解散会话（`im/session-ops.ts`）
 //     都从这里删行。归属表登记在 `OWNED_ROWS` 一处：拆除按它写语句、启动清扫按它推谓词、
 //     审计锁按它核对全库的归属键列——新增归属表只改清单一处。
+//   - 启动清扫（`sweepOrphanRows`）是同一份清单的第三个消费面：删「归属已不存在」的历史孤儿行
+//     （删工作空间、解散会话在此前留下的），只删库里的行、同样不发事件不碰运行时。
 //
 // 为什么需要它：`DELETE FROM workspaces` 指望外键级联，但迁移后的真实 schema 里指向
 // `workspaces(id)` 的外键有两条没有 `ON DELETE CASCADE`（`session_groups.workspace_id`、
@@ -26,6 +29,7 @@
 import { getDb } from './db';
 import { deleteMemoriesBySessions, deleteMemoriesByWorkspace } from './memories/repo';
 import { clearSessionGrants, clearWorkspaceGrants } from '../sandbox/write-grant';
+import { logger } from '../logger';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -342,4 +346,169 @@ export function listSessionMessageIds(sessionIds: readonly string[]): string[] {
     for (const r of rows) out.push(r.id);
   }
   return out;
+}
+
+// ─── 历史孤儿清扫 ───────────────────────────────────────────────────────────
+
+/** 启动清扫的结果 */
+export interface SweepReport {
+  /** 直接删掉的行数合计（级联带走的不计——与拆除的口径相同） */
+  deleted: number;
+  /** 派生索引是否已全部按主表重建；有失败为 false（已 warn，孤儿行的删除照常提交） */
+  ftsRebuilt: boolean;
+  /** 清扫涉及的表（清单里的全部表）→ 该表直接删掉的行数，没删到也是 0 */
+  byTable: Readonly<Record<string, number>>;
+}
+
+/** 归属主体 → 存它的行的表（「归属不存在」的子查询从这里取表名） */
+const OWNER_TABLES: Readonly<Record<OwnerKind, string>> = {
+  workspace: 'workspaces',
+  session: 'sessions',
+  task: 'tasks',
+  message: 'messages',
+};
+
+/** 记忆主表：只经记忆仓库删（见文件头依赖额度），清扫对它单走一条路 */
+const MEMORY_TABLE = 'memories';
+
+/** 这张表认领行所依据的归属主体各存在哪张表（所属键 + 附加判据） */
+function ownerTablesOf(entry: OwnedTable): string[] {
+  return [...entry.ownerColumns, ...(entry.extraOrphan ?? [])].map(({ owner }) => OWNER_TABLES[owner]);
+}
+
+/**
+ * 「归属已不存在」的谓词，由清单条目推导（设计附录 C4——不另写一份清单）：
+ * 所属键给主判据、附加判据给附加条件，同一张表的多把键取「或」（任一把悬空即孤儿）；
+ * 可空的归属列只在非空时判（`messages.workspace_id` / `memories.workspace_id` 的 NULL = 没有这把键
+ * ——`NOT IN` 对 NULL 本就不为真，显式写出来是把规则说在明处）。
+ * 归属标注（attribution）不在这里——工作空间还在，账就还在。
+ */
+function orphanPredicate(entry: OwnedTable): string {
+  const conditions = [...entry.ownerColumns, ...(entry.extraOrphan ?? [])].map(
+    ({ column, owner }) => `${column} IS NOT NULL AND ${column} NOT IN (SELECT id FROM ${OWNER_TABLES[owner]})`,
+  );
+  return conditions.map((condition) => `(${condition})`).join(' OR ');
+}
+
+/**
+ * 清扫顺序：按归属主体认领行的表（子）排在存这个主体的表（父）**之后**——父表的孤儿行先删，
+ * 子表里随它悬空的行同一遍就清得掉（压缩事件排在消息之后；反了，孤儿消息的压缩事件要等下一次启动）。
+ * 父表不在清单里的（workspaces / sessions / tasks）不参与排序，所以其余表仍按清单顺序。
+ */
+function sweepOrder(): OwnedTable[] {
+  const swept = new Set(OWNED_ROWS.map((entry) => entry.table));
+  const done = new Set<string>();
+  const order: OwnedTable[] = [];
+  while (order.length < OWNED_ROWS.length) {
+    const pending = OWNED_ROWS.filter((entry) => !done.has(entry.table));
+    const ready = pending.filter((entry) =>
+      ownerTablesOf(entry).every((parent) => !swept.has(parent) || done.has(parent)),
+    );
+    // 相互认领成环时排不出先后（不该有）：余下的按清单顺序扫尾——宁可这一遍留几行，不在启动时死循环
+    for (const entry of ready.length > 0 ? ready : pending) {
+      done.add(entry.table);
+      order.push(entry);
+    }
+  }
+  return order;
+}
+
+function countRows(db: Db, sql: string): number {
+  return (db.prepare(sql).get() as { n: number }).n;
+}
+
+/**
+ * 派生索引与主表的 rowid 对照（两个方向各差多少），**只用于日志**：它看不出被 rowid 复用掩盖的
+ * 漂移（见 `sweepOrphanRows`），不决定是否重建。影子表是 FTS5 的实现细节：读不到就跳过对照并 warn。
+ */
+function logIndexDrift(table: string, contentTable: string): void {
+  let indexOnly: number;
+  let contentOnly: number;
+  try {
+    const db = getDb();
+    indexOnly = countRows(
+      db,
+      `SELECT COUNT(*) AS n FROM ${table}_docsize WHERE rowid NOT IN (SELECT rowid FROM ${contentTable})`,
+    );
+    contentOnly = countRows(
+      db,
+      `SELECT COUNT(*) AS n FROM ${contentTable} WHERE rowid NOT IN (SELECT rowid FROM ${table}_docsize)`,
+    );
+  } catch (err) {
+    logger.warn('历史孤儿清扫：派生索引影子表不可读，跳过对照', {
+      table,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+  if (indexOnly > 0 || contentOnly > 0) {
+    logger.info('历史孤儿清扫：派生索引与主表的 rowid 对照有差（随后按主表重建）', {
+      table,
+      indexOnly,
+      contentOnly,
+    });
+  }
+}
+
+/**
+ * 启动时清扫历史孤儿行——「归属已不存在」的行（设计 §5.5）。删工作空间、解散会话在此前会留下它们
+ * （负责人库：355 条消息的会话已不存在，拖着约 16 万条事件）。
+ *
+ * 谓词不另写一份清单，由 `OWNED_ROWS` 逐条推导（见 `orphanPredicate`）；清单加了表这里自动跟上，
+ * 清单里的表在 schema 里已不在归审计锁拦。顺序见 `sweepOrder`。
+ *
+ * 记忆索引**无条件重建**（执行期裁定 R-1）：`memories_fts` 是 external content 表，缺主表行的索引项
+ * 按 rowid 查不到、`MATCH` 仍命中；它的 rowid 被新记忆复用后，影子表对照显示零漂移、FTS5 的
+ * `integrity-check` 也报通过——任何检测都查不出，只有每次按主表重建才可靠（表小、毫秒级，rowid 保持）。
+ *
+ * 一个事务：全部删除 + 重建一起提交。只有两处降级为 warn、不抛——索引对照读不到、索引重建失败
+ * （失败时回滚到重建之前，已删的孤儿行照常提交）；其余异常向外抛、整体回滚，由启动接线兜成 warn。
+ * 返回值里 `deleted` / `byTable` 只数语句直接删的行：孤儿消息的事件随外键级联消失，不计。
+ *
+ * 成本：每次启动各表扫一遍，其余表走主键、毫秒级；`messages` 是全表扫描，没有索引覆盖
+ * `workspace_id`（它排在 body 之后，大正文要读溢出页）——随正文体量线性增长，隔离库实测
+ * 2 万行 × 4KB 约 22ms、6 万行 × 16KB（约 950MB）约 2s。所以它排在启动同步段之后（setImmediate）。
+ */
+export function sweepOrphanRows(): SweepReport {
+  const db = getDb();
+  const byTable: Record<string, number> = {};
+  let rebuiltIndexes = 0;
+  // 一层事务：在清扫事务里是 SAVEPOINT——重建中途失败时回滚到重建之前，清扫事务照常进行
+  const rebuildIndex = db.transaction((table: string) => {
+    db.prepare(`INSERT INTO ${table} (${table}) VALUES ('rebuild')`).run();
+  });
+  const tx = db.transaction(() => {
+    for (const entry of sweepOrder()) {
+      const predicate = orphanPredicate(entry);
+      if (entry.table === MEMORY_TABLE) {
+        // 记忆主表只经记忆仓库删：先找出悬空的工作空间 id，逐个走仓库（先索引行、后主表行）
+        const dangling = db
+          .prepare(`SELECT DISTINCT workspace_id AS id FROM ${MEMORY_TABLE} WHERE ${predicate}`)
+          .all() as Array<{ id: string }>;
+        let deleted = 0;
+        for (const { id } of dangling) deleted += deleteMemoriesByWorkspace(id);
+        byTable[MEMORY_TABLE] = deleted;
+      } else {
+        byTable[entry.table] = deleteRows(db, `DELETE FROM ${entry.table} WHERE ${predicate}`);
+      }
+    }
+    for (const { table, contentTable } of DERIVED_INDEXES) {
+      logIndexDrift(table, contentTable);
+      try {
+        rebuildIndex(table);
+        rebuiltIndexes += 1;
+      } catch (err) {
+        logger.warn('历史孤儿清扫：派生索引重建失败（孤儿行照常清扫，索引保持原样）', {
+          table,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  });
+  tx();
+  return {
+    deleted: Object.values(byTable).reduce((sum, n) => sum + n, 0),
+    ftsRebuilt: rebuiltIndexes === DERIVED_INDEXES.length,
+    byTable,
+  };
 }

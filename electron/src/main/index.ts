@@ -50,6 +50,7 @@ import {
   type QuitStep,
 } from './quit-sequence';
 import { backfillAllCompactSnapshotsInBackground } from './storage/messages/event-compaction';
+import { sweepOrphanRows } from './storage/workspace-teardown';
 import { assembleBrowserSubsystem, type BrowserBootHandle } from './browser/boot';
 import { initRealViewFactory } from './browser/view-factory';
 import { BROWSER_SHOT_SCHEME } from './browser/protocol';
@@ -206,6 +207,21 @@ if (!app.requestSingleInstanceLock()) {
           error: err instanceof Error ? err.message : String(err),
         });
       }
+
+      // 历史孤儿行清扫（设计 2026-12-19 §5.5）：删工作空间、解散会话在此前留下的「归属已不存在」
+      // 的行（会话已没了的消息及其事件、空间没了的账……），外加记忆索引无条件重建。谓词由拆除
+      // 模块的归属清单推导。排在全部 boot 清扫之后、setImmediate 异步——有历史孤儿的这一次启动
+      // 要删的行多（负责人库约 16 万条事件），不占启动同步段。失败只 warn、不阻塞启动
+      setImmediate(() => {
+        try {
+          const r = sweepOrphanRows();
+          if (r.deleted > 0 || r.ftsRebuilt) logger.info('boot 历史孤儿清扫完成', r);
+        } catch (err) {
+          logger.warn('boot 历史孤儿清扫失败（不阻塞启动）', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
 
       // v2.2 记忆 P2：jieba native binding 冒烟——在首次写库前暴露打包/ABI 问题
       // （better-sqlite3 之外唯一的 native 依赖）。不 exit：冒烟失败只代表记忆检索
