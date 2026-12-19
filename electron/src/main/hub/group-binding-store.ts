@@ -3,8 +3,10 @@
 // 平行组承接空间绑定的本地权威（spec 2026-11-05 §4.2）：group_id → workspace_id。
 // hub 侧另有按名登记（组内可见/委派前置闸）——两侧各存各的：hub 按名（对外
 // 展示与守卫），本地按 id（草稿落点与 applyTo:'binding' 镜像解析——workspaceId
-// 不受改名/同名影响）。写入路径唯一：hub:groupBind IPC（RPC 成功后本地 upsert），
-// 删除路径唯一：hub:groupUnbind（RPC 成功后本地 delete）。
+// 不受改名/同名影响）。写入路径唯一：hub:groupBind IPC（RPC 成功后本地 upsert）。
+// 删除路径两条：hub:groupUnbind（RPC 成功后本地 delete）；删除工作空间时本地行由
+// `storage/workspace-teardown` 在拆除事务里删（不经过本模块），hub 侧解绑在其后由
+// `workspace/delete-workspace.ts` 的编排尽力而为（设计 2026-12-19-workspace-delete-teardown §5.2）。
 import { getDb } from '../storage/db';
 
 interface BindingRow {

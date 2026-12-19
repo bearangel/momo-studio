@@ -260,6 +260,9 @@ if (!app.requestSingleInstanceLock()) {
           browserBoot.switchWorkspace(wsId, dir);
           getFileIndexManager().activateWorkspace(wsId, dir);
         },
+        // workspace:delete「先停」一段的浏览器收口（设计 2026-12-19-workspace-delete-teardown
+        // §5.2 ①-4）：放行驻留等待、销毁视图、丢 stash、尽力清分区数据（句柄自己吞清理失败）
+        onWorkspaceDeleted: (wsId) => browserBoot.deleteWorkspace(wsId),
       });
 
       // 2026-12-13 文件索引 spec §4.2.4：在 registerIpcHandlers（含 file:indexReady 订阅

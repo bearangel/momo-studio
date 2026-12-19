@@ -24,6 +24,7 @@ vi.mock('electron', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { registerWorkspaceHandlers } from '../../src/main/workspace/ipc.handlers';
+import { getWorkspace } from '../../src/main/workspace/crud';
 import { wirePluginEventSources } from '../../src/main/plugin/event-sources';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-ws-switch-${Date.now()}-${process.pid}`);
@@ -119,5 +120,53 @@ describe('workspace:delete 插件事件', () => {
     expect(disposeSpy).toHaveBeenCalledWith('ws-1');
     disposeSpy.mockRestore();
     await __resetFileIndexManagerForTest();
+  });
+});
+
+// ── workspace:delete 接线（设计 2026-12-19-workspace-delete-teardown §5.2）：三段编排的注入回调 ──
+// 编排本身的行为锁在 delete-workspace.test.ts（协作者替身）；这里协作者全部真实，只锁「处理器把
+// WorkspaceIpcOpts 的两个回调交给编排」这一跳：浏览器回调拿 wsId、hub 解绑拿本地绑定行上的 groupId。
+describe('workspace:delete 接线（三段编排的注入回调）', () => {
+  it('onWorkspaceDeleted / unbindHubGroup 经 WorkspaceIpcOpts 到达编排：前者拿 wsId、后者只拿该空间的绑定行', async () => {
+    getDb()
+      .prepare(`INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES ('g-1', 'ws-1', 0)`)
+      .run();
+    // 别的空间的绑定行（workspace_id 无外键，空间行可以不在）——不该被解绑
+    getDb()
+      .prepare(`INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES ('g-other', 'ws-9', 0)`)
+      .run();
+    const onDeleted = vi.fn();
+    const unbind = vi.fn(async () => ({ ok: true }));
+    handlers.clear();
+    registerWorkspaceHandlers({ onWorkspaceDeleted: onDeleted, unbindHubGroup: unbind });
+    const deleteHandler = handlers.get('workspace:delete');
+    expect(deleteHandler).toBeTypeOf('function');
+
+    await expect(Promise.resolve(deleteHandler?.({} as never, 'ws-1'))).resolves.toBeUndefined();
+
+    expect(getWorkspace('ws-1')).toBeNull();
+    expect(onDeleted).toHaveBeenCalledTimes(1);
+    expect(onDeleted).toHaveBeenCalledWith('ws-1');
+    expect(unbind).toHaveBeenCalledTimes(1);
+    expect(unbind).toHaveBeenCalledWith('g-1');
+    await __resetFileIndexManagerForTest();
+  });
+
+  // 装配处的两行注入没有单测装置（`ipc/index.ts` 注册全部通道、`main/index.ts` 是启动序列），
+  // 用源码读取型锁（仓库先例：tests/agent/runner-lookup-lock.test.ts）：这两行掉了，处理器拿到的
+  // deps 就是空的——hub 侧登记与浏览器视图 / stash 静默残留，而上面那条接线锁仍绿。
+  // 正则容忍换行——只在「注入真的掉了 / 换了去处」时红，不因排版变化红。
+  it('装配：ipc/index.ts 注入 groups.unbind、main/index.ts 注入 browserBoot.deleteWorkspace（源码读取型锁）', () => {
+    const srcMain = path.resolve(__dirname, '../../src/main');
+    const ipcIndex = fs.readFileSync(path.join(srcMain, 'ipc/index.ts'), 'utf8');
+    const mainIndex = fs.readFileSync(path.join(srcMain, 'index.ts'), 'utf8');
+    expect(ipcIndex).toMatch(
+      /const hubGroups = createGroupClient\(\(method, payload, timeoutMs\) => hubRequest\(method, payload, timeoutMs\)\)/,
+    );
+    // 解绑回调注入在 workspace:* 处理器的注册调用里（经 hubRequest 的组客户端，不另起一份请求面）
+    expect(ipcIndex).toMatch(
+      /registerWorkspaceHandlers\(\{\s*\.\.\.opts,\s*unbindHubGroup: \(groupId\) => hubGroups\.unbind\(groupId\),?\s*\}\)/,
+    );
+    expect(mainIndex).toMatch(/onWorkspaceDeleted: \(wsId\) => browserBoot\.deleteWorkspace\(wsId\)/);
   });
 });

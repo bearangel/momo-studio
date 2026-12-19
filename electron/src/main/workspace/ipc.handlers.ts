@@ -11,11 +11,13 @@ import {
   createWorkspace,
   listWorkspaces,
   getWorkspace,
-  deleteWorkspace,
   setDefaultAgent,
   renameWorkspace,
   probeWorkspacePath,
 } from './crud';
+// 删除工作空间的三段编排（先停 → 再删 → 后收尾，设计 2026-12-19-workspace-delete-teardown §5.2）：
+// 停运行时与连接、单事务删行、清钥匙串 / hub 绑定 / 快照目录 / 保留的服务都在那里
+import { deleteWorkspaceFully } from './delete-workspace';
 import {
   getAllocation,
   addAllocation,
@@ -53,6 +55,18 @@ export interface WorkspaceIpcOpts {
    * （内部自动切走旧 ws）。回调拿 wsId + directoryPath（file:// 边界根同步用）。
    */
   onWorkspaceSwitched?: (wsId: string, workspaceDir: string) => void;
+  /**
+   * 工作空间删除的浏览器收口（设计 2026-12-19-workspace-delete-teardown §5.2 ①-4）：三段编排
+   * 「先停」一段调用——被删的是活跃空间则放行等待中的 agent 工具调用并销毁视图、丢弃 stash、
+   * 尽力清分区数据。`main/index.ts` 注入 `browserBoot.deleteWorkspace(wsId)`（清理失败由句柄
+   * 自己吞掉，只 warn）。
+   */
+  onWorkspaceDeleted?: (wsId: string) => void;
+  /**
+   * 工作空间删除后的 hub 组解绑（同设计 §5.2 ③-2）：`ipc/index.ts` 注入 `groups.unbind(groupId)`。
+   * 本地绑定行已随拆除事务删掉；hub 侧尽力而为、fire-and-forget，失败只 warn。
+   */
+  unbindHubGroup?: (groupId: string) => Promise<unknown>;
 }
 
 /** 注册 workspace:* IPC handlers。重复注册会被 Electron 拒绝，故仅调用一次。 */
@@ -78,7 +92,17 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
   });
 
   ipcMain.handle('workspace:delete', async (_evt, id: string) => {
-    deleteWorkspace(id);
+    // 先停运行时与连接 → 单事务删行 → 清钥匙串 / hub 绑定 / 快照目录 / 保留的服务
+    // （设计 2026-12-19 §5.2）。运行时停不住 / 删行失败在这里 reject，工作空间原样保留，
+    // 下面的收尾一步都不走
+    await deleteWorkspaceFully(id, {
+      onWorkspaceDeleted: opts.onWorkspaceDeleted,
+      unbindHubGroup: opts.unbindHubGroup,
+    });
+    // 被删的是当前活动空间：置空（设计 §5.2 ③-5）——新空间激活前插件面按「无活动空间」处理
+    if (currentActiveWorkspaceId === id) {
+      currentActiveWorkspaceId = null;
+    }
     // 2026-12-13 文件索引 spec §4.2.4：删除工作空间后立即释放内存索引与 watcher
     getFileIndexManager().disposeWorkspace(id);
     // 工作空间维度 v1.1：插件面随删清理（spec §4.2——config.<wsId>.json 物理清除 +

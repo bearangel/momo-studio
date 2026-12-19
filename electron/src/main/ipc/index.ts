@@ -47,6 +47,9 @@ import { registerHubIpc } from '../hub/ipc.handlers';
 // setter 注入，setSessionRouter / setRemoteInterveneSink 同款纪律）。
 // A3/F3：presence 快照同款注入（human.ipc.handlers 原 hub/index 顶层 import 清除）
 import { hubGetPresenceNodes, hubRequest } from '../hub/index';
+// 工作空间删除后的 hub 组解绑（设计 2026-12-19-workspace-delete-teardown §5.2 ③-2）：组客户端
+// 在此装配注入 workspace/ipc.handlers——与 hub/ipc.handlers 同款工厂形态，workspace/ 不 import hub/index
+import { createGroupClient } from '../hub/groups';
 import { TASK_RPC } from '../hub/protocol';
 import { TASK_CONTINUE_WIRE } from '../hub/delegation-wire';
 import type { InterventionAnswer } from '../hub/protocol';
@@ -56,14 +59,18 @@ import { setRemoteTerminalForwarder, setSteerForwarder, setContinueForwarder } f
 import { registerOnboardingHandlers } from '../onboarding/ipc.handlers';
 import type { WorkspaceIpcOpts } from '../workspace/ipc.handlers';
 
+// 组管理客户端（绑定 hubRequest；纯函数集，无状态）——只供工作空间删除链路解绑 hub 组
+const hubGroups = createGroupClient((method, payload, timeoutMs) => hubRequest(method, payload, timeoutMs));
+
 /**
  * 注册全部 IPC handlers（app ready 后调用一次）。
- * opts 目前仅透传 workspace:* 的跨子系统回调（v2.7 T10 workspace:switch → 浏览器子系统）。
+ * opts 透传 workspace:* 的跨子系统回调（v2.7 T10 workspace:switch → 浏览器子系统；
+ * 工作空间删除的浏览器收口），hub 组解绑回调在这里装配后一并注入。
  */
 export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   logger.info('Registering IPC handlers');
   registerSystemHandlers();
-  registerWorkspaceHandlers(opts);
+  registerWorkspaceHandlers({ ...opts, unbindHubGroup: (groupId) => hubGroups.unbind(groupId) });
   registerFileHandlers();
   initFileIo();
   registerFileIoHandlers();
