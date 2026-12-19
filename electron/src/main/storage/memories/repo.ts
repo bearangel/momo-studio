@@ -3,6 +3,8 @@
 // insert/update/delete 在同一事务内同步维护 memories_fts（external content 表），
 // 主表与索引永不漂移；分词经 tokenize.ts（jieba 同源）。
 // 注意：memories 表只经本 repo 写（项目惯例），绕过 repo 的裸 SQL 不保证索引同步。
+// 成批删（按工作空间 / 按会话，见文件末尾）自己不开事务、由调用方放进事务，
+// 但同样先删索引行、后删主表行。
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import { tokenizeForIndex } from './tokenize';
@@ -199,4 +201,44 @@ export function touchMemoryUsed(ids: string[]): void {
     for (const id of ids) stmt.run(now, id);
   });
   tx();
+}
+
+/** IN 查询分块上限（同 `messages/events-repo.ts` 的 `IN_CHUNK` 先例：SQLite 变量数安全边界，远低于 32766 上限） */
+const IN_CHUNK = 500;
+
+/**
+ * 成批删记忆的内部单点——先删 `memories_fts` 索引行、后删 `memories` 主表行，顺序不可反。
+ * `memories_fts` 是 FTS5 external content 表：DELETE 时按 rowid 回读主表正文算出要移除的 token；
+ * 主表行先没了，索引里的词就删不掉（DELETE 不报错但删 0 行）——留下缺主表行的索引项：
+ * 按 rowid 查不到、`MATCH` 仍命中，得靠 rebuild 才能清掉。
+ * `where` 只接收本文件内的常量谓词片段，值一律走占位符。返回删掉的主表行数。
+ */
+function deleteMemoriesWhere(where: string, params: readonly string[]): number {
+  const db = getDb();
+  db.prepare(`DELETE FROM memories_fts WHERE rowid IN (SELECT rowid FROM memories WHERE ${where})`).run(...params);
+  return db.prepare(`DELETE FROM memories WHERE ${where}`).run(...params).changes;
+}
+
+/**
+ * 删掉归属某个工作空间的全部记忆（工作空间级 + 该空间下的会话级），连同 FTS 索引行。
+ * **不开事务**——由调用方放进事务（工作空间拆除模块）。顺序理由见 `deleteMemoriesWhere`。返回删掉的主表行数。
+ */
+export function deleteMemoriesByWorkspace(workspaceId: string): number {
+  return deleteMemoriesWhere('workspace_id = ?', [workspaceId]);
+}
+
+/**
+ * 删掉归属给定会话的记忆（会话级），连同 FTS 索引行。
+ * **不开事务**——由调用方放进事务；且必须先于删会话行：`memories.session_id` 对 `sessions`
+ * 是 ON DELETE CASCADE，会话行先没了，级联带走主表行、索引就清不掉了（顺序理由见 `deleteMemoriesWhere`）。
+ * 空数组直接返回 0；会话 id 按 `IN_CHUNK` 一批拼 `IN (?, …)`。返回删掉的主表行数。
+ */
+export function deleteMemoriesBySessions(sessionIds: readonly string[]): number {
+  if (sessionIds.length === 0) return 0;
+  let deleted = 0;
+  for (let i = 0; i < sessionIds.length; i += IN_CHUNK) {
+    const chunk = sessionIds.slice(i, i + IN_CHUNK);
+    deleted += deleteMemoriesWhere(`session_id IN (${chunk.map(() => '?').join(',')})`, chunk);
+  }
+  return deleted;
 }

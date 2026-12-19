@@ -7,6 +7,7 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
 import {
   insertMemory, updateMemory, deleteMemory, getMemory, listMemories, touchMemoryUsed,
+  deleteMemoriesByWorkspace, deleteMemoriesBySessions,
 } from '../../../src/main/storage/memories/repo';
 import { buildMatchExpr } from '../../../src/main/storage/memories/tokenize';
 
@@ -177,5 +178,53 @@ describe('memories repo', () => {
         insertMemory(asInput({ scope: 'global', kind: 'rule', content: 'x', source: 'alien' })),
       ).toThrow(/CHECK constraint failed/);
     });
+  });
+
+  // 工作空间删除收尾 Task 1：按工作空间 / 按会话成批删记忆——供拆除模块在事务内调用。
+  // memories_fts 是 external content 表：必须先删索引行、后删主表行（主表行没了索引里的词删不掉）。
+  it('deleteMemoriesByWorkspace：工作空间级 + 会话级记忆连同索引一起删，全局记忆不动（按词断言）', () => {
+    insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'knowledge', content: '空间知识 zzzqa', source: 'agent' });
+    insertMemory({ scope: 'session', workspaceId: 'ws1', sessionId: 's1', kind: 'summary', content: '会话摘要 zzzqb', source: 'auto' });
+    insertMemory({ scope: 'global', kind: 'rule', content: '全局规则 zzzqc', source: 'user' });
+    const db = getDb();
+    expect(deleteMemoriesByWorkspace('ws1')).toBe(2);
+    expect(db.prepare("SELECT COUNT(*) n FROM memories WHERE workspace_id = 'ws1'").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqa'").all()).toEqual([]);
+    expect(db.prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqb'").all()).toEqual([]);
+    expect(db.prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqc'").all()).toHaveLength(1);
+    // 索引与主表零漂移（影子表对照——缺主表行的索引项用行查询看不见）
+    expect(db.prepare('SELECT COUNT(*) n FROM memories_fts_docsize WHERE rowid NOT IN (SELECT rowid FROM memories)').get()).toEqual({ n: 0 });
+  });
+
+  it('deleteMemoriesBySessions：只删指定会话的记忆与索引行', () => {
+    insertMemory({ scope: 'session', workspaceId: 'ws1', sessionId: 's1', kind: 'summary', content: '甲 zzzqd', source: 'auto' });
+    insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'rule', content: '乙 zzzqe', source: 'user' });
+    expect(deleteMemoriesBySessions(['s1'])).toBe(1);
+    expect(getDb().prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqd'").all()).toEqual([]);
+    expect(getDb().prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqe'").all()).toHaveLength(1);
+    expect(deleteMemoriesBySessions([])).toBe(0);
+  });
+
+  // 边界：会话 id 超过一批（500）时跨批删干净——锁分批循环，上一条用例只有 1 个 id 锁不到
+  it('deleteMemoriesBySessions：会话 id 超过 500 按 500 一批，跨批全删且索引不漂移', () => {
+    const db = getDb();
+    const ids = Array.from({ length: 501 }, (_, i) => `bulk${i}`);
+    db.transaction(() => {
+      const insertSession = db.prepare(
+        `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at)
+         VALUES (?, 'ws1', 't', 0, 'chat', 1, 1)`,
+      );
+      for (const id of ids) insertSession.run(id);
+      for (const id of ids) {
+        insertMemory({ scope: 'session', workspaceId: 'ws1', sessionId: id, kind: 'summary', content: `批量 zzzqf`, source: 'auto' });
+      }
+    })();
+    // 不在名单里的会话记忆必须留下
+    insertMemory({ scope: 'session', workspaceId: 'ws1', sessionId: 's1', kind: 'summary', content: '留下 zzzqg', source: 'auto' });
+    expect(deleteMemoriesBySessions(ids)).toBe(501);
+    expect(db.prepare('SELECT COUNT(*) n FROM memories').get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqf'").all()).toEqual([]);
+    expect(db.prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zzzqg'").all()).toHaveLength(1);
+    expect(db.prepare('SELECT COUNT(*) n FROM memories_fts_docsize WHERE rowid NOT IN (SELECT rowid FROM memories)').get()).toEqual({ n: 0 });
   });
 });
