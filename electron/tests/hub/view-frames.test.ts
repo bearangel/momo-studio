@@ -6,7 +6,7 @@
 //   工具配对     callId 配对回填 / 无 callId 栈序配对 / result 截断 truncated /
 //                argsExcerpt 截 200
 //   steer 帧     steer 事件 → kind='steer' role='user' content=body
-//   远端面板去重  里程碑文本帧与 steer 帧同文 → 丢弃 steer 帧（设计 2026-12-16 R7）
+//   远端面板去重  防御性规则：里程碑文本帧与 steer 帧同文 → 丢弃 steer 帧（真实链路不触发，设计 2026-12-16 R7）
 //   健壮性       payload 非对象行跳过不断流 / 未知事件类型丢弃
 //   tail 伴生    aggregateTail 输出 openStarts（未终态帧 → 帧首 rowid）
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -208,9 +208,12 @@ describe('steer 帧', () => {
 });
 
 describe('远端面板去重（R7）', () => {
-  // hub 委派任务里发起方发「补充指令」：执行方先落一条里程碑行（system 行、
-  // body 承载正文），再把同一正文注入在途回合（steer 事件挂在在途 agent 消息
-  // 上）。里程碑行的夹具形态同「健壮性」的 system 里程碑行用例（body 承载事件）。
+  // 防御性规则（设计 2026-12-16 R7 / 附录 B3）：同一聚合内 steer 帧正文与里程碑
+  // 文本帧（sender='system'、body 承载的直落行）完全相同时丢弃 steer 帧。执行方的
+  // 里程碑行只 insertMessage、没有事件行，真实链路上不触发；里程碑行将来带上
+  // 事件行时生效。
+  // 夹具：里程碑行取 body 承载事件的形态（同「健壮性」的 system 里程碑行用例）
+  // ——即里程碑行带上事件行时的形状。
   const NOTICE = '【发起方指令】先补测试';
   const noticeRow = (): FrameEventRow =>
     row({ eventType: 'message', messageId: 'mNotice', sender: 'system', payload: { body: NOTICE } });

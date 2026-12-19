@@ -19,7 +19,8 @@ import type { ReceiptStatus } from './receipt-meta';
  * - tool_result: 工具调用完成（卡片更新结果）
  * - todo_update: v1.5 todowrite 全量替换任务列表（携带完整 todos 数组）
  * - message_roll: v2.3.1 steer 注入换行（旧行定格，新行承接）
- * - steer: v2.6.0 断点续跑——steer drain 事件持久化（event_type='steer' / payload={body, context?}），
+ * - steer: v2.6.0 断点续跑——steer drain 事件持久化（event_type='steer' / payload={body, context?, receipt?, respond?}，
+ *   只有带 respond / receipt 的 drain 项落库），
  *   turn-reconstructor 据此重建 [用户中途补充] user 消息或入 steers[]；纯事件追加，不动消息行状态
  * - end: 流式会话结束（finishReason 区分正常/预算耗尽/中断/错误）
  *
@@ -157,8 +158,9 @@ export type StreamChunk =
        * v2.6.0 断点续跑：steer drain 事件持久化（spec §2 + v2.5 C1 教训）。
        *
        * runtime-entry 在 drain 中途补充时发此 chunk——stream-relay 落
-       * event_type='steer' / payload={body, context?} 事件（纯事件追加，
-       * 不动消息行状态）。turn-reconstructor 据此重建 [用户中途补充] user
+       * event_type='steer' / payload={body, context?, receipt?, respond?} 事件，只有带
+       * respond / receipt 的 drain 项落库（纯事件追加，不动消息行状态）。
+       * turn-reconstructor 据此重建 [用户中途补充] user
        * 消息（已 drain，重建点 renderTurnBody 重放展开）或入 steers[] 随载荷
        * 重放（未 drain）。
        *

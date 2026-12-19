@@ -355,10 +355,11 @@ const AUTO_COMPACT_NOTICE =
 /**
  * 用户插话回应轮之后的续作提示（设计 2026-12-16 R2 实施期修订）：回应轮分支把回应
  * 压回上下文后再压这一条，使下一次 LLM 请求以 user 消息收尾——不以 assistant 收尾
- *（runChatLoop 里其余的请求都以 user / tool 消息收尾；Anthropic 方言下尾部 assistant
- * 是 prefill、与 thinking 同开时供应商可能拒收），显式提示对「答完就停」的模型也更
- * 稳。回应为空时同样压（分支里「空文本不 push assistant」不变）。前缀登记在
- * COMPACTION_SYNTHETIC_USER_PREFIXES（防成为压缩锚点）。
+ *（runChatLoop 里其余的请求都以 user / tool 消息收尾，续跑重建段以 assistant 收尾的
+ * 既有形态除外；Anthropic 方言下尾部 assistant 是 prefill、与 thinking 同开时供应商
+ * 可能拒收），显式提示对「答完就停」的模型也更稳。回应为空时同样压（分支里
+ * 「空文本不 push assistant」不变）。前缀登记在 COMPACTION_SYNTHETIC_USER_PREFIXES
+ * （防成为压缩锚点）。
  */
 const STEER_RESPONDED_NOTICE =
   '[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。';
@@ -1451,7 +1452,8 @@ export async function runChatLoop(
   const runCompaction = async (): Promise<CompactionRunResult> => {
     const body = messages.slice(1); // system（messages[0]）不参与尾部选择，永不压缩
 
-    // mandate 锚点：最后一条真实 user 消息（跳过三类合成条，防锚到摘要条上）
+    // mandate 锚点：最后一条真实 user 消息（跳过 COMPACTION_SYNTHETIC_USER_PREFIXES
+    // 里的合成条（现 6 项），防锚到摘要条上）
     let anchorIdx = -1;
     for (let i = body.length - 1; i >= 0; i--) {
       if (body[i]!.role === 'user' && !isSyntheticUserMessage(body[i]!)) {
@@ -1943,8 +1945,10 @@ export async function runChatLoop(
     // 推进/完成，跨压缩存活也走此路径保证 mandate 视图一致。
     refreshSystem();
     // v2.3 steer 注入（spec §5.2）：每轮构建 LLM 请求前 drain——上一轮工具
-    // 执行期间到达的用户补充在此进入上下文；最后一轮自然结束后未消费的
-    // 补充保留在会话历史（消息已落库），下轮对话可见，不重派发。
+    // 执行期间到达的用户补充在此进入上下文。最后一轮自然结束后仍未消费的项：
+    // 回执与带 respond 的用户插话不收工（下方回合末判定，再走一轮即回应轮）；
+    // 其余裸 steer（排队 / 重复派发拒绝 / 周期超时聚合）不重派发——它们没有
+    // 消息行、不落事件，未被 drain 就在该回合内消失。
     // 回执注入（设计 2026-11-26 §6.8）同一通道：队列仍有项时按下方规则消费。
     if (pendingSteers.length > 0) {
       // v2.3.1 消息滚动（spec §2.2）+ D12（设计 §6.8）：有新文本 **或** 队列里
@@ -2037,8 +2041,10 @@ export async function runChatLoop(
         });
       }
       // v2.6.0 断点续跑：steer 事件持久化（spec §2 + v2.5 C1 教训）。
-      // 走既有 event buffer 落库（event_type='steer' / payload={body: 原文,
-      // context?}），重启后 turn-reconstructor 据此重建本条注入 user 消息
+      // 子进程对所有 drain 项照发 chunk；落库闸在主进程 stream-relay 的 steer 分支
+      // （event_type='steer'，payload={body: 原文, context?, receipt?, respond?}）——
+      // 只有带 respond 或 receipt 的项落事件，裸 steer 到主进程即丢弃。落库的事件
+      // 重启后由 turn-reconstructor 重建为 user 消息
       // （重建点按 receipt 状态贴标签），已 drain steer 不会进 steers[]，未
       // drain 由流末判定入 steers[]。纯事件追加（不动消息行状态），与
       // thinking/text/todo_update 同型。回执注入随带 receipt 标记（落库形状
@@ -3175,7 +3181,7 @@ export async function runTaskChatLoop(
         // 路径；未中止时这个信号永不触发（闩已摘），回合进行中行为与现在逐字相同
         abortLatch.signal,
         streamSessionId, // AgentRunner 预分配的 streamSessionId，覆盖 randomUUID
-        // v2.6.0 断点续跑（plan Task 4/Task 5 第 10 参接线）：resume 载荷
+        // v2.6.0 断点续跑（plan Task 4/Task 5 第 9 参接线）：resume 载荷
         // 经 cfg.resume 解构透传到 runChatLoop.resumeTurn；runChatLoop 据此接续
         // messages / 续扣预算 / 重放 steers。缺省 undefined 时既有行为零改动
         // （spec §5.4 「最小侵入，不动既有 11 个调用点」）。
@@ -3183,7 +3189,7 @@ export async function runTaskChatLoop(
         // 用例——摘掉本解构/传参该锁必红（resume 静默丢失不报错）。
         resume,
         // v2.8.0 Orchestration 元语（Task 2）：followup 续聊前缀经 cfg.historyPrefix
-        // 透传到 runChatLoop 第 11 参（与 resume 互斥由派发侧保证，runChatLoop 内
+        // 透传到 runChatLoop 第 10 参（与 resume 互斥由派发侧保证，runChatLoop 内
         // 防御兜底）。接线锁：tests/agent/runtime-history-prefix.test.ts「接线锁」
         // 用例——摘掉本解构/传参该锁必红（前缀静默丢失不报错）。
         historyPrefix,

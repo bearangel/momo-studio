@@ -23,7 +23,8 @@ export interface MessageEventRow {
     | 'status_change'
     | 'final'
     // v2.6.0 断点续跑：runtime-entry 在 steer drain 时发 steer chunk，
-    // stream-relay 落 event_type='steer' / payload={body, context?} 事件。
+    // stream-relay 落 event_type='steer' / payload={body, context?, receipt?, respond?} 事件，
+    // 只有带 respond / receipt 的 drain 项落库。
     // turn-reconstructor 据此重建 [用户中途补充] user 消息或入 steers[]。
     | 'steer'
     // wire-only 合成事件（不落库）：thinking wire 截断的 marker——历史加载路径

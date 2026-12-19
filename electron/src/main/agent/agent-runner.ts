@@ -1420,7 +1420,7 @@ export class AgentRunner {
         ...(cycleEnded ? { cycleEnded } : {}),
         ...(opts?.receipt ? { receipt: opts.receipt } : {}),
         ...(opts?.forceRoll === true ? { forceRoll: true } : {}),
-        ...(opts?.respond === true ? { respond: true } : {}),
+          ...(opts?.respond === true ? { respond: true } : {}),
       });
       return true;
     } catch {

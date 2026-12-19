@@ -271,11 +271,12 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
   }
   // steer 帧单行自终态：不入 openStarts（终审 C2——入列会永久锚定 tick 重读窗口，
   // 窗口一旦超 TAIL_BATCH_MAX 即冻结实时流）
-  // 远端面板去重（设计 2026-12-16 R7）：hub 委派任务里发起方的「补充指令」在
-  // 执行方先落一条里程碑行、再把同一正文注入在途回合——里程碑文本帧与 steer 帧
-  // 同文时丢弃 steer 帧。按成帧后的正文比较（两边都过 clamp）、完全相等才丢；
-  // 判定放在并入 frames 的这一步——里程碑行可能排在 steer 行之后，rows 的顺序
-  // 不保证，收集阶段判不到后到的里程碑行。
+  // 防御性规则（设计 2026-12-16 R7 / 附录 B3）：同一聚合内 steer 帧正文与里程碑
+  // 文本帧（sender='system'、body 承载的直落行）完全相同时丢弃 steer 帧。执行方的
+  // 里程碑行只 insertMessage、没有事件行，真实链路上不触发；里程碑行将来带上
+  // 事件行时生效。按成帧后的正文比较（两边都过 clamp）、完全相等才丢；判定放在
+  // 并入 frames 的这一步——里程碑行可能排在 steer 行之后，rows 的顺序不保证，
+  // 收集阶段判不到后到的里程碑行。
   for (const f of steers) {
     if (f.content !== undefined && milestoneBodies.has(f.content)) continue;
     frames.push(f);

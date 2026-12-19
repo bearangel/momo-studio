@@ -357,7 +357,9 @@ export function writeStreamStartFailure(input: {
  *   tool_call         → append tool_call_start（callId 由 runtime-entry 在 chunk 内携带）
  *   tool_result       → append tool_call_result（callId 配对同一工具调用）
  *   todo_update       → append todo_update
+ *   steer             → append steer（只落带 respond / receipt）
  *   segment_boundary  → INSERT 分段 messages 行（segment_of/segment_index）+ append final
+ *   message_roll      → 旧行终态化 + INSERT #roll 行
  *   end               → UPDATE messages status + flush + append final
  *
  * DB 未就绪（测试环境 / messages / message_events 表未迁移，SQLite 报
