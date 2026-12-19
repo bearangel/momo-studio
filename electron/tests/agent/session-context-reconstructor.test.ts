@@ -527,7 +527,7 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies).not.toContain('继续');
   });
 
-  it('R8-3 族内事件正文是合批拼接（[用户补充 i/n] 原文）→ 按包含匹配：跳过且 [用户中途补充] 恰 1 条', () => {
+  it('R8-3 族内事件正文是合批拼接（[用户补充 i/n] 原文）→ 按段还原匹配：跳过且 [用户中途补充] 恰 1 条', () => {
     const T0 = Date.now();
     ownerRow('查点资料', T0 + 100);
     startStream('s-r8-3', T0 + 200);
@@ -539,7 +539,7 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     ownerRow('先查资料', T0 + 240);
     ownerRow(SECOND, T0 + 245);
     // 合批注入后被读到：一条 steer 事件，正文照抄 router-service.mergedInjectBody
-    // 的形状（单条原文；多条按窗口内顺序合成带序号）——两条原行都是它的子串
+    // 的形状（单条原文；多条按窗口内顺序合成带序号）——两条原行各还原为其中一段
     steerEvent('s-r8-3', `[用户补充 1/2] 先查资料\n\n[用户补充 2/2] ${SECOND}`);
     // 其后有输出 = 已 drain（事件位渲染）
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-3', delta: '收到' });
@@ -550,7 +550,8 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
 
     const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
       .messages.map((m) => m.content);
-    // 两条原行都不再渲染（按「相等」匹配会把原行再渲染一遍）
+    // 两条原行都不再渲染（按「相等」匹配会把原行再渲染一遍；按「包含」匹配会把
+    // 恰是子串的未读短插话一并跳过——见 R8-17）
     expect(bodies.filter((b) => b === '先查资料')).toHaveLength(0);
     expect(bodies.filter((b) => b === SECOND)).toHaveLength(0);
     // 事件渲染的那一条补充消息恰 1 条
@@ -963,6 +964,73 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
       excludeFamilySsi: 'sx',
     });
     expect(ctx.messages).toEqual([{ role: 'user', content: '未读插话' }]);
+  });
+
+  // === R8 匹配收紧（整分支终审修复波，2026-12-19）===
+  //
+  // 证据判定此前用「族内 steer 事件正文包含行正文」：没被读到的短插话（「继续」
+  // 「好的」「停」）只要恰是同族另一条事件正文的子串，就被当成已渲染而跳过——与
+  // 本分支修的生产问题（插话从后续回合的上下文里消失）同一类。实际链路里行正文
+  // 与事件正文只有两种关系：相等（写行与 steer 用同一个字符串），或事件正文是周期
+  // 合批体（router-service.mergedInjectBody：`[用户补充 i/n] 原文` 按 `\n\n` 拼接）。
+  // 收紧为：相等，或行正文还原为合批体的某一段。判定单点 steer-evidence.ts。
+
+  it('R8-17 匹配收紧：短插话是同族另一条 steer 事件正文的子串（非合批体）→ 不算证据，该行仍渲染', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-17', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-17', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-17', T0 + 220);
+    // 被读到的一条插话：owner 行 + 同文 steer 事件
+    const READ = '请继续推进，不用等我确认';
+    ownerRow(READ, T0 + 235);
+    steerEvent('s-r8-17', READ);
+    // 没被读到的短插话（预算耗尽 / 循环检测终止 / 进程崩溃——不产生事件）：
+    // 正文恰是上一条的正文的子串
+    ownerRow('继续', T0 + 240);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-17', delta: '收到' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-17', T0 + 260);
+    endStream('s-r8-17', 'stop');
+    ownerRow('下一句', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    // 「继续」没有被读到、也没有东西替它渲染——必须留在上下文里
+    //（改前：「继续」是 READ 的子串 → 被判已渲染 → 0 次）
+    expect(bodies.filter((b) => b === '继续')).toHaveLength(1);
+    // 被读到的那条照旧：行跳过、事件渲染恰 1 条
+    expect(bodies.filter((b) => b === READ)).toHaveLength(0);
+    expect(bodies.filter((b) => b === `[用户中途补充] ${READ}`)).toHaveLength(1);
+  });
+
+  it('R8-18 合批体含跨空行的多段原文 → 两条原行都按段还原认出、都跳过，事件渲染恰 1 条', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-r8-18', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-18', delta: '正在查询' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-18', T0 + 220);
+    // 周期 8 秒合批窗口内两条插话：第一条原文自带空行（多段），第二条是短句
+    const FIRST = '第一段说明\n\n第二段说明';
+    ownerRow(FIRST, T0 + 240);
+    ownerRow('继续', T0 + 245);
+    // 合批注入被读到：正文是 router-service.mergedInjectBody 的形状——原文里的
+    // `\n\n` 与段间的 `\n\n` 同字符，还原必须按段首 `[用户补充 i/n] ` 切
+    steerEvent('s-r8-18', `[用户补充 1/2] ${FIRST}\n\n[用户补充 2/2] 继续`);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-18', delta: '收到' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-r8-18', T0 + 260);
+    endStream('s-r8-18', 'stop');
+    ownerRow('下一句', T0 + 300);
+
+    const bodies = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true })
+      .messages.map((m) => m.content);
+    expect(bodies.filter((b) => b === FIRST)).toHaveLength(0);
+    expect(bodies.filter((b) => b === '继续')).toHaveLength(0);
+    expect(bodies.filter((b) => b.startsWith('[用户中途补充]'))).toHaveLength(1);
+    expect(bodies).toContain(`[用户中途补充] [用户补充 1/2] ${FIRST}\n\n[用户补充 2/2] 继续`);
   });
 
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {

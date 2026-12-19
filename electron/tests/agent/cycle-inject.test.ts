@@ -65,6 +65,7 @@ import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner'
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { TASK_REPLY_EVENT_TYPE, DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { steerEventRendersRow } from '../../src/main/agent/steer-evidence';
 import { getDispatchToolDefs, getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
@@ -861,6 +862,28 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     // 回应义务（2026-12-16 R1，调用点矩阵第 4 行）：周期进行中的用户输入带 respond
     expect((steer.mock.calls[0] as unknown[])[5]).toEqual({ respond: true });
     expect(exec).not.toHaveBeenCalled(); // 零新回合
+  });
+
+  it('③b 合批体往返锁（R8 匹配收紧）：真实合批路径拼出的正文，证据函数认出每条原文、不认无关短句', async () => {
+    // 生产者真实产出 → 消费者直接消费：合批体由 router-service.mergedInjectBody 经
+    // 真实 8s 合批路径拼出（不经手写），喂给 turn-reconstructor 步骤② 的证据判定
+    //（steerEventRendersRow）——每条原文都被认出（含自带空行的多段原文），只是
+    // 原文子串的无关短句不被认出
+    const { svc, steer } = setupLane(true);
+    const bodies = ['第一段说明\n\n第二段说明', '继续', '请继续推进，不用等我确认'];
+    for (const body of bodies) {
+      await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body });
+    }
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+
+    expect(steer).toHaveBeenCalledTimes(1);
+    const merged = (steer.mock.calls[0] as unknown[])[1] as string;
+    for (const body of bodies) {
+      expect(steerEventRendersRow(merged, body), `应认出原文：${JSON.stringify(body)}`).toBe(true);
+    }
+    for (const stranger of ['继续推进', '说明', '第二段说明']) {
+      expect(steerEventRendersRow(merged, stranger), `不应认出：${JSON.stringify(stranger)}`).toBe(false);
+    }
   });
 
   it('③ 窗口后新消息开新窗（第二次注入独立单发）', async () => {

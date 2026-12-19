@@ -51,6 +51,7 @@ import { mapsToUserRole } from './sender-role';
 // 写侧将来加枚举值时读侧自动跟进（不会静默判假）
 import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta, receiptInjectLabel } from './receipt-meta';
 import { receiptIdentity } from './receipt-delivery';
+import { steerEventRendersRow } from './steer-evidence';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
 /** 孤儿 tool_call（中断时未回 result）的合成 tool result 文案 */
@@ -445,8 +446,10 @@ interface StreamRebuildResult {
    * 族内每条用户 steer 事件的正文字符串（payload.body 为字符串、且不带回执
    * 标记的都算；drained 与未 drain 都算——会话重建模式下两者都会渲染成
    * [用户中途补充] user 消息）。步骤② 窗内 owner 行去重的证据输入（设计
-   * 2026-12-16 用户插话回应义务 R8）：行只有在时间窗包含它的族里确有事件
-   * 正文包含它时才跳过。回执注入事件不计（它渲染成回执标签，替不了用户行）。
+   * 2026-12-16 用户插话回应义务 R8）：行只有在时间窗包含它的族里确有 steer 事件
+   * 渲染过它时才跳过——正文相等，或事件正文是周期合批体且行正文还原为其中
+   * 一段（判定单点 steer-evidence.ts；子串不算证据）。回执注入事件不计（它渲染成
+   * 回执标签，替不了用户行）。
    */
   steerBodies: string[];
 }
@@ -729,11 +732,13 @@ type SessionUnit =
  * 工具结果事件进入上下文）跳过。
  *
  * steer 行去重（证据式，设计 2026-12-16 用户插话回应义务 R8）：owner 行落在某族
- * 时间窗 [族首行 created_at, 族末事件 created_at] 内、**且该族的 steer 事件正文
- * 包含它的正文** = 已由事件渲染 [用户中途补充]（已 drain 与未 drain 的事件都算；
- * 回执注入事件不计——它渲染成回执标签，替不了用户行），walk 层跳过防双渲染；
- * 窗内没有这样的证据（没被读到的插话——没有事件）或落在全部族窗之外 → 只剩
- * owner 行，照常渲染。system 等非 owner 行维持「窗内即跳过 + 交接行豁免」。
+ * 时间窗 [族首行 created_at, 族末事件 created_at] 内、**且该族的 steer 事件渲染
+ * 过它**（正文相等，或事件正文是周期合批体、行正文还原为其中一段；已 drain 与未
+ * drain 的事件都算；回执注入事件不计——它渲染成回执标签，替不了用户行）= 已由
+ * 事件渲染 [用户中途补充]，walk 层跳过防双渲染；
+ * 窗内没有这样的证据（没被读到的插话——没有事件，或只是别的事件正文的子串）或
+ * 落在全部族窗之外 → 只剩 owner 行，照常渲染。system 等非 owner 行维持「窗内即
+ * 跳过 + 交接行豁免」。
  *
  * 窗内、无事件而被保留的 owner 行（下称「救回」）排在族之后、created_at 却落在
  * 族窗内，带来一处收口：步骤⑤ 平行时间戳对 owner 单位单调钳制
@@ -844,9 +849,12 @@ export function rebuildSessionContext(
         // 后又没有任何东西替它渲染，从之后每个回合的模型上下文里消失；没被读到
         // 的插话（预算耗尽 / 循环检测终止 / 进程崩溃——不产生事件）至今仍是只有
         // 行、没有事件。改为：只有在某个「时间窗包含它」的族里确有 steer 事件
-        // 正文包含它的正文时才跳过。
-        // - 匹配用「包含」不用「相等」：周期合批注入的事件正文是
-        //   `[用户补充 i/n] 原文` 按 `\n\n` 拼接，原文仍是它的子串；
+        // 渲染过它时才跳过。
+        // - 匹配不按「包含」（2026-12-19 整分支终审修复波收紧，判定单点
+        //   steer-evidence.ts）：正文相等，或事件正文是周期合批体
+        //   （`[用户补充 i/n] 原文` 按 `\n\n` 拼接）且行正文还原为其中一段——
+        //   一句很短的未读插话（「继续」）恰是同族另一条事件正文的子串时不算
+        //   证据，否则与本分支修的生产问题同一类（行被跳过、没有东西替它渲染）；
         // - 空正文（只带引用、无文字的消息）按相等判定——空串是任何字符串的子串；
         // - 只认窗内的族：别的族的同文事件不替它渲染；
         // - 回执注入事件不是证据：它渲染成回执标签，替不了用户行。
@@ -861,7 +869,7 @@ export function rebuildSessionContext(
           if (hosts.length === 0) return true;
           const body = u.row.body;
           const evidenced = hosts.some((f) =>
-            f.steerBodies.some((s) => (body === '' ? s === '' : s.includes(body))),
+            f.steerBodies.some((s) => steerEventRendersRow(s, body)),
           );
           return !evidenced;
         }
