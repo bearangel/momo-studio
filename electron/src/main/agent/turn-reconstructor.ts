@@ -527,9 +527,7 @@ function rebuildStreamMessages(
         // R8 证据：drained 与未 drain 的用户 steer 事件都计入——会话重建模式下
         // 两者都会渲染成 [用户中途补充] user 消息（其后有输出按位渲染；流末
         // 未 drain 也渲染），窗内的 owner 行无需再出现。回执注入事件不计：
-        // 它渲染成 [子 agent 已返回] 等回执标签，替不了用户行；其正文内嵌子
-        // agent 的输出全文，一句很短的插话（如「继续」）恰是它的子串时会被
-        // 误判成已渲染而被跳过
+        // 它渲染成 [子 agent 已返回] 等回执标签，替不了用户行
         if (receipt === null) steerBodies.push(body);
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
@@ -913,11 +911,11 @@ export function rebuildSessionContext(
         const excludedIdx = units.findIndex(
           (u) => u.kind === 'family' && u.baseSsi === excludedSsi,
         );
-        // 晚锚加固（整分支终审修复波）：族基行可能被 200 行拉取窗口滤掉（族内更晚
-        // 的 #roll 行仍在窗口里），被排除的族单位因此锚在比基行晚的行上——从它
-        // 往前找到的第一条 owner 行可能是基行**之后**的未读插话。findTurnUserRow
-        // 选输入行只认 created_at <= 族基行时刻（与这里是同一个 baseRow），晚于
-        // 基行的 owner 行不可能是它选中的那条：跳过、继续往前找
+        // 晚锚加固（整分支终审修复波）：族基行可能已被行窗口或压缩游标滤掉（族内
+        // 更晚的 #roll 行仍在拉取范围里），被排除的族单位因此锚在比基行晚的行上
+        // ——从它往前找到的第一条 owner 行可能是基行**之后**的未读插话。
+        // findTurnUserRow 选输入行只认 created_at <= 族基行时刻（与这里是同一个
+        // baseRow），晚于基行的 owner 行不可能是它选中的那条：跳过、继续往前找。
         const baseRow = getMessageByStreamSessionId(excludedSsi);
         for (let i = excludedIdx - 1; i >= 0; i--) {
           const unit = units[i]!;
