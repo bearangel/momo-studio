@@ -321,4 +321,56 @@ describe('runChatLoop 收尾校验轮（F1 mandate 死锁）', () => {
       r4.findIndex((m) => m.role === 'assistant' && m.content.includes('还在进行')),
     );
   });
+
+  it('回合末插话 + 滞留待办：先回应、再带工具对账——校验条在前、插话殿后，回应轮不带工具、其后恢复', async () => {
+    __setTodosForTest(SSI, [
+      { id: 't1', subject: '委派 PixelMuse', status: 'in_progress', source: 'user' },
+    ]);
+    const chatStream = scriptProvider([
+      // 第 1 次：终文落定之后插话才到（done 之后 emit——「回合正写最后一段时到达的
+      // 插话」）。此时还没 drain、不欠回应 → F1 校验条先注入并 continue；插话在
+      // 下一轮顶部才被 drain 读到、置回应义务
+      async function* (): AsyncGenerator<StreamDelta> {
+        yield { type: 'text', content: '第一段进展' };
+        yield { type: 'done', finishReason: 'stop' };
+        emitChildIpcMessage({ type: 'steer', streamSessionId: SSI, body: '进度如何？', respond: true });
+      },
+      finalText('还在进行，委派 PixelMuse 之后会核对。'), // 第 2 次：回应轮
+      finalText('已核对，继续。'), // 第 3 次：恢复工具之后的校验轮
+    ]);
+    vi.mocked(createLLMProvider).mockReturnValue({ chat: vi.fn(), chatStream } as never);
+
+    await runChatLoop(ROOM, '测试请求', makeConfig(), makeContext(), undefined, undefined, undefined, SSI);
+
+    expect(chatStream).toHaveBeenCalledTimes(3);
+    // 工具形态逐轮：普通轮带工具 → 回应轮不带 → 其后恢复
+    expect(capturedTools.map((t) => t === undefined)).toEqual([false, true, false]);
+    expect(Array.isArray(capturedTools[0])).toBe(true);
+    // 第 2 次请求 = 回应轮：校验条（第 1 次返回后注入）排在插话之前、插话是末条
+    //——模型这一轮面对的是插话（回应轮的正文不被当作终文或对账材料）
+    const second = capturedCalls[1]!;
+    const reconcileAt = second.findIndex(
+      (m) => m.role === 'user' && m.content.startsWith('[系统] 待办收尾校验'),
+    );
+    const steerAt = second.findIndex(
+      (m) => m.role === 'user' && m.content === '[用户中途补充] 进度如何？',
+    );
+    expect(reconcileAt).toBeGreaterThan(-1);
+    expect(steerAt).toBeGreaterThan(reconcileAt);
+    expect(second[second.length - 1]).toMatchObject({
+      role: 'user',
+      content: '[用户中途补充] 进度如何？',
+    });
+    // 第 3 次请求带工具，回应已压回上下文、排在插话之后——对账发生在回应之后
+    expect(Array.isArray(capturedTools[2])).toBe(true);
+    const third = capturedCalls[2]!;
+    const responseAt = third.findIndex(
+      (m) => m.role === 'assistant' && m.content.includes('还在进行'),
+    );
+    const steerAt3 = third.findIndex(
+      (m) => m.role === 'user' && m.content === '[用户中途补充] 进度如何？',
+    );
+    expect(responseAt).toBeGreaterThan(-1);
+    expect(responseAt).toBeGreaterThan(steerAt3);
+  });
 });

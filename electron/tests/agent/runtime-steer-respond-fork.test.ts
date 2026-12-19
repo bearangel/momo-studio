@@ -351,6 +351,9 @@ describe.skipIf(!hasDist)('插话回应轮与 steer 事件落库（真实 fork d
     const ends = chunks.filter((c): c is Extract<StreamChunk, { type: 'end' }> => c.type === 'end');
     expect(ends, `回合未收尾（45s 内没有 end chunk）。chunks: ${chunkTrail}\n${requestLog}`).toHaveLength(1);
     expect(ends[0]!.finishReason).toBe('stop');
+    // 「且在最后」：end 之后主进程没有再收到任何 chunk（待收尾的 todo_update /
+    // message_roll 等若排在 end 之后，界面上终态之后还会冒出内容）
+    expect(chunks.at(-1)?.type, `end 不在 chunk 序列末尾。chunks: ${chunkTrail}`).toBe('end');
 
     // ── ① 请求形状（HTTP 边界）────────────────────────────────────────────
     // 断言不依赖回应轮的位置。插话在 R1 在途时下发；子进程读到它与读完 R1 应答

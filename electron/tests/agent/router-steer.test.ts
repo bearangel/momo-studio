@@ -47,21 +47,33 @@ describe('routeUserChat steer 分流', () => {
     expect(runner.executeTask).not.toHaveBeenCalled();
   });
 
-  it('叫起回合（turnKind: wake）撞上在跑回合 → steer 仍是三参、无 respond', async () => {
+  it('叫起回合（turnKind: wake）撞上在跑回合 → steer 仍是三参、无 respond，且不记「用户消息已注入当前回合」', async () => {
     const runner = mkRunner();
     runners.set('asg-1', runner as unknown as AgentRunner);
     registerLane('room-1', { taskId: 'T-1', streamSessionId: 's-a', assignmentId: 'asg-1' });
 
-    // 入参形状与 wakeLeader 撞车时交给共享占道循环的一致（收尾提醒 / 超时收尾
-    // 的叫起——不是用户插话，设计 2026-12-16 调用点矩阵第 2 行「叫起回合否」）
-    await mkService().routeUserChat({
-      sessionId: 'room-1', assignmentId: 'asg-1', body: '【收尾提醒】请汇总', turnKind: 'wake',
-    });
+    // R6 反向锁：注入成功的 info 文案说的是用户消息——叫起回合不是用户插话，
+    // 注入成功也不记（上方正向用例锁普通插话必记；此处锁叫起必不记）
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      // 入参形状与 wakeLeader 撞车时交给共享占道循环的一致（收尾提醒 / 超时收尾
+      // 的叫起——不是用户插话，设计 2026-12-16 调用点矩阵第 2 行「叫起回合否」）
+      await mkService().routeUserChat({
+        sessionId: 'room-1', assignmentId: 'asg-1', body: '【收尾提醒】请汇总', turnKind: 'wake',
+      });
 
-    expect(runner.steer).toHaveBeenCalledTimes(1);
-    expect(runner.steer).toHaveBeenCalledWith('s-a', '【收尾提醒】请汇总', undefined);
-    expect((runner.steer.mock.calls[0] as unknown[]).length).toBe(3);
-    expect(runner.executeTask).not.toHaveBeenCalled();
+      expect(runner.steer).toHaveBeenCalledTimes(1);
+      expect(runner.steer).toHaveBeenCalledWith('s-a', '【收尾提醒】请汇总', undefined);
+      expect((runner.steer.mock.calls[0] as unknown[]).length).toBe(3);
+      expect(runner.executeTask).not.toHaveBeenCalled();
+      expect(
+        infoSpy.mock.calls.some(
+          (c) => typeof c[0] === 'string' && c[0].startsWith('用户消息已注入当前回合'),
+        ),
+      ).toBe(false);
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 
   it('注入成功记一条 info：用户消息已注入当前回合（带 sessionId / streamSessionId）', async () => {

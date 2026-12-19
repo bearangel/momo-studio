@@ -639,7 +639,8 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
   // 注意「窗内、无事件」分不出没被读到的插话和当前轮输入：事件的 created_at 是
   // 批量落盘时刻，回合进行中插入的用户行时刻必然早于其后的落盘——当前轮输入行
   // 也会落在上一族的窗内。所以 ③ 步不能靠位置或标记区分，只分两种形态：普通
-  // 形态照基线剔时序最后的 owner 单位；续跑形态剔紧邻被排除族之前的那个单位。
+  // 形态照基线剔时序最后的 owner 单位；续跑形态剔的是紧邻被排除族的 owner 行（原
+  // 指令，只认 sender='owner'）；救回行排在族之后，不受影响。
 
   /** 救回行夹具：族 [T0+200, T0+280] 输出一段，窗内插话行（T0+240）没有 steer 事件 */
   function rescuedRowFixture(ssi: string, T0: number, finish: 'stop' | 'interrupted'): void {
@@ -658,7 +659,8 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     const T0 = Date.now();
     rescuedRowFixture('s-r8-6', T0, 'interrupted');
 
-    // resume 路径形态：原指令由 resumeTurn 首条 user 携带，convCtx 再渲染即双拼
+    // resume 路径形态：原指令由 resumeTurn 首条 user 携带（只认 sender='owner'），
+    // convCtx 再渲染即双拼
     const bodies = rebuildSessionContext(SESSION_ID, {
       excludeTrailingOwnerRow: true,
       excludeFamilySsi: 's-r8-6',

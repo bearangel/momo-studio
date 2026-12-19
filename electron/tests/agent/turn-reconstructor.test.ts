@@ -5,9 +5,11 @@
 // fixture 保真度（momo-test-rules / v2.5 C1 教训）：
 //   - 真实 db（global-defaults 模式：tmp 目录 + AP_USER_DATA_DIR + runMigrations）
 //   - 事件行尽量经真实生产落库链写入：__routeChunkToBufferForTest（stream-relay 的
-//     chunk → MessageEventBuffer → message_events 路径），锁 chunk→event 落库形态
-//   - 生产链尚无法产出的事件（steer 是 T2 才接线 / 未知 kind / 非法 JSON）用
-//     手插行，列形状照抄 events-repo.insertEvent 的 SQL（id uuid / seq / event_type /
+//     chunk → MessageEventBuffer → message_events 路径），锁 chunk→event 落库形态；
+//     steer 事件经真实落库链的场景 10–15（含 15b）、17 一律带 respond（设计 2026-12-16 R5 起
+//     stream-relay 只落带 respond / receipt 的两类）——不带标记的历史行与带 receipt
+//     的旧形态仍由手插行锁（场景 6 / 7 / 7b / 16），未知 kind / 非法 JSON 也用手插行
+//     （列形状照抄 events-repo.insertEvent 的 SQL：id uuid / seq / event_type /
 //     payload_json / created_at）
 //   - 回合起始 user 消息行照抄 session-service.sendUserMessage 的 insertMessage
 //     字段（sender='owner' / eventType='m.room.message' / body=正文）
@@ -520,7 +522,7 @@ describe('turn-reconstructor：九场景矩阵', async () => {
   });
 
   it('12. 真实落库链：steer 事件行的 event_type 与 payload 字段形态', async () => {
-    // 钉死 chunk → 事件落库形态（spec §2 + v2.5 C1 教训）：event_type='steer' / payload={body}。
+    // 钉死 chunk → 事件落库形态（spec §2 + v2.5 C1 教训）：event_type='steer' / payload={body, respond?}。
     // 防路由把 payload 序列化错 / 字段名错位（落库后 shape 不匹配，rebuildTurn 全部退化为非 string body 跳过）。
     insertOwnerMessage(SESSION_ID, '形态校验');
     startStream('ss-t2-shape');

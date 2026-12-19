@@ -82,6 +82,10 @@ const MOCK_SUMMARY = '结构化摘要MOCK-目标与工作状态';
 /** 回应轮之后的续作提示（规格 R2 实施期修订，逐字）——(h) 的锚点跳过对象 */
 const STEER_RESPONDED_NOTICE =
   '[系统] 上述回应已发给用户，请继续完成原任务；用户插话里如有新要求，一并处理。';
+/** 回应轮指令（system 追加段）的段首标记——(i) 断言重发的那次仍带指令 */
+const RESPOND_HINT_MARK = '【用户插话】';
+/** provider 溢出错误样例（OpenAI / Anthropic 上下文超限的典型措辞，同 overflow-recovery.test.ts） */
+const OVERFLOW_MSG = 'Request too large: maximum context length exceeded';
 
 type Captured = { messages: LLMMessage[]; tools: LLMToolDef[] | undefined };
 const captured: Captured[] = [];
@@ -89,6 +93,8 @@ const captured: Captured[] = [];
 type Scripted = {
   text?: string;
   toolCall?: { name: string; arguments: Record<string, unknown> };
+  /** 本轮 chatStream 直接 throw（溢出剧本——provider 上下文超限的典型措辞） */
+  throwError?: string;
   /** done 产出后（工具循环处理前）emit steer——下一轮 loop 顶部 drain 消费 */
   emitSteer?: string;
   /** emit 的 steer 带回应义务标记（设计 2026-12-16 R1：用户插话）——缺省不带键 */
@@ -105,6 +111,9 @@ function installScriptedProvider(): void {
     ): AsyncGenerator<StreamDelta> {
       captured.push({ messages: [...messages], tools });
       const step = script.shift() ?? { text: '(完)' };
+      if (step.throwError !== undefined) {
+        throw new Error(step.throwError);
+      }
       if (step.toolCall) {
         yield {
           type: 'tool_use',
@@ -498,5 +507,48 @@ describe('auto 阈值自动压缩（spec §6.2）', () => {
     const conversation = requestCompactionMock.mock.calls[0] as unknown as [string, string, number];
     expect(conversation[1]).not.toContain('进度如何？');
     expect(conversation[1]).not.toContain(BIG);
+  });
+
+  it('(i) 回应轮内溢出恢复：压缩后重发的那次仍不带工具、system 仍带回应指令，回应之后才恢复工具', async () => {
+    // 回应轮的请求在 provider 处溢出 → 溢出恢复（spec §7：压缩一次 + 重放本轮授权
+    // + continue 重试本轮）。回应义务是回合级标记，恢复路径不得把它冲掉——重发的
+    // 那一次仍是回应轮（不带工具、system 带回应指令），否则插话被读到却得不到回应。
+    // 夹具沿 overflow-recovery (a2)：big_tool 衔接 + done 后插话；大历史使估算
+    // 超过 MIN_TRIGGER（溢出恢复的前置），contextWindow=0 不触发 auto 压缩
+    seedBigHistory();
+    script = [
+      { toolCall: { name: 'big_tool', arguments: {} }, emitSteer: '进度如何？', emitSteerRespond: true },
+      { throwError: OVERFLOW_MSG }, // 第 2 次：回应轮的请求溢出
+      { text: '还在跑，稍后核对。' }, // 第 3 次：重发的回应轮
+      { text: '已继续处理。' }, // 第 4 次：恢复工具后的终文
+    ];
+    const out = await runChatLoop(
+      ROOM, '请继续处理任务', mkConfig(), mkCtx({ toolModules: [bigToolModule] }),
+      undefined, undefined, undefined, SID,
+    );
+    // 溢出恢复只发生一次：压缩 IPC 恰一次（第 1 轮的 big_tool 不触发压缩）
+    expect(requestCompactionMock).toHaveBeenCalledTimes(1);
+    expect(captured.length).toBe(4);
+    // 前提自检：第 1 次是带工具的普通轮、system 无回应指令
+    expect(Array.isArray(captured[0]!.tools)).toBe(true);
+    expect(captured[0]!.messages[0]!.content).not.toContain(RESPOND_HINT_MARK);
+    // 第 2 次 = 回应轮（不带工具），在 provider 处溢出
+    expect(captured[1]!.tools).toBeUndefined();
+    // 第 3 次 = 压缩后重发的那次：上下文已压缩（摘要条在场），仍是回应轮——不带工具、
+    // system 带回应指令（恢复路径的 wrapUpMode = false 不影响它；被冲掉则带工具 → 红）
+    const resent = captured[2]!;
+    expect(JSON.stringify(resent.messages)).toContain('[历史压缩摘要]');
+    expect(resent.tools).toBeUndefined();
+    expect(resent.messages[0]!.content).toContain(RESPOND_HINT_MARK);
+    // 重放的本轮授权压回上下文：末条仍是插话（与 overflow-recovery (a2) 的重放形态一致）
+    expect(resent.messages[resent.messages.length - 1]).toEqual({
+      role: 'user',
+      content: '[用户中途补充] 进度如何？',
+    });
+    // 第 4 次：回应压回之后恢复工具，回合照常走完
+    expect(Array.isArray(captured[3]!.tools)).toBe(true);
+    expect(captured[3]!.messages[0]!.content).not.toContain(RESPOND_HINT_MARK);
+    expect(JSON.stringify(captured[3]!.messages)).toContain('还在跑，稍后核对。');
+    expect(out).toContain('已继续处理');
   });
 });

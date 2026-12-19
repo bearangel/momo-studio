@@ -163,6 +163,10 @@ const LEADER_AGENT_USER_ID = 'agent-inst-pm';
 /** PM provider 的 chatStream 各轮调用（messages 断言源） */
 const pmChatCalls: Array<Array<{ role: string; toolCallId?: string; content: string }>> = [];
 
+/** 与 pmChatCalls 平行：PM provider 的 chatStream 各轮调用的第二参（tools 实参）——
+ *  回合级的工具形态断言源（回应轮不带工具 / 其后恢复），与 pmChatCalls 同拍入列 */
+const pmTools: unknown[] = [];
+
 /** 挂起闸门：命中的子回合停在 gate 上（场景②③的慢链），测试显式放行 */
 let gateMatch: ((firstUserContent: string) => boolean) | null = null;
 let gatePromise: Promise<void> = Promise.resolve();
@@ -466,13 +470,14 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
 function installLlm(pmRounds: RoundScript[]): void {
   vi.mocked(createLLMProvider).mockReset();
   pmChatCalls.length = 0;
+  pmTools.length = 0;
   let pmRound = 0;
   vi.mocked(createLLMProvider).mockImplementation(((model: { model?: string }) => {
     const isPm = model?.model === 'pm-model';
     if (isPm) {
       return {
         chat: vi.fn(),
-        chatStream: vi.fn(async function* (msgs: unknown): AsyncGenerator<StreamDelta> {
+        chatStream: vi.fn(async function* (msgs: unknown, tools: unknown): AsyncGenerator<StreamDelta> {
           // 快照：runChatLoop 跨轮复用并增长同一 messages 数组——按引用存会看到
           // 后续轮追加的 tool 行，断言口径失真
           pmChatCalls.push(
@@ -480,6 +485,7 @@ function installLlm(pmRounds: RoundScript[]): void {
               ...m,
             })),
           );
+          pmTools.push(tools);
           const entry = pmRounds[pmRound];
           const deltas =
             entry === undefined
@@ -937,6 +943,11 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       done: Array<{ taskId: string; status: string; body?: string }>;
       notes: string[];
     };
+    // 标题兑现（整分支终审修复波）：回应轮那一次请求不带工具（tools 实参为
+    // undefined），其后那次恢复（是数组）——此前只有 messages 断言，「回应轮
+    //（不带工具）」没有被钉住
+    expect(pmTools[2]).toBeUndefined();
+    expect(Array.isArray(pmTools[3])).toBe(true);
     const injectedEntry = waitResult.done.find((d) => d.status === 'injected');
     expect(injectedEntry).toBeDefined();
     const injected = JSON.parse(injectedEntry!.body ?? '{}') as {
