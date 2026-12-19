@@ -5,7 +5,8 @@
 // index.ts boot 链的浏览器段收口：runMigrations 后、窗口创建前调用
 // assembleBrowserSubsystem（manager 构造 + initBrowserTools + 初始激活可先行），
 // 窗口创建后 attachToWindow（推送面定标 + 16 通道注册），before-quit 经
-// bindLifecycle 注册 disposeAll。
+// bindLifecycle 注册 disposeAll；工作空间删除经 deleteWorkspace 收口（index.ts 把它注入
+// workspace:delete 的编排——浏览器回调与其余停止入口同属「先停」一段）。
 //
 // 本模块零 electron import——Electron 边界（视图工厂 / ipcMain / webContents /
 // protocol / app）全部注入，单测直驱（boot-wiring.test.ts）。组装序契约（T7）：
@@ -55,6 +56,13 @@ export interface BrowserBootHandle {
   switchWorkspace(wsId: string, workspaceDir: string): void;
   /** 注册 before-quit → disposeAll（app 生命周期对象注入） */
   bindLifecycle(appLike: { on(event: string, listener: () => void): unknown }): void;
+  /**
+   * workspace 删除收口（设计 2026-12-19-workspace-delete-teardown §5.2 ①-4）：委托
+   * manager.onWorkspaceDeleted——被删的是活跃空间则放行驻留等待中的 agent 工具调用并销毁
+   * 视图；丢弃它的标签页 stash；尽力清它的分区浏览数据（persist:browser-<wsId>）。
+   * 同步返回、不等待分区数据清理；清理失败只 warn 不抛（不阻塞删除——调用方不必 try/catch）。
+   */
+  deleteWorkspace(wsId: string): void;
   /** app before-quit：销毁活跃视图（partition 数据自动落盘） */
   disposeAll(): void;
 }
@@ -136,6 +144,16 @@ export function assembleBrowserSubsystem(deps: BrowserBootDeps): BrowserBootHand
     },
     bindLifecycle(appLike) {
       appLike.on('before-quit', () => manager.disposeAll());
+    },
+    deleteWorkspace(wsId) {
+      // 内存态（视图 / stash / 活跃态）同步清完；只有分区数据清理是异步且可能失败的——
+      // 失败留痕即可，不向删除编排抛（设计 §5.2：失败 warn、继续）
+      void manager.onWorkspaceDeleted(wsId).catch((err: unknown) => {
+        logger.warn('浏览器分区数据清理失败（不阻塞删除）', {
+          wsId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     },
     disposeAll() {
       manager.disposeAll();

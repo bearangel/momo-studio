@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { ABOUT_BLANK, BrowserManager } from '../../src/main/browser/manager';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { ABOUT_BLANK, BrowserManager, DEFAULT_AGENT_WAIT_MS } from '../../src/main/browser/manager';
 import type { ManagedView, ManagedWebContents, ViewFactory } from '../../src/main/browser/manager';
 import { BrowserPolicy } from '../../src/main/browser/policy';
 import {
@@ -652,6 +652,161 @@ describe('workspace 切换', () => {
     const st = manager.getState('ws1');
     expect(st.tabs.map((t) => t.url)).toEqual(['http://localhost:5173/', 'http://localhost:8080/']);
     expect(st.current).toBe(1);
+  });
+});
+
+// =================================================================================
+// workspace 删除收尾（设计 2026-12-19-workspace-delete-teardown §5.2 ①-4）
+// 切走（onWorkspaceDeactivated）是「留着等切回」；删除是「不再保留任何东西」——视图、stash、
+// 分区数据一并清，被删的是活跃空间时先放行驻留等待中的 agent 工具调用。
+// =================================================================================
+
+describe('onWorkspaceDeleted（工作空间删除收尾）', () => {
+  // 第一条用例要把 agent 工具调用 park 进驻留等待（fake clock 仿真，与 manager-agent-wait.test.ts
+  // 同款）；其余用例不依赖计时器。describe 级统一开关，卸载时还原。
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('onWorkspaceDeleted：被删的是活跃空间 → 放行等待中的 agent、视图销毁、活跃态清空、不推送', async () => {
+    const { manager, factory, pushState, pushNotice } = mkManager();
+    manager.onWorkspaceActivated('ws1', '/ws/ws1');
+    await manager.navigate('ws1', 'http://localhost:5173/'); // v0
+    await manager.tabsAction('ws1', 'open', undefined, 'http://localhost:3000/', 'user'); // v1
+    const v0 = factory.views[0]!;
+    const v1 = factory.views[1]!;
+    manager.userTakeover('ws1');
+    const parked = manager.navigate('ws1', 'http://localhost:8080/'); // user 态 → park 驻留
+    void parked.catch(() => {}); // 预挂兜底 handler——rejection 先于断言 attach 时防 unhandled rejection 噪音
+    await vi.advanceTimersByTimeAsync(0);
+    // 前置：确实 park 中（否则后面的「放行」断言空转）
+    expect(pushNotice).toHaveBeenCalledWith('agent-waiting-release', expect.any(String), 'ws1', DEFAULT_AGENT_WAIT_MS);
+    let settled = false;
+    void parked.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+
+    pushState.mockClear();
+    await manager.onWorkspaceDeleted('ws1');
+    await vi.advanceTimersByTimeAsync(0); // 让放行后的 gate 复查跑完
+
+    // 放行：park 的 Promise 已 settle——不悬挂
+    expect(settled).toBe(true);
+    // 不 re-park：没有第二条等待通知（活跃态若晚一步才清空，被放行的调用会重新 park 成无人 settle 的死等）
+    expect(pushNotice.mock.calls.filter((c) => c[0] === 'agent-waiting-release')).toHaveLength(1);
+    // 放行后的收尾按失活语义：NoViewError（与 onWorkspaceDeactivated / disposeAll 同口径），不是超时拒绝
+    await expect(parked).rejects.toBeInstanceOf(BrowserNoViewError);
+    // 视图销毁
+    expect(factory.destroy).toHaveBeenCalledTimes(2);
+    expect(factory.destroyed.has(v0.view)).toBe(true);
+    expect(factory.destroyed.has(v1.view)).toBe(true);
+    // 活跃态清空
+    expect(manager.getState('ws1')).toMatchObject({ workspaceId: 'ws1', tabs: [], current: 0, url: '', title: '' });
+    // 不推送（等下一个空间激活时推）
+    expect(pushState).not.toHaveBeenCalled();
+    // 分区数据清理
+    expect(factory.clearData).toHaveBeenCalledTimes(1);
+    expect(factory.clearData).toHaveBeenCalledWith('ws1');
+    // 删后不能再为该空间建视图：agent 源与用户源都落在失活判定上
+    await expect(manager.navigate('ws1', 'http://localhost:8080/')).rejects.toThrow(BrowserNoViewError);
+    await expect(manager.userNavigate('ws1', 'http://localhost:8080/')).rejects.toThrow(BrowserNoViewError);
+    expect(factory.create).toHaveBeenCalledTimes(2);
+    expect(pushState).not.toHaveBeenCalled();
+  });
+
+  it('onWorkspaceDeleted：非活跃空间 → 只丢 stash 并清分区数据，活跃空间不受影响', async () => {
+    const { manager, factory, pushState } = mkManager();
+    manager.onWorkspaceActivated('ws1', '/ws/ws1');
+    await manager.navigate('ws1', 'http://localhost:5173/');
+    await manager.tabsAction('ws1', 'open', undefined, 'http://localhost:3000/', 'user');
+    manager.onWorkspaceActivated('ws2', '/ws/ws2'); // 切走 → ws1 的 2 个 tab 进 stash、视图已销毁
+    await manager.navigate('ws2', 'http://localhost:4000/'); // 活跃空间自己的 tab
+    const vActive = factory.views[2]!;
+    const destroyCount = factory.destroy.mock.calls.length; // = 2（ws1 切走时销毁）
+    pushState.mockClear();
+
+    await manager.onWorkspaceDeleted('ws1');
+
+    // 只清被删空间的分区数据
+    expect(factory.clearData).toHaveBeenCalledTimes(1);
+    expect(factory.clearData).toHaveBeenCalledWith('ws1');
+    // 活跃空间不受影响：视图没销毁、状态照旧、不推送
+    expect(factory.destroy).toHaveBeenCalledTimes(destroyCount);
+    expect(factory.destroyed.has(vActive.view)).toBe(false);
+    expect(manager.getState('ws2')).toMatchObject({
+      workspaceId: 'ws2',
+      tabs: [{ url: 'http://localhost:4000/', owner: 'user' }],
+    });
+    expect(pushState).not.toHaveBeenCalled();
+    // 活跃空间的工具调用照常落在它自己的视图上
+    await manager.navigate('ws2', 'http://localhost:5000/');
+    expect(manager.getState('ws2').tabs.map((t) => t.url)).toEqual(['http://localhost:5000/']);
+    expect(factory.clearData).toHaveBeenCalledTimes(1);
+
+    // 同 id 空间日后重建（极端情况）：再激活 ws1 不恢复旧标签
+    manager.onWorkspaceActivated('ws1', '/ws/ws1');
+    expect(manager.getState('ws1')).toMatchObject({ workspaceId: 'ws1', tabs: [] });
+    expect(factory.create).toHaveBeenCalledTimes(3); // 没有为 ws1 重建视图
+  });
+
+  it('onWorkspaceDeleted：既不活跃也没有 stash 的空间 → 照常返回，分区数据清一次，不销毁视图、不推送', async () => {
+    const { manager, factory, pushState } = mkManager();
+    manager.onWorkspaceActivated('ws2', '/ws/ws2');
+    await manager.navigate('ws2', 'http://localhost:4000/'); // 活跃空间有视图——「不受影响」才有牙
+    const vActive = factory.views[0]!;
+    pushState.mockClear();
+
+    await expect(manager.onWorkspaceDeleted('ws-empty')).resolves.toBeUndefined();
+
+    expect(factory.clearData).toHaveBeenCalledTimes(1);
+    expect(factory.clearData).toHaveBeenCalledWith('ws-empty');
+    expect(factory.destroy).not.toHaveBeenCalled();
+    expect(factory.destroyed.has(vActive.view)).toBe(false);
+    expect(manager.getState('ws2').tabs.map((t) => t.url)).toEqual(['http://localhost:4000/']);
+    expect(pushState).not.toHaveBeenCalled();
+
+    // 没有任何活跃空间时（删掉活跃空间之后、下一个空间激活之前）同样照常
+    manager.disposeAll(); // 销毁 ws2 的视图——之后的删除收尾不得再销毁任何东西
+    const destroyAfterDispose = factory.destroy.mock.calls.length;
+    expect(destroyAfterDispose).toBe(1);
+    await expect(manager.onWorkspaceDeleted('ws-empty-2')).resolves.toBeUndefined();
+    expect(factory.clearData).toHaveBeenCalledTimes(2);
+    expect(factory.clearData).toHaveBeenLastCalledWith('ws-empty-2');
+    expect(factory.destroy).toHaveBeenCalledTimes(destroyAfterDispose);
+  });
+
+  it('onWorkspaceDeleted 后被删空间的目录不再是浏览器入口：目录内文件的 file:// 也不能导航、不建视图', async () => {
+    // policy 的 file:// 边界根不随删除重置（与 onWorkspaceDeactivated 同口径，等下一个空间激活时
+    // 重定标）。锁住它无害：唯一「先过策略门、再判活跃」的入口是 userNavigate——策略门放行后
+    // 照样落在失活判定（NoViewError）上，视图建不起来。
+    const { manager, factory } = mkManager();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-wsdel-root-'));
+    try {
+      const file = path.join(root, 'a.html');
+      fs.writeFileSync(file, 'a');
+      manager.onWorkspaceActivated('ws1', root);
+      await expect(manager.navigate('ws1', pathToFileURL(file).href)).resolves.toBeTruthy(); // 前置：空间在时放行
+
+      await manager.onWorkspaceDeleted('ws1');
+
+      expect(fs.existsSync(file)).toBe(true); // 只清浏览器侧状态，磁盘目录保留
+      await expect(manager.userNavigate('ws1', pathToFileURL(file).href)).rejects.toThrow(BrowserNoViewError);
+      await expect(manager.navigate('ws1', pathToFileURL(file).href)).rejects.toThrow(BrowserNoViewError);
+      expect(factory.create).toHaveBeenCalledTimes(1); // 只剩前置那一次
+      expect(manager.getState('ws1').tabs).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

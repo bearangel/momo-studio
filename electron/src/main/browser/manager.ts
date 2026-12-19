@@ -11,6 +11,8 @@
 //     各方光标独立（ownerCurrent）
 //   - takeover 状态机：agent ↔ user（§3.2 三入口收敛 userTakeover）
 //   - workspace 切换：stash {urls,current,owners} → 销毁视图；激活按 stash 重建（重建不重过 assertUrl）
+//   - workspace 删除（onWorkspaceDeleted）：放行驻留等待中的 agent → 销毁视图 → 丢 stash →
+//     清分区数据（切走是留着等切回，删除是不再保留任何东西）
 //   - 视图事件接线：popup 收编 / 崩溃自愈 / console 环形 / did-navigate / page-title-updated /
 //     before-input-event（页内输入自动接管；修饰键不计；agent 期间自锁）
 //   - sidebar bounds 透传 / 隐藏与显示（收起 = bounds 置零不销毁，spec 2026-09-15 §6.3；
@@ -638,6 +640,34 @@ export class BrowserManager {
     this.destroyTabs(ws);
     ws.ownerCurrent.clear();
     this.active = null; // 不推送——新 workspace 激活时会推送其状态
+  }
+
+  /**
+   * workspace 删除收尾（设计 2026-12-19-workspace-delete-teardown §5.2 ①-4）。与
+   * onWorkspaceDeactivated 的区别：切走是「留着等切回」，删除是「不再保留任何东西」——
+   *   1. 放行该空间驻留等待中的 agent 工具调用（settle 后 gateAgentSide 复查发现空间已失活，
+   *      以 BrowserNoViewError 收尾——不悬挂、不 re-park，与切走 / disposeAll 同口径）；
+   *   2. 被删的是活跃空间：销毁全部视图、清空活跃态。不推送（与 onWorkspaceDeactivated
+   *      同口径——等下一个空间激活时推送它的状态）；
+   *   3. 丢弃它的标签页 stash（同 id 空间日后重建也不恢复旧标签）；
+   *   4. 尽力清除它的分区浏览数据（persist:browser-<wsId>）。失败向上 reject、由调用方
+   *      决定是否留痕继续——此时内存态已清完，只剩分区数据。
+   * 被删的不是活跃空间时，活跃空间不受影响（视图、状态、推送都不动）。
+   *
+   * 顺序约束：放行与「活跃态清空」之间不得有 await。被放行的 gateAgentSide 在微任务里复查，
+   * 届时该空间必须已失活——否则它会重新 park 成一次无人 settle 的死等。所以内存态同步清完，
+   * 分区数据清理（唯一的 await）放在最后。
+   */
+  async onWorkspaceDeleted(wsId: string): Promise<void> {
+    this.settleAgentWait(wsId, true);
+    const ws = this.active;
+    if (ws?.workspaceId === wsId) {
+      this.destroyTabs(ws);
+      ws.ownerCurrent.clear();
+      this.active = null; // 不推送——新 workspace 激活时会推送其状态
+    }
+    this.stashedTabs.delete(wsId);
+    await this.factory.clearData(wsId);
   }
 
   /** app before-quit：销毁活跃视图（partition 数据自动落盘——spec §7） */

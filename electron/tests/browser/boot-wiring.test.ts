@@ -12,6 +12,8 @@
 //   - attachToWindow：推送面定标到窗口 webContents + 15 通道注册 + 二次 attach 重定标不重注册
 //   - switchWorkspace：激活/切走收口（deactivated/activated 语义经 getState 锁定）
 //   - bindLifecycle：before-quit 注册 → disposeAll 销毁视图
+//   - deleteWorkspace：工作空间删除收口——委托 manager.onWorkspaceDeleted（视图销毁 /
+//     活跃态清空 / 按 wsId 清分区数据）；分区数据清理失败只 warn、不抛（不阻塞删除）
 //
 // mock 收窄（momo-test-rules）：browser-tools（模块级 setter 捕获）+ createFactory
 // （Electron 视图边界 spy）；其余全真实——真 SQLite + 真 store/policy/manager/协议 handler。
@@ -32,6 +34,7 @@ vi.mock('../../src/main/agent/tools/browser-tools', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { assembleBrowserSubsystem } from '../../src/main/browser/boot';
+import { logger } from '../../src/main/logger';
 import type { BrowserBootDeps, BrowserBootHandle } from '../../src/main/browser/boot';
 import { initBrowserTools } from '../../src/main/agent/tools/browser-tools';
 import { BrowserManager } from '../../src/main/browser/manager';
@@ -292,5 +295,58 @@ describe('bindLifecycle（before-quit）', () => {
     expect(quit).toBeTypeOf('function');
     quit!();
     expect(factory.destroy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('deleteWorkspace（工作空间删除收口）', () => {
+  /** 让 void 句柄里的异步收尾跑完——clearData 的 rejection 要过几拍微任务才到 catch */
+  const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  it('deleteWorkspace：委托 manager.onWorkspaceDeleted；clearData 失败只 warn 不抛', async () => {
+    vi.mocked(logger.warn).mockClear();
+    // 「不抛」的另一半：void 句柄里的 rejection 不得逃成进程级未处理事件。必须显式观测——vitest
+    // 对用例内的未处理 rejection 只在整轮末尾记一条（用例本身仍绿），而一旦有人挂了自定义监听器
+    // 它就不再上报：下面这条断言是唯一防线。
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      handle.switchWorkspace('ws-1', '/tmp/ws-1');
+      await handle.manager.navigate('ws-1', 'http://localhost:5173/'); // ws-1 的 1 个视图
+      factory.clearData.mockRejectedValueOnce(new Error('分区目录只读'));
+
+      expect(() => handle.deleteWorkspace('ws-1')).not.toThrow(); // 同步不抛
+      await flushAsync();
+      // 异步一侧也不抛
+      expect(unhandled).toEqual([]);
+
+      // 委托真实生效（以下效果只有 manager.onWorkspaceDeleted 会做）：视图销毁、活跃态清空、
+      // 按被删空间清分区数据（清理失败不回滚前面的内存态收尾）。这一段不能装 vi.spyOn 来断委托：
+      // spy 会给返回的 Promise 挂处理器，上面那条「未处理 rejection」就被它屏蔽了。
+      expect(factory.destroy).toHaveBeenCalledTimes(1);
+      expect(handle.manager.getState('ws-1').tabs).toEqual([]);
+      expect(factory.clearData).toHaveBeenCalledTimes(1);
+      expect(factory.clearData).toHaveBeenCalledWith('ws-1');
+      // 失败只 warn：留痕带 wsId 与原因，不升级为 error
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith('浏览器分区数据清理失败（不阻塞删除）', {
+        wsId: 'ws-1',
+        error: '分区目录只读',
+      });
+      expect(logger.error).not.toHaveBeenCalled();
+
+      // 清理成功的那一跳用 call-through spy 显式断言委托；成功路径不留痕
+      const onDelete = vi.spyOn(handle.manager, 'onWorkspaceDeleted');
+      handle.deleteWorkspace('ws-2');
+      await flushAsync();
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(onDelete).toHaveBeenCalledWith('ws-2');
+      expect(factory.clearData).toHaveBeenLastCalledWith('ws-2');
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });
