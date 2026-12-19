@@ -186,11 +186,14 @@ const streamMessageIdCache = new Map<string, string>();
 /**
  * streamSessionId → sessionId 归属映射（会话墓碑用，设计 2026-12-19-workspace-delete-
  * teardown 附录 C1）。StreamChunk 里只有 start 带会话 id，thinking / text / end 等只带
- * 流 id——入口要判断「这条流属于哪个会话」只能靠它。与 streamMessageIdCache 同处写入
- * （start 的续流与新行两个分支）、同处清除（clearStreamSessionCache）：凡是经 start
- * 建起行的流，后续任何 chunk 到达入口时都查得到归属。未经 start 的流归属未知——入口
- * 不拦，照旧走既有的数据库回落（resolveMessageId 回填消息 id 时也不记归属：回落只在
- * 消息行还在时才写事件，不会让缓冲落不了盘）。
+ * 流 id——入口要判断「这条流属于哪个会话」只能靠它。
+ *
+ * 不变量：凡缓存里有消息 id 的流必有归属——凡写 streamMessageIdCache 的地方一并写它
+ * （start 的续流与新行两个分支、resolveMessageId 的数据库回落回填），清除同处
+ * （clearStreamSessionCache）；message_roll 只换消息 id、键与归属不变，无需重写。
+ * 另有一处只写归属、不写消息 id：被墓碑丢弃的 start（见 routeChunkToBuffer 入口）——
+ * 让这条流后续的 chunk 也拦在入口；条数不超过已删会话名下迟到 start 的流数，随进程
+ * 存活、不另清理。归属未知（缓存里没有这条流）的 chunk 入口不拦，照旧走数据库回落。
  */
 const streamSessionOwnerCache = new Map<string, string>();
 
@@ -201,13 +204,14 @@ const streamSessionOwnerCache = new Map<string, string>();
  */
 const streamTaskIds = new Map<string, string>();
 
-/** 解析流会话对应的 message id：缓存命中 0 查询；未命中查一次 DB 并回填 */
+/** 解析流会话对应的 message id：缓存命中 0 查询；未命中查一次 DB 并回填（消息 id 与归属一并回填） */
 function resolveMessageId(streamSessionId: string): string | null {
   const cached = streamMessageIdCache.get(streamSessionId);
   if (cached !== undefined) return cached;
   const msg = getMessageByStreamSessionId(streamSessionId);
   if (!msg) return null;
   streamMessageIdCache.set(streamSessionId, msg.id);
+  streamSessionOwnerCache.set(streamSessionId, msg.sessionId);
   return msg.id;
 }
 
@@ -387,12 +391,14 @@ export function writeStreamStartFailure(input: {
  * 以 error 级别记录（C5：不得静默吞掉生产故障），同样不中断中继。
  *
  * 入口的会话墓碑（文件末尾一节）：已删会话的 chunk 一律丢弃——start 自带会话 id，
- * 其余 chunk 查归属映射；归属未知（未经 start）不拦，走既有的数据库回落。
+ * 其余 chunk 查归属映射；归属未知（缓存里没有这条流）不拦，走既有的数据库回落。
  */
 export function routeChunkToBuffer(chunk: StreamChunk): void {
   const ownerSessionId =
     chunk.type === 'start' ? chunk.sessionId : streamSessionOwnerCache.get(chunk.streamSessionId);
   if (ownerSessionId !== undefined && deletedSessions.has(ownerSessionId)) {
+    // 被丢弃的 start 也登记归属：这条流后续的 chunk 同样拦在入口，不再落进行数据库回落
+    if (chunk.type === 'start') streamSessionOwnerCache.set(chunk.streamSessionId, chunk.sessionId);
     logTombstoneDropOnce(chunk, ownerSessionId);
     return;
   }
@@ -749,6 +755,8 @@ export function abortStreamBySessionId(streamSessionId: string): boolean {
 //
 // 两层常驻防护的第一层。第二层是缓冲区自愈：落盘遇外键失败时剪掉已删消息的事件
 // （storage/messages/event-buffer.ts）——兜住打墓碑之前已在 pending 里的事件。
+// 入口判定靠「流 → 会话 id」归属映射（streamSessionOwnerCache，不变量见其注释）：
+// 缓存里有消息 id 的流必有归属，迟到的 start 被丢弃时也登记归属。
 
 /**
  * 已删会话的墓碑——进程内存态，不跨重启（重启后运行时与流都不在了）。

@@ -9,10 +9,10 @@
 // routeChunkToBuffer 入口被丢弃：不插消息行、不进缓冲。
 //
 // 入口判定：start 取 chunk.sessionId；其余 chunk 只带流 id，取中继维护的
-// 「流 id → 会话 id」归属映射（start 的两个分支与「流 id → 消息 id」缓存同处写入，
-// end / 崩溃收尾同处清除）；归属未知（未经 start）不拦，照旧走既有的数据库回落。
-// 墓碑之后才到达的 start 在入口被丢弃、不写归属——那条流后续的 chunk 归属未知，
-// 靠「查不到消息行就不写」收口。
+// 「流 id → 会话 id」归属映射。不变量：凡「流 id → 消息 id」缓存里有的流必有归属
+//（start 的两个分支与数据库回落回填同处写入，end / 崩溃收尾同处清除）；被墓碑丢弃的
+// start 也登记归属，那条流后续的 chunk 同样拦在入口。归属未知（缓存里没有这条流）
+// 的 chunk 不拦，照旧走既有的数据库回落。
 //
 // 夹具：真实迁移库（照 stream-relay.test.ts）。消息行直接走 SQL 删掉，模拟解散会话 /
 // 删除工作空间的事务已提交（message_events 随外键级联）。第二层防护（缓冲区落盘遇外键
@@ -33,12 +33,14 @@ import {
   dropPendingEventsForMessages,
   getEventBuffer,
   setFinalListener,
+  finalizeStreamOnCrash,
 } from '../../src/main/agent/stream-relay';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   getMessageByStreamSessionId,
   listMessagesBySession,
   insertMessage,
+  updateMessageStatus,
 } from '../../src/main/storage/messages/repo';
 import { listEventsByMessage } from '../../src/main/storage/messages/events-repo';
 import { logger } from '../../src/main/logger';
@@ -142,8 +144,9 @@ describe('routeChunkToBuffer 会话墓碑：已删会话的流 chunk 在入口�
     expect(countRows('messages')).toBe(messagesBefore);
     expect(getMessageByStreamSessionId('ss-after-tombstone')).toBeNull();
     expect(getEventBuffer().pendingCount()).toBe(0);
-    // 开不了流：这条流后续的 chunk 查不到消息行，同样什么都不写
+    // 被丢弃的 start 登记了归属：这条流后续的 chunk 也拦在入口，什么都不写
     route({ type: 'text', streamSessionId: 'ss-after-tombstone', delta: '无人认领' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
     __flushEventBufferForTest();
     expect(countRows('message_events')).toBe(0);
     expect(getEventBuffer().pendingCount()).toBe(0);
@@ -191,9 +194,10 @@ describe('routeChunkToBuffer 会话墓碑：已删会话的流 chunk 在入口�
     expect(getEventBuffer().pendingCount()).toBe(0);
   });
 
-  it('流→会话归属映射与流→消息缓存同生共灭：start 被处理过的流才知道归属', () => {
-    // 未经 start 的流：归属映射里没有它——不因墓碑被误伤，照旧走既有的数据库回落
-    //（查得到消息行就落事件，查不到就不写）。这条流的消息行不是经中继建的
+  it('流→会话归属映射与流→消息缓存同生共灭：归属未知的 chunk 不在入口拦，照旧走数据库回落', () => {
+    // 缓存里没有这条流（未经 start）：归属未知——不因墓碑被误伤，照旧走既有的数据库回落
+    //（查得到消息行就落事件，查不到就不写）。这条流的消息行不是经中继建的；回落会补
+    // 登记归属，之后打墓碑就拦得住它的后续 chunk（见下一例）
     const live = 'sess-live-nostart';
     const row = insertMessage({
       sessionId: live,
@@ -215,8 +219,8 @@ describe('routeChunkToBuffer 会话墓碑：已删会话的流 chunk 在入口�
     expect(getEventBuffer().pendingCount()).toBe(0);
 
     // 同生共灭的另一半：流正常 end 之后，归属随「流 → 消息 id」缓存一起清掉——此后才
-    // 打的墓碑拦不住这条流的迟到 chunk（归属未知，照旧走数据库回落）。本例消息行还在
-    //（删除事务失败后墓碑不撤的形态），回落查得到行就落事件
+    // 打的墓碑拦不住这条流的第一个迟到 chunk（归属未知，照旧走数据库回落，回落时再补
+    // 登记归属）。本例消息行还在（删除事务失败后墓碑不撤的形态），回落查得到行就落事件
     const ended = 'sess-deleted-ended';
     startStream(ended, 'ss-ended');
     route({ type: 'end', streamSessionId: 'ss-ended', finishReason: 'stop' });
@@ -230,6 +234,106 @@ describe('routeChunkToBuffer 会话墓碑：已删会话的流 chunk 在入口�
     const after = listEventsByMessage(endedId);
     expect(after).toHaveLength(eventsBefore + 1);
     expect(after[after.length - 1]!.payload.delta).toBe('结束后迟到');
+  });
+
+  it('归属映射在数据库回落处补登记：未经 start 的流经数据库回落后，打墓碑即可拦住它后续的 chunk', () => {
+    // 缓存里没有这条流（行是直接落库的，中继没见过它的 start）——危险在于回落会回填
+    // 「流 → 消息 id」缓存：此后 resolveMessageId 命中缓存、不再查库，消息行被删也照样
+    // 把事件送进缓冲。所以回落回填消息 id 时必须一并登记归属，墓碑才拦得住后续 chunk
+    const sessionId = 'sess-fallback-owner';
+    const row = insertMessage({
+      sessionId,
+      sender: 'agent-tombstone',
+      eventType: 'm.room.message',
+      body: '',
+      streamSessionId: 'ss-fallback',
+      status: 'streaming',
+    });
+
+    // 首个 chunk 到达时归属未知：不在入口拦，走数据库回落，事件落盘
+    route({ type: 'text', streamSessionId: 'ss-fallback', delta: '回落后落盘' });
+    __flushEventBufferForTest();
+    expect(listEventsByMessage(row.id).map((e) => e.payload.delta)).toEqual(['回落后落盘']);
+
+    markSessionsDeleted([sessionId]);
+    route({ type: 'text', streamSessionId: 'ss-fallback', delta: '墓碑之后' });
+
+    // 回落已补登记归属：后续 chunk 在入口被丢弃，不进缓冲
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    __flushEventBufferForTest();
+    expect(listEventsByMessage(row.id)).toHaveLength(1);
+  });
+
+  it('墓碑之后迟到的 start：被丢弃且登记归属，该流后续 chunk 也被丢弃', () => {
+    // 删除事务失败后墓碑不撤、行没删的形态：这条流的消息行还在，而中继的缓存里没有它
+    //（崩溃收尾清过），resume 重发的 start 在墓碑之后才到。行不在的形态见本文件
+    //「墓碑之后新的 start chunk 也被丢弃」一例——那里没有消息行，「入口丢弃」与
+    //「回落查空」的可观察结果相同、区分不出，所以本例让行存在
+    const sessionId = 'sess-deleted-late-start';
+    const row = insertMessage({
+      sessionId,
+      sender: 'agent-tombstone',
+      eventType: 'm.room.message',
+      body: '',
+      streamSessionId: 'ss-late-start',
+      status: 'streaming',
+    });
+    markSessionsDeleted([sessionId]);
+    const messagesBefore = countRows('messages');
+
+    startStream(sessionId, 'ss-late-start');
+    expect(countRows('messages')).toBe(messagesBefore);
+    expect(getEventBuffer().pendingCount()).toBe(0);
+
+    // 后续 chunk 同样在入口被丢弃——不再落进行数据库回落、往已删会话的消息行上写事件
+    route({ type: 'text', streamSessionId: 'ss-late-start', delta: '迟到正文' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    const onFinal = vi.fn();
+    setFinalListener(onFinal);
+    route({ type: 'end', streamSessionId: 'ss-late-start', finishReason: 'stop' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    expect(onFinal).not.toHaveBeenCalled();
+    __flushEventBufferForTest();
+
+    expect(listEventsByMessage(row.id)).toEqual([]);
+    expect(countRows('messages')).toBe(messagesBefore);
+    // 丢弃日志按流去重：被丢弃的 start 记了一条，后续 chunk 不再重复记
+    const drops = debugSpy.mock.calls.filter(
+      (call) => call[0] === 'routeChunkToBuffer 丢弃已删会话的流事件',
+    );
+    expect(drops.map((call) => (call[1] as { streamSessionId: string }).streamSessionId)).toEqual([
+      'ss-late-start',
+    ]);
+  });
+
+  it('续流分支（resume 重发的 start 命中 streaming 旧行）同样登记归属：之后打的墓碑拦得住它后续的 chunk', () => {
+    // 续流分支回填「流 → 消息 id」缓存却不登记归属的话：后续 chunk 在入口查不到归属，
+    // 又因消息缓存命中而不走数据库回落（回落的补登记到不了）——墓碑就拦不住这条流
+    const sessionId = 'sess-deleted-resume-owner';
+    startStream(sessionId, 'ss-resume-owner');
+    route({ type: 'text', streamSessionId: 'ss-resume-owner', delta: '断点前' });
+
+    // 运行时崩溃：收尾清掉这条流的缓存（消息 id 与归属），行置 failed
+    finalizeStreamOnCrash('ss-resume-owner', 1);
+    const row = getMessageByStreamSessionId('ss-resume-owner')!;
+    expect(row.status).toBe('failed');
+
+    // resume：断点续跑把当前行翻回 streaming 后派发，子进程重发 start → 命中续流分支
+    updateMessageStatus(row.id, 'streaming');
+    startStream(sessionId, 'ss-resume-owner');
+    __flushEventBufferForTest();
+    const eventsBefore = listEventsByMessage(row.id).length;
+
+    // 此后会话被删（行还在 = 删除事务失败后墓碑不撤的形态）：归属只能来自续流分支
+    markSessionsDeleted([sessionId]);
+    route({ type: 'text', streamSessionId: 'ss-resume-owner', delta: '续跑后的迟到正文' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    route({ type: 'end', streamSessionId: 'ss-resume-owner', finishReason: 'stop' });
+    expect(getEventBuffer().pendingCount()).toBe(0);
+    __flushEventBufferForTest();
+
+    expect(listEventsByMessage(row.id)).toHaveLength(eventsBefore);
+    expect(getMessageByStreamSessionId('ss-resume-owner')!.status).toBe('streaming');
   });
 
   it('丢弃只留一条 debug 日志：按流 id 首次命中去重（迟到 chunk 逐个记会刷屏）', () => {
