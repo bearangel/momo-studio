@@ -63,14 +63,17 @@ const persistExpanded = (workspaceId: string | null, expanded: Set<string>): voi
  * 清掉指定工作空间的展开态持久化键（工作空间删除成功后由 `workspace.store.remove` 调用，
  * 设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）。
  * 普通导出函数——不进 store 的 state / action，不碰内存里的展开态（那是当前激活空间的）。
- * 尽力而为：键不存在时本就是 no-op；localStorage 不可用时静默、不向上抛——偏好清理发生在
- * 删除已经成功之后，不能把它报成一次失败的删除。
+ * 尽力而为：键不存在时本就是 no-op；localStorage 不可用时只留痕（console.warn）、不向上抛
+ * ——偏好清理发生在删除已经成功之后，不能把它报成一次失败的删除。
  */
 export const clearExpandedPrefs = (workspaceId: string): void => {
+  const key = expandedKey(workspaceId);
   try {
-    localStorage.removeItem(expandedKey(workspaceId));
-  } catch {
-    // localStorage 不可用（隐私模式 / 安全上下文拒绝）：孤儿偏好键无害，不向上抛
+    localStorage.removeItem(key);
+  } catch (error) {
+    // localStorage 不可用（隐私模式 / 安全上下文拒绝）：孤儿偏好键无害，不向上抛；
+    // 留痕与另两把键的清理函数同一句文案（三把键的清理由 workspace.store.remove 依次调用）
+    console.warn('清理工作空间本地偏好失败', { workspaceId, key, error });
   }
 };
 

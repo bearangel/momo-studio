@@ -138,20 +138,32 @@ describe('workspace.store remove/rename（P2 Task 2）', () => {
     expect(mockApi.workspace.list).not.toHaveBeenCalled();
   });
 
-  // 本地偏好清理（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）：remove
-  // 成功后清掉该工作空间的两把本地偏好键——会话发起器「常用 / 最近」、文件树展开态；别的
-  // 空间的同款键不动。失败路径不清：工作空间原样保留，它的偏好也要原样保留。两个清理函数
-  // 用真实实现（只 mock IPC 边界）；键名按落盘契约写死——这两把键跨版本要认得出旧数据，
-  // 改了键名旧偏好就成孤儿、清理函数也就清错了对象。
+  // 本地偏好清理（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7 / 附录 C9）：
+  // remove 成功后清掉该工作空间的三把本地偏好键——会话发起器「常用 / 最近」、文件树展开态、
+  // 会话分组折叠态；别的空间的同款键不动。失败路径不清：工作空间原样保留，它的偏好也要
+  // 原样保留。三个清理函数用真实实现（只 mock IPC 边界）；键名按落盘契约写死——这三把键
+  // 跨版本要认得出旧数据，改了键名旧偏好就成孤儿、清理函数也就清错了对象。
+  // 清理失败只留痕（console.warn，与主进程后收尾「各自 warn」同款）、不向上抛。
   const LAUNCHER_PREFS_KEY = (workspaceId: string): string =>
     `momo.sessionLauncher.prefs.v1.${workspaceId}`;
   const EXPANDED_KEY = (workspaceId: string): string => `fileTree.expanded.${workspaceId}`;
+  const GROUPS_COLLAPSED_KEY = (workspaceId: string): string =>
+    `momo.sessionGroups.collapsed.${workspaceId}`;
   const LAUNCHER_PREFS_SEED = '{"pinned":[],"recent":[]}';
   const EXPANDED_SEED = '[".","src"]';
+  const GROUPS_COLLAPSED_SEED = '["g1"]';
 
   function seedPrefs(workspaceId: string): void {
     localStorage.setItem(LAUNCHER_PREFS_KEY(workspaceId), LAUNCHER_PREFS_SEED);
     localStorage.setItem(EXPANDED_KEY(workspaceId), EXPANDED_SEED);
+    localStorage.setItem(GROUPS_COLLAPSED_KEY(workspaceId), GROUPS_COLLAPSED_SEED);
+  }
+
+  /** console.warn 的留痕载荷形状（三个清理函数共用） */
+  interface WarnPayload {
+    workspaceId: string;
+    key: string;
+    error: unknown;
   }
 
   it('remove 成功后清掉该工作空间的本地偏好键', async () => {
@@ -160,16 +172,24 @@ describe('workspace.store remove/rename（P2 Task 2）', () => {
     seedPrefs('ws-2');
     useWorkspaceStore.setState({ workspaces: [MOCK_WS, MOCK_WS_2], activeWorkspaceId: 'ws-1' });
     mockApi.workspace.list.mockResolvedValue([MOCK_WS_2]);
+    // 清理成功不留痕：warn 只属于失败的那条路径
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await useWorkspaceStore.getState().remove('ws-1');
 
-    await useWorkspaceStore.getState().remove('ws-1');
-
-    expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-1'))).toBeNull();
-    expect(localStorage.getItem(EXPANDED_KEY('ws-1'))).toBeNull();
-    expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-2'))).toBe(LAUNCHER_PREFS_SEED);
-    expect(localStorage.getItem(EXPANDED_KEY('ws-2'))).toBe(EXPANDED_SEED);
-    // 其余流程不变：列表回落到剩下的空间
-    expect(useWorkspaceStore.getState().workspaces).toEqual([MOCK_WS_2]);
-    expect(useWorkspaceStore.getState().error).toBeNull();
+      expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-1'))).toBeNull();
+      expect(localStorage.getItem(EXPANDED_KEY('ws-1'))).toBeNull();
+      expect(localStorage.getItem(GROUPS_COLLAPSED_KEY('ws-1'))).toBeNull();
+      expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-2'))).toBe(LAUNCHER_PREFS_SEED);
+      expect(localStorage.getItem(EXPANDED_KEY('ws-2'))).toBe(EXPANDED_SEED);
+      expect(localStorage.getItem(GROUPS_COLLAPSED_KEY('ws-2'))).toBe(GROUPS_COLLAPSED_SEED);
+      // 其余流程不变：列表回落到剩下的空间
+      expect(useWorkspaceStore.getState().workspaces).toEqual([MOCK_WS_2]);
+      expect(useWorkspaceStore.getState().error).toBeNull();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('remove 失败时不清本地偏好键', async () => {
@@ -181,6 +201,7 @@ describe('workspace.store remove/rename（P2 Task 2）', () => {
 
     expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-1'))).toBe(LAUNCHER_PREFS_SEED);
     expect(localStorage.getItem(EXPANDED_KEY('ws-1'))).toBe(EXPANDED_SEED);
+    expect(localStorage.getItem(GROUPS_COLLAPSED_KEY('ws-1'))).toBe(GROUPS_COLLAPSED_SEED);
   });
 
   it('remove 成功后偏好清理失败（localStorage 不可用）不改变删除结果', async () => {
@@ -193,15 +214,38 @@ describe('workspace.store remove/rename（P2 Task 2）', () => {
     const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
       throw new DOMException('The operation is insecure.', 'SecurityError');
     });
+    // 失败的清理逐个留痕：静默的 catch 查不出偏好为什么没清——与主进程后收尾「各自 warn」同款
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // 调用记录要在还原之前取出来——mockRestore 会清空 mock.calls
+    let warnCalls: Array<[unknown, unknown]> = [];
     try {
       await expect(useWorkspaceStore.getState().remove('ws-1')).resolves.toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledTimes(3);
+      warnCalls = warnSpy.mock.calls.map(([message, payload]) => [message, payload]);
     } finally {
       storageSpy.mockRestore();
+      warnSpy.mockRestore();
     }
 
     expect(useWorkspaceStore.getState().workspaces).toEqual([MOCK_WS_2]);
     expect(useWorkspaceStore.getState().activeWorkspaceId).toBe('ws-2');
     expect(useWorkspaceStore.getState().error).toBeNull();
+    // 每把清理失败的键恰好一条 warn（上面已断言恰好 3 次）：同一句文案，载荷带工作空间
+    // id、键名与原始错误
+    const warns = warnCalls.map(([message, payload]) => ({
+      message,
+      payload: payload as WarnPayload,
+    }));
+    const warnedKeys = warns.map((entry) => entry.payload.key).sort();
+    expect(warnedKeys).toEqual(
+      [LAUNCHER_PREFS_KEY('ws-1'), EXPANDED_KEY('ws-1'), GROUPS_COLLAPSED_KEY('ws-1')].sort(),
+    );
+    for (const entry of warns) {
+      expect(entry.message).toBe('清理工作空间本地偏好失败');
+      expect(entry.payload.workspaceId).toBe('ws-1');
+      expect(entry.payload.error).toBeInstanceOf(DOMException);
+      expect((entry.payload.error as DOMException).name).toBe('SecurityError');
+    }
   });
 
   it('rename 调用 ipc.workspace.rename 并本地同步名称', async () => {

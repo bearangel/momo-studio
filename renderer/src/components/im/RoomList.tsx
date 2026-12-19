@@ -43,6 +43,7 @@ import { Badge, type BadgeTone } from '../ui/Badge';
 import { cn } from '../../lib/cn';
 import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { deriveSessionType, type SessionType } from '../../lib/session-type';
+import { sessionGroupsCollapsedKey } from '../../lib/session-group-prefs';
 import {
   groupBorderColor,
   groupDotColor,
@@ -104,19 +105,16 @@ function deriveAttentionBadge(att: SessionAttention): AttentionBadge | null {
   return null;
 }
 
-/** 折叠持久化键：按工作空间隔离（JSON 数组 = 折叠中的组 id 集） */
-const collapsedStorageKey = (workspaceId: string): string =>
-  `momo.sessionGroups.collapsed.${workspaceId}`;
-
+/** 折叠持久化键：按工作空间隔离（JSON 数组 = 折叠中的组 id 集）；键的单点在 lib/session-group-prefs */
 function writeCollapsedIds(workspaceId: string | null, ids: ReadonlySet<string>): void {
   if (!workspaceId) return;
-  localStorage.setItem(collapsedStorageKey(workspaceId), JSON.stringify([...ids]));
+  localStorage.setItem(sessionGroupsCollapsedKey(workspaceId), JSON.stringify([...ids]));
 }
 
 function readCollapsed(workspaceId: string | null): Set<string> {
   if (!workspaceId) return new Set();
   try {
-    const raw = localStorage.getItem(collapsedStorageKey(workspaceId));
+    const raw = localStorage.getItem(sessionGroupsCollapsedKey(workspaceId));
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     if (!Array.isArray(parsed)) return new Set();
     return new Set(parsed.filter((x): x is string => typeof x === 'string'));
@@ -644,7 +642,10 @@ export function RoomList() {
       else next.add(groupId);
       if (activeWorkspaceId) {
         try {
-          localStorage.setItem(collapsedStorageKey(activeWorkspaceId), JSON.stringify([...next]));
+          localStorage.setItem(
+            sessionGroupsCollapsedKey(activeWorkspaceId),
+            JSON.stringify([...next]),
+          );
         } catch {
           // localStorage 不可用：会话内折叠仍生效，仅不持久化
         }
