@@ -55,6 +55,7 @@ import {
 import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, __idleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
 import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { baseScope } from '../../src/main/agent/runtime-scope';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -873,7 +874,7 @@ describe('硬超时收尾（设计 D17）', () => {
     await timeoutPromise;
     await flushWake();
     // 前提自证：ensureRunner 确实被调（叫起确实发起过）、周期已闭合
-    expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
+    expect(ensureRunner).toHaveBeenCalledWith('inst-pm', baseScope('inst-pm'), { sessionId: sess1 });
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(wakeCount()).toBe(0);
   });

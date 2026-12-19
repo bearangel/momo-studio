@@ -11,9 +11,14 @@ import { setAssignmentDeltas } from './assignment-capabilities';
 import { applyCapabilityDelta, hasCapabilityAdditions, type CapabilityDeltaInput } from './resource-ops-delta';
 import { isAgentRunning } from './runtime-status';
 import { buildDispatchSnapshot } from './spawn-helpers';
+// 模型解析链与成员配置写入（spec 2026-12-15-member-session-model-override §5.3 #12 / §7.3）：
+// describe 报成员的实际模型、update_profile 的 model 块落成员配置。两者都是叶子模块
+// （member-model 的静态闭包不含本模块，不构成环）
+import { resolveMemberModel, resolveTurnModel } from './member-model';
+import { writeMemberModelOverride } from './member-model-store';
 import { toolRefMatches } from '../plugin/assembly';
 import { listAssembledToolDefs } from '../plugin/tool-catalog';
-import type { AgentDefinition, WorkspaceAgentMember, McpRef, SkillRef } from './types';
+import type { AgentDefinition, MemberModelRef, WorkspaceAgentMember, McpRef, SkillRef } from './types';
 import { getProvider, listProviders, listProviderModels } from './provider-crud';
 import type { ModelKind } from '../llm/provider-presets';
 import { getGlobalSettings } from '../settings/crud';
@@ -65,10 +70,14 @@ export const RESOURCE_OP_NAMES = [
 
 /** op 执行上下文（spec 2026-11-12 §6）：background=后台派发；callerInstanceId=
  *  触发本次 op 的成员自身（restart=auto 时的「绝不 mid-call 杀自己」判定依据）。
- *  桥接线（Task 10）从 spawn 上下文填充；缺省视为前台且无自身调用 */
+ *  桥接线（Task 10）从 spawn 上下文填充；缺省视为前台且无自身调用。
+ *  sessionId（spec 2026-12-15-member-session-model-override §5.3 #12）= 发起本次 op 的
+ *  回合所在会话：describeAgent 据此报该成员在**本会话**的实际模型（会话临时 ?? 成员配置 ??
+ *  定义）；缺省 = 不知道会话，只报到成员配置这一层。 */
 export interface OpContext {
   background: boolean;
   callerInstanceId?: string;
+  sessionId?: string;
 }
 
 // ── 确认档位与确认载荷（spec 2026-11-12 §5.6/§7.1——桥面确认门的单一真相源）──
@@ -96,6 +105,27 @@ const OP_TOOL_NAMES: Readonly<Record<string, string>> = {
   updateSkill: 'update_skill',
   updateMcp: 'update_mcp',
 };
+
+/**
+ * updateProfile 里**写定义**的那一组字段。model 不在其中——它是成员级配置（spec
+ * 2026-12-15-member-session-model-override §7.3），改的是本工作空间该成员。
+ * 两个消费点共用同一条规则 `profileTouchesDefinition`：opUpdateProfile 据此决定写不写定义，
+ * buildConfirmPayload 据此定确认卡的目标（只带 model = 成员目标）——卡片说的影响面与
+ * 实际写入面必须是同一次判定。
+ */
+const PROFILE_DEFINITION_FIELDS = ['name', 'description', 'systemPrompt', 'iconEmoji', 'deniedTools'] as const;
+
+/**
+ * updateProfile 的入参是否带定义级字段：键出现（!== undefined）即算。值的形状由 opUpdateProfile
+ * 严格校验（非法即拒）；确认载荷在裁决**之前**构建，形状不对的入参也按「带了」算——
+ * 卡片宁可把影响面说大，不说小。
+ */
+function profileTouchesDefinition(a: Record<string, unknown>): boolean {
+  return PROFILE_DEFINITION_FIELDS.some((k) => a[k] !== undefined);
+}
+
+/** 混合调用（同一次既带定义级字段又带 model）时确认卡 model 行的落位说明 */
+const MODEL_ROW_MEMBER_SCOPE_NOTE = '（仅本工作空间该成员，不动定义）';
 
 /** 确认载荷构建的宽容小工具（diff 是展示面不是校验面——非法形状降级展示，
  *  严格形状先验仍由 executeResourceOp 在裁决通过后执行） */
@@ -181,6 +211,9 @@ export function buildConfirmPayload(
 
   if (op === 'updateProfile') {
     const names = agentTargetNames(args['agent'], workspaceId);
+    // 与 opUpdateProfile 同一条规则：带了定义级字段 → 目标是定义；只带 model（或不带任何
+    // 定义级字段）→ 改的是本工作空间该成员的配置，目标是成员
+    const touchesDefinition = profileTouchesDefinition(args);
     const fieldChanges: Array<{ field: string; after?: string }> = [];
     const name = optStr(args['name']);
     if (name !== undefined) fieldChanges.push({ field: 'name', after: name });
@@ -199,7 +232,13 @@ export function buildConfirmPayload(
       const providerId = optStr(m['providerId']);
       const modelName = optStr(m['modelName']);
       if (providerId !== undefined && modelName !== undefined) {
-        fieldChanges.push({ field: 'model', after: `${providerId} / ${modelName}` });
+        // 混合时目标行说的是定义——model 这一行标出它落的是成员配置，别让它看着像定义的字段变更
+        fieldChanges.push({
+          field: 'model',
+          after: touchesDefinition
+            ? `${providerId} / ${modelName}${MODEL_ROW_MEMBER_SCOPE_NOTE}`
+            : `${providerId} / ${modelName}`,
+        });
       }
     }
     return {
@@ -209,7 +248,9 @@ export function buildConfirmPayload(
         op, toolName,
       },
       diff: {
-        target: targetWith('definition', names.defName ?? names.memberName ?? optStr(args['agent']) ?? '(unknown)'),
+        target: touchesDefinition
+          ? targetWith('definition', names.defName ?? names.memberName ?? optStr(args['agent']) ?? '(unknown)')
+          : targetWith('member', names.memberName ?? names.defName ?? optStr(args['agent']) ?? '(unknown)'),
         adds: [], removes: [],
         ...(fieldChanges.length > 0 && { fieldChanges }),
       },
@@ -364,7 +405,7 @@ export async function executeResourceOp(
     case 'updateMcp': return opUpdateMcp(a, deps);
     case 'createTeam': return opCreateTeam(a, workspaceId);
     case 'listModels': return opListModels();
-    case 'describeAgent': return opDescribeAgent(a, workspaceId);
+    case 'describeAgent': return opDescribeAgent(a, workspaceId, ctx);
     case 'updateCapabilities': return opUpdateCapabilities(a, workspaceId, ctx);
     case 'updateProfile': return opUpdateProfile(a, workspaceId, ctx);
     default: throw new Error(`未知 resource op: ${op}`);
@@ -439,11 +480,30 @@ function opList(typeFilter: unknown, workspaceId: string): ResourceListResult {
 }
 
 // ── describeAgent（读面，spec §5.1）──
+/** describe_agent 里「该成员用哪个模型」的一段（spec 2026-12-15-member-session-model-override §5.3 #12） */
+export interface DescribeAgentModel {
+  providerId: string;
+  modelName: string;
+  /** 命中那一层的思维配置；null = 该层留空（跟随模型级） */
+  thinkingJson: MemberModelRef['thinkingJson'];
+  /** 会话临时 / 成员配置 / 定义——三层里命中的那一层 */
+  source: 'session' | 'member' | 'definition';
+}
+
 export interface DescribeAgentResult {
+  /** 定义自身的档案——模型两个字段是**定义上**的值（成员单独配置了模型时与实际使用的不一致，实际模型看 model） */
   definition: { id: string; slug: string; name: string; source: string; modelProviderId: string | null; modelName: string;
     defaultTools: Array<{ kind: string; ref: string }>; defaultMcps: McpRef[]; defaultSkills: SkillRef[];
     deniedTools: string[] };
   member: { instanceId: string; running: boolean };
+  /**
+   * 该成员实际使用的模型（spec 2026-12-15-member-session-model-override §5.3 #12）：ctx 带
+   * sessionId 时 = 它在**本会话**的实际模型（会话临时 ?? 成员配置 ?? 定义），否则到成员配置
+   * 这一层（会话临时模型按会话存，不知道会话就不报）；三层都没有 → null（未配置）。
+   */
+  model: DescribeAgentModel | null;
+  /** 成员单独配置的模型（工作空间级）；null = 跟随定义 */
+  modelOverride: MemberModelRef | null;
   effective: { tools: string[]; mcps: string[]; skills: string[] };
   attribution: { fromDefinition: string[]; fromWorkspace: string[]; memberAdded: string[]; memberRemoved: string[] };
   otherWorkspaceMembers: number;
@@ -470,7 +530,23 @@ export function resolveAgentTarget(agent: string, workspaceId: string): { member
   return null;
 }
 
-function opDescribeAgent(a: Record<string, unknown>, workspaceId: string): DescribeAgentResult {
+/**
+ * 该成员「实际使用的模型」——模型字段只经解析链取（不读定义的模型字段）：
+ * 知道发起 op 的会话 → resolveTurnModel（会话临时 ?? 成员配置 ?? 定义）；不知道 →
+ * resolveMemberModel（成员配置 ?? 定义）。
+ */
+function describeAgentModel(instanceId: string, sessionId: string | undefined): DescribeAgentModel | null {
+  const resolved = sessionId !== undefined ? resolveTurnModel(sessionId, instanceId) : resolveMemberModel(instanceId);
+  if (!resolved) return null;
+  return {
+    providerId: resolved.providerId,
+    modelName: resolved.modelName,
+    thinkingJson: resolved.thinkingJson,
+    source: resolved.source,
+  };
+}
+
+function opDescribeAgent(a: Record<string, unknown>, workspaceId: string, ctx?: OpContext): DescribeAgentResult {
   const key = str(a['agent'], 'agent');
   const target = resolveAgentTarget(key, workspaceId);
   if (!target) throw new Error(`未找到 agent 成员: ${key}（可先 resource_list 查询真实 instanceId/slug）`);
@@ -495,6 +571,9 @@ function opDescribeAgent(a: Record<string, unknown>, workspaceId: string): Descr
       deniedTools: def.deniedTools ?? [],
     },
     member: { instanceId: member.instanceId, running: member.lastRunning },
+    model: describeAgentModel(member.instanceId, ctx?.sessionId),
+    // 成员单独配置的模型：成员行读取时已现算（rowToMember），不再点查
+    modelOverride: member.modelOverride ?? null,
     effective: { tools: merged.tools, mcps: merged.mcps, skills: merged.skills },
     attribution: {
       fromDefinition: defRefs,
@@ -850,11 +929,18 @@ async function opUpdateCapabilities(
   };
 }
 
-// ── updateProfile（写面，spec §5.3——定义档案/模型绑定/禁用串整列覆盖；
-//    builtin 只读保护；写后运行实例池内重配置、不再停机，无 restart 接线故不需要 ctx）──
+// ── updateProfile（写面，spec §5.3——定义档案/禁用串整列覆盖；builtin 只读保护；
+//    写后运行实例池内重配置、不再停机，无 restart 接线故不需要 ctx）──
+//    2026-12-15（成员级模型配置 §7.3）：model 块改写**调用目标成员的配置**（工作空间级，
+//    不碰定义）；其余字段仍写定义。
 
-/** update_profile 返回（definition=写后读回行；stoppedInstances=已尝试重配置的实例数
- *  ——候选口径，部分失败时计数同样偏大，字段名保持原名——2026-12-02 设计 D10） */
+/** update_profile 对 builtin 定义的拒绝理由（updateCapabilities 的 definition 分支有自己更贴切的指路文案，不共用这一句） */
+const BUILTIN_DEFINITION_READ_ONLY =
+  'builtin 预设定义只读。给成员调整能力请用 update_agent_capabilities（默认 member scope）；改定义请在资源库 UI（自定义 agent）';
+
+/** update_profile 返回（definition=写后读回行，本次没改定义级字段时即当前行；
+ *  stoppedInstances=已尝试重配置的实例数——候选口径，部分失败时计数同样偏大，字段名保持
+ *  原名——2026-12-02 设计 D10） */
 export interface UpdateProfileResult {
   definition: AgentDefinition;
   stoppedInstances: number;
@@ -862,16 +948,19 @@ export interface UpdateProfileResult {
   effectiveFrom?: 'next-turn';
   /** 部分作用域重配置失败时的如实提示（D19；D10 允许加字段） */
   notice?: string;
+  /**
+   * model 块的落位（spec 2026-12-15-member-session-model-override §7.3）：模型是成员级配置，
+   * 写的是该成员在本工作空间的配置、不是定义——出现即表示本次写入了。向用户复述时以它
+   * 为准，不要拿 definition 上的模型字段当结果。
+   */
+  model?: { appliedTo: 'member'; instanceId: string; providerId: string; modelName: string };
 }
 
 async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, ctx?: OpContext): Promise<UpdateProfileResult> {
   const key = str(a['agent'], 'agent');
   const target = resolveAgentTarget(key, workspaceId);
   if (!target) throw new Error(`未找到 agent 成员: ${key}（可先 resource_list 查询真实 instanceId/slug）`);
-  const { def } = target;
-  if (def.source === 'builtin') {
-    throw new Error('builtin 预设定义只读。给成员调整能力请用 update_agent_capabilities（默认 member scope）；改定义请在资源库 UI（自定义 agent）');
-  }
+  const { member, def } = target;
 
   // 形状先验：可选字段出现即须为字符串（undefined=不改，透传 updateAgentDefinition 同语义）
   const name = a['name'] === undefined ? undefined : str(a['name'], 'name');
@@ -879,50 +968,95 @@ async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, 
   const systemPrompt = a['systemPrompt'] === undefined ? undefined : str(a['systemPrompt'], 'systemPrompt');
   const iconEmoji = a['iconEmoji'] === undefined ? undefined : str(a['iconEmoji'], 'iconEmoji');
   const deniedTools = a['deniedTools'] === undefined ? undefined : strArray(a['deniedTools'], 'deniedTools');
+  const definitionFields = {
+    ...(name !== undefined && { name }),
+    ...(description !== undefined && { description }),
+    ...(systemPrompt !== undefined && { systemPrompt }),
+    ...(iconEmoji !== undefined && { iconEmoji }),
+    ...(deniedTools !== undefined && { deniedTools }),
+  };
+  // 是否带定义级字段——与确认载荷同一条规则（profileTouchesDefinition）：卡片说的是「成员目标」
+  // 的那次调用，这里就一定是定义零写入
+  const touchesDefinition = profileTouchesDefinition(a);
+  // builtin 预设定义只读：带了任何定义级字段一律拒绝（在 model 校验之前——与此前同序，
+  // 拒绝理由不因 model 写得对不对而变）
+  if (def.source === 'builtin' && touchesDefinition) {
+    throw new Error(BUILTIN_DEFINITION_READ_ONLY);
+  }
 
-  // model 块：出现即整体生效——providerId 必非空且须存在（友好报错优于 FK 中止，opCreateAgent 同口径）
-  let modelProviderId: string | undefined;
-  let modelName: string | undefined;
+  // model 块：出现即整体生效——providerId 必非空且须存在（友好报错优于 FK 中止，opCreateAgent 同口径）。
+  // 落成员配置（spec 2026-12-15 §7.3）：思维配置留空 = 跟随模型级（工具入参不带思维配置）
+  let model: MemberModelRef | undefined;
   if (a['model'] !== undefined) {
     if (typeof a['model'] !== 'object' || a['model'] === null || Array.isArray(a['model'])) {
       throw new Error('model 必须为 { providerId, modelName } 对象');
     }
     const m = a['model'] as Record<string, unknown>;
-    modelProviderId = str(m['providerId'], 'model.providerId');
-    modelName = str(m['modelName'], 'model.modelName');
-    if (!getProvider(modelProviderId)) throw new Error(`供应商不存在: ${modelProviderId}`);
+    model = {
+      providerId: str(m['providerId'], 'model.providerId'),
+      modelName: str(m['modelName'], 'model.modelName'),
+      thinkingJson: null,
+    };
+    if (!getProvider(model.providerId)) throw new Error(`供应商不存在: ${model.providerId}`);
+  }
+  // builtin 只带 model 放行（模型是成员级配置，与成员级调整能力同性质——定义零写入）；
+  // 一个字段都不带仍拒：放行的只有「只带 model」
+  if (def.source === 'builtin' && model === undefined) {
+    throw new Error(BUILTIN_DEFINITION_READ_ONLY);
   }
 
-  const updated = updateAgentDefinition({
-    id: def.id,
-    ...(name !== undefined && { name }),
-    ...(description !== undefined && { description }),
-    ...(systemPrompt !== undefined && { systemPrompt }),
-    ...(iconEmoji !== undefined && { iconEmoji }),
-    ...(modelProviderId !== undefined && { modelProviderId }),
-    ...(modelName !== undefined && { modelName }),
-    ...(deniedTools !== undefined && { deniedTools }),
-  });
-  // 发起者自身若是该定义的运行成员：豁免批量重配置（caller 正等回包），由
-  // callerReconfigureNow 即时池内重配置（2026-12-02 设计 §3.3——原 respawn-on-idle 退役）
-  const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
+  // 先校验后写（上面全部通过才落库）；定义级字段有才写
+  const updated = touchesDefinition
+    ? updateAgentDefinition({ id: def.id, ...definitionFields })
+    : def;
+  if (model !== undefined) writeMemberModelOverride(member.instanceId, model);
+
+  // 重配置（改配置不停机——2026-12-02 设计 §3.3；在跑回合不变，下一轮生效）：
+  //   1. 写了定义级字段 → 该定义的全部运行成员池内重配置（发起者除外，见 2）
+  //   2. 发起者自身是该定义的运行成员 → 即时池内重配置（caller 正等回包，绝不 mid-call 杀自己）
+  //   3. model 落在**别的**成员上且本次没写定义级字段（写了的话第 1 步已按新配置重配过它）
+  //      → 目标在线才需要即时重配置
+  const callerIsTarget = ctx?.callerInstanceId === member.instanceId;
+  const reconfigured = touchesDefinition
+    ? await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId })
+    : { attempted: [] as string[], failedScopes: [] as string[] };
   const callerReconfig = await callerReconfigureNow(def.id, ctx);
   const effectiveFrom = callerReconfig?.effectiveFrom;
-  // D19 / T2：批量重配置（其它运行实例）或发起者自身即时重配置任一有失败，都
-  // 如实附 notice；同一句文案最多出现一次（与 member / definition 分支同一常量）
+  let targetReconfigured = false;
+  let targetFailed: string[] = [];
+  if (model !== undefined && !touchesDefinition && !callerIsTarget && isAgentRunning(member.instanceId)) {
+    // 动态 import 打破 runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环
+    const { reconfigureMemberRuntime } = await import('./runtime-registry');
+    targetFailed = await reconfigureMemberRuntime(member.instanceId);
+    targetReconfigured = true;
+  }
+  // D19 / T2：批量重配置（其它运行实例）、发起者自身即时重配置、目标成员即时重配置任一有
+  // 失败，都如实附 notice；同一句文案最多出现一次（与 member / definition 分支同一常量）
   const hasPartialFailure =
     reconfigured.failedScopes.length > 0
-    || (callerReconfig !== undefined && callerReconfig.failed.length > 0);
+    || (callerReconfig !== undefined && callerReconfig.failed.length > 0)
+    || targetFailed.length > 0;
   const partialFailureNotice = hasPartialFailure ? RECONFIG_PARTIAL_FAILURE_NOTICE : undefined;
+  const stoppedInstances = reconfigured.attempted.length + (targetReconfigured ? 1 : 0);
   logger.info('会话内更新 agent 档案', {
-    op: 'updateProfile', defId: def.id, reconfiguredInstances: reconfigured.attempted.length,
+    op: 'updateProfile', defId: def.id, memberId: member.instanceId,
+    touchesDefinition, modelChanged: model !== undefined,
+    reconfiguredInstances: stoppedInstances,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
   });
   return {
     definition: updated,
-    stoppedInstances: reconfigured.attempted.length,
+    stoppedInstances,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
     ...(partialFailureNotice !== undefined && { notice: partialFailureNotice }),
+    ...(model !== undefined && {
+      model: {
+        appliedTo: 'member',
+        instanceId: member.instanceId,
+        providerId: model.providerId,
+        modelName: model.modelName,
+      },
+    }),
   };
 }
 

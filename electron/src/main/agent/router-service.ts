@@ -57,6 +57,12 @@ import type { AgentStopTrigger } from './runtime-registry';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
 import { closeSessionHumanRequests } from '../task/lifecycle-runs';
+// 会话临时模型不可用的类型化错误（routeUserChat 收口的 instanceof 判定）取自零依赖叶子——
+// 不从 agent-runner 取值：agent-runner 依赖本模块（memory/extraction → crud →
+// runtime-registry → 本模块），反向值引用即成环；下一条对 agent-runner 只取类型
+import { TurnModelUnavailableError } from './turn-model-unavailable-error';
+import { ModelNotConfiguredError } from './model-not-configured-error';
+import type { MemberRuntimeOptsContext } from './member-runtime-opts';
 import type { AgentRunner, TaskConfig, FinishReason } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import {
@@ -102,7 +108,10 @@ import {
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
 import { getProvider } from './provider-crud';
-import { resolveDispatchProviderId, resolveVisionCapability } from './spawn-helpers';
+import { resolveVisionCapability } from './spawn-helpers';
+// 会话临时模型解析链（spec 2026-12-15-member-session-model-override §5.3 #7 / #8、§6.4）：
+// 派发闸门的供应商与两处视觉能力都按「该会话里这个成员本轮实际使用的模型」算
+import { resolveTurnModel } from './member-model';
 import { collectRecentSessionImages } from './turn-reconstructor';
 import type { ExpandedContext } from './runtime-config';
 import type { MessageContext, LanePhase } from '../../../../renderer/src/ipc/types';
@@ -537,9 +546,15 @@ export interface RouterServiceOpts {
    * 未注入（测试/旧构造）时保持旧语义：runner 缺失 → warn 跳过。
    * scope 由 RouterService 按会话解析后传入（团队会话拉起团队作用域，2026-12-01
    * 团队作用域设计 §4.2）；生产接线 router-bootstrap → start-chain 的
-   * ensureMemberRuntime(instanceId, scope?)。
+   * ensureMemberRuntime(instanceId, scope, opts)。RouterService 两种作用域都显式传 scope；
+   * 第三参是这次拉起所在的会话（验收缺陷修复波，2026-12-18）：未配置模型的成员据此按该会话
+   * 的临时模型拉起（spec 2026-12-15 附录 C R-P14）。
    */
-  ensureRunner?: (assignmentId: string, scope?: RuntimeScope) => Promise<void>;
+  ensureRunner?: (
+    assignmentId: string,
+    scope?: RuntimeScope,
+    opts?: MemberRuntimeOptsContext,
+  ) => Promise<void>;
 }
 
 /** routeUserChat 的 plain 入参——任意输入源（event shape 适配、IPC、CLI）共用 */
@@ -648,6 +663,11 @@ export class RouterService {
    * runner 缺失时的自动拉起（同 runnerFor 的作用域解析）。作用域解析不出 → 不拉起、返回 false；
    * ensureRunner 未注入 → false；拉起抛错 → 原样上抛给调用方（调用方已有各自的 warn / 回执路径）。
    * 返回 true 仅表示 ensureRunner 已调用。
+   *
+   * 两种作用域都显式带上 scope 与 `{ sessionId }`（验收缺陷修复波，2026-12-18）：会话 id 是
+   * 未配置成员的冷启动出路的查找键（重算链按它查本会话对该成员的临时模型，spec 2026-12-15
+   * 附录 C R-P14）——四个自动拉起点（routeUserChat / 叫起 / routeDispatch / 补位启动）
+   * 都经这里，会话 id 在调用栈上现成带着。
    */
   private async pullUpRunner(sessionId: string, instanceId: string): Promise<boolean> {
     const scope = scopeForSession(sessionId, instanceId);
@@ -657,13 +677,7 @@ export class RouterService {
     }
     const { ensureRunner } = this.opts;
     if (!ensureRunner) return false;
-    if (scope.teamId === null) {
-      // 基础作用域单参调用——形状与改动前逐字节一致（既有测试的
-      // toHaveBeenCalledWith(assignmentId) 断言与 ensureMemberRuntime 的缺省参数都不受影响）
-      await ensureRunner(instanceId);
-    } else {
-      await ensureRunner(instanceId, scope);
-    }
+    await ensureRunner(instanceId, scope, { sessionId });
     return true;
   }
 
@@ -674,7 +688,9 @@ export class RouterService {
    * 不经过 TaskDispatcher——ephemeral chat 是即时响应，不走 assigned 任务队列。
    *
    * @returns 派发完成（runner.executeTask 自身 resolve 后本方法 resolve）；
-   *          runner 不存在时静默跳过并 warn 日志，不抛错。
+   *          runner 不存在时静默跳过并 warn 日志，不抛错；本回合的模型不可用时
+   *          （会话临时模型不可用，或成员三层都没有模型）同样不抛错（失败气泡已写入会话，
+   *          见方法尾部的收口；kickoff 轮除外——照旧上抛）。
    */
   async routeUserChat(input: RouteUserChatInput): Promise<void> {
     let runner = this.runnerFor(input.sessionId, input.assignmentId);
@@ -748,7 +764,27 @@ export class RouterService {
     // 停止标记复核据此恢复放行；kickoff 分支不清——kickoff 是任务宿主回合，
     // 不是用户对会话的恢复操作）
     stoppedSessions.delete(input.sessionId);
-    await this.dispatchClaimingLane(runner, input, expandedContext);
+    try {
+      await this.dispatchClaimingLane(runner, input, expandedContext);
+    } catch (err) {
+      // 本回合的模型不可用（spec 2026-12-15 §6.5 与附录 C R-P14）：会话临时模型组不出载荷，或
+      // 成员三层都没有模型——用户手输消息的回合没有启动，AgentRunner 已把失败气泡写进会话。
+      // 这里收口、不上抛，与拉起失败同口径（writeSpawnFailureBubble 只写气泡、不向调用方抛）。
+      // 上抛的话 session:send 拒绝，renderer 会把已经落库的用户消息恢复进输入框：时间线里有
+      // 正文和气泡、输入框里又出现同一段正文，修好模型后一回车就重发一遍。只认这一个错误类：
+      // 其余失败语义不变。kickoff 轮走上面的分支不经此处，照旧上抛（executor 据此把任务转
+      // failed）；回执叫起 / 周期注入回落 / 人工答复叫起各有 catch，只留气泡。车道无需收拾：
+      // 登记只在派发成功之后，占道由 dispatchChatTask 的 catch 释放。
+      if (err instanceof TurnModelUnavailableError) {
+        logger.info('本回合的模型不可用（会话临时模型不可用，或成员没有配置模型）：用户消息的回合未启动，失败提示已写入会话（不向发送方上抛）', {
+          sessionId: input.sessionId,
+          assignmentId: input.assignmentId,
+          error: err.message,
+        });
+        return;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -1020,7 +1056,7 @@ export class RouterService {
       // runtime 降级/占位行仍需正确 vision；无图消息零查询开销不附
       const visionNow =
         (input.context?.images?.length ?? 0) > 0
-          ? this.resolveTargetVision(input.assignmentId)
+          ? this.resolveTargetVision(input.sessionId, input.assignmentId)
           : undefined;
 
       // P1 Task 8（设计 2026-11-24 §6.7）：周期未闭合时新回合携带周期语境与
@@ -1411,14 +1447,21 @@ export class RouterService {
    * （AgentUnavailableError——所属插件在本工作空间已停用）换成对应的标题，不再一律
    * 说「模型服务不可用」；其余错误（含「runner 未找到」的说明文字）标题与正文逐字
    * 不变。正文形状恒为 `${标题}\n||details||\n${detail}`。
+   * 第二个类型分支（真机验收 D2 的修复，2026-12-18）：成员配置与定义都没有模型
+   * （ModelNotConfiguredError——重算链 / buildSpawnOpts 抛出的类型化错误）单独一个标题——
+   * 真实原因是「未配置」，供应商没被删、密钥也没丢，把用户引向 设置 → 模型服务 查不出问题。
    *
    * @param err 拉起失败的原因：Error 取 message、其它值取 String()，落 details 段
    */
   private writeSpawnFailureBubble(input: RouteUserChatInput, err: unknown): void {
     const detailText = err instanceof Error ? err.message : String(err);
-    const title = err instanceof AgentUnavailableError
-      ? '智能体未能启动：所属插件在本工作空间已停用'
-      : '智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发';
+    let title = '智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发';
+    if (err instanceof AgentUnavailableError) {
+      title = '智能体未能启动：所属插件在本工作空间已停用';
+    } else if (err instanceof ModelNotConfiguredError) {
+      title =
+        '智能体未能启动：该智能体没有配置模型。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发';
+    }
     let agentUserId: string | undefined;
     try {
       agentUserId = (
@@ -1513,13 +1556,14 @@ export class RouterService {
   /**
    * 多模态团队路由提示（spec 2026-09-26-image-input-multimodal §8 场景 2）：
    * 团队协作会话（有效成员 > 1）+ 接待者模型非 vision + 存在其它 vision 成员
-   * → 返回可视觉成员清单（name = agent_definitions.name、model = model_name），
-   * runtime 据此向 leader 注入一次性系统提示（不落库）。
+   * → 返回可视觉成员清单（name = agent_definitions.name、model = 该会话里该成员
+   * 本轮实际使用的模型名），runtime 据此向 leader 注入一次性系统提示（不落库）。
    *
-   * 成员 vision 与 session-ops.getSessionMembersInfo 同源——复用
-   * resolveVisionCapability 三级解析（provider_models.vision → 预设表 → false，
-   * 不在本处重复）；额外取 model_name 是 SessionMemberInfo 不携带的 hint 专属
-   * 字段，故独立 JOIN。查询失败降级 undefined（hint 是增强不是前提，与
+   * 成员模型一律经解析链 resolveTurnModel(sessionId, instanceId)（会话临时 ?? 成员配置
+   * ?? 定义，spec 2026-12-15 §5.3 #8——按定义的模型算会与会话临时模型那一轮的实际能力
+   * 脱节），视觉能力复用 resolveVisionCapability 三级解析（provider_models.vision → 预设表
+   * → false，不在此处重复）；额外取 name 是 SessionMemberInfo 之外的 hint 专属字段，故
+   * 独立 JOIN（只取名字）。查询失败降级 undefined（hint 是增强不是前提，与
    * resolveWorkspaceId 同纪律）；快速/单 agent 协作会话（成员 ≤ 1）天然不附。
    */
   private buildVisionHint(
@@ -1529,35 +1573,36 @@ export class RouterService {
     try {
       const rows = getDb()
         .prepare(
-          `SELECT m.instance_id, d.name, d.model_provider_id, d.model_name
+          `SELECT m.instance_id, d.name
            FROM session_members m
            JOIN workspace_agent_members a ON m.instance_id = a.instance_id
            JOIN agent_definitions d ON a.agent_definition_id = d.id
            WHERE m.session_id = ?
            ORDER BY m.added_at ASC`,
         )
-        .all(sessionId) as Array<{
-          instance_id: string;
-          name: string;
-          model_provider_id: string | null;
-          model_name: string;
-        }>;
+        .all(sessionId) as Array<{ instance_id: string; name: string }>;
       // 团队会话 ⇔ 有效成员 > 1（快速会话/单 agent 协作会话唯一成员 → 不附）
       if (rows.length <= 1) return undefined;
       const receiver = rows.find((r) => r.instance_id === receiverAssignmentId);
       if (!receiver) return undefined;
-      // 接待者可视觉 → 无需路由提示；def 未配 provider 时解析自然落 false
-      if (resolveVisionCapability(receiver.model_provider_id ?? '', receiver.model_name)) {
+      /** 该成员在本会话本轮的模型与视觉能力；模型解析不出（成员 / 定义都没有）时按非视觉 */
+      const visionOf = (instanceId: string): { capable: boolean; model: string } => {
+        const model = resolveTurnModel(sessionId, instanceId);
+        if (!model) return { capable: false, model: '' };
+        return {
+          capable: resolveVisionCapability(model.providerId, model.modelName),
+          model: model.modelName,
+        };
+      };
+      // 接待者可视觉 → 无需路由提示
+      if (visionOf(receiver.instance_id).capable) {
         return undefined;
       }
       const members = rows
         .filter((r) => r.instance_id !== receiverAssignmentId)
-        .filter(
-          (r) =>
-            r.model_provider_id !== null &&
-            resolveVisionCapability(r.model_provider_id, r.model_name),
-        )
-        .map((r) => ({ name: r.name, model: r.model_name }));
+        .map((r) => ({ name: r.name, ...visionOf(r.instance_id) }))
+        .filter((r) => r.capable)
+        .map((r) => ({ name: r.name, model: r.model }));
       return members.length > 0 ? { members } : undefined;
     } catch (err) {
       logger.warn('visionHint 成员解析失败（降级不附）', {
@@ -1570,27 +1615,20 @@ export class RouterService {
 
   /**
    * 目标 agent 的 vision 能力解析（Task 9 D3，spec §8 dispatch 附图过滤）。
-   * instance_id → workspace_agent_members → agent_definitions 的 model 信息，
-   * 经 resolveVisionCapability（provider_models 覆盖 → preset，DB 失败降级
-   * preset-only）。查询失败 / 目标不在 workspace → false（fail-safe 剥图——
-   * 宁可不传图也不给非视觉模型塞 base64）。
+   * 模型经解析链 resolveTurnModel(sessionId, targetAssignmentId)——该会话里这个成员
+   * 本轮实际使用的模型（会话临时 ?? 成员配置 ?? 定义，spec 2026-12-15 §5.3 #8），再经
+   * resolveVisionCapability（provider_models 覆盖 → preset，DB 失败降级 preset-only）。
+   * 查询失败 / 目标不在 workspace / 模型解析不出 → false（fail-safe 剥图——宁可不传图
+   * 也不给非视觉模型塞 base64）。
    */
-  private resolveTargetVision(targetAssignmentId: string): boolean {
+  private resolveTargetVision(sessionId: string, targetAssignmentId: string): boolean {
     try {
-      const def = getDb()
-        .prepare(
-          `SELECT d.model_provider_id AS providerId, d.model_name AS modelName
-           FROM workspace_agent_members m
-           JOIN agent_definitions d ON m.agent_definition_id = d.id
-           WHERE m.instance_id = ?`,
-        )
-        .get(targetAssignmentId) as
-        | { providerId: string | null; modelName: string }
-        | undefined;
-      if (!def) return false;
-      return resolveVisionCapability(def.providerId ?? '', def.modelName);
+      const model = resolveTurnModel(sessionId, targetAssignmentId);
+      if (!model) return false;
+      return resolveVisionCapability(model.providerId, model.modelName);
     } catch (err) {
       logger.warn('dispatch 附图：目标 vision 解析失败，fail-safe 按非视觉剥图', {
+        sessionId,
         targetAssignmentId,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1794,7 +1832,10 @@ export class RouterService {
     // 都不重算，控制方裁定）→ admitOrEnqueue 分流。
     let providerId: string | null;
     try {
-      providerId = resolveDispatchProviderId(assignmentId);
+      // 闸门认实际供应商（spec 2026-12-15-member-session-model-override §6.4）：会话临时 ??
+      // 成员配置 ?? 定义——闸门模块在解析链的 import 闭包里、import 不到解析链，会话感知的
+      // 解析放在这里，解析出的供应商作为参数交给闸门（闸门把它记进该链的在跑登记）
+      providerId = resolveTurnModel(roomId, assignmentId)?.providerId ?? null;
     } catch (err) {
       // fail-safe 与闸门 capFor 同向（spec §5.3：解析不了 → 不限、不计数）：
       // 此时链已 register、锚点已维护，解析抛错炸掉派发的话链永远等不到
@@ -1830,7 +1871,7 @@ export class RouterService {
         imageContext = {
           skills: [],
           files: [],
-          images: this.resolveTargetVision(assignmentId) ? windowImages : [],
+          images: this.resolveTargetVision(roomId, assignmentId) ? windowImages : [],
           droppedImages: [],
         };
       }
@@ -1871,7 +1912,7 @@ export class RouterService {
       body,
       streamSessionId,
       // 子代理多模态能力同样每派发现解析（热 runtime 快照可能过期）
-      ...(windowImages.length > 0 ? { vision: this.resolveTargetVision(assignmentId) } : {}),
+      ...(windowImages.length > 0 ? { vision: this.resolveTargetVision(roomId, assignmentId) } : {}),
       dispatchContext: {
         fromAssignmentId: dispatchFrom,
         task_id: taskId,

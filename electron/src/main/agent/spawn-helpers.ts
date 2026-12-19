@@ -47,13 +47,13 @@ import {
   resolveStreamIdleTimeoutMsOverride,
   type ModelProvider,
 } from './provider-crud';
-import { resolveAgentModelRef } from './agent-model-ref';
 // 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：插件自带的智能体在所属插件停用的
 // 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db。
 // 同一模块的 agentUnavailableReason 给派发快照做名单排除（§3.3(c)）：可用性判定只此一个入口
 import { agentUnavailableReason, assertAgentDefAvailable } from './definition-availability';
+import { ModelNotConfiguredError } from './model-not-configured-error';
 import { getSecret } from '../storage/keychain';
-import { getDb } from '../storage/db';
+import { getDb, tableExists } from '../storage/db';
 import { logger } from '../logger';
 import { getMcpConfig } from '../mcp/host-manager';
 import {
@@ -186,17 +186,56 @@ export function buildDispatchSnapshot(
 }
 
 /**
- * 解析 assignment 启动用的 API key：
- * 1. 优先读 keychain 'agent.<instanceId>.api_key_override'
- * 2. fallback 到 'provider.<providerId>.api_key'
+ * 成员的覆盖密钥绑定在哪个供应商上（spec 2026-12-15-member-session-model-override §5.4）。
+ * 读成员行两列：标志位 0（没有覆盖密钥）时归属恒 null——残留的归属列不冒充「有覆盖密钥」。
+ * 成员表不存在（没跑迁移的库）/ 成员行不存在 → null（没有绑定可言）。判定口径同 tableExists：
+ * 只有 sqlite_master 明确说没有这张表才静默，真实读库故障照常向上抛。
+ */
+function apiKeyOverrideBinding(instanceId: string): { hasOverride: boolean; providerId: string | null } {
+  if (!tableExists('workspace_agent_members')) return { hasOverride: false, providerId: null };
+  const row = getDb()
+    .prepare(
+      `SELECT api_key_override, api_key_override_provider_id
+         FROM workspace_agent_members WHERE instance_id = ?`,
+    )
+    .get(instanceId) as
+    | { api_key_override: number; api_key_override_provider_id: string | null }
+    | undefined;
+  if (!row || row.api_key_override !== 1) return { hasOverride: false, providerId: null };
+  return { hasOverride: true, providerId: row.api_key_override_provider_id };
+}
+
+/**
+ * 解析 assignment 启动用的 API key。调用方传的 providerId 必须是**实际使用的供应商**
+ *（spec 2026-12-15-member-session-model-override §5.4）：
+ * 1. 成员的覆盖密钥（keychain 'agent.<instanceId>.api_key_override'）——绑定「成员 + 供应商」：
+ *    仅当成员行的归属 === providerId 才用。成员配置 / 会话临时模型换到别的供应商时，
+ *    为原供应商录的密钥不会发给新供应商的端点。
+ * 2. 否则 fallback 到 'provider.<providerId>.api_key'
  * 3. 都没有则抛错（提示用户检查供应商设置）
+ * 存量未回填的行（标志 1、归属 NULL：定义没有模型、迁移回填不到）按不生效处理并留一行日志。
+ *
+ * 调用方一律传**实际使用的供应商**（经解析链 agent/member-model 得出）：拉起链三处
+ * （member-runtime-opts / init-runtime / ipc.handlers 的 agent:start）、buildTurnModelOverride、
+ * 后台调用（memory/extraction 的记忆提取与压缩摘要、im/session-naming 的会话命名）。
+ * 唯二例外：ipc.handlers 的 agent:addMember / agent:enablePreset 传定义的供应商——成员刚
+ * 建立，必然还没有成员配置，定义的供应商就是实际供应商。
  */
 export async function resolveApiKey(
   instanceId: string,
   providerId: string,
 ): Promise<string> {
-  const override = await getSecret(`agent.${instanceId}.api_key_override`);
-  if (override) return override;
+  const binding = apiKeyOverrideBinding(instanceId);
+  if (binding.hasOverride && binding.providerId === null) {
+    logger.warn('成员的覆盖密钥未绑定供应商，不生效（存量行的定义没有模型、迁移未回填）', {
+      instanceId,
+      providerId,
+    });
+  }
+  if (binding.hasOverride && binding.providerId === providerId) {
+    const override = await getSecret(`agent.${instanceId}.api_key_override`);
+    if (override) return override;
+  }
   const providerKey = await getSecret(`provider.${providerId}.api_key`);
   if (!providerKey) {
     throw new Error(`供应商 API key 丢失，请检查设置 → 供应商（providerId=${providerId}）`);
@@ -388,19 +427,24 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
   return getPresetModel(provider.presetKey, modelId)?.vision === true;
 }
 
+// 派发目标的供应商解析（原 resolveDispatchProviderId）已移至 RouterService.routeDispatch——经解析链认会话临时模型。
+
 /**
- * 解析派发目标实例的供应商 id（并发上限 spec 2026-11-28 §5.3）。
- * 委托叶子模块 agent-model-ref 的 resolveAgentModelRef（与闸门 isBlockedForResume
- * 同一份数据源，评审裁定收敛单点——原三处逐字拷贝已漂移）；成员行缺失 / 定义未配
- * 供应商 → null（闸门按「无法解析 → 不限、不计数」处理）。查询异常直接向上抛，
- * 由派发路径决定降级。
+ * 组⑤启停：spawn 时过滤 mcpNames——已注册且 enabled=false 的排除（禁用 MCP
+ * 不进 agent 工具面）；未注册名保留（悬空引用语义归 listDanglingMcpRefs，
+ * 不在 spawn 层吞掉）。
  */
-export function resolveDispatchProviderId(instanceId: string): string | null {
-  return resolveAgentModelRef(instanceId)?.providerId ?? null;
+export function filterEnabledMcps(names: string[]): string[] {
+  return names.filter((name) => getMcpConfig(name)?.enabled !== false);
 }
 
 /**
  * 构建完整的 AgentRuntimeOpts，供 spawnAgent 使用。
+ *
+ * 入参 def 须是**有效定义**（spec 2026-12-15-member-session-model-override §5.3）：
+ * 拉起链已把成员配置压在定义的模型三字段上（applyMemberModel 的产出），本函数不再读
+ * 成员配置。直接传定义本身只适用于刚建立的成员（agent:addMember / agent:enablePreset
+ * ——成员刚建立，必然还没有成员配置）。
  *
  * v1.3 改造：
  *   1. role 来自 assignment（外部传入）；subAgents 按 main 的 instanceId 查同 ws subs；
@@ -418,15 +462,6 @@ export function resolveDispatchProviderId(instanceId: string): string | null {
  * 的读取与校验一概不做。手动启动 / 开机恢复 / 消息与任务懒拉起 / 配置变更重配置
  * 都经本函数取 opts，闸只设这一处。
  */
-/**
- * 组⑤启停：spawn 时过滤 mcpNames——已注册且 enabled=false 的排除（禁用 MCP
- * 不进 agent 工具面）；未注册名保留（悬空引用语义归 listDanglingMcpRefs，
- * 不在 spawn 层吞掉）。
- */
-export function filterEnabledMcps(names: string[]): string[] {
-  return names.filter((name) => getMcpConfig(name)?.enabled !== false);
-}
-
 export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentRuntimeOpts> {
   const {
     instanceId,
@@ -442,9 +477,10 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   // 不是缺 provider 之类的次生错误
   assertAgentDefAvailable(def.id, workspaceId, def.name);
 
-  // 校验 def 已配置 provider
+  // 校验 def 已配置 provider。类型化错误（ModelNotConfiguredError）：接待路由的失败气泡按它
+  // 换标题——「未配置模型」不再说成「模型服务不可用」（真机验收 D2 的修复，2026-12-18）；message 不变
   if (!def.modelProviderId) {
-    throw new Error(
+    throw new ModelNotConfiguredError(
       `agent 定义「${def.name}」未配置 modelProviderId，请到 Agent 库配置`,
     );
   }
@@ -541,6 +577,9 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     // runtime-entry runChatLoop 把此字段原样塞给 createLLMProvider 的 model.provider；
     // 非 anthropic.com 域名的 Anthropic 兼容供应商不再被 baseUrl 启发式误判为 openai。
     modelName: def.modelName,
+    // 有效定义的供应商（主进程侧元数据，子进程不消费）：池内重配置钉住底座模型时靠它。
+    // 取已解析出的 provider 的 id（不另读定义的模型字段——直读锁的命中数不变）
+    modelProviderId: provider.id,
     modelBaseUrl: provider.baseUrl,
     modelPlatform: provider.platform,
     llmApiKey,

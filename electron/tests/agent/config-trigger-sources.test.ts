@@ -564,7 +564,9 @@ describe('触发源 4：成员 API key override（agent:setMemberApiKeyOverride 
     const mark = spawned.length;
     const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
     expect(handler).toBeDefined();
-    expect(await handler!(null, m1, 'override-key')).toEqual({ ok: true });
+    // 末参 = 这把密钥属于哪个供应商（覆盖密钥绑定「成员 + 供应商」，spec 2026-12-15 §5.4）：
+    // 绑到成员生效模型的供应商上，重配置后的 resolveApiKey 才会用它
+    expect(await handler!(null, m1, 'override-key', PROVIDER)).toEqual({ ok: true });
 
     // key 已落 keychain override（resolveApiKey 的优先读源）
     expect(secretStore.get(`agent.${m1}.api_key_override`)).toBe('override-key');
@@ -594,7 +596,7 @@ describe('触发源 4：成员 API key override（agent:setMemberApiKeyOverride 
 
     const mark = spawned.length;
     const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
-    expect(await handler!(null, m1, 'override-key-2')).toEqual({ ok: true });
+    expect(await handler!(null, m1, 'override-key-2', PROVIDER)).toEqual({ ok: true });
 
     // 恰一条新 spawn、落在 m1；m2 的池保持旧配置
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
@@ -771,7 +773,7 @@ describe('触发源失败面：重配置失败只 warn、写操作照常成功',
     startChainGate.failFor = { teamId: null, message: '重算失败（测试注入）' };
 
     const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
-    expect(await handler!(null, m1, 'override-key')).toEqual({ ok: true });
+    expect(await handler!(null, m1, 'override-key', PROVIDER)).toEqual({ ok: true });
 
     expect(secretStore.get(`agent.${m1}.api_key_override`)).toBe('override-key');
     const row = getDb()
@@ -857,7 +859,7 @@ describe('触发源 .catch 兜底：重配置入口本身 reject（T6）', () =>
     rejectRegistry.on = true;
 
     const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
-    expect(await handler!(null, m1, 'override-key')).toEqual({ ok: true });
+    expect(await handler!(null, m1, 'override-key', PROVIDER)).toEqual({ ok: true });
 
     expect(secretStore.get(`agent.${m1}.api_key_override`)).toBe('override-key');
     await waitForWarn('成员 API key 更新后的重配置失败（key 已写入）');

@@ -14,6 +14,8 @@
 //   所属插件在本工作空间已停用的插件智能体：跳过（可用性每次现算，2026-12-05 插件
 //   总闸覆盖插件智能体；在线意图不动，info 留痕）。
 //   团队作用域不预热——首次有消息 / 任务时由 RouterService 懒拉起（设计 §4.4 / U4）。
+//   模型取成员生效模型（spec 2026-12-15-member-session-model-override §5.3 #2）：成员在本
+//   工作空间自己配了模型时恢复用它——定义没有模型、成员配了的成员照常恢复。
 //
 // 启动 RouterService 由 router-bootstrap 内部完成（setRouterService 调用同步发生）；
 // 本函数返回 void，调用方无需拿到 RouterService 实例。
@@ -28,6 +30,7 @@ import {
 } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { memberUnavailableReason } from './definition-availability';
+import { applyMemberModel, readMemberModelOverride } from './member-model';
 
 /**
  * task-driven runtime 初始化：遍历所有 workspace 的成员，
@@ -39,7 +42,7 @@ import { memberUnavailableReason } from './definition-availability';
  *   2. member.lastRunning === false → 跳过（用户主动下线意图，不自动恢复）
  *   3. 成员不可用（所属插件在本工作空间已停用）→ 跳过（info 留痕；在线意图不动）
  *   4. def 不存在 → 跳过
- *   5. def.modelProviderId 为空 → 跳过（未配置 provider）
+ *   5. 成员生效模型没有供应商（定义与成员配置都没有模型）→ 跳过（未配置 provider）
  */
 export async function initTaskDrivenRuntime(): Promise<void> {
   for (const ws of listWorkspaces()) {
@@ -55,7 +58,9 @@ export async function initTaskDrivenRuntime(): Promise<void> {
       }
       const def = getAgentDefinition(member.agentDefinitionId);
       if (!def) continue;
-      if (!def.modelProviderId) {
+      // 有效定义：成员配置压在定义的模型三字段上（没有成员配置时就是定义本身）
+      const effectiveDef = applyMemberModel(def, readMemberModelOverride(member.instanceId));
+      if (!effectiveDef.modelProviderId) {
         logger.warn('Agent 未配置 modelProviderId，跳过 task-driven 初始化', {
           instanceId: member.instanceId, slug: def.slug,
         });
@@ -63,15 +68,16 @@ export async function initTaskDrivenRuntime(): Promise<void> {
       }
 
       try {
-        // v2（Task 10）：agent 无 Matrix 凭据，仅需解析 LLM API key
-        const llmApiKey = await resolveApiKey(member.instanceId, def.modelProviderId);
+        // v2（Task 10）：agent 无 Matrix 凭据，仅需解析 LLM API key——按实际使用的供应商
+        //（spec 2026-12-15 §5.4）
+        const llmApiKey = await resolveApiKey(member.instanceId, effectiveDef.modelProviderId);
 
         const runtimeConfig = await buildSpawnOpts({
           instanceId: member.instanceId,
           agentUserId: member.agentUserId,
           workspaceId: ws.id,
           workspaceDir: ws.directoryPath,
-          def,
+          def: effectiveDef,
           llmApiKey,
         });
 

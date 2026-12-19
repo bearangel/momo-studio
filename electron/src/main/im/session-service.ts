@@ -580,7 +580,14 @@ export async function handleSessionCommand(input: {
     }),
   );
 
-  const { summary } = await generateCompaction({ sessionId: input.sessionId, conversation });
+  // /compact 命令没有发起回合：摘要按会话接待成员（主智能体）在本会话的实际模型生成
+  // （spec 2026-12-15-member-session-model-override §5.3 #11）；没有接待成员时传空串——
+  // 解析不出模型，由 generateCompaction 报「未配置可用模型服务」
+  const { summary } = await generateCompaction({
+    sessionId: input.sessionId,
+    conversation,
+    instanceId: getSessionMembersInfo(input.sessionId).find((m) => m.isLeader)?.instanceId ?? '',
+  });
 
   // covered_until = 最后一条被覆盖消息（头部末条）的 createdAt（spec §4.5；
   // head 非空已由上方 throw 保证）

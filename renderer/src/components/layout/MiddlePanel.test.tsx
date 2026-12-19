@@ -513,3 +513,79 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     expect(screen.queryByTestId('remote-session-panel-stub')).not.toBeInTheDocument();
   });
 });
+
+// ── 会话头部模型芯片（spec 2026-12-15-member-session-model-override §9.3）─────────
+// 只在 kind === 'chat' 且非只读的会话渲染；位置在对象胶囊右侧。芯片本体（三态、浮层、同步弹窗）
+// 由 SessionModelChip.test.tsx 覆盖，这里锁「在哪儿渲染、什么情况下不渲染」。
+describe('MiddlePanel 会话头部模型芯片（spec 2026-12-15 §9.3：只在普通会话渲染）', () => {
+  function seedModelSession(extra: Partial<SessionSummary> = {}): void {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [
+        {
+          id: 'sess-model',
+          workspaceId: 'w1',
+          title: '会话',
+          titleAuto: false,
+          kind: 'chat',
+          lastMessageAt: 1700000000000,
+          pinnedAt: null,
+          groupId: null,
+          groupName: null,
+          sessionType: 'quick',
+          teamId: null,
+          teamName: null,
+          delegationRole: null,
+          readOnly: false,
+          taskId: null,
+          members: [
+            {
+              instanceId: 'inst-1',
+              agentName: '通用助手',
+              iconEmoji: '🤖',
+              lastRunning: true,
+              isLeader: true,
+              configuredModel: { providerId: 'p-glm', modelName: 'glm-4.7' },
+              sessionModel: null,
+            },
+          ],
+          ...extra,
+        },
+      ],
+      activeSessionId: 'sess-model',
+      members: [],
+    });
+  }
+
+  it('普通会话（kind=chat、非只读）→ 对象胶囊右侧渲染模型芯片（显示主智能体的配置模型）', () => {
+    seedModelSession();
+    render(ui());
+    const chip = screen.getByTestId('session-model-chip');
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('glm-4.7');
+    const capsule = screen.getByTestId('session-target-capsule');
+    // 芯片在对象胶囊之后（DOM 序 = 视觉上的左右）
+    expect(capsule.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 在弹性空隙与右侧工具区之前
+    expect(chip.compareDocumentPosition(screen.getByTestId('right-dock-stub')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('任务执行会话（kind=task_execution）→ 不渲染芯片', () => {
+    seedModelSession({ kind: 'task_execution', delegationRole: 'out', readOnly: true, taskId: 'T-1' });
+    render(ui());
+    expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
+
+  it('只读会话（委派跟踪，readOnly=true）→ 不渲染芯片', () => {
+    seedModelSession({ delegationRole: 'out', readOnly: true, taskId: 'T-2' });
+    render(ui());
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+    expect(screen.getByText('会话')).toBeInTheDocument();
+  });
+
+  it('普通会话没有任何成员 → 不渲染芯片（没有可切换的对象）', () => {
+    seedModelSession({ members: [] });
+    render(ui());
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
+});

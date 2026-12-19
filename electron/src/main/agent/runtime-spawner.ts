@@ -201,6 +201,10 @@ interface CompactionRequestChildMsg {
  *   generateCompaction 成功 → upsertSessionCompaction（covered_until 用请求自带值）
  *   → 回写 { type:'compaction:result', ok:true, summary }；异常回写 ok:false + error。
  *
+ * instanceId = 发起请求的子进程所属成员（调用方从 spawn 闭包的
+ * runtimeConfig.agentAssignmentId 取——消息体里没有、也不该由子进程自报）：压缩摘要跟随
+ * 该成员在**本会话**的实际模型（spec 2026-12-15-member-session-model-override §5.3 #11）。
+ *
  * 独立导出（respond 注入）而非内联在 messageHandler——契约测试不经真实 fork
  * 直接锁线协议两端形状。返回 false 表示消息不属于本分支（messageHandler 继续
  * 走后续 chunk 转发路径）。
@@ -208,6 +212,7 @@ interface CompactionRequestChildMsg {
 export async function handleCompactionRequestMsg(
   msg: unknown,
   respond: (payload: CompactionResultMsg) => void,
+  instanceId: string,
 ): Promise<boolean> {
   if (typeof msg !== 'object' || msg === null) return false;
   const m = msg as CompactionRequestChildMsg;
@@ -223,7 +228,7 @@ export async function handleCompactionRequestMsg(
   const conversation = typeof m.conversation === 'string' ? m.conversation : String(m.conversation ?? '');
 
   try {
-    const { summary } = await generateCompaction({ sessionId, conversation });
+    const { summary } = await generateCompaction({ sessionId, conversation, instanceId });
     upsertSessionCompaction(sessionId, summary, coveredUntil);
     respond({ type: 'compaction:result', streamSessionId, ok: true, summary });
   } catch (err) {
@@ -501,9 +506,10 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
       return;
     }
     // 压缩桥（spec §4.4）：子进程 requestCompaction 的 compaction:request——
-    // 主进程 CompactionService 生成结构化摘要并落库后回写配对结果
+    // 主进程 CompactionService 生成结构化摘要并落库后回写配对结果。发起压缩的成员
+    // 取 spawn 闭包的 agentAssignmentId（哪个子进程发的请求就是哪个成员发起的）
     if (m.type === 'compaction:request') {
-      await handleCompactionRequestMsg(m, sendCompactionResult);
+      await handleCompactionRequestMsg(m, sendCompactionResult, runtimeConfig.agentAssignmentId);
       return;
     }
     // MCP 桥（P2 Task 9）：子进程 mcp-bridge.ts 的工具发现/调用请求，复用

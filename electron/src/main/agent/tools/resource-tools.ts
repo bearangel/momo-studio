@@ -9,14 +9,20 @@ import type { ToolCatalogEntry, ToolMeta } from './catalog-entry';
 import type { ToolContext, ToolModule } from './types';
 import { buildCatalog } from './catalog-entry';
 
-type OpCaller = (op: string, args: Record<string, unknown>) => Promise<unknown>;
+/**
+ * op 调用器：生产默认 requestResourceOp；测试注入 fake（momo-test-rules）。
+ * 第三参 sessionId（可选）= 发起本次 op 的回合所在会话——只有 describeAgent 用（报成员在
+ * 本会话的实际模型，spec 2026-12-15-member-session-model-override §5.3 #12），别的 op 不传
+ *（两参调用，旧形状不变）。
+ */
+type OpCaller = (op: string, args: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
 
 // 生产默认 op 调用器：动态 import 打破循环依赖（resource-ops-bridge → session-service
 // → … → tools/catalog 会在本模块求值期间回环；eager import 会拿到部分导出，
 // index.ts 注册时 new ResourceTools() 即 undefined）。桥在首次 execute 时才加载——
 // 届时模块图已稳定；execute 本就 async，语义不变。
-const defaultCallOp: OpCaller = (op, args) =>
-  import('../resource-ops-bridge').then((m) => m.requestResourceOp(op, args));
+const defaultCallOp: OpCaller = (op, args, sessionId) =>
+  import('../resource-ops-bridge').then((m) => m.requestResourceOp(op, args, sessionId));
 
 /** 工具名 → op 名映射（单点，防漂移） */
 const TOOL_TO_OP: Record<string, string> = {
@@ -176,7 +182,7 @@ export class ResourceTools implements ToolModule {
       {
         name: 'describe_agent',
         description:
-          '盘点定位：改动任何 agent 能力前先调用本工具看清现状。返回定义（defaultTools/defaultMcps/defaultSkills/deniedTools）、成员运行态、三层合并后的生效能力集（含能力来源归属）与跨工作空间成员数。agent 可传 instanceId 或 slug。免确认（只读），但拿结果向用户复述时照常复述。',
+          '盘点定位：改动任何 agent 能力前先调用本工具看清现状。返回定义（defaultTools/defaultMcps/defaultSkills/deniedTools）、成员运行态、三层合并后的生效能力集（含能力来源归属）与跨工作空间成员数。模型看两处：model 是该成员在本会话实际使用的模型（会话临时 ?? 成员单独配置 ?? 定义，含来源 source）；modelOverride 是成员单独配置的模型（null = 跟随定义）。definition 里的模型是定义上的值——成员单独配置过模型时，它与实际使用的不同。agent 可传 instanceId 或 slug。免确认（只读），但拿结果向用户复述时照常复述。',
         inputSchema: {
           type: 'object',
           properties: { agent: { type: 'string', description: 'instanceId 或 slug' } },
@@ -220,7 +226,7 @@ export class ResourceTools implements ToolModule {
       {
         name: 'update_agent_profile',
         description:
-          '编辑 agent 定义档案（名称 / 描述 / systemPrompt / 图标 / 模型绑定 / deniedTools）。model 用 list_models 的 providerId/modelId；deniedTools 是整列覆盖不是增量。恒确认：任何字段都会弹用户确认卡（systemPrompt / model / deniedTools 都改变 agent 行为面，统一一档防轻字段绕档），被拒后不得重试，先与用户对齐意图。builtin 定义只读会被拒绝，改道向用户说明。生效：若目标是发起者自身（或其定义）则回合结束后自动生效；其它运行实例池内重配置，下一轮生效（不停机）。',
+          '编辑智能体。名称 / 描述 / systemPrompt / 图标 / deniedTools 改的是 agent 定义（定义是全局的，同名智能体在各工作空间一起变）；model 改的是该成员在当前工作空间的模型配置——不动定义，也不影响其它成员，思维配置跟随模型级。model 用 list_models 的 providerId/modelId；deniedTools 是整列覆盖不是增量。恒确认：任何字段都会弹用户确认卡（systemPrompt / model / deniedTools 都改变 agent 行为面，统一一档防轻字段绕档），被拒后不得重试，先与用户对齐意图。builtin 定义只读：只带 model 可以改（模型是成员级配置），带其它字段会被拒绝，改道向用户说明。生效：若目标是发起者自身（或其定义）则回合结束后自动生效；其它运行实例池内重配置，下一轮生效（不停机）。结果的 model 段是实际落位的模型（写在成员上）；definition 段的模型仍是定义上的值，改 model 后不会变。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -298,11 +304,19 @@ export class ResourceTools implements ToolModule {
   async execute(
     name: string,
     args: Record<string, unknown>,
-    _ctx: ToolContext,
+    ctx: ToolContext,
   ): Promise<string> {
     const op = TOOL_TO_OP[name];
     if (!op) throw new Error(`未知资源工具: ${name}`);
-    const result = await this.callOp(op, args ?? {});
+    // 回合所在会话只随 describeAgent 带给主进程（它要报成员在**本会话**的实际模型）；其它 op
+    // 不带——写入类 op 不需要知道会话，协议面收窄到唯一的消费方。没有会话（夹具 / 非回合
+    // 调用）或不是 describeAgent 时不传第三参——两参调用形状不变
+    const sessionId =
+      op === 'describeAgent' && typeof ctx.roomId === 'string' && ctx.roomId ? ctx.roomId : undefined;
+    const result =
+      sessionId === undefined
+        ? await this.callOp(op, args ?? {})
+        : await this.callOp(op, args ?? {}, sessionId);
     return JSON.stringify(result, null, 2);
   }
 }

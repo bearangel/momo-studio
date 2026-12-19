@@ -60,9 +60,12 @@ beforeEach(() => {
     `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
      VALUES ('ws1', 'WS一', '', '/tmp', 0, '@owner', '📁')`,
   ).run();
+  // 定义带模型 = 配置过的成员（本文件的续跑用例都以「成员有可用模型」为前提）：回合起点对
+  // 「成员在、三层都没有模型」失败关闭（spec 2026-12-15 附录 C R-P14），定义留空的话续跑轮
+  // 会在派发前以明确错误收尾。供应商行不需要存在——这一层不按轮下发，不解析供应商
   db.prepare(
-    `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name)
-     VALUES ('def1', 'A', 'a', '1', 'p', 'm')`,
+    `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, model_provider_id)
+     VALUES ('def1', 'A', 'a', '1', 'p', 'm', 'prov-scope-test')`,
   ).run();
   db.prepare(
     `INSERT INTO workspace_agent_members

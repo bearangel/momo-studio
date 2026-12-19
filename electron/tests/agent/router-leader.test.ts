@@ -56,6 +56,7 @@ import {
   __resetPendingDispatchesForTest,
 } from '../../src/main/im/session-service';
 import { RouterService } from '../../src/main/agent/router-service';
+import { baseScope } from '../../src/main/agent/runtime-scope';
 import { onLeaderFinal } from '../../src/main/im/session-naming';
 import {
   __routeChunkToBufferForTest,
@@ -279,7 +280,8 @@ describe('契约③：接待者离线（lastRunning=false）→ 自动拉起后�
     await sendUserMessage({ sessionId: s.id, body: '在吗' });
 
     expect(ensureRunner).toHaveBeenCalledTimes(1);
-    expect(ensureRunner).toHaveBeenCalledWith('inst-lead');
+    // 第三实参是这条消息所在的会话（未配置成员的冷启动出路按它查会话临时模型，spec 2026-12-15 附录 C R-P14）
+    expect(ensureRunner).toHaveBeenCalledWith('inst-lead', baseScope('inst-lead'), { sessionId: s.id });
     // start 后派发：executeTask 收到目标会话 + 消息体
     expect(executeTask).toHaveBeenCalledTimes(1);
     const task = executeTask.mock.calls[0]![0] as { executionSessionId: string; body: string };
@@ -523,7 +525,8 @@ describe('零 runner bootstrap：RouterService 在零 runner 状态也被创建�
     await sendUserMessage({ sessionId: s.id, body: '重启后第一条消息' });
 
     expect(ensureMemberRuntimeMock).toHaveBeenCalledTimes(1);
-    expect(ensureMemberRuntimeMock).toHaveBeenCalledWith('inst-lead');
+    // 生产接线 ensureRunner = ensureMemberRuntime：三个实参 = (成员, 作用域, 这条消息所在的会话)
+    expect(ensureMemberRuntimeMock).toHaveBeenCalledWith('inst-lead', baseScope('inst-lead'), { sessionId: s.id });
     expect(executeTask).toHaveBeenCalledTimes(1);
     const task = executeTask.mock.calls[0]![0] as { executionSessionId: string; body: string };
     expect(task.executionSessionId).toBe(s.id);

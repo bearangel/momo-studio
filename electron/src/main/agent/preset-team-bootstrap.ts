@@ -13,7 +13,8 @@
 //      renderer 应答后立刻 listTeams 不得扑空）。
 // 对目标工作空间：
 //   1. 一次性 flag（kv_store，键 shanhaiPreset:<wsId>）已置 → 跳过
-//   2. 模型绑定来源回退链：工作空间默认 agent 成员 def 的 modelProviderId/modelName →
+//   2. 模型绑定来源回退链：工作空间默认 agent 成员的配置模型（成员配置 ?? 定义，经解析链
+//      resolveMemberModel——spec 2026-12-15-member-session-model-override §5.3 #4）→
 //      全局默认聊天模型（getGlobalSettings().defaultChatModel，「设置 → 默认模型」；与
 //      plugin/agent-sync resolveModelBinding 同款判定：provider 行须仍在，否则是悬空引用、
 //      不可用）→ 都没有则本次跳过、不置 flag（下次启动重试）
@@ -40,8 +41,9 @@ import { getDb } from '../storage/db';
 import { getGlobalSettings } from '../settings/crud';
 import { getWorkspace, listWorkspaces } from '../workspace/crud';
 import type { Workspace } from '../workspace/types';
-import { getAgentDefinition, getMemberByInstanceId } from './agent-queries';
+import { getMemberByInstanceId } from './agent-queries';
 import { getProvider } from './provider-crud';
+import { resolveMemberModel } from './member-model';
 import { assemblePresetTeam, SHANHAI_ROSTER, type PresetTeamBinding } from './preset-team';
 
 /** 一次性 flag 键前缀；完整键 = 前缀 + workspaceId */
@@ -99,15 +101,19 @@ function usableBinding(
   return { modelProviderId, modelName: name };
 }
 
-/** 来源 ①：工作空间默认 agent 成员的 def 绑定 */
+/**
+ * 来源 ①：工作空间默认 agent 成员的配置模型（成员配置 ?? 定义）。
+ * 默认成员在本工作空间单独配了模型时取它配置的——团队跟的是这个成员实际在用的模型；
+ * 配置不可用（定义没有模型且成员没配 / 指向已删的供应商）时该档不可用，交给回退链。
+ */
 function fromWorkspaceDefault(workspace: Workspace): BindingSource | null {
   if (!workspace.defaultAgentInstanceId) return null;
   const member = getMemberByInstanceId(workspace.defaultAgentInstanceId);
   // 成员行缺失 / 跨 ws 脏数据 → 该档不可用（default_agent_instance_id 有 FK，理论不可达）
   if (!member || member.workspaceId !== workspace.id) return null;
-  const def = getAgentDefinition(member.agentDefinitionId);
-  if (!def) return null;
-  return usableBinding(def.modelProviderId, def.modelName);
+  const model = resolveMemberModel(member.instanceId);
+  if (!model) return null;
+  return usableBinding(model.providerId, model.modelName);
 }
 
 /** 来源 ②：全局默认聊天模型（设置 → 默认模型） */

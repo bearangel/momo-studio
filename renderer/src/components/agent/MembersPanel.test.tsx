@@ -17,6 +17,11 @@
 // 工作空间停用的成员**保留并标「插件已停用」**：状态胶囊第三态、不渲染启动 / 停止、「设为默认」
 // 禁用，编辑 / 移出照常。在线 / 不可用一律经 lib/member-status 判（被挂起的成员仍保留
 // lastRunning = true，夹具照此造，才能杀死「仍按 lastRunning 判」的变异）。
+//
+// 卡片的模型名（2026-12-15 成员级模型配置，spec §9.2）：显示生效模型（member.effectiveModel =
+// 成员配置 ?? 定义，electron rowToMember 恒带键），不再读 def.modelName；成员单独设置了模型时
+// 带「单独设置」中性徽标（右缘、不进文档流、悬停让位——底行右端是 hover 操作行的常驻占位）。
+// 夹具按真实载荷形状带 modelOverride / effectiveModel / apiKeyOverrideProviderId。
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,7 +105,7 @@ const DEF_2: AgentDefinition = {
   modelName: 'claude-sonnet',
 };
 
-/** 默认会话智能体（inst-1，运行中） */
+/** 默认会话智能体（inst-1，运行中）；模型跟随定义 def-1（p1 / gpt-4o） */
 const MEMBER_DEFAULT: WorkspaceAgentMember = {
   instanceId: 'inst-1',
   workspaceId: 'ws-1',
@@ -111,9 +116,12 @@ const MEMBER_DEFAULT: WorkspaceAgentMember = {
   hasApiKeyOverride: false,
   lastRunning: true,
   createdAt: '',
+  modelOverride: null,
+  effectiveModel: { providerId: 'p1', modelName: 'gpt-4o', thinkingJson: null },
+  apiKeyOverrideProviderId: null,
 };
 
-/** 普通成员（inst-2，已停止） */
+/** 普通成员（inst-2，已停止）；模型跟随定义 def-2（p2 / claude-sonnet） */
 const MEMBER_NORMAL: WorkspaceAgentMember = {
   ...MEMBER_DEFAULT,
   instanceId: 'inst-2',
@@ -121,6 +129,20 @@ const MEMBER_NORMAL: WorkspaceAgentMember = {
   agentUserId: '@reviewer:local',
   agentName: '评审员',
   lastRunning: false,
+  effectiveModel: { providerId: 'p2', modelName: 'claude-sonnet', thinkingJson: null },
+};
+
+/**
+ * 单独设置了模型的成员（inst-4；定义 def-2 是 p2 / claude-sonnet，成员覆盖成 p1 / deepseek-chat）：
+ * 卡片要显示的是生效模型 deepseek-chat，不是定义的 claude-sonnet——两者不同的夹具才杀得掉
+ * 「仍读 def.modelName」的变异。
+ */
+const MEMBER_OVERRIDE: WorkspaceAgentMember = {
+  ...MEMBER_NORMAL,
+  instanceId: 'inst-4',
+  agentUserId: '@reviewer-2:local',
+  modelOverride: { providerId: 'p1', modelName: 'deepseek-chat', thinkingJson: null },
+  effectiveModel: { providerId: 'p1', modelName: 'deepseek-chat', thinkingJson: null },
 };
 
 /** 导航员（插件自带的智能体；def 行——成员卡片的能力 / 模型 / 说明来源） */
@@ -283,6 +305,178 @@ describe('MembersPanel — 成员卡片渲染', () => {
     });
     expect(screen.getByText('本工作空间暂无智能体成员')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '+ 新建智能体' })).toBeInTheDocument();
+  });
+});
+
+// ── 卡片显示生效模型（2026-12-15 成员级模型配置，spec §9.2）：成员配置 ?? 定义；有成员覆盖时带「单独设置」中性徽标 ──
+describe('MembersPanel — 卡片显示生效模型（spec 2026-12-15 §9.2）', () => {
+  /**
+   * 「单独设置」徽标：徽章原子件的基类 + 中性档 + 悬停让位。徽标不进文档流——它挂在一个贴底的定位壳里
+   * （见下方「卡片底行」一组的 BADGE_ANCHOR_CLASS），不参与「模型名 + hover 操作行」的宽度分配。
+   */
+  const MODEL_BADGE_CLASS = cn(
+    'inline-flex h-5 items-center gap-1 rounded px-2 text-xs font-medium',
+    BADGE_TONE_CLASSES.neutral,
+    'group-hover:hidden',
+  );
+
+  it('跟随定义的成员：显示生效模型（= 定义的模型），不带「单独设置」标记，也不出任何密钥相关文案', async () => {
+    await renderLoaded();
+    const card = cardOf('编码助手');
+    expect(within(card).getByText('gpt-4o')).toBeInTheDocument();
+    expect(within(card).queryByText('未配置')).not.toBeInTheDocument();
+    expect(within(card).queryByText('单独设置')).not.toBeInTheDocument();
+    // 没有覆盖密钥的常态下，卡片上不出现密钥字样（密钥输入入口 557175b7 已移除，本分支不恢复）
+    expect(within(card).queryByText(/密钥|API ?key/i)).not.toBeInTheDocument();
+  });
+
+  it('单独设置了模型的成员：显示生效模型（成员配置），不是定义的模型；带「单独设置」中性徽标', async () => {
+    useAgentStore.setState({ members: [MEMBER_DEFAULT, MEMBER_OVERRIDE] });
+    await renderLoaded();
+    const card = cardOf('评审员');
+    // 生效模型 = 成员覆盖 p1 / deepseek-chat；定义 def-2 的 claude-sonnet 不上卡片
+    expect(within(card).getByText('deepseek-chat')).toBeInTheDocument();
+    expect(within(card).queryByText('claude-sonnet')).not.toBeInTheDocument();
+    const badge = within(card).getByText('单独设置');
+    expect(badge.className).toBe(MODEL_BADGE_CLASS);
+    expect(badge).toHaveAttribute('title', '已为此成员单独设置模型，不跟随定义');
+    // 徽标本身不带定位类：定位在它的壳上（壳不进文档流、悬停让位）
+    expect(badge).toHaveClass('group-hover:hidden');
+    expect(badge).not.toHaveClass('absolute', 'shrink-0');
+    // 同一张卡片只此一处；跟随定义的那张不带标记
+    expect(within(card).getAllByText('单独设置')).toHaveLength(1);
+    expect(within(cardOf('编码助手')).queryByText('单独设置')).not.toBeInTheDocument();
+  });
+
+  it('生效模型为空（定义与成员都没有模型）→ 卡片显示「未配置」，不带标记', async () => {
+    useAgentStore.setState({
+      definitions: [{ ...DEF_2, modelProviderId: null, modelName: '' }],
+      members: [{ ...MEMBER_NORMAL, instanceId: 'inst-nc', modelOverride: null, effectiveModel: null }],
+    });
+    await renderLoaded();
+    const card = cardOf('评审员');
+    expect(within(card).getByText('未配置')).toBeInTheDocument();
+    expect(within(card).queryByText('claude-sonnet')).not.toBeInTheDocument();
+    expect(within(card).queryByText('单独设置')).not.toBeInTheDocument();
+  });
+
+  it('生效模型的模型名是空串 → 同样显示「未配置」（空串 / null / 缺键一个口径，经 session-model-label 的 modelLabelOf）', async () => {
+    useAgentStore.setState({
+      members: [
+        {
+          ...MEMBER_NORMAL,
+          instanceId: 'inst-nc2',
+          modelOverride: null,
+          effectiveModel: { providerId: 'p2', modelName: '', thinkingJson: null },
+        },
+      ],
+    });
+    await renderLoaded();
+    const card = cardOf('评审员');
+    expect(within(card).getByText('未配置')).toBeInTheDocument();
+    expect(within(card).queryByText('单独设置')).not.toBeInTheDocument();
+  });
+
+  it('徽标是中性档（引徽章同源常量 BADGE_TONE_CLASSES.neutral）：不用强调色 / 状态色', async () => {
+    useAgentStore.setState({ members: [MEMBER_OVERRIDE] });
+    await renderLoaded();
+    const badge = within(cardOf('评审员')).getByText('单独设置');
+    expect(badge.className).toContain(BADGE_TONE_CLASSES.neutral);
+    for (const cls of BADGE_TONE_CLASSES.accent.split(' ')) {
+      expect(badge).not.toHaveClass(cls);
+    }
+  });
+});
+
+// ── 界面 bug 修复（控制者 2026-12-17 裁定）：卡片的模型名不再被悬停操作行挤没 ──
+// 根因（真 Chromium 复现，数字见任务报告）：hover 操作行常驻占位（五个按钮 243px），窄卡片（内容宽
+// 216–296px，三列及以上的布局）里模型名分不到宽度，被压成 0–4px 的残笔。
+// 修法：底行允许换行 + 模型名保底 80px——「模型名 + 操作行」放得下的卡片仍单行（模型名盒子宽度与改前
+// 相同，宽卡片逐像素不变）；放不下时操作行换到下一行，模型名独占一行（静息 / 悬停都可读），悬停不改变
+// 卡片高度。按钮的数量、文案与顺序不动（10-22 预览合同的定值）。
+// jsdom 算不了布局：这里锁类名契约与结构，实测数字与截图见任务报告。
+describe('MembersPanel — 卡片底行：模型名不被悬停操作行挤没', () => {
+  /** 底行：列间距 8px 与改前相同；行间距 4px（4px 网格） */
+  const ROW_CLASS = 'relative mt-2.5 flex min-h-[22px] flex-wrap items-center gap-x-2 gap-y-1';
+  /** 模型名在行上的那一格：flex-basis 与 min-width 同为 80px——换行判断按 basis 算，单行时也不会被压到 80px 以下 */
+  const MODEL_CELL_CLASS = 'flex min-h-[22px] min-w-[80px] grow basis-[80px] items-center';
+  /** 模型名文字：盒子不撑满那一格（宽度 = 文字自然宽度、超长才截断——与修复前的盒子逐像素相同）、单行截断 */
+  const MODEL_TEXT_CLASS = 'min-w-0 truncate text-[11px] text-tertiary';
+  /** 徽标的定位壳：贴底、右缘、22px 高、内容居中——单行时徽标位置与改前相同；换行后落在操作行那一行的右端 */
+  const BADGE_ANCHOR_CLASS = 'absolute bottom-0 right-0 flex h-[22px] items-center';
+  /**
+   * 操作行容器：仍是唯一悬停浮现的元素、右对齐不变。min-h + items-center 让 20px 高的按钮在 22px 行里居中
+   * （单行时位置与改前相同）；max-w-full + flex-wrap + justify-end：独占一行仍放不下（卡片宽不到约 267px）时
+   * 按钮在自己内部折行、右对齐，全部留在卡片内——单行的宽卡片不触发
+   */
+  const ACTIONS_CLASS =
+    'ml-auto flex min-h-[22px] max-w-full flex-wrap items-center justify-end gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100';
+
+  /** 评审员卡（可用、已停止、非默认）：五个按钮齐全的那一张；底行 = 卡片的最后一个子块 */
+  async function reviewerRow(): Promise<{ card: HTMLElement; row: HTMLElement }> {
+    await renderLoaded();
+    return { card: cardOf('评审员'), row: bottomRow(cardOf('评审员')) };
+  }
+  function bottomRow(card: HTMLElement): HTMLElement {
+    const row = card.lastElementChild;
+    if (!(row instanceof HTMLElement) || row.tagName !== 'DIV') throw new Error('未找到成员卡片底行');
+    return row;
+  }
+  /** 底行的最后一块 = 操作行容器（instanceof 收窄类型，不用断言） */
+  function actionsOf(row: HTMLElement): HTMLElement {
+    const actions = row.lastElementChild;
+    if (!(actions instanceof HTMLElement)) throw new Error('未找到操作行容器');
+    return actions;
+  }
+
+  it('底行允许换行；模型名格保底 80px、占满剩余宽度，文字盒子宽度 = 自然宽度、超长才单行截断（类名契约）', async () => {
+    const { row } = await reviewerRow();
+    expect(row.className).toBe(ROW_CLASS);
+    const cell = row.firstElementChild!;
+    expect(cell.className).toBe(MODEL_CELL_CLASS);
+    expect(cell.firstElementChild!.className).toBe(MODEL_TEXT_CLASS);
+    expect(cell.firstElementChild).toHaveTextContent('claude-sonnet');
+  });
+
+  it('结构（跟随定义的成员）：底行 = 模型名 + 操作行容器，顺序固定', async () => {
+    const { row } = await reviewerRow();
+    expect(row.children).toHaveLength(2);
+    expect(row.firstElementChild).toHaveClass('grow');
+    expect(row.lastElementChild!.className).toBe(ACTIONS_CLASS);
+  });
+
+  it('结构（单独设置的成员）：模型名 + 徽标定位壳 + 操作行容器；徽标挂在定位壳里、不进文档流、悬停让位', async () => {
+    useAgentStore.setState({ members: [MEMBER_DEFAULT, MEMBER_OVERRIDE] });
+    await renderLoaded();
+    const row = bottomRow(cardOf('评审员'));
+    expect(row.className).toBe(ROW_CLASS);
+    expect(row.children).toHaveLength(3);
+    expect(row.firstElementChild).toHaveClass('grow');
+    expect(within(row).getByText('deepseek-chat')).toHaveClass('truncate');
+    const anchor = row.children[1]!;
+    expect(anchor.className).toBe(BADGE_ANCHOR_CLASS);
+    expect(anchor.firstElementChild).toHaveTextContent('单独设置');
+    expect(anchor.firstElementChild).toHaveClass('group-hover:hidden');
+    expect(anchor.firstElementChild).not.toHaveClass('absolute');
+    expect(row.lastElementChild!.className).toBe(ACTIONS_CLASS);
+  });
+
+  it('操作行仍是行内元素、悬停才浮现（静息不覆盖模型名）；按钮数量、文案与顺序不变', async () => {
+    const { card, row } = await reviewerRow();
+    const actions = actionsOf(row);
+    expect(actions.className).toBe(ACTIONS_CLASS);
+    expect(actions).not.toHaveClass('absolute', 'hidden', 'group-hover:flex');
+    expect(actions).toHaveClass('opacity-0', 'group-hover:opacity-100', 'ml-auto');
+    expect(within(actions).getAllByRole('button').map((b) => b.textContent)).toEqual([
+      '发起会话',
+      '启动',
+      '设为默认',
+      '编辑',
+      '移出',
+    ]);
+    // 模型名不在操作行里（操作行浮现时不盖住它）
+    expect(within(actions).queryByText('claude-sonnet')).not.toBeInTheDocument();
+    expect(within(card).getByText('claude-sonnet')).toBeInTheDocument();
   });
 });
 

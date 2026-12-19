@@ -72,9 +72,9 @@ describe('updateAssignmentApiKey — override 标志 + keychain', () => {
     saveAgentDefinition(makeDef('def-1'));
   });
 
-  it('非空 apiKey 写 keychain + 置 has_api_key_override=1', async () => {
+  it('非空 apiKey 写 keychain + 置 has_api_key_override=1（归属 = 传入的供应商）', async () => {
     const a = await addMember(wsId, 'def-1', '@a:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
     expect(memStore.get(`agent.${a.instanceId}.api_key_override`)).toBe('sk-xxx');
     const updated = listMembers(wsId).find((x) => x.instanceId === a.instanceId);
     expect(updated?.hasApiKeyOverride).toBe(true);
@@ -82,8 +82,8 @@ describe('updateAssignmentApiKey — override 标志 + keychain', () => {
 
   it('apiKey=null 清除 override（keychain + DB 标志）', async () => {
     const a = await addMember(wsId, 'def-1', '@a:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
-    await updateAssignmentApiKey(a.instanceId, null);
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
+    await updateAssignmentApiKey(a.instanceId, null, null);
     expect(memStore.has(`agent.${a.instanceId}.api_key_override`)).toBe(false);
     const updated = listMembers(wsId).find((x) => x.instanceId === a.instanceId);
     expect(updated?.hasApiKeyOverride).toBe(false);
@@ -121,7 +121,7 @@ describe('deleteDefinition — 级联清理', () => {
   it('清 has_api_key_override 的成员时同时清 keychain', async () => {
     saveAgentDefinition(makeDef('c-1'));
     const a = await addMember(wsId, 'c-1', '@b:localhost');
-    await updateAssignmentApiKey(a.instanceId, 'sk-xxx');
+    await updateAssignmentApiKey(a.instanceId, 'sk-xxx', 'prov-1');
     expect(memStore.has(`agent.${a.instanceId}.api_key_override`)).toBe(true);
 
     await deleteDefinition('c-1');

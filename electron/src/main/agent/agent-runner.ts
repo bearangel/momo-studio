@@ -21,7 +21,13 @@
 //   4. ephemeral chat（taskId=null）无后续 IPC 依赖，保持旧语义：end 即回收。
 import type { ChildProcess } from 'node:child_process';
 import type { WarmPool, WarmRuntime } from './warm-pool';
-import type { AgentRuntimeOpts, ExpandedContext, SteerReplayItem } from './runtime-config';
+import {
+  parseTurnModelOverride,
+  type AgentRuntimeOpts,
+  type ExpandedContext,
+  type SteerReplayItem,
+  type TurnModelOverride,
+} from './runtime-config';
 import type { CycleTurnContext } from './dispatch';
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
@@ -39,6 +45,14 @@ import {
 } from '../task/quota-resume';
 import { clearLaneIfMatch } from './session-lane';
 import { chainFailureReason } from './chain-failure-text';
+// 会话临时模型不可用的类型化错误住零依赖叶子（抛出方是本模块、辨认方是 router-service——
+// 本模块本来就依赖它，类若住在这里两边就成环）
+import { TurnModelUnavailableError } from './turn-model-unavailable-error';
+// 会话临时模型解析链（spec 2026-12-15-member-session-model-override §5 / §6.3）：「某一轮
+// 实际用哪个模型」只从这里取。member-model 的静态 import 闭包含 task/executor 与
+// dispatch-concurrency-gate、不含本模块——本模块 import 它不成环（闭包外 → 闭包内）。
+import { buildTurnModelOverride, hasMemberRow, resolveTurnModel, type ResolvedModel } from './member-model';
+
 // browser 工具 IPC 桥（主机验收 P0 修复）：子进程 browser-op 请求在此路由到
 // 主进程真实编排面（BrowserManager 只能活在主进程），见 browser/op-router.ts
 import { routeBrowserOp } from '../browser/op-router';
@@ -56,6 +70,15 @@ import {
   keepRoundProcessWin,
   winEngine,
 } from '../sandbox/process-registry';
+
+/**
+ * 回合起点失败关闭的文案（成员三层都没有模型，spec 2026-12-15 附录 C R-P14）——message 即
+ * 给用户看的那句。与拉起失败气泡的标题（router-service.writeSpawnFailureBubble 的
+ * ModelNotConfiguredError 分支）说的是同一个出路，语境不同（一个是回合没有启动、一个是
+ * 运行时没能拉起），不共用常量。
+ */
+const NO_MODEL_TURN_TEXT =
+  '该智能体没有配置模型，本轮未启动。请点会话头部的模型芯片为本次会话选择模型，或到智能体页编辑成员设置模型后重发。';
 
 /** task 配置——由上层（消息路由层）构造后传给 executeTask */
 export interface TaskConfig {
@@ -455,6 +478,14 @@ export class AgentRunner {
     // 行为与单字段原设计完全一致。
     this.lastRoundStartedAt =
       this.activeTasks.size === 0 ? Date.now() : Math.min(this.lastRoundStartedAt, Date.now());
+
+    // 会话临时模型按轮下发（spec 2026-12-15-member-session-model-override §6.3：解析点只有
+    // 一个——task-config 只在本方法发送，五个调用方〔用户消息 / 人工答复 / 叫起 / 派发 /
+    // 断点续跑〕——4 个已接线，task/dispatcher.ts 那一处所在的模块生产未接线（2.1 预留）——
+    // 都经这里，在调用方各自解析必漏）。先于取运行时解析：本回合的模型不可用时（临时模型
+    // 不可用，或成员三层都没有模型）这一轮不占热进程、不登记活跃回合（§6.5 / 附录 C R-P14）。
+    const turnModel = await this.resolveTurnModelOverride(task);
+
     const runtime = await this.opts.warmPool.acquire(this.opts.agentAssignmentId);
 
     // 注册 message handler：过滤本 task 的 streamSessionId，按消息类型收尾
@@ -611,6 +642,10 @@ export class AgentRunner {
       //（agent-runner-budget.test.ts「C1 回归锁」；摘掉即红）
       ...(task.visionHint ? { visionHint: task.visionHint } : {}),
       ...(task.vision !== undefined ? { vision: task.vision } : {}),
+      // 会话临时模型（spec 2026-12-15 §6.2）：同型条件展开——没有临时模型（含成员有配置
+      // 覆盖的情况，那一层经拉起链进 AGENT_CONFIG）时载荷不带 model 键，旧形态零变化。
+      // 接线锁：tests/agent/turn-model-override.test.ts「AgentRunner.executeTask 接线锁」。
+      ...(turnModel ? { model: turnModel } : {}),
       // P1 Task 8（设计 §6.7）：周期语境随 task-config 原子下发（回执重放不走
       // 单独 IPC 跟随消息——时序窗口会丢）。条件展开与 dispatchContext / resume
       // 同型：旧 TaskConfig 无该字段 → 载荷不带（子进程消费侧 no-op）。接线锁：
@@ -623,6 +658,127 @@ export class AgentRunner {
     });
 
     return { streamSessionId: task.streamSessionId };
+  }
+
+  /**
+   * 本回合的会话临时模型（spec 2026-12-15-member-session-model-override §6.2 / §6.3）。
+   * 某一轮实际使用的模型 = 该会话对该成员的临时模型 ?? 成员配置 ?? 定义；只有**会话临时**
+   * 这一层按轮下发（解析链给出 source === 'session' 时才组装载荷）——成员配置与定义两层
+   * 已经在运行时的 AGENT_CONFIG 里（拉起链 / 池内重配置写入），这里不带键、旧形态零变化。
+   * 每次调用现解析：正在跑的那一轮不变，下一轮起用新模型。
+   *
+   * 三类结果分开处理：
+   *   - 解析链自身抛错（读库失败）：此刻「有没有模型」不可判——同上方工具预算解析的
+   *     降级口径，warn 后不带 model 照常派发，不让一次读库故障卡住全部回合（R-P5）。
+   *   - 成员在、三层都没有模型（附录 C R-P14）：这一轮以明确错误收尾。未配置成员可以
+   *     靠会话临时模型被拉起来，运行时的底座就是那个临时模型——临时模型清掉之后若照旧
+   *     「不带 model」派发，子进程会静默用底座上的旧模型。交 failTurnOnNoModel。
+   *     解析链对「成员行不存在」同样回 null，但那不是「三层皆空」——成员行不在的 runner
+   *     （被移出的成员留下的运行时、不经成员表构造的夹具）不在此列，维持既有行为。
+   *   - 临时模型在场但组不出载荷（供应商已删 / 密钥缺失 / 模型解析失败，§6.5）：不静默
+   *     回落到配置模型——交 failTurnOnUnavailableModel 以错误收尾。
+   *   - 载荷过不了接收侧的形状守卫：同上按「不可用」收尾（见方法体内的自检）。
+   */
+  private async resolveTurnModelOverride(task: TaskConfig): Promise<TurnModelOverride | undefined> {
+    let resolved: ResolvedModel | null;
+    // 「成员在、三层都没有模型」——与「成员行不存在」分开：解析链对两者都回 null，只有前者失败关闭
+    let memberWithoutModel = false;
+    try {
+      resolved = resolveTurnModel(task.executionSessionId, this.opts.agentAssignmentId);
+      memberWithoutModel = resolved === null && hasMemberRow(this.opts.agentAssignmentId);
+    } catch (err) {
+      logger.warn('会话临时模型解析失败，本回合不带 model（回落运行时的配置模型）', {
+        assignmentId: this.opts.agentAssignmentId,
+        executionSessionId: task.executionSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+    if (memberWithoutModel) this.failTurnOnNoModel(task);
+    if (resolved === null || resolved.source !== 'session') return undefined;
+    try {
+      const built = await buildTurnModelOverride(resolved, this.opts.agentAssignmentId);
+      // 生产者侧的形状保证：发送前用接收侧同一个守卫（parseTurnModelOverride）自检这份
+      // 载荷——子进程对不合规的块只会整块忽略并回落到配置模型，用户看不到原因；组包
+      // 与守卫两头的字段清单一旦漂移（R-P1 就是这类漂移的先例），在这里按「不可用」
+      // 收尾比静默回落诚实。返回守卫的产出：恰好十个字段。
+      const checked = parseTurnModelOverride(built);
+      if (checked === null) {
+        throw new Error('模型载荷未通过接收侧形状守卫（十个字段须齐全且类型正确）');
+      }
+      return checked;
+    } catch (err) {
+      this.failTurnOnUnavailableModel(task, resolved, err);
+    }
+  }
+
+  /**
+   * 成员在、三层都没有模型（spec 2026-12-15 附录 C R-P14）：这一轮以明确错误收尾，不发送
+   * task-config——未配置成员的运行时是靠会话临时模型拉起来的，底座就是当时的临时模型；
+   * 临时模型清掉之后若不带 model 派发，子进程会静默用底座上的旧模型。文案逐字：
+   * 「该智能体没有配置模型，本轮未启动。请点会话头部的模型芯片为本次会话选择模型，或到
+   * 智能体页编辑成员设置模型后重发。」可见性复用 failTurnBeforeStart 的两路（与临时模型
+   * 不可用同一条）：即时对话回合合成流、routeUserChat 收口不上抛；其余回合照旧上抛。
+   */
+  private failTurnOnNoModel(task: TaskConfig): never {
+    logger.warn('成员没有配置模型，本回合未启动（task-config 未发）', {
+      assignmentId: this.opts.agentAssignmentId,
+      executionSessionId: task.executionSessionId,
+      streamSessionId: task.streamSessionId,
+      taskId: task.taskId,
+    });
+    this.failTurnBeforeStart(task, NO_MODEL_TURN_TEXT);
+  }
+
+  /**
+   * 会话临时模型不可用（spec 2026-12-15 §6.5）：这一轮以错误收尾，不发送 task-config——
+   * 不静默回落到配置模型（用户为这个会话挑的模型用不了，必须让他看见）。文案逐字：
+   * 「本会话临时模型 X 不可用：<原因>。请点会话头部的 ✕ 恢复默认，或重新选择。」
+   * 日志不带载荷内容（密钥在里面）。
+   */
+  private failTurnOnUnavailableModel(task: TaskConfig, resolved: ResolvedModel, err: unknown): never {
+    const reason = err instanceof Error ? err.message : String(err);
+    const text = `本会话临时模型 ${resolved.modelName} 不可用：${reason}。请点会话头部的 ✕ 恢复默认，或重新选择。`;
+    logger.warn('会话临时模型不可用，本回合未启动（task-config 未发）', {
+      assignmentId: this.opts.agentAssignmentId,
+      executionSessionId: task.executionSessionId,
+      streamSessionId: task.streamSessionId,
+      taskId: task.taskId,
+      error: reason,
+    });
+    this.failTurnBeforeStart(task, text);
+  }
+
+  /**
+   * 回合起点的失败收尾——解析先于取运行时：此刻没有活跃回合、没有占着的热进程，无需收尾。
+   * 可见性按回合形态分两路（与既有「executeTask 抛错 = 运行时没收到任务」的契约一致，
+   * 调用方照旧收尾：派发轮经 failDispatchRoundOnStartError 落定链并投递回执、断点续跑轮
+   * 经 rollbackMessageFromStreaming 回滚断点行）：
+   *   - 即时对话回合（taskId 为空且非派发）没有别的上报通道，且子进程不会发 start——
+   *     主进程自产终态：合成 start（建行）+ end(error)，走与运行时失败完全相同的落库
+   *     路径（失败消息行 + final 事件，renderer 以既有错误框渲染）。用户手输消息的这一路
+   *     由 RouterService.routeUserChat 收口不上抛（气泡已是完整反馈；上抛会让已落库的
+   *     用户消息被发送方当成「没发出去」）；kickoff 轮仍上抛（executor 把任务转 failed）。
+   *   - 其余回合不合成流——派发子流的失败由回执呈现（与「runner 不可用」同口径）。
+   *
+   * 抛出的是 TurnModelUnavailableError（调用方按它收口，不新增错误类），message 即上面的文案。
+   */
+  private failTurnBeforeStart(task: TaskConfig, text: string): never {
+    if (task.taskId === null && !task.dispatchContext) {
+      handleStreamChunk({
+        type: 'start',
+        streamSessionId: task.streamSessionId,
+        sessionId: task.executionSessionId,
+        senderAgentId: this.opts.agentUserId,
+      });
+      handleStreamChunk({
+        type: 'end',
+        streamSessionId: task.streamSessionId,
+        finishReason: 'error',
+        error: text,
+      });
+    }
+    throw new TurnModelUnavailableError(text);
   }
 
   /**

@@ -5,6 +5,8 @@
 //   - 变体 A：adds only（+ 行 status-success）；变体 B：+ / − 行 + riskNote 高亮
 //   - 变体 C：updateProfile → 档案标题 + fieldChanges before 删除线 → after；
 //     after-only（主进程构建侧恒省略 before）无箭头无删除线
+//   - 成员目标的卡不再出现「确认后自动重启该成员」（2026-12-02 起改配置不停机）；
+//     updateProfile 只带 model 时主进程把目标标成 member（2026-12-15 成员级模型配置）
 //   - Tier A：遮罩消费 ui/Dialog 的 OVERLAY_CLASS（关系锁）；点遮罩 / Esc 均不消散
 //   - a11y：aria-modal + 挂载后焦点移入卡内（不做 focus trap）
 //   - 双按钮 → store.reply → replyAgentOpConfirm；TTL 到点 interval 清扫
@@ -62,7 +64,7 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
     expect(screen.getByTestId('agent-op-confirm-card')).toBeInTheDocument();
   });
 
-  it('变体 A：能力标题 + 需确认徽标 + 目标行（member 级）+ meta 双段', () => {
+  it('变体 A：能力标题 + 需确认徽标 + 目标行（member 级）+ meta 只有请求码与超时', () => {
     render(<AgentOpConfirmCard />);
     push(payload());
     expect(screen.getByRole('alertdialog', { name: 'Momo 请求变更智能体能力' })).toBeInTheDocument();
@@ -70,11 +72,33 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
     expect(
       screen.getByText('目标：成员「翻译官」 @ 当前工作空间（member 级，仅此实例）'),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        '确认后自动重启该成员（在途回合结束后生效） · 请求 #req-1 · 10 分钟内未处置将自动拒绝',
-      ),
-    ).toBeInTheDocument();
+    // 2026-12-02 起改配置不停机（池内重配置）：成员目标的卡不再追加「确认后自动重启该成员」
+    // ——那句早已不成立；主进程载荷也不带「立即生效 / 延后生效」，所以不另写一句生效说明
+    expect(screen.getByText('请求 #req-1 · 10 分钟内未处置将自动拒绝')).toBeInTheDocument();
+    expect(screen.queryByText(/自动重启/)).not.toBeInTheDocument();
+  });
+
+  // 成员级模型配置（2026-12-15 spec §7.3）：update_profile 只带 model 时主进程把目标标成
+  // member——卡片的成员目标行照常画「成员 @ 工作空间（member 级，仅此实例）」
+  it('updateProfile 只带 model（成员目标）→ 成员目标行 + 字段变更，meta 无「自动重启」', () => {
+    render(<AgentOpConfirmCard />);
+    push(
+      payload({
+        requester: { agentName: 'Momo', op: 'updateProfile', toolName: 'update_agent_profile' },
+        diff: {
+          target: { kind: 'member', name: '周报助手', workspaceName: '当前工作空间' },
+          adds: [],
+          removes: [],
+          fieldChanges: [{ field: 'model', after: 'prov-gpt / gpt-5.2' }],
+        },
+      }),
+    );
+    expect(screen.getByRole('alertdialog', { name: 'Momo 请求编辑智能体档案' })).toBeInTheDocument();
+    expect(screen.getByText('目标：成员「周报助手」 @ 当前工作空间（member 级，仅此实例）')).toBeInTheDocument();
+    expect(screen.getByText('字段变更')).toBeInTheDocument();
+    expect(screen.getByText('prov-gpt / gpt-5.2')).toBeInTheDocument();
+    expect(screen.getByText('请求 #req-1 · 10 分钟内未处置将自动拒绝')).toBeInTheDocument();
+    expect(screen.queryByText(/自动重启/)).not.toBeInTheDocument();
   });
 
   it('变体 C：updateProfile → 档案标题；definition 目标行无 @ 工作空间、meta 无重启段', () => {
@@ -93,7 +117,7 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
     expect(screen.getByRole('alertdialog', { name: 'Momo 请求编辑智能体档案' })).toBeInTheDocument();
     expect(screen.getByText('目标：定义「周报助手」（definition 级，全部工作空间生效）')).toBeInTheDocument();
     expect(screen.getByText(/请求 #req-1 · 10 分钟内未处置将自动拒绝/)).toBeInTheDocument();
-    expect(screen.queryByText(/自动重启该成员/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/自动重启/)).not.toBeInTheDocument();
   });
 
   it('skill / mcp 目标 → 更新技能 / 更新 MCP 标题', () => {

@@ -5,7 +5,8 @@
 //      （去换行后前 20 字）。只在「占位态」（title=新会话 且 title_auto=1）
 //      生效；title_auto 保持 1，给 LLM 替换留通道（截断标题本身也是占位）。
 //   2. scheduleLlmTitle：接待 agent（is_leader 快照）首次 final 后 fire-and-forget，
-//      用接待成员的 provider/model 生成 ≤12 字中文标题替换；
+//      用接待成员的成员配置模型（成员配置 ?? 定义，经解析链；不认会话临时模型）生成
+//      ≤12 字中文标题替换；
 //      rename 守卫 `WHERE title_auto=1` 是竞态锁——changes=0 即用户已手动
 //      改名 / 另一次命名已生效，放弃。
 //
@@ -14,7 +15,8 @@
 import { getDb } from '../storage/db';
 import { getSession } from '../storage/sessions/repo';
 import { getMessage, listMessagesBySession } from '../storage/messages/repo';
-import { getAgentDefinition } from '../agent/crud';
+// 模型解析链（叶子模块；传递依赖不含本模块，不构成环）
+import { resolveMemberModel } from '../agent/member-model';
 import { getProvider, resolveBoundedStreamIdleTimeoutMsOverride } from '../agent/provider-crud';
 import { resolveApiKey } from '../agent/spawn-helpers';
 import { createLLMProvider, type LLMMessage } from '../agent/llm-provider';
@@ -107,19 +109,22 @@ async function generateLlmTitle(sessionId: string): Promise<void> {
     return;
   }
 
-  const def = getAgentDefinition(reception.agentDefinitionId);
-  if (!def?.modelProviderId) {
-    logger.warn('LLM 会话命名：接待 agent 定义缺失或未配置供应商，跳过', {
+  // 接待成员的成员配置模型（成员配置 ?? 定义，经解析链 resolveMemberModel）——不认会话
+  // 临时模型（spec 2026-12-15-member-session-model-override §5.3 #10：会话里临时切到别的
+  // 模型，命名照旧用成员自己的配置）
+  const model = resolveMemberModel(reception.instanceId);
+  if (!model) {
+    logger.warn('LLM 会话命名：接待成员没有配置模型（成员配置与定义都没有），跳过', {
       sessionId,
       instanceId: reception.instanceId,
     });
     return;
   }
-  const provider = getProvider(def.modelProviderId);
+  const provider = getProvider(model.providerId);
   if (!provider) {
     logger.warn('LLM 会话命名：供应商不存在（ghost provider），跳过', {
       sessionId,
-      providerId: def.modelProviderId,
+      providerId: model.providerId,
     });
     return;
   }
@@ -132,15 +137,16 @@ async function generateLlmTitle(sessionId: string): Promise<void> {
   }
   const firstReply = messages.find((m) => m.sender !== 'owner');
 
-  // 接待成员的模型链：def(modelName) → model_providers(platform/baseUrl)；
-  // key 解析复用生产 resolveApiKey（override ?? provider key）
-  const apiKey = await resolveApiKey(reception.instanceId, def.modelProviderId);
+  // 接待成员的模型链：解析链得出的模型 → model_providers(platform/baseUrl)；
+  // key 解析复用生产 resolveApiKey，传**实际使用的供应商**（成员的覆盖密钥只在绑定
+  // 该供应商时才用，spec §5.4）
+  const apiKey = await resolveApiKey(reception.instanceId, model.providerId);
   // 后台标题生成无前端取消入口，按有界解析：30–3600s 透传，0 / null / 脏值回落 600s 兜底（spec §5.2）
   const streamIdleTimeoutMs = resolveBoundedStreamIdleTimeoutMsOverride(
     provider.streamIdleTimeoutSec,
   );
   const llm = createLLMProvider(
-    { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
+    { provider: provider.platform, model: model.modelName, baseUrl: provider.baseUrl },
     apiKey,
     // 内网「仅流式」网关只接受 stream:true（非流式 400/11101），标题生成
     // 属后台调用，强制流式后由 provider 聚合为一次性响应
@@ -198,20 +204,18 @@ export function onLeaderFinal(messageId: string): void {
   }
 }
 
-/** 接待成员 = session_members.is_leader 建会快照（spec §3.3），JOIN 出 def 引用 */
-function findReceptionAgent(
-  sessionId: string,
-): { instanceId: string; agentDefinitionId: string } | null {
+/** 接待成员 = session_members.is_leader 建会快照（spec §3.3） */
+function findReceptionAgent(sessionId: string): { instanceId: string } | null {
   const row = getDb()
     .prepare(
-      `SELECT m.instance_id AS instanceId, a.agent_definition_id AS agentDefinitionId
+      `SELECT m.instance_id AS instanceId
        FROM session_members m
        JOIN workspace_agent_members a ON m.instance_id = a.instance_id
        WHERE m.session_id = ? AND m.is_leader = 1
        ORDER BY m.added_at ASC
        LIMIT 1`,
     )
-    .get(sessionId) as { instanceId: string; agentDefinitionId: string } | undefined;
+    .get(sessionId) as { instanceId: string } | undefined;
   return row ?? null;
 }
 
