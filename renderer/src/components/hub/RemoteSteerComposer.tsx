@@ -19,9 +19,13 @@ const STEER_MAX_CODEPOINTS = 4000;
 
 export function RemoteSteerComposer({
   sessionId,
-  /** 受控模式（2026-11-19 本机任务会话）：任务与发送直连（task:get + task:steer
-   *  本机分支），不经 remote-session store——本机形态无帧流/订阅，乐观气泡省略
-   *  （steer 消息由子进程 drain 落库 → MessageList 推送可见）。 */
+  /**
+   * 受控模式（2026-11-19 本机任务会话）：当前没有受控调用方（`RemoteSessionPanel`
+   * 只在非 local 路由挂载非受控形态）；`task:steer` 本机分支不落用户消息行。受控
+   * 形态的语义：任务与发送直连（task:get + task:steer 本机分支），不经
+   * remote-session store——本机形态无帧流/订阅，乐观气泡省略（steer 消息由子进程
+   * drain 落库 → MessageList 推送可见）。
+   */
   task: controlledTask,
   send: controlledSend,
 }: {
