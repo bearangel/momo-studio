@@ -419,8 +419,14 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     toolCall('s9', 'c11', 'dispatch:coder', { task: '干活' });
     bumpStreamEventTs('s9', T0 + 250);
     endStream('s9', 'interrupted');
-    // 追问行形态照抄 chain-writer.appendFollowupQuestionRow：sender='owner' +
-    // parentStreamSessionId（PM 当前流 id），streamSessionId 缺省 null
+    // 带父流的 user 轮行 → 保留为 user 单位。夹具用 sender='owner' +
+    // parentStreamSessionId（PM 当前流 id），streamSessionId 缺省 null——写于
+    // 2026-09-14，当时 chain-writer.appendFollowupQuestionRow 确是这个形态；
+    // 2026-10-13（fee0aa36）起追问行改落 sender='system'，那个生产形态由
+    // turn-reconstructor.test.ts 的 17b 锁。这里保留 owner 形态锁的是步骤① 对
+    // 「带 parent 且映射为 user 角色的行」的放行判定在 owner 分支上同样成立
+    //（与子 agent 流行带 parent 被跳过相对照）——生产里目前没有 owner + parent
+    // 的写入方，属边界防御，不是在模拟现役的追问行
     const followup = insertMessage({
       sessionId: SESSION_ID, sender: 'owner', eventType: 'm.room.message', body: '追问：进度如何',
       taskId: 'task-1', parentStreamSessionId: 's9',

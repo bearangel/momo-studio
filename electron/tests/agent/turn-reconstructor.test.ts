@@ -107,7 +107,10 @@ function streamMessageId(streamSessionId: string): string {
 
 /**
  * 手插事件行——列形状照抄 events-repo.insertEvent 的 SQL（生产落库列结构）。
- * 用于生产链尚不产出的事件类型（steer 是 T2 接线 / 未知 kind / 非法 JSON）。
+ * 用于未知 kind / 非法 JSON，以及不带标记的历史形态的 steer 事件（场景 6 / 7 /
+ * 7b / 16——锁读侧对历史行的兼容）。steer 事件自 2026-12-16 起经转发白名单落库
+ * （只落带 respond / receipt 的两类），本文件经真实落库链发 steer chunk 的场景
+ * 一律带 respond。
  */
 function insertRawEvent(
   messageId: string,
@@ -300,8 +303,9 @@ describe('turn-reconstructor：九场景矩阵', async () => {
       success: true,
     });
     __flushEventBufferForTest();
-    // steer 事件行（T2 才接生产落库链，此处手插锁语义；形态对齐 T2 计划的
-    // { type:'steer' } chunk → eventType 'steer' / payload { body }）
+    // steer 事件行：手插的是不带标记的历史形态（只有 body）——锁读侧对历史行的
+    // 兼容。steer 事件自 2026-12-16 起经转发白名单落库（只落带 respond / receipt
+    // 的两类），经真实落库链的形态见场景 10 及其后
     insertRawEvent(streamMessageId('ss-steer-drained'), 'steer', JSON.stringify({ body: '优先处理样式问题' }));
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-steer-drained', delta: '收到，先处理样式' });
     __flushEventBufferForTest();

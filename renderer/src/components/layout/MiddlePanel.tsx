@@ -92,7 +92,8 @@ export function MiddlePanel() {
   // 验收卡满屏（V1）：切会话即还原
   const [acceptanceFullscreen, setAcceptanceFullscreen] = useState(false);
   // 2026-11-19 任务会话形态分流：执行节点==本节点 → 本地形态（MessageList +
-  // 验收卡 + 底部输入框）；目标为其它节点 → RemoteSessionPanel（跨节点跟踪）。
+  // 待验收轻提示 + 底部输入框；本机执行会话不渲染验收卡——裁决归看板，见下方
+  // LOCAL_TASK_EXCLUDED_KINDS）；目标为其它节点 → RemoteSessionPanel（跨节点跟踪）。
   // 判定键 = 委派目标 vs 本节点 id（hub status 快照；快照未拉取时兜底拉一次）
   const hubStatus = useHubStore((s) => s.status);
   const activeSessionKind = useSessionStore((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.kind ?? null);

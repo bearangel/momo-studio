@@ -326,11 +326,15 @@ const BOOT_MCP_DISCOVERY_BUDGET: McpBootDiscoveryBudget = {
 
 // ─── 压缩合成条前缀（spec §6.1/§6.2 + Task 4 审查交接） ─────────────────────
 //
-// 三类「role=user 但非真实用户发言」的合成条。两个跳过点共用本清单（防漂移）：
+// 「role=user 但非真实用户发言」的合成条的前缀登记表——runChatLoop 里每一处往
+// messages 压合成 user 消息的产出点，文案前缀都登记在这里（行尾注释指向产出点）。
+// 两个跳过点共用本清单（防漂移）：
 //   1. head 序列化跳过：主进程已从 DB 读 prior 摘要合并进新摘要——再序列化
 //      这些条目 = prior 双重计入；
 //   2. 尾部选择锚定跳过： mandate 锚点必须是真实用户消息，锚到合成条会把
 //      当前 user 消息误判进可压缩区（切断 mandate 所在轮）。
+// 增删一类合成条时：改本数组，并让产出点与这里互指（产出点的文案常量旁注明
+// 「前缀登记在 COMPACTION_SYNTHETIC_USER_PREFIXES」）；类数不写死在别处。
 const COMPACTION_SYNTHETIC_USER_PREFIXES = [
   '[此前对话压缩摘要]',   // rebuildSessionContext 读 session_compactions 注入的 prior 摘要（T4）
   '[历史压缩摘要]',       // 本回合内压缩产出的摘要条
@@ -1453,7 +1457,7 @@ export async function runChatLoop(
     const body = messages.slice(1); // system（messages[0]）不参与尾部选择，永不压缩
 
     // mandate 锚点：最后一条真实 user 消息（跳过 COMPACTION_SYNTHETIC_USER_PREFIXES
-    // 里的合成条（现 6 项），防锚到摘要条上）
+    // 里的合成条，防锚到摘要条上）
     let anchorIdx = -1;
     for (let i = body.length - 1; i >= 0; i--) {
       if (body[i]!.role === 'user' && !isSyntheticUserMessage(body[i]!)) {
@@ -2337,8 +2341,9 @@ export async function runChatLoop(
       //「回合正写最后一段时到达的插话」：不收工则插话必得回应，取代 09-08 §5.4
       //「流末未消费的补充不重派发」与 11-26「用户中途补充不触发」两处裁定。
       // 不触发（有意，勿扩）：裁决注入、周期超时聚合（cycleEnded）、裸 steer /
-      // 系统提示都不带 respond——流末未消费的照旧保留在会话历史（消息已落库），
-      // 下轮对话可见；它们的消费本就依赖下一轮带工具。
+      // 系统提示都不带 respond——它们没有消息行、不落事件（落库闸只放行带 respond
+      // 或 receipt 的两类），流末未被 drain 就在该回合内消失，与此前一致；它们的
+      // 消费本就依赖下一轮带工具。
       // C11（Task 5）：静默回合（正文与 toolCalls 皆空——叫起回合的常见形态）
       // 不 push、不置滚动位——push 空正文 assistant 会让下一请求含
       // `assistant content: ''` 并把一个空行定格；回执行自身落新行（下一轮
