@@ -4,10 +4,16 @@
 // §5.1 模块职责 / §5.3 删除顺序 / §5.6 归属审计锁）。
 //
 // 职责边界：
-//   - 只删库里的行。不发事件、不碰运行时、不清钥匙串 / 磁盘 / 进程——那些归三段编排
+//   - 本模块是工作空间 / 会话「成批删行」的唯一写者，含沙箱授权两把 KV 键
+//     （`sandbox_write_grant_session_<会话 id>` / `sandbox_write_grant_ws_<工作空间 id>`）：它们也是
+//     `kv_store` 里的行，随拆除事务一起删、一起回滚——设计 §5.8：删除失败 = 整体回滚、工作空间原样保留，
+//     授权键若在事务外先清，删除失败时会话就丢了写授权。
+//   - 除此之外只删库里的行。不发事件、不碰运行时、不清钥匙串 / 磁盘 / 进程——那些归三段编排
 //     （先停 → 再删 → 后收尾，`workspace/delete-workspace.ts`）。
-//   - 只依赖 `storage/db` 与 `storage/memories/repo`：记忆主表只经记忆仓库写（项目惯例），
-//     `workspace/crud.ts` 会被几十个测试文件引入，这里不拖别的依赖、也不反向 import `workspace/`。
+//   - 依赖额度：`storage/db`、`storage/memories/repo`（记忆主表只经记忆仓库写——项目惯例）、
+//     `sandbox/write-grant`（两把授权键的键名与清理语句只在那里）、`logger`（额度内，本文件未用——
+//     日志归调用方）。`workspace/crud.ts` 会被几十个测试文件引入，这里不拖别的依赖、也不反向
+//     import `workspace/`。
 //   - 删除工作空间（`workspace/crud.ts` 的 `deleteWorkspace`）与解散会话（`im/session-ops.ts`）
 //     都从这里删行。归属表登记在 `OWNED_ROWS` 一处：拆除按它写语句、启动清扫按它推谓词、
 //     审计锁按它核对全库的归属键列——新增归属表只改清单一处。
@@ -19,6 +25,7 @@
 // （`messages` 与它的十几万条 `message_events`、`tool_calls`、`journal_entries`、`task_groups`……）。
 import { getDb } from './db';
 import { deleteMemoriesBySessions, deleteMemoriesByWorkspace } from './memories/repo';
+import { clearSessionGrants, clearWorkspaceGrants } from '../sandbox/write-grant';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -188,7 +195,12 @@ function deleteRows(db: Db, sql: string, ...params: string[]): number {
 /**
  * 删掉归属某个工作空间的全部行——一个事务，任一步失败整体回滚、工作空间原样保留。
  *
- * 顺序是硬约束，错一步又是外键报错或留下删不掉的索引项（编号同设计 §5.3，理由见 §3.1）：
+ * 事务内的顺序：先清该空间各会话的沙箱授权键 → 下面的 12 步 → 清工作空间的沙箱授权键。
+ * 两把授权键都是 `kv_store` 里的行（`sandbox/write-grant`），必须在删行之前读会话 id（会话行一删
+ * 就不知道该清哪些键了），也必须留在事务里（设计 §5.8：删除失败时整体回滚——在事务外先清，
+ * 失败后会话就丢了写授权，不是「原样保留」）。
+ *
+ * 删行的顺序是硬约束，错一步又是外键报错或留下删不掉的索引项（编号同设计 §5.3，理由见 §3.1）：
  *
  *  1  `memories_fts` 索引行 ─┐ 经记忆仓库（`deleteMemoriesByWorkspace`）：external content 表的
  *  2  `memories` 主表行     ─┘ DELETE 要回读主表正文算出要移除的词，主表行先没了索引里的词就删不掉
@@ -215,6 +227,9 @@ export function teardownWorkspaceRows(workspaceId: string): Readonly<Record<stri
   const db = getDb();
   const counts: Record<string, number> = {};
   const tx = db.transaction(() => {
+    // 0  会话授权键（会话 id 在事务里读：第 8 步会删掉会话行）
+    const sessionIds = db.prepare(WORKSPACE_SESSION_IDS).all(workspaceId) as Array<{ id: string }>;
+    for (const row of sessionIds) clearSessionGrants(row.id);
     // 1 + 2
     counts.memories = deleteMemoriesByWorkspace(workspaceId);
     // 3
@@ -264,6 +279,8 @@ export function teardownWorkspaceRows(workspaceId: string): Readonly<Record<stri
     // 12
     counts.git_policies = deleteRows(db, 'DELETE FROM git_policies WHERE workspace_id = ?', workspaceId);
     counts.hub_group_bindings = deleteRows(db, 'DELETE FROM hub_group_bindings WHERE workspace_id = ?', workspaceId);
+    // 13 工作空间授权键（最后一行删掉之后再清，仍在同一个事务里）
+    clearWorkspaceGrants(workspaceId);
   });
   tx();
   return counts;

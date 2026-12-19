@@ -6,6 +6,8 @@
 //     拆除 → 扫描全库每个归属键列，命中该空间任何 id 的行数必须为 0（顺序错了这条先红）；
 //     同时全库逐表行数回到「只种对照空间时」的样子——多删一行、少删一行都红
 //   - 事务原子性：事务靠后的语句注入失败 → 连已执行的记忆索引删除一起回滚
+//   - 授权回滚：删除事务失败 → 会话授权与工作空间授权两把 KV 键随事务一起回来（设计 §5.8「整体回滚，
+//     工作空间原样保留」；经生产 deleteWorkspace + 真实 write-grant，不 mock）
 //   - 会话族：purgeSessionRows 先于删会话行，调用方随后删会话行不报错
 //
 // 夹具说明：记忆一律经生产 insertMemory 落库（主表与索引同步写，「按词 MATCH」的断言才有牙——
@@ -36,6 +38,8 @@ import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
 import { writeCompactSnapshot } from '../../src/main/storage/messages/event-compaction';
 import { insertMemory } from '../../src/main/storage/memories/repo';
 import { insertTask } from '../../src/main/storage/tasks/repo';
+import { deleteWorkspace } from '../../src/main/workspace/crud';
+import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -505,6 +509,61 @@ describe('storage/workspace-teardown', () => {
     // 注入撤掉之后同一份夹具照常拆得掉（失败不是夹具本身拆不动）
     teardownWorkspaceRows(target.workspaceId);
     expect(residueFor(db, target.allIds)).toBe(0);
+  });
+
+  it('deleteWorkspace：拆除事务失败 → 会话授权与工作空间授权一并回滚（与拆除前相同）', () => {
+    const db = getDb();
+    const ws = seedOwnedWorkspace(db, 'golf');
+    const [s1] = ws.sessions;
+    // 真实 write-grant（不 mock）：会话级、工作空间级各授权一个目录，都是 kv_store 里的行
+    grantWriteDirs('session', s1, ['/tmp/golf-session']);
+    grantWriteDirs('workspace', ws.workspaceId, ['/tmp/golf-workspace']);
+    const grantedBefore = getGrantedDirs(s1, ws.workspaceId);
+    expect(grantedBefore).toHaveLength(2);
+    const kvRowsBefore = tableCounts(db).kv_store;
+    const countWorkspace = () =>
+      db.prepare('SELECT COUNT(*) AS n FROM workspaces WHERE id = ?').get(ws.workspaceId);
+
+    // 两个注入点，各自从同一份拆除前状态出发（每轮注入后撤掉）：
+    //  a. 第 10 步 DELETE FROM workspaces（与原子性用例同一处）——走到这里时，会话授权键已经在
+    //     同一个事务里清过了：事务回滚，它必须回来
+    //  b. 工作空间授权键的删除语句——12 步都已执行完、只差这最后一句：它在事务里，这一句抛错
+    //     前面 12 步必须一起回滚（若被挪到事务之外，这里抛错时工作空间已经被删掉了）
+    const injectFailure = (match: (sql: string, kvDeletesSoFar: number) => boolean): void => {
+      const originalPrepare = db.prepare.bind(db);
+      let kvDeletes = 0;
+      vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+        if (/^\s*DELETE\s+FROM\s+kv_store\b/i.test(sql)) kvDeletes += 1;
+        if (match(sql, kvDeletes)) throw new Error('注入失败');
+        return originalPrepare(sql);
+      });
+    };
+    const injections: Array<{ name: string; match: (sql: string, kvDeletesSoFar: number) => boolean }> = [
+      { name: '第 10 步 DELETE FROM workspaces', match: (sql) => /^\s*DELETE\s+FROM\s+workspaces\b/i.test(sql) },
+      // 事务里 kv_store 的 DELETE 依次是：每个会话一句授权键 + 工作空间一句授权键
+      { name: '工作空间授权键的删除语句', match: (_sql, kvDeletes) => kvDeletes === ws.sessions.length + 1 },
+    ];
+    for (const { name, match } of injections) {
+      injectFailure(match);
+      expect(() => deleteWorkspace(ws.workspaceId), name).toThrow('注入失败');
+      vi.restoreAllMocks();
+
+      // 两把授权键与拆除前相同（会话目录、工作空间目录都在）；kv_store 行数不变
+      expect(getGrantedDirs(s1, ws.workspaceId), name).toEqual(grantedBefore);
+      expect(getGrantedDirs(s1, null), name).toHaveLength(1);
+      expect(getGrantedDirs(null, ws.workspaceId), name).toHaveLength(1);
+      expect(tableCounts(db).kv_store, name).toBe(kvRowsBefore);
+      // 工作空间与它的归属行都还在，没有事务悬着
+      expect(countWorkspace(), name).toEqual({ n: 1 });
+      expect(residueFor(db, ws.allIds), name).toBeGreaterThan(0);
+      expect(db.inTransaction, name).toBe(false);
+    }
+
+    // 注入撤掉之后同一份夹具照常删得掉，两把授权键随之消失（成功路径）
+    deleteWorkspace(ws.workspaceId);
+    expect(countWorkspace()).toEqual({ n: 0 });
+    expect(getGrantedDirs(s1, null)).toEqual([]);
+    expect(getGrantedDirs(null, ws.workspaceId)).toEqual([]);
   });
 
   it('purgeSessionRows：会话族清空，调用方随后删会话行不报错', () => {

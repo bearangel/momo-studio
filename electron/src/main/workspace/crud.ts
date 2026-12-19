@@ -15,7 +15,6 @@ import path from 'node:path';
 import { getDb } from '../storage/db';
 import { teardownWorkspaceRows } from '../storage/workspace-teardown';
 import { logger } from '../logger';
-import { clearSessionGrants, clearWorkspaceGrants } from '../sandbox/write-grant';
 import type { Workspace, CreateWorkspaceInput } from './types';
 import { initGitRepo } from './git';
 
@@ -134,22 +133,14 @@ export function getWorkspace(id: string): Workspace | null {
 
 /**
  * 按 ID 删除工作空间的全部数据库记录（注意：不删除磁盘上的 directory_path）。
- * 同步、纯数据库。成批删行经 `storage/workspace-teardown`（设计 2026-12-19 §5.3）：会话分组、
- * 工作空间级记忆这两处没有外键级联，`messages` / `tool_calls` 等一批表根本没有外键——
- * 按依赖顺序显式拆除，一个事务，任一步失败整体回滚、工作空间原样保留。
+ * 同步、纯数据库：成批删行与沙箱授权两把 KV 键（会话级、工作空间级）的清理都在
+ * `storage/workspace-teardown` 的同一个事务里（设计 2026-12-19 §5.3 / §5.8）——会话分组、
+ * 工作空间级记忆这两处没有外键级联，`messages` / `tool_calls` 等一批表根本没有外键，按依赖顺序
+ * 显式拆除；任一步失败整体回滚，工作空间连同它的授权原样保留。
  * 停运行时 / 连接与清钥匙串 / 磁盘等收尾不在这里，归 `workspace/delete-workspace.ts` 的三段编排。
  */
 export function deleteWorkspace(id: string): void {
-  const db = getDb();
-  // 会话授权 KV 键须在删行前手动补清——拆除同样不走 deleteSession 函数，否则残留且
-  // 无任何清理路径（授权账本卫生红线）；且会话行一删就不知道该清哪些键了，只能先读先清
-  const sessionIds = db
-    .prepare('SELECT id FROM sessions WHERE workspace_id = ?')
-    .all(id) as Array<{ id: string }>;
-  for (const row of sessionIds) clearSessionGrants(row.id);
   const tables = teardownWorkspaceRows(id);
-  // 工作空间持久授权随空间清理（spec 2026-10-03 §4）——防越权残留
-  clearWorkspaceGrants(id);
   logger.info('Workspace 已删除', { id, tables });
 }
 
