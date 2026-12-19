@@ -17,6 +17,12 @@
 // end / 子进程崩溃收尾清空）——此前每个 streaming chunk 都要同步 SELECT
 // messages 表一次，千级 delta 流即千次查询；命中缓存后为 0 次。
 //
+// 会话墓碑（设计 2026-12-19-workspace-delete-teardown 附录 B · R1、附录 C1）：删除
+// 工作空间 / 解散会话先给会话打墓碑，此后它的流 chunk 在 routeChunkToBuffer 入口被
+// 丢弃——不插消息行、不进缓冲。消息行被删之后只要还有属于它的事件进缓冲，外键失败会
+// 让整批落盘回滚并在每个窗口重试，全应用的事件都落不了盘；入口丢弃是第一层常驻防护，
+// 缓冲区自愈（storage/messages/event-buffer.ts）是第二层。实现在文件末尾「会话墓碑」一节。
+//
 
 import { loadElectronApis } from '../electron-access';
 import { logger } from '../logger';
@@ -119,6 +125,7 @@ export function __resetEventBufferForTest(): void {
   eventBuffer?.destroy();
   eventBuffer = null;
   streamMessageIdCache.clear();
+  streamSessionOwnerCache.clear();
   streamTaskIds.clear();
 }
 
@@ -177,6 +184,17 @@ export function __flushEventBufferForTest(): void {
 const streamMessageIdCache = new Map<string, string>();
 
 /**
+ * streamSessionId → sessionId 归属映射（会话墓碑用，设计 2026-12-19-workspace-delete-
+ * teardown 附录 C1）。StreamChunk 里只有 start 带会话 id，thinking / text / end 等只带
+ * 流 id——入口要判断「这条流属于哪个会话」只能靠它。与 streamMessageIdCache 同处写入
+ * （start 的续流与新行两个分支）、同处清除（clearStreamSessionCache）：凡是经 start
+ * 建起行的流，后续任何 chunk 到达入口时都查得到归属。未经 start 的流归属未知——入口
+ * 不拦，照旧走既有的数据库回落（resolveMessageId 回填消息 id 时也不记归属：回落只在
+ * 消息行还在时才写事件，不会让缓冲落不了盘）。
+ */
+const streamSessionOwnerCache = new Map<string, string>();
+
+/**
  * v2.8.0 链路打标（Task 5）：streamSessionId → 链/任务 taskId（start 建立随 end 清理）。
  * taskId 是链属性不是流属性——message_roll 换行 / segment 分段的后续行同标
  * （roll / segment 落库时优先读本记忆，DB 行值兜底跨进程重启场景）。
@@ -196,6 +214,7 @@ function resolveMessageId(streamSessionId: string): string | null {
 /** 清空指定流会话的缓存（end / 子进程崩溃时调用，防 Map 无界增长） */
 function clearStreamSessionCache(streamSessionId: string): void {
   streamMessageIdCache.delete(streamSessionId);
+  streamSessionOwnerCache.delete(streamSessionId);
   rollCounts.delete(streamSessionId);
   streamTaskIds.delete(streamSessionId);
 }
@@ -366,8 +385,17 @@ export function writeStreamStartFailure(input: {
  * "no such table"）时按 debug 级别跳过——buffer 落盘是 best-effort，
  * 不应阻塞子进程 chunk 处理链。其余 DB 错误（磁盘满 / 锁定 / 损坏）
  * 以 error 级别记录（C5：不得静默吞掉生产故障），同样不中断中继。
+ *
+ * 入口的会话墓碑（文件末尾一节）：已删会话的 chunk 一律丢弃——start 自带会话 id，
+ * 其余 chunk 查归属映射；归属未知（未经 start）不拦，走既有的数据库回落。
  */
 export function routeChunkToBuffer(chunk: StreamChunk): void {
+  const ownerSessionId =
+    chunk.type === 'start' ? chunk.sessionId : streamSessionOwnerCache.get(chunk.streamSessionId);
+  if (ownerSessionId !== undefined && deletedSessions.has(ownerSessionId)) {
+    logTombstoneDropOnce(chunk, ownerSessionId);
+    return;
+  }
   try {
     switch (chunk.type) {
       case 'start': {
@@ -388,6 +416,7 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         const existing = getLatestMessageByStreamSessionId(chunk.streamSessionId);
         if (existing && existing.status === 'streaming') {
           streamMessageIdCache.set(chunk.streamSessionId, existing.id);
+          streamSessionOwnerCache.set(chunk.streamSessionId, chunk.sessionId);
           // 链路打标续流记忆：resume 重发 start——优先 chunk.taskId；
           // 旧生产者（不带字段）回退既有行的 task_id，跨进程重启不丢标
           if (chunk.taskId !== undefined) {
@@ -431,6 +460,7 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
           streamTaskIds.set(chunk.streamSessionId, chunk.taskId);
         }
         streamMessageIdCache.set(chunk.streamSessionId, msg.id);
+        streamSessionOwnerCache.set(chunk.streamSessionId, chunk.sessionId);
         pushSessionMessage(msg);
         getEventBuffer().append({
           messageId: msg.id,
@@ -713,4 +743,63 @@ export function setAbortResolver(fn: ((streamSessionId: string) => boolean) | nu
 export function abortStreamBySessionId(streamSessionId: string): boolean {
   if (!abortResolver) return false;
   return abortResolver(streamSessionId);
+}
+
+// === 会话墓碑（设计 2026-12-19-workspace-delete-teardown 附录 B · R1、附录 C1） ===
+//
+// 两层常驻防护的第一层。第二层是缓冲区自愈：落盘遇外键失败时剪掉已删消息的事件
+// （storage/messages/event-buffer.ts）——兜住打墓碑之前已在 pending 里的事件。
+
+/**
+ * 已删会话的墓碑——进程内存态，不跨重启（重启后运行时与流都不在了）。
+ * 删除工作空间 / 解散会话在删行之前打上；此后这些会话的流 chunk 在
+ * routeChunkToBuffer 入口被丢弃。删除事务失败时墓碑不撤（设计 §5.8：走到那一步
+ * 说明数据库本身出了问题）。
+ */
+const deletedSessions = new Set<string>();
+
+/** 已为哪些流记过「丢弃」日志——每个流只记一条（迟到的 chunk 逐个记会刷屏） */
+const tombstoneDropLogged = new Set<string>();
+
+function logTombstoneDropOnce(chunk: StreamChunk, sessionId: string): void {
+  if (tombstoneDropLogged.has(chunk.streamSessionId)) return;
+  tombstoneDropLogged.add(chunk.streamSessionId);
+  logger.debug('routeChunkToBuffer 丢弃已删会话的流事件', {
+    sessionId,
+    streamSessionId: chunk.streamSessionId,
+    chunkType: chunk.type,
+  });
+}
+
+/** 给会话打墓碑：此后它们的流 chunk 在入口被丢弃（可重复调用） */
+export function markSessionsDeleted(sessionIds: readonly string[]): void {
+  for (const sessionId of sessionIds) deletedSessions.add(sessionId);
+}
+
+/** 会话是否已打墓碑 */
+export function isSessionDeleted(sessionId: string): boolean {
+  return deletedSessions.has(sessionId);
+}
+
+/**
+ * 强制落盘单例缓冲区的 pending（整理入口）：删除工作空间 / 解散会话在打墓碑之后、
+ * 删行之前调用——让已停的流的事件随消息一起被删，少走一遍缓冲区自愈。
+ * 返回值同 MessageEventBuffer.flush()（false = 有 pending 保留待重试）。
+ */
+export function flushEventBuffer(): boolean {
+  return eventBuffer ? eventBuffer.flush() : true;
+}
+
+/**
+ * 丢弃单例缓冲区里属于给定消息的事件，返回丢弃条数（整理入口）：删除事务**提交之后**
+ * 调用，兜住打墓碑之前已在 pending 里的残留。事务失败时不要调——那会丢掉活事件。
+ */
+export function dropPendingEventsForMessages(messageIds: readonly string[]): number {
+  return eventBuffer ? eventBuffer.dropPendingForMessages(new Set(messageIds)) : 0;
+}
+
+/** 测试用：清空墓碑（与墓碑日志的去重集） */
+export function __resetDeletedSessionsForTest(): void {
+  deletedSessions.clear();
+  tombstoneDropLogged.clear();
 }

@@ -467,3 +467,26 @@ export function getFirstUserMessage(sessionId: string): MessageRow | null {
     .get(sessionId) as SqlRow | undefined;
   return row ? rowToCamel(row) : null;
 }
+
+/** IN 查询分块上限（同 `events-repo.ts` 的 `IN_CHUNK` 先例：SQLite 变量数安全边界，远低于 32766 上限） */
+const IN_CHUNK = 500;
+
+/**
+ * 给定消息 id 里仍然存在的那些——「哪些消息行已被删」的唯一核对点。
+ * 消费方：事件缓冲区的外键自愈（落盘遇外键失败后核对 pending 的消息行，见
+ * `messages/event-buffer.ts`）。只按主键查 `messages.id`；空入参返回空集、不触库；
+ * id 按 500 一批拼 `IN (?, …)`。
+ */
+export function listExistingMessageIds(ids: readonly string[]): Set<string> {
+  const existing = new Set<string>();
+  if (ids.length === 0) return existing;
+  const db = getDb();
+  for (let i = 0; i < ids.length; i += IN_CHUNK) {
+    const chunk = ids.slice(i, i + IN_CHUNK);
+    const rows = db
+      .prepare(`SELECT id FROM messages WHERE id IN (${chunk.map(() => '?').join(',')})`)
+      .all(...chunk) as Array<{ id: string }>;
+    for (const row of rows) existing.add(row.id);
+  }
+  return existing;
+}
