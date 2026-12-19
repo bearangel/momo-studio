@@ -777,6 +777,54 @@ export function killRoundProcess(
   return { killedGroups, refused };
 }
 
+/** killKeptProcessesForWorkspace 结果 */
+export interface KillKeptForWorkspaceResult {
+  /** 确认结束的进程组数（Windows 按根计；已无存活成员 / 已退出的不计——零击杀不谎报） */
+  killed: number;
+  /** 结束不掉的说明，逐条（空数组 = 全部结束，或本就没有保留服务）——交调用方 warn 留痕 */
+  errors: string[];
+}
+
+/**
+ * 结束某工作空间里 process_keep 保留的全部后台服务（工作空间删除链路专用——
+ * 后收尾段、拆除事务提交之后才调；删除失败时不调，服务原样留着）。
+ * 负责人口径（设计 2026-12-19 U5）：平台不再跟踪被删工作空间保留的服务，留着是
+ * 没人管的孤儿进程。
+ *   - POSIX：keptGroups 里该空间的进程组逐个 SIGKILL 整组（与 process_kill 关闭保留组
+ *     同一动作）；抛错 = 组已退出（ESRCH），不算击杀，其余失败（EPERM 等）进 errors；
+ *     无论成败都从保留表出清——被删空间不再有回合能按它授权
+ *   - Windows 归属引擎在场：winKeptRoots 里该空间的根交给引擎按根击杀（与 process_kill
+ *     关闭保留组共用同一段后半程，见 killKeptRootsForWorkspaceWin）
+ *   - win32 且引擎未启用：零击杀，errors 说明
+ * 不抛错：结束不掉的逐条放进 errors。
+ */
+export async function killKeptProcessesForWorkspace(
+  workspaceId: string,
+): Promise<KillKeptForWorkspaceResult> {
+  const win = winEngine();
+  if (win !== null) return killKeptRootsForWorkspaceWin(win, workspaceId);
+  if (process.platform === 'win32') {
+    return { killed: 0, errors: ['Windows 进程归属引擎未启用'] };
+  }
+  let killed = 0;
+  const errors: string[] = [];
+  for (const kept of [...keptGroups.values()]) {
+    if (kept.workspaceId !== workspaceId) continue;
+    try {
+      process.kill(-kept.pgid, 'SIGKILL');
+      killed += 1;
+    } catch (err) {
+      // ESRCH：组已退出——不算击杀；其余（EPERM 等）是真结束不掉，逐条报出
+      const code = typeof err === 'object' && err !== null ? String((err as { code?: unknown }).code) : '';
+      if (code !== 'ESRCH') {
+        errors.push(`进程组 ${kept.pgid} 结束失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    keptGroups.delete(kept.pgid);
+  }
+  return { killed, errors };
+}
+
 // ── Windows 归属引擎路径（设计 §5.6 / 附录 A R-P2）──
 // POSIX 版 listRoundProcesses / keepRoundProcess / killRoundProcess 一行不动；
 // Windows 引擎在场时由 agent-runner.ts 的 routeProcessOpToChild 分派到下方三个异步函数。
@@ -1129,6 +1177,165 @@ export async function keepRoundProcessWin(
 }
 
 /**
+ * Windows 引擎在场的击杀后半程（process_kill 的 killRoundProcessWin 与工作空间删除的
+ * killKeptRootsForWorkspaceWin 共用）。入参：待杀的精确 RootKey 集、本拍快照与归属结果、
+ * 「出清登记」动作（两个调用方的登记表不同，由调用方给）、前置的 infoErrors。
+ *   1. 逐根分类：引擎里已无该精确根的只出清登记（零击杀）；零成员的出清并忘根（零击杀，
+ *      不谎报；R-P7：晚于本拍开拍登记的根未参与判定，跳过出清与忘根）；有存活成员的进入击杀
+ *   2. 交引擎击杀——优先 killRootsWithSnapshot 传入本拍快照，避免并发刷新覆盖引擎 this.last
+ *      导致快照错位；未实现该方法的引擎回退 killRoots
+ *   3. 按 R-P11 与 OwnershipEngine.runSweep 同口径校验因果覆盖：只有每个成员都确认清除的根
+ *      才出清登记并忘根；未清完的根保留登记并透出失败说明
+ * 返回实际击杀的根数与失败说明（失败说明以入参 infoErrors 打头，逐条）。
+ */
+async function killWinRootKeysWithSnapshot(
+  win: OwnershipEngine,
+  wantedKeys: ReadonlySet<RootKey>,
+  snapshot: WinSnapshot,
+  attribution: Attribution,
+  clearKeyRegistry: (key: RootKey) => void,
+  infoErrors: readonly string[],
+): Promise<{ killedGroups: number; errors: string[] }> {
+  const liveEntries: Array<{ pgid: number; key: RootKey; members: number[] }> = [];
+  for (const key of wantedKeys) {
+    const { pid: pgid } = parseRootKey(key);
+    if (!engineHasRootKey(win, key, pgid)) {
+      // 引擎中已无该精确根，仅出清本地登记表/保留表（零击杀）
+      clearKeyRegistry(key);
+      continue;
+    }
+    const members = attribution.members.get(key) ?? [];
+    if (members.length === 0) {
+      // R-P7：晚于本拍快照开拍登记的根未参与归属判定，跳过出清与忘根
+      if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
+      // 目标已无存活成员：不调击杀，直接出清登记表/保留表并忘根（零击杀，不谎报）
+      clearKeyRegistry(key);
+      engineForgetRoot(win, key, pgid);
+      continue;
+    }
+    liveEntries.push({ pgid, key, members });
+  }
+
+  if (liveEntries.length === 0) {
+    return { killedGroups: 0, errors: [...infoErrors] };
+  }
+
+  const keysToKill = liveEntries.map((e) => e.key);
+  let targets: KillTarget[];
+  let outcomes: KillOutcome[];
+  try {
+    ({ targets, outcomes } =
+      typeof win.killRootsWithSnapshot === 'function'
+        ? await win.killRootsWithSnapshot(keysToKill, snapshot, attribution)
+        : await win.killRoots(keysToKill));
+  } catch (err) {
+    return { killedGroups: 0, errors: [...infoErrors, `无法获取进程信息（${formatWinToolErr(err)}）`] };
+  }
+
+  const closure = new Set<number>();
+  for (const entry of liveEntries) {
+    for (const pid of entry.members) closure.add(pid);
+  }
+  const targetPidSet = new Set(targets.map((t) => t.pid));
+  const outcomeByPid = new Map<number, KillOutcome>();
+  for (const o of outcomes) outcomeByPid.set(o.pid, o);
+
+  let killedGroups = 0;
+  const errors: string[] = [...infoErrors];
+
+  for (const entry of liveEntries) {
+    let allCleared = true;
+    let hadEffectiveKill = false;
+    let rootError: string | undefined;
+
+    for (const m of entry.members) {
+      const cover = findCoveringTarget(m, closure, targetPidSet, snapshot);
+      if (cover === null) {
+        allCleared = false;
+        if (rootError === undefined) rootError = `进程 ${m} 未能确认击杀覆盖`;
+        continue;
+      }
+      const outcome = outcomeByPid.get(cover);
+      if (outcome === undefined || !outcome.ok) {
+        allCleared = false;
+        if (rootError === undefined) rootError = outcome?.error ?? `进程 ${cover} 击杀失败`;
+        continue;
+      }
+      if (cover !== m && (outcome.status === 'gone' || outcome.status === 'reused')) {
+        // R-P11：顶端在快照到击杀之间自行退出或被复用，脚本未动手杀子树——
+        // 保留登记表 / 保留表与引擎根，避免漏杀活后代
+        allCleared = false;
+        if (rootError === undefined) {
+          rootError = `进程组 ${entry.pgid} 的顶端进程 ${cover} 已退出或被复用，后代进程未能确认终止`;
+        }
+        continue;
+      }
+      if (outcome.status !== 'gone' && outcome.status !== 'reused') {
+        hadEffectiveKill = true;
+      }
+    }
+
+    if (allCleared) {
+      if (typeof win.forgetRootByKey === 'function') {
+        // 真实引擎按精确 RootKey 出清与忘根，天然不受同 PID 新根干扰
+        clearKeyRegistry(entry.key);
+        win.forgetRootByKey(entry.key);
+      } else if (win.keyOfPid(entry.pgid) === entry.key) {
+        // fakeEngine 回退分支：仅当同 PID 未被新根接管时才出清与忘根
+        clearKeyRegistry(entry.key);
+        win.forgetRoot(entry.pgid);
+      }
+      if (hadEffectiveKill) killedGroups += 1;
+    } else if (rootError !== undefined) {
+      errors.push(rootError);
+    }
+  }
+
+  return { killedGroups, errors };
+}
+
+/**
+ * 结束某工作空间保留的全部根（killKeptProcessesForWorkspace 的 Windows 分支）：
+ *   - 该空间没有保留根时免拍快照直接返回（删除工作空间不该白跑一次 PowerShell）
+ *   - 需要快照时一律 { fresh: true }；快照失败不击杀、不清保留表，errors 说明
+ *   - await 之后按最新保留表复核目标（期间被 process_kill 关掉的不重复处理）
+ * 击杀与结算同 process_kill 关闭保留组（killWinRootKeysWithSnapshot）。
+ */
+async function killKeptRootsForWorkspaceWin(
+  win: OwnershipEngine,
+  workspaceId: string,
+): Promise<KillKeptForWorkspaceResult> {
+  const keysOfWorkspace = (): RootKey[] =>
+    [...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId).map((k) => k.key);
+  if (keysOfWorkspace().length === 0) return { killed: 0, errors: [] };
+
+  let snapshot: WinSnapshot;
+  let attribution: Attribution;
+  try {
+    ({ snapshot, attribution } = await win.refresh({ fresh: true }));
+  } catch (err) {
+    return { killed: 0, errors: [`无法获取进程信息（${formatWinToolErr(err)}）`] };
+  }
+
+  const wantedKeys = new Set<RootKey>(keysOfWorkspace());
+  if (wantedKeys.size === 0) return { killed: 0, errors: [] };
+
+  const { killedGroups, errors } = await killWinRootKeysWithSnapshot(
+    win,
+    wantedKeys,
+    snapshot,
+    attribution,
+    (key) => {
+      // 只出清仍属于该空间的保留条目（与 killRoundProcessWin 的 clearKeyRegistry 同款复核）
+      const kept = winKeptRoots.get(key);
+      if (kept !== undefined && kept.workspaceId === workspaceId) winKeptRoots.delete(key);
+    },
+    [],
+  );
+  return { killed: killedGroups, errors };
+}
+
+/**
  * 授权击杀（Windows 引擎路径，按精确 RootKey 隔离并与本次快照绑定）：
  *   - 授权口径与 POSIX 一致：本回合登记 ∪ 同 workspace 保留组（按精确 RootKey 集合判定，绝不跨流/跨工作空间抓同 PID 新根）
  *   - 仅指定 pgid 且未授权时免拍快照直接拒绝；其余路径拍新鲜快照（{ fresh: true }）
@@ -1266,106 +1473,16 @@ export async function killRoundProcessWin(
     }
   };
 
-  const liveEntries: Array<{ pgid: number; key: RootKey; members: number[] }> = [];
-  for (const key of wantedKeys) {
-    const { pid: pgid } = parseRootKey(key);
-    if (!engineHasRootKey(win, key, pgid)) {
-      // 引擎中已无该精确根，仅出清本地登记表/保留表（零击杀）
-      clearKeyRegistry(key);
-      continue;
-    }
-    const members = attribution.members.get(key) ?? [];
-    if (members.length === 0) {
-      // R-P7：晚于本拍快照开拍登记的根未参与归属判定，跳过出清与忘根
-      if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
-      // 目标已无存活成员：不调击杀，直接出清登记表/保留表并忘根（零击杀，不谎报）
-      clearKeyRegistry(key);
-      engineForgetRoot(win, key, pgid);
-      continue;
-    }
-    liveEntries.push({ pgid, key, members });
-  }
-
-  if (liveEntries.length === 0) {
-    return {
-      killedGroups: 0,
-      refused,
-      ...(infoErrors.length > 0 ? { error: infoErrors.join('；') } : {}),
-    };
-  }
-
-  const keysToKill = liveEntries.map((e) => e.key);
-  let targets: KillTarget[];
-  let outcomes: KillOutcome[];
-  try {
-    ({ targets, outcomes } =
-      typeof win.killRootsWithSnapshot === 'function'
-        ? await win.killRootsWithSnapshot(keysToKill, snapshot, attribution)
-        : await win.killRoots(keysToKill));
-  } catch (err) {
-    const errors = [...infoErrors, `无法获取进程信息（${formatWinToolErr(err)}）`];
-    return { killedGroups: 0, refused, error: errors.join('；') };
-  }
-
-  const closure = new Set<number>();
-  for (const entry of liveEntries) {
-    for (const pid of entry.members) closure.add(pid);
-  }
-  const targetPidSet = new Set(targets.map((t) => t.pid));
-  const outcomeByPid = new Map<number, KillOutcome>();
-  for (const o of outcomes) outcomeByPid.set(o.pid, o);
-
-  let killedGroups = 0;
-  const errors: string[] = [...infoErrors];
-
-  for (const entry of liveEntries) {
-    let allCleared = true;
-    let hadEffectiveKill = false;
-    let rootError: string | undefined;
-
-    for (const m of entry.members) {
-      const cover = findCoveringTarget(m, closure, targetPidSet, snapshot);
-      if (cover === null) {
-        allCleared = false;
-        if (rootError === undefined) rootError = `进程 ${m} 未能确认击杀覆盖`;
-        continue;
-      }
-      const outcome = outcomeByPid.get(cover);
-      if (outcome === undefined || !outcome.ok) {
-        allCleared = false;
-        if (rootError === undefined) rootError = outcome?.error ?? `进程 ${cover} 击杀失败`;
-        continue;
-      }
-      if (cover !== m && (outcome.status === 'gone' || outcome.status === 'reused')) {
-        // R-P11：顶端在快照到击杀之间自行退出或被复用，脚本未动手杀子树——
-        // 保留登记表 / 保留表与引擎根，避免漏杀活后代
-        allCleared = false;
-        if (rootError === undefined) {
-          rootError = `进程组 ${entry.pgid} 的顶端进程 ${cover} 已退出或被复用，后代进程未能确认终止`;
-        }
-        continue;
-      }
-      if (outcome.status !== 'gone' && outcome.status !== 'reused') {
-        hadEffectiveKill = true;
-      }
-    }
-
-    if (allCleared) {
-      if (typeof win.forgetRootByKey === 'function') {
-        // 真实引擎按精确 RootKey 出清与忘根，天然不受同 PID 新根干扰
-        clearKeyRegistry(entry.key);
-        win.forgetRootByKey(entry.key);
-      } else if (win.keyOfPid(entry.pgid) === entry.key) {
-        // fakeEngine 回退分支：仅当同 PID 未被新根接管时才出清与忘根
-        clearKeyRegistry(entry.key);
-        win.forgetRoot(entry.pgid);
-      }
-      if (hadEffectiveKill) killedGroups += 1;
-    } else if (rootError !== undefined) {
-      errors.push(rootError);
-    }
-  }
-
+  // 击杀与 R-P11 结算在 killWinRootKeysWithSnapshot（与工作空间删除收尾共用）；
+  // 失败说明合并成一个 error 字段（infoErrors 打头），零击杀且带 error 时上层按失败透传
+  const { killedGroups, errors } = await killWinRootKeysWithSnapshot(
+    win,
+    wantedKeys,
+    snapshot,
+    attribution,
+    clearKeyRegistry,
+    infoErrors,
+  );
   return {
     killedGroups,
     refused,

@@ -22,7 +22,9 @@ import {
   listRoundProcesses,
   killRoundProcess,
   keepRoundProcess,
+  killKeptProcessesForWorkspace,
   __registeredForTest,
+  __keptForTest,
   __clearRegistryForTest,
   __readCwdsForTest,
 } from '../../src/main/sandbox/process-registry';
@@ -475,5 +477,88 @@ describe('keepRoundProcess（用户保留服务）', () => {
     keepRoundProcess('ss-keep-list', 'ws-show', { pgid: s.pid!, port: 9999 });
     const list = listRoundProcesses('ss-other-round', 'ws-show');
     expect(list.some((g) => g.pgid === s.pid! && g.kept === true && g.port === 9999)).toBe(true);
+  });
+
+  // 工作空间删除的后收尾（设计 2026-12-19 U5）：被删空间保留的服务一并结束——
+  // 平台不再跟踪它们，留着是没人管的孤儿进程。真进程锁「只结束本空间 / 没有时 no-op」
+  // 与两条错误路径（已退出 / 结束不掉）。
+  it('killKeptProcessesForWorkspace：只结束指定工作空间的保留进程，别的空间的还活着', async () => {
+    const victim = mkSleeper({ detached: true });
+    const survivor = mkSleeper({ detached: true });
+    registerProcessGroup('ss-ws-del', victim.pid!);
+    registerProcessGroup('ss-ws-stay', survivor.pid!);
+    expect(keepRoundProcess('ss-ws-del', 'ws-del', { pgid: victim.pid! })).toMatchObject({ ok: true, pgid: victim.pid! });
+    expect(keepRoundProcess('ss-ws-stay', 'ws-stay', { pgid: survivor.pid! })).toMatchObject({
+      ok: true,
+      pgid: survivor.pid!,
+    });
+    expect(__keptForTest().size).toBe(2);
+
+    expect(await killKeptProcessesForWorkspace('ws-del')).toEqual({ killed: 1, errors: [] });
+
+    // SIGKILL 送达后要等 libuv 收尸才从 kill(pid,0) 消失——vi.waitFor 钉住终态再断言
+    await vi.waitFor(
+      () => {
+        expect(() => process.kill(victim.pid!, 0)).toThrow();
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    expect(() => process.kill(survivor.pid!, 0)).not.toThrow();
+    // 保留表：被删空间的条目出清；另一空间的保留条目原样留着（它的后续回合仍可按它授权关闭）
+    expect(__keptForTest().has(victim.pid!)).toBe(false);
+    expect(__keptForTest().get(survivor.pid!)?.workspaceId).toBe('ws-stay');
+  });
+
+  it('killKeptProcessesForWorkspace：该空间没有保留服务 → { killed: 0, errors: [] }，保留表不变', async () => {
+    const s = mkSleeper({ detached: true });
+    registerProcessGroup('ss-ws-none', s.pid!);
+    expect(keepRoundProcess('ss-ws-none', 'ws-has', { pgid: s.pid! })).toMatchObject({ ok: true });
+    const before = __keptForTest();
+    expect(before.size).toBe(1);
+
+    expect(await killKeptProcessesForWorkspace('ws-empty')).toEqual({ killed: 0, errors: [] });
+
+    expect(__keptForTest()).toEqual(before);
+    expect(groupAlive(s.pid!)).toBe(true);
+  });
+
+  it('killKeptProcessesForWorkspace：保留的服务已自行退出 → 不算击杀，保留条目照样出清', async () => {
+    const exited = spawn('sleep', ['0'], { stdio: 'ignore', detached: true });
+    exited.unref();
+    const pgid = exited.pid!;
+    // 等组真正消亡（已收尸）——组还在时 SIGKILL 会成功，测不到「已退出」分支
+    await waitForGone(pgid);
+    registerProcessGroup('ss-ws-gone', pgid);
+    expect(keepRoundProcess('ss-ws-gone', 'ws-gone', { pgid })).toMatchObject({ ok: true });
+    expect(__keptForTest().has(pgid)).toBe(true);
+
+    expect(await killKeptProcessesForWorkspace('ws-gone')).toEqual({ killed: 0, errors: [] });
+
+    expect(__keptForTest().has(pgid)).toBe(false);
+  });
+
+  it('killKeptProcessesForWorkspace：结束不掉（EPERM）→ 不计击杀、errors 逐条报出，保留条目同样出清', async () => {
+    const stuck = mkSleeper({ detached: true });
+    registerProcessGroup('ss-ws-eperm', stuck.pid!);
+    expect(keepRoundProcess('ss-ws-eperm', 'ws-eperm', { pgid: stuck.pid! })).toMatchObject({ ok: true });
+    // 只拦「对这个组发 SIGKILL」这一处（进程真实存活、只是假装杀不动）；其余信号 0 探测照常透传
+    const realKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === -stuck.pid! && signal === 'SIGKILL') {
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      const res = await killKeptProcessesForWorkspace('ws-eperm');
+      expect(res.killed).toBe(0);
+      expect(res.errors).toHaveLength(1);
+      expect(res.errors[0]).toContain(String(stuck.pid));
+      // 条目照样出清（被删空间不再有人按它授权）；进程还在——调用方拿 errors 去 warn 留痕
+      expect(__keptForTest().has(stuck.pid!)).toBe(false);
+      expect(groupAlive(stuck.pid!)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });

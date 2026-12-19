@@ -22,6 +22,7 @@ import {
   listRoundProcessesWin,
   keepRoundProcessWin,
   killRoundProcessWin,
+  killKeptProcessesForWorkspace,
   KEEP_LIMIT_PER_WORKSPACE,
   __registeredForTest,
   __keptForTest,
@@ -863,5 +864,136 @@ describe('sweepTaggedOrphans（Windows 引擎在场）', () => {
       expect(savedRoots).toBe(0);
       expect(realEng.hasRoots()).toBe(false);
     });
+  });
+});
+
+// 工作空间删除的后收尾（设计 2026-12-19 U5）：被删空间保留的服务一并结束。
+// Windows 路径交归属引擎按精确 RootKey 击杀——与 process_kill 关闭保留组共用同一段后半程
+// （拍快照 → killRootsWithSnapshot → R-P11 结算 → 出清保留表 + 忘根）。
+// macOS 上只能用假引擎 / 真实 OwnershipEngine 换假视图覆盖，Windows 真机待负责人复验。
+describe('killKeptProcessesForWorkspace（工作空间删除后收尾，Windows 引擎在场）', () => {
+  const DEL_KEY = rootKeyOf(42, 1000);
+  const STAY_KEY = rootKeyOf(43, 1000);
+
+  /**
+   * 两个工作空间各保留一个根的夹具：ws-del 的 42:1000（服务进程，默认 500，可带后代）、
+   * ws-stay 的 43:1000（服务进程 700）；两个 shell 都已退出（exitedAt=1500）——
+   * 与 toolEngine 同一形态（实录：shell 退出、服务孤儿化）。
+   */
+  function twoWorkspaces(eng: FakeEngine, delRows: WinProcessRow[] = [row(500, 42, 1200)]): void {
+    const rootA = { pid: 42, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's1', kept: false };
+    const rootB = { pid: 43, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's2', kept: false };
+    const snapshot = snap(9000, [...delRows, row(700, 43, 1200)]);
+    eng.refresh.mockResolvedValue({ snapshot, attribution: attribute(snapshot, [rootA, rootB], []) });
+    eng.keyOfPid.mockImplementation((pid: number) => (pid === 42 || pid === 43 ? rootKeyOf(pid, 1000) : null));
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 43, spawnedAt: 1000 });
+  }
+
+  async function keepBoth(): Promise<void> {
+    expect(await keepRoundProcessWin('s1', 'ws-del', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    expect(await keepRoundProcessWin('s2', 'ws-stay', { pgid: 43 })).toEqual({ ok: true, pgid: 43 });
+    expect(__winKeptForTest().size).toBe(2);
+  }
+
+  it('只把该工作空间的保留根交给引擎击杀；别的空间的保留根与引擎根都不动', async () => {
+    vi.mocked(spawn).mockClear();
+    const eng = fakeEngine();
+    twoWorkspaces(eng);
+    await keepBoth();
+    eng.killRoots.mockResolvedValue({
+      targets: [{ pid: 500, startMs: 1200 }],
+      outcomes: [{ pid: 500, ok: true, status: 'kill', killed: 1 }],
+    });
+
+    expect(await killKeptProcessesForWorkspace('ws-del')).toEqual({ killed: 1, errors: [] });
+
+    // 快照一律带 { fresh: true }；交给引擎的只有被删空间的那一个精确根
+    expect(eng.refresh).toHaveBeenCalledWith({ fresh: true });
+    expect(eng.killRoots).toHaveBeenCalledTimes(1);
+    expect(eng.killRoots).toHaveBeenCalledWith([DEL_KEY]);
+    expect(eng.forgetRoot).toHaveBeenCalledTimes(1);
+    expect(eng.forgetRoot).toHaveBeenCalledWith(42);
+    expect(__winKeptForTest().has(DEL_KEY)).toBe(false);
+    expect(__winKeptForTest().get(STAY_KEY)?.workspaceId).toBe('ws-stay');
+    // 不无快照地 spawn taskkill（回归锁 R3 同款）
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('联调真实 OwnershipEngine：按精确 RootKey 击杀并忘根；另一空间的保留根仍在册', async () => {
+    const killedTargets: Array<{ pid: number; startMs: number }> = [];
+    const realEng = new OwnershipEngine({
+      view: { snapshot: async () => snap(9000, [row(500, 42, 1200), row(700, 43, 1200)]) },
+      ledger: { load: () => ({ version: 1, roots: [], observed: [] }), save: () => {} },
+      kill: async (targets) => {
+        killedTargets.push(...targets);
+        return targets.map((t) => ({ pid: t.pid, ok: true, status: 'kill' as const, killed: 1 }));
+      },
+      log: () => {},
+    });
+    __setWinEngineForTest(realEng);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnCalledAt: 990, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: 1500 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 43, spawnCalledAt: 990, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's2', pgid: 43, exitedAt: 1500 });
+    expect(await keepRoundProcessWin('s1', 'ws-del', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    expect(await keepRoundProcessWin('s2', 'ws-stay', { pgid: 43 })).toEqual({ ok: true, pgid: 43 });
+
+    expect(await killKeptProcessesForWorkspace('ws-del')).toEqual({ killed: 1, errors: [] });
+
+    // 只杀了 42:1000 的服务 500；43:1000 的 700 与 shell 43 都没碰
+    expect(killedTargets).toEqual([{ pid: 500, startMs: 1200 }]);
+    expect(__winKeptForTest().has(DEL_KEY)).toBe(false);
+    expect(realEng.hasRootKey(DEL_KEY)).toBe(false);
+    expect(realEng.rootsOfStream('s2').map((r) => rootKeyOf(r.pid, r.spawnedAt))).toEqual([STAY_KEY]);
+    expect(__winKeptForTest().get(STAY_KEY)?.workspaceId).toBe('ws-stay');
+  });
+
+  it('该空间没有保留根 → 免拍快照 { killed: 0, errors: [] }，别的空间的保留表原样', async () => {
+    const eng = fakeEngine();
+    twoWorkspaces(eng);
+    await keepBoth();
+    const before = __winKeptForTest();
+
+    expect(await killKeptProcessesForWorkspace('ws-none')).toEqual({ killed: 0, errors: [] });
+
+    // 没有保留服务时不拍快照（删除工作空间不该白跑一次 PowerShell）、不碰引擎
+    expect(eng.refresh).not.toHaveBeenCalled();
+    expect(eng.killRoots).not.toHaveBeenCalled();
+    expect(eng.forgetRoot).not.toHaveBeenCalled();
+    expect(__winKeptForTest()).toEqual(before);
+  });
+
+  it('结束不掉的两种形态——快照失败 / 顶端已退出（R-P11）：零击杀、保留表不清、errors 说明原因', async () => {
+    // 1. 快照失败：不击杀、不清保留表
+    const engFail = fakeEngine();
+    twoWorkspaces(engFail);
+    await keepBoth();
+    engFail.refresh.mockRejectedValue(new Error('超时'));
+    expect(await killKeptProcessesForWorkspace('ws-del')).toEqual({
+      killed: 0,
+      errors: ['无法获取进程信息（超时）'],
+    });
+    expect(engFail.killRoots).not.toHaveBeenCalled();
+    expect(engFail.forgetRoot).not.toHaveBeenCalled();
+    expect(__winKeptForTest().get(DEL_KEY)?.workspaceId).toBe('ws-del');
+
+    // 2. 顶端在快照到击杀之间自行退出（gone）：活后代 600 未能确认终止——
+    //    保留条目与引擎根都留着（R-P11），errors 交调用方 warn 留痕
+    __clearRegistryForTest();
+    const engGone = fakeEngine();
+    twoWorkspaces(engGone, [row(500, 42, 1200), row(600, 500, 1300)]);
+    await keepBoth();
+    engGone.killRoots.mockResolvedValue({
+      targets: [{ pid: 500, startMs: 1200 }],
+      outcomes: [{ pid: 500, ok: true, status: 'gone' }],
+    });
+    const rGone = await killKeptProcessesForWorkspace('ws-del');
+    expect(rGone.killed).toBe(0);
+    expect(rGone.errors).toHaveLength(1);
+    expect(rGone.errors[0]).toContain('未能确认终止');
+    expect(engGone.forgetRoot).not.toHaveBeenCalled();
+    expect(__winKeptForTest().get(DEL_KEY)?.workspaceId).toBe('ws-del');
   });
 });
