@@ -140,7 +140,7 @@ interface RebuiltTurn {
 ## 9. 风险与开放问题
 
 1. **steer 事件落库现状待验证**（实现首步）：若 steer 注入未产生事件，需补落（改 runChatLoop steer drain 处追加事件写入——小改，注意只补「中断恢复可见性」所需，不扩 scope）
-   **[订正 2026-12-16]** 「待验证」已有结论，且比预想的严重：steer 事件**自 9 月起从未在生产链落库**——子进程 drain 完确实发了 `steer` chunk，但主进程转发 chunk 的白名单（`runtime-spawner.ts`）漏了 `'steer'`，事件在主进程被静默丢弃（生产库 `message_events` 里 `steer` 事件 0 条）；单测没发现是因为夹具手插事件。自 `docs/specs/2026-12-16-user-interjection-response-design.md`（R5）起白名单补上，且**只落两类**——带 `respond` 的用户插话与带 `receipt` 的回执注入。对本设计的影响：上表「steer 已 drain → 随消息重建」自此才对用户插话与回执成立；其余 steer（排队提示、重复派发拒绝提示、周期超时聚合、裁决材料）照旧不落——被读到只在该回合内生效、不进后续上下文，崩溃后也不重放（与此前一致）。没被读到的用户插话没有事件，靠会话重建的证据式去重留在后续上下文里（见 09-14 设计 §4.2 加注）。
+   **[订正 2026-12-16]** 「待验证」已有结论，且比预想的严重：steer 事件**自 9 月起从未在生产链落库**——子进程 drain 完确实发了 `steer` chunk，但主进程转发 chunk 的白名单（`runtime-spawner.ts`）漏了 `'steer'`，事件在主进程被静默丢弃（生产库 `message_events` 里 `steer` 事件 0 条）；单测没发现是因为夹具手插事件；另一半：经真实落库链的用例直接调 `routeChunkToBuffer`，绕过了转发白名单。自 `docs/specs/2026-12-16-user-interjection-response-design.md`（R5）起白名单补上，且**只落两类**——带 `respond` 的用户插话与带 `receipt` 的回执注入。对本设计的影响：上表「steer 已 drain → 随消息重建」自此才对用户插话与回执成立；其余 steer（排队提示、重复派发拒绝提示、周期超时聚合、裁决材料）照旧不落——被读到只在该回合内生效、不进后续上下文，崩溃后也不重放（与此前一致）。没被读到的用户插话没有事件，靠会话重建的证据式去重留在后续上下文里（见 09-14 设计 §4.2 加注）。
 2. runChatLoop 可选参数对 11 个调用点的影响面——typecheck 兜底 + 既有 runtime 测试零改动为验收线
 3. 中断恰逢压缩请求 in-flight：coveredUntil upsert 可能未发生——重建按当前游标走，最坏是下轮多拉已摘要消息（被合成摘要条过滤），语义安全
 4. 子进程事件读取：rebuildTurn 在主进程执行（resume.ts），读 DB 无跨进程问题；恢复载荷经既有 task-config IPC 通道传递

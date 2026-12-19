@@ -136,7 +136,7 @@ export function rebuildSessionContext(
    - **跳过**：`#seg` 快照行、`#roll` 非首行、子 agent 流行（`parent_stream_session_id` 非空——其内容经父流 `dispatch tool_call_result` 事件进入父回合，保真且防双渲染）。
 3. **owner 行归属判定**（walk 层单点决定，族展开不再包含 user）：
    - 落在某族时间窗 `[族首行 created_at, 族末事件 created_at]` 内的 owner 行 = steer 消息行——**跳过**（族内 steer 事件会渲染 `[用户中途补充]`；时间窗用事件时刻是因为 steer 行落库先于 steer 事件 flush ≤50ms，且 steer 行必然晚于族首行）。未被 drain 的 steer（无事件）只剩 owner 行，此时该行就是唯一记录，正常渲染为 user 消息；
-      **[修订 2026-12-16]** 本条的判定口径被 `docs/specs/2026-12-16-user-interjection-response-design.md` 的 R8 改为**证据式**：`sender='owner'` 的行落在族时间窗内**且时间窗包含它的某个族里确有 steer 事件正文包含它的正文**（已 drain 与未 drain 的事件都算）才跳过；窗内没有这样的事件（没被读到的插话）或落在全部族窗之外 → 只剩 owner 行，照常渲染为 user 消息。括注的前提「窗内 owner 行必有族内 steer 事件替它渲染」在生产里从未成立：steer 事件自 9 月起从未落库（转发白名单漏项，2026-12-16 才补上），实现又只认时间窗，于是插话被跳过后没有任何东西替它渲染，从之后每个回合的模型上下文里消失（生产库实测：一句插话在后续上下文里出现 0 次）。本条后半句与 §4.5 第 3 条写明的口径自此才真正落地。system 等非 owner 行维持「窗内即跳过 + 交接行豁免」（AL-R23）不变。随带的实施细则见该设计文末附录 B：匹配用「包含」（合批注入的事件正文是 `[用户补充 i/n] 原文` 拼接）、空正文按相等、只认窗内的族、回执注入事件不计证据；「剔除当前轮输入」分普通 / 续跑两种形态（事件批量落盘使当前轮输入行也会落在上一族窗内，靠位置或标记都区分不了它和没被读到的插话）；第 8 步 owner 单位的时刻单调钳制。
+      **[修订 2026-12-16]** 本条的判定口径被 `docs/specs/2026-12-16-user-interjection-response-design.md` 的 R8 改为**证据式**：`sender='owner'` 的行落在族时间窗内**且时间窗包含它的某个族里确有 steer 事件正文与它相等，或事件正文是完整合法的合批体、行正文还原为其中一段**（已 drain 与未 drain 的事件都算）才跳过；窗内没有这样的事件（没被读到的插话）或落在全部族窗之外 → 只剩 owner 行，照常渲染为 user 消息。括注的前提「窗内 owner 行必有族内 steer 事件替它渲染」在生产里从未成立：steer 事件自 9 月起从未落库（转发白名单漏项，2026-12-16 才补上），实现又只认时间窗，于是插话被跳过后没有任何东西替它渲染，从之后每个回合的模型上下文里消失（生产库实测：一句插话在后续上下文里出现 0 次）。本条后半句与 §4.5 第 3 条写明的口径自此才真正落地。system 等非 owner 行维持「窗内即跳过 + 交接行豁免」（AL-R23）不变。随带的实施细则见该设计文末附录 B：匹配按值还原（正文相等，或合批体——事件正文是 `[用户补充 i/n] 原文` 拼接——按段还原后相等；2026-12-19 终审修复波由「包含」收紧，见该设计附录 C）、空正文按相等、只认窗内的族、回执注入事件不计证据；「剔除当前轮输入」分普通 / 续跑两种形态（事件批量落盘使当前轮输入行也会落在上一族窗内，靠位置或标记都区分不了它和没被读到的插话）；第 8 步 owner 单位的时刻单调钳制。
    - 其余 owner 行（回合起始指令、族间/末尾未应答消息）一律由 walk 按行序渲染为 user 单位。回合时序天然正确：walk ASC 序下，回合起始 owner 单位恰好位于其族单位之前（等价于 `findTurnUserBody` 的「最近在前」语义，但无需逐族反查）。
 4. **族展开**：复用 `rebuildTurn` 内部逻辑并参数化（重构为共享内部函数）：
    - `includeUser: false`（user 已由 walk 决定归属；steer 行去重后由事件渲染）；
@@ -164,7 +164,7 @@ export function rebuildSessionContext(
 
 1. **案例回归锁（本案例的最小仿真）**：seed「user(bash 指令) + agent 流（bash tool_call_start/result + 无 text + aborted 终态）+ user(当前指令)」→ 单元级断言 `rebuildSessionContext` 输出恰为 `[user(bash 指令), assistant(toolCalls=[bash]), tool(result)]` 三类消息（当前指令行被 `excludeTrailingOwnerRow` 剔除）；集成级断言 runtime-entry 最终 messages 数组中当前指令恰好出现一次且工具对完整。
 2. 孤儿 call：中断发生在 tool_call_start 后无 result → 合成 `INTERRUPTED_TOOL_RESULT`。
-3. steer 双记录去重：族时间窗内 owner 行被跳过、drained steer 事件渲染为 `[用户中途补充]`；未 drain steer（无事件）由 owner 行渲染。**[2026-12-16 修订]** 判定口径改为证据式（见 §4.2 第 3 步加注）——「族时间窗内 owner 行被跳过」只在族内确有包含它正文的 steer 事件时成立；后半句自此才由实现做到。回归锁在 `electron/tests/agent/session-context-reconstructor.test.ts`（`R8-1` 至 `R8-15`）。
+3. steer 双记录去重：族时间窗内 owner 行被跳过、drained steer 事件渲染为 `[用户中途补充]`；未 drain steer（无事件）由 owner 行渲染。**[2026-12-16 修订]** 判定口径改为证据式（见 §4.2 第 3 步加注）——「族时间窗内 owner 行被跳过」只在族内确有 steer 事件渲染过它时成立（正文相等，或合批体按段还原后相等——2026-12-19 由「包含」收紧）；后半句自此才由实现做到。回归锁在 `electron/tests/agent/session-context-reconstructor.test.ts`（`R8-1` 至 `R8-18`，没有 `R8-2`）。
 4. 子流行/#seg/#roll：跳过/排除/并族。
 5. compaction：cursor 收缩 + 摘要头条 + prune 截断。
 6. 空轮流：零事件族不产生空 assistant。

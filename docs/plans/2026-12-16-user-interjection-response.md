@@ -4,7 +4,7 @@
 
 **Goal:** 让回合进行中的用户插话在下一个工具边界后必得一次看得见的回应，并让插话（含没被读到的）留在后续回合的模型上下文里。
 
-**Architecture:** 子进程 chat loop 加「回应轮」——读到带 `respond` 标记的插话后，下一轮请求不带工具，回应完恢复工具；回合末仍有这类插话则不收工。`respond` 由主进程三个用户输入调用点显式声明，随 IPC 下发、随 drain 的 `steer` chunk 回传并落库（补掉转发白名单的漏项）。会话重建的窗内用户行去重从「只认时间窗」改为「族内确有包含它的 steer 事件才跳过」。
+**Architecture:** 子进程 chat loop 加「回应轮」——读到带 `respond` 标记的插话后，下一轮请求不带工具，回应完恢复工具；回合末仍有这类插话则不收工。`respond` 由主进程三个用户输入调用点显式声明，随 IPC 下发、随 drain 的 `steer` chunk 回传并落库（补掉转发白名单的漏项）。会话重建的窗内用户行去重从「只认时间窗」改为「族内确有渲染过它的 steer 事件才跳过」——相等，或合批体按段还原后相等（2026-12-19 终审修复波由「包含」收紧，见文末与设计稿附录 C；Task 6 里的代码片段是收紧前的形态）。
 
 **Tech Stack:** TypeScript strict、Node 24、Electron 主进程 + fork 出的运行时子进程、SQLite（better-sqlite3，Electron ABI）、vitest（electron 套件经 `scripts/test.mjs`）。
 
@@ -17,8 +17,8 @@
 - 注释、文档、commit 说明用中文；Conventional Commits 单类型；**版本号不动**（fix 口径）。
 - electron 的测试一律 `cd electron && node scripts/test.mjs <文件>`；全量门禁两个 workspace **依次**各跑一遍（`cd electron && node scripts/test.mjs`、`cd renderer && npx pnpm@9.0.0 vitest run`），命令后面不带位置参数。
 - 新工作区先 `npx pnpm@9.0.0 install`、`cd electron && npx electron-rebuild -f -o better-sqlite3,keytar`（canvas 失败无害）、`cd electron && npx pnpm@9.0.0 build`——Task 8 的 fork 级用例读 `electron/dist`；之后主进程代码有提交、跑 fork 级用例前都要重建 dist。
-- 不动 renderer；不动 `lifecycle-runs.ts` 写路径；不动 8 秒合批窗口与人工答复的排队 / 叫起。
-- 测试夹具遵守 `momo-test-rules`：mock 仿真真实运行时语义；DB 一律 `AP_USER_DATA_DIR` 临时目录 + `runMigrations()`；不碰钥匙串。
+- 不动 renderer（2026-12-19 补注：终审修复波订正了 renderer 两处注释，无代码与界面改动）；不动 `lifecycle-runs.ts` 写路径；不动 8 秒合批窗口与人工答复的排队 / 叫起。
+- 测试夹具遵守 `momo-test-rules`：mock 仿真真实运行时语义；DB 一律 `AP_USER_DATA_DIR` 临时目录 + `runMigrations()`（2026-12-19 补注：`runtime-entry-*` 一族的夹具按既有惯例不建库，属已知例外）；不碰钥匙串。
 - `respond` 只在为 `true` 时携带——不带时 IPC 载荷、chunk、事件 payload 逐字节不变。
 - `runChatLoop` 的第 8 参（`streamSessionIdOverride`）与 `ctx.streamSessionId` 在测试里必须相等（生产由 AgentRunner 两边同传）。
 
@@ -287,7 +287,7 @@ return !rendered;
   1. 真实工具任务进行中插话 → 几秒内回应出现在**用户消息下方的新段**，回合不结束，随后恢复工具继续（库里能看到 `steer` 事件）。
   2. agent 正写最后一段时插话 → 回合不收工，回应接在后面。
   3. 周期会话（队长派发过子 agent）里插话 → 先回应再决策。
-  4. 任务会话「补充指令」框发送 → 同样得到回应。
+  4. 任务会话「补充指令」框发送 → 同样得到回应。（2026-12-19 口径订正：本机执行任务的补充指令走 `task:steer`——本机任务执行会话当前没有独立输入面，只能经 IPC 直达，且不落用户消息行；验收时界面一侧实际用的是底部输入框，走的是调用点 2，见设计稿「验收」。）
   5. 重启后：回应与插话都在时间线里；后续回合的上下文含这条插话（主进程日志或 `steer` 事件行为证）。
   6. 回执到达不触发回应轮（子 agent 交回后队长照旧处理）。
   7. 委派任务的发起方远端面板：发一条补充指令，同一条指令只显示一次（需接 hub 的实例；没有则判 `blocked` 并写明）。
@@ -310,7 +310,16 @@ return !rendered;
 
 **其余与计划的出入（记录；设计侧见设计稿附录 B）**
 
-- Task 2：评审修复环补了续作提示（附录 B1）——回应轮之后的请求以合成 user 消息收尾；`runtime-steer-respond.test.ts` 比计划多一条「回应轮不扣工具预算」（共 13 条），`compact-auto.test.ts` 多一条「(h) 锚点跳过末尾合成条」。
+- Task 2：评审修复环补了续作提示（附录 B1）——回应轮之后的请求以合成 user 消息收尾；`runtime-steer-respond.test.ts` 比计划多一条「回应轮不扣工具预算」（回应轮 13 例，加 Task 3 的回合末不收工 4 例，文件共 17 条），`compact-auto.test.ts` 多一条「(h) 锚点跳过末尾合成条」。
 - Task 4：转发夹具 `emit-steer-chunk.runtime.js` 与计划一致，只发 `runtime-ready` 即满足 `spawnForAgent` 的握手。
 - Task 6：实施期落地三条细则（回执注入事件不计证据、当前轮输入的剔除分普通 / 续跑两种形态、平行时间戳单调钳制——附录 B4–B6），用例从计划的 7 条扩到 `R8-1` 至 `R8-15`（没有 `R8-2`：「同文事件 → 跳过」由既有 T3a 承担），分三个提交（`e8e01c06` / `4bddf179` / `3134b6d9`）。
 - 全流程：`runChatLoop` 测试夹具沿用仓库惯例逐文件自持，不抽共享夹具模块；工作区基线用定向 10 文件而非全量，全量门禁在 Task 9 取数。
+
+## 整分支终审与修复波（2026-12-19）
+
+Task 1–10 全部完成后对整分支做了一次终审，结论 **With fixes**：源码与测试没有需要返工的行为缺陷，但有一批与事实相悖的注释、几处便宜的加固与补锁，以及一处要在合并前收掉的去重误判。同日先把 main（成员级模型配置与会话临时模型，`9043853c`）并入本分支（合并提交 `36544928`），修复波在合并结果上做，分两轮；提交号以 `git log` 为准（`ebd03808` … `e3726aad` 是第 1 轮的代码与测试，其后的 `docs:` 提交是第 2 轮的注释补充与文档对齐）。分支仍未合入 main。
+
+- **第 1 轮（代码与测试）**：B 组注释订正；C 组三处加固——续跑形态晚锚加固（Task 6 的 ③ 步：族基行被 200 行拉取窗口滤掉、族单位锚在 `#roll` 行时，晚于族基行的候选跳过，锁 `R8-16`）、远端面板空正文守卫（Task 7：空正文的里程碑行不进集合）、落库展开与闸同一判断（Task 4：`stream-relay` steer 分支 payload 的 `receipt` 展开改 `!== undefined`）；补锁（回合末插话 + 滞留待办、叫起分支不记 R6 日志的反向锁、回应轮内溢出恢复、`cycle-sync-roundtrip` 的 `pmTools` 断言、fork 级 `end` 末位断言）；E 组 R8 收紧。
+- **E 组·R8 收紧是终审建议、控制者裁定采纳**：Task 6 Interfaces 里 `s.includes(body)` 的「包含」判定，会让没被读到的短插话恰是同族另一条事件正文的子串时被吞掉——与本分支要修的生产问题同一类。改为零依赖叶子 `electron/src/main/agent/steer-evidence.ts` 的 `steerEventRendersRow`：相等，或合批体按段还原后相等。锁：`steer-evidence.test.ts`、`R8-17`（改前红）/ `R8-18`、往返锁 `cycle-inject.test.ts` ③b（合批体由真实合批路径拼出）。本计划 Task 6 的代码片段与用例清单保持原样（历史文本），现行规则以设计稿 R8 与附录 C 为准。
+- **第 2 轮（注释补充 + 文档对齐）**：本文件与设计稿、`AGENTS.md`、`CHANGELOG.md`、三份旧 spec 的加注按事实对齐；门禁数字留到取数之后回填。
+- **Task 10 的结果与计划的出入**：测试点 4 按界面实际形态执行（本机任务执行会话没有独立的「补充指令」框，用的是底部输入框）并经 IPC `task:steer` 补测调用点 8（见测试点 4 的括注）；T7 判 blocked（本机无 hub 双实例）。pass 8 / 9，缺陷 0；报告 `.omo/qa-reports/2026-12-16-user-interjection-response/report.md`（gitignored）。
