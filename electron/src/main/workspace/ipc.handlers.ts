@@ -92,6 +92,10 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
   });
 
   ipcMain.handle('workspace:delete', async (_evt, id: string) => {
+    // 幂等要在请求层成立（Review Focus 1）：不存在的 / 已被删掉的工作空间在入口就返回——
+    // 编排自己对它本是零动作，但下面保留的四步收尾若照走，重复 / 迟到的删除请求就会为一个
+    // 不存在的空间调停止入口、发 workspaceClosed
+    if (getWorkspace(id) === null) return;
     // 先停运行时与连接 → 单事务删行 → 清钥匙串 / hub 绑定 / 快照目录 / 保留的服务
     // （设计 2026-12-19 §5.2）。运行时停不住 / 删行失败在这里 reject，工作空间原样保留，
     // 下面的收尾一步都不走

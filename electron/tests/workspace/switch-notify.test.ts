@@ -14,6 +14,16 @@ import fs from 'node:fs';
 
 const handlers = vi.hoisted(() => new Map<string, (...args: unknown[]) => unknown>());
 
+// 钥匙串边界（AGENTS.md「测试写进真实钥匙串」）：本文件的 workspace:delete 用例跑真实编排，后收尾
+// 会经门面的 deleteSecret 清成员的密钥覆盖。这里把 deleteSecret 换成 spy（其余导出照旧真实）——
+// 夹具里哪天多一个 api_key_override = 1 的成员，也到不了真实钥匙串
+const keychain = vi.hoisted(() => ({ deleteSecret: vi.fn(async () => undefined) }));
+
+vi.mock('../../src/main/storage/keychain', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  deleteSecret: keychain.deleteSecret,
+}));
+
 vi.mock('electron', () => ({
   ipcMain: {
     handle: (channel: string, fn: (...args: unknown[]) => unknown) => {
@@ -40,6 +50,7 @@ beforeEach(() => {
   ).run();
   handlers.clear();
   onSwitched.mockClear();
+  keychain.deleteSecret.mockClear();
   registerWorkspaceHandlers({ onWorkspaceSwitched: onSwitched });
 });
 
@@ -81,6 +92,9 @@ import {
   getFileIndexManager,
   __resetFileIndexManagerForTest,
 } from '../../src/main/files/index/file-index-manager';
+import * as deleteWorkspaceModule from '../../src/main/workspace/delete-workspace';
+import * as pluginConfigStore from '../../src/main/plugin/config-store';
+import * as pluginServiceManager from '../../src/main/plugin/service-manager';
 
 describe('活动工作区单点（插件面消费）', () => {
   it('switch 后为该 ws；deleteWorkspacePluginConfig 随删除清理 config.<wsId>.json', async () => {
@@ -124,9 +138,53 @@ describe('workspace:delete 插件事件', () => {
 });
 
 // ── workspace:delete 接线（设计 2026-12-19-workspace-delete-teardown §5.2）：三段编排的注入回调 ──
-// 编排本身的行为锁在 delete-workspace.test.ts（协作者替身）；这里协作者全部真实，只锁「处理器把
-// WorkspaceIpcOpts 的两个回调交给编排」这一跳：浏览器回调拿 wsId、hub 解绑拿本地绑定行上的 groupId。
+// 编排本身的行为锁在 delete-workspace.test.ts（协作者替身）；这里协作者全部真实，锁两件只有经
+// 真实处理器才看得出的事：① 删除请求指向不存在的工作空间时入口幂等（Review Focus 1）；
+// ② 处理器把 WorkspaceIpcOpts 的两个回调交给编排——浏览器回调拿 wsId、hub 解绑拿本地绑定行上的 groupId。
 describe('workspace:delete 接线（三段编排的注入回调）', () => {
+  afterEach(async () => {
+    // 断开 spy 接线、还原模块 / 实例上的 spy，避免污染同文件其它用例（生产启动序列会重新注入真实 bus）
+    wirePluginEventSources({} as never, () => undefined);
+    vi.restoreAllMocks();
+    await __resetFileIndexManagerForTest();
+  });
+
+  // Review Focus 1（评审裁定 A）：幂等要在**请求层**成立。编排自己对不存在的 id 是零动作，但处理器
+  // 若在此之后仍无条件走保留的四步收尾，重复 / 迟到的删除请求就会为一个不存在的空间调停止入口、
+  // 发 workspaceClosed——所以处理器入口先判存在。
+  it('删除不存在的工作空间：处理器入口幂等返回——不进编排、保留的四步收尾一步不走、活动 id 不动', async () => {
+    // 先让 ws-1 成为活动空间：下面断言「活动 id 不动」才有内容
+    await handlers.get('workspace:switch')?.({} as never, 'ws-1');
+    expect(getActiveWorkspaceId()).toBe('ws-1');
+    const emitSpy = vi.fn();
+    wirePluginEventSources({} as never, emitSpy);
+    const orchestrationSpy = vi.spyOn(deleteWorkspaceModule, 'deleteWorkspaceFully');
+    const disposeSpy = vi.spyOn(getFileIndexManager(), 'disposeWorkspace');
+    const pluginConfigSpy = vi.spyOn(pluginConfigStore, 'deleteWorkspacePluginConfig');
+    const pluginServiceSpy = vi.spyOn(pluginServiceManager, 'stopAllWorkspaceInstances');
+    const deleteHandler = handlers.get('workspace:delete');
+    expect(deleteHandler).toBeTypeOf('function');
+
+    await expect(Promise.resolve(deleteHandler?.({} as never, 'ws-404'))).resolves.toBeUndefined();
+
+    // 五个计数一次比对：红了能一眼看全处理器为这个不存在的空间多走了哪几步
+    expect({
+      orchestrationCalls: orchestrationSpy.mock.calls.length,
+      fileIndexDisposals: disposeSpy.mock.calls.length,
+      pluginConfigCleanups: pluginConfigSpy.mock.calls.length,
+      pluginServiceStops: pluginServiceSpy.mock.calls.length,
+      workspaceClosedEvents: emitSpy.mock.calls.filter(([event]) => event === 'workspaceClosed').length,
+    }).toEqual({
+      orchestrationCalls: 0,
+      fileIndexDisposals: 0,
+      pluginConfigCleanups: 0,
+      pluginServiceStops: 0,
+      workspaceClosedEvents: 0,
+    });
+    expect(getActiveWorkspaceId()).toBe('ws-1');
+    expect(getWorkspace('ws-1')).not.toBeNull();
+  });
+
   it('onWorkspaceDeleted / unbindHubGroup 经 WorkspaceIpcOpts 到达编排：前者拿 wsId、后者只拿该空间的绑定行', async () => {
     getDb()
       .prepare(`INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES ('g-1', 'ws-1', 0)`)
@@ -134,6 +192,21 @@ describe('workspace:delete 接线（三段编排的注入回调）', () => {
     // 别的空间的绑定行（workspace_id 无外键，空间行可以不在）——不该被解绑
     getDb()
       .prepare(`INSERT INTO hub_group_bindings (group_id, workspace_id, updated_at) VALUES ('g-other', 'ws-9', 0)`)
+      .run();
+    // 一个带密钥覆盖、没在跑的成员：后收尾的钥匙串一步被真走到——必须落在文件头的 deleteSecret spy 上
+    getDb()
+      .prepare(
+        `INSERT INTO agent_definitions
+           (id, name, slug, version, system_prompt, model_name, source, model_provider_id)
+         VALUES ('def-wiring', '接线', 'slug-def-wiring', '1', 'p', 'm', 'custom', NULL)`,
+      )
+      .run();
+    getDb()
+      .prepare(
+        `INSERT INTO workspace_agent_members
+           (instance_id, workspace_id, agent_definition_id, agent_user_id, api_key_override, last_running)
+         VALUES ('inst-wiring', 'ws-1', 'def-wiring', 'agent-inst-wiring', 1, 0)`,
+      )
       .run();
     const onDeleted = vi.fn();
     const unbind = vi.fn(async () => ({ ok: true }));
@@ -149,6 +222,9 @@ describe('workspace:delete 接线（三段编排的注入回调）', () => {
     expect(onDeleted).toHaveBeenCalledWith('ws-1');
     expect(unbind).toHaveBeenCalledTimes(1);
     expect(unbind).toHaveBeenCalledWith('g-1');
+    // 钥匙串：按删行之前读到的清单删这一个成员的覆盖密钥——落在 spy 上，不是真实钥匙串
+    expect(keychain.deleteSecret).toHaveBeenCalledTimes(1);
+    expect(keychain.deleteSecret).toHaveBeenCalledWith('agent.inst-wiring.api_key_override');
     await __resetFileIndexManagerForTest();
   });
 
