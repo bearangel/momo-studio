@@ -7,10 +7,13 @@
 // 激活的单一真相源在 renderer 侧收敛于此键 + activeWorkspaceId，load 优先恢复。
 // D6 走查修复（关标签 ≠ 删除）：closedIds 记录已关闭标签的 workspace id，
 // 会话级状态刻意不持久化——重启后全部工作空间标签恢复显示；删除仍走 remove
-// （ipc.workspace.delete，毁灭性）。
+// （ipc.workspace.delete，毁灭性）；删除成功后顺带清掉该空间的两把本地偏好键
+// （会话发起器常用 / 最近、文件树展开态——设计 2026-12-19-workspace-delete-teardown §5.7）。
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type { Workspace, CreateWorkspaceInput } from '../ipc/types';
+import { clearLauncherPrefs } from '../lib/session-launcher-prefs';
+import { clearExpandedPrefs } from './file.store';
 
 /** 上次活跃 workspace 的持久化键 */
 const ACTIVE_WS_KEY = 'momo.activeWorkspace';
@@ -65,7 +68,8 @@ interface WorkspaceState {
   getActive: () => Workspace | null;
   // 设为/取消默认会话 agent（instanceId=null 表示取消），完成后刷新 workspaces
   setDefaultAgent: (workspaceId: string, instanceId: string | null) => Promise<void>;
-  // 删除 workspace 并刷新列表（删除激活项时由 load 回退到首个）；失败抛错给调用方提示
+  // 删除 workspace 并刷新列表（删除激活项时由 load 回退到首个）；成功后清掉该空间的
+  // 两把本地偏好键，失败抛错给调用方提示（失败路径偏好键不动）
   remove: (id: string) => Promise<void>;
   // 重命名 workspace，成功后本地同步名称；失败抛错且本地名称不变
   rename: (id: string, name: string) => Promise<void>;
@@ -181,6 +185,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ error: null });
     try {
       await ipc.workspace.delete(id);
+      // 删除已成功：清掉该空间在 renderer 侧的两把本地偏好键（会话发起器常用 / 最近、
+      // 文件树展开态——键函数住在各自的模块里）。放在 IPC 成功之后：失败路径走 catch，
+      // 工作空间原样保留时它的偏好也原样保留。两个清理函数自己吞 localStorage 异常
+      clearLauncherPrefs(id);
+      clearExpandedPrefs(id);
       // 同步清掉该 id 的关闭标记，防 closedIds 残留死 id
       set((state) => ({ closedIds: state.closedIds.filter((cid) => cid !== id) }));
       await get().load();

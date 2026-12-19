@@ -7,7 +7,8 @@
 //       team:<teamId>
 //       members:<leaderInstanceId>:<排序后的非 leader instanceIds 逗号拼接>
 //   - 置顶上限 6 条（按置顶顺序，满 6 条不挤掉已有项），最近使用 LRU 封顶 5 条；
-//   - 读时严格校验与 try/catch 容错，写失败静默（隐私模式 / 配额上限不阻塞交互）。
+//   - 读时严格校验与 try/catch 容错，写失败静默（隐私模式 / 配额上限不阻塞交互）；
+//   - 工作空间删除成功后清掉它的整把键（`clearLauncherPrefs`，由 `workspace.store.remove` 调用）。
 import type { CollabTarget } from '../ipc/types';
 
 export type LauncherPreset =
@@ -221,6 +222,20 @@ function persistLauncherPrefs(workspaceId: string, prefs: LauncherPrefs): void {
     localStorage.setItem(storageKey(workspaceId), JSON.stringify(prefs));
   } catch {
     // localStorage 不可用（隐私模式 / 配额）不阻塞交互
+  }
+}
+
+/**
+ * 清掉指定工作空间的整把偏好键（工作空间删除成功后由 `workspace.store.remove` 调用，
+ * 设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）。
+ * 尽力而为：键不存在时本就是 no-op；localStorage 不可用时静默、不向上抛——偏好清理
+ * 发生在删除已经成功之后，不能把它报成一次失败的删除。
+ */
+export function clearLauncherPrefs(workspaceId: string): void {
+  try {
+    localStorage.removeItem(storageKey(workspaceId));
+  } catch {
+    // localStorage 不可用（隐私模式 / 安全上下文拒绝）：孤儿偏好键无害，不向上抛
   }
 }
 

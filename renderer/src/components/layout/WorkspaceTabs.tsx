@@ -73,8 +73,9 @@ export function WorkspaceTabs({ hideCreateButton = false }: { hideCreateButton?:
    * 二次确认后走 store.remove。
    *
    * 为防止误删，破坏性确认采用「输入工作空间名称一致」二次确认模式：
-   * 用户必须一字不差输入工作空间名才会真正触发删除。后端 delete handler 会
-   * 删除工作空间目录及全部 git 历史，UI 文案显式说明不可恢复。
+   * 用户必须一字不差输入工作空间名才会真正触发删除。删的是该工作空间及其全部
+   * 会话、任务、记忆（不可恢复）；磁盘上的目录与文件保留。UI 文案如实说明这两点
+   * （设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）。
    */
   const handleDelete = (id: string): void => {
     const ws = workspaces.find((w) => w.id === id);
@@ -271,7 +272,7 @@ export function WorkspaceTabs({ hideCreateButton = false }: { hideCreateButton?:
         return (
           <PromptDialog
             title="确认删除工作空间"
-            label={`将删除工作空间目录及全部 git 历史，不可恢复。请输入工作空间名称「${ws.name}」以确认。`}
+            label={`将从 Momo Studio 移除工作空间「${ws.name}」及其全部会话、任务、记忆，不可恢复；磁盘上的目录与文件保留。请输入工作空间名称以确认。`}
             placeholder={ws.name}
             onSubmit={submitDeleteConfirm}
             onClose={() => setPendingDeleteId(null)}

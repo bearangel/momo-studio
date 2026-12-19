@@ -138,6 +138,72 @@ describe('workspace.store remove/rename（P2 Task 2）', () => {
     expect(mockApi.workspace.list).not.toHaveBeenCalled();
   });
 
+  // 本地偏好清理（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）：remove
+  // 成功后清掉该工作空间的两把本地偏好键——会话发起器「常用 / 最近」、文件树展开态；别的
+  // 空间的同款键不动。失败路径不清：工作空间原样保留，它的偏好也要原样保留。两个清理函数
+  // 用真实实现（只 mock IPC 边界）；键名按落盘契约写死——这两把键跨版本要认得出旧数据，
+  // 改了键名旧偏好就成孤儿、清理函数也就清错了对象。
+  const LAUNCHER_PREFS_KEY = (workspaceId: string): string =>
+    `momo.sessionLauncher.prefs.v1.${workspaceId}`;
+  const EXPANDED_KEY = (workspaceId: string): string => `fileTree.expanded.${workspaceId}`;
+  const LAUNCHER_PREFS_SEED = '{"pinned":[],"recent":[]}';
+  const EXPANDED_SEED = '[".","src"]';
+
+  function seedPrefs(workspaceId: string): void {
+    localStorage.setItem(LAUNCHER_PREFS_KEY(workspaceId), LAUNCHER_PREFS_SEED);
+    localStorage.setItem(EXPANDED_KEY(workspaceId), EXPANDED_SEED);
+  }
+
+  it('remove 成功后清掉该工作空间的本地偏好键', async () => {
+    seedPrefs('ws-1');
+    // 另一个空间的同款键：不在清理范围
+    seedPrefs('ws-2');
+    useWorkspaceStore.setState({ workspaces: [MOCK_WS, MOCK_WS_2], activeWorkspaceId: 'ws-1' });
+    mockApi.workspace.list.mockResolvedValue([MOCK_WS_2]);
+
+    await useWorkspaceStore.getState().remove('ws-1');
+
+    expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-1'))).toBeNull();
+    expect(localStorage.getItem(EXPANDED_KEY('ws-1'))).toBeNull();
+    expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-2'))).toBe(LAUNCHER_PREFS_SEED);
+    expect(localStorage.getItem(EXPANDED_KEY('ws-2'))).toBe(EXPANDED_SEED);
+    // 其余流程不变：列表回落到剩下的空间
+    expect(useWorkspaceStore.getState().workspaces).toEqual([MOCK_WS_2]);
+    expect(useWorkspaceStore.getState().error).toBeNull();
+  });
+
+  it('remove 失败时不清本地偏好键', async () => {
+    seedPrefs('ws-1');
+    useWorkspaceStore.setState({ workspaces: [MOCK_WS, MOCK_WS_2], activeWorkspaceId: 'ws-1' });
+    mockApi.workspace.delete.mockRejectedValue(new Error('删除失败'));
+
+    await expect(useWorkspaceStore.getState().remove('ws-1')).rejects.toThrow('删除失败');
+
+    expect(localStorage.getItem(LAUNCHER_PREFS_KEY('ws-1'))).toBe(LAUNCHER_PREFS_SEED);
+    expect(localStorage.getItem(EXPANDED_KEY('ws-1'))).toBe(EXPANDED_SEED);
+  });
+
+  it('remove 成功后偏好清理失败（localStorage 不可用）不改变删除结果', async () => {
+    seedPrefs('ws-1');
+    useWorkspaceStore.setState({ workspaces: [MOCK_WS, MOCK_WS_2], activeWorkspaceId: 'ws-1' });
+    mockApi.workspace.list.mockResolvedValue([MOCK_WS_2]);
+    // 删除已经成功，清理偏好时 localStorage 才不可用。按真实语义模拟：Chromium 拒绝存储
+    // 时是访问 window.localStorage 本身抛 SecurityError（不是某个方法抛）。偏好清理是尽力
+    // 而为——不能把一次成功的删除报成失败，也不能跳过其后的收尾（列表照常回落）
+    const storageSpy = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    });
+    try {
+      await expect(useWorkspaceStore.getState().remove('ws-1')).resolves.toBeUndefined();
+    } finally {
+      storageSpy.mockRestore();
+    }
+
+    expect(useWorkspaceStore.getState().workspaces).toEqual([MOCK_WS_2]);
+    expect(useWorkspaceStore.getState().activeWorkspaceId).toBe('ws-2');
+    expect(useWorkspaceStore.getState().error).toBeNull();
+  });
+
   it('rename 调用 ipc.workspace.rename 并本地同步名称', async () => {
     useWorkspaceStore.setState({ workspaces: [MOCK_WS], activeWorkspaceId: 'ws-1' });
 

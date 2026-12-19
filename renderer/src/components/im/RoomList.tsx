@@ -1150,7 +1150,7 @@ export function RoomList() {
       {dissolving && (
         <ConfirmDialog
           title="解散会话"
-          message={`确定解散会话「${dissolving.title}」？\n所有成员将被移除。`}
+          message={`确定解散会话「${dissolving.title}」？\n它的全部消息将被删除，不可恢复。`}
           confirmLabel="解散"
           onConfirm={() => void handleDissolve(dissolving.sessionId)}
           onClose={() => setDissolving(null)}
@@ -1239,7 +1239,7 @@ export function RoomList() {
       {dissolvingBatch && (
         <ConfirmDialog
           title="解散会话"
-          message={`确定解散 ${dissolvingBatch.length} 个会话？\n所有成员将被移除。`}
+          message={`确定解散 ${dissolvingBatch.length} 个会话？\n它们的全部消息将被删除，不可恢复。`}
           confirmLabel="解散"
           onConfirm={() => void handleBatchDissolve()}
           onClose={() => setDissolvingBatch(null)}

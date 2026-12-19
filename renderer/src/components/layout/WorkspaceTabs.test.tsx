@@ -139,13 +139,26 @@ describe('WorkspaceTabs', () => {
       expect(screen.queryByText('关闭标签')).not.toBeInTheDocument();
     });
 
-    it('菜单-删除工作空间…：弹 PromptDialog 输名确认（文案含 git 历史不可恢复）', () => {
+    // 右键菜单「删除工作空间…」→ PromptDialog 输名确认。文案逐字锁（设计
+    // docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）：主进程删的是
+    // 工作空间及其会话、任务、记忆，磁盘上的目录与文件保留——旧文案「将删除工作空间目录
+    // 及全部 git 历史」与事实不符，不许回来。
+    it('确认文案如实：移除工作空间及其会话、任务、记忆，目录与文件保留', () => {
       render(<WorkspaceTabs />);
       fireEvent.contextMenu(screen.getByRole('tab', { name: /产品重构/ }));
       fireEvent.click(screen.getByText('删除工作空间…'));
       expect(screen.getByText('确认删除工作空间')).toBeInTheDocument();
-      expect(screen.getByText(/git 历史/)).toBeInTheDocument();
       expect(screen.getByText(/不可恢复/)).toBeInTheDocument();
+      expect(screen.getByText(/磁盘上的目录与文件保留/)).toBeInTheDocument();
+      // 逐字（名称嵌在文案里）
+      expect(
+        screen.getByText(
+          '将从 Momo Studio 移除工作空间「产品重构」及其全部会话、任务、记忆，不可恢复；磁盘上的目录与文件保留。请输入工作空间名称以确认。',
+        ),
+      ).toBeInTheDocument();
+      // 旧说法不回来：不再声称删除目录 / git 历史
+      expect(screen.queryByText(/git 历史/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/将删除工作空间目录/)).not.toBeInTheDocument();
     });
 
     it('菜单-删除：输入正确名称 → 调 delete 并刷新列表', async () => {

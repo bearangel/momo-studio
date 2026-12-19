@@ -289,15 +289,26 @@ describe('RoomList — 列表项不渲染图标（v2.2 移除）', () => {
 });
 
 describe('RoomList — 解散会话确认（D10：原生 confirm → ConfirmDialog）', () => {
-  it('点「解散」→ 弹「解散会话」ConfirmDialog（含成员移除说明），未确认不调 delete', () => {
+  // 文案如实（设计 docs/specs/2026-12-19-workspace-delete-teardown-design.md §5.7）：解散
+  // 会话会真正删除该会话的全部消息与事件——确认框必须把这一半说出来；旧文案「所有成员
+  // 将被移除」只描述了删会话行，低估了破坏性，不许回来。批量解散的同款断言见
+  // 「批量右键菜单与批量解散」的「批量解散 → ConfirmDialog」用例。
+  it('点「解散」→ 弹「解散会话」ConfirmDialog（文案如实：全部消息将被删除、不可恢复），未确认不调 delete', () => {
     sessionState.sessions = [makeSession({ id: 's1', title: '会话A' })];
     render(<RoomList />);
     fireEvent.contextMenu(screen.getByRole('button', { name: /会话A/ }));
     fireEvent.click(screen.getByText('解散会话'));
 
     const dialog = screen.getByRole('dialog', { name: '解散会话' });
-    expect(within(dialog).getByText(/确定解散会话「会话A」/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/所有成员将被移除/)).toBeInTheDocument();
+    const message = within(dialog).getByText(/确定解散会话「会话A」/);
+    expect(message).toBeInTheDocument();
+    expect(within(dialog).getByText(/全部消息将被删除/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/它的全部消息将被删除，不可恢复/)).toBeInTheDocument();
+    // 逐字：两行文案（\n 由 ConfirmDialog 的 whitespace-pre-line 渲染成换行）
+    expect(message).toHaveTextContent(
+      /^确定解散会话「会话A」？\s*它的全部消息将被删除，不可恢复。$/,
+    );
+    expect(within(dialog).queryByText(/所有成员将被移除/)).not.toBeInTheDocument();
     expect((window as unknown as { api: { session: { delete: ReturnType<typeof vi.fn> } } }).api.session.delete).not.toHaveBeenCalled();
   });
 
@@ -1030,8 +1041,16 @@ describe('RoomList — 批量右键菜单与批量解散', () => {
     const del = (window as unknown as { api: { session: { delete: ReturnType<typeof vi.fn> } } }).api.session.delete;
     fireEvent.contextMenu(rowOf('乙会话'));
     fireEvent.click(screen.getByText('解散会话 ×2'));
-    expect(screen.getByText(/确定解散 2 个会话/)).toBeInTheDocument();
-    fireEvent.click(within(screen.getByRole('dialog', { name: '解散会话' })).getByRole('button', { name: '解散' }));
+    // 文案如实（设计 2026-12-19-workspace-delete-teardown §5.7）：批量解散同样说明
+    // 消息将被删除——与单条解散的确认框同款，旧文案「所有成员将被移除」不许回来
+    const dialog = screen.getByRole('dialog', { name: '解散会话' });
+    const message = within(dialog).getByText(/确定解散 2 个会话/);
+    expect(message).toBeInTheDocument();
+    expect(within(dialog).getByText(/全部消息将被删除/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/它们的全部消息将被删除，不可恢复/)).toBeInTheDocument();
+    expect(message).toHaveTextContent(/^确定解散 2 个会话？\s*它们的全部消息将被删除，不可恢复。$/);
+    expect(within(dialog).queryByText(/所有成员将被移除/)).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '解散' }));
     await waitFor(() => expect(del).toHaveBeenCalledWith('s1'));
     await waitFor(() => expect(del).toHaveBeenCalledWith('s2'));
     expect(sessionState.refreshSessionList).toHaveBeenCalled();
