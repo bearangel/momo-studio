@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Database as DB, Statement } from 'better-sqlite3';
 import { resolveUserDataDir } from '../paths';
+import { logger } from '../logger';
 import type { JournalEntry, JournalOp } from './types';
 
 /** 任务起点基线 meta 行（task_scan_baseline 表行的 camelCase 形态） */
@@ -83,6 +84,41 @@ export function resolveJournalRoot(workspaceId: string): string {
 /** 单个 blob 对象文件路径：<root>/<hash[0:2]>/<hash>（两级扇列） */
 export function resolveJournalDir(workspaceId: string, hash: string): string {
   return path.join(resolveJournalRoot(workspaceId), hash.slice(0, 2), hash);
+}
+
+/** 工作空间 id 白名单：字母 / 数字 / 连字符，至少一位——与 plugin/config-store.ts 的
+ *  assertWorkspaceId 同口径（UUID 形态的空间 id 全部落在内） */
+const WORKSPACE_ID_PATTERN = /^[a-zA-Z0-9-]+$/;
+
+/**
+ * 删除某工作空间的整个变更日志快照目录：<userData>/journal/<workspaceId>/
+ * （比 resolveJournalRoot 高一级——objects 连同空间目录本身一起删）。
+ *
+ * 【工作空间删除链路专用】三段编排的后收尾段调用（设计 2026-12-19 §5.2 ③），
+ * 尽力而为：走到这里时库里的行已经删了，删除失败只 warn 留痕、不向外抛，
+ * 不反过来打断工作空间删除。
+ *
+ * 返回「目录确实被删」——调用前存在、调用后不在才为 true：
+ *   - id 不满足白名单（路径分隔符 / 点号 / 空串 …）直接返回 false、不碰磁盘——防目录
+ *     穿越：不校验时空串与 '.' 拼出来就是 journal 根（全部空间的快照），'..' 是
+ *     <userData> 本身；
+ *   - 目录不存在返回 false（也不建 journal 目录）；
+ *   - 删除失败返回 false 并 warn（带工作空间 id 与错误）。
+ */
+export function removeJournalRoot(workspaceId: string): boolean {
+  if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return false;
+  const target = path.join(resolveUserDataDir(), 'journal', workspaceId);
+  if (!fs.existsSync(target)) return false;
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch (err) {
+    logger.warn('变更日志快照目录删除失败（工作空间已删除，目录留在磁盘上）', {
+      workspaceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+  return !fs.existsSync(target);
 }
 
 interface JournalEntryRow {
