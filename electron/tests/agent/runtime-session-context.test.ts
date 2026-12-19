@@ -33,6 +33,7 @@ import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import { buildToolRegistry } from '../../src/main/agent/tools';
+import { insertCycleSummary } from '../../src/main/agent/cycle-summary';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertMessage } from '../../src/main/storage/messages/repo';
@@ -228,6 +229,55 @@ describe('runChatLoop 顶层上下文 events 级重建（B 段接线）', () => 
     expect(msgs.filter((m) => m.content === '访问百度')).toHaveLength(1);
     // 中断轮不产生空 assistant 消息
     expect(msgs.some((m) => m.role === 'assistant' && m.content === '' && !m.toolCalls?.length)).toBe(false);
+  });
+
+  // === 验收缺陷 D1（隔离实例验收，2026-12-19 修复波）：周期闭合后的回落派发 ===
+  // 行序照冒烟证据 429-s6-rows-timeline：队长族收尾 → 族窗内的用户行（没有 steer
+  // 事件——入队后 8 秒合批没赶上）→ 周期汇总行（空闲边沿闭合产卡）。闭合时仍待
+  // 注入的用户消息回流派发新回合，本轮正文就是那一行：首个模型请求里它只能出现
+  // 一次（本轮正文），历史到族末为止。单位级锁见
+  // session-context-reconstructor.test.ts R8-19。
+  it('周期闭合后的回落派发：当前轮输入行不留在历史里与本轮正文双拼，汇总行不进请求', async () => {
+    const T0 = Date.now();
+    const original = insertMessage({ sessionId: ROOM_ID, sender: 'owner', eventType: 'm.room.message', body: '再派应龙看一眼目录，等它交回再汇报。' });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 100, original.id);
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'lead-1', sessionId: ROOM_ID, senderAgentId: 'agent-general-assistant-x',
+    });
+    __flushEventBufferForTest();
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE stream_session_id = ?').run(T0 + 200, 'lead-1');
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'lead-1', delta: 'S6 收尾：子任务已交回。' });
+    __flushEventBufferForTest();
+    __routeChunkToBufferForTest({ type: 'end', streamSessionId: 'lead-1', finishReason: 'stop' });
+    __flushEventBufferForTest();
+    // 族事件时刻整体锚定：族窗 = [T0+200, T0+280]
+    getDb().prepare(
+      'UPDATE message_events SET created_at = ? WHERE message_id IN (SELECT id FROM messages WHERE stream_session_id = ?)',
+    ).run(T0 + 280, 'lead-1');
+    // 回合收尾期间用户插话：行落在族窗内，没有 steer 事件
+    const INPUT = 'S6：刚才我连着插的两次话，你都看得到吗？';
+    const input = insertMessage({ sessionId: ROOM_ID, sender: 'owner', eventType: 'm.room.message', body: INPUT });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 240, input.id);
+    // 空闲边沿闭合产卡（真实写入方）；随后待注入的用户消息回流派发——即本回合
+    insertCycleSummary(ROOM_ID, 3, [{ taskId: 'T-s6', outcome: 'accepted', note: '已返回' }], 'normal');
+    getDb().prepare(
+      `UPDATE messages SET created_at = ? WHERE session_id = ? AND event_type = 'cycle_summary'`,
+    ).run(T0 + 300, ROOM_ID);
+    __setMemoryProviderForTest(makeStubProvider());
+
+    await runChatLoop(ROOM_ID, INPUT, makeConfig(), makeContext());
+
+    const msgs = firstChatStreamMessages() as Array<{ role: string; content: string }>;
+    // 首条是系统提示（带时间 / 预算等附加段，不逐字断）；其后 = 重建的历史 + 本轮正文
+    expect(msgs).toHaveLength(4);
+    expect(msgs[0]!.role).toBe('system');
+    expect(msgs.slice(1)).toEqual([
+      { role: 'user', content: '再派应龙看一眼目录，等它交回再汇报。' },
+      { role: 'assistant', content: 'S6 收尾：子任务已交回。' },
+      { role: 'user', content: INPUT },
+    ]);
+    // 改前：历史末尾多一条 INPUT（R8 救回的行），与本轮正文双拼
+    expect(msgs.filter((m) => m.content === INPUT)).toHaveLength(1);
   });
 
   // === 多模态近 2 轮重发接线锁（Task 9 D1，spec §9）===

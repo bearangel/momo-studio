@@ -651,7 +651,9 @@ export interface SessionContextOptions {
    * 剔谁按形态分两种（步骤③）：
    *   - 普通形态（未传 excludeFamilySsi）：rendered 里时序最后的 owner 单位
    *     （基线口径，不跳过任何行——窗内、无事件的行分不出没被读到的插话和
-   *     当前轮输入：事件批量落盘，当前轮输入行同样会落在上一族窗内）；
+   *     当前轮输入：事件批量落盘，当前轮输入行同样会落在上一族窗内）；时序
+   *     最后的是周期汇总行时，紧邻它之前的 sender='owner' 行随它一并剔——周期
+   *     闭合后的回落派发把待注入的用户消息派成了本轮（验收缺陷 D1）；
    *   - 续跑形态（excludeFamilySsi 有值）：被续跑回合自己的输入行，即
    *     resumeTurn 首条 user 携带的那条（族基行之前最近的一条 sender='owner'
    *     行）；rendered 里没有它则什么都不剔。
@@ -706,6 +708,15 @@ const SESSION_ROW_FETCH_MARGIN = 200;
 /** 默认窗口单位数 */
 const DEFAULT_LIMIT_TURNS = 20;
 
+/**
+ * 周期汇总行（cycle-summary.ts insertCycleSummary 的落库形状：sender='system' +
+ * event_type='cycle_summary'、无流 id）——步骤③ 普通形态据此认出「时序最后的
+ * owner 单位是周期闭合产的卡，不是当前轮输入」。
+ */
+function isCycleSummaryRow(row: MessageRow): boolean {
+  return row.sender === 'system' && row.eventType === 'cycle_summary';
+}
+
 /** 回合单位：user 轮消息行（owner / system 等，kind 名沿用 owner）| agent 流族（base + #roll，#seg 排除） */
 type SessionUnit =
   | { kind: 'owner'; row: MessageRow }
@@ -743,7 +754,9 @@ type SessionUnit =
  *（max(自身, 前一条)）——不钳制则序列回落，压缩游标落进族窗内、已摘要族复活。
  * 当前轮输入的剔除（步骤③）不靠位置或标记区分救回行：事件批量落盘使当前轮
  * 输入行同样会落在上一族窗内，普通形态只能照基线剔时序最后一条，续跑形态靠
- * 被排除的族定位（见步骤③ 注释与 excludeTrailingOwnerRow 选项注释）。
+ * 被排除的族定位（见步骤③ 注释与 excludeTrailingOwnerRow 选项注释）。唯一的
+ * 追加在周期闭合后的回落派发：时序最后的是周期汇总行时，紧邻它之前的用户行
+ * 就是本轮输入，随它一并剔（验收缺陷 D1，2026-12-19 修复波）。
  *
  * 降级：单族重建抛错跳过该族（warn）；整体抛错返回空上下文（fresh-session 形态，
  * 安全方向）。
@@ -890,7 +903,24 @@ export function rebuildSessionContext(
     // 「窗内、无证据」的 owner 行分不出没被读到的插话和当前轮输入（事件批量落盘：
     // 回合进行中插入的行必落在上一族窗内），靠位置或标记都区分不了。
     //   · 普通形态（未传 excludeFamilySsi）：照基线——剔 rendered 里时序最后的
-    //     owner 单位，不跳过任何行；
+    //     owner 单位，不跳过任何行。周期闭合后的回落派发补一条（验收缺陷 D1，
+    //     2026-12-19 修复波）：被剔的是周期汇总行（闭合产卡；system 行同样映射为
+    //     user 轮）且它在 rendered 里**紧邻**的前一个单位是 sender='owner' 的行 →
+    //     那一行一并剔掉。闭合时仍待注入的用户消息由 endCycle 回流派发新回合
+    //    （router-service.endCycle → dispatchCycleInjectFallback），本轮正文就是它；
+    //     它的行在上一回合收尾期间落库、落在上一族窗内且没有 steer 事件（没赶上
+    //     8 秒合批）——基线里被只认时间窗的去重跳掉，R8 改证据式后被救回，留在
+    //     rendered 末尾与本轮正文双拼。紧邻的那一行落在族窗内，基线同样不渲染
+    //     它：回落回合的上下文与基线一致。
+    //     只认紧邻——不跳过族、不越过系统行：
+    //     - 不跳过族：汇总行之后只跟着叫起回合的族时（硬超时闭合时队长闲 → 超时
+    //       收尾叫起 → 其间用户在面板答复），下一个普通形态的回合是人工答复叫起
+    //      （routeUserChat 派发；答复行落在叫起回合窗内、被窗内去重藏起来），它
+    //       的输入不是汇总行之前那条更早的用户行——跳过族往前找会把一条已被
+    //       回答过的旧指令当成输入剔掉；
+    //     - 不越过系统行（控制者裁定）：交接行 / 叫起送达的回执行夹在输入行与
+    //       汇总行之间时到此为止，那一行仍与本轮正文双拼——记录在案的边界
+    //      （R8-22）；要覆盖它得拿本轮正文与行正文比对（正向证据），位置规则不够。
     //   · 续跑形态（excludeFamilySsi 有值）：剔被续跑回合自己的输入行，即
     //     resumeTurn 首条 user 携带的那条——findTurnUserRow 取族基行之前最近的
     //     一条 sender='owner' 行，这里在 units 序里从被排除的族单位往前找同一个
@@ -902,10 +932,21 @@ export function rebuildSessionContext(
       const excludedSsi = opts.excludeFamilySsi;
       if (excludedSsi === undefined) {
         for (let i = rendered.length - 1; i >= 0; i--) {
-          if (rendered[i]!.kind === 'owner') {
-            rendered = rendered.slice(0, i).concat(rendered.slice(i + 1));
-            break;
+          const last = rendered[i]!;
+          if (last.kind !== 'owner') continue;
+          rendered = rendered.slice(0, i).concat(rendered.slice(i + 1));
+          // 验收缺陷 D1：被剔的是周期汇总行 → 紧邻它之前的当前轮输入行一并剔
+          //（只认紧邻的 sender='owner' 行：不跳过族、不越过系统行，见上）
+          const prev = i >= 1 ? rendered[i - 1] : undefined;
+          if (
+            isCycleSummaryRow(last.row) &&
+            prev !== undefined &&
+            prev.kind === 'owner' &&
+            prev.row.sender === 'owner'
+          ) {
+            rendered = rendered.slice(0, i - 1).concat(rendered.slice(i));
           }
+          break;
         }
       } else {
         const excludedIdx = units.findIndex(

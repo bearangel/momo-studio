@@ -27,6 +27,8 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { buildReceiptMeta, buildHandoffMeta } from '../../src/main/agent/receipt-meta';
+import { insertCycleSummary } from '../../src/main/agent/cycle-summary';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import {
   rebuildSessionContext,
   rebuildTurn,
@@ -1041,6 +1043,161 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => b === '继续')).toHaveLength(0);
     expect(bodies.filter((b) => b.startsWith('[用户中途补充]'))).toHaveLength(1);
     expect(bodies).toContain(`[用户中途补充] [用户补充 1/2] ${FIRST}\n\n[用户补充 2/2] 继续`);
+  });
+
+  // === 验收缺陷 D1：周期闭合后的回落派发（隔离实例验收，2026-12-19 修复波）===
+  //
+  // 冒烟证据（.omo/qa-reports/2026-12-16-user-interjection-response/evidence/
+  // 429-s6-rows-timeline.txt）的行序：队长族收尾（族末事件 13:35:10.640）→ 用户行 M
+  //（13:35:03.406，落在族窗内、没有 steer 事件——入队后 8 秒合批没赶上）→ 周期汇总
+  // 行 S（13:35:10.677，空闲边沿闭合产卡）→ 回落派发的新回合（13:35:10.682）。
+  // 普通形态此前只剔 rendered 里时序最后的 owner 单位：system 行同样映射为 user
+  // 轮，被剔的是 S；M 是「窗内、无证据」的救回行（R8），留在 rendered 末尾，与新
+  // 回合的正文（turnMessages）双拼。基线里 M 被只认时间窗的去重跳掉——双拼看出来
+  // 是 R8 改证据式的副作用，不是回落派发本身的问题（R8-11 那种没有汇总行的回落
+  // 形态一直是对的）。
+
+  const D1_ORIGINAL = '再派应龙看一眼目录，等它交回再汇报。';
+  const D1_FINAL = 'S6 收尾：子任务已交回。';
+  const D1_INPUT = 'S6：刚才我连着插的两次话，你都看得到吗？';
+
+  /** 队长族收尾：原指令 + 一段文本；族事件时刻整体锚定（族末事件时刻 = endTs） */
+  function closedCycleFamily(T0: number, ssi: string): void {
+    ownerRow(D1_ORIGINAL, T0 + 100);
+    startStream(ssi, T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: ssi, delta: D1_FINAL });
+    __flushEventBufferForTest();
+    endStream(ssi, 'stop');
+    setStreamEventTs(ssi, T0 + 280);
+  }
+
+  /** 周期汇总行——走真实写入方（cycle-summary.ts insertCycleSummary：sender='system'、
+   *  event_type='cycle_summary'、无流 id）+ 显式时序；返回行正文 */
+  function cycleSummaryRow(cycleNo: number, ts: number): string {
+    const out = insertCycleSummary(SESSION_ID, cycleNo, [{ taskId: 'T-s6', outcome: 'accepted', note: '已返回' }], 'normal');
+    expect(out.status).toBe('inserted');
+    const row = getDb()
+      .prepare(`SELECT id, body FROM messages WHERE session_id = ? AND event_type = 'cycle_summary'`)
+      .get(SESSION_ID) as { id: string; body: string };
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
+    return row.body;
+  }
+
+  /** 普通形态（非叫起回合的 rebuildSessionContext 调用）下的上下文正文序列 */
+  function normalFormBodies(): string[] {
+    return rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true }).messages.map((m) => m.content);
+  }
+
+  it('R8-19 周期闭合后的回落派发：汇总行紧邻之前、落在上一族窗内的当前轮输入行随汇总行一并剔掉', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-19');
+    // 回合收尾期间用户插话：行落在族窗内 [T0+200, T0+280]，没有 steer 事件
+    ownerRow(D1_INPUT, T0 + 240);
+    // 空闲边沿闭合产卡；随后待注入的用户消息回流派发新回合——即本次重建所在的回合
+    cycleSummaryRow(3, T0 + 300);
+
+    const ctx = rebuildSessionContext(SESSION_ID, { excludeTrailingOwnerRow: true });
+    // 历史到族末为止：M 只由本轮正文（turnMessages）携带，汇总行不进——与基线一致
+    expect(ctx.messages).toEqual([
+      { role: 'user', content: D1_ORIGINAL },
+      { role: 'assistant', content: D1_FINAL },
+    ]);
+    expect(ctx.timestamps).toEqual([T0 + 100, T0 + 280]);
+  });
+
+  it('R8-20 汇总行之后另有用户行 → 只剔时序最后的那一条，汇总行照常进上下文', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-20');
+    const summaryBody = cycleSummaryRow(3, T0 + 300);
+    ownerRow('闭合后另发的一句', T0 + 340);
+
+    expect(normalFormBodies()).toEqual([D1_ORIGINAL, D1_FINAL, summaryBody]);
+  });
+
+  it('R8-21 只认紧邻：汇总行与更早的用户行之间隔着族 → 只剔汇总行，已被回答过的旧指令不动', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-21a');
+    // 硬超时闭合时队长闲 → 汇总行落在全部族窗之外；随后超时收尾叫起一个回合
+    cycleSummaryRow(2, T0 + 300);
+    startStream('s-r8-21b', T0 + 340);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-r8-21b', delta: '收尾：周期到时，已有结果如上。' });
+    __flushEventBufferForTest();
+    // 叫起回合在跑时用户在面板答复一张仍未决的卡：答复行落在该回合窗内
+    //（deliverHumanAnswer 落库形态）——非 owner 的 system 行窗内即被去重，不在
+    // rendered 里
+    const answer = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'human_answer',
+      body: '答复：按方案 A 处理',
+      streamSessionId: 'ha-r8-21',
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 360, answer.id);
+    endStream('s-r8-21b', 'stop');
+    setStreamEventTs('s-r8-21b', T0 + 400);
+
+    // 该回合结束 → 空闲边沿叫起人工答复回合（routeUserChat，普通形态）：它的输入
+    // 是答复正文（turnMessages），不是汇总行之前那条更早的用户行——跳过族往前找
+    // 会把已被回答过的旧指令当成输入剔掉
+    expect(normalFormBodies()).toEqual([D1_ORIGINAL, D1_FINAL, '收尾：周期到时，已有结果如上。']);
+  });
+
+  /** 交接行形状夹具（照抄 router-service.writeHandoffRows 落库形态：system + 无流
+   *  id + taskId + handoff 标记）；返回行正文 */
+  function waitingUserHandoffRow(ts: number): string {
+    const body =
+      '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
+    const row = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId: 'T-ho-d1',
+      contextJson: buildHandoffMeta({ kind: 'handoff', taskId: 'T-ho-d1', state: 'waiting_user' }),
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
+    return body;
+  }
+
+  it('R8-22 边界（不越过系统行）：交接行夹在输入行与汇总行之间 → 只剔汇总行', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-22');
+    ownerRow(D1_INPUT, T0 + 240);
+    // 空闲边沿闭合 d 步（本周期已提醒过）：先落交接行、再闭合
+    const handoffBody = waitingUserHandoffRow(T0 + 290);
+    cycleSummaryRow(3, T0 + 300);
+
+    // 汇总行剔掉、交接行照常进上下文；输入行留在历史里（回落回合中与本轮正文
+    // 双拼）——不越过系统行是控制者裁定的边界，本锁把它钉成有意识的取舍
+    expect(normalFormBodies()).toEqual([D1_ORIGINAL, D1_FINAL, D1_INPUT, handoffBody]);
+  });
+
+  it('R8-23 周期锚点行（派发时落在族窗内）不挡在汇总行与输入行之间：窗内即被去重，输入行照剔', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-23');
+    ownerRow(D1_INPUT, T0 + 240);
+    // 用户行之后队长在回合里又派了一次：锚点行由派发时的 maintainCycleAnchor 落库
+    //（cycle-state.ts insertCycleAnchor），时刻在族窗内
+    insertCycleAnchor(SESSION_ID, ['T-anchor']);
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE session_id = ? AND event_type = 'cycle_anchor'`)
+      .run(T0 + 250, SESSION_ID);
+    cycleSummaryRow(3, T0 + 300);
+
+    expect(normalFormBodies()).toEqual([D1_ORIGINAL, D1_FINAL]);
+  });
+
+  it('R8-24 输入行落在族窗之外、紧邻汇总行（队长闲着等未决链时发来、硬超时在合批窗口内闭合）→ 同样随汇总行剔掉', () => {
+    const T0 = Date.now();
+    closedCycleFamily(T0, 's-r8-24');
+    // 队长已空闲（族在 T0+280 收尾）→ 用户行落在全部族窗之外；硬超时到点闭合
+    //（endCycle('timeout')）→ 待注入的用户消息回流派发。判据是紧邻，不是窗内
+    ownerRow(D1_INPUT, T0 + 300);
+    cycleSummaryRow(2, T0 + 340);
+
+    // 基线在这一形态下同样双拼（出窗的行不被只认时间窗的去重跳掉）——修的是
+    //「当前轮输入与本轮正文双拼」本身
+    expect(normalFormBodies()).toEqual([D1_ORIGINAL, D1_FINAL]);
   });
 
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {
