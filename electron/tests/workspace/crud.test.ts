@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createWorkspace, listWorkspaces, getWorkspace, deleteWorkspace, probeWorkspacePath } from '../../src/main/workspace/crud';
-import { listSessionsByWorkspace } from '../../src/main/storage/sessions/repo';
+import { insertSession, insertSessionGroup, listSessionsByWorkspace } from '../../src/main/storage/sessions/repo';
+import { insertMemory } from '../../src/main/storage/memories/repo';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-ws-test-${Date.now()}`);
@@ -105,5 +106,61 @@ describe('workspace/crud', () => {
     const ws = await createWorkspace({ name: 'Y', directoryPath: path.join(tmpRoot, 'y') }, '@alice:localhost');
     deleteWorkspace(ws.id);
     expect(getWorkspace(ws.id)).toBeNull();
+  });
+
+  // ── 回归锁（2026-12-19）：FOREIGN KEY constraint failed ──────────────────
+  // 根因：deleteWorkspace 此前只发一条 DELETE FROM workspaces 指望外键级联，而
+  // session_groups.workspace_id 与 memories.workspace_id 两条外键没有 ON DELETE CASCADE——
+  // 建过会话分组、或有过工作空间级记忆的工作空间删不掉。下面三条各差一个变量。
+
+  it('deleteWorkspace：建过会话分组的工作空间可删（回归锁：FOREIGN KEY constraint failed）', async () => {
+    const ws = await createWorkspace({ name: '有分组', directoryPath: path.join(tmpRoot, 'g') }, '@o');
+    const s = insertSession({ workspaceId: ws.id, title: 'a' });
+    const g = insertSessionGroup(ws.id, '分组A');
+    getDb().prepare('UPDATE sessions SET group_id = ? WHERE id = ?').run(g.id, s.id);
+    expect(() => deleteWorkspace(ws.id)).not.toThrow();
+    expect(getWorkspace(ws.id)).toBeNull();
+    // 删后无残留：分组与会话都不在了
+    const db = getDb();
+    expect(db.prepare('SELECT COUNT(*) AS n FROM session_groups WHERE workspace_id = ?').get(ws.id)).toEqual({ n: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE workspace_id = ?').get(ws.id)).toEqual({ n: 0 });
+  });
+
+  it('deleteWorkspace：有工作空间级记忆的工作空间可删，记忆索引同步清、全局记忆不动（按词断言）', async () => {
+    const ws = await createWorkspace({ name: '有记忆', directoryPath: path.join(tmpRoot, 'm') }, '@o');
+    insertMemory({ scope: 'workspace', workspaceId: ws.id, kind: 'knowledge', content: '空间知识 zzzwa', source: 'agent' });
+    insertMemory({ scope: 'workspace', workspaceId: ws.id, kind: 'rule', content: '空间规则 zzzwb', source: 'user' });
+    const globalMemory = insertMemory({ scope: 'global', kind: 'rule', content: '全局规则 zzzwc', source: 'user' });
+    // 会话级记忆另记一条：它随 sessions 的级联走——先删会话行就会带走主表行而留下索引词
+    const session = insertSession({ workspaceId: ws.id, title: '带会话级记忆' });
+    insertMemory({ scope: 'session', workspaceId: ws.id, sessionId: session.id, kind: 'summary', content: '会话摘要 zzzwd', source: 'auto' });
+    const match = (word: string) =>
+      getDb().prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rowid').all(word) as Array<{ rowid: number }>;
+    expect(match('zzzwa')).toHaveLength(1);
+
+    expect(() => deleteWorkspace(ws.id)).not.toThrow();
+    expect(getWorkspace(ws.id)).toBeNull();
+
+    // 空间词 MATCH 为空（工作空间级两条 + 会话级一条）
+    expect(match('zzzwa')).toEqual([]);
+    expect(match('zzzwb')).toEqual([]);
+    expect(match('zzzwd')).toEqual([]);
+    // 全局词 MATCH 长度 1——命中的就是那条全局记忆的 rowid
+    expect(match('zzzwc')).toEqual([{ rowid: globalMemory.rowid }]);
+    // 影子表零漂移（缺主表行的索引项用行查询看不见）
+    expect(
+      getDb()
+        .prepare('SELECT COUNT(*) AS n FROM memories_fts_docsize WHERE rowid NOT IN (SELECT rowid FROM memories)')
+        .get(),
+    ).toEqual({ n: 0 });
+  });
+
+  it('deleteWorkspace：目录已被手动删除的工作空间照常可删', async () => {
+    const ws = await createWorkspace({ name: '目录已删', directoryPath: path.join(tmpRoot, 'gone') }, '@o');
+    fs.rmSync(ws.directoryPath, { recursive: true, force: true });
+    insertSessionGroup(ws.id, '分组B');
+    expect(() => deleteWorkspace(ws.id)).not.toThrow();
+    expect(getWorkspace(ws.id)).toBeNull();
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM session_groups WHERE workspace_id = ?').get(ws.id)).toEqual({ n: 0 });
   });
 });
