@@ -60,6 +60,7 @@ import {
 } from '../../src/main/storage/messages/events-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { createWorkspace } from '../../src/main/workspace/crud';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 
 // === DB 测试夹具 ===
 
@@ -939,5 +940,31 @@ describe('steer 落库选择性：只落带 respond（用户插话）与带 rece
       body: '回执全文',
       receipt: { taskId: 't-9', round: 1, status: 'completed' },
     });
+  });
+
+  it('闸与 payload 展开同一判断：receipt 是契约外的 null（falsy 但非 undefined）→ 闸放行，payload 原样带 receipt 键', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-r5-null-receipt', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    const msg = getMessageByStreamSessionId('ss-r5-null-receipt')!;
+    const before = listEventsByMessage(msg.id).length;
+
+    // 线协议是 JSON，契约外的 null 到得了主进程（类型上不合法，按线协议原样投递）。
+    // 闸门按 `receipt === undefined` 判：null 放行、照回执项落库；payload 展开若按
+    // 真值判断会悄悄把键丢掉，落成一条没有 receipt 的普通 steer——同一个值在闸门
+    // 与展开处得到两种结论。改前本条红：payload 是 { body }（receipt 键消失）
+    __routeChunkToBufferForTest({
+      type: 'steer', streamSessionId: 'ss-r5-null-receipt', body: '回执全文', receipt: null,
+    } as unknown as StreamChunk);
+    __flushEventBufferForTest();
+
+    const events = listEventsByMessage(msg.id);
+    expect(events).toHaveLength(before + 1);
+    const steerRows = events.filter((e) => e.eventType === 'steer');
+    expect(steerRows).toHaveLength(1);
+    // 闸放行的 receipt 原样进 payload（重建侧 parseSteerReceiptMeta 对非对象回 null，
+    // 按 [用户中途补充] 处理——与键缺失等价，差别只在落库形状）
+    expect(steerRows[0]!.payload).toEqual({ body: '回执全文', receipt: null });
   });
 });

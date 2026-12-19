@@ -524,13 +524,16 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         if (chunk.respond !== true && chunk.receipt === undefined) return;
         const messageId = resolveMessageId(chunk.streamSessionId);
         if (!messageId) return;
+        // payload 的 receipt / respond 展开与上方闸门同一判断：闸按 `!== undefined`
+        // 放行回执项，这里就不按真值展开——契约外的 falsy 非 undefined 值（如 null）
+        // 若被真值判断丢掉键，同一个值在闸门与展开处会得到两种结论
         getEventBuffer().append({
           messageId,
           eventType: 'steer',
           payload: {
             body: chunk.body,
             ...(chunk.context ? { context: chunk.context } : {}),
-            ...(chunk.receipt ? { receipt: chunk.receipt } : {}),
+            ...(chunk.receipt !== undefined ? { receipt: chunk.receipt } : {}),
             ...(chunk.respond === true ? { respond: true } : {}),
           },
         });

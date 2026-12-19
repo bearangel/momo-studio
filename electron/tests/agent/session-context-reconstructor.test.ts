@@ -908,6 +908,61 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies).toEqual(['[此前对话压缩摘要]\n已压缩', '中断后又发的一条']);
   });
 
+  // === 续跑形态晚锚加固（整分支终审修复波，2026-12-19）===
+  //
+  // 族基行被 200 行拉取窗口滤掉时，被排除的族单位锚在族内更晚的行（#roll）上——
+  // ③ 步从它往前找到的第一条 owner 行可能是族基行**之后**的未读插话，被当成当前轮
+  // 输入剔掉。resumeTurn 首条 user 携带的输入行由 findTurnUserRow 选：只认
+  // created_at <= 族基行时刻的 owner 行——晚于基行的行不可能是它选中的那条。
+  // （压缩游标滤不掉「基行在、族内更晚的行也在」的形态：族的全部行都不晚于族末
+  // 事件时刻，游标要么放行整族、要么滤掉整族——只有 200 行窗口会腰斩。）
+
+  /** 基行被滤掉之后的共同尾巴：未读插话（无事件）→ 换行（族单位锚到 #roll1）→ 中断 */
+  function lateAnchorTail(T0: number): void {
+    ownerRow('未读插话', T0 + 240);
+    __routeChunkToBufferForTest({ type: 'message_roll', streamSessionId: 'sx' });
+    __flushEventBufferForTest();
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE stream_session_id = 'sx#roll1'`)
+      .run(T0 + 250);
+    endStream('sx', 'interrupted');
+    setStreamEventTs('sx', T0 + 280);
+  }
+
+  it('R8-16 续跑形态：族基行被 200 行窗口滤掉、族单位锚在 #roll 行 → 不把基行之后的未读插话当输入行剔掉', async () => {
+    const T0 = Date.now();
+    ownerRow('原始指令', T0 + 100);
+    startStream('sx', T0 + 200);
+    // 200 行 #seg 快照行占满 200 行的拉取窗口：族基行与原指令行被滤出 rows，
+    // 被排除的族单位改锚在族内更晚的 #roll1 行上（快照行步骤① 跳过、不占单位）
+    for (let i = 0; i < 200; i++) {
+      __routeChunkToBufferForTest({
+        type: 'segment_boundary',
+        streamSessionId: 'sx',
+        segmentStreamSessionId: `sx#seg${i}`,
+        segmentBody: '快照',
+        segmentIndex: i,
+      });
+    }
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE stream_session_id LIKE 'sx#seg%'`)
+      .run(T0 + 210);
+    lateAnchorTail(T0);
+
+    // resumeTurn 首条 user 携带的是原指令（findTurnUserRow 只认族基行时刻之前的
+    // owner 行）——晚于基行的「未读插话」不是它
+    const turn = await rebuildTurn('sx');
+    expect(turn.messages[0]).toEqual({ role: 'user', content: '原始指令' });
+
+    // convCtx 的 rows 里没有原指令行（被窗口滤掉）→ 什么都不该剔：未读插话照常渲染
+    //（加固前：从锚在 #roll1 的族单位往前找到的第一条 owner 行就是它，被剔掉 → 空）
+    const ctx = rebuildSessionContext(SESSION_ID, {
+      excludeTrailingOwnerRow: true,
+      excludeFamilySsi: 'sx',
+    });
+    expect(ctx.messages).toEqual([{ role: 'user', content: '未读插话' }]);
+  });
+
   it('I1 回归锁：带 #roll 的族被压缩后下一轮不再复活（族时间戳 = endTs，coveredUntil 按其派生）', () => {
     // session_compactions 有 FK → sessions（照 T5 前置 seed）
     getDb().prepare(

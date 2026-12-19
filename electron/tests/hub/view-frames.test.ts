@@ -243,6 +243,21 @@ describe('远端面板去重（R7）', () => {
     ]);
     expect(aggregateFrames(rows).filter((f) => f.kind === 'steer')).toHaveLength(0);
   });
+
+  it('空正文的 system 行不成帧 → 空正文的 steer 帧不因它被丢（集合只收非空里程碑正文）', () => {
+    const rows = [
+      row({ eventType: 'message', messageId: 'mEmpty', sender: 'system', payload: { body: '' } }),
+      row({ eventType: 'steer', payload: { body: '' } }),
+    ];
+    // 里程碑行正文为空 → emit 处「空正文不占帧」不成帧；改前空串进了集合，
+    // 空正文的 steer 帧（如只带引用、无文字的插话）被误丢、又没有帧替它
+    expect(aggregateFrames(rows)).toEqual([
+      {
+        frameId: `m1:steer:${rows[1]!.seq}`, seq: rows[1]!.seq, at: rows[1]!.at,
+        role: 'user', kind: 'steer', content: '',
+      },
+    ]);
+  });
 });
 
 describe('健壮性', () => {

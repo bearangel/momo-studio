@@ -107,7 +107,8 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
   /** steer 帧（独立于消息帧：frameId = messageId:steer:rowid） */
   const steers: ViewFrame[] = [];
   /** 里程碑正文（system 行 body 承载的直落行，过 clamp——与帧正文同界）：
-   *  同文的 steer 帧在并入 frames 时丢弃（设计 2026-12-16 R7） */
+   *  同文的 steer 帧在并入 frames 时丢弃（设计 2026-12-16 R7）。只收非空正文：
+   *  空正文的里程碑行不成帧，没有帧能替掉同文的 steer 帧 */
   const milestoneBodies = new Set<string>();
   /** 同消息活动段号（工具边界递增——正文分段聚合） */
   const curSeg = new Map<string, number>();
@@ -199,7 +200,8 @@ function aggregate(rows: FrameEventRow[]): TailAggregate {
         // body 承载的直落行：owner=任务书原文（user 帧）；system=里程碑行
         // （【发起方指令】/【打回理由】等——legacy 投影可见，wire2 对齐不丢行）
         if (typeof p?.body === 'string' && (r.sender === 'owner' || r.sender === 'system')) {
-          if (r.sender === 'system') milestoneBodies.add(clamp(p.body));
+          // 空正文的里程碑行不成帧（emit 处空正文不占帧）——进集合会误丢空正文的 steer 帧
+          if (r.sender === 'system' && p.body !== '') milestoneBodies.add(clamp(p.body));
           const agg = texts.get(r.messageId) ?? {
             frameId: r.messageId, messageId: r.messageId, seg: 0, firstRowid: r.seq, lastRowid: r.seq, at: r.at,
             owner: r.sender === 'owner', deltas: [], finalized: null, terminal: true,

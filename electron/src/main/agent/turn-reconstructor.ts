@@ -905,9 +905,16 @@ export function rebuildSessionContext(
         const excludedIdx = units.findIndex(
           (u) => u.kind === 'family' && u.baseSsi === excludedSsi,
         );
+        // 晚锚加固（整分支终审修复波）：族基行可能被 200 行拉取窗口滤掉（族内更晚
+        // 的 #roll 行仍在窗口里），被排除的族单位因此锚在比基行晚的行上——从它
+        // 往前找到的第一条 owner 行可能是基行**之后**的未读插话。findTurnUserRow
+        // 选输入行只认 created_at <= 族基行时刻（与这里是同一个 baseRow），晚于
+        // 基行的 owner 行不可能是它选中的那条：跳过、继续往前找
+        const baseRow = getMessageByStreamSessionId(excludedSsi);
         for (let i = excludedIdx - 1; i >= 0; i--) {
           const unit = units[i]!;
           if (unit.kind !== 'owner' || unit.row.sender !== 'owner') continue;
+          if (baseRow !== null && unit.row.createdAt > baseRow.createdAt) continue; // 晚于族基行的 owner 行是基行之后的插话，不可能是 findTurnUserRow 选中的输入行
           const at = rendered.indexOf(unit);
           if (at >= 0) rendered = rendered.slice(0, at).concat(rendered.slice(at + 1));
           break;
