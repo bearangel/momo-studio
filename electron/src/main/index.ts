@@ -211,11 +211,14 @@ if (!app.requestSingleInstanceLock()) {
       // 历史孤儿行清扫（设计 2026-12-19 §5.5）：删工作空间、解散会话在此前留下的「归属已不存在」
       // 的行（会话已没了的消息及其事件、空间没了的账……），外加记忆索引无条件重建。谓词由拆除
       // 模块的归属清单推导。排在全部 boot 清扫之后、setImmediate 异步——有历史孤儿的这一次启动
-      // 要删的行多（负责人库约 16 万条事件），不占启动同步段。失败只 warn、不阻塞启动
+      // 要删的行多（负责人库约 16 万条事件），不占启动同步段。失败只 warn、不阻塞启动。
+      // 日志照设计「全部 > 0 才记一条 info」：记忆索引的无条件重建每次启动都做、不是事件——
+      // 没删到行时同一份报告只记 debug（文件日志的级别是 info，所以那种启动 main.log 里没有这一条）
       setImmediate(() => {
         try {
           const r = sweepOrphanRows();
-          if (r.deleted > 0 || r.ftsRebuilt) logger.info('boot 历史孤儿清扫完成', r);
+          if (r.deleted > 0) logger.info('boot 历史孤儿清扫完成', r);
+          else logger.debug('boot 历史孤儿清扫完成（无孤儿行；记忆索引的无条件重建是例行，不算事件）', r);
         } catch (err) {
           logger.warn('boot 历史孤儿清扫失败（不阻塞启动）', {
             error: err instanceof Error ? err.message : String(err),

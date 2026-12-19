@@ -12,7 +12,7 @@
 //   - 启动清扫（sweepOrphanRows，设计 §5.5）：每类历史孤儿各种一行 → 全部清零、合法行逐列不动；
 //     记忆索引无条件重建（被 rowid 复用掩盖的漂移也清掉——影子表对照与 integrity-check 都查不出，
 //     执行期裁定 R-1）；影子表对照两个方向只记日志；影子表不可读 / 索引重建失败只 warn、其余照常、
-//     不抛错；index.ts 启动接线源码锁
+//     不抛错；index.ts 启动接线源码锁（info 只在真删了行时记，索引的无条件重建只记 debug）
 //
 // 夹具说明：记忆一律经生产 insertMemory 落库（主表与索引同步写，「按词 MATCH」的断言才有牙——
 // 直接写主表不写索引，词不命中是假绿）；会话 / 分组 / 消息 / 事件 / 压缩快照 / 任务走各自的
@@ -1054,7 +1054,7 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(db.inTransaction).toBe(false);
   });
 
-  it('启动接线（源码锁）：index.ts 在 bash 日志清扫之后、setImmediate + try/catch 里调用 sweepOrphanRows', () => {
+  it('启动接线（源码锁）：index.ts 在 bash 日志清扫之后、setImmediate + try/catch 里调用 sweepOrphanRows；info 只在真删了行时记', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/index.ts'), 'utf8');
     // 锚点先锁住：锚点文本变了（indexOf 为 -1）后面的大小比较会恒真，锁就退化成「存在即可」
     const bash = src.indexOf('startBashBgLogSweeper();');
@@ -1069,9 +1069,19 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(open).toBeGreaterThan(bash);
     expect(src.slice(open + 'setImmediate(() => {'.length, call)).not.toContain('}');
     expect(src.slice(open, call)).toContain('try {');
+    // 从调用点到 catch 里 warn 调用收尾的那个 `});` 之间 = try 体 + catch 的开头
     const close = src.indexOf('});', call);
-    const tail = src.slice(call, close);
-    expect(tail).toMatch(/\} catch \(err\) \{\s*logger\.warn\(/);
-    expect(tail).toContain('不阻塞启动');
+    const block = src.slice(call, close);
+    expect(block).toMatch(/\} catch \(err\) \{\s*logger\.warn\(/);
+    expect(block).toContain('不阻塞启动');
+
+    // 日志级别（设计 §5.5「全部 > 0 才记一条 info」）：info 只在真删了行时记，条件里不许带别的——
+    // 记忆索引的无条件重建（执行期裁定 R-1）每次启动都做、不是事件；没删到行只记 debug。
+    // 正则里的 \s* 容忍换行与缩进
+    const body = block.slice(0, block.indexOf('} catch'));
+    expect(body).toMatch(/if \(r\.deleted > 0\)\s*logger\.info\(\s*'boot 历史孤儿清扫完成',\s*r\s*\)/);
+    expect(body).not.toMatch(/deleted > 0\s*\|\|/);
+    expect(body.match(/logger\.info\(/g)).toHaveLength(1);
+    expect(body).toMatch(/else\s+logger\.debug\(\s*'boot 历史孤儿清扫完成（无孤儿行[^']*'/);
   });
 });
