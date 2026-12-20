@@ -207,10 +207,10 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 
 ## 关键文档
 
-- `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` — **自主主 agent 现行设计**（派发不等待 / 回执行与投递队列 / 周期闭合挂空闲边沿 / 回复组外框；附录 C 为实施期修订 AL-R5–AL-R43），agent 运行时与投递以此为准
-- `docs/specs/2026-11-22-conversation-cycle-model-design.md` — 对话周期模型（锚点 / 硬超时 / 闭合 / 汇总卡），自主主 agent 的周期地基；§5.4 / §7 的硬超时行为自 2026-12-13 起以顺延 spec 为准（就地加注）
 - `docs/specs/2026-12-19-workspace-delete-teardown-design.md` — **工作空间删除与解散会话的数据收尾现行设计**（外键报错的根因与相邻缺口的证据 / 三段编排「先停 → 再删 → 后收尾」与 §5.8 失败语义 / 事务内 12 步硬顺序 / 流中继会话墓碑 + 事件缓冲外键自愈的两层常驻防护 / 解散会话真删 / 历史孤儿清扫与记忆索引无条件重建 / 归属审计锁的三选一认领 / 三处确认文案如实；附录 A 为负责人裁定 U1–U5、附录 B 为审稿修订 R1–R6、附录 C 为实施期修订 C1–C9；已知限制见 §8），删除工作空间、解散会话与历史孤儿清扫的删行实现以此为准
 - `docs/plans/2026-12-19-workspace-delete-teardown.md` — 工作空间删除与解散会话的数据收尾实施计划（13 个任务，第 13 个是隔离真机验收；文末「执行期核对」R-1…R-8 与「执行期核对（续）」；执行台账 `.superpowers/sdd/2026-12-19-workspace-delete-teardown/progress.md`）
+- `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` — **自主主 agent 现行设计**（派发不等待 / 回执行与投递队列 / 周期闭合挂空闲边沿 / 回复组外框；附录 C 为实施期修订 AL-R5–AL-R43），agent 运行时与投递以此为准
+- `docs/specs/2026-11-22-conversation-cycle-model-design.md` — 对话周期模型（锚点 / 硬超时 / 闭合 / 汇总卡），自主主 agent 的周期地基；§5.4 / §7 的硬超时行为自 2026-12-13 起以顺延 spec 为准（就地加注）
 - `docs/specs/2026-12-14-session-creation-ux-design.md` — **快速会话 / 协作会话体验优化现行设计**（统一发起器 `SessionLauncher`：分段过滤 + 常用置顶 / 最近使用 + 跨类型模糊搜索 + 多选胶囊带 + 底缘拖拽调高并全局持久化；空会话顶栏对象胶囊原地换人；右键克隆 / 成员卡 / 团队卡就近发起；单成员建会归 `quick`；附录 A 为 Builder Check 收口裁定 D1–D3），会话创建入口、发起器与 `session:updateTarget` 实现以此为准
 - `docs/plans/2026-12-14-session-creation-ux.md` — 快速会话 / 协作会话体验优化实施计划（8 个任务；执行台账 `.superpowers/sdd/2026-12-14-session-creation-ux/progress.md`）
 - `docs/specs/2026-12-15-task-board-ui-design.md` — **任务看板 UI 优化现行设计**（新建 / 编辑任务弹窗 840px 双栏——表单左 · 描述整高右、批量同壳、无路由入口回落 520 单列；任务详情抽屉默认 640px 单列分区重排、左缘手柄拖宽 480–1200〔视口 80% 钳制且预览同受钳制、轻点不落库、双击重置、`ui.taskDetail.v1` 全局持久化〕、`width >= 900` 切「左功能区 1.2fr / 右描述 1fr」双栏；附录 A 为负责人裁定、附录 B 为 Builder Check 评审裁定 R1–R6、附录 C 为实施期修订 C1–C23），任务弹窗与详情抽屉的布局实现以此为准
