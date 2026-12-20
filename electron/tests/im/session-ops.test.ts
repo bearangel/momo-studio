@@ -78,6 +78,7 @@ import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
 import { insertMemory } from '../../src/main/storage/memories/repo';
 import { tokenizeForIndex } from '../../src/main/storage/memories/tokenize';
+import { installConcurrentWriter } from '../storage/concurrent-writer-fixture';
 // 插件总闸用例的种子（文件末尾「会话类入口」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具；
 // 夹具的 seedMember 与本文件同名的既有 seed 形参不同（本文件的带 db 与 agentUserId），别名区分
 import {
@@ -1087,5 +1088,50 @@ describe('会话类入口对不可用的插件智能体（2026-12-05 插件总�
     // 启用插件：同一个会话不再只读
     setPluginEnabled(AV.pluginId, 'ws1', true);
     expect(sessionMembersReadOnly(getSessionMembersInfo(onlyX.id))).toBe(false);
+  });
+});
+
+// ─── 事务模式：写锁在事务一开始就拿（定点回归验收 D1 的同类窗口，2026-12-20）────────────
+//
+// deleteSessionOp 的事务此前是 deferred：purgeSessionRows 的第一条语句是读（读会话级记忆行），随后逐行分词，
+// 第一条写语句（FTS5 'delete' 命令）才发出；别的 runtime 子进程恰在此刻提交，「解散会话」就报 database is
+// locked（SQLITE_BUSY_SNAPSHOT——读快照过期，忙等处理器不介入）。修复：BEGIN IMMEDIATE。
+describe('deleteSessionOp 的事务一开始就拿写锁（定点回归验收 D1 的同类窗口）', () => {
+  it('别的连接在分词时提交——不报 database is locked、照常解散，那笔写入没有被吞', () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    const victim = insertSession({ workspaceId: 'ws1', title: '待解散' });
+    const memory = insertMemory({
+      scope: 'session',
+      workspaceId: 'ws1',
+      sessionId: victim.id,
+      kind: 'summary',
+      content: '待解散会话纪要：部署采用蓝绿发布流程',
+      source: 'auto',
+    });
+    expect(matchMemoryWord('"蓝绿"')).toEqual([{ rowid: memory.rowid }]);
+    const writer = installConcurrentWriter();
+
+    let error: unknown;
+    try {
+      deleteSessionOp(victim.id);
+    } catch (err) {
+      error = err;
+    }
+    writer.retry();
+    const outcomes = [...writer.outcomes];
+    const probe = writer.probeCount();
+    writer.close();
+
+    // 修复前这里是 SqliteError: database is locked
+    expect(error).toBeUndefined();
+    // 实际发生的：写锁在 BEGIN IMMEDIATE 时就被解散事务拿住 → 第二个连接的写入被挡到事务结束，之后重试成功
+    expect(outcomes).toEqual(['blocked']);
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(victim.id)).toBeUndefined();
+    expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(0);
+    expect(matchMemoryWord('"蓝绿"')).toEqual([]);
+    expect(memoryIndexDrift()).toBe(0);
+    expect(db.inTransaction).toBe(false);
+    expect(probe).toBe(1);
   });
 });

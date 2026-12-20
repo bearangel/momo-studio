@@ -12,6 +12,17 @@
 // 词项（主表行没了旧词仍命中；行号被新记忆复用后旧词命中新记忆），后者让中文按词检索全部落空。
 // 所以索引行只经这里的 'delete' 命令（显式给出分词值）删除，只经 insertIndexRow / rebuildMemoryIndex
 // 按应用层分词写入——写法由 tests/storage/memories/fts-write-discipline.test.ts 锁住。
+//
+// 写事务一律 BEGIN IMMEDIATE（定点回归验收 D1，2026-12-20）：insertMemory / updateMemory / deleteMemory 的事务
+// 一开始就拿写锁。此前是 deferred——update / delete 事务里第一条语句是读（索引条目核对），SQLite 由此定下
+// 读快照；读与第一条写语句之间夹着 jieba 分词（新孵的 runtime 子进程里是词典冷加载，约 70ms）；主进程按
+// 50ms 节奏批落盘本回合的流式事件、在这期间提交了 → 读快照过期，升级写锁被 SQLite 立刻拒绝
+// （SQLITE_BUSY_SNAPSHOT，报 database is locked，忙等处理器不介入）——memory_forget 作为回合内第一个
+// 记忆工具调用时必现。BEGIN IMMEDIATE 把「等别的写者」挪到事务开头：那是普通的锁等待，忙等处理器
+// （连接默认 5 秒）介入；锁一到手，事务里的慢操作不会再被别的进程的提交挤掉。insertMemory 的首条语句
+// 本来就是写（没有这个窗口），为口径一致同样改。成批删（deleteMemoriesWhere）自己不开事务，由调用方的
+// 事务决定——拆除 / 解散的事务同样 BEGIN IMMEDIATE，清扫的事务首条语句本来就是写、不动。
+// 回归锁：tests/storage/memories/repo.test.ts「写锁在事务一开始就拿」（第二个真实连接在分词时提交）。
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 import { tokenizeForIndex } from './tokenize';
@@ -230,7 +241,7 @@ export function insertMemory(input: SaveMemoryInput): MemoryEntry {
     const rowid = (db.prepare('SELECT rowid FROM memories WHERE id = ?').get(id) as { rowid: number }).rowid;
     insertIndexRow(db, rowid, input.content, input.tags ?? []);
   });
-  tx();
+  tx.immediate();
   return getMemory(id)!;
 }
 
@@ -256,7 +267,7 @@ export function updateMemory(id: string, patch: MemoryPatch): MemoryEntry {
     );
     insertIndexRow(db, existing.rowid, patch.content ?? existing.content, patch.tags ?? existing.tags);
   });
-  tx();
+  tx.immediate();
   return getMemory(id)!;
 }
 
@@ -271,7 +282,7 @@ export function deleteMemory(id: string): void {
     // 分词器不可用时索引项没删（见 deleteIndexRow）——主表行删掉之后留痕；残留由下一次成功启动的重建清掉
     warnSkippedIndexDeletes(skipped, existing.rowid);
   });
-  tx();
+  tx.immediate();
 }
 
 export function getMemory(id: string): MemoryEntry | null {

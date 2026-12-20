@@ -50,6 +50,7 @@ import {
 import { getMemory, insertMemory } from '../../src/main/storage/memories/repo';
 import { searchMemories } from '../../src/main/storage/memories/search';
 import { tokenizeForIndex } from '../../src/main/storage/memories/tokenize';
+import { installConcurrentWriter } from './concurrent-writer-fixture';
 import { insertTask } from '../../src/main/storage/tasks/repo';
 import { deleteWorkspace } from '../../src/main/workspace/crud';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
@@ -746,6 +747,56 @@ describe('storage/workspace-teardown', () => {
 // 的行为 0，不依赖「这张表该按哪列删」的先验），「合法行一行不动」由清单各表的整行快照逐列比。
 
 /** 表的归属键列（与残留扫描器同一口径） */
+// ─── 事务模式：写锁在事务一开始就拿（定点回归验收 D1 的同类窗口，2026-12-20）────────────
+//
+// teardownWorkspaceRows 的事务此前是 deferred：第一条语句是读（会话 id），随后逐行分词，第一条写语句才发出；
+// 别的空间的 runtime 子进程恰在此刻提交，「删除工作空间」就报 database is locked（SQLITE_BUSY_SNAPSHOT——
+// 读快照过期，忙等处理器不介入；而且这发生在已经停完成员之后）。修复：BEGIN IMMEDIATE。
+// 夹具说明：窗口最大的形态是「没有会话、只有工作空间级记忆」——有会话时第 0 步 clearSessionGrants 的 DELETE
+// 本身就是写语句（无条件执行，会话有没有沙箱授权都一样），会先把写锁拿住，后面的分词期间别的进程写不进来。
+describe('teardownWorkspaceRows 的事务一开始就拿写锁（定点回归验收 D1 的同类窗口）', () => {
+  it('没有会话、只有工作空间级记忆的空间：别的连接在分词时提交——不报 database is locked、照常拆完，那笔写入没有被吞', () => {
+    const db = getDb();
+    const victim = 'ws-lock-probe';
+    const keeper = 'ws-lock-keep';
+    for (const ws of [victim, keeper]) {
+      db.prepare(
+        `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+         VALUES (?, ?, '', '/tmp/none', 0, '@owner', '📁')`,
+      ).run(ws, ws);
+    }
+    const memory = insertMemory({ scope: 'workspace', workspaceId: victim, kind: 'knowledge', content: CJK_MEMORY.content, source: 'user' });
+    const keep = insertMemory({ scope: 'workspace', workspaceId: keeper, kind: 'knowledge', content: CJK_MEMORY.content, source: 'user' });
+    expect(matchWord(db, CJK_MEMORY.word)).toEqual([{ rowid: memory.rowid }, { rowid: keep.rowid }]);
+    const writer = installConcurrentWriter();
+
+    let error: unknown;
+    let counts: Readonly<Record<string, number>> | undefined;
+    try {
+      counts = teardownWorkspaceRows(victim);
+    } catch (err) {
+      error = err;
+    }
+    writer.retry();
+    const outcomes = [...writer.outcomes];
+    const probe = writer.probeCount();
+    writer.close();
+
+    // 修复前这里是 SqliteError: database is locked
+    expect(error).toBeUndefined();
+    // 实际发生的：写锁在 BEGIN IMMEDIATE 时就被拆除事务拿住 → 第二个连接的写入被挡到事务结束，之后重试成功
+    expect(outcomes).toEqual(['blocked']);
+    expect(counts?.memories).toBe(1);
+    expect(db.prepare('SELECT id FROM workspaces WHERE id = ?').get(victim)).toBeUndefined();
+    expect(getMemory(memory.id)).toBeNull();
+    expect(matchWord(db, CJK_MEMORY.word)).toEqual([{ rowid: keep.rowid }]);
+    expect(getMemory(keep.id)?.id).toBe(keep.id);
+    expect(indexDrift(db)).toBe(0);
+    expect(db.inTransaction).toBe(false);
+    expect(probe).toBe(1);
+  });
+});
+
 function ownershipKeyColumnsOf(db: Db, table: string): string[] {
   const columns = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
   return columns.map(({ name }) => name).filter((name) => (OWNERSHIP_KEY_COLUMNS as readonly string[]).includes(name));

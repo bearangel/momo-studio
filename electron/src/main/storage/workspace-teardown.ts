@@ -229,6 +229,12 @@ function deleteRows(db: Db, sql: string, ...params: string[]): number {
  *
  * 返回「表名 → 该语句直接删掉的行数」（上面 15 张表各一项，没删到也是 0；级联带走的不计）。
  * 不存在的工作空间：各表 0、不抛错——调用方幂等。
+ *
+ * 事务是 BEGIN IMMEDIATE（定点回归验收 D1 的同类窗口，2026-12-20）：第一条语句是读（会话 id），没有会话的空间
+ * 要到逐行分词之后才发出第一条写语句（有会话时第 0 步 clearSessionGrants 的 DELETE 会先拿写锁）——deferred
+ * 事务的读快照若在分词期间被别的进程的提交弄过期（别的空间的 runtime 子进程落盘事件），升级写锁会被
+ * SQLite 立刻拒绝（SQLITE_BUSY_SNAPSHOT，报 database is locked，忙等处理器不介入），而此时成员已经停完了。
+ * 一开始就拿写锁：「等别的写者」变成事务开头的普通锁等待，忙等处理器介入。
  */
 export function teardownWorkspaceRows(workspaceId: string): Readonly<Record<string, number>> {
   const db = getDb();
@@ -289,7 +295,7 @@ export function teardownWorkspaceRows(workspaceId: string): Readonly<Record<stri
     // 13 工作空间授权键（最后一行删掉之后再清，仍在同一个事务里）
     clearWorkspaceGrants(workspaceId);
   });
-  tx();
+  tx.immediate();
   return counts;
 }
 

@@ -492,11 +492,16 @@ export function deleteSessionOp(id: string): void {
   }
   // 删行之前读出该会话的消息 id——删完就查不到了
   const messageIds = listSessionMessageIds([id]);
+  // 写锁在事务一开始就拿（BEGIN IMMEDIATE；定点回归验收 D1 的同类窗口，2026-12-20）：purgeSessionRows 的第一条
+  // 语句是读（读会话级记忆行），随后逐行分词，第一条写语句才发出——deferred 事务的读快照若在分词期间被
+  // 别的进程的提交弄过期，升级写锁会被 SQLite 立刻拒绝（SQLITE_BUSY_SNAPSHOT，报 database is locked，
+  // 忙等处理器不介入）。一开始就拿写锁：「等别的写者」变成事务开头的普通锁等待。
   getDb()
     .transaction(() => {
       purgeSessionRows([id]);
       deleteSession(id);
-    })();
+    })
+    .immediate();
   tidyStep(id, '丢弃缓冲区里已删消息的残留事件', () => {
     dropPendingEventsForMessages(messageIds);
   });

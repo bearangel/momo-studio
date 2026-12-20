@@ -14,6 +14,7 @@ import {
 import { searchMemories } from '../../../src/main/storage/memories/search';
 import { buildMatchExpr, tokenizeForIndex } from '../../../src/main/storage/memories/tokenize';
 import * as tokenizeModule from '../../../src/main/storage/memories/tokenize';
+import { installConcurrentWriter } from '../concurrent-writer-fixture';
 import { logger } from '../../../src/main/logger';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-memrepo-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -559,6 +560,70 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
     expect(matchWord('灰度')).toEqual([c.rowid]);
     expect(integrityCheckOutcome()).toBe('通过');
     expect(indexDrift()).toBe(0);
+  });
+
+  // ── 写锁在事务一开始就拿（定点回归验收 D1，2026-12-20）──────────────────────────
+  // 真实缺陷：runtime 子进程里 memory_forget 作为回合内第一个记忆工具调用时报 database is locked——事务是
+  // deferred，第一条语句是读（索引条目核对），随后 jieba 词典冷加载约 70ms，第一条写语句才发出；主进程按
+  // 50ms 节奏批落盘本回合的流式事件、在这期间提交了 → 读快照过期，升级写锁被 SQLite 立刻拒绝
+  // （SQLITE_BUSY_SNAPSHOT，忙等处理器不介入）。修复：BEGIN IMMEDIATE。夹具见 concurrent-writer-fixture.ts
+  // （第二个真实连接在分词时提交一笔无关写入——修复前红：SqliteError: database is locked）。
+  it('写锁在事务一开始就拿：deleteMemory 期间别的连接在分词时提交——不报 database is locked、主表行删掉、索引项不再命中，那笔写入没有被吞（定点回归验收 D1）', () => {
+    const a = insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'knowledge', content: BLUE_GREEN, source: 'user' });
+    expect(matchWord('蓝绿')).toEqual([a.rowid]);
+    const writer = installConcurrentWriter();
+
+    let error: unknown;
+    try {
+      deleteMemory(a.id);
+    } catch (err) {
+      error = err;
+    }
+    // 被写锁挡住的那笔写入在事务之后重试——它没有被吞
+    writer.retry();
+    const outcomes = [...writer.outcomes];
+    const probe = writer.probeCount();
+    writer.close();
+
+    // 修复前这里是 SqliteError: database is locked
+    expect(error).toBeUndefined();
+    // 分词确实发生在事务里、其间第二个连接确实尝试过写入（否则下面的断言是空转）
+    expect(outcomes.length).toBeGreaterThan(0);
+    // 实际发生的：BEGIN IMMEDIATE 时写锁就被本事务拿住 → 第二个连接的写入被挡到事务结束（blocked），之后重试成功
+    expect(outcomes).toEqual(outcomes.map(() => 'blocked'));
+    expect(getMemory(a.id)).toBeNull();
+    expect(matchWord('蓝绿')).toEqual([]);
+    expect(indexDrift()).toBe(0);
+    expect(getDb().inTransaction).toBe(false);
+    expect(probe).toBe(1);
+  });
+
+  it('写锁在事务一开始就拿：updateMemory 同一形态——不报 database is locked、内容与索引都更新，别的连接的那笔写入没有被吞', () => {
+    const a = insertMemory({ scope: 'global', kind: 'rule', content: BLUE_GREEN, tags: ['蓝绿发布'], source: 'user' });
+    const writer = installConcurrentWriter();
+
+    let error: unknown;
+    try {
+      updateMemory(a.id, { content: GRAY, tags: ['灰度'] });
+    } catch (err) {
+      error = err;
+    }
+    writer.retry();
+    const outcomes = [...writer.outcomes];
+    const probe = writer.probeCount();
+    writer.close();
+
+    // 修复前这里是 SqliteError: database is locked
+    expect(error).toBeUndefined();
+    // 两次分词（删旧索引项、写新索引项）都在事务里，第二个连接两次都被写锁挡住
+    expect(outcomes).toEqual(['blocked', 'blocked']);
+    expect(getMemory(a.id)?.content).toBe(GRAY);
+    expect(matchWord('蓝绿')).toEqual([]);
+    expect(matchWord('蓝绿发布')).toEqual([]);
+    expect(matchWord('灰度')).toEqual([a.rowid]);
+    expect(indexDrift()).toBe(0);
+    expect(getDb().inTransaction).toBe(false);
+    expect(probe).toBe(1);
   });
 
   // ── 分词器不可用（定点复审 Minor 1，2026-12-20）────────────────────────────────
