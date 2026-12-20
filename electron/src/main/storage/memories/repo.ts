@@ -21,7 +21,8 @@
 // 记忆工具调用时必现。BEGIN IMMEDIATE 把「等别的写者」挪到事务开头：那是普通的锁等待，忙等处理器
 // （连接默认 5 秒）介入；锁一到手，事务里的慢操作不会再被别的进程的提交挤掉。insertMemory 的首条语句
 // 本来就是写（没有这个窗口），为口径一致同样改。成批删（deleteMemoriesWhere）自己不开事务，由调用方的
-// 事务决定——拆除 / 解散的事务同样 BEGIN IMMEDIATE，清扫的事务首条语句本来就是写、不动。
+// 事务决定——拆除 / 解散的事务同样 BEGIN IMMEDIATE；清扫的事务没动：它的首条语句其实是读（memories 排在最前），
+// 但只在启动时跑、早于 runtime 初始化，此刻没有别的写入者。
 // 回归锁：tests/storage/memories/repo.test.ts「写锁在事务一开始就拿」（第二个真实连接在分词时提交）。
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
