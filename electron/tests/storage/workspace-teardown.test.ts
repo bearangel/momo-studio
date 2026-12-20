@@ -746,7 +746,6 @@ describe('storage/workspace-teardown', () => {
 // 断言不抄谓词——「全部清零」由残留扫描器 `residueByTable` 判（全库任何归属键列上命中已不存在的 id
 // 的行为 0，不依赖「这张表该按哪列删」的先验），「合法行一行不动」由清单各表的整行快照逐列比。
 
-/** 表的归属键列（与残留扫描器同一口径） */
 // ─── 事务模式：写锁在事务一开始就拿（定点回归验收 D1 的同类窗口，2026-12-20）────────────
 //
 // teardownWorkspaceRows 的事务此前是 deferred：第一条语句是读（会话 id），随后逐行分词，第一条写语句才发出；
@@ -797,6 +796,7 @@ describe('teardownWorkspaceRows 的事务一开始就拿写锁（定点回归验
   });
 });
 
+/** 表的归属键列（与残留扫描器同一口径） */
 function ownershipKeyColumnsOf(db: Db, table: string): string[] {
   const columns = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
   return columns.map(({ name }) => name).filter((name) => (OWNERSHIP_KEY_COLUMNS as readonly string[]).includes(name));
