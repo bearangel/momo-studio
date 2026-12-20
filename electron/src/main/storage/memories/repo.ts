@@ -128,6 +128,25 @@ function sqliteErrorCode(err: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+/** 分词器不可用时被跳过的索引删除——`deleteIndexRow` 只记账，warn 由调用方在主表行真的删掉之后发 */
+interface SkippedIndexDeletes {
+  /** 这一次调用里跳过的行数 */
+  rows: number;
+  /** 第一次分词失败的错误——留痕用 */
+  error?: unknown;
+}
+
+/** 分词器不可用、索引项没删的留痕：单条删带 rowid，成批删带行数（同一次调用合并成一条，不逐行刷屏） */
+function warnSkippedIndexDeletes(skipped: SkippedIndexDeletes, rowid?: number): void {
+  if (skipped.rows === 0) return;
+  const scope = rowid === undefined ? `成批删除的 ${skipped.rows} 行` : '这一行';
+  logger.warn(`记忆索引：分词器不可用，${scope}的索引项没有删（启动清扫会按主表重建索引）`, {
+    rows: skipped.rows,
+    rowid,
+    error: skipped.error instanceof Error ? skipped.error.message : String(skipped.error),
+  });
+}
+
 /**
  * 删掉一行索引项——FTS5 'delete' 命令，显式给出这一行写入索引时的分词值。
  *
@@ -143,11 +162,31 @@ function sqliteErrorCode(err: unknown): string | undefined {
  *   - 值对不上（按原文重建过的旧索引）→ warn 一条、照常继续；拿不掉的词项是缺主表行的索引项或多出来
  *     的词，由启动清扫的无条件重建（rebuildMemoryIndex）清掉。
  * 其余错误（索引表不在等）原样抛出，由调用方的事务回滚。
+ *
+ * 分词器不可用（`tokenizeForIndex` 抛错——`main/index.ts` 的启动冒烟设计成「jieba 失败、应用继续降级运行」；
+ * 定点复审 Minor 1）：修复前删除记忆不需要分词器，所以这里同样按漂移处理——跳过这一行的索引删除、只记账，
+ * 主表行照常由调用方删掉，warn 由调用方在主表行真的删掉之后发（成批删同一次调用合并成一条）。残留的索引项
+ * 由下一次成功启动的无条件重建（rebuildMemoryIndex）清掉。更新路径不受影响：随后写新索引项一样要分词，
+ * 事务整体回滚（既有行为）。
  */
-function deleteIndexRow(db: Db, rowid: number, content: string, tags: readonly string[]): void {
+function deleteIndexRow(
+  db: Db,
+  rowid: number,
+  content: string,
+  tags: readonly string[],
+  skipped: SkippedIndexDeletes,
+): void {
   if (!hasIndexEntry(db, rowid)) return;
+  let tokenized: string;
   try {
-    db.prepare(INDEX_DELETE_SQL).run(rowid, tokenizeForIndex(content), ftsTags(tags));
+    tokenized = tokenizeForIndex(content);
+  } catch (err) {
+    skipped.rows += 1;
+    if (skipped.error === undefined) skipped.error = err;
+    return;
+  }
+  try {
+    db.prepare(INDEX_DELETE_SQL).run(rowid, tokenized, ftsTags(tags));
   } catch (err) {
     if (sqliteErrorCode(err) !== 'SQLITE_CORRUPT_VTAB') throw err;
     logger.warn('记忆索引与主表不一致：这一行的旧词项拿不掉（启动清扫会按主表重建索引）', {
@@ -203,7 +242,8 @@ export function updateMemory(id: string, patch: MemoryPatch): MemoryEntry {
     // 顺序固定：删旧索引项 → UPDATE 主表 → 写新索引项，同一事务，FTS 永不在中间态被读。
     // 删旧项必须给「写入时的旧值」（分词值，见 deleteIndexRow）——FTS5 的 'delete' 命令不读主表，
     // 所以这个顺序不再是 FTS5 的硬约束，保持它只是让索引与主表同事务、同步演进。
-    deleteIndexRow(db, existing.rowid, existing.content, existing.tags);
+    // 分词器不可用时随后的 insertIndexRow 一样会抛、事务整体回滚——这里只记账，不留「索引项没有删」的误导性 warn
+    deleteIndexRow(db, existing.rowid, existing.content, existing.tags, { rows: 0 });
     db.prepare(
       `UPDATE memories SET content = ?, tags = ?, pinned = ?, updated_at = ? WHERE id = ?`,
     ).run(
@@ -223,8 +263,11 @@ export function deleteMemory(id: string): void {
   const existing = getMemory(id);
   if (!existing) throw new Error(`记忆不存在: ${id}`);
   const tx = db.transaction(() => {
-    deleteIndexRow(db, existing.rowid, existing.content, existing.tags);
+    const skipped: SkippedIndexDeletes = { rows: 0 };
+    deleteIndexRow(db, existing.rowid, existing.content, existing.tags, skipped);
     db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+    // 分词器不可用时索引项没删（见 deleteIndexRow）——主表行删掉之后留痕；残留由下一次成功启动的重建清掉
+    warnSkippedIndexDeletes(skipped, existing.rowid);
   });
   tx();
 }
@@ -276,6 +319,7 @@ const IN_CHUNK = 500;
  * 成批删必须早于删会话行 / 删工作空间行（级联会带走主表行；设计 §5.3 第 1–2 步）。
  * 这里此前发的是裸 `DELETE FROM memories_fts`：按原文重分词，删不掉中文词项（附录 C10）。
  * `where` 只接收本文件内的常量谓词片段，值一律走占位符。返回删掉的主表行数。
+ * 分词器不可用时索引项留给启动重建，同一次调用的跳过合并成一条 warn（见 `deleteIndexRow`）。
  * **不开事务**：由调用方放进事务。
  */
 function deleteMemoriesWhere(where: string, params: readonly string[]): number {
@@ -284,8 +328,12 @@ function deleteMemoriesWhere(where: string, params: readonly string[]): number {
   const rows = db
     .prepare(`SELECT rowid, content, tags FROM memories WHERE ${where}`)
     .all(...params) as Array<{ rowid: number; content: string; tags: string }>;
-  for (const row of rows) deleteIndexRow(db, row.rowid, row.content, parseTags(row.tags));
-  return db.prepare(`DELETE FROM memories WHERE ${where}`).run(...params).changes;
+  const skipped: SkippedIndexDeletes = { rows: 0 };
+  for (const row of rows) deleteIndexRow(db, row.rowid, row.content, parseTags(row.tags), skipped);
+  const changes = db.prepare(`DELETE FROM memories WHERE ${where}`).run(...params).changes;
+  // 分词器不可用时跳过的索引删除合并成一条 warn——主表行真的删掉之后才留痕
+  warnSkippedIndexDeletes(skipped);
+  return changes;
 }
 
 /**

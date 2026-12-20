@@ -13,6 +13,7 @@ import {
 } from '../../../src/main/storage/memories/repo';
 import { searchMemories } from '../../../src/main/storage/memories/search';
 import { buildMatchExpr, tokenizeForIndex } from '../../../src/main/storage/memories/tokenize';
+import * as tokenizeModule from '../../../src/main/storage/memories/tokenize';
 import { logger } from '../../../src/main/logger';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-memrepo-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -246,6 +247,8 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
   const BLUE_GREEN = '部署采用蓝绿发布流程';
   const CANARY = '今天天气不错适合散步';
   const GRAY = '改成灰度发布再回滚';
+  const OTHER = '后端服务使用缓存';
+  const OTHER2 = '前端项目采用组件库';
 
   /** 按词检索记忆索引，返回命中的 rowid（升序） */
   function matchWord(word: string): number[] {
@@ -294,6 +297,17 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
     db.prepare('INSERT INTO memories_fts (rowid, content, tags) VALUES (?, ?, ?)').run(rowid, content, tags.join(' '));
   }
 
+  /** FTS5 自检的实际结果：通过返回「通过」，抛错返回错误名 / code / 文案——只用于记录到用例输出，不是产品断言 */
+  function integrityCheckOutcome(): string {
+    try {
+      getDb().prepare(`INSERT INTO memories_fts (memories_fts) VALUES ('integrity-check')`).run();
+      return '通过';
+    } catch (err) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      return `抛错：${err instanceof Error ? err.name : typeof err} / ${code} / ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -306,6 +320,8 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
     expect(tokenizeForIndex(CANARY).split(' ')).toContain('散步');
     expect(tokenizeForIndex(BLUE_GREEN).split(' ')).not.toContain(BLUE_GREEN);
     expect(buildMatchExpr('蓝绿')).toBe('"蓝绿"');
+    expect(tokenizeForIndex(OTHER).split(' ')).toEqual(expect.arrayContaining(['服务', '缓存']));
+    expect(tokenizeForIndex(OTHER2).split(' ')).toEqual(expect.arrayContaining(['前端', '项目']));
   });
 
   it('deleteMemory：索引行用 FTS5 delete 命令删除——中文记忆删后旧词不再命中，行号被新记忆复用也不命中', () => {
@@ -443,6 +459,211 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
     // 索引结构完好（重建之后 FTS5 自检通过）
     expect(() => getDb().prepare(`INSERT INTO memories_fts (memories_fts) VALUES ('integrity-check')`).run()).not.toThrow();
     expect(getDb().inTransaction).toBe(false);
+  });
+
+  // ── 漂移被接住之后、下一次启动重建之前（定点复审 ⚠️1，2026-12-20）────────────────
+  // 问的是：deleteIndexRow 接住 SQLITE_CORRUPT_VTAB 之后，残留会不会在别的记忆写入上冒出来。
+  // 结论（实测）：不抛、结果正确——无关的行一条 warn 都不多；漂移过的行号被新记忆复用后，同一行号上的
+  // 更新 / 删除也不抛、旧词拿得掉、新词命中（每次可能多一条「旧词项拿不掉」的 warn），应用的按词检索
+  // 碰不到残留（残留只是「原文整串」一个词项）；FTS5 自检对这种残留的实际表现见用例输出。
+  it('漂移被接住之后、下次启动重建之前（接住的形态）：后续写入与检索不抛、结果正确，残留只在漂移过的那个行号上', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const a = insertMemory({ scope: 'global', kind: 'knowledge', content: BLUE_GREEN, source: 'user' });
+    rewriteIndexWithRawText(a.rowid, BLUE_GREEN, []);
+    expect(() => deleteMemory(a.id)).not.toThrow();
+    expect(getMemory(a.id)).toBeNull();
+    expect(matchWord(BLUE_GREEN)).toEqual([a.rowid]);
+    expect(indexDrift()).toBe(1);
+    const indexWarns = (): number => warnSpy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('记忆索引')).length;
+    expect(indexWarns()).toBe(1);
+
+    // ① a 是库里唯一一行：新插入拿回漂移过的行号——不抛，新词按词命中，不多留 warn
+    const c = insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'knowledge', content: CANARY, source: 'user' });
+    expect(c.rowid).toBe(a.rowid);
+    expect(matchWord('散步')).toEqual([c.rowid]);
+    expect(indexWarns()).toBe(1);
+
+    // ② 无关的一行：插入 / 更新 / 删除 / 检索照常，一条 warn 都不多
+    const d = insertMemory({ scope: 'global', kind: 'knowledge', content: OTHER, source: 'user' });
+    expect(d.rowid).toBe(c.rowid + 1);
+    expect(matchWord('缓存')).toEqual([d.rowid]);
+    expect(() => updateMemory(d.id, { content: OTHER2 })).not.toThrow();
+    expect(matchWord('缓存')).toEqual([]);
+    expect(matchWord('前端')).toEqual([d.rowid]);
+    expect(searchMemories('前端', { workspaceId: 'ws1', sessionId: null }).map((e) => e.id)).toEqual([d.id]);
+    expect(() => deleteMemory(d.id)).not.toThrow();
+    expect(matchWord('前端')).toEqual([]);
+    expect(searchMemories('散步', { workspaceId: 'ws1', sessionId: null }).map((e) => e.id)).toEqual([c.id]);
+    // 应用的检索面（jieba 分词后的按词 MATCH）碰不到残留的原文整串
+    expect(searchMemories('蓝绿', { workspaceId: 'ws1', sessionId: null })).toEqual([]);
+    expect(searchMemories(BLUE_GREEN, { workspaceId: 'ws1', sessionId: null })).toEqual([]);
+    expect(indexWarns()).toBe(1);
+    expect(getDb().inTransaction).toBe(false);
+
+    // ③ 同一个行号上的更新 / 删除：不抛；旧词拿掉、新词命中；检索正确
+    expect(() => updateMemory(c.id, { content: GRAY })).not.toThrow();
+    expect(matchWord('散步')).toEqual([]);
+    expect(matchWord('灰度')).toEqual([c.rowid]);
+    expect(searchMemories('散步', { workspaceId: 'ws1', sessionId: null })).toEqual([]);
+    expect(searchMemories('灰度', { workspaceId: 'ws1', sessionId: null }).map((e) => e.id)).toEqual([c.id]);
+    expect(() => deleteMemory(c.id)).not.toThrow();
+    expect(matchWord('灰度')).toEqual([]);
+    // 残留只剩那一个原文整串的词项（重建之前一直在）
+    expect(matchWord(BLUE_GREEN)).toEqual([a.rowid]);
+    expect(getDb().inTransaction).toBe(false);
+
+    // ④ FTS5 自检：实际表现只记录、不断言（索引是派生物——重建之前它报不报错都不是产品断言）；之后连接照常可用
+    console.info(`[FTS5 integrity-check · 接住的形态 · 重建前] ${integrityCheckOutcome()}`);
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 0 });
+
+    // ⑤ 下一次启动的无条件重建：残留清掉，自检通过
+    rebuildMemoryIndex();
+    expect(integrityCheckOutcome()).toBe('通过');
+    expect(matchWord(BLUE_GREEN)).toEqual([]);
+    expect(indexDrift()).toBe(0);
+  });
+
+  // 同一种漂移在库里还有别的记忆时，FTS5 的 'delete' 命令不抛 SQLITE_CORRUPT_VTAB——docsize 行被删掉、
+  // 原文整串的词项照样留在索引里：影子表对照看不见、也不留 warn（实测 2026-12-20）。所以「接没接住」
+  // 不是残留有没有的判据，兜底的是每次启动的无条件重建。这里只断言产品相关的部分：不抛、结果正确、重建后清掉。
+  it('同一种漂移在库里还有别的记忆时（不抛、不留 warn 的形态）：无关的写入与检索照常，残留由重建清掉', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const a = insertMemory({ scope: 'global', kind: 'knowledge', content: BLUE_GREEN, source: 'user' });
+    const c = insertMemory({ scope: 'global', kind: 'knowledge', content: CANARY, source: 'user' });
+    rewriteIndexWithRawText(a.rowid, BLUE_GREEN, []);
+
+    expect(() => deleteMemory(a.id)).not.toThrow();
+
+    expect(getMemory(a.id)).toBeNull();
+    expect(matchWord(BLUE_GREEN)).toEqual([a.rowid]); // 原文整串的词项还在
+    console.info(
+      `[漂移 · 另有别的记忆] indexDrift=${indexDrift()}；warn=${JSON.stringify(warnSpy.mock.calls.map((x) => String(x[0])))}；` +
+        `[FTS5 integrity-check · 重建前] ${integrityCheckOutcome()}`,
+    );
+
+    // 无关的一行：更新 / 插入 / 删除 / 检索照常，结果正确
+    expect(() => updateMemory(c.id, { content: GRAY })).not.toThrow();
+    expect(matchWord('散步')).toEqual([]);
+    expect(matchWord('灰度')).toEqual([c.rowid]);
+    const d = insertMemory({ scope: 'global', kind: 'knowledge', content: OTHER, source: 'user' });
+    expect(d.rowid).toBe(c.rowid + 1);
+    expect(matchWord('缓存')).toEqual([d.rowid]);
+    expect(() => deleteMemory(d.id)).not.toThrow();
+    expect(matchWord('缓存')).toEqual([]);
+    expect(searchMemories('灰度', { workspaceId: 'ws1', sessionId: null }).map((e) => e.id)).toEqual([c.id]);
+    expect(searchMemories('蓝绿', { workspaceId: 'ws1', sessionId: null })).toEqual([]);
+    expect(getDb().inTransaction).toBe(false);
+
+    rebuildMemoryIndex();
+    expect(matchWord(BLUE_GREEN)).toEqual([]);
+    expect(matchWord('灰度')).toEqual([c.rowid]);
+    expect(integrityCheckOutcome()).toBe('通过');
+    expect(indexDrift()).toBe(0);
+  });
+
+  // ── 分词器不可用（定点复审 Minor 1，2026-12-20）────────────────────────────────
+  // main/index.ts 的启动冒烟明文设计成「jieba 失败、应用继续降级运行」。修复前删除记忆不需要分词器；
+  // 修复后 deleteIndexRow 要算分词值——不兜底的话 deleteMemory 与成批删在 jieba 不可用时都抛，带记忆的
+  // 解散会话 / 删除工作空间 / 清扫会跟着失败（后者发生在已经停完成员之后）。按漂移处理：跳过这一行的
+  // 索引删除、主表行照常删、留 warn（成批删同一次调用合并成一条）；残留索引项由下一次成功启动的
+  // 无条件重建清掉。夹具一律在装分词器替身之前写入——替身装上后 insertMemory 的索引写入也会抛。
+  const JIEBA_DOWN = 'jieba 不可用（模拟 native binding 加载失败）';
+  function breakTokenizer(): void {
+    vi.spyOn(tokenizeModule, 'tokenizeForIndex').mockImplementation(() => {
+      throw new Error(JIEBA_DOWN);
+    });
+  }
+
+  it('分词器不可用：deleteMemory 照常删掉主表行、不抛、留一条 warn；索引项留给下一次成功启动的重建', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const a = insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'knowledge', content: BLUE_GREEN, source: 'user' });
+    expect(matchWord('蓝绿')).toEqual([a.rowid]);
+    breakTokenizer();
+
+    expect(() => deleteMemory(a.id)).not.toThrow();
+
+    expect(getMemory(a.id)).toBeNull();
+    expect(getDb().inTransaction).toBe(false);
+    // 索引项留下（缺主表行）——重建之前它还在；warn 点名记忆索引与分词器，只有一条
+    expect(matchWord('蓝绿')).toEqual([a.rowid]);
+    expect(indexDrift()).toBe(1);
+    const warns = warnSpy.mock.calls.map((c) => String(c[0]));
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain('记忆索引');
+    expect(warns[0]).toContain('分词器');
+
+    // 分词器恢复后的第一次启动：无条件重建把残留清掉
+    vi.restoreAllMocks();
+    rebuildMemoryIndex();
+    expect(matchWord('蓝绿')).toEqual([]);
+    expect(matchWord('散步')).toEqual([]);
+    expect(indexDrift()).toBe(0);
+  });
+
+  it('分词器不可用：成批删（按工作空间 / 按会话）照常删掉主表行、不抛，同一次调用合并成一条 warn', () => {
+    let warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const a = insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'rule', content: BLUE_GREEN, source: 'user' });
+    const b = insertMemory({
+      scope: 'session', workspaceId: 'ws1', sessionId: 's1', kind: 'summary', content: '会话摘要：灰度回滚方案已定', source: 'auto',
+    });
+    const keep = insertMemory({ scope: 'global', kind: 'knowledge', content: CANARY, source: 'user' });
+    breakTokenizer();
+
+    let deleted = 0;
+    expect(() => { deleted = deleteMemoriesByWorkspace('ws1'); }).not.toThrow();
+
+    expect(deleted).toBe(2);
+    expect([getMemory(a.id), getMemory(b.id)]).toEqual([null, null]);
+    expect(getMemory(keep.id)?.id).toBe(keep.id);
+    expect(getDb().inTransaction).toBe(false);
+    // 两行的索引项都留下；两条跳过合并成一条 warn
+    expect(matchWord('蓝绿')).toEqual([a.rowid]);
+    expect(matchWord('灰度')).toEqual([b.rowid]);
+    expect(matchWord('散步')).toEqual([keep.rowid]);
+    expect(indexDrift()).toBe(2);
+    let warns = warnSpy.mock.calls.map((c) => String(c[0]));
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain('记忆索引');
+    expect(warns[0]).toContain('分词器');
+    expect(warns[0]).toContain('成批');
+
+    // 按会话删同理：分词器恢复期间写入的会话级记忆，分词器再次不可用时删
+    vi.restoreAllMocks();
+    warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const c = insertMemory({
+      scope: 'session', workspaceId: 'ws1', sessionId: 's1', kind: 'summary', content: '甲会话纪要：部署采用蓝绿发布流程', source: 'auto',
+    });
+    breakTokenizer();
+    expect(() => { deleted = deleteMemoriesBySessions(['s1']); }).not.toThrow();
+    expect(deleted).toBe(1);
+    expect(getMemory(c.id)).toBeNull();
+    warns = warnSpy.mock.calls.map((c0) => String(c0[0]));
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain('成批');
+
+    // 残留全部留给下一次成功启动的重建；全局记忆的索引项不动
+    vi.restoreAllMocks();
+    rebuildMemoryIndex();
+    expect(matchWord('蓝绿')).toEqual([]);
+    expect(matchWord('灰度')).toEqual([]);
+    expect(matchWord('散步')).toEqual([keep.rowid]);
+    expect(indexDrift()).toBe(0);
+  });
+
+  it('分词器不可用：updateMemory 仍整体失败并回滚、主表与索引都不变、不留 warn（写新索引项本来就要分词——既有行为，不是本分支的回归）', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const a = insertMemory({ scope: 'workspace', workspaceId: 'ws1', kind: 'knowledge', content: BLUE_GREEN, source: 'user' });
+    breakTokenizer();
+
+    expect(() => updateMemory(a.id, { content: GRAY })).toThrow(JIEBA_DOWN);
+
+    expect(getMemory(a.id)?.content).toBe(BLUE_GREEN);
+    expect(matchWord('蓝绿')).toEqual([a.rowid]);
+    expect(matchWord('灰度')).toEqual([]);
+    expect(indexDrift()).toBe(0);
+    expect(getDb().inTransaction).toBe(false);
+    // 失败的更新不留「索引项没有删」的 warn——事务整体回滚了，索引与主表仍然一致
+    expect(warnSpy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('记忆索引'))).toEqual([]);
   });
 
   it('rebuildMemoryIndex：按应用层分词整份重建——中文记忆仍按词命中、孤儿索引项清掉、没进索引的行补上、rowid 与建表语句不变', () => {

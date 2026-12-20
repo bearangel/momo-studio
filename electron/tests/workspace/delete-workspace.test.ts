@@ -272,7 +272,7 @@ afterEach(async () => {
 });
 
 describe('deleteWorkspaceFully（三段编排）', () => {
-  it('三段顺序：停（运行时 → 挂起清理 → MCP → 浏览器 → 墓碑 → 排空）→ 删 → 后收尾；工作空间行没了', async () => {
+  it('三段顺序：停（运行时 → 挂起清理 → MCP → 浏览器 → 墓碑 → 排空；本场景未注入停流回调）→ 删 → 后收尾；工作空间行没了', async () => {
     seedMember('inst-run', WS, 'def-jia', { running: 1, override: 0 }); // 在跑——要停
     seedMember('inst-idle', WS, 'def-yi', { running: 0, override: 0 }); // 没在跑——不停
     seedMember('inst-key', WS, 'def-bing', { running: 0, override: 1 }); // 有密钥覆盖

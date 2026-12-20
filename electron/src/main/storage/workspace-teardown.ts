@@ -476,7 +476,7 @@ function logIndexDrift(table: string, contentTable: string): void {
  * 记忆索引**无条件重建**（执行期裁定 R-1 的意图；机制自附录 C10 起是应用层重建）：`memories_fts` 是
  * external content 表，缺主表行的索引项按 rowid 查不到、`MATCH` 仍命中；它的 rowid 被新记忆复用后，
  * 影子表对照显示零漂移、FTS5 的 `integrity-check` 也报通过——任何检测都查不出，只有每次按主表
- * 重建才可靠（表小、毫秒级，rowid 保持）。重建经 `INDEX_REBUILDERS` 交给记忆仓库
+ * 重建才可靠（rowid 保持）。成本是实现者 2026-12-20 的实测：186 条中文记忆热态 8–10ms、首次含 jieba 词典冷加载约 73–75ms，2000 条热态约 100ms、首次约 168ms（每条约 50µs——逐行 jieba 分词 + 逐行 `prepare`），同步占主进程。重建经 `INDEX_REBUILDERS` 交给记忆仓库
  * （`rebuildMemoryIndex`，按 jieba 分词写回）；**不能用 FTS5 的 'rebuild' 命令**——它按原文重新分词，
  * 每次启动都会把中文记忆检索清空（见 INDEX_REBUILDERS 的注释）。
  *

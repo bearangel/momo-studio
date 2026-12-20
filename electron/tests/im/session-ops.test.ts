@@ -77,6 +77,7 @@ import { logger } from '../../src/main/logger';
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
 import { insertMemory } from '../../src/main/storage/memories/repo';
+import { tokenizeForIndex } from '../../src/main/storage/memories/tokenize';
 // 插件总闸用例的种子（文件末尾「会话类入口」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具；
 // 夹具的 seedMember 与本文件同名的既有 seed 形参不同（本文件的带 db 与 agentUserId），别名区分
 import {
@@ -332,7 +333,7 @@ describe('session-ops', () => {
   // 355 条孤儿消息拖着约 16 万条事件）。记忆一律经生产 insertMemory 落库：主表与索引同步写，
   // 「按词 MATCH」的断言才有牙（直接写主表不写索引，词不命中是假绿）。
 
-  it('deleteSessionOp 真删数据：消息 / 事件 / 压缩事件 / 文件读记录 / 会话级记忆与索引全部清空（记忆按词断言）', () => {
+  it('deleteSessionOp 真删数据：消息 / 事件 / 压缩事件 / 文件读记录 / 会话级记忆与索引全部清空（记忆按词断言，含中文词）', () => {
     const db = getDb();
     seedWorkspace(db, 'ws1');
     const victim = insertSession({ workspaceId: 'ws1', title: '待解散' });
@@ -358,6 +359,19 @@ describe('session-ops', () => {
       sessionId: victim.id,
       kind: 'summary',
       content: `待解散会话的摘要 ${words.victim}`,
+      source: 'auto',
+    });
+    // 中文词（接线层，设计附录 C10）：分词后才有的词项——索引行若按原文重分词去删，拿不掉它
+    const zhWord = '蓝绿';
+    const zhContent = '待解散会话纪要：部署采用蓝绿发布流程';
+    // 夹具自检：断言用的中文词是 jieba 切出的单个 token，按词 MATCH 的断言才有牙
+    expect(tokenizeForIndex(zhContent).split(' ')).toContain(zhWord);
+    const victimZhMemory = insertMemory({
+      scope: 'session',
+      workspaceId: 'ws1',
+      sessionId: victim.id,
+      kind: 'summary',
+      content: zhContent,
       source: 'auto',
     });
 
@@ -387,8 +401,9 @@ describe('session-ops', () => {
     expect(countRowsWhere('message_events', 'message_id', victimMessageIds)).toBe(3);
     expect(countRowsWhere('message_compact_events', 'message_id', victimMessageIds)).toBe(1);
     expect(countRowsWhere('session_file_reads', 'session_id', [victim.id])).toBe(1);
-    expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(1);
+    expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(2);
     expect(matchMemoryWord(words.victim)).toEqual([{ rowid: victimMemory.rowid }]);
+    expect(matchMemoryWord(`"${zhWord}"`)).toEqual([{ rowid: victimZhMemory.rowid }]);
 
     deleteSessionOp(victim.id);
 
@@ -403,6 +418,7 @@ describe('session-ops', () => {
     expect(countRowsWhere('memories', 'session_id', [victim.id])).toBe(0);
     // 记忆按词：被解散会话的词不再命中；对照会话与工作空间级的词照常命中
     expect(matchMemoryWord(words.victim)).toEqual([]);
+    expect(matchMemoryWord(`"${zhWord}"`)).toEqual([]);
     expect(matchMemoryWord(words.keeper)).toEqual([{ rowid: keeperMemory.rowid }]);
     expect(matchMemoryWord(words.workspace)).toEqual([{ rowid: workspaceMemory.rowid }]);
     // 索引零漂移：影子表里的 rowid 都还在主表——会话行先删、级联带走记忆主表行的话索引项会留下来
