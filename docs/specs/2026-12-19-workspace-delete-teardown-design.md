@@ -116,7 +116,7 @@
 - **变更日志快照**：`resolveJournalRoot(workspaceId)` = `<userData>/journal/<wsId>/objects`（`journal/store.ts`），按工作空间分目录。
 - **hub 绑定**：`hub:groupUnbind` = RPC `groups.unbind(groupId)` 成功后删本地行。本地行的删除路径目前唯一；读方是 `hub/delegation-runner.ts` 的 `resolveBindingWorkspace`（组 → 本地承接空间）——本地行删掉后，该组新来的委派解析不到空间、按既有路径拒收，这是对的。
 - **保留的后台服务**：`process_keep` 成功后进程组进 `keptGroups`（带 `workspaceId`；Windows 在 `winKeptRoots`）。macOS / Linux 的启动清扫只杀「工作目录落在**现存**工作空间里」的孤儿——空间删掉后，它的保留服务既不被跟踪、也不会被清扫。处置见附录 A · U5。
-- **界面本地偏好**：`momo.sessionLauncher.prefs.v1.<workspaceId>`（`lib/session-launcher-prefs.ts`，键函数未导出）、`fileTree.expanded.<workspaceId>`（`stores/file.store.ts`，键函数未导出）。
+- **界面本地偏好**：`momo.sessionLauncher.prefs.v1.<workspaceId>`（`lib/session-launcher-prefs.ts`，键函数未导出）、`fileTree.expanded.<workspaceId>`（`stores/file.store.ts`，键函数未导出）。（以上两句是调查阶段的现状记录，照原样保留。**实施期修订**：按空间分的键实际有**三把**——第三把 `momo.sessionGroups.collapsed.<workspaceId>` 是 Task 11 评审补列的，见附录 C9；清键并不需要键函数导出——三个模块各导出一个清理函数，由 `workspace.store.remove` 在删除成功后依次调用：`clearLauncherPrefs`（`lib/session-launcher-prefs.ts`；键函数 `storageKey` 仍未导出）、`clearExpandedPrefs`（`stores/file.store.ts`；`expandedKey` 仍未导出）、`clearSessionGroupCollapsedPrefs`（`lib/session-group-prefs.ts`，新建的零依赖叶子模块；键函数 `sessionGroupsCollapsedKey` 导出）。）
 - **已有收尾**（保持）：文件索引释放、插件 `config.<wsId>.json`、该空间的插件 multi 服务实例、`workspaceClosed` 事件。
 
 ## 4. 做法比较（负责人选甲）
@@ -150,7 +150,7 @@
 | `sandbox/process-registry.ts` | 新增按工作空间结束保留服务的入口：POSIX 取 `keptGroups` 里该空间的进程组、Windows 取 `winKeptRoots` 里该空间的根，各自复用 `process_kill` 关闭保留组的既有路径；返回结束数 |
 | `im/session-ops.ts`、`im/session.ipc.handlers.ts` | 解散会话按 §5.4 |
 | `index.ts` | boot 清扫段（`reconcileDispatchTasksAtBoot` 一带）追加 `sweepOrphanRows()`，`setImmediate` 异步、不阻塞启动 |
-| 渲染层 | `WorkspaceTabs.tsx` 文案；`RoomList.tsx` 两处解散确认文案；`workspace.store.remove` 成功后清两把本地偏好键（两个键模块各导出一个 `clear…(workspaceId)`） |
+| 渲染层 | `WorkspaceTabs.tsx` 文案；`RoomList.tsx` 两处解散确认文案；`workspace.store.remove` 成功后清三把本地偏好键（三个键模块各导出一个 `clear…(workspaceId)`；第三把是评审修订补列的，见附录 C9） |
 
 依赖方向：`workspace/delete-workspace.ts` 只被 `workspace/ipc.handlers.ts` 引入，不构成环；hub 解绑不直接 import `hub/index` 的组客户端，而是由 `ipc/index.ts` 装配时注入（沿用「hub/index 与各 ipc.handlers 双向零 import、setter 注入」的既有纪律）；浏览器回调由 `main/index.ts` 的启动序列注入。
 
@@ -286,7 +286,7 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 | 保留服务 | `tests/sandbox/process-registry.test.ts` | 起两个空间各一个保留进程 → 只结束被删空间的那个，另一个还活着；没有保留服务时 no-op |
 | 解散会话 | `tests/im/session-ops*.test.ts` | 先停流、先打墓碑再删；消息 / 事件 / 文件读记录 / 压缩事件清空；会话级记忆的索引按词不再命中；守卫不变 |
 | 清扫 | `tests/storage/workspace-teardown.test.ts` | 每类孤儿各种一行 → 清零；再跑一遍全为 0；合法行一行不动；索引漂移 → rebuild 后按词不再命中 |
-| 渲染层 | `WorkspaceTabs.test.tsx`、`workspace.store.test.ts`、`RoomList.test.tsx` | 新文案（两个确认框）；`remove` 成功后两把偏好键被清、失败时不清 |
+| 渲染层 | `WorkspaceTabs.test.tsx`、`workspace.store.test.ts`、`RoomList.test.tsx` | 新文案（两个确认框）；`remove` 成功后三把偏好键被清、失败时不清（第三把见附录 C9） |
 
 ## 7. 验收（隔离实例 + mock 模型，`momo-acceptance`）
 
