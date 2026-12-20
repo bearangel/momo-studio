@@ -422,12 +422,17 @@ describe('session:delete handler', () => {
     // ipc/index.ts 没有测试入口（Electron 装配），照 journal/ipc.handlers.test.ts 的 boot 接线
     // 源码锁先例做源码扫描：停流回调那一行被无声删掉时此用例红——上面的用例只锁处理器
     // 认得这个入口，锁不住装配处真的注入了它。
+    // 回调在两处注册调用的上方装配成一个常量（终审修复 D2：删除工作空间也经它逐会话停流），
+    // 注入时写简写属性 `{ stopSessionStreams }`——所以这里查的是名字，不再是 `名字:`
     const ipcSrc = fsSync.readFileSync(path.join(__dirname, '../../src/main/ipc/index.ts'), 'utf-8');
+    const defineAt = ipcSrc.indexOf('const stopSessionStreams = (sessionId: string): void => {');
+    expect(defineAt).toBeGreaterThan(-1);
+    const definition = ipcSrc.slice(defineAt, ipcSrc.indexOf('};', defineAt));
+    expect(definition).toContain('getRouterService()?.stopAll(sessionId)');
     const callAt = ipcSrc.indexOf('registerSessionIpcHandlers({');
-    expect(callAt).toBeGreaterThan(-1);
+    expect(callAt).toBeGreaterThan(defineAt);
     const call = ipcSrc.slice(callAt, ipcSrc.indexOf('});', callAt));
-    expect(call).toContain('stopSessionStreams:');
-    expect(call).toContain('getRouterService()?.stopAll(sessionId)');
+    expect(call).toContain('stopSessionStreams');
     // 附录 C2：停流经装配注入，im/ 不依赖 agent/router-bootstrap（值导入环零新增）——只看导入
     // 语句的形态，注释里提到它不算
     const handlersSrc = fsSync.readFileSync(

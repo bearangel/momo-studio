@@ -178,8 +178,30 @@ if (!app.requestSingleInstanceLock()) {
         logger.info('boot 陈旧流清扫完成', { swept });
       }
 
+      // 历史孤儿行清扫（设计 2026-12-19 §5.5）：删工作空间、解散会话在此前留下的「归属已不存在」
+      // 的行（会话已没了的消息及其事件、空间没了的账……），外加记忆索引按应用层分词无条件重建
+      // （附录 C10）。谓词由拆除模块的归属清单推导。setImmediate 异步——有历史孤儿的这一次启动
+      // 要删的行多（负责人库约 16 万条事件），不占启动同步段。失败只 warn、不阻塞启动。
+      // **注册在压缩快照后台回填之前**（整分支评审观察 ①）：两者都排在 setImmediate 里，同一轮里
+      // 先注册的先跑——孤儿消息先被清掉，回填就不会给它们白写一份快照、随即被清扫删掉
+      // （行为锁：tests/storage/workspace-teardown.test.ts「清扫先于压缩快照回填」；源码锁在同文件）。
+      // 日志照设计「全部 > 0 才记一条 info」：记忆索引的无条件重建每次启动都做、不是事件——
+      // 没删到行时同一份报告只记 debug（文件日志的级别是 info，所以那种启动 main.log 里没有这一条）
+      setImmediate(() => {
+        try {
+          const r = sweepOrphanRows();
+          if (r.deleted > 0) logger.info('boot 历史孤儿清扫完成', r);
+          else logger.debug('boot 历史孤儿清扫完成（无孤儿行；记忆索引的无条件重建是例行，不算事件）', r);
+        } catch (err) {
+          logger.warn('boot 历史孤儿清扫失败（不阻塞启动）', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+
       // C 方案（2026-09-25）：历史消息压缩快照后台回填——setImmediate 分片
-      // 不阻塞启动；用户先打开旧会话时读路径惰性回填与这里幂等互备
+      // 不阻塞启动；用户先打开旧会话时读路径惰性回填与这里幂等互备。
+      // 排在上面注册的历史孤儿清扫之后：回填自己的第一片也让出一次 immediate（函数内注释）
       backfillAllCompactSnapshotsInBackground();
 
       // 沙箱进程生命周期（2026-09-25 立项）：boot 清扫历史泄漏孤儿（bash 工具
@@ -207,24 +229,6 @@ if (!app.requestSingleInstanceLock()) {
           error: err instanceof Error ? err.message : String(err),
         });
       }
-
-      // 历史孤儿行清扫（设计 2026-12-19 §5.5）：删工作空间、解散会话在此前留下的「归属已不存在」
-      // 的行（会话已没了的消息及其事件、空间没了的账……），外加记忆索引无条件重建。谓词由拆除
-      // 模块的归属清单推导。排在全部 boot 清扫之后、setImmediate 异步——有历史孤儿的这一次启动
-      // 要删的行多（负责人库约 16 万条事件），不占启动同步段。失败只 warn、不阻塞启动。
-      // 日志照设计「全部 > 0 才记一条 info」：记忆索引的无条件重建每次启动都做、不是事件——
-      // 没删到行时同一份报告只记 debug（文件日志的级别是 info，所以那种启动 main.log 里没有这一条）
-      setImmediate(() => {
-        try {
-          const r = sweepOrphanRows();
-          if (r.deleted > 0) logger.info('boot 历史孤儿清扫完成', r);
-          else logger.debug('boot 历史孤儿清扫完成（无孤儿行；记忆索引的无条件重建是例行，不算事件）', r);
-        } catch (err) {
-          logger.warn('boot 历史孤儿清扫失败（不阻塞启动）', {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      });
 
       // v2.2 记忆 P2：jieba native binding 冒烟——在首次写库前暴露打包/ABI 问题
       // （better-sqlite3 之外唯一的 native 依赖）。不 exit：冒烟失败只代表记忆检索

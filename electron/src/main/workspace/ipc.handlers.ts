@@ -67,6 +67,33 @@ export interface WorkspaceIpcOpts {
    * 本地绑定行已随拆除事务删掉；hub 侧尽力而为、fire-and-forget，失败只 warn。
    */
   unbindHubGroup?: (groupId: string) => Promise<unknown>;
+  /**
+   * 删除工作空间前逐会话停活跃流与在途链（设计 §5.2 ①-2，与解散会话同款）：`ipc/index.ts` 注入
+   * `RouterService.stopAll(sessionId)`——与给 `session:delete` 注入的是同一个回调。停不住只 warn、
+   * 不阻塞删除（后有两层常驻防护兜迟到的流事件）。
+   */
+  stopSessionStreams?: (sessionId: string) => void;
+}
+
+/**
+ * `workspace:delete` 删行提交之后的保留步骤逐个兜底（设计 2026-12-19 §5.8 ③：后收尾每一步独立）：
+ * 行已经不可逆地删掉了，任何一步抛错都不能让这次删除以失败收场（renderer 会报「删除失败」而空间
+ * 其实没了；重试又会在入口按幂等返回），也不许跳过其余步骤——warn 留痕、继续。
+ * 同步抛与异步拒绝都接住（整分支评审 M48：此前文件索引释放若抛错，后两步被跳过）。
+ */
+function afterDeleteStep(workspaceId: string, what: string, step: () => void | Promise<unknown>): void {
+  const warn = (err: unknown): void => {
+    logger.warn(`删除工作空间：${what}失败（工作空间已删除，不阻塞收尾）`, {
+      workspaceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  try {
+    const result = step();
+    if (result instanceof Promise) void result.catch(warn);
+  } catch (err) {
+    warn(err);
+  }
 }
 
 /** 注册 workspace:* IPC handlers。重复注册会被 Electron 拒绝，故仅调用一次。 */
@@ -96,19 +123,22 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
     // 编排自己对它本是零动作，但下面保留的四步收尾若照走，重复 / 迟到的删除请求就会为一个
     // 不存在的空间调停止入口、发 workspaceClosed
     if (getWorkspace(id) === null) return;
-    // 先停运行时与连接 → 单事务删行 → 清钥匙串 / hub 绑定 / 快照目录 / 保留的服务
+    // 先停运行时与连接（含逐会话停流）→ 单事务删行 → 清钥匙串 / hub 绑定 / 快照目录 / 保留的服务
     // （设计 2026-12-19 §5.2）。运行时停不住 / 删行失败在这里 reject，工作空间原样保留，
     // 下面的收尾一步都不走
     await deleteWorkspaceFully(id, {
       onWorkspaceDeleted: opts.onWorkspaceDeleted,
       unbindHubGroup: opts.unbindHubGroup,
+      stopSessionStreams: opts.stopSessionStreams,
     });
     // 被删的是当前活动空间：置空（设计 §5.2 ③-5）——新空间激活前插件面按「无活动空间」处理
     if (currentActiveWorkspaceId === id) {
       currentActiveWorkspaceId = null;
     }
+    // 以下四步是处理器保留的收尾（设计 §5.2 ③-3 / ③-4 与插件面契约）。行已不可逆地删掉：
+    // 逐步兜底（见 afterDeleteStep），任何一步失败都不报成删除失败、不跳过其余步骤
     // 2026-12-13 文件索引 spec §4.2.4：删除工作空间后立即释放内存索引与 watcher
-    getFileIndexManager().disposeWorkspace(id);
+    afterDeleteStep(id, '释放文件索引', () => getFileIndexManager().disposeWorkspace(id));
     // 工作空间维度 v1.1：插件面随删清理（spec §4.2——config.<wsId>.json 物理清除 +
     // 该 ws 全部 multi service 实例停止）；清理失败不阻塞删除主流程
     try {
@@ -116,10 +146,11 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
     } catch {
       // 孤儿文件不参与读取（按 wsId 寻址天然跳过），物理残留无害
     }
-    void stopAllWorkspaceInstances(id).catch(() => undefined);
+    // 包一层 async：调用处的同步抛也变成 rejection，与异步拒绝走同一条 warn
+    afterDeleteStep(id, '停止插件服务', async () => stopAllWorkspaceInstances(id));
     // 插件面契约：closed 目前仅由「删除」发出；reason 显式化，供插件清理按 ws 隔离的数据
     // （2026-10-17 spec §4.5 —— 平台不代管孤儿数据，只提供信号）
-    emitPluginEvent('workspaceClosed', { workspaceId: id, reason: 'deleted' });
+    afterDeleteStep(id, '发出 workspaceClosed', () => emitPluginEvent('workspaceClosed', { workspaceId: id, reason: 'deleted' }));
     return;
   });
 

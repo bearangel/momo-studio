@@ -8,16 +8,19 @@
 // 迟到的事件堵死；删之后不清，成员的密钥覆盖、hub 登记、磁盘快照目录、保留的后台服务都留在库外。
 //
 // 三段与各自的失败语义（设计 §5.8）：
-//   ① 先停——运行时停不住 → **中止**（不进②；此时还没停别的、没打墓碑，状态与删除前一致。
-//      没停住的智能体会继续在被删的空间里跑工具，比删不掉更糟）；其余步骤（挂起清理 / MCP /
-//      浏览器 / 排空）各自 warn 留痕、继续
+//   ① 先停——运行时停不住 → **中止**（不进②；此时还没打墓碑、没进删行事务，工作空间的归属行都在。
+//      多成员顺序停止时，排在前面、已经停住的成员保持停止态——中止不是「恢复到删除前」，
+//      只是「不再往下删」，用户可以重新启动它（设计附录 C8 ②）；没停住的智能体会继续在被删的
+//      空间里跑工具，比删不掉更糟）；其余步骤（停流 / 挂起清理 / MCP / 浏览器 / 排空）各自
+//      warn 留痕、继续
 //   ② 再删——单事务整体回滚，工作空间原样保留，抛中文错误；不丢弃缓冲事件、不进入 ③
 //   ③ 后收尾——每一步独立 try/catch：各自 warn，不回滚、不阻塞
 //
 // 依赖方向：只被 `workspace/ipc.handlers.ts` 引入，没有任何模块反向 import 本文件（不落进
 // `src/main` 既有的值导入环）。浏览器与 hub 经 `deps` 注入——hub 解绑不在这里 import `hub/index`
 // 的组客户端，由 `ipc/index.ts` 装配时注入（「hub/index 与各 ipc.handlers 双向零 import」的既有
-// 纪律）；浏览器句柄由 `main/index.ts` 注入。
+// 纪律）；浏览器句柄由 `main/index.ts` 注入；逐会话停流同样是注入的回调（解散会话同款，
+// `RouterService.stopAll` 经 `ipc/index.ts` 装配）。
 // 不在这里碰沙箱授权：会话级与工作空间级两把授权键都在拆除事务里（`storage/workspace-teardown`）。
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
@@ -64,6 +67,13 @@ export interface DeleteWorkspaceDeps {
    * 不再认为该组绑着这个空间。fire-and-forget——删除主流程不等网络；失败只 warn。
    */
   unbindHubGroup?: (groupId: string) => Promise<unknown>;
+  /**
+   * 「先停」一段的逐会话停流（设计 §5.2 ①-2，与解散会话同款）：停掉该会话的活跃流与在途链
+   * （`RouterService.stopAll`，由 `ipc/index.ts` 装配注入——这里不 import `agent/router-bootstrap`）。
+   * 不停的话，在跑的流与周期看门狗会在删行之后往已删会话里写孤儿行（汇总行等不经流中继的直写）。
+   * 同步回调；每个会话各自 try/catch，抛错只 warn、继续（设计 §5.8 ①）。
+   */
+  stopSessionStreams?: (sessionId: string) => void;
 }
 
 function errorMessage(err: unknown): string {
@@ -168,21 +178,29 @@ export async function deleteWorkspaceFully(
       );
     }
   }
-  // 2. 会话级挂起态（解散会话同款）
+  // 2. 逐会话停活跃流与在途链（解散会话同款，回调经装配注入）：每个会话各自兜底，停不住只 warn。
+  //    不停的话，删行之后在跑的流与周期看门狗会往已删会话里写孤儿行
+  const stopSessionStreams = deps.stopSessionStreams;
+  if (stopSessionStreams !== undefined) {
+    for (const sessionId of sessionIds) {
+      tryStep(workspaceId, `停止会话 ${sessionId} 的活跃流`, () => stopSessionStreams(sessionId));
+    }
+  }
+  // 3. 会话级挂起态（解散会话同款）
   for (const sessionId of sessionIds) {
     tryStep(workspaceId, `清理会话 ${sessionId} 挂起的周期注入`, () => clearPendingCycleInject(sessionId));
     tryStep(workspaceId, `清理会话 ${sessionId} 挂起的人工答复`, () => clearPendingHumanAnswers(sessionId));
   }
-  // 3. MCP 连接（MCP 进程不是数据库写入方，失败不阻塞）
+  // 4. MCP 连接（MCP 进程不是数据库写入方，失败不阻塞）
   await tryStepAsync(workspaceId, '停止 MCP 连接', () => stopAllMcpForWorkspace(workspaceId));
-  // 4. 浏览器：放行驻留等待、销毁视图、丢 stash、尽力清分区数据
+  // 5. 浏览器：放行驻留等待、销毁视图、丢 stash、尽力清分区数据
   const onWorkspaceDeleted = deps.onWorkspaceDeleted;
   if (onWorkspaceDeleted !== undefined) {
     tryStep(workspaceId, '浏览器收口', () => onWorkspaceDeleted(workspaceId));
   }
-  // 5. 打墓碑：此后迟到的流事件在流中继入口被丢弃
+  // 6. 打墓碑：此后迟到的流事件在流中继入口被丢弃
   markSessionsDeleted(sessionIds);
-  // 6. 排空：让已停的流的事件随消息一起被删，少走一遍缓冲自愈（整理步骤，失败不阻塞）
+  // 7. 排空：让已停的流的事件随消息一起被删，少走一遍缓冲自愈（整理步骤，失败不阻塞）
   let flushed = true;
   try {
     flushed = flushEventBuffer();

@@ -136,12 +136,19 @@ let backgroundBackfillStarted = false;
  * 快照——setImmediate 分片让出事件循环，不阻塞启动与其余 IPC；用户先于
  * 回填完成打开旧会话时，读路径的惰性回填与这里幂等互备（upsert 同值）。
  * 失败静默结束（读路径自愈）；fire-and-forget，调用方不 await。
+ *
+ * 第一片也让出一次 immediate 再读库（整分支评审 2026-12-20 观察 ①）：async 函数体在第一个
+ * await 之前是同步执行的——首片的读与写在调用点就跑完了，会抢在 `main/index.ts` 里先注册的
+ * 历史孤儿清扫之前，给随后被清扫删掉的孤儿消息白写一份快照。让出之后，同一轮里先注册的
+ * 清扫先跑完，回填读到的已是清掉孤儿的库（行为锁：tests/storage/workspace-teardown.test.ts
+ * 「清扫先于压缩快照回填」）。
  */
 export function backfillAllCompactSnapshotsInBackground(): void {
   if (backgroundBackfillStarted) return;
   backgroundBackfillStarted = true;
   void (async () => {
     try {
+      await new Promise<void>((r) => setImmediate(r));
       const rows = getDb()
         .prepare(
           `SELECT m.id FROM messages m

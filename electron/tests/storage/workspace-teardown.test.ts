@@ -13,7 +13,7 @@
 //     记忆索引无条件**按应用层分词**重建（附录 C10：FTS5 'rebuild' 按原文重分词、中文检索落空；
 //     被 rowid 复用掩盖的漂移也靠这次重建清掉——影子表对照与 integrity-check 都查不出）；影子表对照
 //     两个方向只记日志；影子表不可读 / 索引重建失败只 warn、其余照常、不抛错；index.ts 启动接线
-//     源码锁（info 只在真删了行时记，索引的重建只记 debug）
+//     源码锁（清扫的 setImmediate 先于压缩快照回填注册；info 只在真删了行时记，索引的重建只记 debug）
 //
 // 夹具说明：记忆一律经生产 insertMemory 落库（主表与索引同步写，「按词 MATCH」的断言才有牙——
 // 直接写主表不写索引，词不命中是假绿）；记忆的断言带中文词——索引里存的是 jieba 分词后的词，
@@ -43,7 +43,10 @@ import {
 } from '../../src/main/storage/sessions/repo';
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
-import { writeCompactSnapshot } from '../../src/main/storage/messages/event-compaction';
+import {
+  backfillAllCompactSnapshotsInBackground,
+  writeCompactSnapshot,
+} from '../../src/main/storage/messages/event-compaction';
 import { getMemory, insertMemory } from '../../src/main/storage/memories/repo';
 import { searchMemories } from '../../src/main/storage/memories/search';
 import { tokenizeForIndex } from '../../src/main/storage/memories/tokenize';
@@ -1085,6 +1088,44 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(indexDrift(db)).toBe(0);
   });
 
+  // 整分支评审观察 ①：启动时压缩快照后台回填先于孤儿清扫跑，给孤儿消息白写一份快照再清掉
+  // （验收实录：清扫报表里 message_compact_events 是 3、夹具种的是 2）。main/index.ts 把清扫的
+  // setImmediate 挂在回填之前（源码锁在最后一个用例）；回填自己的第一片也不能在调用点同步执行
+  // （async 函数体在第一个 await 之前是同步的），否则它仍抢在清扫之前。这里锁后者 + 两者的配合。
+  it('清扫先于压缩快照回填：孤儿消息在回填读库之前已被清掉，回填不给它白写快照', async () => {
+    const db = getDb();
+    const ws = 'ws-alive';
+    db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, '活空间', '/tmp/none', '@owner')`).run(ws);
+    const session = insertSession({ workspaceId: ws, title: '活会话' });
+    const alive = insertMessage({ sessionId: session.id, sender: 'user', eventType: 'message', body: '活' });
+    insertEventBatch([{ messageId: alive.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a' } }]);
+    // 会话已不存在的孤儿消息（无快照）——回填若先跑，会给它写一份快照、随即被清扫删掉
+    const orphan = insertMessage({ sessionId: 's-gone', sender: 'user', eventType: 'message', body: '孤', workspaceId: ws });
+    insertEventBatch([{ messageId: orphan.id, seq: 0, eventType: 'text_delta', payload: { delta: 'x' } }]);
+    const compactCount = (id: string): number => countWhere(db, 'message_compact_events', 'message_id', [id]);
+    expect([compactCount(alive.id), compactCount(orphan.id)]).toEqual([0, 0]);
+
+    // 照 main/index.ts 的注册顺序：先挂清扫（setImmediate），再启动回填
+    let report: ReturnType<typeof sweepOrphanRows> | undefined;
+    setImmediate(() => {
+      report = sweepOrphanRows();
+    });
+    backfillAllCompactSnapshotsInBackground();
+    // 回填的第一片不在调用点同步执行（读库与写入都在让出一次 immediate 之后）
+    const snapshotsRightAfterCall = [compactCount(alive.id), compactCount(orphan.id)];
+    // 先让两段 immediate 都跑完再断言——用例在这里红了，也不许把清扫留在 afterEach 关库之后开火
+    for (let i = 0; i < 6; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(snapshotsRightAfterCall).toEqual([0, 0]);
+
+    // 清扫先跑：孤儿消息在回填读库时已经不在，清扫报表里压缩事件是 0（回填先跑会是 1）
+    expect(report?.byTable.message_compact_events).toBe(0);
+    expect(countWhere(db, 'messages', 'id', [orphan.id])).toBe(0);
+    expect(compactCount(orphan.id)).toBe(0);
+    // 回填照常工作：活消息拿到快照
+    expect(compactCount(alive.id)).toBe(1);
+  });
+
   it('sweepOrphanRows：影子表对照只用于日志——两个方向的差值各记一次，重建后两个方向都对上', () => {
     const db = getDb();
     const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
@@ -1218,19 +1259,23 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(matchWord(db, fx.words.alive)).toHaveLength(1);
   });
 
-  it('启动接线（源码锁）：index.ts 在 bash 日志清扫之后、setImmediate + try/catch 里调用 sweepOrphanRows；info 只在真删了行时记', () => {
+  it('启动接线（源码锁）：index.ts 把 sweepOrphanRows 的 setImmediate 挂在压缩快照回填之前；setImmediate + try/catch；info 只在真删了行时记', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/index.ts'), 'utf8');
     // 锚点先锁住：锚点文本变了（indexOf 为 -1）后面的大小比较会恒真，锁就退化成「存在即可」
-    const bash = src.indexOf('startBashBgLogSweeper();');
-    expect(bash).toBeGreaterThan(-1);
+    const backfill = src.indexOf('backfillAllCompactSnapshotsInBackground();');
+    expect(backfill).toBeGreaterThan(-1);
     const call = src.indexOf('sweepOrphanRows();');
-    expect(call).toBeGreaterThan(bash);
+    expect(call).toBeGreaterThan(-1);
     expect(src.match(/sweepOrphanRows\(\)/g)).toHaveLength(1);
-
+    // 清扫先于回填注册（整分支评审观察 ①）：两者都排在 setImmediate 里，同一轮里先注册的先跑——
+    // 孤儿消息先清掉，压缩快照回填就不会给它们白写一份（回填自己的第一片另由 event-compaction
+    // 让出一次 immediate，行为锁见「清扫先于压缩快照回填」用例）
+    const open = src.lastIndexOf('setImmediate(() => {', call);
+    expect(open).toBeGreaterThan(-1);
+    expect(open).toBeLessThan(backfill);
+    expect(call).toBeLessThan(backfill);
     // 调用点包在 setImmediate(() => { try { … } catch (err) { logger.warn( … 里：
     // 从调用点往前找最近的 setImmediate，中间不许出现 }（不许先关掉 try 或回调再调用）
-    const open = src.lastIndexOf('setImmediate(() => {', call);
-    expect(open).toBeGreaterThan(bash);
     expect(src.slice(open + 'setImmediate(() => {'.length, call)).not.toContain('}');
     expect(src.slice(open, call)).toContain('try {');
     // 从调用点到 catch 里 warn 调用收尾的那个 `});` 之间 = try 体 + catch 的开头
@@ -1240,7 +1285,7 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(block).toContain('不阻塞启动');
 
     // 日志级别（设计 §5.5「全部 > 0 才记一条 info」）：info 只在真删了行时记，条件里不许带别的——
-    // 记忆索引的无条件重建（执行期裁定 R-1）每次启动都做、不是事件；没删到行只记 debug。
+    // 记忆索引的无条件重建（附录 C10）每次启动都做、不是事件；没删到行只记 debug。
     // 正则里的 \s* 容忍换行与缩进
     const body = block.slice(0, block.indexOf('} catch'));
     expect(body).toMatch(/if \(r\.deleted > 0\)\s*logger\.info\(\s*'boot 历史孤儿清扫完成',\s*r\s*\)/);
@@ -1248,6 +1293,7 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(body.match(/logger\.info\(/g)).toHaveLength(1);
     expect(body).toMatch(/else\s+logger\.debug\(\s*'boot 历史孤儿清扫完成（无孤儿行[^']*'/);
   });
+
   it('派生索引的重建入口按索引登记：DERIVED_INDEXES 里每张索引都有应用层重建函数（否则清扫时它永远重建不了）', () => {
     // 派生索引的重建必须知道应用层是怎么写索引的（memories_fts 存的是 jieba 分词后的空格串），
     // FTS5 自己的 'rebuild' 做不到（附录 C10）——所以重建入口按索引逐个登记在拆除模块里

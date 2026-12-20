@@ -36,6 +36,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { registerWorkspaceHandlers } from '../../src/main/workspace/ipc.handlers';
 import { getWorkspace } from '../../src/main/workspace/crud';
 import { wirePluginEventSources } from '../../src/main/plugin/event-sources';
+import { logger } from '../../src/main/logger';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-ws-switch-${Date.now()}-${process.pid}`);
 const onSwitched = vi.fn();
@@ -232,17 +233,101 @@ describe('workspace:delete 接线（三段编排的注入回调）', () => {
   // 用源码读取型锁（仓库先例：tests/agent/runner-lookup-lock.test.ts）：这两行掉了，处理器拿到的
   // deps 就是空的——hub 侧登记与浏览器视图 / stash 静默残留，而上面那条接线锁仍绿。
   // 正则容忍换行——只在「注入真的掉了 / 换了去处」时红，不因排版变化红。
-  it('装配：ipc/index.ts 注入 groups.unbind、main/index.ts 注入 browserBoot.deleteWorkspace（源码读取型锁）', () => {
+  it('装配：ipc/index.ts 注入 groups.unbind 与停流回调（两处注册同一个）、main/index.ts 注入 browserBoot.deleteWorkspace（源码读取型锁）', () => {
     const srcMain = path.resolve(__dirname, '../../src/main');
     const ipcIndex = fs.readFileSync(path.join(srcMain, 'ipc/index.ts'), 'utf8');
     const mainIndex = fs.readFileSync(path.join(srcMain, 'index.ts'), 'utf8');
     expect(ipcIndex).toMatch(
       /const hubGroups = createGroupClient\(\(method, payload, timeoutMs\) => hubRequest\(method, payload, timeoutMs\)\)/,
     );
-    // 解绑回调注入在 workspace:* 处理器的注册调用里（经 hubRequest 的组客户端，不另起一份请求面）
+    // 解绑回调注入在 workspace:* 处理器的注册调用里（经 hubRequest 的组客户端，不另起一份请求面）；
+    // 停流回调（RouterService.stopAll）也在这一处注入——删除工作空间逐会话停流（终审修复 D2）。
+    // 正则容忍换行——只在「注入真的掉了 / 换了去处」时红，不因排版变化红
     expect(ipcIndex).toMatch(
-      /registerWorkspaceHandlers\(\{\s*\.\.\.opts,\s*unbindHubGroup: \(groupId\) => hubGroups\.unbind\(groupId\),?\s*\}\)/,
+      /registerWorkspaceHandlers\(\{\s*\.\.\.opts,\s*unbindHubGroup: \(groupId\) => hubGroups\.unbind\(groupId\),\s*stopSessionStreams,?\s*\}\)/,
     );
+    // 两处注册拿到的是同一个回调：在注册调用上方装配成一个常量，经 getRouterService 解析单例
+    const defineAt = ipcIndex.indexOf('const stopSessionStreams = (sessionId: string): void => {');
+    expect(defineAt).toBeGreaterThan(-1);
+    const definition = ipcIndex.slice(defineAt, ipcIndex.indexOf('};', defineAt));
+    expect(definition).toContain('getRouterService()?.stopAll(sessionId)');
+    const workspaceCallAt = ipcIndex.indexOf('registerWorkspaceHandlers({');
+    const sessionCallAt = ipcIndex.indexOf('registerSessionIpcHandlers({');
+    expect(workspaceCallAt).toBeGreaterThan(defineAt);
+    expect(sessionCallAt).toBeGreaterThan(defineAt);
+    expect(ipcIndex.slice(sessionCallAt, ipcIndex.indexOf('});', sessionCallAt))).toContain('stopSessionStreams');
     expect(mainIndex).toMatch(/onWorkspaceDeleted: \(wsId\) => browserBoot\.deleteWorkspace\(wsId\)/);
+  });
+
+  // 整分支评审 M48（终审修复 D1）：行已不可逆地删掉之后的保留步骤若抛错，处理器此前会以「行已删」
+  // reject（renderer 报删除失败而空间其实没了），并且后两步被跳过。协作者全部真实、spy 只让指定
+  // 的那一步失败；每一轮都断言四步全走到、删除以成功收场、留一条点名那一步的 warn。
+  it('删行之后的保留步骤逐步兜底：任一步失败都不报成删除失败、其余步骤照走、各留一条 warn', async () => {
+    // 每个场景自己 spy 并让指定的那一步失败；之后对同一方法再 vi.spyOn 拿到的是同一个 mock（复用），
+    // 用它读调用记录
+    const scenarios: Array<{ name: string; breakStep: () => void; expectedWarn: RegExp }> = [
+      {
+        name: '文件索引释放抛错',
+        breakStep: () => {
+          vi.spyOn(getFileIndexManager(), 'disposeWorkspace').mockImplementation(() => {
+            throw new Error('索引释放失败');
+          });
+        },
+        expectedWarn: /释放文件索引失败/,
+      },
+      {
+        name: '插件服务停止被拒',
+        breakStep: () => {
+          vi.spyOn(pluginServiceManager, 'stopAllWorkspaceInstances').mockRejectedValue(new Error('插件服务拒绝停止'));
+        },
+        expectedWarn: /停止插件服务失败/,
+      },
+    ];
+    for (const { name, breakStep, expectedWarn } of scenarios) {
+      handlers.clear();
+      registerWorkspaceHandlers({});
+      const emitSpy = vi.fn();
+      wirePluginEventSources({} as never, emitSpy);
+      // 每轮重新装（上一轮末尾 restoreAllMocks 把它还原了）
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      breakStep();
+      const disposeSpy = vi.spyOn(getFileIndexManager(), 'disposeWorkspace');
+      const stopServicesSpy = vi.spyOn(pluginServiceManager, 'stopAllWorkspaceInstances');
+      // 先让 ws-1 成为活动空间：删除成功后活动 id 置空（发生在保留步骤之前，设计附录 C8 ④）
+      await handlers.get('workspace:switch')?.({} as never, 'ws-1');
+      const deleteHandler = handlers.get('workspace:delete');
+      expect(deleteHandler).toBeTypeOf('function');
+
+      await expect(Promise.resolve(deleteHandler?.({} as never, 'ws-1')), name).resolves.toBeUndefined();
+
+      expect(getWorkspace('ws-1'), name).toBeNull();
+      expect(getActiveWorkspaceId(), name).toBeNull();
+      // 三步都走到了（失败的那一步也被调用过、抛错被接住）；workspaceClosed 照发
+      expect(disposeSpy, name).toHaveBeenCalledWith('ws-1');
+      expect(stopServicesSpy, name).toHaveBeenCalledWith('ws-1');
+      expect(emitSpy, name).toHaveBeenCalledWith('workspaceClosed', { workspaceId: 'ws-1', reason: 'deleted' });
+      // warn 点名失败的那一步（异步拒绝的 warn 在微任务里落：让一拍再读）
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const warnings = warnSpy.mock.calls.map((c) => [String(c[0]), c[1]]);
+      expect(
+        warnings,
+        name,
+      ).toEqual(
+        expect.arrayContaining([
+          [expect.stringMatching(expectedWarn), expect.objectContaining({ workspaceId: 'ws-1', error: expect.stringMatching(/失败|拒绝/) })],
+        ]),
+      );
+
+      // 下一轮重新种 ws-1；断开 spy 接线，别让它漏到同文件的其它用例
+      getDb()
+        .prepare(
+          `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+           VALUES ('ws-1', 'WS', '', '/tmp/ws-dir-1', 0, '@owner:s', '📁')`,
+        )
+        .run();
+      vi.restoreAllMocks();
+      wirePluginEventSources({} as never, () => undefined);
+      await __resetFileIndexManagerForTest();
+    }
   });
 });

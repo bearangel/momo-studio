@@ -65,13 +65,21 @@ const hubGroups = createGroupClient((method, payload, timeoutMs) => hubRequest(m
 /**
  * 注册全部 IPC handlers（app ready 后调用一次）。
  * opts 透传 workspace:* 的跨子系统回调（v2.7 T10 workspace:switch → 浏览器子系统；
- * 工作空间删除的浏览器收口），hub 组解绑回调在这里装配后一并注入；解散会话的停流回调
- * （RouterService.stopAll）同理注入 session:* 的注册（im/ 不直连 router-bootstrap）。
+ * 工作空间删除的浏览器收口），hub 组解绑回调在这里装配后一并注入；停流回调（RouterService.stopAll）
+ * 在这里装配一份，注入两处——解散会话（session:*）与删除工作空间（workspace:*，逐会话停流），
+ * im/ 与 workspace/ 都不直连 router-bootstrap。
  */
 export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   logger.info('Registering IPC handlers');
   registerSystemHandlers();
-  registerWorkspaceHandlers({ ...opts, unbindHubGroup: (groupId) => hubGroups.unbind(groupId) });
+  // 解散会话 / 删除工作空间前停活跃流与在途链（设计 2026-12-19-workspace-delete-teardown §5.4 /
+  // 附录 C2、终审修复 D2）：停流回调在这里装配，注入两处——im/ 与 workspace/ 都不依赖
+  // agent/router-bootstrap。同样注册先于 RouterService lazy 启动，invoke 时刻经 getRouterService
+  // 解析单例（未启动 = 无在途流 / 链）
+  const stopSessionStreams = (sessionId: string): void => {
+    getRouterService()?.stopAll(sessionId);
+  };
+  registerWorkspaceHandlers({ ...opts, unbindHubGroup: (groupId) => hubGroups.unbind(groupId), stopSessionStreams });
   registerFileHandlers();
   initFileIo();
   registerFileIoHandlers();
@@ -94,14 +102,8 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
     cancelChain: (arg) => getRouterService()?.cancelChain(arg) ?? { status: 'not_found' },
     listInFlight: listInFlightViews,
   });
-  // 解散会话前停该会话的活跃流与在途链（设计 2026-12-19-workspace-delete-teardown §5.4 / 附录 C2）：
-  // 停流回调在这里装配注入——im/ 不依赖 agent/router-bootstrap。同样注册先于 RouterService
-  // lazy 启动，invoke 时刻经 getRouterService 解析单例（未启动 = 无在途流 / 链）
-  registerSessionIpcHandlers({
-    stopSessionStreams: (sessionId) => {
-      getRouterService()?.stopAll(sessionId);
-    },
-  });
+  // 解散会话用同一个停流回调（注入见上方 registerWorkspaceHandlers 处的注释）
+  registerSessionIpcHandlers({ stopSessionStreams });
   // 会话分组/置顶七通道（spec 2026-10-22 §7）
   registerSessionGroupIpcHandlers();
   registerMcpHandlers();

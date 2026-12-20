@@ -338,7 +338,9 @@ describe('deleteWorkspaceFully（三段编排）', () => {
     expect((err as WorkspaceStopFailedError).name).toBe('WorkspaceStopFailedError');
     expect((err as Error).message).toBe('无法停止智能体「甲」的运行，工作空间未删除');
 
-    // 状态与删除前一致：行都还在，成员仍是在跑
+    // 中止后工作空间的归属行都在（设计 §5.8 ①：不打墓碑、不进删行事务）。这里只有**一个**在跑的成员、
+    // 且停流替身不碰成员行，所以它看着「仍是在跑」——多成员顺序停止时，前面已经停住的成员保持停止态
+    // （设计附录 C8 ②），中止不是「恢复到删除前」；那一种形态见下面「多成员中止」用例
     expect(getWorkspace(WS)?.name).toBe('被删的空间');
     expect(count('SELECT COUNT(*) AS n FROM workspace_agent_members WHERE instance_id = ? AND last_running = 1', 'inst-run')).toBe(1);
     expect(count('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?', session.id)).toBe(1);
@@ -365,6 +367,88 @@ describe('deleteWorkspaceFully（三段编排）', () => {
     ]) {
       expect(spy).not.toHaveBeenCalled();
     }
+  });
+
+  // 设计附录 C8 ②（整分支评审 M42）：多成员顺序停止时，后面的成员停不住而中止——前面的已经停了，
+  // 保持停止态（不再被碰；用户可以重新启动它）。中止不是「恢复到删除前」，只是「不再往下删」。
+  it('多成员中止：前面的成员已停住就保持停止态——不再被碰、不打墓碑、不进后收尾；错误点名停不住的那一个', async () => {
+    seedMember('inst-first', WS, 'def-jia', { running: 1, override: 0 });
+    seedMember('inst-second', WS, 'def-yi', { running: 1, override: 0 });
+    const session = insertSession({ workspaceId: WS, title: '会话一' });
+    // 第二个成员停不住（替身不碰成员行——「已停住」在这里只体现为：第一个成员的停止确实发生过）
+    h.stopAgentRuntime.mockImplementation(async (target: { instanceId: string }) => {
+      mark(`stop:${target.instanceId}`);
+      if (target.instanceId === 'inst-second') throw new Error('子进程拒绝退出');
+    });
+
+    const promise = deleteWorkspaceFully(WS);
+    await expect(promise).rejects.toThrow(/无法停止智能体「乙」/);
+
+    // 顺序停止：第一个真停过一次、第二个试过即止；之后没有任何碰第一个成员的入口
+    expect(h.calls.map((c) => c.step)).toEqual(['stop:inst-first', 'stop:inst-second']);
+    expect(h.calls.every((c) => c.wsExists)).toBe(true);
+    // 工作空间的归属行都在；没打墓碑、没进后收尾
+    expect(getWorkspace(WS)?.name).toBe('被删的空间');
+    expect(count('SELECT COUNT(*) AS n FROM workspace_agent_members WHERE workspace_id = ?', WS)).toBe(2);
+    expect(count('SELECT COUNT(*) AS n FROM sessions WHERE id = ?', session.id)).toBe(1);
+    for (const spy of [h.markSessionsDeleted, h.flushEventBuffer, h.dropPendingEventsForMessages, h.deleteSecret, h.removeJournalRoot, h.killKeptProcessesForWorkspace]) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+  });
+
+  // 终审修复 D2（整分支评审）：删除工作空间此前不停活跃流（解散会话路径会停）——删行之后在跑的流与
+  // 周期看门狗会往已删会话里写孤儿汇总行。停流回调经装配注入（ipc/index.ts 给两条路径同一个回调）。
+  it('逐会话停流（stopSessionStreams，经装配注入）：每个会话各一次、排在它的挂起清理与打墓碑之前；回调抛错只 warn、不阻塞', async () => {
+    const s1 = insertSession({ workspaceId: WS, title: '会话一' });
+    const s2 = insertSession({ workspaceId: WS, title: '会话二' });
+    const stopSessionStreams = vi.fn((sessionId: string) => {
+      mark(`stopStreams:${sessionId}`);
+    });
+
+    await expect(deleteWorkspaceFully(WS, { stopSessionStreams })).resolves.toBeUndefined();
+
+    // 每个会话各一次、拿的是会话 id；都发生在删之前
+    expect(stopSessionStreams.mock.calls.map((c) => c[0]).sort()).toEqual([s1.id, s2.id].sort());
+    expect(stopSessionStreams).toHaveBeenCalledTimes(2);
+    const stopSteps = h.calls.filter((c) => c.step.startsWith('stopStreams:'));
+    expect(stopSteps).toHaveLength(2);
+    expect(stopSteps.every((c) => c.wsExists)).toBe(true);
+    // 每个会话：停流排在它的挂起清理之前，也排在打墓碑之前（墓碑一次打完两个会话）
+    const tombstoneAt = h.markSessionsDeleted.mock.invocationCallOrder[0]!;
+    for (const id of [s1.id, s2.id]) {
+      const stopAt = stopSessionStreams.mock.invocationCallOrder[stopSessionStreams.mock.calls.findIndex((c) => c[0] === id)]!;
+      const pendingAt = clearPendingCycleSpy.mock.invocationCallOrder[clearPendingCycleSpy.mock.calls.findIndex((c) => c[0] === id)]!;
+      expect(stopAt, `会话 ${id}：停流应早于挂起清理`).toBeLessThan(pendingAt);
+      expect(stopAt, `会话 ${id}：停流应早于打墓碑`).toBeLessThan(tombstoneAt);
+    }
+    expect(h.markSessionsDeleted).toHaveBeenCalledTimes(1);
+    // 墓碑一次打完两个会话（顺序随库里的读取顺序，不锁）
+    const tombstoned = h.markSessionsDeleted.mock.calls[0]?.[0] as readonly string[];
+    expect([...tombstoned].sort()).toEqual([s1.id, s2.id].sort());
+    expect(getWorkspace(WS)).toBeNull();
+
+    // 回调抛错：只 warn、不阻塞——另一个会话照停，墓碑照打，删除照常完成
+    seedWorkspace('ws-stop2', '停不住的空间');
+    const s3 = insertSession({ workspaceId: 'ws-stop2', title: '会话三' });
+    const s4 = insertSession({ workspaceId: 'ws-stop2', title: '会话四' });
+    const throwing = vi.fn((sessionId: string) => {
+      if (sessionId === s3.id) throw new Error('RouterService 停不住');
+    });
+
+    await expect(deleteWorkspaceFully('ws-stop2', { stopSessionStreams: throwing })).resolves.toBeUndefined();
+
+    expect(throwing.mock.calls.map((c) => c[0]).sort()).toEqual([s3.id, s4.id].sort());
+    expect(getWorkspace('ws-stop2')).toBeNull();
+    const warnings = h.logger.warn.mock.calls.map((c) => [String(c[0]), c[1]]);
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        [expect.stringMatching(/停止会话 .* 的活跃流失败/), expect.objectContaining({ workspaceId: 'ws-stop2', error: 'RouterService 停不住' })],
+      ]),
+    );
+    // 没有会话的工作空间：不调停流回调
+    seedWorkspace('ws-stop3', '没有会话的空间');
+    await expect(deleteWorkspaceFully('ws-stop3', { stopSessionStreams: throwing })).resolves.toBeUndefined();
+    expect(throwing).toHaveBeenCalledTimes(2);
   });
 
   it('删除失败 → 工作空间原样、不丢弃缓冲事件、不进后收尾，错误带中文前缀', async () => {
