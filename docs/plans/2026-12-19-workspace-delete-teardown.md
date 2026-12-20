@@ -598,7 +598,7 @@ git commit -m "fix(renderer): 删除工作空间与解散会话的确认文案�
 
 ### Task 13: 隔离真机验收
 
-- [ ] 按 `momo-acceptance` 在隔离实例 + mock 模型上执行设计 §7 的八项；报告落 `.omo/qa-reports/2026-12-19-workspace-delete-teardown/report.md`；矩阵 W5 回填；未验项（Windows 保留服务、hub）显式记「待负责人」。
+- [ ] 按 `momo-acceptance` 在隔离实例 + mock 模型上执行设计 §7 的九项；报告落 `.omo/qa-reports/2026-12-19-workspace-delete-teardown/report.md`；矩阵 W5 回填；未验项（Windows 保留服务、hub）显式记「待负责人」。
 
 ---
 
