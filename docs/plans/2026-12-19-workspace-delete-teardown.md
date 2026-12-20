@@ -605,7 +605,7 @@ git commit -m "fix(renderer): 删除工作空间与解散会话的确认文案�
 ## 自查记录（writing-plans Self-Review）
 
 - **Spec coverage**：G1 → Task 2；G2 → Task 2 / 3；G3 → Task 4 / 8；G4 → Task 5 / 6 / 7 / 8 / 11；G5 → Task 9；G6 → Task 10；G7 → Task 11；G8 → Task 3。设计 §5.3 十二步 → Task 2；§5.5 清扫表 → Task 10；§5.6 审计规则 → Task 3；§5.8 失败语义 → Task 8 三条失败用例。
-- **与设计的两处细化**（不改行为，记入设计附录 C）：① 只有 `start` chunk 带会话 id，中继同时维护「流 id → 会话 id」归属映射；② `session:delete` 的停流回调经 `registerSessionIpcHandlers(opts)` 注入（`im/` 不直接依赖 `agent/router-bootstrap`，避免成环）。
+- **与设计的两处细化**（不改行为，记入设计附录 C）：① 只有 `start` chunk 带会话 id（订正：自带会话 id 的是 `start` 与 `todo_update`，入口判定只认 `start`——设计附录 C10、提交 `0f5191d1`），中继同时维护「流 id → 会话 id」归属映射；② `session:delete` 的停流回调经 `registerSessionIpcHandlers(opts)` 注入（`im/` 不直接依赖 `agent/router-bootstrap`，避免成环）。
 
 ## 执行期核对
 
