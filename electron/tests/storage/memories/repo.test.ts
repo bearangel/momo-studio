@@ -390,8 +390,10 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
   });
 
   // 漂移形态一：主表行从未进索引（FTS5 'delete' 命令对索引里没有的行会抛 SQLITE_CORRUPT_VTAB——
-  // 只读评审实验 2026-12-20 实测；仓库先核对再发命令）。漂移不许挡住用户删 / 改记忆。
-  it('主表行从未进索引（绕过仓库写入的漂移行）：删除 / 更新照常不抛错，更新后按词可检索', () => {
+  // 只读评审实验 2026-12-20 实测；仓库先核对再发命令）。漂移不许挡住用户删 / 改记忆，也不该留一条
+  // 「索引不一致」的假警报——核对过了就没有命令、没有 warn（变异证明：去掉核对时这条红）。
+  it('主表行从未进索引（绕过仓库写入的漂移行）：删除 / 更新照常不抛错、不留 warn，更新后按词可检索', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const rawDelete = insertRawMemory('raw-delete', BLUE_GREEN);
     expect(isIndexed(rawDelete)).toBe(false);
     expect(() => deleteMemory('raw-delete')).not.toThrow();
@@ -403,6 +405,7 @@ describe('记忆索引的删除与重建（中文词，附录 C10）', () => {
     expect(matchWord('灰度')).toEqual([rawUpdate]);
     expect(isIndexed(rawUpdate)).toBe(true);
     expect(getDb().inTransaction).toBe(false);
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   // 漂移形态二：索引里的值与主表对不上（按原文重建过的旧索引）。'delete' 命令要求给出的值与索引里
