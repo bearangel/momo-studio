@@ -104,6 +104,8 @@ const WORKSPACE_ID_PATTERN = /^[a-zA-Z0-9-]+$/;
  *     <userData> 本身；
  *   - 目录不存在返回 false（也不建 journal 目录）；
  *   - 删除失败返回 false 并 warn（带工作空间 id 与错误）。
+ * 三种 false 不作区分（调用方只把它当日志字段）；false 也不代表没动过——删除失败时
+ * `rmSync` 递归到一半的产物已经不在了，它不回滚。
  */
 export function removeJournalRoot(workspaceId: string): boolean {
   if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return false;

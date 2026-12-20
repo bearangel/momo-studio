@@ -19,9 +19,11 @@
 //     （agent/definition-availability——这里要么直接调它，要么读它附在成员行上的
 //     unavailableReason，不另写一份）。
 //
-// v25 过渡态：workspaces.team_session_id 已退役，deleteSessionOp 的团队会话保护
-// 待后续 task 按新会话模型（spec §4.4）重接。
-// 留待后续 task：群消息写入（messages.session_id 落库）、@ 解析、Runtime 链接。
+// 解散会话：deleteSessionOp 只做数据收尾（挂起清理 → 墓碑 → 排空 → 单事务真删，设计 2026-12-19
+// §5.4）。此前「workspaces.team_session_id 的团队会话保护」已随 v25 退役——团队只是会话上的成员快照，
+// 没有单独的删除保护；现行守卫是任务仓库的 assertSessionDeletable（活动任务关联的会话不许解散），
+// 与停流（RouterService.stopAll）一起都在 `session:delete` 处理器里、调用本函数之前。
+// 消息写入（messages.session_id 落库）与 @ 解析在 session-service.ts；Runtime 链接不在本层。
 
 import { getDb } from '../storage/db';
 import {

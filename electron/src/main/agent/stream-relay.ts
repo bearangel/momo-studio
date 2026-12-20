@@ -185,8 +185,8 @@ const streamMessageIdCache = new Map<string, string>();
 
 /**
  * streamSessionId → sessionId 归属映射（会话墓碑用，设计 2026-12-19-workspace-delete-
- * teardown 附录 C1）。StreamChunk 里只有 start 带会话 id，thinking / text / end 等只带
- * 流 id——入口要判断「这条流属于哪个会话」只能靠它。
+ * teardown 附录 C1）。StreamChunk 里自带会话 id 的只有 start 与 todo_update 两个，入口判定
+ * 只认 start 的——thinking / text / end 等只带流 id，入口要判断「这条流属于哪个会话」只能靠它。
  *
  * 不变量：凡缓存里有消息 id 的流必有归属——凡写 streamMessageIdCache 的地方一并写它
  * （start 的续流与新行两个分支、resolveMessageId 的数据库回落回填），清除同处
@@ -390,8 +390,9 @@ export function writeStreamStartFailure(input: {
  * 不应阻塞子进程 chunk 处理链。其余 DB 错误（磁盘满 / 锁定 / 损坏）
  * 以 error 级别记录（C5：不得静默吞掉生产故障），同样不中断中继。
  *
- * 入口的会话墓碑（文件末尾一节）：已删会话的 chunk 一律丢弃——start 自带会话 id，
- * 其余 chunk 查归属映射；归属未知（缓存里没有这条流）不拦，走既有的数据库回落。
+ * 入口的会话墓碑（文件末尾一节）：已删会话的 chunk 一律丢弃——start 自带会话 id（入口只认它的；
+ * todo_update 虽也带，入口同样查归属映射），其余 chunk 查归属映射；归属未知（缓存里没有这条流）
+ * 不拦，走既有的数据库回落。
  */
 export function routeChunkToBuffer(chunk: StreamChunk): void {
   const ownerSessionId =

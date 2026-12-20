@@ -214,8 +214,10 @@ describe('listExistingMessageIds（自愈与整理入口核对消息行用）', 
   });
 
   it('33000 个 id 超过 SQLite 变量上限（32766）：分批之后才查得动', () => {
-    // 不分批（一条 IN 带全部参数）在真实库上抛 too many SQL variables（SQLITE_ERROR）——
-    // 一个大工作空间的全部消息 id 走整理入口时就是这个量级。造数用复用的预处理语句
+    // 不分批（一条 IN 带全部参数）在真实库上抛 too many SQL variables（SQLITE_ERROR）。这个量级来自
+    // listExistingMessageIds 的唯一消费方——缓冲区外键自愈核对 pending 的消息 id：外键失败反复重试期间
+    // pending 越积越多，极端情况下越过了变量上限（整理入口 dropPendingEventsForMessages 拿到的大工作
+    // 空间全部消息 id 只做内存过滤、不拼 IN，不走这条路）。造数用复用的预处理语句
     const ids = Array.from({ length: 33_000 }, (_, i) => `m-bulk-${i}`);
     const insert = getDb().prepare(
       `INSERT INTO messages (id, session_id, sender, event_type, created_at, updated_at)

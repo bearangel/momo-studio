@@ -779,7 +779,10 @@ export function killRoundProcess(
 
 /** killKeptProcessesForWorkspace 结果 */
 export interface KillKeptForWorkspaceResult {
-  /** 确认结束的进程组数（Windows 按根计；已无存活成员 / 已退出的不计——零击杀不谎报） */
+  /**
+   * 结束信号已发出、且没有报错的进程组数（Windows 按根计；已无存活成员 / 已退出的不计——零击杀不谎报）。
+   * POSIX 上只确认 SIGKILL 已发出，不确认进程组真的退出了（SIGKILL 不可捕获，通常随即退出）
+   */
   killed: number;
   /** 结束不掉的说明，逐条（空数组 = 全部结束，或本就没有保留服务）——交调用方 warn 留痕 */
   errors: string[];

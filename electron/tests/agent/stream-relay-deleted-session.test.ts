@@ -338,8 +338,9 @@ describe('routeChunkToBuffer 会话墓碑：已删会话的流 chunk 在入口�
 
   it('丢弃只留一条 debug 日志：按流 id 首次命中去重（迟到 chunk 逐个记会刷屏）', () => {
     const deleted = 'sess-deleted-log';
-    // 墓碑之前 start 已被处理过的流才知道归属——它迟到的非 start chunk 才会在入口被
-    // 丢弃（墓碑之后才 start 的流，后续 chunk 归属未知、走数据库回落，到不了这里）
+    // 墓碑之前 start 已被处理过的流才知道归属——它迟到的非 start chunk 才会在入口被丢弃并记日志。
+    // 墓碑之后才到达的 start 同样在入口被丢弃，并顺手登记归属（见 routeChunkToBuffer 入口）——它的
+    // 后续 chunk 也拦在入口；真正到不了这里的是归属未知的流（start 从没被中继处理过，如重启后的旧流 id）
     startStream(deleted, 'ss-log-1');
     startStream(deleted, 'ss-log-2');
     markSessionsDeleted([deleted]);
