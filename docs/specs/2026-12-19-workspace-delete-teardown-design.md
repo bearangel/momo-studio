@@ -2,7 +2,7 @@
 
 - 日期：2026-12-19
 - 分支（拟）：`fix/workspace-delete-teardown`
-- 状态：**负责人已确认**（2026-12-19；已完成一轮实现者视角审稿，修订见附录 B）
+- 状态：**负责人已确认**（2026-12-19；已完成一轮实现者视角审稿，修订见附录 B）。整分支评审（2026-12-20）后的修复波见附录 C10（记忆索引的删除与重建——R-1 的机制作废；D1–D3 三处代码修复）
 - 消费面矩阵：`.omo/feature-matrices/2026-12-19-workspace-delete-teardown.md`（gitignored）
 
 ## 0. 一句话
@@ -86,7 +86,7 @@
 
 | 归属 | 表 | 现状 | 处理时的硬约束 |
 |---|---|---|---|
-| 工作空间 | `memories`（工作空间级 + 会话级） + `memories_fts` | FK 无级联 | **先删索引行、后删主表行**：主表行已不在时索引里的词删不掉（实测：`DELETE` 不报错但 `MATCH` 仍命中，`integrity-check` 也报通过），只有 `rebuild` 能清。主表只经 `storage/memories/repo.ts` 写 |
+| 工作空间 | `memories`（工作空间级 + 会话级） + `memories_fts` | FK 无级联 | **先删索引行、后删主表行**：主表行已不在时索引里的词删不掉（实测：裸 `DELETE` 不报错但 `MATCH` 仍命中，`integrity-check` 也报通过），只有按主表重建能清。主表只经 `storage/memories/repo.ts` 写。**附录 C10（2026-12-20 终审修复）**：索引行只经记忆仓库的 FTS5 `'delete'` 命令带分词值删除——对索引表发普通 `DELETE` 同样按原文重新分词、删不掉中文词项；重建是应用层的 `rebuildMemoryIndex`，不是 FTS5 的 `'rebuild'` |
 | 工作空间 | `session_groups` | FK 无级联 | 是 `sessions.group_id` 的父表（无级联）——**必须晚于会话** |
 | 会话 / 工作空间 | `messages` | 无外键 | `message_events` 随它级联 |
 | 消息 | `message_compact_events` | 无外键 | **必须早于消息** |
@@ -161,7 +161,7 @@
 **① 先停：**
 
 1. 每个在跑的成员（`isAgentRunning`）：`stopAgentRuntime({ kind: 'member' }, { by: 'user', cause: '删除工作空间' })`——在途链落定回执、名下在跑任务暂停、销毁全部作用域。**任一成员停不住 → 中止删除**（不进②），抛「无法停止智能体「X」的运行，工作空间未删除」——没停住的智能体会继续在被删的空间里跑工具，比删不掉更糟。
-2. 每个会话：`clearPendingCycleInject`、`clearPendingHumanAnswers`（解散会话同款）。
+2. 每个会话：先停该会话的活跃流与在途链（终审修复 D2，附录 C10——可选依赖 `stopSessionStreams`：`ipc/index.ts` 注入的 `RouterService.stopAll`，与解散会话同一个回调；不停的话，删行之后在跑的流与周期看门狗会往已删会话里写孤儿行；每个会话各自 `try/catch`，失败 warn、继续），再 `clearPendingCycleInject`、`clearPendingHumanAnswers`（解散会话同款）。
 3. `stopAllMcpForWorkspace(id)`。失败 warn、继续（MCP 进程不是数据库写入方）。
 4. 浏览器：`onWorkspaceDeleted(id)`——是该活跃空间则放行等待中的 agent 工具调用并销毁视图；丢弃它的 stash；尽力清它的分区数据。失败 warn、继续。
 5. 打墓碑：`markSessionsDeleted(该空间全部会话 id)`——此后迟到的流事件在入口被丢弃。
@@ -176,7 +176,7 @@
 1. 钥匙串：对读到的有密钥覆盖的成员逐个 `deleteSecret('agent.<instanceId>.api_key_override')`，失败 warn（孤儿密钥无引用风险）。
 2. hub 解绑：对每个 group_id 发 `groups.unbind`，fire-and-forget；失败只 warn（本地行已删，hub 侧残留可由用户在组面板再解一次）。
 3. 变更日志快照目录：`removeJournalRoot(id)`。
-4. 现有收尾原样保留：文件索引释放、插件配置文件、插件服务实例、`workspaceClosed` 事件。
+4. 现有收尾原样保留：文件索引释放、插件配置文件、插件服务实例、`workspaceClosed` 事件（终审修复 D1：处理器里这四步逐步兜底——行已不可逆地删掉，任何一步失败只 warn、不报成删除失败、不跳过其余步骤）。
 5. `currentActiveWorkspaceId` 等于被删 id 时置空。
 6. 保留的后台服务：结束该空间 `process_keep` 保留的全部进程（U5）——放在事务之后，删除失败时不动它们；结束不掉的 warn 留痕。
 
@@ -203,6 +203,8 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 
 `purgeSessionRows(sessionIds)` 是其中的会话族，**必须先于删会话行**执行（删会话行会让级联先带走记忆主表行，索引就清不掉了）：会话级记忆索引行 → 记忆主表行 → 压缩事件 → 消息 → 文件读记录。
 
+实施期修订（附录 C10，2026-12-20）：第 1 步不是对索引表的普通 `DELETE`——external content 表上它按主表**原文**重新分词，删不掉 jieba 写进索引的中文词项。实现是记忆仓库的 `deleteMemoriesByWorkspace`：按谓词读出各行的正文与标签，逐行发 FTS5 `'delete'` 命令并显式给出分词值，再删主表行。顺序理由随之改准：命令要的分词值从主表行读出来，所以第 1–2 步仍必须早于第 8 步（级联会带走主表行）。
+
 ### 5.4 解散会话
 
 `session:delete`：`assertSessionDeletable`（不变）→ `getRouterService()?.stopAll(sessionId)` 停该会话的活跃流与在途链 → `markSessionsDeleted([sessionId])` → `flushEventBuffer()` → 一个事务：两个挂起清理 + `purgeSessionRows([id])` + 删会话行 + 清会话授权 → 提交后 `dropPendingEventsForMessages(该会话消息 id)` → `sessionEnded` 事件（不变）。
@@ -220,13 +222,13 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 | `journal_entries` / `tool_calls` / `task_groups` / `git_policies` / `hub_group_bindings` / `task_scan_baseline` / `task_scan_baseline_path` | 工作空间不存在 |
 | `task_scan_baseline` / `task_scan_baseline_path` | 任务不存在（空间仍在） |
 
-记忆索引单独处理，因为缺主表行的索引项用行查询看不见：拿索引影子表 `memories_fts_docsize` 的 rowid 集合对照 `memories` 的 rowid 集合，任一方向有差 → `INSERT INTO memories_fts (memories_fts) VALUES ('rebuild')`（按主表重建整份索引，表小、毫秒级）。影子表是 FTS5 的实现细节：查不到这张表就跳过并 warn。
+记忆索引单独处理，因为缺主表行的索引项用行查询看不见：拿索引影子表 `memories_fts_docsize` 的 rowid 集合对照 `memories` 的 rowid 集合，任一方向有差 → `INSERT INTO memories_fts (memories_fts) VALUES ('rebuild')`（按主表重建整份索引，表小、毫秒级）。影子表是 FTS5 的实现细节：查不到这张表就跳过并 warn。**本段已被附录 C10 取代**：重建不再看对照有没有差——每次启动无条件做；机制是应用层的 `rebuildMemoryIndex`，不是 FTS5 的 `'rebuild'` 命令（后者按原文重新分词，中文检索会全部落空）。影子表对照只用于日志。
 
 归属标注列（`journal_entries` / `tool_calls` 的 `task_id` / `session_id` 等）不进清扫——工作空间还在，账就还在。
 
 负责人库首扫预期：355 条消息、约 16 万条事件、637 条文件读记录、209 条工具调用、24 条变更日志、1 个任务分组；记忆索引无漂移（可靠口径实测：索引项 186 = 主表 186）。
 
-实施期修订（Task 10，2026-12-20）——以实现为准的三处细化：① 表与谓词由 `OWNED_ROWS` 推导（附录 C4），所以清单里的 13 张表全部参与清扫（含本表没列的 `memories` / `session_groups`——它们带无级联外键，只有外键没开时写下的历史行才可能是孤儿），`messages` 的谓词是「会话不存在，**或** `workspace_id` 非空且工作空间不存在」（后一种组合在外键开着时不可达，写进去是因为清单就是这么登记的两把所属键）；② 执行顺序与上表相反——先删孤儿消息、再清「消息不存在」的压缩事件，否则刚删掉的孤儿消息的压缩事件要等下一次启动才清；③ 记忆索引的重建自己带一层 `SAVEPOINT` + `try/catch`：失败只 warn、`ftsRebuilt = false`、不抛，其余表的清扫照常。
+实施期修订（Task 10，2026-12-20；④ 为终审修复补记）——以实现为准的四处细化：① 表与谓词由 `OWNED_ROWS` 推导（附录 C4），所以清单里的 13 张表全部参与清扫（含本表没列的 `memories` / `session_groups`——它们带无级联外键，只有外键没开时写下的历史行才可能是孤儿），`messages` 的谓词是「会话不存在，**或** `workspace_id` 非空且工作空间不存在」（后一种组合在外键开着时不可达，写进去是因为清单就是这么登记的两把所属键）；② 执行顺序与上表相反——先删孤儿消息、再清「消息不存在」的压缩事件，否则刚删掉的孤儿消息的压缩事件要等下一次启动才清；③ 记忆索引的重建自己带一层 `SAVEPOINT` + `try/catch`：失败只 warn、`ftsRebuilt = false`、不抛，其余表的清扫照常（重建的机制见附录 C10；「无条件重建」的意图不变）。④（终审修复 D3）清扫的 `setImmediate` 注册在压缩快照后台回填**之前**，回填自己的第一片也让出一次 immediate——同一轮里先注册的先跑，孤儿消息先被清掉，回填不再给它们白写快照（验收实录：清扫报表里压缩事件比夹具多一条）。
 
 ### 5.6 归属审计锁
 
@@ -266,7 +268,7 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 | 段 | 失败时 |
 |---|---|
 | ① 运行时停不住 | **中止**：不删，抛人话错误；不打墓碑、不进后收尾，库里一行未动。此前已经停住的成员保持停止态（实施期修订 C8：多成员顺序停止时，后面的成员停不住而中止，前面的已经停了——用户可以重新启动它，比让一个停不住的智能体继续在被删的空间里跑更安全） |
-| ① 其余步骤（MCP / 浏览器 / 挂起清理 / 排空） | warn 留痕，继续 |
+| ① 其余步骤（停流 / MCP / 浏览器 / 挂起清理 / 排空） | warn 留痕，继续 |
 | ② 再删 | 整体回滚，工作空间原样保留，抛中文错误；不丢弃缓冲事件，不进入 ③ |
 | ③ 后收尾 | 各自 warn，不回滚、不阻塞 |
 
@@ -282,11 +284,15 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 | 审计锁 | `tests/storage/workspace-teardown-audit.test.ts` | §5.6；正反两个方向各一条 |
 | 缓冲不堵（迟到事件） | `tests/agent/stream-relay*.test.ts` | 打墓碑之后到达的 `end` / `text` chunk 被丢弃，不插消息行、不进缓冲；随后别的会话的事件照常落盘 |
 | 缓冲自愈 | `tests/storage/messages/event-buffer.test.ts` | pending 里混入已删消息的事件 → 落盘时被剪掉，其余落盘；非外键失败仍保留 pending |
-| 三段编排 | `tests/workspace/delete-workspace.test.ts` | 停的各入口都被调到且顺序在删之前；运行时停不住 → 不删、不进收尾、不打墓碑；MCP / 浏览器失败不阻塞；删除失败时不进收尾、不删钥匙串、不丢缓冲事件、不动保留的服务；钥匙串只删有覆盖的成员；快照目录被删；保留的服务在事务提交之后才被结束 |
+| 三段编排 | `tests/workspace/delete-workspace.test.ts` | 停的各入口都被调到且顺序在删之前；逐会话停流每会话一次、排在挂起清理与打墓碑之前、回调抛错不阻塞（终审修复 D2）；运行时停不住 → 不删、不进收尾、不打墓碑；MCP / 浏览器失败不阻塞；删除失败时不进收尾、不删钥匙串、不丢缓冲事件、不动保留的服务；钥匙串只删有覆盖的成员；快照目录被删；保留的服务在事务提交之后才被结束 |
+| 记忆索引的删除与重建 | `tests/storage/memories/repo.test.ts`、`tests/storage/memories/fts-write-discipline.test.ts` | 单条删 / 改、成批删之后中文旧词不再命中（含行号被新记忆复用的形态）；两种漂移形态（没进索引 / 值对不上）不阻塞删除；整份重建后中文仍按词命中、孤儿索引项清掉、rowid 与建表语句不变；源码读取型锁：扫描面内禁 FTS5 `'rebuild'` 与裸 `DELETE FROM memories_fts`（附录 C10） |
+| 处理器保留步骤 | `tests/workspace/switch-notify.test.ts` | 删行提交之后的文件索引释放 / 插件服务停止 / `workspaceClosed` 任一步失败都不报成删除失败、其余步骤照走、各留一条 warn（终审修复 D1） |
 | 保留服务 | `tests/sandbox/process-registry.test.ts` | 起两个空间各一个保留进程 → 只结束被删空间的那个，另一个还活着；没有保留服务时 no-op |
 | 解散会话 | `tests/im/session-ops*.test.ts` | 先停流、先打墓碑再删；消息 / 事件 / 文件读记录 / 压缩事件清空；会话级记忆的索引按词不再命中；守卫不变 |
-| 清扫 | `tests/storage/workspace-teardown.test.ts` | 每类孤儿各种一行 → 清零；再跑一遍全为 0；合法行一行不动；索引漂移 → rebuild 后按词不再命中 |
+| 清扫 | `tests/storage/workspace-teardown.test.ts` | 每类孤儿各种一行 → 清零；再跑一遍全为 0；合法行一行不动；索引漂移 → 按应用层分词重建后旧词不再命中；**中文记忆检索在清扫后仍按词命中**（附录 C10）；清扫先于压缩快照回填（报表里压缩事件为 0）；重建入口按索引登记 |
 | 渲染层 | `WorkspaceTabs.test.tsx`、`workspace.store.test.ts`、`RoomList.test.tsx` | 新文案（两个确认框）；`remove` 成功后三把偏好键被清、失败时不清（第三把见附录 C9） |
+
+记忆相关的锁（满载夹具 / 事务原子性 / 解散会话 / 清扫 / 记忆仓库）自附录 C10 起一律带**中文词**按词断言——索引里存的是 jieba 分词后的词，按原文重分词的缺陷只有中文词看得见（ASCII 词上 unicode61 与 jieba 的切分一致）。
 
 ## 7. 验收（隔离实例 + mock 模型，`momo-acceptance`）
 
@@ -299,6 +305,7 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 7. hub 绑定的工作空间删除后组面板状态（需 hub，可能 n/a）。
 8. agent 用 `process_keep` 保留了一个服务（隔离实例 + mock 模型）的工作空间：删除后端口释放、进程不在（macOS 实测）；Windows 路径待负责人真机复验。
 9. （实施期补记，Task 12）删除时该空间有一个**真实的 stdio MCP 子进程**在连接池里（在设置里注册一个本地 stdio MCP、在会话里触发一次工具调用让它启动）：删除后子进程不在（`ps` 按 pid 核对）、随后别的空间照常起 MCP。自动化测试里 `stopAllMcpForWorkspace` 只有替身，这一条只有真机能证。
+10. （终审修复，附录 C10；定点回归验收，待执行）重启后中文记忆检索仍按词命中；删除工作空间后它的中文旧词不再命中。
 
 门禁：`typecheck` / `lint` / 两个 workspace 全量测试；真机验收后回填消费面矩阵 W5。
 
@@ -320,6 +327,7 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 - **保留服务的身份不核对**（继承自 `process_kill` 的暴露面）：POSIX 按 pgid 杀保留组、不核对 pgid 是否已被复用——保留服务自行退出后 pgid 被新进程复用时，结束操作可能误杀；Windows 路径在拍快照之后才落到该工作空间的保留项不参与本次结束、留在保留表里等该流回收。与既有的 `process_kill` 同一契约，本次不改。
 - **库文件不缩小**：清掉的 16 万条事件只是让空间可复用。
 - **启动清扫是同步 SQL**（实施期补记，Task 10）：`setImmediate` 只是把清扫推迟到启动之后，跑起来时仍占主进程；谓词从清单推导，`messages.workspace_id` 上没有索引（不加迁移），所以 `messages` 是全表扫描——实现者实测 2 万行约 22ms、6 万行大消息约 2 秒；负责人库量级（约 1 千条消息）是毫秒级。巨型库每次启动多付这一下；要快就加 `messages(workspace_id)` 索引或分片，另行立项。验收 5 在隔离实例上量一次实际耗时。
+- **记忆索引的两条降级路径**（实施期补记，整分支评审修复 C10）：① 启动清扫的索引重建依赖 jieba 分词——重建失败（jieba 不可用、某行 tags 不是合法 JSON 等）只 warn、`ftsRebuilt = false`，清扫事务回滚到重建之前、已删的孤儿行照常提交；此时的索引残留或中文检索落空要等下一次启动成功重建才恢复，期间不阻塞启动、也没有界面提示（只有一条 warn 日志）。② FTS5 `'delete'` 命令遇到「索引里的值与主表对不上」的漂移（按原文重建过的旧索引）只 warn、不阻塞删除——拿不掉的旧词项留在索引里，由下一次启动的无条件重建清掉；「索引里没有这一行」的漂移静默跳过、不留 warn。
 
 ## 9. 留给实现 / 计划核实
 
@@ -342,7 +350,7 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 - **R1 迟到事件的常驻防护**（审稿①）。原稿只靠「删前排空、删后丢弃」——`stopAll` 不等流的 `end`，迟到的 `end` 仍会带着已删消息的事件进缓冲并把全应用的落盘堵死。改为两层常驻防护：流中继入口的会话墓碑（丢弃）+ 缓冲区落盘遇外键失败时剪掉已删消息的事件（自愈）。一次性的排空与丢弃降为整理步骤，且**只在事务提交成功之后**丢弃（原稿在②失败时也丢弃，会丢活事件）。
 - **R2 停不住就不删**（审稿①）。运行时停止失败由「warn 后照删」改为中止删除。
 - **R3 清单按表登记、按列认领**（审稿②）。原稿的清单按列登记、谓词却按表给，对不上；`memories_fts` 没有归属键列也登记不进去。改为 §5.6 的三选一认领 + 派生索引单列。`journal_entries` / `tool_calls` 上的 `task_id` / `session_id` 裁定为归属标注：单删任务、解散会话之后这两份账保留。张数更正为 **13 张表 + 1 个索引**（原稿写 14）。
-- **R4 记忆索引的顺序与清扫**（审稿③）。实测主表行已不在时索引里的词删不掉、`integrity-check` 也查不出；§5.4 原顺序会让级联先带走记忆主表行——已改为 `purgeSessionRows` 先于删会话行；清扫的索引部分改为「影子表对照 → 有漂移才 `rebuild`」；测试一律按词断言。原稿报给负责人的「FTS 孤儿 0」出自一个看不见这类孤儿的查询，已用可靠口径复测，结论不变。
+- **R4 记忆索引的顺序与清扫**（审稿③；**已被 C10 取代**——「有漂移才 rebuild」与 FTS5 `'rebuild'` 这个机制都不再成立）。实测主表行已不在时索引里的词删不掉、`integrity-check` 也查不出；§5.4 原顺序会让级联先带走记忆主表行——已改为 `purgeSessionRows` 先于删会话行；清扫的索引部分改为「影子表对照 → 有漂移才 `rebuild`」；测试一律按词断言。原稿报给负责人的「FTS 孤儿 0」出自一个看不见这类孤儿的查询，已用可靠口径复测，结论不变。
 - **R5 库外残留补两类**（审稿④）。变更日志快照目录随删清理（已删空间留下目录一事在负责人库上实测）。保留的后台服务交负责人裁定，定为**一并结束**（U5）：放在后收尾段、事务提交之后，删除失败时不动。
 - **R6 解散后的迟到直写**（审稿⑤）。接受为孤儿、由清扫兜底，不扩展到 `insertMessage`；验收 5 的措辞相应改准。
 
@@ -357,3 +365,4 @@ hub 解绑放在事务**之后**：让删除主流程永不被网络状态牵连
 - **C7（实施期修订，Task 3）审计锁的三处口径**。① 反向规则「登记的列必须仍然无级联」只适用于所属键与附加判据，归属标注列只查是否仍存在（见 C5）；反向检查看得见任何列名上的级联外键。② 按本节字面执行：无归属键列的表不被当作「已结算的父表」，「有归属键列 ∧ 不可达 ∧ 未登记」本身就是违规。③ 归属键名不扩到 `tasks.execution_session_id` / `source_session_id` / `target_session_id`、`task_runs.execution_session_id`——它们是任务行上的归属标注，解散后悬空是既有行为（§8）。
 - **C8（实施期修订，Task 8）装配位置与中止语义**。① 浏览器回调由 `main/index.ts` 的启动序列注入（`browserBoot` 是那里的局部常量），hub 解绑回调由 `ipc/index.ts` 注入——§5.1 的表格行与依赖方向段已按此改准。② 运行时停不住而中止时，此前已停住的成员保持停止态（§5.8 已按此改准）。③ 整理步骤（排空缓冲、列消息 id、丢弃残留）各自包 `try/catch`，失败只 warn——它们不是正确性前提（设计 R1）。④ 处理器把「当前活动空间 id 置空」放在保留的四步**之前**（§5.2 ③ 列在第 5 项）——可观察行为等价：该 id 的消费方只有几个 IPC 处理器，四步都够不着。⑤ 处理器对不存在的工作空间在入口幂等返回（Review Focus 1 在请求级成立）：不调停止入口、不发 `workspaceClosed`。
 - **C9（评审修订，Task 11）第三把按空间分的本地键**。删除工作空间成功后清第三把按空间分的本地键 `momo.sessionGroups.collapsed.<workspaceId>`（Task 11 评审发现设计 §5.7 漏列；键的单点是 `renderer/src/lib/session-group-prefs.ts`）。
+- **C10（终审修复，2026-12-20）记忆索引的删除与重建**。R-1 的机制作废——`memories_fts` 是 FTS5 external content 表（`content='memories'`，`tokenize='unicode61'`），应用写进索引的是 jieba 分词后的空格串、主表存原文；FTS5 的 `'rebuild'` 与 external content 的普通 `DELETE` 都按原文用 unicode61 重新分词，对中文分别是『检索全空』与『词项残留』。① 启动清扫里无条件的 FTS5 `'rebuild'`（R-1）会让中文记忆检索每次启动后全部落空（整分支评审 Critical C1；英文不受影响，所以此前的验证与全部锁——都用英文词——没看出来）。② 「先删索引行」用的普通 `DELETE` 删不掉 jieba 词项——主表行没了旧词仍命中，行号被新记忆复用后旧词命中新记忆（Important I1；单条 `deleteMemory` / `updateMemory` 在 main 上本来就有）。改为 **FTS5 `'delete'` 命令 + 应用层重建**：索引行只经记忆仓库的 `'delete'` 命令删除、显式给出写入时的分词值（单条删 / 改与成批删共用一个私有助手，写入形状只有一份）；`'delete'` 命令对「索引里没有这一行」「值与索引对不上」两种漂移抛 `SQLITE_CORRUPT_VTAB`（迁移后的真实库上实测）——索引是派生物，漂移不该挡住删除：前者核对后直接返回，后者 warn 一条、留给启动清扫的重建清掉。整份重建是 `storage/memories/repo.ts` 的 `rebuildMemoryIndex`（读 `sqlite_master` 保存的建表语句 → `DROP` → 原样重建 → 逐行按分词写回，rowid 保持），拆除模块按索引登记重建入口（`INDEX_REBUILDERS`，源码读取型锁）；**每次启动无条件重建的意图不变**，`SAVEPOINT` + 失败只 warn 的降级不变。同波收下三处代码修复：**D1** 处理器在删行提交之后保留的四步逐步兜底（此前文件索引释放若抛错，处理器以「行已删」reject、后两步被跳过）；**D2** 删除工作空间也逐会话停流（可选依赖 `stopSessionStreams`，与解散会话同一个经 `ipc/index.ts` 注入的回调，每会话各自 `try/catch`，排在打墓碑之前）；**D3** 清扫的 `setImmediate` 注册在压缩快照后台回填之前、回填自己的第一片也让出一次 immediate（async 函数体在第一个 await 之前是同步的——不让出的话首片仍抢在清扫之前，给孤儿消息白写快照）。记忆相关的回归锁一律改用中文词按词断言，另有源码读取型锁 `tests/storage/memories/fts-write-discipline.test.ts`（扫描面内禁 `'rebuild'` 命令与裸 `DELETE FROM memories_fts`，索引写入只认记忆仓库的两种形态）。
