@@ -1,7 +1,11 @@
 // electron/src/main/storage/memories/tokenize.ts
 // jieba 分词共享模块（spec §5.3）：索引侧与查询侧的唯一分词实现。
-// FTS5 unicode61 对中文按字切分导致 BM25 无意义，故写入侧存「jieba 分词后的空格串」，
-// 查询侧用同一 cut() 生成 MATCH 表达式——同源性由契约测试锁死。
+// unicode61 把连续的中文整段当成**一个**词（不按字切分），整句入库后按词搜不到；故写入侧存
+// 「jieba 分词后的空格串」——unicode61 在空格处切开，索引里才是按词的中文词项；查询侧用同一 cut()
+// 生成 MATCH 表达式——同源性由契约测试锁死。
+// 索引里存的不是原文，所以对 memories_fts 不能用任何「按原文重新分词」的操作：FTS5 'rebuild' 会让
+// 中文检索全部落空，external content 表的普通 DELETE 删不掉中文词项——索引行只经 repo.ts 的 'delete'
+// 命令删除、只经应用层分词写入（设计 2026-12-19-workspace-delete-teardown 附录 C10）。
 //
 // 适配说明（brief §11.3）：@node-rs/jieba@2.x 不再导出顶层 cut()，
 // 须经 Jieba.withDict(dict).cut(text, hmm) 调用；实例惰性单例避免重复加载词典。

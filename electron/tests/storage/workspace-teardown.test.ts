@@ -10,13 +10,15 @@
 //     工作空间原样保留」；经生产 deleteWorkspace + 真实 write-grant，不 mock）
 //   - 会话族：purgeSessionRows 先于删会话行，调用方随后删会话行不报错
 //   - 启动清扫（sweepOrphanRows，设计 §5.5）：每类历史孤儿各种一行 → 全部清零、合法行逐列不动；
-//     记忆索引无条件重建（被 rowid 复用掩盖的漂移也清掉——影子表对照与 integrity-check 都查不出，
-//     执行期裁定 R-1）；影子表对照两个方向只记日志；影子表不可读 / 索引重建失败只 warn、其余照常、
-//     不抛错；index.ts 启动接线源码锁（info 只在真删了行时记，索引的无条件重建只记 debug）
+//     记忆索引无条件**按应用层分词**重建（附录 C10：FTS5 'rebuild' 按原文重分词、中文检索落空；
+//     被 rowid 复用掩盖的漂移也靠这次重建清掉——影子表对照与 integrity-check 都查不出）；影子表对照
+//     两个方向只记日志；影子表不可读 / 索引重建失败只 warn、其余照常、不抛错；index.ts 启动接线
+//     源码锁（info 只在真删了行时记，索引的重建只记 debug）
 //
 // 夹具说明：记忆一律经生产 insertMemory 落库（主表与索引同步写，「按词 MATCH」的断言才有牙——
-// 直接写主表不写索引，词不命中是假绿）；会话 / 分组 / 消息 / 事件 / 压缩快照 / 任务走各自的
-// 仓库函数；没有轻量仓库函数的表（工作空间行、成员、团队、变更账……）按 schema 的
+// 直接写主表不写索引，词不命中是假绿）；记忆的断言带中文词——索引里存的是 jieba 分词后的词，
+// 按原文重分词的缺陷只有中文词看得见（附录 C10）；会话 / 分组 / 消息 / 事件 / 压缩快照 / 任务走
+// 各自的仓库函数；没有轻量仓库函数的表（工作空间行、成员、团队、变更账……）按 schema 的
 // NOT NULL / CHECK 列写最小行。对照空间用同一个夹具函数再种一份，「别的空间不受影响」
 // 因此是逐表锁住的，而不是只看一条消息。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -25,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
+  DERIVED_INDEXES,
   OWNED_ROWS,
   listSessionMessageIds,
   listWorkspaceMessageIds,
@@ -42,10 +45,19 @@ import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
 import { writeCompactSnapshot } from '../../src/main/storage/messages/event-compaction';
 import { getMemory, insertMemory } from '../../src/main/storage/memories/repo';
+import { searchMemories } from '../../src/main/storage/memories/search';
+import { tokenizeForIndex } from '../../src/main/storage/memories/tokenize';
 import { insertTask } from '../../src/main/storage/tasks/repo';
 import { deleteWorkspace } from '../../src/main/workspace/crud';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
 import { logger } from '../../src/main/logger';
+
+/** 记忆索引的删除命令（记忆仓库私有助手发出的那条语句；带分词值） */
+const FTS_DELETE_COMMAND =
+  /INSERT\s+INTO\s+memories_fts\s*\(\s*memories_fts\s*,\s*rowid\s*,\s*content\s*,\s*tags\s*\)\s*VALUES\s*\(\s*'delete'/i;
+
+/** 中文记忆夹具：内容与按词断言用的词（索引里存 jieba 分词后的词，`蓝绿` 是其中一个） */
+const CJK_MEMORY = { content: '甲会话纪要：部署采用蓝绿发布流程', word: '蓝绿' } as const;
 
 type Db = ReturnType<typeof getDb>;
 
@@ -118,6 +130,8 @@ interface SeededWorkspace {
   messagesBySession: Record<string, string[]>;
   /** 记忆按词断言用的词：工作空间级两条同词、两个会话各一个会话级词 */
   words: { workspace: string; session1: string; session2: string };
+  /** 可选的中文会话记忆（挂在会话甲名下、最后插入——行号是该空间五条记忆里最大的）：`null` = 没种 */
+  cjkMemory: { id: string; rowid: number; word: string } | null;
   /** 该空间的全部 id（扫描器的 needles）：工作空间 / 会话 / 任务 / 消息，加上分组、团队、成员、run 的 id */
   allIds: string[];
 }
@@ -125,9 +139,15 @@ interface SeededWorkspace {
 /**
  * 种一个「满载」的工作空间：OWNED_ROWS 的 13 张表各至少一行 + 级联链代表行，全部归属它。
  * `prefix` 是各行 id 的前缀，也是记忆词的词根（`${prefix}ws` / `${prefix}ses1` / `${prefix}ses2`）——
- * 取纯字母，分词后是单个 token。
+ * 取纯字母，分词后是单个 token。`opts.cjkSessionMemory` 另种一条中文会话记忆（挂在会话甲名下，
+ * 最后插入——行号是该空间五条记忆里最大的；索引里存的是 jieba 分词后的词，按原文重分词的缺陷
+ * 只有中文词看得见，附录 C10）。
  */
-function seedOwnedWorkspace(db: Db, prefix: string): SeededWorkspace {
+function seedOwnedWorkspace(
+  db: Db,
+  prefix: string,
+  opts: { cjkSessionMemory?: boolean } = {},
+): SeededWorkspace {
   const id = (suffix: string) => `${prefix}-${suffix}`;
   const workspaceId = id('ws');
   const leaderId = id('leader');
@@ -262,6 +282,17 @@ function seedOwnedWorkspace(db: Db, prefix: string): SeededWorkspace {
     content: `乙会话摘要 ${words.session2}`,
     source: 'auto',
   });
+  const cjkMemory =
+    opts.cjkSessionMemory === true
+      ? insertMemory({
+          scope: 'session',
+          workspaceId,
+          sessionId: s1.id,
+          kind: 'summary',
+          content: CJK_MEMORY.content,
+          source: 'auto',
+        })
+      : null;
 
   // ── 消息族 ──
   const m1 = insertMessage({
@@ -310,6 +341,14 @@ function seedOwnedWorkspace(db: Db, prefix: string): SeededWorkspace {
     messageIds: [m1.id, m2.id, m3.id, mOrphan.id],
     messagesBySession,
     words,
+    cjkMemory:
+      cjkMemory === null
+        ? null
+        : {
+            id: cjkMemory.id,
+            rowid: cjkMemory.rowid,
+            word: CJK_MEMORY.word,
+          },
     allIds: [
       workspaceId,
       group.id,
@@ -410,7 +449,12 @@ describe('storage/workspace-teardown', () => {
     const control = seedOwnedWorkspace(db, 'bravo');
     const globalMemory = insertMemory({ scope: 'global', kind: 'rule', content: '全局规则 zzzglobal', source: 'user' });
     const baseline = tableCounts(db);
-    const target = seedOwnedWorkspace(db, 'alpha');
+    // 被删的空间多带一条中文会话记忆（行号是该空间五条记忆里最大的，拆完再插五条会被复用）
+    const target = seedOwnedWorkspace(db, 'alpha', { cjkSessionMemory: true });
+    // 夹具自检：中文词是 jieba 切出的单个 token、索引里按词命中
+    expect(tokenizeForIndex(CJK_MEMORY.content).split(' ')).toContain(CJK_MEMORY.word);
+    expect(target.cjkMemory).not.toBeNull();
+    expect(matchWord(db, target.cjkMemory!.word)).toEqual([{ rowid: target.cjkMemory!.rowid }]);
     // 对照空间的任务依赖被删空间的任务：这条边随被依赖的任务一起走（留着就是「任一端任务不存在」的孤儿）
     db.prepare('INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at) VALUES (?, ?, 1)').run(
       control.taskIds[0],
@@ -440,7 +484,7 @@ describe('storage/workspace-teardown', () => {
 
     // 返回值 = 各语句真实删掉的行数（级联带走的不计——与夹具逐表对得上）
     expect(tables).toEqual({
-      memories: 4,
+      memories: 5,
       message_compact_events: 4,
       messages: 4,
       session_file_reads: 2,
@@ -462,10 +506,12 @@ describe('storage/workspace-teardown', () => {
     expect(residueByTable(db, target.allIds)).toEqual({});
     expect(db.pragma('foreign_key_check')).toEqual([]);
 
-    // 记忆按词断言：被删空间的词不再命中（工作空间级两条 + 两个会话各一条）
+    // 记忆按词断言：被删空间的词不再命中（工作空间级两条 + 两个会话各一条 + 中文那条——
+    // 普通 DELETE 按原文重分词拿不掉 jieba 词项，中文词在这里才看得出来）
     expect(matchWord(db, target.words.workspace)).toEqual([]);
     expect(matchWord(db, target.words.session1)).toEqual([]);
     expect(matchWord(db, target.words.session2)).toEqual([]);
+    expect(matchWord(db, target.cjkMemory!.word)).toEqual([]);
     // 对照空间的词与全局词仍命中
     expect(matchWord(db, control.words.workspace)).toHaveLength(2);
     expect(matchWord(db, control.words.session1)).toHaveLength(1);
@@ -481,6 +527,18 @@ describe('storage/workspace-teardown', () => {
       task_dependencies: (controlBefore.task_dependencies ?? 0) - 1,
     });
     expect(db.inTransaction).toBe(false);
+
+    // 行号复用：库里只剩对照空间的四条 + 全局一条，依次再插五条——第五条拿回中文记忆的行号。
+    // 旧词不许命中复用该行号的新记忆（词项残留时正好命中它）
+    const fresh = Array.from({ length: 5 }, (_, i) =>
+      insertMemory({ scope: 'global', kind: 'knowledge', content: `全局知识${i}：今天天气不错适合散步`, source: 'user' }),
+    );
+    expect(fresh.map((m) => m.rowid)).toEqual([6, 7, 8, 9, 10]);
+    expect(fresh[4]!.rowid).toBe(target.cjkMemory!.rowid);
+    expect(matchWord(db, target.cjkMemory!.word)).toEqual([]);
+    expect(matchWord(db, '散步')).toHaveLength(5);
+    expect(searchMemories(target.cjkMemory!.word, { workspaceId: control.workspaceId, sessionId: null })).toEqual([]);
+    expect(indexDrift(db)).toBe(0);
   });
 
   it('teardownWorkspaceRows：中途失败整体回滚（含已执行的记忆索引删除）', () => {
@@ -502,7 +560,10 @@ describe('storage/workspace-teardown', () => {
     });
     expect(() => teardownWorkspaceRows(target.workspaceId)).toThrow('注入失败');
     vi.restoreAllMocks();
-    expect(issued.some((sql) => /^\s*DELETE\s+FROM\s+memories_fts\b/i.test(sql))).toBe(true);
+    // 事务靠后的语句（第 10 步）已经发出；记忆索引的删除在此之前已经执行——是 FTS5 'delete' 命令
+    // （带分词值；裸 DELETE 按原文重分词拿不掉中文词项，见 fts-write-discipline 锁），不再有裸 DELETE
+    expect(issued.some((sql) => FTS_DELETE_COMMAND.test(sql))).toBe(true);
+    expect(issued.some((sql) => /^\s*DELETE\s+FROM\s+memories_fts\b/i.test(sql))).toBe(false);
     expect(issued.at(-1)).toMatch(/DELETE FROM workspaces/);
 
     // 整体回滚：归属行、逐表行数、记忆索引的词命中、索引漂移全部与拆除前相同，事务没有悬着
@@ -572,18 +633,25 @@ describe('storage/workspace-teardown', () => {
     expect(getGrantedDirs(null, ws.workspaceId)).toEqual([]);
   });
 
-  it('purgeSessionRows：会话族清空，调用方随后删会话行不报错', () => {
+  it('purgeSessionRows：会话族清空，调用方随后删会话行不报错；中文记忆的旧词不再命中、行号复用也不命中', () => {
     const db = getDb();
-    const ws = seedOwnedWorkspace(db, 'delta');
+    const ws = seedOwnedWorkspace(db, 'delta', { cjkSessionMemory: true });
     const [s1, s2] = ws.sessions;
     const s1Messages = ws.messagesBySession[s1] ?? [];
+    const cjk = ws.cjkMemory!;
+    // 夹具自检：中文记忆挂在会话甲名下、行号是该空间记忆里最大的；清之前按词命中
+    expect(tokenizeForIndex(CJK_MEMORY.content).split(' ')).toContain(cjk.word);
+    expect(getMemory(cjk.id)?.sessionId).toBe(s1);
+    expect(cjk.rowid).toBe(5);
+    expect(matchWord(db, cjk.word)).toEqual([{ rowid: cjk.rowid }]);
 
     purgeSessionRows([s1]);
     // 调用方随后删会话行：不报错，也不靠级联带走记忆（索引由 purgeSessionRows 先清）
     expect(() => db.prepare('DELETE FROM sessions WHERE id = ?').run(s1)).not.toThrow();
 
-    // 该会话的记忆索引按词不再命中；会话族的四张表该会话行为 0
+    // 该会话的记忆索引按词不再命中（ASCII 词与中文词都看）；会话族的四张表该会话行为 0
     expect(matchWord(db, ws.words.session1)).toEqual([]);
+    expect(matchWord(db, cjk.word)).toEqual([]);
     expect(indexDrift(db)).toBe(0);
     expect(countWhere(db, 'messages', 'session_id', [s1])).toBe(0);
     expect(countWhere(db, 'message_events', 'message_id', s1Messages)).toBe(0);
@@ -596,6 +664,15 @@ describe('storage/workspace-teardown', () => {
     expect(countWhere(db, 'messages', 'session_id', [s2])).toBe(1);
     expect(countWhere(db, 'session_file_reads', 'session_id', [s2])).toBe(1);
     expect(db.pragma('foreign_key_check')).toEqual([]);
+
+    // 行号复用：库里剩三条记忆（1、2、4），下一条拿回 5 = 中文记忆的行号——旧词不许命中它
+    const fresh = insertMemory({ scope: 'global', kind: 'knowledge', content: '全局知识：今天天气不错适合散步', source: 'user' });
+    expect(fresh.rowid).toBe(cjk.rowid);
+    expect(matchWord(db, cjk.word)).toEqual([]);
+    expect(matchWord(db, '散步')).toEqual([{ rowid: fresh.rowid }]);
+    expect(searchMemories(cjk.word, { workspaceId: ws.workspaceId, sessionId: s2 })).toEqual([]);
+    expect(searchMemories('散步', { workspaceId: ws.workspaceId, sessionId: s2 }).map((e) => e.id)).toEqual([fresh.id]);
+    expect(indexDrift(db)).toBe(0);
   });
 
   it('purgeSessionRows：不开事务——放进调用方事务时随调用方回滚；空名单不动任何行', () => {
@@ -951,6 +1028,63 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(db.inTransaction).toBe(false);
   });
 
+  // C1（整分支评审 2026-12-20，Critical）：清扫曾用 FTS5 'rebuild' 重建索引——它按原文用 unicode61
+  // 重新分词，中文整句成一个词，之后按词检索全部落空；英文不受影响，所以上面用 ASCII 词的锁全绿。
+  it('sweepOrphanRows：中文记忆检索在清扫后仍按词命中（索引按应用层分词重建，不是 FTS5 rebuild）', () => {
+    const db = getDb();
+    const ws = 'ws-alive';
+    db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, '活空间', '/tmp/none', '@owner')`).run(ws);
+    const cjk = insertMemory({
+      scope: 'workspace', workspaceId: ws, kind: 'rule', content: '部署采用蓝绿发布流程', tags: ['发布策略'], source: 'user',
+    });
+    const cjkGlobal = insertMemory({ scope: 'global', kind: 'knowledge', content: '会话摘要：灰度回滚方案已定', source: 'agent' });
+    expect(matchWord(db, '蓝绿')).toEqual([{ rowid: cjk.rowid }]);
+    expect(matchWord(db, '灰度')).toEqual([{ rowid: cjkGlobal.rowid }]);
+
+    const report = sweepOrphanRows();
+
+    expect(report.ftsRebuilt).toBe(true);
+    expect(report.deleted).toBe(0);
+    // 内容词、标签词都按词命中——FTS5 'rebuild' 之后这三个词全部落空
+    expect(matchWord(db, '蓝绿')).toEqual([{ rowid: cjk.rowid }]);
+    expect(matchWord(db, '发布策略')).toEqual([{ rowid: cjk.rowid }]);
+    expect(matchWord(db, '灰度')).toEqual([{ rowid: cjkGlobal.rowid }]);
+    expect(matchWord(db, '回滚')).toEqual([{ rowid: cjkGlobal.rowid }]);
+    expect(searchMemories('蓝绿', { workspaceId: ws, sessionId: null }).map((e) => e.id)).toEqual([cjk.id]);
+    expect(searchMemories('灰度', { workspaceId: ws, sessionId: null }).map((e) => e.id)).toEqual([cjkGlobal.id]);
+    expect(getMemory(cjk.id)?.rowid).toBe(cjk.rowid);
+    expect(indexDrift(db)).toBe(0);
+    // 每次启动都重建：再跑一遍照旧
+    expect(sweepOrphanRows().ftsRebuilt).toBe(true);
+    expect(matchWord(db, '蓝绿')).toEqual([{ rowid: cjk.rowid }]);
+  });
+
+  it('sweepOrphanRows：漂移修复——只删主表行留下的中文索引项在清扫后不再命中，行号被新记忆复用也不命中', () => {
+    const db = getDb();
+    const ghost = insertMemory({ scope: 'global', kind: 'rule', content: '部署采用蓝绿发布流程', source: 'user' });
+    db.prepare('DELETE FROM memories WHERE id = ?').run(ghost.id);
+    expect(matchWord(db, '蓝绿')).toEqual([{ rowid: ghost.rowid }]);
+    expect(indexDrift(db)).toBe(1);
+    // 新插入复用被删的 rowid：影子表对照归零，而旧词仍被命中（任何检测都查不出）——且命中新记忆
+    const live = insertMemory({ scope: 'global', kind: 'rule', content: '今天天气不错适合散步', source: 'user' });
+    expect(live.rowid).toBe(ghost.rowid);
+    expect(indexDrift(db)).toBe(0);
+    expect(matchWord(db, '蓝绿')).toEqual([{ rowid: ghost.rowid }]);
+    expect(searchMemories('蓝绿', { workspaceId: 'ws-none', sessionId: null }).map((e) => e.id)).toEqual([live.id]);
+
+    const report = sweepOrphanRows();
+
+    expect(report.deleted).toBe(0);
+    expect(report.ftsRebuilt).toBe(true);
+    // 旧词不再命中；活着的记忆仍按词命中（行号不变）
+    expect(matchWord(db, '蓝绿')).toEqual([]);
+    expect(searchMemories('蓝绿', { workspaceId: 'ws-none', sessionId: null })).toEqual([]);
+    expect(matchWord(db, '散步')).toEqual([{ rowid: live.rowid }]);
+    expect(searchMemories('散步', { workspaceId: 'ws-none', sessionId: null }).map((e) => e.id)).toEqual([live.id]);
+    expect(getMemory(live.id)?.rowid).toBe(ghost.rowid);
+    expect(indexDrift(db)).toBe(0);
+  });
+
   it('sweepOrphanRows：影子表对照只用于日志——两个方向的差值各记一次，重建后两个方向都对上', () => {
     const db = getDb();
     const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
@@ -989,17 +1123,21 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(infoSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('sweepOrphanRows：影子表不可读 → 跳过对照日志、照常重建，其余照常、不抛错', () => {
+  it('sweepOrphanRows：影子表对照读不到 → 跳过对照日志、照常重建，其余照常、不抛错', () => {
     const db = getDb();
     const fx = seedOrphans(db);
     const legalBefore = snapshotOwnedTables(db, fx.goneIds);
-    // 影子表「不可读」在语句层造：SQLite 3.53 不许对 FTS5 影子表 DROP / ALTER / 改写（报 may not be
-    // dropped），库文件坏到读不出这张表的状态造不出来——按本文件注入失败的先例，在 prepare 上抛，
-    // 错误文案取 SQLite 对「表不在」的原话
+    // 对照用的两个读（「索引有、主表没有」「主表有、索引没有」）「不可读」在语句层造：SQLite 3.53 不许
+    // 对 FTS5 影子表 DROP / ALTER / 改写（报 may not be dropped），库文件坏到读不出这张表的状态造不出来
+    // ——按本文件注入失败的先例，在 prepare 上抛，错误文案取 SQLite 对「表不在」的原话。
+    // 只打对照的两个读：记忆仓库删索引行前对 docsize 的按行号核对也是读影子表，但那是另一条路
+    // （读不到 = 删不掉 = 硬失败），不是本用例要造的「对照读不到」
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const originalPrepare = db.prepare.bind(db);
     vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
-      if (sql.includes('memories_fts_docsize')) throw new Error('no such table: memories_fts_docsize');
+      if (/memories_fts_docsize[^\n]*NOT\s+IN|NOT\s+IN\s*\(\s*SELECT\s+rowid\s+FROM\s+memories_fts_docsize/.test(sql)) {
+        throw new Error('no such table: memories_fts_docsize');
+      }
       return originalPrepare(sql);
     });
 
@@ -1029,9 +1167,14 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     const fx = seedOrphans(db);
     const legalBefore = snapshotOwnedTables(db, fx.goneIds);
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    // 重建 = 读建表语句 → DROP 索引表 → 原样重建 → 逐行写回（记忆仓库 rebuildMemoryIndex）。
+    // 在 DROP **之后**的那一步（重新执行建表语句）注入失败：索引表此刻已经删掉了——
+    // 重建所在的 SAVEPOINT 必须把它连同影子表一起回滚回来，否则索引就没了
+    const seen: string[] = [];
     const originalPrepare = db.prepare.bind(db);
     vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
-      if (/INSERT INTO memories_fts \(memories_fts\) VALUES \('rebuild'\)/.test(sql)) {
+      seen.push(sql);
+      if (/^\s*CREATE\s+VIRTUAL\s+TABLE\s+memories_fts\b/i.test(sql)) {
         throw new Error('no such module: fts5');
       }
       return originalPrepare(sql);
@@ -1044,14 +1187,35 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(report.deleted).toBe(20);
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(String(warnSpy.mock.calls[0]?.[0])).toMatch(/重建失败/);
-    // 清扫事务照常提交：孤儿行没了、合法行照旧、事务没悬着；索引保持原样（重建中途的改动已回滚）
+    // 确实是走到 DROP 之后才失败的
+    expect(seen.some((sql) => /^\s*DROP\s+TABLE\s+memories_fts\b/i.test(sql))).toBe(true);
+    // 清扫事务照常提交：孤儿行没了、合法行照旧、事务没悬着；索引回滚到重建之前（表与影子表都在、
+    // 建表语句没变、按词照旧命中）
     expect(residueByTable(db, fx.goneIds)).toEqual({});
     expect(snapshotOwnedTables(db)).toEqual(legalBefore);
+    expect(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'memories_fts%' ORDER BY name")
+        .all(),
+    ).toEqual([
+      { name: 'memories_fts' },
+      { name: 'memories_fts_config' },
+      { name: 'memories_fts_data' },
+      { name: 'memories_fts_docsize' },
+      { name: 'memories_fts_idx' },
+    ]);
+    expect(db.prepare("SELECT sql FROM sqlite_master WHERE name = 'memories_fts'").get()).toMatchObject({
+      sql: expect.stringContaining("tokenize='unicode61'"),
+    });
     expect(matchWord(db, fx.words.alive)).toHaveLength(1);
     expect(matchWord(db, fx.words.global)).toHaveLength(1);
     expect(matchWord(db, fx.words.ghost)).toEqual([]);
     expect(indexDrift(db)).toBe(0);
     expect(db.inTransaction).toBe(false);
+    // 撤掉注入再跑一遍：重建成功，索引按应用层分词重来一遍
+    vi.restoreAllMocks();
+    expect(sweepOrphanRows().ftsRebuilt).toBe(true);
+    expect(matchWord(db, fx.words.alive)).toHaveLength(1);
   });
 
   it('启动接线（源码锁）：index.ts 在 bash 日志清扫之后、setImmediate + try/catch 里调用 sweepOrphanRows；info 只在真删了行时记', () => {
@@ -1083,5 +1247,19 @@ describe('sweepOrphanRows（历史孤儿清扫）', () => {
     expect(body).not.toMatch(/deleted > 0\s*\|\|/);
     expect(body.match(/logger\.info\(/g)).toHaveLength(1);
     expect(body).toMatch(/else\s+logger\.debug\(\s*'boot 历史孤儿清扫完成（无孤儿行[^']*'/);
+  });
+  it('派生索引的重建入口按索引登记：DERIVED_INDEXES 里每张索引都有应用层重建函数（否则清扫时它永远重建不了）', () => {
+    // 派生索引的重建必须知道应用层是怎么写索引的（memories_fts 存的是 jieba 分词后的空格串），
+    // FTS5 自己的 'rebuild' 做不到（附录 C10）——所以重建入口按索引逐个登记在拆除模块里
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/storage/workspace-teardown.ts'), 'utf8');
+    const registryAt = src.indexOf('const INDEX_REBUILDERS');
+    expect(registryAt).toBeGreaterThan(-1);
+    const registry = src.slice(registryAt, src.indexOf('};', registryAt));
+    for (const { table } of DERIVED_INDEXES) {
+      expect(registry, `派生索引 ${table} 没有登记重建入口`).toContain(`${table}:`);
+    }
+    // 登记的重建函数来自记忆仓库（单一实现：读 DDL → DROP → 原样重建 → 按分词逐行写回）
+    expect(registry).toContain('memories_fts: rebuildMemoryIndex');
+    expect(src).toMatch(/import \{[^}]*\brebuildMemoryIndex\b[^}]*\} from '\.\/memories\/repo'/);
   });
 });

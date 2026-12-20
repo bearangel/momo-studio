@@ -10,9 +10,10 @@
 //     授权键若在事务外先清，删除失败时会话就丢了写授权。
 //   - 除此之外只删库里的行。不发事件、不碰运行时、不清钥匙串 / 磁盘 / 进程——那些归三段编排
 //     （先停 → 再删 → 后收尾，`workspace/delete-workspace.ts`）。
-//   - 依赖额度：`storage/db`、`storage/memories/repo`（记忆主表只经记忆仓库写——项目惯例）、
-//     `sandbox/write-grant`（两把授权键的键名与清理语句只在那里）、`logger`（额度内，只有启动清扫用：
-//     索引对照的差值、对照读不到与索引重建失败两处降级；拆除 / 解散的日志归调用方）。
+//   - 依赖额度：`storage/db`、`storage/memories/repo`（记忆主表只经记忆仓库写——项目惯例；派生索引
+//     `memories_fts` 的整份重建也住在那里：`rebuildMemoryIndex`）、`sandbox/write-grant`（两把授权键的
+//     键名与清理语句只在那里）、`logger`（额度内，只有启动清扫用：索引对照的差值、对照读不到与
+//     索引重建失败两处降级；拆除 / 解散的日志归调用方）。
 //     `workspace/crud.ts` 会被几十个测试文件引入，这里不拖别的依赖、也不反向
 //     import `workspace/`。
 //   - 删除工作空间（`workspace/crud.ts` 的 `deleteWorkspace`）与解散会话（`im/session-ops.ts`）
@@ -27,7 +28,7 @@
 // `FOREIGN KEY constraint failed`；另有一批表根本没有外键，级联够不着，留下孤儿
 // （`messages` 与它的十几万条 `message_events`、`tool_calls`、`journal_entries`、`task_groups`……）。
 import { getDb } from './db';
-import { deleteMemoriesBySessions, deleteMemoriesByWorkspace } from './memories/repo';
+import { deleteMemoriesBySessions, deleteMemoriesByWorkspace, rebuildMemoryIndex } from './memories/repo';
 import { clearSessionGrants, clearWorkspaceGrants } from '../sandbox/write-grant';
 import { logger } from '../logger';
 
@@ -104,7 +105,8 @@ export const OWNED_ROWS: readonly OwnedTable[] = [
     ],
   },
   {
-    // 无外键；必须早于消息（消息行没了就没人认领它）
+    // 无外键；拆除时必须早于消息（消息行没了就没人认领它）——清扫刻意反序：先删孤儿消息，再清
+    // 「消息已不存在」的压缩事件，一遍清得掉（见 sweepOrder）
     table: 'message_compact_events',
     ownerColumns: [{ column: 'message_id', owner: 'message' }],
   },
@@ -166,7 +168,8 @@ export const OWNED_ROWS: readonly OwnedTable[] = [
 
 /**
  * 派生索引：没有归属键列、内容来自主表的表（FTS5 external content）。
- * 审计锁断言它们在 schema 里存在、主表在 `OWNED_ROWS` 里；漂移由启动清扫重建。
+ * 审计锁断言它们在 schema 里存在、主表在 `OWNED_ROWS` 里；漂移由启动清扫**无条件**重建清掉
+ * （重建入口按索引登记在 `INDEX_REBUILDERS`）。
  */
 export const DERIVED_INDEXES: ReadonlyArray<{ table: string; contentTable: string }> = [
   { table: 'memories_fts', contentTable: 'memories' },
@@ -206,10 +209,10 @@ function deleteRows(db: Db, sql: string, ...params: string[]): number {
  *
  * 删行的顺序是硬约束，错一步又是外键报错或留下删不掉的索引项（编号同设计 §5.3，理由见 §3.1）：
  *
- *  1  `memories_fts` 索引行 ─┐ 经记忆仓库（`deleteMemoriesByWorkspace`）：external content 表的
- *  2  `memories` 主表行     ─┘ DELETE 要回读主表正文算出要移除的词，主表行先没了索引里的词就删不掉
- *                              （DELETE 不报错但 MATCH 仍命中，只能 rebuild）。**必须早于第 8 步**：
- *                              `memories.session_id` 对 `sessions` 是 ON DELETE CASCADE
+ *  1  `memories_fts` 索引行 ─┐ 经记忆仓库（`deleteMemoriesByWorkspace`）：索引行用 FTS5 'delete' 命令
+ *  2  `memories` 主表行     ─┘ 带分词值删除——命令要读主表行的正文与标签来算分词值，所以必须早于
+ *                              第 8 步：`memories.session_id` 对 `sessions` 是 ON DELETE CASCADE，
+ *                              会话行先没了、分词值就再也读不到（附录 C10）
  *  3  `message_compact_events`  无外键；必须早于消息——消息行没了就没人认领它
  *  4  `messages`                无外键；`message_events` 随它级联
  *  5  `session_file_reads`      无外键；必须早于会话（按会话取数）
@@ -293,7 +296,8 @@ export function teardownWorkspaceRows(workspaceId: string): Readonly<Record<stri
 /**
  * 删掉给定会话的「会话族」：会话级记忆（索引行 → 主表行）→ 压缩事件 → 消息 → 文件读记录。
  * 解散会话用；**必须先于删会话行**——`memories.session_id` 对 `sessions` 是 ON DELETE CASCADE，
- * 会话行先没了，级联带走记忆主表行、索引里的词就删不掉（理由同 `deleteMemoriesByWorkspace`）。
+ * 会话行先没了，级联带走记忆主表行——索引命令要的分词值就再也读不到、索引里的词清不掉
+ * （理由同 `deleteMemoriesByWorkspace`）。
  * 会话级数据（`session_members` / `session_summaries` / `human_requests`……）随会话行级联，这里不动。
  *
  * **不开事务**：由调用方放进事务（解散会话 = 两个挂起清理 + 本函数 + 删会话行 + 清会话授权，同一次提交）。
@@ -359,6 +363,18 @@ export interface SweepReport {
   /** 清扫涉及的表（清单里的全部表）→ 该表直接删掉的行数，没删到也是 0 */
   byTable: Readonly<Record<string, number>>;
 }
+
+/**
+ * 派生索引的重建入口，按索引登记（`DERIVED_INDEXES` 的每张表都要在这里有一项，否则清扫时它永远
+ * 重建不了——tests/storage/workspace-teardown.test.ts 有源码读取型锁）。重建必须知道**应用层是怎么
+ * 写索引的**：`memories_fts` 是 external content 表，索引里存的是 jieba 分词后的空格串、主表存原文，
+ * FTS5 自己的 'rebuild' 命令按原文用 unicode61 重新分词——中文整句成一个词，此后按词检索全部落空
+ * （整分支评审 2026-12-20 的 Critical，设计附录 C10）。所以重建是应用层做的：记忆仓库的
+ * `rebuildMemoryIndex`（读 `sqlite_master` 的建表语句 → DROP → 原样重建 → 逐行按分词写回）。
+ */
+const INDEX_REBUILDERS: Readonly<Record<string, (() => void) | undefined>> = {
+  memories_fts: rebuildMemoryIndex,
+};
 
 /** 归属主体 → 存它的行的表（「归属不存在」的子查询从这里取表名） */
 const OWNER_TABLES: Readonly<Record<OwnerKind, string>> = {
@@ -457,25 +473,35 @@ function logIndexDrift(table: string, contentTable: string): void {
  * 谓词不另写一份清单，由 `OWNED_ROWS` 逐条推导（见 `orphanPredicate`）；清单加了表这里自动跟上，
  * 清单里的表在 schema 里已不在归审计锁拦。顺序见 `sweepOrder`。
  *
- * 记忆索引**无条件重建**（执行期裁定 R-1）：`memories_fts` 是 external content 表，缺主表行的索引项
- * 按 rowid 查不到、`MATCH` 仍命中；它的 rowid 被新记忆复用后，影子表对照显示零漂移、FTS5 的
- * `integrity-check` 也报通过——任何检测都查不出，只有每次按主表重建才可靠（表小、毫秒级，rowid 保持）。
+ * 记忆索引**无条件重建**（执行期裁定 R-1 的意图；机制自附录 C10 起是应用层重建）：`memories_fts` 是
+ * external content 表，缺主表行的索引项按 rowid 查不到、`MATCH` 仍命中；它的 rowid 被新记忆复用后，
+ * 影子表对照显示零漂移、FTS5 的 `integrity-check` 也报通过——任何检测都查不出，只有每次按主表
+ * 重建才可靠（表小、毫秒级，rowid 保持）。重建经 `INDEX_REBUILDERS` 交给记忆仓库
+ * （`rebuildMemoryIndex`，按 jieba 分词写回）；**不能用 FTS5 的 'rebuild' 命令**——它按原文重新分词，
+ * 每次启动都会把中文记忆检索清空（见 INDEX_REBUILDERS 的注释）。
  *
  * 一个事务：全部删除 + 重建一起提交。只有两处降级为 warn、不抛——索引对照读不到、索引重建失败
  * （失败时回滚到重建之前，已删的孤儿行照常提交）；其余异常向外抛、整体回滚，由启动接线兜成 warn。
  * 返回值里 `deleted` / `byTable` 只数语句直接删的行：孤儿消息的事件随外键级联消失，不计。
  *
- * 成本：每次启动各表扫一遍，其余表走主键、毫秒级；`messages` 是全表扫描，没有索引覆盖
- * `workspace_id`（它排在 body 之后，大正文要读溢出页）——随正文体量线性增长，隔离库实测
- * 2 万行 × 4KB 约 22ms、6 万行 × 16KB（约 950MB）约 2s。所以它排在启动同步段之后（setImmediate）。
+ * 成本：每次启动各表扫一遍。孤儿谓词是 `<列> NOT IN (SELECT id FROM <父表>)`，查询计划是**本表整表扫**
+ * + 逐行到父表的主键索引里探一下（M55：不是按主键点查本表）——有覆盖索引的表走覆盖索引
+ * （`journal_entries` / `tool_calls` / `task_dependencies`），`memories` / `messages` 是真·全表扫描。
+ * 清单里除这两张外的表都是窄表（列少、行数随任务体量），负责人量级毫秒级。
+ * `messages` 是其中最贵的一张：没有索引覆盖 `workspace_id`（它排在 body 之后，大正文要读溢出页）
+ * ——随正文体量线性增长，隔离库实测（实现者实测）2 万行 × 4KB 约 22ms、6 万行 × 16KB（约 950MB）约 2s。
+ * 所以它排在启动同步段之后（setImmediate），并且先于压缩快照后台回填注册（`main/index.ts`）。
  */
 export function sweepOrphanRows(): SweepReport {
   const db = getDb();
   const byTable: Record<string, number> = {};
   let rebuiltIndexes = 0;
-  // 一层事务：在清扫事务里是 SAVEPOINT——重建中途失败时回滚到重建之前，清扫事务照常进行
+  // 一层事务：在清扫事务里是 SAVEPOINT——重建中途失败时回滚到重建之前（DROP 掉的索引表一起回来），
+  // 清扫事务照常进行
   const rebuildIndex = db.transaction((table: string) => {
-    db.prepare(`INSERT INTO ${table} (${table}) VALUES ('rebuild')`).run();
+    const rebuild = INDEX_REBUILDERS[table];
+    if (rebuild === undefined) throw new Error(`派生索引 ${table} 没有登记重建入口（INDEX_REBUILDERS）`);
+    rebuild();
   });
   const tx = db.transaction(() => {
     for (const entry of sweepOrder()) {

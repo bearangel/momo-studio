@@ -555,9 +555,15 @@ describe('session-ops', () => {
     expect(() => deleteSessionOp(victim.id)).toThrow('注入失败');
     vi.restoreAllMocks();
 
-    // 确实走到了事务深处才失败：记忆索引与消息的删行语句都已发出，且早于删会话行（会话族必须先于删会话行）
+    // 确实走到了事务深处才失败：记忆索引的删除（FTS5 'delete' 命令，带分词值——不是裸 DELETE，
+    // 见 tests/storage/memories/fts-write-discipline.test.ts）与消息的删行语句都已发出，且早于删会话行
+    // （会话族必须先于删会话行）
     const issuedAt = (pattern: RegExp): number => issued.findIndex((sql) => pattern.test(sql));
-    expect(issuedAt(/^\s*DELETE\s+FROM\s+memories_fts\b/i)).toBeGreaterThanOrEqual(0);
+    const ftsDeleteCommand =
+      /INSERT\s+INTO\s+memories_fts\s*\(\s*memories_fts\s*,\s*rowid\s*,\s*content\s*,\s*tags\s*\)\s*VALUES\s*\(\s*'delete'/i;
+    expect(issuedAt(ftsDeleteCommand)).toBeGreaterThanOrEqual(0);
+    expect(issuedAt(/^\s*DELETE\s+FROM\s+memories_fts\b/i)).toBe(-1);
+    expect(issuedAt(ftsDeleteCommand)).toBeLessThan(issuedAt(/^\s*DELETE\s+FROM\s+memories\b/i));
     expect(issuedAt(/^\s*DELETE\s+FROM\s+messages\b/i)).toBeGreaterThanOrEqual(0);
     expect(issuedAt(/^\s*DELETE\s+FROM\s+messages\b/i)).toBeLessThan(issuedAt(/^\s*DELETE\s+FROM\s+sessions\b/i));
 
