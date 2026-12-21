@@ -125,7 +125,8 @@ git commit -m "feat(sandbox): 敏感清单去掉 ~/.docker，新增自启动位�
 **Files:**
 - Modify: `electron/src/main/sandbox/macos.ts:1-57`（整个 `renderSeatbeltProfile` 与文件头注释）
 - Test: `electron/tests/sandbox/macos.test.ts`
-- Test: `electron/tests/sandbox/sandboxed-spawn.test.ts:67-70`
+- Test: `electron/tests/sandbox/sandboxed-spawn.test.ts:67-70`；同文件 darwin full-disk 用例的 profile 断言（原第 117 行）一并换——它认的是全盘 allow 行，新 full-disk 剖面没有
+- Test: `electron/tests/agent/tools/shell-net-trust.test.ts`（`expectNet` 认的是 profile 里的 `(allow network*)`，新 profile 不再有这一行）
 
 **Interfaces:**
 - Consumes: Task 1 的 `sensitiveDirs`（七条）、`protectedWritePaths`
@@ -159,7 +160,9 @@ git commit -m "feat(sandbox): 敏感清单去掉 ~/.docker，新增自启动位�
 
 - [ ] **Step 1: 重写 `macos.test.ts` 的断言**
 
-夹具：`mkPolicy` 默认 `protectedWritePaths: ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']`，两个 `fd` 夹具同值。删掉旧用例「骨架：deny default…」「网络关 → 无 network 放行…」「/dev/null 写入常态放行」的旧断言与两段 inline 快照，按下面重写：
+夹具：`mkPolicy` 默认 `protectedWritePaths: ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']`，两个 `fd` 夹具同值。删掉旧用例「骨架：deny default…」「网络关 → 无 network 放行…」「/dev/null 写入常态放行」的旧断言与两段 inline 快照，按下面重写。
+
+实施期修订（2026-12-21，控制者裁定）：旧用例「敏感目录生成后置 deny 规则（覆盖前置 allow read）」一并删除——它断言读 deny 排在 `(allow file-read* (subpath "/"))` 之后，新 profile 没有这一行、`indexOf` 得 -1、断言空转；同一事实由下面的「凭据目录读 deny 在 allow default 之后」接住。「confined」用例里 workspace 的断言引用 `policy.workspaceDir`——`mkPolicy` 的 `workspaceDir` 是 `mkdtempSync` 出来的随机路径，不是快照夹具的固定值，原稿写死的 `/Users/dev/snapshot-ws` 必红。
 
 ```ts
 it('骨架：allow default 居首，不再有 deny default', () => {
@@ -184,9 +187,10 @@ it('凭据目录读 deny 在 allow default 之后', () => {
 });
 
 it('confined：先拒全盘写，再放行 workspace / tmp、/dev/null、伪终端节点', () => {
-  const p = renderSeatbeltProfile(mkPolicy());
+  const policy = mkPolicy();
+  const p = renderSeatbeltProfile(policy);
   expect(p.indexOf('(deny file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(allow file-write*'));
-  expect(p).toContain('(allow file-write* (subpath "/Users/dev/snapshot-ws")');
+  expect(p).toContain(`(allow file-write* (subpath "${policy.workspaceDir}")`);
   expect(p).toContain('(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))');
   expect(p).toContain('(allow file-write* (regex #"^/dev/ttys[0-9]+"))');
   expect(p).not.toContain('(allow file-write* (subpath "/"))');
@@ -279,9 +283,24 @@ expect(profile).toContain('(allow default)');
 expect(profile.trimEnd().endsWith('(deny network*)')).toBe(true);
 ```
 
+同文件 darwin full-disk 用例的 `expect(profile).toContain('(allow file-write* (subpath "/"))')` 换成下面两条（原稿漏列；新 full-disk 剖面没有全盘 allow 行，原断言必红）：
+
+```ts
+// full-disk 写剖面：没有 confined 的全盘写 deny 行，全盘写由 (allow default) 放开、
+// 靠系统目录 deny 逐条收窄（2026-12-19 设计 §5.2）
+expect(profile).toContain('(deny file-write* (subpath "/System"))');
+expect(profile).not.toContain('(deny file-write* (subpath "/"))');
+```
+
+`tests/agent/tools/shell-net-trust.test.ts` 的 `expectNet`（原稿漏列）：darwin 分支靠 profile 的 `(allow network*)` 判网络开，新 profile 不再有这一行、`expectNet('on')` 必红；改成靠 `(deny network*)` 判网络关，连同文件头注释与函数注释：
+
+```ts
+expect(lastProfile?.includes('(deny network*)')).toBe(expected === 'off');
+```
+
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cd electron && node scripts/test.mjs tests/sandbox/macos.test.ts tests/sandbox/sandboxed-spawn.test.ts`
+Run: `cd electron && node scripts/test.mjs tests/sandbox/macos.test.ts tests/sandbox/sandboxed-spawn.test.ts tests/agent/tools/shell-net-trust.test.ts`
 Expected: FAIL（profile 仍是 deny default）
 
 - [ ] **Step 3: 重写 `renderSeatbeltProfile`**
@@ -291,14 +310,19 @@ Expected: FAIL（profile 仍是 deny default）
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd electron && node scripts/test.mjs tests/sandbox/`
-Expected: PASS（本目录全部文件）
+Expected: PASS（本目录全部文件；既有失败 `win-process-view.test.ts:482` 除外——对检出路径长度脆弱的断言，与本任务无关）
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/`
+Expected: PASS（`shell-net-trust.test.ts` 的网络态断言跟着 profile 换了事实）
 
 - [ ] **Step 5: 提交**
 
 ```bash
-git add electron/src/main/sandbox/macos.ts electron/tests/sandbox/macos.test.ts electron/tests/sandbox/sandboxed-spawn.test.ts
+git add electron/src/main/sandbox/macos.ts electron/tests/sandbox/macos.test.ts electron/tests/sandbox/sandboxed-spawn.test.ts electron/tests/agent/tools/shell-net-trust.test.ts
 git commit -m "feat(sandbox): seatbelt profile 改为默认放行加四条核心拒绝"
 ```
+
+实施期的计划同步另起一条 `docs:` 提交，只含本文件（单类型纪律：feat 提交里不带计划文档）。
 
 ---
 
