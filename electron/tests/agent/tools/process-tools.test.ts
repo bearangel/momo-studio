@@ -243,6 +243,9 @@ describe('process 工具与后台命令表（Task 9）', () => {
   it('process_kill 的说明：发信号按事实陈述，不再说「被系统拦截（EPERM）」', () => {
     const def = tools.getDefs().find((d) => d.name === 'process_kill')!;
     expect(def.description).toContain('给沙箱外的进程发信号会被拒');
+    // 限定语的回归锁：这是 macOS 沙箱内的事实（Linux 的 bwrap 不隔离 pid，发信号不受沙箱限制），
+    // 上面那条子串断言区分不了有没有「在 macOS 沙箱内」
+    expect(def.description).toContain('在 macOS 沙箱内给沙箱外的进程发信号会被拒');
     expect(def.description).not.toContain('会被系统拦截（EPERM）');
   });
 
