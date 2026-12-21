@@ -5,8 +5,10 @@
 // 通道；env 白名单基座之外的环境变量一律不传入子进程（对齐 shell-tools 纪律）。
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { resolveSandboxedSpawn } from '../../../sandbox';
 import { mergePathEntries, resolveLoginShellPath } from '../../../sandbox/path-resolve';
+import { decideWriteBlock, PROTECTED_WRITE_HINT } from '../sandbox-write-hint';
 
 export interface SandboxedExecRequest {
   /** 完整 argv（argv[0]=可执行文件绝对路径） */
@@ -114,10 +116,24 @@ export async function execSandboxed(req: SandboxedExecRequest): Promise<Sandboxe
       for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
         try { fs.unlinkSync(f); } catch { /* 清理失败无碍 */ }
       }
+      const stdoutText = stdout.toString('utf-8');
+      const stderrText = stderr.toString('utf-8');
+      // 自启动位置（2026-12-19 设计 §5.3 的行为要求覆盖本通道；2026-12-22 整分支评审 M8）：被拦路径
+      // 只含自启动位置时不弹卡（本通道没有授权卡），在结果尾部附固定提示。判定与 bash 通道同一个
+      // decideWriteBlock（不新增第二份）——非沙箱 tag 下不成立（EPERM 是真实权限）。提示落在 stderr
+      // 字段尾部：结果形状不变，插件把它打印在「--- stderr ---」段里。
+      // cwd 不传：本通道的 argv 不是 shell 命令，错误文本里的相对 token 没有「按工作空间归一」的语境。
+      // Node 的报错行 `Error: EPERM: operation not permitted, open '<路径>'` 会让提取器把 `Error` 当成
+      // 工具错误格式里的相对路径（`<路径>: <errno>`）——传 cwd 就多提一个 <cwd>/Error、protectedOnly
+      // 判不成；不传则相对 token 按既有规则跳过，只留绝对路径。
+      const decision = decideWriteBlock(plan.tag, req.argv.join(' '), stderrText, stdoutText, undefined, os.homedir());
+      const hintTail = decision.protectedOnly
+        ? `${stderrText.length > 0 && !stderrText.endsWith('\n') ? '\n' : ''}${PROTECTED_WRITE_HINT}`
+        : '';
       resolve({
         exitCode: code,
-        stdout: stdout.toString('utf-8'),
-        stderr: stderr.toString('utf-8'),
+        stdout: stdoutText,
+        stderr: `${stderrText}${hintTail}`,
         timedOut, aborted, truncated,
         spawnTag: plan.tag,
       });

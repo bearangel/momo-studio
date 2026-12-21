@@ -3,13 +3,16 @@
 // execSandboxed 行为锁（spec 2026-11-03 §5.2）：env 白名单 / 超时强杀 /
 // 输出炸弹截断 / abort 即时中止 / 退出码与 stdio 透传。
 // 全用例钉死 permissive + state=null → plain 路径（不依赖宿主沙箱可用性）。
+// 文末另有一组（整分支评审 M8）：darwin + strict + seatbelt 的真沙箱下，自启动位置的写失败在
+// stderr 尾部附固定提示——HOME 指到临时目录（buildPolicy 的清单与子进程的 os.homedir() 都读它）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import { execSandboxed } from '../../../src/main/agent/tools/shared/sandboxed-exec';
+import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 
 // 登录 shell PATH 探测替身（进程边界 mock，momo-test-rules）：探测结果钉为
 // 确定目录，mergePathEntries 保留真实实现（与 shell-tools.test.ts 同形）。
@@ -93,5 +96,65 @@ describe('execSandboxed（plain 路径行为锁）', () => {
     __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测模拟不可用', windowsShell: null, executionPolicy: null, probedAt: 0 });
     __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' });
     await expect(execSandboxed({ argv: [NODE, '-e', ''], cwd: tmpWs, timeoutMs: 1_000, maxOutputBytes: 1_000 })).rejects.toThrow('沙箱');
+  });
+});
+
+// ═══ 自启动位置的固定提示（设计 §5.3 的行为要求覆盖插件 run_js 通道；整分支评审 M8）═══
+// seatbelt 拦得住（同一份 profile）、不弹卡（本通道没有授权卡），但此前只有裸 EPERM、没有固定提示。
+// 命中判定复用 decideWriteBlock（不新增第二份判定），提示落在 stderr 字段尾部——结果形状不变，
+// 插件的 run_js 把它打印在「--- stderr ---」段里。
+describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8）', () => {
+  const itSeatbelt = process.platform === 'darwin' ? it : it.skip;
+  let tmpHome = '';
+  let origHome: string | undefined;
+  beforeAll(() => {
+    origHome = process.env.HOME;
+    // HOME 建在 /private/var/tmp 而不是 os.tmpdir()：后者是 confined 可写面的一部分（policy.tmpDir），
+    // 家目录落在里面的话「工作空间外的普通路径」探针写得进，负控制就测不出东西（seatbelt-behavior 同款理由）
+    tmpHome = fs.mkdtempSync(process.platform === 'darwin' ? '/private/var/tmp/momo-sbxexec-home-' : path.join(os.tmpdir(), 'momo-sbxexec-home-'));
+    process.env.HOME = tmpHome; // 最后一步才改 env：探针指向 <临时 HOME>/.zshrc，不是真实的
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+  beforeEach(() => {
+    __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' });
+    __setSandboxStateForTest({ platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec', available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0 });
+  });
+
+  const run = (script: string): Promise<ReturnType<typeof execSandboxed>> =>
+    execSandboxed({ argv: [NODE, '-e', script], cwd: tmpWs, timeoutMs: 10_000, maxOutputBytes: 64 * 1024, env: ENV });
+
+  itSeatbelt('seatbelt 下写自启动位置被拒：裸 EPERM 之后逐字附 PROTECTED_WRITE_HINT，文件没被建出来', async () => {
+    const r = await run("require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')");
+    expect(r.spawnTag).toContain('seatbelt/');
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr).toMatch(/operation not permitted/i);
+    // 提示在尾、原报错在前
+    expect(r.stderr.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(PROTECTED_WRITE_HINT));
+    expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
+  });
+
+  itSeatbelt('负控制：seatbelt 下写工作空间外的普通路径被拒——只有裸 EPERM，不附自启动提示', async () => {
+    const r = await run("require('node:fs').appendFileSync(require('node:os').homedir() + '/momo-plain-probe', 'x')");
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr).toMatch(/operation not permitted/i);
+    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+    expect(fs.existsSync(path.join(tmpHome, 'momo-plain-probe'))).toBe(false);
+  });
+
+  it('负控制：非沙箱 tag（permissive 降级直跑）下同形输出不附提示——没有沙箱，EPERM 是真实权限', async () => {
+    __setSandboxSettingsForTest({ mode: 'permissive', networkPolicy: 'deny', writePolicy: 'confined' });
+    __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测钉 plain', windowsShell: null, executionPolicy: null, probedAt: 0 });
+    const r = await run("console.error('/bin/bash: ' + require('node:os').homedir() + '/.zshrc: Operation not permitted'); process.exit(1)");
+    expect(r.spawnTag).toContain('unsandboxed');
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
   });
 });
