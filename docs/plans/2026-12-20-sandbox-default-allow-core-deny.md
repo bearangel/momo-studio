@@ -162,7 +162,7 @@ git commit -m "feat(sandbox): 敏感清单去掉 ~/.docker，新增自启动位�
 
 夹具：`mkPolicy` 默认 `protectedWritePaths: ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']`，两个 `fd` 夹具同值。删掉旧用例「骨架：deny default…」「网络关 → 无 network 放行…」「/dev/null 写入常态放行」的旧断言与两段 inline 快照，按下面重写。
 
-实施期修订（2026-12-21，控制者裁定）：旧用例「敏感目录生成后置 deny 规则（覆盖前置 allow read）」一并删除——它断言读 deny 排在 `(allow file-read* (subpath "/"))` 之后，新 profile 没有这一行、`indexOf` 得 -1、断言空转；同一事实由下面的「凭据目录读 deny 在 allow default 之后」接住。「confined」用例里 workspace 的断言引用 `policy.workspaceDir`——`mkPolicy` 的 `workspaceDir` 是 `mkdtempSync` 出来的随机路径，不是快照夹具的固定值，原稿写死的 `/Users/dev/snapshot-ws` 必红。
+实施期修订（2026-12-21，控制者裁定）：旧用例「敏感目录生成后置 deny 规则（覆盖前置 allow read）」一并删除——它断言读 deny 排在 `(allow file-read* (subpath "/"))` 之后，新 profile 没有这一行、`indexOf` 得 -1、断言空转；同一事实由下面的「凭据目录读 deny 在 allow default 之后」接住。「confined」用例里 workspace 的断言引用 `policy.workspaceDir`——`mkPolicy` 的 `workspaceDir` 是 `mkdtempSync` 出来的随机路径，不是快照夹具的固定值，原稿写死的 `/Users/dev/snapshot-ws` 必红。原则锁由 9 个拼写黑名单改成白名单（任务评审 Important，控制者裁定）：每个以 `(allow ` 开头的行必须恰为 `(allow default)`、以 `(allow file-write* ` 开头、或恰为三目标 signal 放行，并在 `networkEnabled` × `writeScope` × `extraWriteDirs` 的八种组合上各检一遍——两段快照只盖住 net-off × 空 `extraWriteDirs` 的两种写域，黑名单又拦不住 `(allow mach*)` 这类不在清单里的拼写；用例里的实现比裁定多两处收紧（行先 `trim`、全文 `(allow ` 出现次数等于行首 allow 行数），拦住缩进的 allow 与藏进别的规则同一行的 allow。
 
 ```ts
 it('骨架：allow default 居首，不再有 deny default', () => {
@@ -172,11 +172,29 @@ it('骨架：allow default 居首，不再有 deny default', () => {
   expect(p).not.toContain('(deny default)');
 });
 
-it('原则锁：不含任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
-  const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
-  for (const banned of ['(allow iokit-open', '(allow ipc-posix', '(allow process-info', '(allow pseudo-tty',
-    '(allow mach-lookup', '(allow file-ioctl', '(allow sysctl-read', '(allow process-exec', '(allow file-map-executable']) {
-    expect(p).not.toContain(banned);
+it('原则锁：allow 行只有 default / 写域放行 / 三目标 signal 三类，不留任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
+  // 白名单而不是拼写黑名单——(allow mach*)、(allow process-fork) 这类不在任何拼写清单里的
+  // 兼容放行也要拦。两段快照只盖住 net-off × 空 extraWriteDirs 的两种写域，这里把
+  // networkEnabled × writeScope × extraWriteDirs 的八种组合都检一遍。
+  const signalAllow = '(allow signal (target self) (target children) (target same-sandbox))';
+  for (const networkEnabled of [true, false]) {
+    for (const writeScope of ['confined', 'full-disk'] as const) {
+      for (const extraWriteDirs of [[], ['/Users/dev/.rustup']]) {
+        const combo = `networkEnabled=${networkEnabled} writeScope=${writeScope} extraWriteDirs=${extraWriteDirs.length} 个`;
+        const p = renderSeatbeltProfile(mkPolicy({ networkEnabled, writeScope, extraWriteDirs }));
+        const allowLines = p.split('\n').map((l) => l.trim())
+          .filter((l) => l !== '' && !l.startsWith(';') && l.startsWith('(allow '));
+        // 非空转：过滤器至少要认出 (allow default)，否则下面的循环一次都不跑
+        expect(allowLines, `${combo}：没有认出任何 allow 行`).toContain('(allow default)');
+        for (const line of allowLines) {
+          const whitelisted = line === '(allow default)' || line.startsWith('(allow file-write* ') || line === signalAllow;
+          expect(whitelisted, `${combo}：出现白名单之外的 allow 行「${line}」`).toBe(true);
+        }
+        // allow 不藏在别的行里（`(deny x) (allow y)` 同一行两条时行首检查看不见）：全文出现次数 = 行首 allow 行数
+        const occurrences = p.split('(allow ').length - 1;
+        expect(occurrences, `${combo}：有 allow 不在行首`).toBe(allowLines.length);
+      }
+    }
   }
 });
 
