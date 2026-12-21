@@ -147,17 +147,23 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。
  * 正向规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
  * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案
- * （反向规则、大小写折叠与 Unicode 归一化是文件写侧独有，不在同步锁的表里）。
+ * （反向规则与大小写折叠是文件写侧独有，不在同步锁的表里；Unicode 归一化两侧同做——都调 nfcIfDarwin，在表里）。
  */
+/**
+ * 路径比较前的 Unicode 归一化（整分支评审 M2，2026-12-22；修复波 A10 起两侧共用）：APFS 归一化不敏感，
+ * 家目录名含可分解字符时 HOME 取 NFC、路径用 NFD 拼写（或反过来）是同一个目录——darwin 上两侧一起归一到
+ * NFC 再比；linux 精确比较、win32 不动（NTFS 对归一化敏感）。两个消费点：文件写侧的 isProtectedWritePath
+ *（与大小写折叠叠在一起）与 bash 侧的提示判定（agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths）
+ * ——同一个判法，由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案。
+ */
+export function nfcIfDarwin(s: string): string {
+  return process.platform === 'darwin' ? s.normalize('NFC') : s;
+}
+
 export function isProtectedWritePath(rawPath: string, home: string): boolean {
   const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
-  // Unicode 归一化（整分支评审 M2）：APFS 归一化不敏感，家目录名含可分解字符时 HOME 取 NFC、路径用
-  // NFD 拼写（或反过来）是同一个目录——darwin 上两侧一起归一到 NFC 再比。linux 精确比较、win32 只折
-  // 大小写，都不动（NTFS 对归一化敏感）。
-  const fold = (s: string): string => {
-    const lower = caseInsensitive ? s.toLowerCase() : s;
-    return process.platform === 'darwin' ? lower.normalize('NFC') : lower;
-  };
+  // Unicode 归一化见 nfcIfDarwin（bash 侧的 splitProtectedPaths 同做）；这里再叠上大小写折叠
+  const fold = (s: string): string => nfcIfDarwin(caseInsensitive ? s.toLowerCase() : s);
   const p = fold(realpath(rawPath));
   const realHome = realpath(home);
   const homes = realHome === home ? [home] : [home, realHome];

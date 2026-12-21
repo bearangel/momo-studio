@@ -284,6 +284,40 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
       .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
   });
 
+  // 整分支评审修复波 A10（2026-12-22，控制者裁定）：bash 侧与文件写侧同一判法。APFS 归一化不敏感——家目录名
+  // 含可分解字符时 HOME 取 NFC、路径用 NFD 拼写（或反过来）是同一个目录；提示层此前只做精确比较，另一种拼写
+  // 的自启动路径认不出，写失败照常走授权卡（授权卡放不开它，只会空转到轮次上限）。darwin 上两侧归一到 NFC
+  // 再比（与 isProtectedWritePath 同一个 nfcIfDarwin）；linux / win32 不归一——按平台写条件期望，不 mock。
+  it('NFD 拼写的自启动路径 → 同样只算 protectedOnly（darwin）；linux / win32 精确比较，不命中', () => {
+    const nfcHome = '/Users/café';
+    const nfdHome = nfcHome.normalize('NFD');
+    expect(nfdHome).not.toBe(nfcHome); // 前提：确实是两种拼写
+    const tags = ['seatbelt/net-on', 'seatbelt/net-on/fdw'] as const;
+    // 清单按 NFC 的 home 建、错误行里的路径用 NFD 拼写——文件形态与目录形态
+    for (const err of [
+      `/bin/bash: ${nfdHome}/.zshrc: Operation not permitted`,
+      `mkdir: ${nfdHome}/Library/LaunchAgents/x.plist: Operation not permitted`,
+    ]) {
+      for (const tag of tags) {
+        const d = decideWriteBlock(tag, 'true >> ~/.zshrc', err, '', '/ws', nfcHome);
+        if (process.platform === 'darwin') {
+          expect(d, `${tag}：${err}`).toEqual({ blocked: false, dirs: [], protectedOnly: true });
+        } else {
+          expect(d.protectedOnly, `${tag}：${err}`).toBe(false);
+          expect(d.blocked, `${tag}：${err}`).toBe(true);
+        }
+      }
+    }
+    // 反方向：清单按 NFD 的 home 建、路径用 NFC 拼写
+    for (const tag of tags) {
+      expect(decideWriteBlock(tag, 'true >> ~/.zshrc', `/bin/bash: ${nfcHome}/.zshrc: Operation not permitted`, '', '/ws', nfdHome).protectedOnly)
+        .toBe(process.platform === 'darwin');
+    }
+    // splitProtectedPaths 的 others 保留原拼写（归一化只用于比较）
+    expect(splitProtectedPaths([`${nfdHome}/.cargo/registry/a`], [`${nfcHome}/.zshrc`]))
+      .toEqual({ others: [`${nfdHome}/.cargo/registry/a`], protectedHit: false });
+  });
+
   it('签名命中但提取不到路径 → 行为不变（blocked、dirs 空）', () => {
     expect(decideWriteBlock('seatbelt/net-on', 'make', 'Operation not permitted', '', '/ws', '/h'))
       .toEqual({ blocked: true, dirs: [], protectedOnly: false });

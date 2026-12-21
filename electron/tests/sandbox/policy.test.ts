@@ -229,9 +229,9 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
   // splitProtectedPaths 里还有一份——policy.ts 不能 import 它（会成环）。两份在「等于条目 / 在
   // 条目之下 / 与条目无关」三类输入上必须同答案。isProtectedWritePath 另有反向规则（条目的真祖先
   // 也命中），bash 侧不跟——它是错误文本解析，内核端的强制在 seatbelt profile（逐条目 subpath deny +
-  // 祖先目录 literal deny，后者堵目录改名落位）；大小写折叠与 Unicode 归一化也只在文件写侧
-  //（bash 侧由 seatbelt 在内核层拦、不经这行比较）。所以祖先形态与 NFC / NFD 拼写的输入不在这张表里，
-  // 分别由「反向规则」「大小写折叠」「Unicode 归一化」三条锁把守。
+  // 祖先目录 literal deny，后者堵目录改名落位）；大小写折叠也只在文件写侧（bash 侧由 seatbelt 在
+  // 内核层拦、不经这行比较）。所以祖先形态与大小写变体的输入不在这张表里，分别由「反向规则」
+  //「大小写折叠」两条锁把守；Unicode 归一化两侧同做（修复波 A10），由下面那条锁把守。
   it('与 splitProtectedPaths 的命中规则同步（非祖先形态的输入同一个答案）', () => {
     const home = '/h';
     const paths = [
@@ -248,6 +248,33 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
     for (const p of paths) {
       expect(isProtectedWritePath(p, home))
         .toBe(splitProtectedPaths([p], autostartProtectedPaths(home)).protectedHit);
+    }
+  });
+
+  // 整分支评审修复波 A10（2026-12-22）：bash 侧的 splitProtectedPaths 在 darwin 上同做 NFC 归一化——与文件写侧
+  // 同一个 nfcIfDarwin、同一个判法。APFS 归一化不敏感：家目录名含可分解字符时，HOME 取 NFC、路径用 NFD 拼写
+  //（或反过来）是同一个目录；提示层此前只做精确比较，另一种拼写的自启动路径认不出，写失败照常走授权卡
+  //（授权卡放不开它）。linux 精确比较、win32 不动——两侧都不命中。按 process.platform 写条件期望，不 mock。
+  it('同步锁（Unicode 归一化）：NFC / NFD 两种拼写的自启动路径两侧同一个答案——darwin 都命中，linux / win32 都不命中', () => {
+    const nfcHome = '/Users/café';
+    const nfdHome = '/Users/cafe\u0301';
+    expect(nfcHome.normalize('NFD')).toBe(nfdHome); // 前提：确实是同一目录的两种拼写
+    const crossSpelling = process.platform === 'darwin';
+    const cases: Array<[home: string, p: string, expected: boolean]> = [
+      // 清单按一种拼写建、路径用另一种拼写（文件与目录两种条目）
+      [nfcHome, `${nfdHome}/.zshrc`, crossSpelling],
+      [nfdHome, `${nfcHome}/.config/fish/conf.d/evil.fish`, crossSpelling],
+      [nfcHome, `${nfdHome}/Library/LaunchAgents/x.plist`, crossSpelling],
+      // 同一种拼写：与平台无关地命中
+      [nfcHome, `${nfcHome}/.zshrc`, true],
+      [nfdHome, `${nfdHome}/.zshrc`, true],
+      // 邻居不算：归一化不改变「等于条目或在条目之下」的规则
+      [nfcHome, `${nfdHome}/.zshrc.bak`, false],
+      [nfcHome, `${nfdHome}/.config/foo/x.conf`, false],
+    ];
+    for (const [home, p, expected] of cases) {
+      expect(isProtectedWritePath(p, home), `${p} @ ${JSON.stringify(home)}`).toBe(expected);
+      expect(splitProtectedPaths([p], autostartProtectedPaths(home)).protectedHit, `${p} @ ${JSON.stringify(home)}`).toBe(expected);
     }
   });
 });

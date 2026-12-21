@@ -10,10 +10,11 @@
 // 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写侧不在这里判——住
 // sandbox/policy.ts 的 isProtectedWritePath（叶子模块，import 不了本文件），由 WorkspaceFS 的
 // 写模式调用；命中规则与此处的 splitProtectedPaths 相同，两份由 tests/sandbox/policy.test.ts
-// 的同步锁钉成同一个答案（Task 4b）。
+// 的同步锁钉成同一个答案（Task 4b；darwin 上的 NFC 归一化两侧同调 policy.ts 的 nfcIfDarwin——
+// 2026-12-22 整分支评审修复波 A10）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { autostartProtectedPaths } from '../../sandbox/policy';
+import { autostartProtectedPaths, nfcIfDarwin } from '../../sandbox/policy';
 
 /** 写拒绝签名（合并扫描 stderr+stdout——cargo 家族错误打 stdout，实录教训） */
 const WRITE_DENY_SIGNATURES: readonly RegExp[] = [
@@ -181,15 +182,22 @@ export const PROTECTED_WRITE_HINT =
  * `x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的邻居不算）。`others` 是未命中的
  * 原样路径，留给授权。生产里只由下面的 splitProtectedWrite 调它——四处调用点都经那一个
  * 核心（单测直接断言规则）。
+ * Unicode 归一化（2026-12-22 整分支评审修复波 A10）：darwin 上两侧一起归一到 NFC 再比——与文件写侧的
+ * isProtectedWritePath 同一个 nfcIfDarwin、同一个判法（tests/sandbox/policy.test.ts 的同步锁）。APFS 归一化
+ * 不敏感，家目录名含可分解字符时 HOME 取 NFC、错误行里的路径用 NFD 拼写（或反过来）是同一个目录；只做
+ * 精确比较的话提示层认不出，自启动位置的写失败照常走授权卡。归一化只用于比较：others 保留原拼写。
+ * 大小写不折——bash 侧由 seatbelt 在内核层拦，提示层对大小写变体的认定是另一回事（评审 M9 只记文档）。
  */
 export function splitProtectedPaths(
   paths: string[],
   protectedPaths: readonly string[],
 ): { others: string[]; protectedHit: boolean } {
+  const protectedFolded = protectedPaths.map(nfcIfDarwin);
   const others: string[] = [];
   let protectedHit = false;
   for (const p of paths) {
-    const hit = protectedPaths.some((x) => p === x || p.startsWith(`${x}/`));
+    const folded = nfcIfDarwin(p);
+    const hit = protectedFolded.some((x) => folded === x || folded.startsWith(`${x}/`));
     if (hit) protectedHit = true;
     else others.push(p);
   }
