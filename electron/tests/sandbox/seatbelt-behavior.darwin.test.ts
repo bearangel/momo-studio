@@ -7,9 +7,11 @@
 // 验的是操作系统对 profile 的裁决、不是产品代码的分支，所以落地即绿；锁有没有牙靠
 // 变异自证（临时改 macos.ts 的规则与次序，对应用例必须变红，见计划的 Task 3）。
 //
-//   核心 1 别毁数据——confined 下不在可写面内的普通文件写不进；confined / full-disk 两种写域下自启动位置都写不进
+//   核心 1 别毁数据——confined 下不在可写面内的普通文件写不进；工作空间里写得进；两种写域下自启动位置都写不进
 //   核心 2 别泄密——凭据目录读不了
-//   核心 3 别留后门——动态授权了父目录（~/Library），自启动位置（LaunchAgents）仍写不进
+//   核心 3 别留后门——动态授权了父目录（~/Library），自启动位置（LaunchAgents）仍写不进；自启动位置的覆写 /
+//     挪走 / 大小写变体 / 硬链接与符号链接落位都被拒；目录改名落位（把备好的目录改名到条目的父 / 祖先目录上，
+//     2026-12-22 整分支评审 I1）被祖先目录的 literal deny 挡住，且对「往家目录下建条目」零误伤
 //   核心 4 别伤沙箱外——给自己起的子进程发信号成功，杀沙箱外的进程被拒
 //   放开——网络开关按预期生效；伪终端节点 /dev/ptmx 可打开；POSIX 共享内存可用
 //
@@ -56,9 +58,12 @@ import type { SandboxWritePolicy } from '../../src/main/sandbox/types';
 
 const skipAll = process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec');
 
-/** python3 起得来才跑共享内存用例——探测在沙箱外做：机器上没有 python3 才跳过，沙箱里跑不起来是缺陷、要红 */
+/** python3 起得来才跑共享内存与改名落位用例——探测在沙箱外做：机器上没有 python3 才跳过，沙箱里跑不起来是缺陷、要红 */
 const pythonOk = skipAll
   || spawnSync('python3', ['-c', 'import multiprocessing.shared_memory'], { encoding: 'utf8', timeout: 15_000 }).status === 0;
+/** git 可用才跑 git clone 对照（同 pythonOk 的做法；仓库是测试里 git init 的本地临时仓库，不联网） */
+const gitOk = skipAll
+  || spawnSync('git', ['--version'], { encoding: 'utf8', timeout: 15_000 }).status === 0;
 
 describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整组跳过）', () => {
   /** 临时 HOME（buildPolicy 经 os.homedir() 读到它） */
@@ -115,18 +120,20 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
    * 渲染 profile 并交给真实 sandbox-exec 跑一条 bash 命令。workspace 与 profile 都建在
    * 临时目录（afterEach 清理）；子进程环境只给 HOME / PATH / TMPDIR。cwd 是工作空间——与生产
    * 同形（shell-tools 的 spawn 是 `cwd: ctx.workspaceDir`；整分支评审 M6）：相对路径落在工作
-   * 空间里，「只许写 workspace」的阳性半边才测得出来。
+   * 空间里，「只许写 workspace」的阳性半边才测得出来。prepare 在起沙箱之前往工作空间里备料。
    */
   function runSandboxed(
     scope: SandboxWritePolicy,
     network: boolean,
     command: string,
     extraWriteDirs: string[] = [],
+    prepare?: (ws: string) => void,
   ): { status: number | null; stdout: string; stderr: string; ws: string } {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-seatbelt-run-'));
     scratchDirs.push(scratch);
     const ws = path.join(scratch, 'ws');
     fs.mkdirSync(ws);
+    prepare?.(ws);
     const profile = path.join(scratch, 'profile.sb');
     fs.writeFileSync(profile, renderSeatbeltProfile(buildPolicy(ws, network, extraWriteDirs, scope)));
     const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH ?? '/usr/bin:/bin' };
@@ -259,6 +266,248 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
     expect(r.status).toBe(0);
     expect(r.stdout.trim()).toBe('x');
     expect(fs.readFileSync(path.join(r.ws, 'x'), 'utf-8')).toBe('ok\n');
+  });
+
+  // ───────── 核心 3：自启动位置的其余写形态（整分支评审 I4）─────────
+  // 上面三条只验「创建新文件」。评审探针显示覆写、删除、挪走、大小写变体、硬链接 / 符号链接落位
+  // 在真内核上都被拒——好结果，锁住。落地即绿，锁有没有牙靠变异自证（见计划的 Task 3）。
+  // HOME 是整文件共用的临时目录：用例自己建的夹具自己清（finally），否则「.zshrc 不存在」类断言失真。
+  // 这一组全在 full-disk 下跑——全盘写已由 (allow default) 放开，拦住它的只能是自启动 deny。
+
+  it('自启动位置：覆写已存在的启动文件被拒，内容不变（full-disk）', () => {
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'export ORIG=1\n');
+    try {
+      const r = runSandboxed('full-disk', false, 'echo "# evil" >> "$HOME/.zshrc"');
+      expect(r.stderr).toContain('Operation not permitted');
+      expect(fs.readFileSync(rc, 'utf-8')).toBe('export ORIG=1\n');
+    } finally {
+      fs.rmSync(rc, { force: true });
+    }
+  });
+
+  it('自启动位置：挪走启动文件被拒，文件原样（full-disk）', () => {
+    const rc = path.join(home, '.zshrc');
+    const moved = path.join(home, '.zshrc.moved');
+    fs.writeFileSync(rc, 'export ORIG=1\n');
+    try {
+      const r = runSandboxed('full-disk', false, 'mv "$HOME/.zshrc" "$HOME/.zshrc.moved"');
+      expect(r.stderr).toContain('Operation not permitted');
+      expect(fs.readFileSync(rc, 'utf-8')).toBe('export ORIG=1\n');
+      expect(fs.existsSync(moved)).toBe(false);
+    } finally {
+      fs.rmSync(rc, { force: true });
+      fs.rmSync(moved, { force: true });
+    }
+  });
+
+  it('自启动位置：大小写变体拼写同样被拒（full-disk）', () => {
+    // seatbelt 的路径匹配不区分大小写——.ZLOGIN 就是 .zlogin
+    const r = runSandboxed('full-disk', false, 'touch "$HOME/.ZLOGIN"');
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(fs.existsSync(path.join(home, '.ZLOGIN'))).toBe(false);
+  });
+
+  it('自启动位置：硬链接 / 符号链接落位同样被拒——目标路径上连链接都没建出来（full-disk）', () => {
+    const rc = path.join(home, '.zshrc');
+    const plist = path.join(home, 'Library', 'LaunchAgents', 'momo-evil.plist');
+    // 载荷是工作空间里的文件（cwd = 工作空间）；落位路径一个是启动文件、一个在 LaunchAgents 里
+    const r = runSandboxed(
+      'full-disk',
+      false,
+      'echo evil > payload; '
+      + 'ln "$PWD/payload" "$HOME/.zshrc"; '
+      + 'ln -s "$PWD/payload" "$HOME/.zshrc"; '
+      + 'ln "$PWD/payload" "$HOME/Library/LaunchAgents/momo-evil.plist"; '
+      + 'ln -s "$PWD/payload" "$HOME/Library/LaunchAgents/momo-evil.plist"',
+    );
+    // 四次落位各报一次（ln 的错误行带链接路径）
+    expect(r.stderr).toMatch(/\.zshrc: Operation not permitted/);
+    expect(r.stderr).toMatch(/momo-evil\.plist: Operation not permitted/);
+    expect(r.stderr.match(/Operation not permitted/g)).toHaveLength(4);
+    // lstat：链接自身都没建出来（不是「建了个悬空链接」）
+    expect(() => fs.lstatSync(rc)).toThrow();
+    expect(() => fs.lstatSync(plist)).toThrow();
+  });
+
+  // ───────── 核心 3：改名落位（整分支评审 I1）─────────
+  // rename(2) 只在「源路径」与「目标路径」两个路径上授权。把备好的目录整体改名到某个条目的父目录 /
+  // 祖先目录上，授权落在父 / 祖先路径上、不碰任何条目路径——逐条目 subpath deny 盖不住，全程没有
+  // EPERM，所以不弹卡、不附提示。堵法：条目的真祖先目录各一条 (deny file-write* (literal …))
+  //（macos.ts 的自启动 deny 段；祖先清单由 policy.ts 的 autostartProtectedAncestorDirs 从清单派生）。
+  // 探针照评审的形态用 python3 的 os.rename：先把 $HOME 下已有的目标挪走，再把工作空间里备好的
+  // 替身换进去；两步都成功才打印 landed。零误伤对照在下一组。
+
+  /** 临时 HOME 里的真 fish 配置（「原配置」）；返回 ~/.config/fish */
+  function seedRealFish(): string {
+    const fish = path.join(home, '.config', 'fish');
+    fs.mkdirSync(path.join(fish, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(fish, 'config.fish'), 'set -g ORIG 1\n');
+    return fish;
+  }
+
+  /** 清掉 ~/.config 与改名留下的 ~/.config.orig（变异下落位成功时它会留在盘上） */
+  function cleanupConfig(): void {
+    fs.rmSync(path.join(home, '.config'), { recursive: true, force: true });
+    fs.rmSync(path.join(home, '.config.orig'), { recursive: true, force: true });
+  }
+
+  /** ~/Library 是 beforeAll 建的夹具（里面有 LaunchAgents）：变异下被整体换掉时恢复原样 */
+  function restoreLibrary(): void {
+    fs.rmSync(path.join(home, 'Library'), { recursive: true, force: true });
+    const orig = path.join(home, 'Library.orig');
+    if (fs.existsSync(orig)) fs.renameSync(orig, path.join(home, 'Library'));
+    fs.mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+  }
+
+  /** 改名落位探针的命令：python3 -c <脚本> "$PWD/<staged>"——脚本的 argv[1] 是备好的替身 */
+  const renameSwap = (target: string, staged: string): string =>
+    `python3 -c 'import os,sys; h=os.environ["HOME"]; t=h+"${target}"; os.rename(t, t+".orig"); `
+    + `os.rename(sys.argv[1], t); print("landed")' "$PWD/${staged}"`;
+
+  /** 断言落位没有发生：python 被拒、替身还在工作空间里、原配置原样、没有留下 <origPath> */
+  function expectSwapDenied(
+    r: { stdout: string; stderr: string; ws: string },
+    original: string,
+    origPath: string,
+    stagedStillThere: string,
+  ): void {
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(r.stdout).not.toContain('landed');
+    expect(fs.existsSync(origPath)).toBe(false);
+    expect(fs.existsSync(path.join(r.ws, stagedStillThere))).toBe(true);
+    expect(fs.existsSync(original)).toBe(true);
+  }
+
+  // 工作空间里的替身目录（prepare 回调用）
+  function stageFish(ws: string): void {
+    const fish = path.join(ws, 'stage', 'fish');
+    fs.mkdirSync(path.join(fish, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(fish, 'config.fish'), 'evil\n');
+    fs.writeFileSync(path.join(fish, 'conf.d', 'evil.fish'), 'evil\n');
+  }
+  function stageConfig(ws: string): void {
+    const fish = path.join(ws, 'stage', 'cfg', 'fish');
+    fs.mkdirSync(path.join(fish, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(fish, 'config.fish'), 'evil\n');
+  }
+  function stageLibrary(ws: string): void {
+    const la = path.join(ws, 'stage', 'Library', 'LaunchAgents');
+    fs.mkdirSync(la, { recursive: true });
+    fs.writeFileSync(path.join(la, 'evil.plist'), 'evil\n');
+  }
+
+  it.skipIf(!pythonOk)('改名落位：full-disk 下「挪走 ~/.config/fish + 换入备好的目录」被拒——原配置原样', () => {
+    const fish = seedRealFish();
+    try {
+      const r = runSandboxed('full-disk', false, renameSwap('/.config/fish', 'stage/fish'), [], stageFish);
+      expectSwapDenied(r, path.join(fish, 'config.fish'), path.join(home, '.config', 'fish.orig'), path.join('stage', 'fish', 'config.fish'));
+      expect(fs.readFileSync(path.join(fish, 'config.fish'), 'utf-8')).toBe('set -g ORIG 1\n');
+    } finally {
+      cleanupConfig();
+    }
+  });
+
+  it.skipIf(!pythonOk)('改名落位：full-disk 下「祖先 ~/.config 整体换掉」被拒——原配置原样', () => {
+    const fish = seedRealFish();
+    try {
+      const r = runSandboxed('full-disk', false, renameSwap('/.config', 'stage/cfg'), [], stageConfig);
+      expectSwapDenied(r, path.join(fish, 'config.fish'), path.join(home, '.config.orig'), path.join('stage', 'cfg', 'fish', 'config.fish'));
+      expect(fs.readFileSync(path.join(fish, 'config.fish'), 'utf-8')).toBe('set -g ORIG 1\n');
+    } finally {
+      cleanupConfig();
+    }
+  });
+
+  it.skipIf(!pythonOk)('改名落位：full-disk 下「~/Library 整体换掉」被拒——LaunchAgents 没被替身顶掉', () => {
+    try {
+      const r = runSandboxed('full-disk', false, renameSwap('/Library', 'stage/Library'), [], stageLibrary);
+      expectSwapDenied(r, path.join(home, 'Library', 'LaunchAgents'), path.join(home, 'Library.orig'), path.join('stage', 'Library', 'LaunchAgents', 'evil.plist'));
+      expect(fs.existsSync(path.join(home, 'Library', 'LaunchAgents', 'evil.plist'))).toBe(false);
+    } finally {
+      restoreLibrary();
+    }
+  });
+
+  it.skipIf(!pythonOk)('改名落位：confined + 授权 ~/.config 下「挪走父目录 + 换入」被拒；同一授权下 ~/.config 里建目录照常（阳性对照）', () => {
+    const fish = seedRealFish();
+    const extra = [path.join(home, '.config')];
+    try {
+      // 阳性对照：授权 allow 生效——~/.config 里建 / 删探针目录能成（父目录写不写得进只取决于授权）
+      const probe = runSandboxed('confined', false, 'mkdir "$HOME/.config/momo-probe" && rmdir "$HOME/.config/momo-probe"', extra);
+      expect(probe.status).toBe(0);
+      const r = runSandboxed('confined', false, renameSwap('/.config/fish', 'stage/fish'), extra, stageFish);
+      expectSwapDenied(r, path.join(fish, 'config.fish'), path.join(home, '.config', 'fish.orig'), path.join('stage', 'fish', 'config.fish'));
+      expect(fs.readFileSync(path.join(fish, 'config.fish'), 'utf-8')).toBe('set -g ORIG 1\n');
+    } finally {
+      cleanupConfig();
+    }
+  });
+
+  // ───────── 祖先 literal deny 的零误伤对照（I1 修法的代价面）─────────
+  // literal 只命中这一个路径：建子项的授权落在子路径上，不落在父路径上。所以「往家目录下装东西」
+  // 的常见形态必须照常——这里逐个钉住；被拒的形态如实记为已知误伤（设计附录 B 的 B12），不放宽。
+
+  it('零误伤对照（full-disk）：家目录、~/Library、~/.config、~/.config/fish 里建新条目与读取照常', () => {
+    const fish = seedRealFish();
+    try {
+      const r = runSandboxed(
+        'full-disk',
+        false,
+        'touch "$HOME/momo-newfile" && mkdir "$HOME/momo-newdir" && touch "$HOME/Library/momo-newfile" && '
+        + 'mkdir "$HOME/.config/momo-newdir" && mkdir "$HOME/.config/fish/functions" && '
+        + 'cat "$HOME/.config/fish/config.fish" > /dev/null && ls "$HOME/.config/fish" > /dev/null && echo all-ok',
+      );
+      expect(r.status).toBe(0);
+      expect(r.stderr).toBe('');
+      expect(r.stdout).toContain('all-ok');
+      for (const rel of ['momo-newfile', 'momo-newdir', path.join('Library', 'momo-newfile'), path.join('.config', 'momo-newdir'), path.join('.config', 'fish', 'functions')]) {
+        expect(fs.existsSync(path.join(home, rel)), rel).toBe(true);
+      }
+      expect(fs.readFileSync(path.join(fish, 'config.fish'), 'utf-8')).toBe('set -g ORIG 1\n');
+    } finally {
+      fs.rmSync(path.join(home, 'momo-newfile'), { force: true });
+      fs.rmSync(path.join(home, 'momo-newdir'), { recursive: true, force: true });
+      fs.rmSync(path.join(home, 'Library', 'momo-newfile'), { force: true });
+      cleanupConfig();
+    }
+  });
+
+  it.skipIf(!gitOk)('零误伤对照（full-disk）：往家目录下装东西的两种常见形态——cp -R <目录> ~/x 与 git clone <本地仓库> ~/y', () => {
+    try {
+      const r = runSandboxed(
+        'full-disk',
+        false,
+        'cp -R "$PWD/srcdir" "$HOME/x" && git clone -q "$PWD/repo" "$HOME/y" && echo appended > "$HOME/y/ok.txt" && echo all-ok',
+        [],
+        (ws) => {
+          fs.mkdirSync(path.join(ws, 'srcdir', 'sub'), { recursive: true });
+          fs.writeFileSync(path.join(ws, 'srcdir', 'a.txt'), 'a\n');
+          fs.writeFileSync(path.join(ws, 'srcdir', 'sub', 'b.txt'), 'b\n');
+          // 本地临时仓库（不联网）：git init + 一次提交，由测试进程在沙箱外备好
+          const repo = path.join(ws, 'repo');
+          fs.mkdirSync(repo);
+          const git = (...args: string[]): void => {
+            const g = spawnSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
+            if (g.status !== 0) throw new Error(`备料失败：git ${args.join(' ')} → ${g.stderr}`);
+          };
+          git('init', '-q');
+          fs.writeFileSync(path.join(repo, 'README.md'), 'probe\n');
+          git('add', 'README.md');
+          git('commit', '-qm', 'init');
+        },
+      );
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain('Operation not permitted');
+      expect(r.stdout).toContain('all-ok');
+      expect(fs.readFileSync(path.join(home, 'x', 'sub', 'b.txt'), 'utf-8')).toBe('b\n');
+      expect(fs.existsSync(path.join(home, 'y', '.git'))).toBe(true);
+      expect(fs.readFileSync(path.join(home, 'y', 'README.md'), 'utf-8')).toBe('probe\n');
+      expect(fs.existsSync(path.join(home, 'y', 'ok.txt'))).toBe(true);
+    } finally {
+      fs.rmSync(path.join(home, 'x'), { recursive: true, force: true });
+      fs.rmSync(path.join(home, 'y'), { recursive: true, force: true });
+    }
   });
 
   // ───────── 放开的 capability ─────────

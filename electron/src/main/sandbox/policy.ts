@@ -77,6 +77,46 @@ export function autostartProtectedPaths(home: string): string[] {
 }
 
 /**
+ * 自启动条目的真祖先目录（2026-12-22 整分支评审 I1）：由上面的清单**派生**，不另写一份。
+ * 为什么要它：rename(2) 只在「源路径」与「目标路径」两个路径上授权。把备好的目录整体改名到某个
+ * 条目的父 / 祖先目录上（`rename(stage/fish → ~/.config/fish)`、`rename(~/.config → ~/.config.orig)`），
+ * 授权落在祖先路径上、不碰任何条目路径——逐条目 subpath deny 盖不住，全程没有 EPERM，所以不弹卡、
+ * 不附提示。macos.ts 的自启动 deny 段对每个祖先各渲染一条 `(deny file-write* (literal …))`：
+ * literal 只命中这一个路径，建子项的授权落在子路径上，`touch ~/newfile`、`mkdir ~/.config/newdir`
+ * 照常（tests/sandbox/seatbelt-behavior.darwin.test.ts 的零误伤对照）。
+ * 次序：浅的在前，同一深度按清单里首次出现的次序——当前清单恰为 `~`、`~/Library`、`~/.config`、
+ * `~/.config/fish` 四条（tests/sandbox/policy.test.ts 逐条锁）。只到 home 为止，home 之上的目录不进清单。
+ * Linux 的 buildBwrapArgs 不消费本清单（设计 §7 的第三处不对齐，待 Linux 实机验证后才做）。
+ * 导出供单测直接断言派生形态（autostartProtectedPaths 先例）。
+ */
+export function autostartProtectedAncestorDirs(home: string): string[] {
+  const base = path.resolve(home);
+  const basePrefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
+  const seen = new Set<string>();
+  /** 深度 → 该深度上首次出现的祖先（保持首次出现的次序） */
+  const byDepth = new Map<number, string[]>();
+  for (const entry of autostartProtectedPaths(home)) {
+    // 不在 home 之下的条目（当前清单没有）：它的祖先不属于这份清单
+    if (!entry.startsWith(basePrefix)) continue;
+    let cur = path.dirname(entry);
+    for (;;) {
+      if (!seen.has(cur)) {
+        seen.add(cur);
+        const depth = cur.split(path.sep).filter((seg) => seg.length > 0).length;
+        const bucket = byDepth.get(depth);
+        if (bucket !== undefined) bucket.push(cur);
+        else byDepth.set(depth, [cur]);
+      }
+      if (cur === base) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break; // 到根仍没遇到 home（拼写异常）——不让循环悬空
+      cur = parent;
+    }
+  }
+  return [...byDepth.entries()].sort(([a], [b]) => a - b).flatMap(([, dirs]) => dirs);
+}
+
+/**
  * 文件写侧的自启动位置判定（2026-12-19 设计 §5.3；Task 4b 裁定）：一条路径是不是自启动
  * 位置。文件写工具不套 OS 沙箱——自启动位置同样没有授权出口。唯一的调用点是
  * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（最近存在祖先的 realpath
@@ -146,5 +186,7 @@ export function buildPolicy(
     // 自启动位置：与上面 sensitiveDirs 相反，刻意不做磁盘存在性过滤——目录
     // 不存在时也要挡住「创建它」这个动作（2026-12-19 设计 §5.3）
     protectedWritePaths: autostartProtectedPaths(home),
+    // 自启动条目的真祖先目录：由上面那份清单派生（整分支评审 I1，堵目录改名落位）
+    protectedWriteAncestorDirs: autostartProtectedAncestorDirs(home),
   };
 }

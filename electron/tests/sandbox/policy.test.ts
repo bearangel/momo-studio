@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildPolicy, sensitiveCandidates, autostartProtectedPaths, isProtectedWritePath, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW } from '../../src/main/sandbox/policy';
+import { buildPolicy, sensitiveCandidates, autostartProtectedPaths, autostartProtectedAncestorDirs, isProtectedWritePath, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW } from '../../src/main/sandbox/policy';
 import { splitProtectedPaths } from '../../src/main/agent/tools/sandbox-write-hint';
 
 describe('buildPolicy', () => {
@@ -57,6 +57,43 @@ describe('buildPolicy', () => {
     const p = buildPolicy(tmp, false);
     expect(p.protectedWritePaths).toEqual(autostartProtectedPaths(fs.realpathSync(os.homedir())));
     for (const x of p.protectedWritePaths) expect(x.startsWith(p.homeDir)).toBe(true);
+  });
+
+  // 整分支评审 I1（2026-12-22）：rename(2) 只在源路径与目标路径两个路径上授权——把备好的目录整体改名到
+  // 某个条目的父 / 祖先目录上，授权落在祖先路径上、不碰任何条目路径，逐条目 subpath deny 盖不住。堵法是
+  // 对「条目的真祖先目录」各一条 literal deny，祖先清单由 autostartProtectedPaths **派生**、不另写一份。
+  it('autostartProtectedAncestorDirs：由清单派生——条目的全部真祖先目录去重，浅的在前（当前清单恰为 ~、~/Library、~/.config、~/.config/fish 四条）', () => {
+    const home = '/home/t';
+    const derived = autostartProtectedAncestorDirs(home);
+    // 期望值用 path.join 构造（win32 上正斜杠字面量必红，CI 的 windows job 跑本套件）；条目与顺序即锁
+    expect(derived).toEqual([
+      path.join(home),
+      path.join(home, 'Library'),
+      path.join(home, '.config'),
+      path.join(home, '.config', 'fish'),
+    ]);
+    // 派生关系：每条都至少是一个清单条目的真祖先（按段算），且每个清单条目的每个真祖先都在里面；
+    // 不越过 home（home 之上的目录不进清单）
+    const entries = autostartProtectedPaths(home);
+    for (const a of derived) expect(entries.some((e) => e.startsWith(`${a}${path.sep}`)), a).toBe(true);
+    for (const e of entries) {
+      for (let cur = path.dirname(e); ; cur = path.dirname(cur)) {
+        expect(derived, `${e} 的祖先 ${cur}`).toContain(cur);
+        if (cur === home) break;
+      }
+    }
+    expect(derived.every((a) => a === home || a.startsWith(`${home}${path.sep}`))).toBe(true);
+    // 浅的在前：家目录第一；同一深度按清单里首次出现的次序（Library 来自第 1 条、.config 来自靠后的 fish / nushell 条目）
+    expect(derived.indexOf(path.join(home))).toBe(0);
+    expect(derived.indexOf(path.join(home, 'Library'))).toBeLessThan(derived.indexOf(path.join(home, '.config')));
+    expect(derived.indexOf(path.join(home, '.config'))).toBeLessThan(derived.indexOf(path.join(home, '.config', 'fish')));
+  });
+
+  it('buildPolicy 把祖先清单透传进 protectedWriteAncestorDirs——与 protectedWritePaths 同源（同一个 home 派生）', () => {
+    const p = buildPolicy(tmp, false);
+    expect(p.protectedWriteAncestorDirs).toEqual(autostartProtectedAncestorDirs(p.homeDir));
+    expect(p.protectedWriteAncestorDirs).toEqual(autostartProtectedAncestorDirs(fs.realpathSync(os.homedir())));
+    for (const x of p.protectedWriteAncestorDirs) expect(x.startsWith(p.homeDir)).toBe(true);
   });
 
   it('networkEnabled 透传', () => {

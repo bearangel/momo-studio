@@ -13,6 +13,9 @@ import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
 /** 自启动位置夹具：一个目录 + 一个文件，覆盖清单（policy.ts 的 autostartProtectedPaths）里的两种形态 */
 const AUTOSTART_PATHS = ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc'];
+/** 自启动条目的真祖先目录夹具（policy.ts 的 autostartProtectedAncestorDirs 对上面两条的派生结果，浅的在前）：
+ *  rename 落位的授权落在祖先路径上，逐条目 subpath deny 盖不住——每个祖先各一条 literal deny（整分支评审 I1） */
+const AUTOSTART_ANCESTOR_DIRS = ['/Users/dev', '/Users/dev/Library'];
 
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-test-'));
@@ -20,7 +23,7 @@ function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   return {
     workspaceDir: tmp, homeDir: '/Users/dev', tmpDir: '/private/var/folders/xx/T',
     sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined',
-    protectedWritePaths: AUTOSTART_PATHS, ...over,
+    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS, ...over,
   };
 }
 
@@ -103,7 +106,7 @@ describe('renderSeatbeltProfile', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
-      protectedWritePaths: AUTOSTART_PATHS,
+      protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
     };
     expect(renderSeatbeltProfile(p)).toMatchInlineSnapshot(`
       "(version 1)
@@ -115,6 +118,8 @@ describe('renderSeatbeltProfile', () => {
       (allow file-write* (regex #"^/dev/ttys[0-9]+"))
       (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
       (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-write* (literal "/Users/dev"))
+      (deny file-write* (literal "/Users/dev/Library"))
       (deny signal)
       (allow signal (target self) (target children) (target same-sandbox))
       (deny appleevent-send)
@@ -156,6 +161,27 @@ describe('renderSeatbeltProfile', () => {
     }
   });
 
+  // 整分支评审 I1（2026-12-22）：条目的真祖先目录各一条 literal deny（堵目录改名落位）——同样必须排在
+  // 全部写 allow 之后（含动态授权与 /usr/local re-allow），且跟在逐条目 subpath deny 之后（同一段）。
+  // 前一项缺失时 indexOf 得 -1、`-1 < X` 恒真——两处 indexOf 先钉住 > -1（整分支评审 M5 同款）。
+  it('祖先目录 literal deny：每个祖先一条、排在逐条目 deny 之后、全部写 allow 之后（两种写域）', () => {
+    for (const scope of ['confined', 'full-disk'] as const) {
+      const p = renderSeatbeltProfile(mkPolicy({ writeScope: scope, extraWriteDirs: ['/Users/dev/.rustup'] }));
+      const lastAllowWrite = p.lastIndexOf('(allow file-write*');
+      const lastSubpathDeny = p.lastIndexOf('(deny file-write* (subpath "/Users/dev/.zshrc"))');
+      expect(lastAllowWrite).toBeGreaterThan(-1);
+      expect(lastSubpathDeny).toBeGreaterThan(-1);
+      for (const a of AUTOSTART_ANCESTOR_DIRS) {
+        const at = p.indexOf(`(deny file-write* (literal "${a}"))`);
+        expect(at, `${scope}：缺祖先 ${a} 的 literal deny`).toBeGreaterThan(-1);
+        expect(at, `${scope}：祖先 ${a} 的 literal deny 不在全部写 allow 之后`).toBeGreaterThan(lastAllowWrite);
+        expect(at, `${scope}：祖先 ${a} 的 literal deny 不在逐条目 deny 之后`).toBeGreaterThan(lastSubpathDeny);
+        // 只用 literal、不用 subpath：subpath 会连祖先之下的全部路径一起拒（~/.config/<别的 app>、~/Library/Caches 都写不了）
+        expect(p).not.toContain(`(deny file-write* (subpath "${a}"))`);
+      }
+    }
+  });
+
   it('信号：先 deny signal，再放行 self / children / same-sandbox；没有 target others', () => {
     const p = renderSeatbeltProfile(mkPolicy());
     expect(p.indexOf('(deny signal)')).toBeLessThan(p.indexOf('(allow signal (target self) (target children) (target same-sandbox))'));
@@ -174,7 +200,7 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     workspaceDir: '/Users/dev/snapshot-ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: AUTOSTART_PATHS,
+    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
   };
 
   it('快照：allow default 已放开全盘写 → 系统目录 deny 逐条 → 凭据写 deny → /usr/local re-allow（后匹配优先——次序即正确性）', () => {
@@ -193,6 +219,8 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
       (allow file-write* (subpath "/usr/local"))
       (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
       (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-write* (literal "/Users/dev"))
+      (deny file-write* (literal "/Users/dev/Library"))
       (deny signal)
       (allow signal (target self) (target children) (target same-sandbox))
       (deny appleevent-send)
@@ -229,7 +257,7 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
     workspaceDir: '/Users/dev/ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: AUTOSTART_PATHS,
+    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
   };
 
   it('sensitiveDirs 逐条生成 file-write* deny（读写双遮蔽）', () => {

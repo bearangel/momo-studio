@@ -15,13 +15,14 @@
 //   4. 别伤沙箱外——(deny signal) 之后只放行 self / children / same-sandbox。
 //
 // 四条顺序约束（Seatbelt 后匹配优先——次序即正确性）：
-//   - (allow default) 恒居首，之后的规则才压得住它；
-//   - 信号先 (deny signal) 再放行三个目标——只写 (deny signal (target others)) 无效，
-//     2026-12-18 实测仍能杀掉沙箱外进程；
-//   - 自启动 deny 排在全部写 allow 之后，含动态授权与 /usr/local re-allow——早于任何
-//     一条 allow 都会被后匹配的 allow 压掉；
-//   - 网络关时 (deny network*) 追加且恒为最后一条；网络开时不写任何 network 规则
-//     （靠默认放行）。(deny appleevent-send) 固定在信号段之后、network 规则之前。
+//   1. (allow default) 恒居首，之后的规则才压得住它；
+//   2. 信号先 (deny signal) 再放行三个目标——只写 (deny signal (target others)) 无效，
+//      2026-12-18 实测仍能杀掉沙箱外进程；
+//   3. 自启动 deny（含祖先目录的 literal deny）排在全部写 allow 之后，含动态授权与 /usr/local
+//      re-allow——早于任何一条 allow 都会被后匹配的 allow 压掉；
+//   4. 网络关时 (deny network*) 追加且恒为最后一条；网络开时不写任何 network 规则
+//      （靠默认放行）。(deny appleevent-send) 固定在信号段之后、network 规则之前。
+//（以上四条与 AGENTS.md「架构关键点」② 的四条一一对应，改一处同步另一处。）
 //
 // 已知边界（设计 §12，本轮不收敛）：mach-lookup 全放行——macOS 关键服务（securityd /
 // keychaind 等）经 Mach 端口而非文件系统访问 Keychain，上面的 file-* 规则只管文件系统
@@ -36,7 +37,7 @@ export function escapeSeatbeltString(s: string): string {
 
 /** `(subpath "<路径>")` 过滤器——路径一律经 escapeSeatbeltString，根目录 "/" 也不例外 */
 const subpath = (p: string): string => `(subpath ${escapeSeatbeltString(p)})`;
-/** `(literal "<路径>")` 过滤器——只匹配这一个路径；设备节点用它（形态照 2026-12-19 设计 §5.2） */
+/** `(literal "<路径>")` 过滤器——只匹配这一个路径；设备节点用它（形态照 2026-12-19 设计 §5.2），自启动条目的祖先目录也用它（见下） */
 const literal = (p: string): string => `(literal ${escapeSeatbeltString(p)})`;
 
 export function renderSeatbeltProfile(policy: ShellSandboxPolicy): string {
@@ -69,6 +70,12 @@ export function renderSeatbeltProfile(policy: ShellSandboxPolicy): string {
     // re-allow）。全部用 subpath：文件路径上 subpath 只匹配它自己，目录则连内容一起；
     // 不做磁盘存在性过滤，目录不存在时也要挡住「创建它」（设计 §5.3）
     ...policy.protectedWritePaths.map((d) => `(deny file-write* ${subpath(d)})`),
+    // 核心 3 续：条目的真祖先目录各一条 literal deny（2026-12-22 整分支评审 I1）。rename(2)
+    // 只在源路径与目标路径两个路径上授权——把备好的目录整体改名到条目的父 / 祖先目录上，
+    // 授权落在祖先路径上、不碰任何条目路径，上面的逐条目 deny 盖不住、全程没有 EPERM。
+    // 用 literal 不用 subpath：只命中这一个路径，建子项（touch ~/newfile、mkdir
+    // ~/.config/newdir）的授权落在子路径上、照常。清单由 policy.ts 从条目清单派生。
+    ...policy.protectedWriteAncestorDirs.map((d) => `(deny file-write* ${literal(d)})`),
     // 核心 4：不给沙箱外进程发信号——先全拒，再放行自己、自己起的子进程与同一沙箱内的进程
     '(deny signal)',
     '(allow signal (target self) (target children) (target same-sandbox))',

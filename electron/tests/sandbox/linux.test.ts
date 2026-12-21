@@ -11,7 +11,7 @@ function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   createdTmpDirs.push(tmp);
   return {
     workspaceDir: tmp, homeDir: tmp, tmpDir: os.tmpdir(),
-    sensitiveDirs: [], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWritePaths: [], ...over,
+    sensitiveDirs: [], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWritePaths: [], protectedWriteAncestorDirs: [], ...over,
   };
 }
 
@@ -72,7 +72,7 @@ describe('buildBwrapArgs', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
-      protectedWritePaths: [],
+      protectedWritePaths: [], protectedWriteAncestorDirs: [],
     };
     expect(buildBwrapArgs(p)).toMatchInlineSnapshot(`
       [
@@ -132,7 +132,7 @@ describe('buildBwrapArgs full-disk 写域（2026-11-05 spec §5.4）', () => {
     workspaceDir: '/tmp/snapshot-ws', homeDir: '/home/snapshot', tmpDir: '/tmp',
     sensitiveDirs: ['/home/u/.ssh'], networkEnabled: false,
     extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: [],
+    protectedWritePaths: [], protectedWriteAncestorDirs: [],
   };
 
   it('次序锁：--bind / / 前置 → 敏感遮盖 → 核心 ro-bind → /usr/local re-bind 殿后', () => {

@@ -19,6 +19,10 @@ export interface ShellSandboxPolicy {
   /** 自启动位置，两种写域下都拒写、不做存在性过滤（2026-12-19 设计 §5.3）；
    * 清单见 policy.ts 的 autostartProtectedPaths */
   protectedWritePaths: string[];
+  /** protectedWritePaths 各条目的真祖先目录（由那份清单派生，见 policy.ts 的
+   * autostartProtectedAncestorDirs）：seatbelt 对每个祖先各渲染一条 literal 写 deny，
+   * 堵「把备好的目录改名到父 / 祖先目录上」的落位（2026-12-22 整分支评审 I1）；bwrap 不消费 */
+  protectedWriteAncestorDirs: string[];
   networkEnabled: boolean;
   /** 写授权目录（spec 2026-10-03 §6.2）：预置清单 ∪ 动态授权并集——展开归一
    * 后的绝对路径；空数组 = 仅工作空间/tmp 可写（默认安全方向） */
