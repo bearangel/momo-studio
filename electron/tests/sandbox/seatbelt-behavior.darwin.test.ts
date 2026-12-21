@@ -7,7 +7,7 @@
 // 验的是操作系统对 profile 的裁决、不是产品代码的分支，所以落地即绿；锁有没有牙靠
 // 变异自证（临时改 macos.ts 的规则与次序，对应用例必须变红，见计划的 Task 3）。
 //
-//   核心 1 别毁数据——confined / full-disk 两种写域下自启动位置都写不进
+//   核心 1 别毁数据——confined 下不在可写面内的普通文件写不进；confined / full-disk 两种写域下自启动位置都写不进
 //   核心 2 别泄密——凭据目录读不了
 //   核心 3 别留后门——动态授权了父目录（~/Library），自启动位置（LaunchAgents）仍写不进
 //   核心 4 别伤沙箱外——给自己起的子进程发信号成功，杀沙箱外的进程被拒
@@ -30,8 +30,10 @@
 // 验证——父目录本来就写得进，授权 allow 整条失效也看不出来（2026-12-21 实录：home 取符号链接
 // 形态时正是如此，用例照样绿、变异也不红）。/private/var/tmp 用户可写、不在可写面里
 //（inherited-fd-log.test.ts 的 S0 是同一依赖）：父目录写不写得进只取决于授权，自启动位置写不
-// 写得进只取决于自启动 deny。代价是 confined 的 ~/.zshrc 用例拦住它的是全盘写 deny——自启动
-// deny 本身的鉴别力由 full-disk 与「授权父目录」两条用例承担（变异：删掉它两条都红）。
+// 写得进只取决于自启动 deny。这个前提由「confined：拒全盘写」探针钉成断言——基目录哪天被挪回
+// os.tmpdir()，那条探针先红。代价是 confined 的 ~/.zshrc 同时被全盘写 deny 与自启动 deny 拦住
+//（合取，两条一起去掉才写得进）：全盘写 deny 的鉴别力落在那条探针上，自启动 deny 的落在
+// full-disk 与「授权父目录」两条用例上。
 //
 // sensitiveDirs 只保留磁盘上存在的凭据目录（policy.ts），所以 $home/.ssh 夹具必须在调
 // buildPolicy 之前建好，且目录非空——ls 必须真的去读目录内容才碰得到 file-read* 的 deny。
@@ -202,7 +204,18 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
   });
 
   // ───────── 核心 1 / 3：别毁数据、别留后门 ─────────
-  // home 不在 confined 的可写面里：confined 下拦住 ~/.zshrc 的是全盘写 deny（没有授权出口）；
+  // confined 的拒全盘写：探针文件不是自启动位置、用例不带授权，写不进只能是因为 (deny file-write* "/")
+  it('confined：拒全盘写——不在可写面内的普通文件写不进（不是自启动位置、不带授权）', () => {
+    // 这条同时钉住「授权父目录后自启动位置仍不可写」的前提——home 不在 confined 的可写面内：
+    // 基目录被挪回 os.tmpdir() 时这里先红（探针落进 tmpDir 的 allow），而不是让那条用例的
+    // 授权对照悄悄退化成「父目录本来就写得进」
+    const r = runSandboxed('confined', false, 'touch "$HOME/momo-plain-probe"');
+    expect(r.stderr).toContain('momo-plain-probe: Operation not permitted');
+    expect(fs.existsSync(path.join(home, 'momo-plain-probe'))).toBe(false);
+  });
+
+  // home 不在 confined 的可写面里：confined 下 ~/.zshrc 同时被全盘写 deny 与自启动 deny 拦住
+  //（合取锁——两条一起去掉才写得进，单独删任何一条它都仍被拒）；
   // full-disk 下全盘写已由 (allow default) 放开，拦住它的只能是自启动 deny 这一条规则
 
   it('自启动位置写入被拒（confined）', () => {
