@@ -86,7 +86,10 @@ describe('renderSeatbeltProfile', () => {
   it('confined：先拒全盘写，再放行 workspace / tmp、/dev/null、伪终端节点', () => {
     const policy = mkPolicy();
     const p = renderSeatbeltProfile(policy);
-    expect(p.indexOf('(deny file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(allow file-write*'));
+    // 前一项缺失时 indexOf 得 -1、`-1 < X` 恒真——先钉住它在（整分支评审 M5）
+    const denyAll = p.indexOf('(deny file-write* (subpath "/"))');
+    expect(denyAll).toBeGreaterThan(-1);
+    expect(denyAll).toBeLessThan(p.indexOf('(allow file-write*'));
     expect(p).toContain(`(allow file-write* (subpath "${policy.workspaceDir}")`);
     expect(p).toContain('(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))');
     expect(p).toContain('(allow file-write* (regex #"^/dev/ttys[0-9]+"))');
@@ -193,13 +196,17 @@ describe('renderSeatbeltProfile', () => {
 
   it('信号：先 deny signal，再放行 self / children / same-sandbox；没有 target others', () => {
     const p = renderSeatbeltProfile(mkPolicy());
-    expect(p.indexOf('(deny signal)')).toBeLessThan(p.indexOf('(allow signal (target self) (target children) (target same-sandbox))'));
+    // 两头都先钉住在（整分支评审 M5）：`(deny signal)` 缺失时 `-1 < X` 恒真，此前只有两段快照兜住
+    const denySignal = p.indexOf('(deny signal)');
+    expect(denySignal).toBeGreaterThan(-1);
+    expect(denySignal).toBeLessThan(p.indexOf('(allow signal (target self) (target children) (target same-sandbox))'));
     expect(p).not.toContain('target others');
     expect(p).not.toContain('(allow signal (target self))');
   });
 
   it('Apple Events：(deny appleevent-send) 在位，位于信号段之后', () => {
     const p = renderSeatbeltProfile(mkPolicy());
+    expect(p.indexOf('(deny appleevent-send)')).toBeGreaterThan(-1); // 整分支评审 M5：缺失时 `-1 > X` 之外没有别的兜底
     expect(p.indexOf('(deny appleevent-send)')).toBeGreaterThan(p.indexOf('(allow signal (target self)'));
   });
 });
@@ -240,7 +247,9 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
 
   it('次序锁：/usr/local re-allow 在 deny /usr 之后', () => {
     const p = renderSeatbeltProfile(fd);
-    expect(p.indexOf('(allow file-write* (subpath "/usr/local"))')).toBeGreaterThan(p.indexOf('(deny file-write* (subpath "/usr"))'));
+    const denyUsr = p.indexOf('(deny file-write* (subpath "/usr"))');
+    expect(denyUsr).toBeGreaterThan(-1); // 整分支评审 M5：`/usr` 的 deny 缺失时 `X > -1` 恒真
+    expect(p.indexOf('(allow file-write* (subpath "/usr/local"))')).toBeGreaterThan(denyUsr);
   });
 
   it('sensitiveDirs 读遮蔽共存（写域与读遮蔽正交）', () => {
@@ -284,5 +293,7 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
   it('confined 态没有凭据目录的写 deny 行（全盘写 deny 已兜住，不逐条渲染）', () => {
     const p = renderSeatbeltProfile({ ...fd, writeScope: 'confined' as const });
     expect(p).not.toContain('(deny file-write* (subpath "/Users/dev/.ssh"))');
+    expect(p).not.toContain('(deny file-write* (subpath "/Users/dev/.gnupg"))'); // 整分支评审 M5：夹具里的两条都查
+    expect(p).not.toMatch(/\(deny file-write\* \(subpath "\/Users\/dev\/\.(ssh|gnupg)"\)\)/);
   });
 });

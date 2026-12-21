@@ -30,6 +30,9 @@ describe('buildPolicy', () => {
     const home = '/home/t';
     const list = sensitiveCandidates(home);
     expect(list).not.toContain(path.join(home, '.docker'));
+    // 整分支评审 M5（台账 51）：只查整条不够——拦不住「只挡 ~/.docker/config.json」的回退；.docker 之下不得有任何条目
+    const docker = path.join(home, '.docker');
+    expect(list.filter((p) => p === docker || p.startsWith(`${docker}${path.sep}`))).toEqual([]);
     for (const seg of [['.ssh'], ['.gnupg'], ['.aws'], ['.config', 'gcloud'], ['.kube']]) {
       expect(list).toContain(path.join(home, ...seg));
     }
