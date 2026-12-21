@@ -103,8 +103,9 @@ describe('writeScope + 核心目录清单（2026-11-05 全盘可写 spec §5.3�
 });
 
 // === Task 4b（2026-12-21 裁定）：文件写侧的自启动位置判定，住 policy.ts（叶子模块）===
-// 两个调用点：WorkspaceFS 写模式的 assertInWorkspace（传 canonical）、runWithWriteGrant 的
-// 越界分支（传按工作空间根解析后的绝对路径）。归一 realpath 优先、resolve 兜底。
+// 唯一的调用点：WorkspaceFS 写模式的 assertInWorkspace（传 canonical）——工具的写意图预检与
+// 写方法都从这里过。归一 realpath 优先、resolve 兜底。两条规则：等于条目或在条目之下（与 bash 侧
+// 的 splitProtectedPaths 相同）、是条目的真祖先（文件写侧独有）；darwin / win32 上大小写折叠比较。
 describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b）', () => {
   it('自启动文件与目录前缀命中；兄弟路径不命中', () => {
     expect(isProtectedWritePath('/h/.zshrc', '/h')).toBe(true);
@@ -115,6 +116,34 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
 
   it('.. 段词法消解后再判（不存在的路径 realpath 兜底为 resolve）', () => {
     expect(isProtectedWritePath('/h/Library/Caches/../LaunchAgents/x.plist', '/h')).toBe(true);
+  });
+
+  // 反向规则（修复环第 1 轮，发现 1）：rm / mv 一个「包含条目」的父目录（~/.config/fish、~/.config、
+  // ~/Library、~）同样改动自启动状态——只判「等于或在之下」的话 deletePath(~/.config/fish) 不命中
+  // 任何检查。与条目无关的路径（含 ~/.config/<别的 app>）不受影响。
+  it('反向规则：条目的真祖先也命中（/h、/h/Library、/h/.config、/h/.config/fish）；与条目无关的不命中', () => {
+    expect(isProtectedWritePath('/h', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/Library', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/.config', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/.config/fish', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/dev', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/.config/foo', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/.config/foo/x.conf', '/h')).toBe(false);
+    // 「真祖先」按段算：只是条目路径的字符串前缀、自己不是一个目录段的不算
+    expect(isProtectedWritePath('/h/.config/f', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/L', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/.z', '/h')).toBe(false);
+  });
+
+  // 大小写折叠（修复环第 1 轮，发现 2）：macOS 默认 APFS 与 Windows 的卷大小写不敏感，而归一用的
+  // fs.realpathSync（JS 实现）在大小写不敏感卷上保留输入拼写（.zshrc 存在时 realpathSync(~/.ZSHRC)
+  // 返回 …/.ZSHRC）——不折叠的话 ~/.config/Fish/conf.d/x 对不上清单里的 fish/conf.d。清单条目里
+  // Library / LaunchAgents 有大写，所以两侧都折。linux 精确比较。按 process.platform 写条件期望，
+  // 不 mock process.platform。
+  it('大小写折叠：/h/Library/LAUNCHagents/x.plist 在 darwin / win32 上命中，linux 上不命中', () => {
+    const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+    expect(isProtectedWritePath('/h/Library/LAUNCHagents/x.plist', '/h')).toBe(caseInsensitive);
+    expect(isProtectedWritePath('/h/.CONFIG/FISH/CONF.D/evil.fish', '/h')).toBe(caseInsensitive);
   });
 
   // $HOME 可以是符号链接形态（macOS 的 /var → /private/var、Linux 的 /home → /data/home）。
@@ -137,10 +166,13 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
     }
   });
 
-  // 同步锁：同一条命中规则（p === x || p.startsWith(x + '/')）在 sandbox-write-hint.ts 的
-  // splitProtectedPaths 里还有一份——policy.ts 不能 import 它（会成环）。两份必须对同一批
-  // 输入给出同一个答案。
-  it('与 splitProtectedPaths 的命中规则同步（同一批输入同一个答案）', () => {
+  // 同步锁：正向那条命中规则（p === x || p.startsWith(x + '/')）在 sandbox-write-hint.ts 的
+  // splitProtectedPaths 里还有一份——policy.ts 不能 import 它（会成环）。两份在「等于条目 / 在
+  // 条目之下 / 与条目无关」三类输入上必须同答案。isProtectedWritePath 另有反向规则（条目的真祖先
+  // 也命中），bash 侧刻意不跟——它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下
+  // 的具体路径——所以祖先形态的输入（/h、/h/Library、/h/.config、/h/.config/fish）不在这张表里，
+  // 由上面「反向规则」那条锁。
+  it('与 splitProtectedPaths 的命中规则同步（非祖先形态的输入同一个答案）', () => {
     const home = '/h';
     const paths = [
       '/h/.zshrc',
@@ -150,8 +182,8 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
       '/h/.config/nushell',
       '/h/.zshrc.bak',
       '/h/Library/Caches',
-      '/h/Library',
-      '/h',
+      '/h/.config/foo/x.conf',
+      '/h/dev',
     ];
     for (const p of paths) {
       expect(isProtectedWritePath(p, home))

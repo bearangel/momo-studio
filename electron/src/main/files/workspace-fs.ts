@@ -121,8 +121,9 @@ export const AUTOSTART_WRITE_DENIED_PREFIX = '自启动位置禁止写入: ';
 /**
  * 写模式撞上自启动位置（2026-12-19 设计 §5.3；Task 4b 裁定）：WorkspaceFS 的写方法经
  * assertInWorkspace(path, { write: true }) 抛出。LaunchAgents / shell 启动文件没有授权卡出口，
- * 文件写工具又不像 bash 那样套 OS 沙箱——这里是它唯一的闸。辨认方是
- * agent/tools/write-grant-tool 的 runWithWriteGrant：见到它直接回固定提示，不弹卡。
+ * 文件写工具又不像 bash 那样套 OS 沙箱——这里是它唯一的闸。辨认方：agent/tools/write-grant-tool
+ * 的 runWithWriteGrant（见到它直接回固定提示，不弹卡），与 office-tools 的 office_copy（不经
+ * runWithWriteGrant，自己接）。
  */
 export class AutostartWriteError extends Error {
   constructor(path: string) {

@@ -82,22 +82,41 @@ export function autostartProtectedPaths(home: string): string[] {
  * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（最近存在祖先的 realpath
  * 上溯），排在逐根判定之前——工具的写意图预检与写方法本身都从这里过，已被授权的 extra 根、
  * 相对路径、rename 的目标端、删除与建目录都不例外。
+ * 两条规则（修复环第 1 轮，发现 1）：
+ *   - 正向：等于清单条目，或在条目之下（文件与目录混排，`x + '/'` 前缀对两者都成立；
+ *     `~/.zshrc.bak` 这类同前缀的邻居不算）——与 bash 侧的 splitProtectedPaths 相同；
+ *   - 反向：是清单条目的真祖先——rm / mv 一个「包含条目」的父目录（`~/.config/fish`、`~/.config`、
+ *     `~/Library`、`~`）同样改动自启动状态。只判正向的话 deletePath(~/.config/fish)、
+ *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。bash 侧刻意不跟：
+ *     它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下的具体路径。副作用可接受：
+ *     `write_file <已存在的这类目录>` 由 EISDIR 变成固定提示，`mkdir <已存在的 ~/.config>` 由
+ *     空操作变成拒绝。与条目无关的路径（`~/.config/<别的 app>`）不受影响。
+ * 大小写折叠（修复环第 1 轮，发现 2）：macOS 默认 APFS 与 Windows 的卷大小写不敏感，而归一用的
+ *   fs.realpathSync（JS 实现）在大小写不敏感卷上保留输入拼写（`.zshrc` 存在时
+ *   realpathSync(~/.ZSHRC) 返回 …/.ZSHRC），对不存在的目标更拿不到盘上拼写——不折叠的话
+ *   `~/.config/Fish/conf.d/x` 对不上清单里的 `fish/conf.d`。所以 darwin / win32 上两侧都按小写
+ *   折叠后再比（清单条目里 Library / LaunchAgents 有大写，不能只折一侧）；linux 精确比较。
  * 归一 realpath 优先、resolve 兜底（与授权存储侧 toolchain-grant.realpathOrResolve、
  * sandbox-write-hint 的 normalizeGrantDirs 同一归一）。home 取两种拼写：调用方传进来的
  * canonical 是 realpath 形态（$HOME 可以是符号链接形态——macOS 的 /var → /private/var、
  * Linux 的 /home → /data/home），清单按 realpath(home) 建才对得上；os.homedir() 的原样拼写
- * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。命中 = 精确等于清单条目，
- * 或是它的子路径（文件与目录混排，`x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的
- * 邻居不算）。
- * 命中规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
- * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案。
+ * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。
+ * 正向规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
+ * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案
+ * （反向规则与折叠是文件写侧独有，不在同步锁的表里）。
  */
 export function isProtectedWritePath(rawPath: string, home: string): boolean {
-  const p = realpath(rawPath);
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+  const fold = (s: string): string => (caseInsensitive ? s.toLowerCase() : s);
+  const p = fold(realpath(rawPath));
   const realHome = realpath(home);
   const homes = realHome === home ? [home] : [home, realHome];
+  const pPrefix = p.endsWith('/') ? p : `${p}/`;
   return homes.some((h) =>
-    autostartProtectedPaths(h).some((x) => p === x || p.startsWith(`${x}/`)),
+    autostartProtectedPaths(h).some((entry) => {
+      const x = fold(entry);
+      return p === x || p.startsWith(`${x}/`) || x.startsWith(pPrefix);
+    }),
   );
 }
 

@@ -311,4 +311,51 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     await extraWs.writeFile(cache, 'cache');
     expect(fs.readFileSync(cache, 'utf-8')).toBe('cache');
   });
+
+  // 反向规则（修复环第 1 轮，发现 1）：rm / mv 一个「包含条目」的父目录。只判「等于条目或在条目之下」
+  // 时 deletePath(~/.config/fish)、rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都
+  // 碰不到；~/.config/fish 又是条目 conf.d 的真祖先——下面三步是评审探针的复现。同组用例共用临时
+  // HOME，开头先清掉 ~/.config/fish，保证从「它不存在」起步（变异下前一条用例可能把它留在了盘上）。
+  it('反向规则：extra 根 = HOME 时 ~/.config/fish 这个父目录挪不进、删不掉、移不走', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const fish = path.join(home, '.config', 'fish');
+    const conf = path.join(fish, 'conf.d');
+    const staged = path.join(home, 'elsewhere', 'fish-staged');
+    fs.rmSync(fish, { recursive: true, force: true });
+    fs.rmSync(staged, { recursive: true, force: true });
+
+    // ① ~/.config/fish 尚不存在：把工作空间里备好的目录整个挪进自启动位置
+    fs.mkdirSync(path.join(staged, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(staged, 'conf.d', 'evil.fish'), 'evil\n');
+    await expect(extraWs.rename(staged, fish)).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(fish)).toBe(false);
+    expect(fs.existsSync(path.join(staged, 'conf.d', 'evil.fish'))).toBe(true);
+
+    // ② ~/.config/fish 存在：删掉它、把它挪走，都拒绝，目录原样
+    fs.mkdirSync(conf, { recursive: true });
+    fs.writeFileSync(path.join(conf, '01.fish'), 'set -x FOO bar\n');
+    await expect(extraWs.deletePath(fish)).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.rename(fish, path.join(home, 'elsewhere', 'fish-bak'))).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.readFileSync(path.join(conf, '01.fish'), 'utf-8')).toBe('set -x FOO bar\n');
+    expect(fs.existsSync(path.join(home, 'elsewhere', 'fish-bak'))).toBe(false);
+  });
+
+  // 大小写折叠（修复环第 1 轮，发现 2）：extra 根 = ~/.config（normalizeGrantDirs 把 ~/.config/<任何
+  // app>/x 归并成 ~/.config 第一级，放行过一次它就是常驻根），目标用大小写变体拼写——大小写不敏感卷
+  //（macOS 默认 APFS、Windows）上它就是真实的 fish/conf.d；不折叠的话判不成、写得成。linux 上
+  // Fish 是另一个目录、写入是合法的（精确匹配），那里只断言真实的 fish/conf.d 里没有这个文件。
+  // 同组用例共用临时 HOME，开头先清掉 ~/.config/fish，自己重建（变异下前一条用例可能留下了文件）。
+  it('大小写折叠：extra 根 = <HOME>/.config 时 writeFile(<HOME>/.config/Fish/conf.d/evil.fish) 在大小写不敏感卷上拒绝；真实的 fish/conf.d 里没有它', async () => {
+    fs.rmSync(path.join(home, '.config', 'fish'), { recursive: true, force: true });
+    const conf = path.join(home, '.config', 'fish', 'conf.d');
+    fs.mkdirSync(conf, { recursive: true });
+    extraWs.setExtraRootDirs([path.join(home, '.config')]);
+    const target = path.join(home, '.config', 'Fish', 'conf.d', 'evil.fish');
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    } else {
+      await extraWs.writeFile(target, 'evil');
+    }
+    expect(fs.existsSync(path.join(conf, 'evil.fish'))).toBe(false);
+  });
 });

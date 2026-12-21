@@ -277,6 +277,34 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
     expect(fs.readFileSync(rc, 'utf-8')).toBe('orig\n');
   });
 
+  // 修复环第 1 轮（发现 1）：rm 指向「包含条目」的父目录（目录形态）。评审探针的前提是 ~/.config 已是
+  // 常驻 extra 根（normalizeGrantDirs 把 ~/.config/<任何 app>/x 归并成 ~/.config 第一级）——两种
+  // 形态都锁：未被授权，以及 extra 根 = <HOME>/.config。
+  it('① 未被授权的 rm：目标是 <HOME>/.config/fish（包含条目 conf.d 的父目录）→ 固定提示，目录原样', async () => {
+    const wait = noWait();
+    const fish = path.join(home, '.config', 'fish');
+    fs.mkdirSync(path.join(fish, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(fish, 'conf.d', '01.fish'), 'set -x FOO bar\n');
+    const r = await new FileTools().execute('rm', { path: fish }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.readFileSync(path.join(fish, 'conf.d', '01.fish'), 'utf-8')).toBe('set -x FOO bar\n');
+  });
+
+  it('② 已被授权（extra 根 = <HOME>/.config）：rm <HOME>/.config/fish 同样回固定提示，目录原样', async () => {
+    const wait = noWait();
+    const fish = path.join(home, '.config', 'fish');
+    fs.mkdirSync(path.join(fish, 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(fish, 'conf.d', '01.fish'), 'set -x FOO bar\n');
+    homeWfs.setExtraRootDirs([path.join(home, '.config')]);
+    const r = await new FileTools().execute('rm', { path: fish }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.readFileSync(path.join(fish, 'conf.d', '01.fish'), 'utf-8')).toBe('set -x FOO bar\n');
+  });
+
   it('① 未被授权的 apply_patch：Add File 目标是自启动位置 → 固定提示，不落盘', async () => {
     const wait = noWait();
     const target = path.join(home, '.zlogout');
@@ -315,9 +343,10 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
     expect(capturedSends).toHaveLength(0);
   });
 
-  // apply_patch 的执行体把 op 阶段的错误包成普通 Error（「apply_patch 失败，已回滚（…）: <原文>」）
-  // 再上抛——类型认不出，runWithWriteGrant 按文案前缀认（裁定 2），模型收到的仍是固定提示。
-  it('② 已被授权：apply_patch 的 Add File 目标是自启动位置 → 固定提示（被包了一层的错误），不落盘、不弹卡', async () => {
+  // 可观察的事实：已被授权时 apply_patch 的 Add File 目标是自启动位置 → 固定提示、不落盘、不弹卡。
+  // 它经哪条路拿到提示断言分辨不出——按变异证据（第 3 轮 M2）走的是路径校验循环抛出的类型化错误，
+  // 执行体包错那一层在这里走不到；「被包了一层」的映射由 write-grant-tool.test.ts 的单测锁。
+  it('② 已被授权：apply_patch 的 Add File 目标是自启动位置 → 固定提示，不落盘、不弹卡', async () => {
     const wait = noWait();
     homeWfs.setExtraRootDirs([home]);
     const target = path.join(home, '.zlogout');

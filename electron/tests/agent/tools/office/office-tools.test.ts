@@ -1,6 +1,6 @@
 // OfficeTools 读侧全链路（spec 2026-11-03 §6 下线生成后：读/精读/复制三件；真实 tmp +
 // 真实 WorkspaceFS + 真实 ReadTracker + 真实 journal store）。夹具经插件 vendor 生成库构造。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import ExcelJS from 'exceljs';
 import fs from 'node:fs';
@@ -13,6 +13,8 @@ import { SkillRegistry } from '../../../../src/main/skill/registry';
 import { __setJournalStoreForTest, getJournalStore } from '../../../../src/main/journal/recorder';
 import { createJournalStore } from '../../../../src/main/journal/store';
 import { migration033 } from '../../../../src/main/storage/migrations/033_v2_5_change_journal';
+import { PROTECTED_WRITE_HINT } from '../../../../src/main/agent/tools/sandbox-write-hint';
+import { __setWriteGrantToolForTest } from '../../../../src/main/agent/tools/write-grant-tool';
 import type { ToolContext } from '../../../../src/main/agent/tools/types';
 
 let tmpDir: string;
@@ -158,5 +160,66 @@ describe('office 密文安全闸（B 方案收口）', () => {
     const entries = getJournalStore()?.listByStream('ws-office', ctx.streamSessionId) ?? [];
     const e = entries.find((x) => x.op === 'modify');
     expect(e?.beforeHash).toBeNull();
+  });
+});
+
+// === 修复环第 1 轮（发现 3）：office_copy 的目标是自启动位置（设计 §5.3）===
+// office_copy 不经 runWithWriteGrant（它从来不为普通越界弹卡）。目标端的预检改成写模式、排在读源
+// 与记账之前，命中直接回固定提示——不写账本条目、不弹卡、不等待。账本走真实的 store（上面的夹具），
+// 直接断言零条目。HOME 指到临时目录（os.homedir() 现读 $HOME）——检查一旦失效，用例会去写真文件。
+describe('office_copy × 自启动位置（设计 §5.3）', () => {
+  let origHome: string | undefined;
+  let home: string;
+
+  beforeAll(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-office-home-'));
+    origHome = process.env.HOME;
+    process.env.HOME = home; // 最后一步才改 env
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  /** 上报与等待都换成替身：断言既没上报 write-blocked-report（弹卡）、也没进等待 */
+  async function copyTo(target: string): Promise<string> {
+    const realSend = process.send;
+    const sends: unknown[] = [];
+    Object.defineProperty(process, 'send', {
+      value: (m: unknown): boolean => {
+        sends.push(m);
+        return true;
+      },
+      configurable: true,
+    });
+    const wait = vi.fn();
+    __setWriteGrantToolForTest({ wait });
+    try {
+      const r = await tools.execute('office_copy', { from: 'src.xlsx', to: target }, ctx);
+      expect(wait).not.toHaveBeenCalled();
+      expect(sends).toHaveLength(0);
+      return r;
+    } finally {
+      Object.defineProperty(process, 'send', { value: realSend, configurable: true });
+      __setWriteGrantToolForTest(null);
+    }
+  }
+
+  it.each([
+    ['未被授权', false],
+    ['已被授权（extra 根 = HOME）', true],
+  ] as const)('%s：目标是 <HOME>/.config/fish/conf.d/evil.fish → 固定提示，不记账、不落盘、不弹卡', async (_label, covered) => {
+    await writeXlsxFixture('src.xlsx');
+    const target = path.join(home, '.config', 'fish', 'conf.d', 'evil.fish');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (covered) ctx.wsFs.setExtraRootDirs([home]);
+    const r = await copyTo(target);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(getJournalStore()?.listByStream('ws-office', ctx.streamSessionId) ?? []).toEqual([]);
   });
 });
