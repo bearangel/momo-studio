@@ -761,7 +761,9 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
       const first = await exec({ command: SIGNED_AUTO_CMD, timeoutMs: 1000 });
       const bgId = bgIdOf(first);
       await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
-      expect(await read(bgId, 6000)).toContain(expected);
+      const r = await read(bgId, 6000);
+      expect(r).toContain(expected);
+      expect(r).not.toContain(PROTECTED_WRITE_HINT); // 负控制：普通写拦截走门控文案，不附自启动提示
     }
     // 不重启：拒绝 / 超时后没有按启动形态重启——表里没有多出重启出的命令
     expect(listBgCommands(ctx.streamSessionId).length).toBe(commandsBefore + 2);
@@ -808,6 +810,8 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     const done = await read(bgId, 6000);
     expect(done).toContain('已结束（exit_code: 0');
     expect(reportCount()).toBe(0);
+    // 负控制：没有命中自启动位置的结束读取，结果里没有固定提示
+    expect(done).not.toContain(PROTECTED_WRITE_HINT);
   }, 15_000);
 
   // 2026-12-19 设计 §5.3：自启动位置没有授权出口——只含它的写失败不弹授权卡。判定纯
@@ -833,7 +837,12 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     expect(listBgCommands(ctx.streamSessionId)).toHaveLength(0);
   });
 
-  itDarwin('自启动位置：已结束后的第一次读取命中 → 不上报、不进等待循环，读取结果就是固定提示', async () => {
+  // 整分支评审 M1（2026-12-22）：提示是**追加**在形态 D 文本末尾，不是整次替换——设计 §5.3 的行为要求是
+  // 「结果末尾附一句固定提示」，替换会把这次读取已消费的输出段（到点转后台的内存尾缓冲没有落盘日志、
+  // 对模型只此一次可见）吞掉，最典型的触发场景正是「安装脚本跑到最后往 rc 文件追加」这种长命令。
+  const PROTECTED_ONLY_LINE = `/bin/bash: ${path.join(os.homedir(), '.zshrc')}: Operation not permitted`;
+
+  itDarwin('自启动位置：已结束后的第一次读取命中 → 不上报、不进等待循环，原输出照常交付、固定提示追加在末尾（auto）', async () => {
     __setBashWriteWaitForTest({
       wait: async (o) => {
         waits.push(o);
@@ -844,11 +853,33 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     const bgId = bgIdOf(first);
     // 同组同一写法：先钉住 ended 再读，消除输出与退出的竞速抖动
     await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
-    expect(await read(bgId, 6000)).toBe(PROTECTED_WRITE_HINT);
+    const r = await read(bgId, 6000);
+    // 形态 D 文本照常：状态行（带退出码）、被拦的那一行 stderr 都在
+    expect(r).toContain(`后台命令 ${bgId}：已结束（exit_code: 1`);
+    expect(r).toContain(PROTECTED_ONLY_LINE);
+    expect(r.indexOf(PROTECTED_ONLY_LINE)).toBeGreaterThan(r.indexOf('已结束（exit_code: 1'));
+    // 固定提示在末尾（原输出在前）；写拦截提示不出现
+    expect(r.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r.indexOf(PROTECTED_ONLY_LINE)).toBeLessThan(r.indexOf(PROTECTED_WRITE_HINT));
+    expect(r).not.toContain(WRITE_BLOCKED_HINT);
     // 不上报（不弹卡）、不进等待循环、不重启（表里只有原来那一条）
     expect(waits).toHaveLength(0);
     expect(reportCount()).toBe(0);
     expect(listBgCommands(ctx.streamSessionId)).toHaveLength(1);
+  }, 20_000);
+
+  itDarwin('自启动位置：显式后台命令结束后的读取命中 → 同样是原输出在前、固定提示在尾（explicit，日志文件尾）', async () => {
+    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
+    // 同 SIGNED_EXPLICIT_CMD 的写法：先睡过握手窗口，签名落进日志文件
+    const first = await exec({ command: `sleep 3; ${PROTECTED_ONLY_AUTOSTART}`, run_in_background: true });
+    const bgId = bgIdOf(first);
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('shell-exited'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain(`后台命令 ${bgId}：已结束（exit_code: 1`);
+    expect(r).toContain(PROTECTED_ONLY_LINE);
+    expect(r.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r).not.toContain(WRITE_BLOCKED_HINT);
+    expect(reportCount()).toBe(0);
   }, 20_000);
 });
 

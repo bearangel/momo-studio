@@ -49,6 +49,7 @@ import {
   spawnExplicitBackground,
   netQuery,
   readBackground,
+  type BgReadGateOutcome,
   type BashRunResult,
 } from './shell-background';
 
@@ -373,26 +374,30 @@ export class ShellTools implements ToolModule {
    * 放行按启动它的形态重启（到点转后台的 → 重新按前台调用启动，到点再转后台；
    * 显式后台的 → 显式后台），新命令另拿新编号；旧进程已经结束，不需要杀。
    * dirs 与前台同一套提取与归一，检测窗口取两条流的最近 64KB（累计输出）。
+   * 产物两种（BgReadGateOutcome，整分支评审 M1）：自启动位置 → append（形态 D 文本末尾
+   * 追加固定提示——设计 §5.3「结果末尾附一句固定提示」，被拦的那几行输出与状态行照常交付）；
+   * 其余写拦截 → replace（门控循环的结果作为这次读取的结果，与改前一致）。
    */
-  private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<string> {
+  private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<BgReadGateOutcome> {
     const errWindow = cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS);
     const outWindow = cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS);
     // 自启动位置（2026-12-19 设计 §5.3）：被拦路径只含它时不进授权循环——授权卡放不开它，
-    // 这次读取的结果换成固定提示。判定调与前台、迟到兜底同一个核心（splitProtectedWrite）；
+    // 只在结果末尾附固定提示。判定调与前台、迟到兜底同一个核心（splitProtectedWrite）；
     // 沙箱化 tag 的条件在入口——readBackground 只在 detectWriteBlocked(cmd.sandboxTag, …)
     // 命中时才调这个回调，这里不另判
     const core = splitProtectedWrite(cmd.command, `${errWindow}\n${outWindow}`, ctx.workspaceDir, os.homedir());
-    if (core.protectedOnly) return PROTECTED_WRITE_HINT;
+    if (core.protectedOnly) return { kind: 'append', text: PROTECTED_WRITE_HINT };
     const blocked: BashRunResult = {
       text: '',
       blocked: true,
       dirs: core.dirs,
     };
-    return this.runWriteGate(cmd.command, blocked, ctx, () =>
+    const text = await this.runWriteGate(cmd.command, blocked, ctx, () =>
       cmd.mode === 'explicit'
         ? spawnExplicitBackground(cmd.command, ctx, cmd.bgId)
         : this.bashOnce(cmd.command, cmd.timeoutMs, ctx, cmd.bgId),
     );
+    return { kind: 'replace', text };
   }
 
   /** 单次执行（spec §12 提取）：查询授权态 → spawn → 收集 → 拼装文本。

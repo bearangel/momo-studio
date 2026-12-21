@@ -549,17 +549,27 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
 }
 
 /**
+ * 读取门控的产物（2026-12-22 整分支评审 M1）：
+ *   - replace：以 text 作为这次读取的结果——写授权循环的收敛文案（拒绝 / 超时）或放行后重启命令的结果；
+ *   - append：形态 D 文本照常交付，只在末尾追加 text——自启动位置的固定提示。设计 §5.3 的行为要求是
+ *     「结果末尾附一句固定提示」；整次替换会把这次读取已消费的输出段吞掉（到点转后台的内存尾缓冲
+ *     没有落盘日志，对模型只此一次可见），最典型的触发场景正是「安装脚本跑到最后往 rc 文件追加」。
+ */
+export type BgReadGateOutcome = { kind: 'replace'; text: string } | { kind: 'append'; text: string };
+
+/**
  * 读取一条后台命令：形态 D 的文本。
  * 编号不存在、到读取上限都是说明文本（不抛）；只有等待期间的 abort 抛 AbortError。
  * gate：命令已结束、且累计输出（最近 64KB）命中写拦截签名时调用（设计 §6.5 第 3 处
- * 检测时机）；返回非 null 即以它作为这次读取的结果（上报 → 等待 → 放行按原形态重启，
- * 由 ShellTools 的硬门控循环负责）。
+ * 检测时机）；返回 null = 这次读取照常；replace = 以它作为这次读取的结果（上报 → 等待 →
+ * 放行按原形态重启，由 ShellTools 的硬门控循环负责）；append = 形态 D 文本末尾追加一段
+ *（见 BgReadGateOutcome）。
  */
 export async function readBackground(
   bgId: string,
   waitMs: number,
   ctx: ToolContext,
-  gate: (cmd: BgCommand) => Promise<string | null>,
+  gate: (cmd: BgCommand) => Promise<BgReadGateOutcome | null>,
 ): Promise<string> {
   const cmd = findBgCommand(bgId, ctx.streamSessionId);
   if (!cmd) {
@@ -641,6 +651,9 @@ export async function readBackground(
   // 结束时的写拦截检测（设计 §6.4）：第一次读到「已结束」对累计输出（最近 64KB，
   // 与读进度无关的检测窗口）做一次检测，命中则这次读取转入与前台相同的硬门控循环。
   // endedChecked 让检测与门控对每条命令只发生一次——检查过就不再检查。
+  // 门控的两种产物（BgReadGateOutcome）：replace 立即返回；append 留到形态 D 文本拼好之后
+  // 追加在末尾——被拦的那几行输出与状态行照常交付。
+  let gateOutcome: BgReadGateOutcome | null = null;
   if (cmd.status === 'ended' && !cmd.endedChecked) {
     cmd.endedChecked = true;
     const hit = detectWriteBlocked(
@@ -649,8 +662,8 @@ export async function readBackground(
       cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
     );
     if (hit) {
-      const gated = await gate(cmd);
-      if (gated !== null) return gated;
+      gateOutcome = await gate(cmd);
+      if (gateOutcome !== null && gateOutcome.kind === 'replace') return gateOutcome.text;
     }
   }
 
@@ -671,6 +684,8 @@ export async function readBackground(
   )) {
     text = `${text}\n\n${BG_RUNNING_WRITE_HINT}`;
   }
+  // 自启动位置的固定提示恒在末尾（设计 §5.3「结果末尾附一句固定提示」；整分支评审 M1）
+  if (gateOutcome !== null) text = `${text}\n\n${gateOutcome.text}`;
   return text;
 }
 
