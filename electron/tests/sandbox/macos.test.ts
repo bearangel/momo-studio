@@ -39,11 +39,29 @@ describe('renderSeatbeltProfile', () => {
     expect(p).not.toContain('(deny default)');
   });
 
-  it('原则锁：不含任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
-    const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
-    for (const banned of ['(allow iokit-open', '(allow ipc-posix', '(allow process-info', '(allow pseudo-tty',
-      '(allow mach-lookup', '(allow file-ioctl', '(allow sysctl-read', '(allow process-exec', '(allow file-map-executable']) {
-      expect(p).not.toContain(banned);
+  it('原则锁：allow 行只有 default / 写域放行 / 三目标 signal 三类，不留任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
+    // 白名单而不是拼写黑名单——(allow mach*)、(allow process-fork) 这类不在任何拼写清单里的
+    // 兼容放行也要拦。两段快照只盖住 net-off × 空 extraWriteDirs 的两种写域，这里把
+    // networkEnabled × writeScope × extraWriteDirs 的八种组合都检一遍。
+    const signalAllow = '(allow signal (target self) (target children) (target same-sandbox))';
+    for (const networkEnabled of [true, false]) {
+      for (const writeScope of ['confined', 'full-disk'] as const) {
+        for (const extraWriteDirs of [[], ['/Users/dev/.rustup']]) {
+          const combo = `networkEnabled=${networkEnabled} writeScope=${writeScope} extraWriteDirs=${extraWriteDirs.length} 个`;
+          const p = renderSeatbeltProfile(mkPolicy({ networkEnabled, writeScope, extraWriteDirs }));
+          const allowLines = p.split('\n').map((l) => l.trim())
+            .filter((l) => l !== '' && !l.startsWith(';') && l.startsWith('(allow '));
+          // 非空转：过滤器至少要认出 (allow default)，否则下面的循环一次都不跑
+          expect(allowLines, `${combo}：没有认出任何 allow 行`).toContain('(allow default)');
+          for (const line of allowLines) {
+            const whitelisted = line === '(allow default)' || line.startsWith('(allow file-write* ') || line === signalAllow;
+            expect(whitelisted, `${combo}：出现白名单之外的 allow 行「${line}」`).toBe(true);
+          }
+          // allow 不藏在别的行里（`(deny x) (allow y)` 同一行两条时行首检查看不见）：全文出现次数 = 行首 allow 行数
+          const occurrences = p.split('(allow ').length - 1;
+          expect(occurrences, `${combo}：有 allow 不在行首`).toBe(allowLines.length);
+        }
+      }
     }
   });
 
