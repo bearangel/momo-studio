@@ -147,7 +147,13 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  */
 export function isProtectedWritePath(rawPath: string, home: string): boolean {
   const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
-  const fold = (s: string): string => (caseInsensitive ? s.toLowerCase() : s);
+  // Unicode 归一化（整分支评审 M2）：APFS 归一化不敏感，家目录名含可分解字符时 HOME 取 NFC、路径用
+  // NFD 拼写（或反过来）是同一个目录——darwin 上两侧一起归一到 NFC 再比。linux 精确比较、win32 只折
+  // 大小写，都不动（NTFS 对归一化敏感）。
+  const fold = (s: string): string => {
+    const lower = caseInsensitive ? s.toLowerCase() : s;
+    return process.platform === 'darwin' ? lower.normalize('NFC') : lower;
+  };
   const p = fold(realpath(rawPath));
   const realHome = realpath(home);
   const homes = realHome === home ? [home] : [home, realHome];

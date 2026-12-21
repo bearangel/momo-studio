@@ -183,6 +183,25 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
     expect(isProtectedWritePath('/h/.CONFIG/FISH/CONF.D/evil.fish', '/h')).toBe(caseInsensitive);
   });
 
+  // Unicode 归一化（整分支评审 M2，2026-12-22）：APFS 归一化不敏感——家目录名含可分解字符时，HOME 取 NFC、
+  // 路径用 NFD 拼写（或反过来）是同一个目录；只做小写折叠的话判成不命中，extra 根也用另一种拼写时
+  // writeFile 把 conf.d/evil.fish 写了进去（评审探针）。darwin 上两侧一起归一到 NFC 再比；linux 精确比较、
+  // win32 只折大小写，都不动。按 process.platform 写条件期望，不 mock process.platform。
+  it('Unicode 归一化：家目录名的 NFC / NFD 两种拼写在 darwin 上是同一个路径——命中；linux / win32 不归一', () => {
+    const nfcHome = '/Users/café';
+    const nfdHome = '/Users/cafe\u0301';
+    expect(nfcHome.normalize('NFD')).toBe(nfdHome); // 前提：确实是同一目录的两种拼写
+    const normalize = process.platform === 'darwin';
+    // 清单按一种拼写建、路径用另一种拼写（文件与目录两种条目）
+    expect(isProtectedWritePath(`${nfdHome}/.zshrc`, nfcHome)).toBe(normalize);
+    expect(isProtectedWritePath(`${nfcHome}/.config/fish/conf.d/evil.fish`, nfdHome)).toBe(normalize);
+    // 归一化与大小写折叠叠加
+    expect(isProtectedWritePath(`${nfdHome}/Library/LAUNCHagents/x.plist`, nfcHome)).toBe(normalize);
+    // 邻居不算：归一化不改变「等于条目或在条目之下」的规则
+    expect(isProtectedWritePath(`${nfdHome}/.zshrc.bak`, nfcHome)).toBe(false);
+    expect(isProtectedWritePath(`${nfdHome}/.config/foo/x.conf`, nfcHome)).toBe(false);
+  });
+
   // $HOME 可以是符号链接形态（macOS 的 /var → /private/var、Linux 的 /home → /data/home）。
   // 调用方 WorkspaceFS 传进来的是 realpath 形态的 canonical；直接传 $HOME 原样拼写下不存在的路径
   // （realpath 抛错、落到 resolve，仍是原样拼写）也认——清单只按一种拼写建的话另一种漏网。
@@ -206,9 +225,10 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
   // 同步锁：正向那条命中规则（p === x || p.startsWith(x + '/')）在 sandbox-write-hint.ts 的
   // splitProtectedPaths 里还有一份——policy.ts 不能 import 它（会成环）。两份在「等于条目 / 在
   // 条目之下 / 与条目无关」三类输入上必须同答案。isProtectedWritePath 另有反向规则（条目的真祖先
-  // 也命中），bash 侧刻意不跟——它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下
-  // 的具体路径——所以祖先形态的输入（/h、/h/Library、/h/.config、/h/.config/fish）不在这张表里，
-  // 由上面「反向规则」那条锁。
+  // 也命中），bash 侧不跟——它是错误文本解析，内核端的强制在 seatbelt profile（逐条目 subpath deny +
+  // 祖先目录 literal deny，后者堵目录改名落位）；大小写折叠与 Unicode 归一化也只在文件写侧
+  //（bash 侧由 seatbelt 在内核层拦、不经这行比较）。所以祖先形态与 NFC / NFD 拼写的输入不在这张表里，
+  // 分别由「反向规则」「大小写折叠」「Unicode 归一化」三条锁把守。
   it('与 splitProtectedPaths 的命中规则同步（非祖先形态的输入同一个答案）', () => {
     const home = '/h';
     const paths = [
