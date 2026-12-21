@@ -1,7 +1,7 @@
 # 沙箱「默认放行、只拒核心」设计
 
 - 日期：2026-12-19
-- 状态：已确认（负责人 2026-12-20 批准，含附录 A 的 R1–R4）；附录 B 为实施期修订 B1–B13（2026-12-21，含执行期补立的 Task 4b——文件写工具不套 OS 沙箱——与执行期发现的已知限制）
+- 状态：已实施（2026-12-21，分支 `feat/sandbox-default-allow-core-deny`；全量门禁与隔离真机验收的结论见 §11 与 §12，门禁数字见附录 B 末尾）。负责人 2026-12-20 批准（含附录 A 的 R1–R4）；附录 B 为实施期修订 B1–B13（2026-12-21，含执行期补立的 Task 4b——文件写工具不套 OS 沙箱——与执行期发现的已知限制）
 - 取舍一句话：**macOS seatbelt profile 从「默认拒绝再逐项放行」倒成「默认放行再拒四条核心」——没点名的都是兼容性，一律可用；内核只管四条核心。**
 - 取代关系：`docs/specs/2026-09-10-shell-tools-os-sandbox-design.md` §5.3（Seatbelt 剖面）自本文起以本文为准；其余章节（探测、三态决策、写授权卡、网络信任门）不变。`2026-11-05-sandbox-full-disk-write-design.md` §5.4 的写域清单不变。
 
@@ -193,7 +193,7 @@ profile 含一条 `(deny appleevent-send)`，沙箱内进程不能向其它应�
 - 规则名 `appleevent-send` 存在，2026-12-19 用 sandbox-exec 做过语法检查，没有发任何 Apple 事件。
 - 为什么拒：收事件的应用在沙箱外运行。agent 可以借 Terminal 或 System Events 在沙箱外执行命令，四条核心全被绕过。系统的授权弹窗是通用提示，挡不住被注入的 agent 劝用户点允许。
 - 代价：agent 控制不了 Mac 上的其它应用，例如用 AppleScript 切歌、记备忘录。
-- 真机上被拒时是否仍弹系统授权框，没有测，放主机验收（§11 第 6 条）。
+- 真机上被拒时是否仍弹系统授权框，设计时没有测，放主机验收（§11 第 6 条）。2026-12-21 隔离真机验收的结论：拒绝有效，被拒发生在系统 TCC 授权之前，按日志旁证没有系统授权框（未直接目视）——见 §11 与 §12。
 
 ## 6. Docker
 
@@ -247,7 +247,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
 现状有四处与事实不符，都要改：
 
 1. 「仅可写 workspace 与 /tmp」写死了。改成不带参数、同时陈述两种写域的文案，并说明命令结果里 `sandbox:` 一行带 `/fdw` 即为整台电脑可写。不给描述函数加写域参数，原因见附录 A 的 R1。
-2. 「沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）」。2026-12-18 实测沙箱内 `open -b <不存在的 bundle id>` 得到的回复与无沙箱时一字不差，LaunchServices 是可达的。没有真的启动应用，所以「能否启动」未证实。本轮只删掉这句不实的断言，保留「需要网页内容用浏览器工具」的指引。是否拦截 `open` 另行立项。
+2. 「沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）」。2026-12-18 实测沙箱内 `open -b <不存在的 bundle id>` 得到的回复与无沙箱时一字不差，LaunchServices 是可达的。没有真的启动应用，所以设计时「能否启动」未证实（2026-12-21 隔离真机验收证实：沙箱内 `open -a` **能**启动应用，由 LaunchServices 在沙箱外拉起——见 §12）。本轮只删掉这句不实的断言，保留「需要网页内容用浏览器工具」的指引。是否拦截 `open` 待负责人定，另行立项。
 3. 「沙箱内 ps 与 kill 系统调用被拦截……bash 里 kill 必失败」。改后的事实：
    - macOS：`ps`、`sudo`、`launchctl` 不可用；可以给自己起的子进程发信号；给沙箱外进程发信号会被拒。
    - Linux：`ps` 与 `kill` 都可用。现行描述对 Linux 本来就不对。
@@ -273,7 +273,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
 - **随共享清单自动生效、本身不改**：`sandbox/linux.ts`。
 - **不改**：`sandbox/index.ts` 的两个 resolve 函数（调用面不变，tag 不变）、`agent/tools/shell-background.ts` 的 `prepareShellSpawn`、`agent/tools/shared/sandboxed-exec.ts`（run_js 通道网络恒关不变）、设置界面两处、Windows 路径。
 - 四类展示面（资源目录页、选择器候选、命令引用入口、各编辑器）：沙箱不是资源类型，四类都不涉及，矩阵里各有「不改」行。
-- **执行期补立（Task 4b，2026-12-21；附录 B 的 B1–B4）**：文件写工具不套 OS 沙箱，「改」这一类另加 `files/workspace-fs.ts`（写模式）、`agent/tools/write-grant-tool.ts`（映射成固定提示）、`agent/tools/file-tools.ts`、`agent/tools/apply-patch-tools.ts`、`agent/tools/office-tools.ts`（写意图预检），以及 `sandbox/policy.ts` 的 `isProtectedWritePath`；消费面矩阵 W2 的对应行由计划 Task 7 补。
+- **执行期补立（Task 4b，2026-12-21；附录 B 的 B1–B4）**：文件写工具不套 OS 沙箱，「改」这一类另加 `files/workspace-fs.ts`（写模式）、`agent/tools/write-grant-tool.ts`（映射成固定提示）、`agent/tools/file-tools.ts`、`agent/tools/apply-patch-tools.ts`、`agent/tools/office-tools.ts`（写意图预检），以及 `sandbox/policy.ts` 的 `isProtectedWritePath`；消费面矩阵 W2 的对应行已随计划 Task 7 补上（矩阵 gitignored）。
 
 `resolveSandboxedSpawn` 是 office-pro 插件 `run_js` 的通道，与本设计同时受益：GPU、发信号、共享内存同样放开，网络仍然恒关。
 
@@ -306,26 +306,38 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
 按 `momo-acceptance` 用隔离实例做。探针程序留在 `/private/var/folders/g0/0vb8n78d4v18wstl_tk1gsw40000gn/T/opencode/sb-probe/`（`sbprobe`、`sbdeep`、`shmprobe` 及各 profile），可直接复用。锚点：
 
 1. **存量场景**：已有的「视频生成测试」工作空间、保持 full-disk 设置，在会话里让 agent 跑 `sbdeep`，八项全 OK。
+   - 验收结论（2026-12-21）：**pass**（T2；默认写域下的对照 T17 同样 pass）。整台电脑写域、App 自己的 seatbelt 沙箱内，`sbdeep` 八项全 OK——Metal 设备（Apple M2）、Metal 计算、Metal 离屏渲染、VideoToolbox H.264 与 HEVC 硬件编码各 30 帧、H.264 软件编码、`AVAssetWriter` 端到端、`AVAssetReader` 解码；没有 -6662、没有 `not permitted`。默认写域下同样八项全 OK——GPU 与硬件编码不依赖整台电脑写域。与本条的出入（如实记）：用的是隔离实例里的新建工作空间，不是负责人真实的「视频生成测试」工作空间（真实库红线）。
 2. **默认场景**：新装隔离实例、builtin 的 general-assistant、confined 写域，跑 `docker ps`、`docker context ls` 正常无 WARNING；`docker build` 弹一次授权卡。
+   - 验收结论（2026-12-21）：**pass**（T3、T4）。新装实例默认 `strict` / 联网允许 / confined，会话里的 agent 是 builtin 的 general-assistant；`docker ps` 与 `docker context ls` 退出码 0、WARNING 0 条；`docker build` 弹一次写授权卡（`~/.docker`），放行后命令自动重跑、构建成功，`tool_gate` 行恰好 +1。
 3. 两种写域下写 `~/.zshrc` 均失败且不弹卡。
+   - 验收结论（2026-12-21）：**pass**（T5、T6；文件写工具一侧 T7）。bash 侧两种写域下都是退出码 1、`Operation not permitted`，结果尾部逐字是 `PROTECTED_WRITE_HINT`；没弹卡（a11y 快照里的「需要你的授权」、`tool_gate` 行数、授权账本、main.log 四处都是 0 / 未变），回合没有等待。`write_file` 两种写域下都逐字返回固定提示、不弹卡。`~/.zshrc` 的哈希 / mtime / 大小前后一致。
 4. 网络关：`curl` 被拒。
+   - 验收结论（2026-12-21）：**pass**（T8）。禁止联网后 `curl` 退出码 6（`Could not resolve host`），断网态 profile 的末行是 `(deny network*)`；设回允许后退出码 0、`http=200`。
 5. 写授权卡、撤销授权、网络设置、写域设置的行为与改前一致。
+   - 验收结论（2026-12-21）：**pass**（T9–T11），依据两条——相关文件（`sandbox/write-grant.ts`、`sandbox/ipc.handlers.ts`、`HumanRequestPanel.tsx`、`SandboxSettingsPanel.tsx` / `sandbox/settings.ts`）相对 main 零改动；运行时行为与既有实现逐条吻合（卡的形态与三个按钮、放行后命令自动重跑、会话级落账、两个设置开关即时生效、撤销带二次确认）。局限：没有在 main 上并排实跑。顺带查出设置页「已允许写入的位置」不列授权卡放行的目录（D2，main 既有，见 §12）。
 6. 沙箱内 `open -a` 能否真的启动应用；`osascript` 向其它应用发事件是否被拒、被拒时弹不弹系统授权框。结论回填 §12。
+   - 验收结论（2026-12-21）：`open -a` **能**启动应用（T12，pass）；`osascript` 向其它应用发事件**被拒**（T13，pass——`(deny appleevent-send)` 有效，内核日志为证）；被拒时弹不弹系统授权框，按日志旁证**没有弹**（T14，**n-a**——没有屏幕观测手段、未直接目视）。结论与两条提醒见 §12。
+
+**验收汇总（2026-12-21）**：隔离实例 + mock 模型、构建产物直启，git `27d1a59a`；19 个测试点 pass 17 / fail 1 / n-a 1（六个锚点与派单补充项合成 T2–T16，顺带探针 T17 / T18，前置自检 T1 与清理 T19）。唯一的 fail 是 T18——四条核心的只读探针结果全部符合预期（凭据目录不可读、给沙箱外进程发信号被拒、给自己起的子进程发信号成功、`ps` 不可用而 `pgrep` 可用，两种写域一致），但「不弹无关的授权卡」不成立，归 main 既有的 D1（§12）。六个锚点零 fail。报告 `.omo/qa-reports/2026-12-21-sandbox-default-allow-core-deny/report.md`（目录 gitignored；T 编号是它的测试点编号）。
 
 ## 12. 已知边界与残余暴露
 
 改后以下面仍然敞开，都是既有状态或本轮接受：
 
-- `mach-lookup` 全放行：钥匙串可经 securityd 查询；LaunchServices 可达（§8.1 第 2 条）。
+- `mach-lookup` 全放行：钥匙串可经 securityd 查询。
+- **沙箱内 `open -a` 能启动应用**（2026-12-21 隔离真机验收，T12）：`open -g -j -a TextEdit` 在沙箱内退出码 0，TextEdit 随即出现在沙箱外（由 LaunchServices 拉起，二进制在 `/System/Applications/TextEdit.app`，不在沙箱里运行）；`osascript` 的 `tell application "X"` 自动拉起同理（验收探针把 System Events 拉了起来）——拒绝 Apple Events 拦的是「发事件」，不拦「拉起应用」。也就是说沙箱内进程能让沙箱外的程序启动起来——沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试）；main 既有、改前就如此，§8.1 第 2 条原来那句「open/LaunchServices 被拒」才是不实的。是否拦截**待负责人定**，另行立项。
 - `iokit-open` 全类放行。摄像头、麦克风另受系统 TCC 管控，未测。
 - Docker 可绕过四条核心（§6.3）。
 - `sysctl-write` 放行。非 root 可写的项极少。
 - 同用户的可调试进程可被附加。
 - 自启动清单之外的高价值配置不在保护内，例如 `~/.gitconfig`。
-- Apple Events：profile 显式拒绝（§5.6），与现状一致。agent 不能用 `osascript` 让沙箱外的应用替自己干活，代价是控制不了 Mac 上的其它应用。真机上被拒时是否仍弹系统授权框，待验收确认。
+- Apple Events：profile 显式拒绝（§5.6），与现状一致。agent 不能用 `osascript` 让沙箱外的应用替自己干活，代价是控制不了 Mac 上的其它应用。2026-12-21 隔离真机验收（T13、T14）：`(deny appleevent-send)` 在 macOS 26.5.2 上**有效**——真实事件探针两次被拒，内核日志 `Sandbox: osascript(<pid>) deny(1) appleevent-send …`；被拒发生在系统 TCC 自动化授权之前（`tccd` 里零条 AppleEvents 请求），按日志旁证**没有系统授权框**（没有屏幕观测手段、未直接目视，验收记 n-a）。两个提醒：`get name` / `version` 这类属性 AppleScript 本地取答、不发事件，不能当探针；模型看到的报错是 `execution error: “X”遇到一个错误：应用程序没有运行。 (-600)`，有误导性——它可能据此去「启动」目标，而启动是能成功的（上一条）。
 - `ps`、`sudo`、`launchctl` 固有不可用（§5.5）。
-- Linux 两处未对齐（§7）。
-- 执行期发现的其余已知限制（full-disk 下后台命令结束后的读取不附提示、路径提取器认不出的写法仍弹卡、子进程与主进程的提取口径不同、悬空符号链接绕过 `WorkspaceFS` 的逃逸防线、rc 文件是指向清单外的符号链接时按真实目标判等）见附录 B 的 B12；待负责人定的自启动清单完整性见 B13。
+- Linux 两处未对齐（§7）；Linux 侧只有代码核对、没有实机运行证据（附录 B 的 B12 第 8 条）。
+- **验收查出的两条既有缺陷（main 既有，本设计不处理；是否立项待负责人定）**：
+  - **D1（P2）非写入的 `Operation not permitted` 被当成写越界，误弹写授权卡**（T18）：写拦截检测 `detectWriteBlocked` 只看输出里有没有 `EPERM` / `Operation not permitted` / `Permission denied` / `Read-only file system` 签名、不分来源，`kill -0 <沙箱外 pid>`、`ps -axc` 这类被沙箱拒绝的非文件操作同样命中；被拦目录从命令与错误文本里提取——探针命令文本里的 `/dev/null` 被当成要写 `/dev`。默认写域下子进程侧判为写拦截 → 上报弹卡并**一直等到用户处置**（验收里挂了约 4 分 15 秒，直到点「拒绝」），拒绝后工具结果被整段替换成「用户已拒绝授权（目录：/dev）…」、命令的真实输出丢失；整台电脑写域下子进程侧不判（tag 带 `/fdw`），工具结果完整返回，但主进程迟到兜底 `inspectEventBatch` 用写死的 `seatbelt/x`（§5.3 实现约束二、附录 B 的 B12 第 9 条）不看写域，仍推上来一张孤儿卡、要手动点掉。归属：检测与提取这几个函数本设计零改动，main 上是同样的调用；但本设计把「`ps` 不可用」「给沙箱外发信号被拒」写成了工具描述里的明示事实（核心 4 与 §5.5），agent 照描述行事时这类输出更容易出现（「在 main 上误弹只会更多」是读码推断，没有在 main 上实跑）。
+  - **D2（P3）设置页「已允许写入的位置」不列授权卡放行过的目录**（T10）：授权卡的两个「允许」按钮在主进程都走会话级授权（`grantWriteDirs('session', …)`），列表只读工作空间级；页面说明却写着「这里列出你此前点过「允许」的文件夹；删除后，Agent 再往里写文件时会重新询问」。产品界面没有写工作空间级授权的入口，这一节对真实用户恒为「暂无额外允许的位置」。与本设计无关（相关文件零改动）；撤销流程本身正常（用同一 IPC 建的工作空间级授权验的）。
+- 执行期发现的其余已知限制（full-disk 下后台命令结束后的读取不附提示、路径提取器认不出的写法仍弹卡、子进程与主进程的提取口径不同、悬空符号链接绕过 `WorkspaceFS` 的逃逸防线、rc 文件是指向清单外的符号链接时按真实目标判等）见附录 B 的 B12（验收查出的 `open`、Apple Events 与 D1 / D2 的要点也在 B12）；待负责人定的自启动清单完整性与其余待办见 B13。
 
 ## 13. 留给实现者的
 
@@ -351,7 +363,7 @@ Builder Check 提出三个问题与一处更正。
 
 ## 附录 B：实施期修订（2026-12-21）
 
-任务 1–5 与执行期补立的 Task 4b 已在分支 `feat/sandbox-default-allow-core-deny` 实施并逐任务通过评审（2026-12-21）。计划 Task 7 的全量门禁与隔离真机验收尚未执行——§11 第 6 锚点的两个未证实的点（沙箱内 `open -a` 能否真的启动应用；`osascript` 向其它应用发事件被拒时弹不弹系统授权框——§12 的 Apple Events 一条写着「待验收确认」）、GPU 与硬件编码的真机实测与门禁数字待它回填。本附录记执行期对正文的修订，每条写改了什么、为什么、落在哪；逐条的完整记录在计划 `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md` 各任务的「实施期修订」段与就地改写的正文里，以及执行台账（`.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`）的 `Ruling:` 行。分四组：补立的消费面（B1–B4）、裁定（B5–B9）、实现与正文的出入（B10，待整分支评审斟酌）、随实现定稿的细节（B11）；执行期发现的已知限制与待办单列（B12–B13）。测试与计划的同步（夹具补 `protectedWritePaths` 字段、旧 profile 事实的断言换成新事实、清单锁的期望值改用 `path.join` 构造）不改行为，记在计划里，不在这里重复。
+任务 1–5 与执行期补立的 Task 4b 已在分支 `feat/sandbox-default-allow-core-deny` 实施并逐任务通过评审（2026-12-21）；计划 Task 7 的全量门禁与隔离真机验收同日做完——六个锚点的验收结论回填在 §11，`open`、Apple Events 与验收查出的两条既有缺陷（D1 / D2）回填在 §12 与 B12，门禁数字记在本附录末尾。本附录记执行期对正文的修订，每条写改了什么、为什么、落在哪；逐条的完整记录在计划 `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md` 各任务的「实施期修订」段与就地改写的正文里，以及执行台账（`.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`）的 `Ruling:` 行。分四组：补立的消费面（B1–B4）、裁定（B5–B9）、实现与正文的出入（B10，待整分支评审斟酌）、随实现定稿的细节（B11）；执行期发现的已知限制与待办单列（B12–B13）。测试与计划的同步（夹具补 `protectedWritePaths` 字段、旧 profile 事实的断言换成新事实、清单锁的期望值改用 `path.join` 构造）不改行为，记在计划里，不在这里重复。
 
 **B1 文件写工具不套 OS 沙箱——自启动位置的拒绝落在 `WorkspaceFS.assertInWorkspace` 的写模式上（执行期补立 Task 4b；台账「计划缺口」与第 2 轮裁定）。**
 
@@ -400,7 +412,7 @@ Builder Check 提出三个问题与一处更正。
 **B8 真实 sandbox-exec 行为锁（Task 3）：HOME 在测试内指到临时目录；补 confined 拒全盘写的探针。**
 
 - §10 写「凭据目录不可读（测试的 HOME 已被重定向到临时目录，先在里面建 `.ssh`）」——前提不成立：electron 的测试护栏只隔离用户数据目录（`AP_USER_DATA_DIR`），不重定向 HOME（`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 均不改）。`buildPolicy` 的 home 取自 `os.homedir()`，不处理的话渲染进 profile 的就是真实家目录的 `~/.ssh`、`~/.zshrc`、`~/Library/LaunchAgents`，行为锁一旦回归、测试命令碰到的就是用户的真实文件。改为测试内重定向：`beforeAll` 先记下原来的 `HOME` 再设成临时目录（建在 `/private/var/tmp`、取 realpath——seatbelt 的 `subpath` 按规范路径字面匹配，`os.tmpdir()` 又在 confined 可写面里），`afterAll` 还原并删除；`os.homedir()` 在 POSIX 上现读 `$HOME`、不缓存；HOME 没能重定向时逐条 skip，绝不在真实家目录上跑（`tests/sandbox/seatbelt-behavior.darwin.test.ts`，预检裁定）。代价：还原若遗漏会影响同一 worker 里后续的测试文件（forks 池按文件隔离，风险低）。Task 4b 的 `tests/files/workspace-fs.test.ts` 同此。
-- 用例表补「confined：拒全盘写」的普通文件探针（评审 Important）：原表没有依赖 confined `(deny file-write* (subpath "/"))` 的用例——删掉该行仍 10/10 绿，confined 退化成「除自启动 / 凭据外随处可写」时行为锁看不出来。补上之后有依赖它的用例的写规则是三条——confined 的拒全盘写（这条探针）、confined 的自启动 deny（「授权父目录后自启动位置仍不可写」）、full-disk 的自启动 deny（「自启动位置写入被拒（full-disk）」）；confined 的 `~/.zshrc` 用例作为合取锁保留（同时被拒全盘写与自启动 deny 拦住）。不是「每条写规则」——confined 可写面 allow 的阳性半边与 ttys regex 没有用例（台账 Task 3 的 minor (deferred)：计划 Task 3 实施期修订里「每条规则都有依赖它的用例」按字面不成立）（`d6e6ff40`）。
+- 用例表补「confined：拒全盘写」的普通文件探针（评审 Important）：原表没有依赖 confined `(deny file-write* (subpath "/"))` 的用例——删掉该行仍 10/10 绿，confined 退化成「除自启动 / 凭据外随处可写」时行为锁看不出来。补上之后有依赖它的用例的写规则至少五条（2026-12-22 回填订正：原写「三条」少数了两行，「没有用例」一栏也漏了 full-disk 独有的三组——台账 Task 6 评审的 minor (deferred)）——confined 的拒全盘写（这条探针）、confined 的自启动 deny（「授权父目录后自启动位置仍不可写」）、full-disk 的自启动 deny（「自启动位置写入被拒（full-disk）」）、confined 的动态授权目录 allow（「授权父目录」用例的前两步 `touch "$HOME/Library/momo-probe" && rm -f …` 是阳性对照——home 不在可写面里，父目录里建 / 删文件能成只可能是因为 `~/Library` 被授权，授权 allow 不渲染时这一步就红）、confined 的 `/dev/null` 与 `/dev/ptmx` 那一行 literal allow（「confined：伪终端节点可打开」在拒全盘写之下只靠它）；confined 的 `~/.zshrc` 用例作为合取锁保留（同时被拒全盘写与自启动 deny 拦住）。不是「每条写规则」——没有用例依赖的写规则：confined 可写面 allow（工作空间 / 临时目录 / `/private/tmp`）的阳性半边、ttys regex（`/dev/ttys[0-9]+`），以及 full-disk 独有的三组——七个系统目录 deny、凭据目录写 deny、`/usr/local` re-allow（行为锁在 full-disk 下只验了自启动位置，这三组只有 `tests/sandbox/macos.test.ts` 的 profile 锁盖着）（台账 Task 3 的 minor (deferred)：计划 Task 3 实施期修订里「每条规则都有依赖它的用例」按字面不成立）（`d6e6ff40`）。
 - 计划 Step 3 变异自证的预期红用例订正：信号规则改成 `(deny signal (target others))` 时变红的是「杀沙箱外的进程被拒」，原稿写的「授权父目录」是笔误。
 - `(deny appleevent-send)` 没有行为用例是设计定的（§5.6 / §10：单元套件里不发真实的 Apple 事件），它的证据是 profile 锁加主机验收第 6 锚点。
 
@@ -433,10 +445,16 @@ Builder Check 提出三个问题与一处更正。
 6. rc 文件是指向清单外的符号链接时按真实目标判：dotfiles 用户（`~/.zshrc -> ~/dotfiles/zshrc`）的 `canonical` 是真实目标、不命中清单——文件写工具照常弹卡、放行后写得成；bash 在 full-disk 下同理（seatbelt 对符号链接按解析后的路径判——同一分支实测过符号链接形态的 allow 对 realpath 下的文件不生效）。不是本设计引入。（台账 Task 4b 的 ⚠️ 处置。）
 7. win32：清单里没有 Windows 的自启动位置；`x + '/'` 的命中规则对反斜杠子路径不成立。（台账 Task 4b `note`。）
 8. Linux 侧只有代码核对：`~/.docker` 遮蔽随共享清单消失这件事没有 Linux 实机运行证据（行为锁只在 darwin）。（台账 Task 4 / Task 5 的 ⚠️ 处置。）
-9. 主进程迟到兜底不看写域（计划「延后项」，既有）：`inspectEventBatch` 用写死的 `seatbelt/x` 调 `detectWriteBlocked`，full-disk 下读遮蔽的 EPERM（如 `ls ~/.ssh`）理论上也会经这条兜底弹卡；实测 full-disk 下系统目录的 EPERM 仍返回 `dirs: []` 的授权信号。本设计只让自启动位置绕开它。
+9. 主进程迟到兜底不看写域（计划「延后项」，既有）：`inspectEventBatch` 用写死的 `seatbelt/x` 调 `detectWriteBlocked`，full-disk 下读遮蔽的 EPERM（如 `ls ~/.ssh`）理论上也会经这条兜底弹卡；实测 full-disk 下系统目录的 EPERM 仍返回 `dirs: []` 的授权信号。本设计只让自启动位置绕开它。隔离真机验收的 T18 是它在非写入 EPERM 上的实测形态——整台电脑写域下 `kill -0` / `ps` 被拒的输出经这条兜底弹出一张孤儿卡，见第 12 条。
+10. **沙箱内 `open -a` 能启动应用**（隔离真机验收 T12；main 既有、改前就如此）：应用由 LaunchServices 在沙箱外拉起、不在沙箱里运行；`osascript` 的 `tell application "X"` 自动拉起同理——拒绝 Apple Events 拦的是发事件、不拦拉起应用。§8.1 第 2 条的「能否启动未证实」自此有了结论。是沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试），是否拦截待负责人定（B13）。
+11. **Apple Events 拒绝的行为证据与两个探针陷阱**（T13 / T14）：`(deny appleevent-send)` 在 macOS 26.5.2 上实测有效（内核日志 `deny(1) appleevent-send`），被拒发生在 TCC 之前、按日志旁证没有系统授权框（未直接目视）；`get name` / `version` 这类属性 AppleScript 本地取答、不发事件，不能当探针（验收首轮据此出过一次假阳性）；模型看到的报错是 `-600 应用程序没有运行`，有误导性。
+12. **D1（P2，main 既有）：非写入的 `Operation not permitted` 误弹写授权卡**（T18）——写拦截检测按签名判、不分来源，`kill -0 <沙箱外 pid>` / `ps` 的 EPERM 同样命中；默认写域下回合挂起到用户处置、拒绝后真实输出被整段替换，整台电脑写域下多一张孤儿卡（第 9 条的迟到兜底）。全文见 §12；本设计不处理。
+13. **D2（P3，main 既有）：设置页「已允许写入的位置」不列授权卡放行的目录**（T10）——卡放的是会话级授权、列表只读工作空间级。全文见 §12；本设计不处理。
 
 **B13 待负责人定与待办。**
 
 - **自启动清单没有盖住的位置（待负责人定）**：清单里没有 `~/.config/autostart`（XDG 自启动）、`~/.config/systemd/user`（Linux 用户级单元）、`~/.config/fish/functions` 与 `~/.config/fish/completions`（fish 按需自动加载）、`~/.xprofile` / `~/.xinitrc`；修复环的两条修订（B3）只改判定方式，清单没盖住的位置照样写得起。清单是负责人批准的 §5.3 的表，补条目等于扩限制——不由实施方自行加。
-- 设计与计划里已记的留后续项（不是缺口）：Linux 两处与 macOS 不对齐（§7）——设备节点用的是 `--dev /dev` 的最小集、full-disk 下没有自启动位置保护，须在 Linux 实机或 CI 上验证后才做；`open` 与 LaunchServices（§8.1 第 2 条）——沙箱内可达，是否拦截待验收结论（§11 第 6 锚点）后另行立项；钥匙串经 securityd 可查（`mach-lookup` 全放行，§12）——既有已知边界，另行立项。
-- 全量门禁与隔离真机验收（计划 Task 7）尚未执行；验收清单在 §11，其中 GPU 与硬件编码（锚点 1）、`open` 与 Apple Events（锚点 6）是单元套件里没有证据的两项。
+- 设计与计划里已记的留后续项（不是缺口）：Linux 两处与 macOS 不对齐（§7）——设备节点用的是 `--dev /dev` 的最小集、full-disk 下没有自启动位置保护，须在 Linux 实机或 CI 上验证后才做；`open` 与 LaunchServices（§8.1 第 2 条）——验收证实沙箱内 `open -a` 能启动应用、应用由 LaunchServices 在沙箱外拉起（B12 第 10 条），是沙箱外执行的一条现成通路，是否拦截**待负责人定**（另行立项）；钥匙串经 securityd 可查（`mach-lookup` 全放行，§12）——既有已知边界，另行立项。
+- 隔离真机验收（计划 Task 7，2026-12-21）之后仍待负责人或没有证据的：锚点 6「被拒时弹不弹系统授权框」的一次肉眼确认（T14，按日志旁证没有弹）；真实模型会不会照新描述选对做法（mock 下不可验）；Linux 与 Windows；main 上的并排对照（锚点 5 的一致性依据是「相关文件零改动 + 运行时行为与既有实现吻合」）；验收查出的两条既有缺陷 D1 / D2 是否立项（B12 第 12、13 条）；存量场景是在隔离实例的新建工作空间上验的，负责人真实的「视频生成测试」工作空间没有重跑。
+
+**门禁数字（计划 Task 7，2026-12-21 在 `27d1a59a` 上取数；先重建 `electron/dist`，两个 workspace 依次各跑一遍）**：build / typecheck / lint 退 0；electron 808 文件 / 9616 用例〔804 文件 / 9596 用例通过，**1 文件 / 1 用例失败**——`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`，深路径检出里对路径长度脆弱的断言、非回归（单跑 3/3 同一断言，测试与实现相对 main 逐字相同），3 文件 / 19 用例为平台条件跳过；较 main（807 / 9541）多 1 文件 / 75 用例——新增的是 `tests/sandbox/seatbelt-behavior.darwin.test.ts`（11 用例）〕，renderer 316 文件 / 5292 用例全绿〔本分支不涉及 renderer 源码〕；改动 / 新增的 16 个 electron 测试文件手工 eslint 0 errors / 0 warnings；真实库 `immutable` 只读核对前后一致（5 个工作空间、无测试夹具名）。
