@@ -38,6 +38,7 @@ import {
   __resetInspectStateForTest,
 } from '../../src/main/sandbox/write-blocked-emit';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
+import { PROTECTED_WRITE_HINT } from '../../src/main/agent/tools/sandbox-write-hint';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `write-blocked-emit-test-${Date.now()}`);
@@ -132,6 +133,33 @@ describe('inspectEventBatch（spec §5.3）', () => {
     const longCmd = 'x'.repeat(500);
     const sig = inspectEventBatch([mkStart('c7', longCmd), mkResult('c7', CARGO_FAIL)]);
     expect(sig?.command).toHaveLength(200);
+  });
+
+  // 2026-12-19 设计 §5.3（附录 A R3）：自启动位置没有授权出口——授权卡放不开它。主进程
+  // 的迟到兜底与子进程三处收尾用同一套剔除（sandbox-write-hint 的 splitProtectedPaths）：
+  // 提取到的被拦路径只含自启动位置时不产出授权信号。错误行自带的 /bin/bash 归一后落在
+  // 系统根拒绝清单里，不算普通路径。
+  it('只含自启动位置的失败结果不产出授权信号', () => {
+    const stderrLine = `/bin/bash: ${path.join(HOME, '.zshrc')}: Operation not permitted`;
+    const resultText = (tail: string): string =>
+      `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderrLine}${tail}`;
+    expect(inspectEventBatch([mkStart('c-au1', 'true >> ~/.zshrc'), mkResult('c-au1', resultText(''))])).toBeNull();
+    // 子进程收尾的实际形态：结果尾部已附固定提示（提示文本本身不扰动兜底链的判定）
+    expect(inspectEventBatch([mkStart('c-au2', 'true >> ~/.zshrc'), mkResult('c-au2', resultText(`\n\n${PROTECTED_WRITE_HINT}`))])).toBeNull();
+  });
+
+  it('混有普通路径时 dirs 不含自启动位置', () => {
+    const result = [
+      'exit_code: 1',
+      '',
+      'sandbox: seatbelt/net-on',
+      '',
+      'stderr:',
+      `/bin/bash: ${path.join(HOME, '.zshrc')}: Operation not permitted`,
+      `cp: ${path.join(HOME, '.cargo')}/registry/a: Operation not permitted`,
+    ].join('\n');
+    const sig = inspectEventBatch([mkStart('c-au3', 'cp x ~/.cargo/registry/a'), mkResult('c-au3', result)]);
+    expect(sig?.dirs).toEqual([path.join(HOME, '.cargo')]); // HOME 一级归并，自启动位置不在其中
   });
 });
 

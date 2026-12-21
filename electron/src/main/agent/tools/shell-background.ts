@@ -35,10 +35,10 @@ import {
   type EffectiveNetworkDecision,
 } from './net-trust-bridge';
 import {
+  decideWriteBlock,
   detectWriteBlocked,
-  extractBlockedPaths,
-  normalizeGrantDirs,
   WRITE_BLOCKED_HINT,
+  PROTECTED_WRITE_HINT,
 } from './sandbox-write-hint';
 import {
   bgReadLimitReached,
@@ -495,21 +495,20 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
     if (!stdout && !stderr && exitCode === 0) parts.push('(无输出)');
     // 写拦截检测：命中则返回 blocked + 归一 dirs（execute 外层负责上报与有界等待；
-    // hint 仍置尾——等待超时路径的 LLM 行动指引不变）
-    const blocked = detectWriteBlocked(plan.tag, stderr, stdout);
-    if (blocked) {
+    // hint 仍置尾——等待超时路径的 LLM 行动指引不变）。被拦路径只含自启动位置时不算
+    // 写拦截（授权卡放不开它），只附固定提示（2026-12-19 设计 §5.3；判定单点见
+    // sandbox-write-hint 的 decideWriteBlock，与 bashOnce 的 close 守卫体同一换法）
+    const decision = decideWriteBlock(plan.tag, command, stderr, stdout, ctx.workspaceDir, os.homedir());
+    if (decision.blocked) {
       parts.push(WRITE_BLOCKED_HINT);
+    } else if (decision.protectedOnly) {
+      parts.push(PROTECTED_WRITE_HINT);
     }
     removeLogDir();
     return {
       text: parts.join('\n\n'),
-      blocked,
-      dirs: blocked
-        ? normalizeGrantDirs(
-            extractBlockedPaths(command, `${stderr}\n${stdout}`, '', ctx.workspaceDir),
-            os.homedir(),
-          )
-        : [],
+      blocked: decision.blocked,
+      dirs: decision.dirs,
     };
   }
 

@@ -7,10 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   detectWriteBlocked,
+  decideWriteBlock,
   extractBlockedPaths,
   isDirCovered,
   normalizeGrantDirs,
+  splitProtectedPaths,
   WRITE_BLOCKED_HINT,
+  PROTECTED_WRITE_HINT,
 } from '../../../src/main/agent/tools/sandbox-write-hint';
 
 // 2026-10-03 hello-rust 会话实录（seq 964 形态）：cargo 错误全在 stdout、带完整路径
@@ -49,17 +52,17 @@ describe('detectWriteBlocked（通用化，spec §5.2）', () => {
   });
 
   // 2026-11-30 验收实录：设置已是「整台电脑」（tag 带 /fdw），子 agent 跑 `ls -la ~`
-  // 撞到受保护的 .ssh / .docker 读遮蔽，输出 EPERM → 被误判成写拦截，弹了两张
+  // 撞到受保护的 .ssh / .kube 读遮蔽，输出 EPERM → 被误判成写拦截，弹了两张
   // 「写授权」卡并挂起命令 66 秒。全盘写域下剩余拒绝只可能是不可授予的受保护路径，
   // 授权卡没有可授予对象——不得触发。
   it('full-disk 写域（tag 带 /fdw）：受保护路径的 EPERM 不触发写拦截', () => {
-    const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
+    const stderr = 'ls: .ssh: Operation not permitted\nls: .kube: Operation not permitted';
     expect(detectWriteBlocked('seatbelt/net-on/fdw', stderr, '')).toBe(false);
     expect(detectWriteBlocked('seatbelt/net-off/fdw', '', stderr)).toBe(false);
   });
 
   it('confined 写域同输出仍触发（既有行为不回归）', () => {
-    const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
+    const stderr = 'ls: .ssh: Operation not permitted\nls: .kube: Operation not permitted';
     expect(detectWriteBlocked('seatbelt/net-on', stderr, '')).toBe(true);
   });
 });
@@ -229,5 +232,51 @@ describe('isDirCovered（授权目录覆盖判定）', () => {
   });
   it('空授权清单恒 false', () => {
     expect(isDirCovered('/anything', [])).toBe(false);
+  });
+});
+
+// === 2026-12-19 设计 §5.3：自启动位置写失败不弹授权卡 ===
+// LaunchAgents / shell 启动文件两种写域下都拒写、没有授权出口——授权卡放不开它，
+// 弹了只会空转到轮次上限。子进程三处收尾与主进程迟到兜底共用这里的判定
+//（decideWriteBlock / splitProtectedPaths）；接入处的真跑锁见 shell-tools.test.ts、
+// shell-background.test.ts、tests/sandbox/write-blocked-emit.test.ts。
+describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，设计 §5.3）', () => {
+  const PROTECTED = ['/h/Library/LaunchAgents', '/h/.zshrc'];
+
+  it('splitProtectedPaths：文件与前缀命中，其余留给授权', () => {
+    expect(splitProtectedPaths(['/h/.zshrc', '/h/Library/LaunchAgents/x.plist', '/h/.cargo/registry/a'], PROTECTED))
+      .toEqual({ others: ['/h/.cargo/registry/a'], protectedHit: true });
+    expect(splitProtectedPaths(['/h/.zshrc.bak', '/h/Library/Caches'], PROTECTED))
+      .toEqual({ others: ['/h/.zshrc.bak', '/h/Library/Caches'], protectedHit: false });
+  });
+
+  it('只含自启动位置 → 不弹卡（confined 与 full-disk 的 tag 都判 protectedOnly；错误行自带的 /bin/bash 是系统根噪声，不算普通路径）', () => {
+    const err = `/bin/bash: /h/.zshrc: Operation not permitted`;
+    for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+      expect(decideWriteBlock(tag, 'true >> ~/.zshrc', err, '', '/ws', '/h'))
+        .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+  });
+
+  it('混有普通路径 → 只对普通路径弹卡', () => {
+    const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
+    expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
+  });
+
+  it('签名命中但提取不到路径 → 行为不变（blocked、dirs 空）', () => {
+    expect(decideWriteBlock('seatbelt/net-on', 'make', 'Operation not permitted', '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: [], protectedOnly: false });
+  });
+
+  it('未命中签名 → 全空', () => {
+    expect(decideWriteBlock('seatbelt/net-on', 'ls', '', 'ok', '/ws', '/h'))
+      .toEqual({ blocked: false, dirs: [], protectedOnly: false });
+  });
+
+  it('PROTECTED_WRITE_HINT 文案', () => {
+    expect(PROTECTED_WRITE_HINT).toContain('自启动位置');
+    expect(PROTECTED_WRITE_HINT).toContain('告诉用户');
+    expect(PROTECTED_WRITE_HINT).toContain('不要换路径');
   });
 });

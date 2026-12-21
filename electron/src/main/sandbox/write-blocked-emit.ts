@@ -11,7 +11,13 @@ import { getMessage } from '../storage/messages/repo';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession } from '../storage/sessions/repo';
 import { loadElectronApis } from '../electron-access';
-import { detectWriteBlocked, extractBlockedPaths, normalizeGrantDirs } from '../agent/tools/sandbox-write-hint';
+import {
+  detectWriteBlocked,
+  extractBlockedPaths,
+  normalizeGrantDirs,
+  splitProtectedPaths,
+} from '../agent/tools/sandbox-write-hint';
+import { autostartProtectedPaths } from './policy';
 import { readonlyDenyExcerpt } from '../hub/run-policy';
 import { logger } from '../logger';
 import {
@@ -440,7 +446,13 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
     const callId = e.payload.callId;
     const command = typeof callId === 'string' ? commandByCallId.get(callId) ?? '' : '';
     if (!detectWriteBlocked('seatbelt/x', result)) continue;
-    const dirs = normalizeGrantDirs(extractBlockedPaths(command, result), os.homedir());
+    // 自启动位置（2026-12-19 设计 §5.3 实现约束二、附录 A R3）：上面用写死的 tag 检测、
+    // 不看写域，会把自启动位置的失败照弹成授权卡——授权卡放不开它。提取结果只含它时
+    // 不产出信号；剔除与子进程三处收尾同一套（splitProtectedPaths），不在这里另写判定
+    const extracted = extractBlockedPaths(command, result);
+    const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
+    const dirs = normalizeGrantDirs(others, os.homedir());
+    if (protectedHit && dirs.length === 0) continue;
     // 3) 归属解析（resolveStreamContext——含子链行，2026-10-15 P1-1 修复）——
     //    异常降级 null，绝不阻断消息主路径
     const streamSessionId = (() => {

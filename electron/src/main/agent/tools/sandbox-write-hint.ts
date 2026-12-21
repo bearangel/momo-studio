@@ -3,8 +3,12 @@
 // （shell 结果 append 提示段）与主进程（writeBlocked 事件检测）双端复用。
 // 通用化：HOME 特征从触发必要条件降级为提取辅助（任何工作空间外写拒绝都触发）；
 // 新增路径提取器与「显示即所授」归一规则。
+// 自启动位置剔除（2026-12-19 设计 §5.3）：LaunchAgents / shell 启动文件没有授权出口，
+// 被拦路径只含它时不弹授权卡、只附固定提示——判定只住在这里，子进程三处收尾与
+// 主进程迟到兜底都调它，不许各写一份。
 import fs from 'node:fs';
 import path from 'node:path';
+import { autostartProtectedPaths } from '../../sandbox/policy';
 
 /** 写拒绝签名（合并扫描 stderr+stdout——cargo 家族错误打 stdout，实录教训） */
 const WRITE_DENY_SIGNATURES: readonly RegExp[] = [
@@ -19,7 +23,7 @@ const SANDBOXED_TAG = /^(?:seatbelt|bwrap)\//;
 
 /** full-disk 写域 tag 段（sandbox/index.ts 的 /fdw 后缀）：全盘写已放开，剩余拒绝只可能是
  *  **不可授予**的受保护路径（OS 核心目录 / 密钥遮蔽）——授权卡没有可授予对象。不排除的话，
- *  `ls ~` 这类只读命令撞到 .ssh/.docker 读遮蔽就会被误判成「写拦截」并挂起等授权
+ *  `ls ~` 这类只读命令撞到 .ssh/.kube 读遮蔽就会被误判成「写拦截」并挂起等授权
  *  （2026-11-30 验收实录：full-disk 下弹两张 bash 写授权、命令挂起 66 秒）。 */
 const FULL_DISK_TAG = /\/fdw(?:\/|$)/;
 
@@ -160,4 +164,62 @@ export const WRITE_BLOCKED_HINT =
  */
 export function isDirCovered(dir: string, granted: readonly string[]): boolean {
   return granted.some((g) => dir === g || dir.startsWith(g.endsWith('/') ? g : `${g}/`));
+}
+
+export const PROTECTED_WRITE_HINT =
+  '⚠ 这是自启动位置（LaunchAgents 或 shell 启动文件），沙箱始终不允许 Agent 写入，授权卡也放不开。需要改动请直接告诉用户要改什么；不要换路径、换工具或经别的程序绕过。';
+
+/**
+ * 把提取到的被拦路径分成「自启动位置」与「其余」（2026-12-19 设计 §5.3）。自启动位置
+ * 两种写域下都拒写、没有授权出口——授权卡放不开它，弹了只会空转到轮次上限，所以它
+ * 不进授权候选。命中 = 精确等于清单条目，或是它的子路径（清单里文件与目录混排，
+ * `x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的邻居不算）。`others` 是未命中的
+ * 原样路径，留给授权。子进程三处收尾与主进程迟到兜底都调它——判定只有这一份。
+ */
+export function splitProtectedPaths(
+  paths: string[],
+  protectedPaths: readonly string[],
+): { others: string[]; protectedHit: boolean } {
+  const others: string[] = [];
+  let protectedHit = false;
+  for (const p of paths) {
+    const hit = protectedPaths.some((x) => p === x || p.startsWith(`${x}/`));
+    if (hit) protectedHit = true;
+    else others.push(p);
+  }
+  return { others, protectedHit };
+}
+
+export interface WriteBlockDecision {
+  /** 按写拦截处理：上报、等授权、附 WRITE_BLOCKED_HINT */
+  blocked: boolean;
+  /** blocked 时给授权卡的归一目录候选（非 blocked 恒空） */
+  dirs: string[];
+  /** 被拦路径只含自启动位置：不弹卡，结果尾部只附 PROTECTED_WRITE_HINT */
+  protectedOnly: boolean;
+}
+
+/**
+ * 一次命令收尾的写拦截判定（子进程前台收尾与显式后台握手形态 A 共用）。
+ * 顺序不可换：先从提取结果里剔掉自启动位置，再归一剩下的——剩下的归一后为空才算
+ * protectedOnly。不先剔再判的话「只含自启动位置」永远判不成：bash 的错误行
+ * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 会被提取成两条路径，其中
+ * `/bin/bash` 归一后落在系统根拒绝清单里，不是可授权对象。
+ * protectedOnly 不看 tag：full-disk 写域下自启动位置同样拒写——签名检测对 full-disk
+ * 不触发，提示照附。
+ */
+export function decideWriteBlock(
+  tag: string,
+  command: string,
+  stderr: string,
+  stdout: string,
+  cwd: string | undefined,
+  home: string,
+): WriteBlockDecision {
+  const extracted = extractBlockedPaths(command, `${stderr}\n${stdout}`, '', cwd);
+  const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home));
+  const dirsIfAny = normalizeGrantDirs(others, home);
+  const protectedOnly = protectedHit && dirsIfAny.length === 0;
+  const blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly;
+  return { blocked, dirs: blocked ? dirsIfAny : [], protectedOnly };
 }

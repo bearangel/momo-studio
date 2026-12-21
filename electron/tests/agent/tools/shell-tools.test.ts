@@ -24,7 +24,7 @@ import {
   __setBashWriteWaitForTest,
   __setNetQueryForTest,
 } from '../../../src/main/agent/tools/shell-tools';
-import { WRITE_BLOCKED_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import {
   findBgCommand,
   takeBgCommands,
@@ -628,6 +628,63 @@ describe('bash 写授权硬门控等待（spec hard-gate §5）', () => {
     const tools = new ShellTools();
     await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
     expect(probe).toBe(false); // 旧代码此处为 true（toolchainOn || 短路）——瞬判 covered 零等待
+  });
+
+  // 2026-12-19 设计 §5.3：自启动位置（LaunchAgents / shell 启动文件）两种写域下都拒写、
+  // 没有授权出口——只含它的写失败不弹授权卡（授权卡放不开它，弹了只会空转到轮次上限）。
+  // 判定纯函数 decideWriteBlock 的矩阵见 sandbox-write-hint.test.ts；这里锁 bashOnce 收尾
+  // 的真跑接线。命令只回显一行与真实被拦同形的错误，不写任何真文件（/bin/bash 是错误行
+  // 自带的系统根噪声，归一后落在系统根拒绝清单里）。
+  const AUTOSTART_FILE = path.join(os.homedir(), '.zshrc');
+  const PROTECTED_ONLY_CMD = `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; exit 1`;
+  const MIXED_AUTOSTART_CMD =
+    `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; `
+    + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
+
+  itDarwin('自启动位置：只含它 → 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    // netOn: true → tag 是 seatbelt/net-on（断言踩在真沙箱 tag 上——unsandboxed tag 下
+    // 这条输出同样会附提示，不算证明沙箱路径被走到）
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    let waitCalls = 0;
+    __setBashWriteWaitForTest({
+      wait: async () => {
+        waitCalls += 1;
+        return { kind: 'denied' as const };
+      },
+    });
+    const tools = new ShellTools();
+    const result = await tools.execute('bash', { command: PROTECTED_ONLY_CMD }, ctx);
+    expect(result).toContain('sandbox: seatbelt/net-on');
+    // 固定提示逐字追加在结果尾部；写拦截提示不出现
+    expect(result.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
+    // 不上报（不弹卡）、不进等待循环
+    expect(waitCalls).toBe(0);
+    expect(capturedSends.filter((m) => m.type === 'write-blocked-report')).toHaveLength(0);
+  });
+
+  itDarwin('自启动位置：混有普通路径 → 照常上报与等待，dirs 只有普通路径、不附自启动提示', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
+    const tools = new ShellTools();
+    const result = await tools.execute('bash', { command: MIXED_AUTOSTART_CMD }, ctx);
+    const reports = capturedSends.filter((m) => m.type === 'write-blocked-report');
+    expect(reports).toHaveLength(1);
+    // 只有普通路径（HOME 一级归并；归一走 realpath，目录存在时取真实路径）
+    const cargoDir = path.join(os.homedir(), '.cargo');
+    expect(reports[0]?.dirs).toEqual([fs.existsSync(cargoDir) ? fs.realpathSync(cargoDir) : cargoDir]);
+    expect(result).toContain('用户已拒绝授权');
+    expect(result).not.toContain(PROTECTED_WRITE_HINT);
   });
 });
 

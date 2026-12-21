@@ -17,7 +17,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { ShellTools, __setBashWriteWaitForTest } from '../../../src/main/agent/tools/shell-tools';
-import { WRITE_BLOCKED_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import {
@@ -801,4 +801,50 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     expect(done).toContain('已结束（exit_code: 0');
     expect(reportCount()).toBe(0);
   }, 15_000);
+
+  // 2026-12-19 设计 §5.3：自启动位置没有授权出口——只含它的写失败不弹授权卡。判定纯
+  // 函数见 sandbox-write-hint.test.ts、前台收尾的接线见 shell-tools.test.ts；这里锁另外
+  // 两处：显式后台握手的形态 A 收尾、后台命令已结束后的第一次读取（gateEndedCommand）。
+  // 命令只回显一行与真实被拦同形的错误，不写任何真文件（/bin/bash 是错误行自带的系统根
+  // 噪声，归一后落在系统根拒绝清单里）。
+  const PROTECTED_ONLY_AUTOSTART =
+    `echo '/bin/bash: ${path.join(os.homedir(), '.zshrc')}: Operation not permitted' >&2; exit 1`;
+  /** auto 形态：先睡过转后台那一刻再输出（理由同 SIGNED_AUTO_CMD） */
+  const PROTECTED_ONLY_AUTO_CMD = `sleep 3; ${PROTECTED_ONLY_AUTOSTART}`;
+
+  itDarwin('自启动位置：显式后台握手形态 A 命中 → 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
+    __setBashWriteWaitForTest({
+      wait: async (o) => {
+        waits.push(o);
+        return { kind: 'denied' as const };
+      },
+    });
+    const r = await exec({ command: PROTECTED_ONLY_AUTOSTART, run_in_background: true });
+    expect(r).toContain('sandbox: seatbelt/net-on');
+    // 固定提示逐字追加在结果尾部；写拦截提示不出现
+    expect(r.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r).not.toContain(WRITE_BLOCKED_HINT);
+    // 不上报（不弹卡）、不进等待循环；形态 A 不登记后台命令
+    expect(waits).toHaveLength(0);
+    expect(reportCount()).toBe(0);
+    expect(listBgCommands(ctx.streamSessionId)).toHaveLength(0);
+  });
+
+  itDarwin('自启动位置：已结束后的第一次读取命中 → 不上报、不进等待循环，读取结果就是固定提示', async () => {
+    __setBashWriteWaitForTest({
+      wait: async (o) => {
+        waits.push(o);
+        return { kind: 'denied' as const };
+      },
+    });
+    const first = await exec({ command: PROTECTED_ONLY_AUTO_CMD, timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    // 同组同一写法：先钉住 ended 再读，消除输出与退出的竞速抖动
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    expect(await read(bgId, 6000)).toBe(PROTECTED_WRITE_HINT);
+    // 不上报（不弹卡）、不进等待循环、不重启（表里只有原来那一条）
+    expect(waits).toHaveLength(0);
+    expect(reportCount()).toBe(0);
+    expect(listBgCommands(ctx.streamSessionId)).toHaveLength(1);
+  }, 20_000);
 });
