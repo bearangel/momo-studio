@@ -236,8 +236,14 @@ describe('process 工具与后台命令表（Task 9）', () => {
     const def = tools.getDefs().find((d) => d.name === 'process_list')!;
     expect(def.description).toBe(
       '列出本回合用 bash 启动的后台进程组及存活成员（pid + 命令行），也列出本回合转入后台的命令（编号与状态）。'
-      + '沙箱内 ps/kill 被系统拦截——查看自己启动的进程用本工具，不要用 bash 里的 ps/kill -0。',
+      + '查看自己启动的进程用本工具，比 bash 里的 ps 可靠（macOS 沙箱内 ps 不可用）。',
     );
+  });
+
+  it('process_kill 的说明：发信号按事实陈述，不再说「被系统拦截（EPERM）」', () => {
+    const def = tools.getDefs().find((d) => d.name === 'process_kill')!;
+    expect(def.description).toContain('给沙箱外的进程发信号会被拒');
+    expect(def.description).not.toContain('会被系统拦截（EPERM）');
   });
 
   it('process_kill：部分击杀成功且主进程带回 error 时，输出透出错误行', async () => {

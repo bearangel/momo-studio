@@ -29,7 +29,7 @@ export class ProcessTools implements ToolModule {
         name: 'process_list',
         description:
           '列出本回合用 bash 启动的后台进程组及存活成员（pid + 命令行），也列出本回合转入后台的命令（编号与状态）。'
-          + '沙箱内 ps/kill 被系统拦截——查看自己启动的进程用本工具，不要用 bash 里的 ps/kill -0。',
+          + '查看自己启动的进程用本工具，比 bash 里的 ps 可靠（macOS 沙箱内 ps 不可用）。',
         inputSchema: { type: 'object', properties: {} },
       },
       {
@@ -56,7 +56,7 @@ export class ProcessTools implements ToolModule {
         description:
           '终止本回合用 bash 启动的后台进程（整组击杀，含 npm start 拉起的子进程树）。'
           + '三选一指定目标：port（推荐——直接按监听端口关服务）/ pid（组成员，杀其所在组）/ pgid（进程组 id，来自 process_list）。'
-          + '只允许杀本回合自己启动的进程；沙箱内 bash kill/pkill 会被系统拦截（EPERM），关自己的服务一律用本工具。'
+          + '只允许杀本回合自己启动的进程；关自己的服务优先用本工具（按端口整组关闭最稳）。bash 里也可以给自己启动的子进程发信号，但给沙箱外的进程发信号会被拒。'
           + '注意：不 kill 时进程也会在回合结束时被平台统一回收——本工具用于回合内主动关闭（如释放端口重启服务）。',
         inputSchema: {
           type: 'object',

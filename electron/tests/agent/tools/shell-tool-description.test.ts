@@ -73,20 +73,35 @@ describe('shellToolDescription', () => {
     expect(d).toContain('&&');
   });
 
-  // 逐字快照锁：win32 拆分不得削弱 posix 文本（顺序与措辞均不动）
-  it('posix：沙箱 / 进程语义逐字保留（win32 拆分零影响）', () => {
+  // 逐字快照锁（沙箱「默认放行、只拒核心」设计 §8.1，2026-12-19）：posix 文本自此
+  // 按平台分开——linux 与 darwin 只在 macOS 事实那一段不同。win32 拆分不得削弱
+  // posix 文本（顺序与措辞均不动）。
+  it('linux：公共段逐字', () => {
     const expected = [
-      '在 workspace 根目录执行 shell 命令（受 OS 沙箱约束：读全盘但敏感目录不可读、仅可写 workspace 与 /tmp；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。',
-      '沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）——需要打开网页时用 browser_navigate 等浏览器工具。',
+      '在 workspace 根目录执行 shell 命令',
+      '（受 OS 沙箱约束：读全盘但凭据目录不可读；能写哪里取决于设置里的「文件写入范围」——「仅工作空间」时只能写 workspace 与临时目录，「整台电脑」时可写绝大多数位置、系统目录与凭据目录除外，命令结果里 sandbox 一行带 /fdw 即为「整台电脑」；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。需要打开网页时用 browser_navigate 等浏览器工具。',
       '默认在前台等待 30s（timeoutMs 可调，最长 120s）；到点还没结束不会杀进程，而是转入后台并返回编号——之后用 bgId 读取它的后续输出与退出状态。不会自行结束的命令（服务、dev server、watch）和已知很耗时的命令，直接传 run_in_background: true。stdout+stderr 每次各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。',
       'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。',
-      '沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。',
       '支持 && 串联；外部程序从 PATH 解析——PATH 已并入用户登录 shell 的工具链目录（如 sdkman、homebrew），出现 command not found 通常确属未安装而非工具链不可见。',
       '环境变量是受限白名单：只传 PATH/HOME 等基础变量，不要依赖 PATH 以外的自定义变量（自设的 API key 等取不到，需要时走专用工具）。',
     ].join('');
     expect(shellToolDescription('linux', null)).toBe(expected);
-    // 非 win32 同一条 posix 文案（darwin 不受影响）
-    expect(shellToolDescription('darwin', null)).toBe(expected);
+  });
+
+  it('darwin：在 linux 文本的基础上多一段 macOS 事实，位置在进程生命周期段之后', () => {
+    const darwinFacts = 'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。';
+    expect(shellToolDescription('darwin', null)).toBe(shellToolDescription('linux', null).replace('支持 && 串联；', `${darwinFacts}支持 && 串联；`));
+  });
+
+  it('posix 不再有三处与事实不符的说法', () => {
+    for (const p of ['linux', 'darwin'] as const) {
+      const d = shellToolDescription(p, null);
+      expect(d).not.toContain('LaunchServices');
+      expect(d).not.toContain('必失败');
+      expect(d).not.toContain('仅可写 workspace 与 /tmp');
+    }
+    expect(shellToolDescription('linux', null)).not.toContain('osascript');
+    expect(shellToolDescription('linux', null)).not.toContain('launchctl');
   });
 
   it('三平台共有段都讲了转后台与显式后台，且 win32 仍不携带 POSIX 专属断言', () => {

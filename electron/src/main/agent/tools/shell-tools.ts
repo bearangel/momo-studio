@@ -147,20 +147,40 @@ const SHELL_DESC_BASE_COMMON =
   '默认在前台等待 30s（timeoutMs 可调，最长 120s）；到点还没结束不会杀进程，而是转入后台并返回编号——之后用 bgId 读取它的后续输出与退出状态。不会自行结束的命令（服务、dev server、watch）和已知很耗时的命令，直接传 run_in_background: true。stdout+stderr 每次各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。';
 
 /**
- * POSIX 专属：沙箱写面与 GUI 启动限制（bwrap/seatbelt 语义）。
- * win32 无 OS 沙箱（resolveShellSpawn 走 kind:'plain'），`/tmp` 在 PowerShell 下
- * 也不是那个意思——这段挂到 win32 描述上就是给模型错误事实。
+ * POSIX 专属：沙箱姿态（bwrap/seatbelt 语义）——读面、写域两态、网络双态。
+ * 写域同时陈述两种设置、不跟着设置变：工具描述在 runtime 子进程启动时定稿一次，
+ * 子进程读不到设置，写域只在每次 bash 调用时经授权桥到达（spec 2026-12-19 附录 A
+ * 的 R1）——所以文案指向命令结果里 `sandbox:` 一行的 `/fdw` 标记（sandbox/index.ts
+ * 的 full-disk 写域 tag）。
+ * win32 无 OS 沙箱（resolveShellSpawn 走 kind:'plain'）——这段挂到 win32 描述上
+ * 就是给模型错误事实。
  */
 const SHELL_DESC_BASE_POSIX_SANDBOX =
-  '（受 OS 沙箱约束：读全盘但敏感目录不可读、仅可写 workspace 与 /tmp；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）——需要打开网页时用 browser_navigate 等浏览器工具。';
+  '（受 OS 沙箱约束：读全盘但凭据目录不可读；能写哪里取决于设置里的「文件写入范围」——「仅工作空间」时只能写 workspace 与临时目录，「整台电脑」时可写绝大多数位置、系统目录与凭据目录除外，命令结果里 sandbox 一行带 /fdw 即为「整台电脑」；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。需要打开网页时用 browser_navigate 等浏览器工具。';
 
 /**
- * POSIX 专属：进程组存活语义（含 & 启动的后台进程与转入后台的命令）与
- * ps / kill 拦截语义。win32 无进程组语义（超时杀树走 taskkill），且 PowerShell
- * 没有 ps/kill/lsof，`&` 是调用运算符而非后台化——同样不得出现在 win32 描述里。
+ * POSIX 专属：进程组存活语义（含 & 启动的后台进程与转入后台的命令）。win32 无进程组
+ * 语义（超时杀树走 taskkill），`&` 是调用运算符而非后台化——同样不得出现在 win32
+ * 描述里。ps 与发信号的事实按平台不同，不写在这里：linux 上两者都可用、无需说明；
+ * macOS 的事实见 SHELL_DESC_DARWIN_FACTS。
  */
 const SHELL_DESC_BASE_POSIX_PROCESS =
-  'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。';
+  'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。';
+
+/**
+ * darwin 专属：只在 macOS 沙箱内成立的事实（沙箱「默认放行、只拒核心」设计
+ * spec 2026-12-19 §8.1）。linux 上 ps 与 kill 都可用、没有 LaunchAgents 与
+ * osascript——这一段不得出现在 linux 描述里（有逐字锁）。四项事实各对应设计 §8.1：
+ * ① ps / sudo / top 等 setuid 程序与 launchctl 不可用——§8.1 第 3 条（seatbelt 自身
+ *    解不了的限制，§5.5：即使 `(allow default)` 仍不可用）；
+ * ② 可以给自己启动的子进程发信号、给沙箱外的进程发信号会被拒——§8.1 第 3 条
+ *    （信号只放行 self / children / same-sandbox，§5.4）；
+ * ③ 自启动位置（LaunchAgents 与 shell 启动文件）不可写、改动交给用户——§8.1 第 4 条
+ *    （两种写域下都拒、没有授权卡出口，§5.3）；
+ * ④ 不能用 osascript 让其它应用替自己干活——§8.1 第 5 条（Apple Events 被拒，§5.6）。
+ */
+const SHELL_DESC_DARWIN_FACTS =
+  'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。';
 
 /** posix 白名单提示：posix 清单含 PATH/HOME/USER/TERM…（大小写敏感，见 shell-background.ts 的 POSIX_ALLOWED_ENV） */
 const SHELL_DESC_ENV_HINT_POSIX =
@@ -207,7 +227,8 @@ function win32ShellSection(detectedShell: string | null): string {
  * 纯函数（平台经参数进入，不读 process.platform）——单测直接锁各分支文案。
  *
  * 平台无关段（首句 + 公共段）与平台专属段（沙箱 / 进程语义 / shell 事实）分开拼：
- * posix 保留 bwrap/seatbelt 事实并逐字不动；win32 只说 Windows 上成立的事实。
+ * posix 陈述 bwrap/seatbelt 事实并按平台分开——linux 与 darwin 只在 macOS 事实段
+ * （SHELL_DESC_DARWIN_FACTS，darwin 独有）上不同；win32 只说 Windows 上成立的事实。
  *
  * @param platform 目标平台
  * @param detectedShell 探测到的 win32 shell（'pwsh.exe' / 'powershell.exe' / null=未探测）
@@ -217,8 +238,10 @@ export function shellToolDescription(
   detectedShell: string | null,
 ): string {
   if (platform !== 'win32') {
-    // posix 拼接顺序与拆分前逐字一致（沙箱段在首句后、公共段在其后）
-    return `${SHELL_DESC_BASE_COMMON_INTRO}${SHELL_DESC_BASE_POSIX_SANDBOX}${SHELL_DESC_BASE_COMMON}${SHELL_DESC_BASE_POSIX_PROCESS}支持 && 串联；外部程序从 PATH 解析——PATH 已并入用户登录 shell 的工具链目录（如 sdkman、homebrew），出现 command not found 通常确属未安装而非工具链不可见。${SHELL_DESC_ENV_HINT_POSIX}`;
+    // posix 拼接顺序（沙箱段在首句后、公共段在其后）；macOS 事实段紧跟进程生命周期段，
+    // 只在 darwin 出现——linux 与 darwin 的描述只差这一段
+    const darwinFacts = platform === 'darwin' ? SHELL_DESC_DARWIN_FACTS : '';
+    return `${SHELL_DESC_BASE_COMMON_INTRO}${SHELL_DESC_BASE_POSIX_SANDBOX}${SHELL_DESC_BASE_COMMON}${SHELL_DESC_BASE_POSIX_PROCESS}${darwinFacts}支持 && 串联；外部程序从 PATH 解析——PATH 已并入用户登录 shell 的工具链目录（如 sdkman、homebrew），出现 command not found 通常确属未安装而非工具链不可见。${SHELL_DESC_ENV_HINT_POSIX}`;
   }
   return `${SHELL_DESC_BASE_COMMON_INTRO}${WIN32_DESC_SANDBOX}${SHELL_DESC_BASE_COMMON}${win32ShellSection(detectedShell)}${WIN32_DESC_WRITE_FILE_HINT}${SHELL_DESC_ENV_HINT_WIN32}`;
 }
