@@ -155,11 +155,14 @@ function lstatExists(p: string): boolean {
  * 逐段做而不是「最近存在祖先 + realpath」：链接可以在路径中段，`..` 只能相对已解析的目录消解。
  * 返回 null = 解析不了，调用方退化保持改前的判法（existsSync 上溯 + realpathSync）：
  *   - win32 一律不解析（junction、`\\?\` 长路径前缀、盘符别名的解析形态本分支不处理——行为不劣于改前）；
+ *     判据同时看 `process.platform` 与路径语义（`PATH_SEMANTICS_WIN32`）——win32 单测用 `vi.mock('node:path')`
+ *     注入 win32 路径对象、`process.platform` 仍是宿主平台，模拟的 NTFS 只挂在 `existsSync` / `realpathSync` 上，
+ *     解析器在这里一跑就会绕过模拟、走到真实 fs；
  *   - lstat / readlink 抛 ENOENT / ENOTDIR 之外的错误（EACCES 等），或跳数超过上限（循环链接），
  *     或链接目标为空 / readlink 不支持（某些平台的魔术链接）。
  */
 function resolveThroughSymlinks(absPath: string): string | null {
-  if (process.platform === 'win32') return null;
+  if (process.platform === 'win32' || PATH_SEMANTICS_WIN32) return null;
   const segmentsOf = (p: string, from: number): string[] =>
     p.slice(from).split(path.sep).filter((seg) => seg.length > 0 && seg !== '.');
   const root = path.parse(absPath).root;
@@ -300,8 +303,17 @@ export class WorkspaceFS {
       //    解析器。解析不了（resolved 为 null）时整段回到改前的 existsSync + realpathSync。
       if (viaString) {
         let anchor = normalized;
-        while (anchor !== root && !(resolved !== null ? lstatExists(anchor) : fs.existsSync(anchor))) {
-          anchor = path.dirname(anchor);
+        for (;;) {
+          if (anchor === root) break;
+          if (resolved !== null ? lstatExists(anchor) : fs.existsSync(anchor)) break;
+          const parent = path.dirname(anchor);
+          // 上溯到文件系统根仍没遇到根（字符串形态在根内、盘上却一路不存在）：没有可查的锚点，
+          // 按遇到根处理——不让循环悬空（盘符根的 dirname 是它自己）
+          if (parent === anchor) {
+            anchor = root;
+            break;
+          }
+          anchor = parent;
         }
         if (anchor !== root) {
           const realRoot = fs.realpathSync(root);
