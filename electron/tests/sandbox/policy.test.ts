@@ -36,16 +36,20 @@ describe('buildPolicy', () => {
   });
 
   it('autostartProtectedPaths：固定超集 18 条、顺序锁定', () => {
-    expect(autostartProtectedPaths('/home/t')).toEqual([
-      '/home/t/Library/LaunchAgents',
-      '/home/t/.zshenv', '/home/t/.zprofile', '/home/t/.zshrc', '/home/t/.zlogin', '/home/t/.zlogout',
-      '/home/t/.bashrc', '/home/t/.bash_profile', '/home/t/.bash_login', '/home/t/.profile',
-      '/home/t/.kshrc',
-      '/home/t/.tcshrc', '/home/t/.cshrc', '/home/t/.login',
-      '/home/t/.config/fish/config.fish', '/home/t/.config/fish/conf.d',
-      '/home/t/.xonshrc',
-      '/home/t/.config/nushell',
-    ]);
+    const home = '/home/t';
+    // 期望值同样用 path.join 构造：被测函数走 path.join，写死的正斜杠字面量在
+    // win32 上必红（CI 的 windows job 跑本套件）。条目与顺序即锁，逐条写死、不多不少。
+    const expected = [
+      ['Library', 'LaunchAgents'],
+      ['.zshenv'], ['.zprofile'], ['.zshrc'], ['.zlogin'], ['.zlogout'],
+      ['.bashrc'], ['.bash_profile'], ['.bash_login'], ['.profile'],
+      ['.kshrc'],
+      ['.tcshrc'], ['.cshrc'], ['.login'],
+      ['.config', 'fish', 'config.fish'], ['.config', 'fish', 'conf.d'],
+      ['.xonshrc'],
+      ['.config', 'nushell'],
+    ].map((seg) => path.join(home, ...seg));
+    expect(autostartProtectedPaths(home)).toEqual(expected);
   });
 
   it('buildPolicy 把自启动清单透传进 protectedWritePaths，不做存在性过滤', () => {
