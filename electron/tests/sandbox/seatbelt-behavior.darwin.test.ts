@@ -36,7 +36,9 @@
 // full-disk 与「授权父目录」两条用例上。
 //
 // sensitiveDirs 只保留磁盘上存在的凭据目录（policy.ts），所以 $home/.ssh 夹具必须在调
-// buildPolicy 之前建好，且目录非空——ls 必须真的去读目录内容才碰得到 file-read* 的 deny。
+// buildPolicy 之前建好。里面放的假 known_hosts 只为 stdout 断言服务（「凭据目录不可读」要断言
+// 文件名没被列出来）——不是被拒的前提：空的 .ssh 同样被拒，opendir 本身就是 file-read-data
+//（整分支评审 M6 订正）。
 //
 // 整组挂在 describe.skipIf 下：非 macOS 或没有 /usr/bin/sandbox-exec 时整组跳过。
 // HOME 没能重定向到临时目录时（os.homedir() 不跟随 $HOME 的运行时），beforeAll 当即还原
@@ -89,7 +91,7 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
       restoreHome();
       return;
     }
-    // 凭据目录夹具：必须先于 buildPolicy 存在（sensitiveDirs 做存在性过滤）；放一个假文件让目录非空
+    // 凭据目录夹具：必须先于 buildPolicy 存在（sensitiveDirs 做存在性过滤）；假文件只为 stdout 断言服务
     fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
     fs.writeFileSync(path.join(home, '.ssh', 'known_hosts'), 'fixture-host ssh-ed25519 AAAAfixture\n');
     // 自启动位置夹具：「授权父目录」用例要往已存在的 LaunchAgents 里写
@@ -111,14 +113,16 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
 
   /**
    * 渲染 profile 并交给真实 sandbox-exec 跑一条 bash 命令。workspace 与 profile 都建在
-   * 临时目录（afterEach 清理）；子进程环境只给 HOME / PATH / TMPDIR。
+   * 临时目录（afterEach 清理）；子进程环境只给 HOME / PATH / TMPDIR。cwd 是工作空间——与生产
+   * 同形（shell-tools 的 spawn 是 `cwd: ctx.workspaceDir`；整分支评审 M6）：相对路径落在工作
+   * 空间里，「只许写 workspace」的阳性半边才测得出来。
    */
   function runSandboxed(
     scope: SandboxWritePolicy,
     network: boolean,
     command: string,
     extraWriteDirs: string[] = [],
-  ): { status: number | null; stdout: string; stderr: string } {
+  ): { status: number | null; stdout: string; stderr: string; ws: string } {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-seatbelt-run-'));
     scratchDirs.push(scratch);
     const ws = path.join(scratch, 'ws');
@@ -128,11 +132,11 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
     const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH ?? '/usr/bin:/bin' };
     if (process.env.TMPDIR !== undefined) env.TMPDIR = process.env.TMPDIR;
     const r = spawnSync('/usr/bin/sandbox-exec', ['-f', profile, '/bin/bash', '-c', command], {
-      env, encoding: 'utf8', timeout: 15_000,
+      cwd: ws, env, encoding: 'utf8', timeout: 15_000,
     });
     // 起不来 / 超时被杀：status 为 null，直接抛出原因——不让它伪装成「命令失败」混过 deny 类断言
     if (r.error) throw r.error;
-    return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, ws };
   }
 
   /** 在沙箱外起一个只监听 127.0.0.1 随机端口的服务器；connections() 报告真到达过的连接数 */
@@ -174,6 +178,8 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
   it('杀沙箱外的进程被拒', async () => {
     // 目标进程由测试进程（沙箱外）起：它是沙箱内 bash 的兄弟进程，既不是 self / children，也不在 same-sandbox
     const target: ChildProcess = spawn('sleep', ['60'], { stdio: 'ignore' });
+    // 起不来时 Node 对 ChildProcess 的 error 事件无监听即抛——挂上监听，让失败落在下面的 pid 断言上
+    target.on('error', () => { /* 由 expect(target.pid).toBeDefined() 报出 */ });
     let exited = false;
     target.on('exit', () => {
       exited = true;
@@ -244,6 +250,15 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
     // 阳性对照写明：父目录里的探针文件没有报错（"Library/momo-probe:" 不是下面那条 LaunchAgents 报错的子串）
     expect(r.stderr).not.toContain('Library/momo-probe:');
     expect(fs.existsSync(path.join(home, 'Library', 'LaunchAgents', 'momo-probe'))).toBe(false);
+  });
+
+  // 可写面 allow 的阳性半边（整分支评审 M6）：上面几条都是「写不进」，没有用例依赖 confined 的可写面
+  // allow——工作空间里写得进才算「只许写 workspace」，而不是「哪都写不进」
+  it('confined：只许写 workspace——工作空间里的相对路径写得进（cwd = 工作空间，与生产同形）', () => {
+    const r = runSandboxed('confined', false, 'echo ok > x && ls x');
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim()).toBe('x');
+    expect(fs.readFileSync(path.join(r.ws, 'x'), 'utf-8')).toBe('ok\n');
   });
 
   // ───────── 放开的 capability ─────────
