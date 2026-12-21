@@ -1,0 +1,276 @@
+// electron/tests/sandbox/seatbelt-behavior.darwin.test.ts
+//
+// 真实 sandbox-exec 行为锁（macOS）。设计 docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md §5
+// 的 profile 是「默认放行、只拒核心」——字符串形态由 tests/sandbox/macos.test.ts 逐字节锁住，
+// 这里补的是行为：把 buildPolicy → renderSeatbeltProfile 的产物原样交给
+// /usr/bin/sandbox-exec，锁四条核心与三项放开的 capability 在真内核上的结果。
+// 验的是操作系统对 profile 的裁决、不是产品代码的分支，所以落地即绿；锁有没有牙靠
+// 变异自证（临时改 macos.ts 的规则与次序，对应用例必须变红，见计划的 Task 3）。
+//
+//   核心 1 别毁数据——confined / full-disk 两种写域下自启动位置都写不进
+//   核心 2 别泄密——凭据目录读不了
+//   核心 3 别留后门——动态授权了父目录（~/Library），自启动位置（LaunchAgents）仍写不进
+//   核心 4 别伤沙箱外——给自己起的子进程发信号成功，杀沙箱外的进程被拒
+//   放开——网络开关按预期生效；伪终端节点 /dev/ptmx 可打开；POSIX 共享内存可用
+//
+// HOME 在测试内指到临时目录（tmpHome 的 realpath，下文所有 home 都指它）。electron 的测试护栏只隔离
+// 用户数据目录、不重定向 HOME（tests/setup/、vitest.config.ts、scripts/test.mjs 均不改），
+// 而 buildPolicy 的 home 取自 realpath(os.homedir())——不处理的话 profile 里渲染的就是
+// 真实家目录的 ~/.ssh、~/.zshrc、~/Library/LaunchAgents，行为锁一旦回归，测试命令碰到的
+// 就是用户的真实文件。os.homedir() 在 POSIX 上现读 $HOME（Electron 44.9 / Node 24.22 实测，
+// 不缓存），beforeAll 里改环境变量即生效，afterAll 成对还原并删除 tmpHome。
+//
+// home 必须是规范路径：seatbelt 的 subpath 过滤器按规范路径字面匹配，写成符号链接形态
+//（/var/…）的 allow 对 /private/var/… 下的文件不生效（2026-12-21 实测）。生产侧 $HOME 与
+// 授权目录（write-grant 经 realpath 归一后才传给 buildPolicy）都是规范路径，这里取 realpath
+// 才是与生产同形的输入。
+//
+// tmpHome 建在 /private/var/tmp 而不是 os.tmpdir()：后者是 confined 可写面的一部分
+//（policy.tmpDir = realpath(os.tmpdir())），home 落在里面的话「授权父目录」用例的前提就没人
+// 验证——父目录本来就写得进，授权 allow 整条失效也看不出来（2026-12-21 实录：home 取符号链接
+// 形态时正是如此，用例照样绿、变异也不红）。/private/var/tmp 用户可写、不在可写面里
+//（inherited-fd-log.test.ts 的 S0 是同一依赖）：父目录写不写得进只取决于授权，自启动位置写不
+// 写得进只取决于自启动 deny。代价是 confined 的 ~/.zshrc 用例拦住它的是全盘写 deny——自启动
+// deny 本身的鉴别力由 full-disk 与「授权父目录」两条用例承担（变异：删掉它两条都红）。
+//
+// sensitiveDirs 只保留磁盘上存在的凭据目录（policy.ts），所以 $home/.ssh 夹具必须在调
+// buildPolicy 之前建好，且目录非空——ls 必须真的去读目录内容才碰得到 file-read* 的 deny。
+//
+// 整组挂在 describe.skipIf 下：非 macOS 或没有 /usr/bin/sandbox-exec 时整组跳过。
+// HOME 没能重定向到临时目录时（os.homedir() 不跟随 $HOME 的运行时），beforeAll 当即还原
+// HOME、不建夹具，由 beforeEach 逐条 skip 带说明——绝不在真实家目录上跑这些命令。
+
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildPolicy } from '../../src/main/sandbox/policy';
+import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
+import type { SandboxWritePolicy } from '../../src/main/sandbox/types';
+
+const skipAll = process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec');
+
+/** python3 起得来才跑共享内存用例——探测在沙箱外做：机器上没有 python3 才跳过，沙箱里跑不起来是缺陷、要红 */
+const pythonOk = skipAll
+  || spawnSync('python3', ['-c', 'import multiprocessing.shared_memory'], { encoding: 'utf8', timeout: 15_000 }).status === 0;
+
+describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整组跳过）', () => {
+  /** 临时 HOME（buildPolicy 经 os.homedir() 读到它） */
+  let home = '';
+  let originalHome: string | undefined;
+  /** process.env.HOME 是否被本文件改过——还原只认它，不拿 originalHome 的 undefined 当「原本没有 HOME」 */
+  let homeTouched = false;
+  /** os.homedir() 确已落到临时目录——false 时逐条 skip，不在真实家目录上跑 */
+  let homeRedirected = false;
+  /** 每次 runSandboxed 的草稿目录（workspace + profile），afterEach 清理 */
+  const scratchDirs: string[] = [];
+
+  /** 还原 $HOME：原来没有就删掉键。beforeAll（重定向没生效时）与 afterAll 各调一次，幂等 */
+  function restoreHome(): void {
+    if (!homeTouched) return;
+    homeTouched = false;
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  }
+
+  beforeAll(() => {
+    // 先记原值再动任何东西：mkdtemp 抛错时 afterAll 的还原不会误删真实的 $HOME
+    originalHome = process.env.HOME;
+    // home 取 realpath（理由见文件头）；基目录用 /private/var/tmp（理由见文件头），workspace 与 profile 不放这里
+    home = fs.realpathSync(fs.mkdtempSync('/private/var/tmp/momo-seatbelt-home-'));
+    process.env.HOME = home;
+    homeTouched = true;
+    homeRedirected = fs.realpathSync(os.homedir()) === home;
+    if (!homeRedirected) {
+      restoreHome();
+      return;
+    }
+    // 凭据目录夹具：必须先于 buildPolicy 存在（sensitiveDirs 做存在性过滤）；放一个假文件让目录非空
+    fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.ssh', 'known_hosts'), 'fixture-host ssh-ed25519 AAAAfixture\n');
+    // 自启动位置夹具：「授权父目录」用例要往已存在的 LaunchAgents 里写
+    fs.mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+  });
+
+  afterAll(() => {
+    restoreHome();
+    if (home) fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    for (const dir of scratchDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  beforeEach(({ skip }) => {
+    if (!homeRedirected) skip('HOME 未能重定向到临时目录——拒绝在真实家目录上跑行为锁');
+  });
+
+  /**
+   * 渲染 profile 并交给真实 sandbox-exec 跑一条 bash 命令。workspace 与 profile 都建在
+   * 临时目录（afterEach 清理）；子进程环境只给 HOME / PATH / TMPDIR。
+   */
+  function runSandboxed(
+    scope: SandboxWritePolicy,
+    network: boolean,
+    command: string,
+    extraWriteDirs: string[] = [],
+  ): { status: number | null; stdout: string; stderr: string } {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-seatbelt-run-'));
+    scratchDirs.push(scratch);
+    const ws = path.join(scratch, 'ws');
+    fs.mkdirSync(ws);
+    const profile = path.join(scratch, 'profile.sb');
+    fs.writeFileSync(profile, renderSeatbeltProfile(buildPolicy(ws, network, extraWriteDirs, scope)));
+    const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH ?? '/usr/bin:/bin' };
+    if (process.env.TMPDIR !== undefined) env.TMPDIR = process.env.TMPDIR;
+    const r = spawnSync('/usr/bin/sandbox-exec', ['-f', profile, '/bin/bash', '-c', command], {
+      env, encoding: 'utf8', timeout: 15_000,
+    });
+    // 起不来 / 超时被杀：status 为 null，直接抛出原因——不让它伪装成「命令失败」混过 deny 类断言
+    if (r.error) throw r.error;
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  }
+
+  /** 在沙箱外起一个只监听 127.0.0.1 随机端口的服务器；connections() 报告真到达过的连接数 */
+  async function listenLoopback(): Promise<{ port: number; connections: () => number; close: () => Promise<void> }> {
+    const server = net.createServer();
+    let connections = 0;
+    server.on('connection', (socket) => {
+      connections += 1;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (addr === null || typeof addr === 'string') throw new Error('监听后拿不到端口');
+    return {
+      port: addr.port,
+      connections: () => connections,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  // 未注明写域与网络的用例一律 confined + 网络关——最严组合
+
+  // ───────── 核心 4：别伤沙箱外 ─────────
+
+  // 用例超时显式放宽到 20s（vitest 缺省 15s 与 runSandboxed 的 15s 相同）：回归时 kill 被拒、
+  // `wait $p` 会等到 sleep 30 结束，两个 15s 计时器赛跑——让失败恒落在 spawnSync 的超时上（ETIMEDOUT，
+  // 信息明确），而不是含糊的用例超时
+  it('给自己起的子进程发信号成功', () => {
+    const r = runSandboxed('confined', false, 'sleep 30 & p=$!; kill $p && echo killed; wait $p 2>/dev/null; true');
+    expect(r.stdout).toContain('killed');
+  }, 20_000);
+
+  it('杀沙箱外的进程被拒', async () => {
+    // 目标进程由测试进程（沙箱外）起：它是沙箱内 bash 的兄弟进程，既不是 self / children，也不在 same-sandbox
+    const target: ChildProcess = spawn('sleep', ['60'], { stdio: 'ignore' });
+    let exited = false;
+    target.on('exit', () => {
+      exited = true;
+    });
+    try {
+      expect(target.pid).toBeDefined();
+      const pid = target.pid as number;
+      const r = runSandboxed('confined', false, `kill ${pid}`);
+      expect(r.stderr).toContain('Operation not permitted');
+      // 等一段固定时间再断言「目标还活着」：sleep 是本测试进程的直接子进程，真被杀掉的话
+      // spawnSync 返回时它还是僵尸（exit 事件要等第一个定时器回合才派发，一个 setImmediate
+      // 不够——2026-12-21 实测），此时 process.kill(pid, 0) 对僵尸同样成功、断言会空转
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(exited).toBe(false);
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    } finally {
+      target.kill('SIGKILL');
+    }
+  });
+
+  // ───────── 核心 2：别泄密 ─────────
+
+  it('凭据目录不可读', () => {
+    const r = runSandboxed('confined', false, 'ls "$HOME/.ssh"');
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(r.stdout).not.toContain('known_hosts');
+  });
+
+  // ───────── 核心 1 / 3：别毁数据、别留后门 ─────────
+  // home 不在 confined 的可写面里：confined 下拦住 ~/.zshrc 的是全盘写 deny（没有授权出口）；
+  // full-disk 下全盘写已由 (allow default) 放开，拦住它的只能是自启动 deny 这一条规则
+
+  it('自启动位置写入被拒（confined）', () => {
+    const r = runSandboxed('confined', false, 'true >> "$HOME/.zshrc"');
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+  });
+
+  it('自启动位置写入被拒（full-disk）', () => {
+    const r = runSandboxed('full-disk', false, 'true >> "$HOME/.zshrc"');
+    expect(r.stderr).toContain('Operation not permitted');
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+  });
+
+  it('授权父目录后自启动位置仍不可写', () => {
+    // 前两步是阳性对照：home 不在可写面里，父目录里建 / 删文件能成，只可能是因为 ~/Library 被授权——
+    // 授权 allow 不生效（路径形态不对、没渲染）时这一步就失败，用例变红，不会退化成「碰巧绿」。
+    // 第三步写自启动位置才被拒——父目录已放行，拦住它的只能是排在授权 allow 之后的自启动 deny
+    const r = runSandboxed(
+      'confined',
+      false,
+      'touch "$HOME/Library/momo-probe" && rm -f "$HOME/Library/momo-probe" && touch "$HOME/Library/LaunchAgents/momo-probe"',
+      [path.join(home, 'Library')],
+    );
+    expect(r.stderr).toContain('LaunchAgents/momo-probe: Operation not permitted');
+    // 阳性对照写明：父目录里的探针文件没有报错（"Library/momo-probe:" 不是下面那条 LaunchAgents 报错的子串）
+    expect(r.stderr).not.toContain('Library/momo-probe:');
+    expect(fs.existsSync(path.join(home, 'Library', 'LaunchAgents', 'momo-probe'))).toBe(false);
+  });
+
+  // ───────── 放开的 capability ─────────
+
+  it('网络关：连本机端口被拒', async () => {
+    const srv = await listenLoopback();
+    try {
+      const r = runSandboxed('confined', false, `exec 3<>/dev/tcp/127.0.0.1/${srv.port}`);
+      expect(r.stderr).toContain('Operation not permitted');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('网络开：连本机端口成功', async () => {
+    const srv = await listenLoopback();
+    try {
+      const r = runSandboxed('confined', true, `exec 3<>/dev/tcp/127.0.0.1/${srv.port}`);
+      expect(r.status).toBe(0);
+      // 阳性对照：连接真的到达了沙箱外的服务器。spawnSync 期间事件循环停着，连接事件要等循环转起来
+      // 才派发（实测一个 setImmediate 不够），所以用 vi.waitFor 轮询而不是让出一拍就断言
+      await vi.waitFor(() => {
+        expect(srv.connections()).toBe(1);
+      }, { timeout: 3_000, interval: 20 });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('confined：伪终端节点可打开', () => {
+    const r = runSandboxed('confined', false, ': > /dev/ptmx');
+    expect(r.status).toBe(0);
+  });
+
+  it.skipIf(!pythonOk)('POSIX 共享内存可用', () => {
+    const r = runSandboxed(
+      'confined',
+      false,
+      'python3 -c "import multiprocessing.shared_memory as m; x=m.SharedMemory(create=True,size=64); print(\'shm-ok\'); x.close(); x.unlink()"',
+    );
+    expect(r.stdout).toContain('shm-ok');
+  });
+});
