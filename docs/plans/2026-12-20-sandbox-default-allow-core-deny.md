@@ -1,0 +1,652 @@
+# 沙箱「默认放行、只拒核心」实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** macOS seatbelt profile 从「默认拒绝再逐项放行」改成「默认放行再拒四条核心」，Docker 默认可用，模型拿到的工具描述与事实一致。
+
+**Architecture:** 改动集中在 `sandbox/policy.ts`（清单）与 `sandbox/macos.ts`（剖面渲染）两个纯函数；写拦截检测加一个判定函数，子进程三处与主进程迟到兜底共用，使自启动位置的写失败不弹授权卡；工具描述按平台陈述事实。Linux 只随共享清单去掉 `~/.docker` 的遮蔽，Windows 不涉及。
+
+**Tech Stack:** TypeScript（CommonJS 主进程）、macOS `sandbox-exec`（SBPL）、vitest（electron 套件经 `scripts/test.mjs`）。
+
+**Spec:** `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`（已确认，含附录 A 的 R1–R4）。消费面矩阵：`.omo/feature-matrices/2026-12-19-sandbox-default-allow-core-deny.md`。
+
+## Global Constraints
+
+- Node 24；命令统一写 `npx pnpm@9.0.0`。TypeScript strict，禁止 `any`、`@ts-ignore`。
+- 代码注释、文档、commit 说明用中文；Conventional Commits。
+- 版本号不动（三处 `package.json` 的 alpha 号不加）。
+- 单个测试文件：`cd electron && node scripts/test.mjs <文件路径>`；不要用裸 `vitest` / 裸 `node` 跑 electron 套件。
+- 全量取数：先 `cd electron && npx pnpm@9.0.0 build` 重建 `electron/dist`，两个 workspace **依次**各跑一遍，命令后面什么都不加。
+- electron 的 lint 只扫 `src/`：改动与新增的测试文件要手工 eslint。
+- 测试不得触碰 `~/.momo-studio` 与真实钥匙串；真机测试的用户数据目录一律经 `paths.ts` 的解析函数取。
+- 以下既有语义不变：写授权卡与撤销、网络设置、写域设置、严格 / 宽松两档、命令结果里的沙箱 tag（`seatbelt/net-on/fdw` 等）、三态决策、Windows 路径、IPC 与线协议。
+- `FULL_DISK_WRITE_DENY_DARWIN` 的七条不得增删：`/System`、`/bin`、`/sbin`、`/usr`、`/etc`、`/private/etc`、`/Library`；re-allow 恒为 `/usr/local`。
+- 原则锁：渲染出的 macOS profile 里不得出现任何兼容性的逐项 allow（设计 §2.3 反目标）。
+- 不新增「单条命令到沙箱外跑」的通道；不收敛 `mach-lookup`；不改 Linux 的设备节点与自启动保护（设计 §7，留后续）。
+- 分支：`feat/sandbox-default-allow-core-deny`，从 `main` 拉。设计文档目前是 `main` 工作区里的未跟踪文件，任务 1 一并提交。
+
+## Review Focus
+
+1. 被拦路径里混有自启动位置和普通目录时，只对普通目录弹卡——任务 4 的「混有普通路径」用例。
+2. 输出里有 EPERM 但提取不到任何路径时，行为与现在一致（仍弹卡）——任务 4 的「签名命中但提取不到路径」用例。
+3. 主进程的迟到兜底遇到只含自启动位置的失败结果，不弹卡——任务 4 的 `inspectEventBatch` 用例。
+4. 用户为别的目录授权了 `~/Library`，之后再写 `~/Library/LaunchAgents`：仍 EPERM 且不弹卡、不空转——任务 2 的次序锁、任务 3 的「授权父目录后自启动位置仍不可写」、任务 4 的 `splitProtectedPaths` 用例。
+5. 网络开时 profile 里不出现任何 network 规则（靠默认放行，不靠 allow 行）；网络关时 `(deny network*)` 是最后一条——任务 2 的网络用例与任务 3 的回环连接用例。
+
+---
+
+### Task 1: 策略层——敏感清单去掉 `~/.docker`，新增自启动位置清单
+
+**Files:**
+- Modify: `electron/src/main/sandbox/policy.ts:29-74`
+- Modify: `electron/src/main/sandbox/types.ts:11-26`
+- Modify: `electron/tests/sandbox/macos.test.ts`（只补类型必需的字段，断言不动）
+- Test: `electron/tests/sandbox/policy.test.ts`
+
+**Interfaces:**
+- Produces: `sensitiveCandidates(home: string): string[]`——七条，不再含 `home/.docker`
+- Produces: `autostartProtectedPaths(home: string): string[]`——固定超集 18 条，顺序锁定：`Library/LaunchAgents`；`.zshenv` `.zprofile` `.zshrc` `.zlogin` `.zlogout`；`.bashrc` `.bash_profile` `.bash_login` `.profile`；`.kshrc`；`.tcshrc` `.cshrc` `.login`；`.config/fish/config.fish` `.config/fish/conf.d`；`.xonshrc`；`.config/nushell`
+- Produces: `ShellSandboxPolicy.protectedWritePaths: string[]`——必填；`buildPolicy` 用 `autostartProtectedPaths(home)` 填充，不做磁盘存在性过滤
+
+- [ ] **Step 1: 写失败的测试**
+
+`policy.test.ts` 把「敏感清单覆盖 kube / docker / netrc」改成不含 `.docker`，并新增两条：
+
+```ts
+it('敏感清单不再含 ~/.docker（Docker 默认可用，spec §6）', () => {
+  const home = '/home/t';
+  const list = sensitiveCandidates(home);
+  expect(list).not.toContain(path.join(home, '.docker'));
+  for (const seg of [['.ssh'], ['.gnupg'], ['.aws'], ['.config', 'gcloud'], ['.kube']]) {
+    expect(list).toContain(path.join(home, ...seg));
+  }
+  expect(list).toContain(path.join(home, '.netrc'));
+});
+
+it('autostartProtectedPaths：固定超集 18 条、顺序锁定', () => {
+  expect(autostartProtectedPaths('/home/t')).toEqual([
+    '/home/t/Library/LaunchAgents',
+    '/home/t/.zshenv', '/home/t/.zprofile', '/home/t/.zshrc', '/home/t/.zlogin', '/home/t/.zlogout',
+    '/home/t/.bashrc', '/home/t/.bash_profile', '/home/t/.bash_login', '/home/t/.profile',
+    '/home/t/.kshrc',
+    '/home/t/.tcshrc', '/home/t/.cshrc', '/home/t/.login',
+    '/home/t/.config/fish/config.fish', '/home/t/.config/fish/conf.d',
+    '/home/t/.xonshrc',
+    '/home/t/.config/nushell',
+  ]);
+});
+
+it('buildPolicy 把自启动清单透传进 protectedWritePaths，不做存在性过滤', () => {
+  const p = buildPolicy(tmp, false);
+  expect(p.protectedWritePaths).toEqual(autostartProtectedPaths(fs.realpathSync(os.homedir())));
+  for (const x of p.protectedWritePaths) expect(x.startsWith(p.homeDir)).toBe(true);
+});
+```
+
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd electron && node scripts/test.mjs tests/sandbox/policy.test.ts`
+Expected: FAIL，`autostartProtectedPaths` 未导出；`.docker` 断言失败
+
+- [ ] **Step 3: 实现**
+
+`policy.ts`：`sensitiveCandidates` 去掉 `.docker` 一行，同步改函数注释与 `sensitiveCandidates` 上方的说明（去掉 docker 字样，注明「Docker 默认可用，2026-12-19 设计 §6」）。新增导出 `autostartProtectedPaths(home: string): string[]`，全部用 `path.join` 拼，顺序同 Interfaces。`buildPolicy` 返回对象加 `protectedWritePaths: autostartProtectedPaths(home)`。
+
+`types.ts`：`ShellSandboxPolicy` 加 `protectedWritePaths: string[]`，注释写明「自启动位置，两种写域下都拒写、不做存在性过滤（2026-12-19 设计 §5.3）」。
+
+`typecheck` 连测试一起查（`tsconfig.test.json` 含 `tests/**/*`），所以每个构造 `ShellSandboxPolicy` 的测试夹具都要补字段，各加 `protectedWritePaths: []`、其余不动：`macos.test.ts` 的 `mkPolicy` 默认值、两个 `fd` 夹具与「完整快照」里的字面量；`linux.test.ts` 的三处字面量。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd electron && node scripts/test.mjs tests/sandbox/policy.test.ts tests/sandbox/macos.test.ts`
+Expected: PASS
+
+Run: `cd electron && npx pnpm@9.0.0 typecheck`
+Expected: 退 0
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md docs/plans/2026-12-20-sandbox-default-allow-core-deny.md
+git commit -m "docs: 沙箱默认放行只拒核心——设计文档与实施计划"
+git add electron/src/main/sandbox/policy.ts electron/src/main/sandbox/types.ts electron/tests/sandbox/policy.test.ts electron/tests/sandbox/macos.test.ts electron/tests/sandbox/linux.test.ts
+git commit -m "feat(sandbox): 敏感清单去掉 ~/.docker，新增自启动位置保护清单"
+```
+
+---
+
+### Task 2: Seatbelt profile 重写——默认放行加四条核心
+
+**Files:**
+- Modify: `electron/src/main/sandbox/macos.ts:1-57`（整个 `renderSeatbeltProfile` 与文件头注释）
+- Test: `electron/tests/sandbox/macos.test.ts`
+- Test: `electron/tests/sandbox/sandboxed-spawn.test.ts:67-70`
+
+**Interfaces:**
+- Consumes: Task 1 的 `sensitiveDirs`（七条）、`protectedWritePaths`
+- Produces: `renderSeatbeltProfile(policy: ShellSandboxPolicy): string`，规则顺序固定为
+
+```scheme
+(version 1)
+(allow default)
+;; 凭据目录读 deny，逐条
+(deny file-read* (subpath "<sensitiveDirs[i]>"))
+;; 写域，二选一
+;;   confined：
+(deny file-write* (subpath "/"))
+(allow file-write* (subpath "<workspaceDir>") (subpath "<tmpDir>") (subpath "/private/tmp"))
+(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
+(allow file-write* (regex #"^/dev/ttys[0-9]+"))
+(allow file-write* (subpath "<extraWriteDirs[i]>"))       ;; 逐条
+;;   full-disk：
+(deny file-write* (subpath "/System"))                      ;; 七条系统目录
+(deny file-write* (subpath "<sensitiveDirs[i]>"))           ;; 凭据目录写 deny
+(allow file-write* (subpath "/usr/local"))
+;; 自启动位置，全部用 subpath（文件路径上 subpath 只匹配它自己）
+(deny file-write* (subpath "<protectedWritePaths[i]>"))
+;; 信号
+(deny signal)
+(allow signal (target self) (target children) (target same-sandbox))
+(deny appleevent-send)
+;; 仅 networkEnabled=false 时追加，且是最后一条
+(deny network*)
+```
+
+- [ ] **Step 1: 重写 `macos.test.ts` 的断言**
+
+夹具：`mkPolicy` 默认 `protectedWritePaths: ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']`，两个 `fd` 夹具同值。删掉旧用例「骨架：deny default…」「网络关 → 无 network 放行…」「/dev/null 写入常态放行」的旧断言与两段 inline 快照，按下面重写：
+
+```ts
+it('骨架：allow default 居首，不再有 deny default', () => {
+  const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
+  const rules = p.split('\n').filter((l) => l !== '' && !l.startsWith(';'));
+  expect(rules.slice(0, 2)).toEqual(['(version 1)', '(allow default)']);
+  expect(p).not.toContain('(deny default)');
+});
+
+it('原则锁：不含任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
+  const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
+  for (const banned of ['(allow iokit-open', '(allow ipc-posix', '(allow process-info', '(allow pseudo-tty',
+    '(allow mach-lookup', '(allow file-ioctl', '(allow sysctl-read', '(allow process-exec', '(allow file-map-executable']) {
+    expect(p).not.toContain(banned);
+  }
+});
+
+it('凭据目录读 deny 在 allow default 之后', () => {
+  const p = renderSeatbeltProfile(mkPolicy({ sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'] }));
+  expect(p.indexOf('(deny file-read* (subpath "/Users/dev/.ssh"))')).toBeGreaterThan(p.indexOf('(allow default)'));
+  expect(p).toContain('(deny file-read* (subpath "/Users/dev/.gnupg"))');
+});
+
+it('confined：先拒全盘写，再放行 workspace / tmp、/dev/null、伪终端节点', () => {
+  const p = renderSeatbeltProfile(mkPolicy());
+  expect(p.indexOf('(deny file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(allow file-write*'));
+  expect(p).toContain('(allow file-write* (subpath "/Users/dev/snapshot-ws")');
+  expect(p).toContain('(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))');
+  expect(p).toContain('(allow file-write* (regex #"^/dev/ttys[0-9]+"))');
+  expect(p).not.toContain('(allow file-write* (subpath "/"))');
+});
+
+it('网络开 → 无任何 network 规则；关 → (deny network*) 是最后一条规则', () => {
+  expect(renderSeatbeltProfile(mkPolicy({ networkEnabled: true }))).not.toContain('network');
+  const off = renderSeatbeltProfile(mkPolicy({ networkEnabled: false }));
+  expect(off.trimEnd().endsWith('(deny network*)')).toBe(true);
+  expect(off).not.toContain('(allow network');
+});
+```
+
+自启动与信号的锁（两种写域都要）：
+
+```ts
+it('自启动位置：两种写域下都有写 deny，排在全部写 allow 之后（含动态授权与 /usr/local re-allow）', () => {
+  for (const scope of ['confined', 'full-disk'] as const) {
+    const p = renderSeatbeltProfile(mkPolicy({ writeScope: scope, extraWriteDirs: ['/Users/dev/.rustup'] }));
+    const lastAllowWrite = p.lastIndexOf('(allow file-write*');
+    expect(lastAllowWrite).toBeGreaterThan(-1);
+    expect(p.indexOf('(deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))')).toBeGreaterThan(lastAllowWrite);
+    expect(p.indexOf('(deny file-write* (subpath "/Users/dev/.zshrc"))')).toBeGreaterThan(lastAllowWrite);
+  }
+});
+
+it('信号：先 deny signal，再放行 self / children / same-sandbox；没有 target others', () => {
+  const p = renderSeatbeltProfile(mkPolicy());
+  expect(p.indexOf('(deny signal)')).toBeLessThan(p.indexOf('(allow signal (target self) (target children) (target same-sandbox))'));
+  expect(p).not.toContain('target others');
+  expect(p).not.toContain('(allow signal (target self))');
+});
+
+it('Apple Events：(deny appleevent-send) 在位，位于信号段之后', () => {
+  const p = renderSeatbeltProfile(mkPolicy());
+  expect(p.indexOf('(deny appleevent-send)')).toBeGreaterThan(p.indexOf('(allow signal (target self)'));
+});
+```
+
+两段新 inline 快照（网络关；快照夹具 `workspaceDir: '/Users/dev/snapshot-ws'`、`tmpDir: '/private/var/folders/xx/T'`、`sensitiveDirs: ['/Users/dev/.ssh']`）：
+
+confined：
+
+```scheme
+(version 1)
+(allow default)
+(deny file-read* (subpath "/Users/dev/.ssh"))
+(deny file-write* (subpath "/"))
+(allow file-write* (subpath "/Users/dev/snapshot-ws") (subpath "/private/var/folders/xx/T") (subpath "/private/tmp"))
+(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
+(allow file-write* (regex #"^/dev/ttys[0-9]+"))
+(deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
+(deny file-write* (subpath "/Users/dev/.zshrc"))
+(deny signal)
+(allow signal (target self) (target children) (target same-sandbox))
+(deny appleevent-send)
+(deny network*)
+```
+
+full-disk（没有全盘 allow 行、没有 `/dev/null` 行）：
+
+```scheme
+(version 1)
+(allow default)
+(deny file-read* (subpath "/Users/dev/.ssh"))
+(deny file-write* (subpath "/System"))
+(deny file-write* (subpath "/bin"))
+(deny file-write* (subpath "/sbin"))
+(deny file-write* (subpath "/usr"))
+(deny file-write* (subpath "/etc"))
+(deny file-write* (subpath "/private/etc"))
+(deny file-write* (subpath "/Library"))
+(deny file-write* (subpath "/Users/dev/.ssh"))
+(allow file-write* (subpath "/usr/local"))
+(deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
+(deny file-write* (subpath "/Users/dev/.zshrc"))
+(deny signal)
+(allow signal (target self) (target children) (target same-sandbox))
+(deny appleevent-send)
+(deny network*)
+```
+
+其余既有用例按新事实调整名字与断言：`次序锁：/usr/local re-allow 在 deny /usr 之后`保留；`confined 态无全盘写行`保留；full-disk `extraWriteDirs 不渲染`保留；「凭据写遮蔽」三条改为——`sensitiveDirs 逐条生成 file-write* deny` 保留，次序锁改成「写 deny 在 `(allow default)` 之后」，`confined 态没有凭据目录的写 deny 行`（`not.toContain('(deny file-write* (subpath "/Users/dev/.ssh"))')`）。
+
+`sandboxed-spawn.test.ts` 第 67–70 行改为：
+
+```ts
+// net-off 的 OS 层断言：profile 默认放行，断网靠末尾的 (deny network*)
+expect(profile).toContain('(allow default)');
+expect(profile.trimEnd().endsWith('(deny network*)')).toBe(true);
+```
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd electron && node scripts/test.mjs tests/sandbox/macos.test.ts tests/sandbox/sandboxed-spawn.test.ts`
+Expected: FAIL（profile 仍是 deny default）
+
+- [ ] **Step 3: 重写 `renderSeatbeltProfile`**
+
+按 Interfaces 的顺序渲染；路径一律经 `escapeSeatbeltString`。文件头注释改写为新设计的要点：四条核心各对应哪一段、四条顺序约束（allow default 居首、信号先拒后放、network 拒绝在末、自启动 deny 在全部写 allow 之后）、`mach-lookup` 全放行是既有已知边界（设计 §12）。正则行里的 `#"` 形态照 Interfaces 原样输出。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd electron && node scripts/test.mjs tests/sandbox/`
+Expected: PASS（本目录全部文件）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add electron/src/main/sandbox/macos.ts electron/tests/sandbox/macos.test.ts electron/tests/sandbox/sandboxed-spawn.test.ts
+git commit -m "feat(sandbox): seatbelt profile 改为默认放行加四条核心拒绝"
+```
+
+---
+
+### Task 3: 真实 sandbox-exec 行为锁（macOS）
+
+**Files:**
+- Create: `electron/tests/sandbox/seatbelt-behavior.darwin.test.ts`
+
+**Interfaces:**
+- Consumes: `buildPolicy`、`renderSeatbeltProfile`（只用这两个）
+- Produces: 仅测试
+
+- [ ] **Step 1: 写测试文件**
+
+文件头注释说明：用真实 `/usr/bin/sandbox-exec` 跑渲染出的 profile，锁设计 §5 的四条核心与三项放开的能力。动笔前读 `.opencode/skills/momo-test-rules/SKILL.md` 并照它写。
+
+```ts
+const skipAll = process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec');
+describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整组跳过）', () => { … });
+```
+
+**HOME 在测试内指到临时目录。** electron 的测试护栏只隔离用户数据目录、不重定向 HOME（2026-12-21 核对：`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 里都没有改 HOME）。不处理的话 `buildPolicy` 会把真实家目录的 `~/.ssh`、`~/.zshrc`、`~/Library/LaunchAgents` 渲染进 profile，行为锁一旦回归，测试命令就碰到用户的真实文件。做法：`beforeAll` 里 `fs.mkdtempSync` 建 `tmpHome`，记下原来的 `process.env.HOME` 后设成 `tmpHome`；`afterAll` 还原 `HOME` 并删除 `tmpHome`。`os.homedir()` 在 POSIX 上现读 `$HOME`，改环境变量即生效。下文所有 `home` 都指 `tmpHome`。
+
+辅助函数 `runSandboxed(scope, network, command, extraWriteDirs = [])`：`buildPolicy(ws, network, extraWriteDirs, scope)` → `renderSeatbeltProfile` → 写临时 `.sb` → `spawnSync('/usr/bin/sandbox-exec', ['-f', profile, '/bin/bash', '-c', command], { env: { HOME: home, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR }, encoding: 'utf8', timeout: 15000 })`，返回 `{ status, stdout, stderr }`；`ws` 与 profile 都建在临时目录，`afterEach` 清理。`beforeAll` 里建 `path.join(home, '.ssh')` 与 `path.join(home, 'Library', 'LaunchAgents')` 两个夹具目录。
+
+用例与断言：
+
+| 用例名 | 命令 | 断言 |
+|---|---|---|
+| 给自己起的子进程发信号成功 | `sleep 30 & p=$!; kill $p && echo killed; wait $p 2>/dev/null; true` | `stdout` 含 `killed` |
+| 杀沙箱外的进程被拒 | 测试先在沙箱外 `spawn('sleep', ['60'])`，命令 `kill <pid>` | `stderr` 含 `Operation not permitted`；随后 `process.kill(pid, 0)` 不抛；finally 杀掉它 |
+| 凭据目录不可读 | `ls "$HOME/.ssh"` | `status` 非 0，`stderr` 含 `Operation not permitted` |
+| 自启动位置写入被拒（confined） | `true >> "$HOME/.zshrc"` | `stderr` 含 `Operation not permitted` |
+| 自启动位置写入被拒（full-disk） | 同上 | 同上 |
+| 授权父目录后自启动位置仍不可写 | `extraWriteDirs = [path.join(home, 'Library')]`；`touch "$HOME/Library/momo-probe" && rm -f "$HOME/Library/momo-probe" && touch "$HOME/Library/LaunchAgents/momo-probe"` | `stderr` 含 `LaunchAgents/momo-probe: Operation not permitted`；沙箱外核对 `LaunchAgents/momo-probe` 不存在 |
+| 网络关：连本机端口被拒 | 测试先 `net.createServer().listen(0, '127.0.0.1')`；命令 `exec 3<>/dev/tcp/127.0.0.1/<port>` | `stderr` 含 `Operation not permitted` |
+| 网络开：连本机端口成功 | 同上，`network = true` | `status` 为 0 |
+| confined：伪终端节点可打开 | `: > /dev/ptmx` | `status` 为 0 |
+| POSIX 共享内存可用 | `python3 -c "import multiprocessing.shared_memory as m; x=m.SharedMemory(create=True,size=64); print('shm-ok'); x.close(); x.unlink()"` | `stdout` 含 `shm-ok`；`python3` 起不来时 `it.skipIf` |
+
+- [ ] **Step 2: 跑测试**
+
+Run: `cd electron && node scripts/test.mjs tests/sandbox/seatbelt-behavior.darwin.test.ts`
+Expected: PASS；在非 macOS 或 HOME 未重定向的环境里整组 skip 且输出里可见
+
+- [ ] **Step 3: 变异自证**
+
+把 `macos.ts` 里 `(deny signal)` 临时改成 `(deny signal (target others))`、「授权父目录」用例必须变红；改回去。把自启动 deny 挪到授权 allow 之前、「授权父目录后自启动位置仍不可写」必须变红；改回去。
+
+- [ ] **Step 4: 手工 eslint 并提交**
+
+Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/sandbox/seatbelt-behavior.darwin.test.ts`
+Expected: 0 errors
+
+```bash
+git add electron/tests/sandbox/seatbelt-behavior.darwin.test.ts
+git commit -m "test(sandbox): 真实 sandbox-exec 行为锁——四条核心与放开的信号、伪终端、共享内存"
+```
+
+---
+
+### Task 4: 自启动位置写失败不弹授权卡
+
+**Files:**
+- Modify: `electron/src/main/agent/tools/sandbox-write-hint.ts`（文末新增）
+- Modify: `electron/src/main/agent/tools/shell-tools.ts:585-600`（`bashOnce` 收尾）与 `:354-370`（`gateEndedCommand`）
+- Modify: `electron/src/main/agent/tools/shell-background.ts:499-512`
+- Modify: `electron/src/main/sandbox/write-blocked-emit.ts:442-443`
+- Test: `electron/tests/agent/tools/sandbox-write-hint.test.ts`、`electron/tests/sandbox/write-blocked-emit.test.ts`
+
+**Interfaces:**
+- Consumes: Task 1 的 `autostartProtectedPaths`（从 `sandbox-write-hint.ts` 里 `import { autostartProtectedPaths } from '../../sandbox/policy'`——该模块只依赖 fs / os / path）
+- Produces:
+  - `export const PROTECTED_WRITE_HINT: string`
+  - `export function splitProtectedPaths(paths: string[], protectedPaths: readonly string[]): { others: string[]; protectedHit: boolean }`——命中 = `p === x || p.startsWith(x + '/')`；`others` 是未命中的原样路径
+  - `export interface WriteBlockDecision { blocked: boolean; dirs: string[]; protectedOnly: boolean }`
+  - `export function decideWriteBlock(tag: string, command: string, stderr: string, stdout: string, cwd: string | undefined, home: string): WriteBlockDecision`
+
+`decideWriteBlock` 的语义：`extracted = extractBlockedPaths(command, stderr + '\n' + stdout, '', cwd)`；`{ others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home))`；`dirsIfAny = normalizeGrantDirs(others, home)`——系统根与定位不到的噪声在这里被剔掉（错误行 `/bin/bash: /home/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash` 归一后落在系统根拒绝清单里）；`protectedOnly = protectedHit && dirsIfAny.length === 0`；`blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly`；`dirs = blocked ? dirsIfAny : []`。
+
+`PROTECTED_WRITE_HINT` 定稿文案：
+
+```text
+⚠ 这是自启动位置（LaunchAgents 或 shell 启动文件），沙箱始终不允许 Agent 写入，授权卡也放不开。需要改动请直接告诉用户要改什么；不要换路径、换工具或经别的程序绕过。
+```
+
+- [ ] **Step 1: 写失败的测试**
+
+`sandbox-write-hint.test.ts`：第 52–62 行夹具里的 `.docker` 换成 `.kube`（注释同步——`.docker` 已不再读屏蔽）。新增：
+
+```ts
+describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，设计 §5.3）', () => {
+  const PROTECTED = ['/h/Library/LaunchAgents', '/h/.zshrc'];
+
+  it('splitProtectedPaths：文件与前缀命中，其余留给授权', () => {
+    expect(splitProtectedPaths(['/h/.zshrc', '/h/Library/LaunchAgents/x.plist', '/h/.cargo/registry/a'], PROTECTED))
+      .toEqual({ others: ['/h/.cargo/registry/a'], protectedHit: true });
+    expect(splitProtectedPaths(['/h/.zshrc.bak', '/h/Library/Caches'], PROTECTED))
+      .toEqual({ others: ['/h/.zshrc.bak', '/h/Library/Caches'], protectedHit: false });
+  });
+
+  it('只含自启动位置 → 不弹卡（confined 与 full-disk 的 tag 都判 protectedOnly；错误行自带的 /bin/bash 是系统根噪声，不算普通路径）', () => {
+    const err = `/bin/bash: /h/.zshrc: Operation not permitted`;
+    for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+      expect(decideWriteBlock(tag, 'true >> ~/.zshrc', err, '', '/ws', '/h'))
+        .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+  });
+
+  it('混有普通路径 → 只对普通路径弹卡', () => {
+    const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
+    expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
+  });
+
+  it('签名命中但提取不到路径 → 行为不变（blocked、dirs 空）', () => {
+    expect(decideWriteBlock('seatbelt/net-on', 'make', 'Operation not permitted', '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: [], protectedOnly: false });
+  });
+
+  it('未命中签名 → 全空', () => {
+    expect(decideWriteBlock('seatbelt/net-on', 'ls', '', 'ok', '/ws', '/h'))
+      .toEqual({ blocked: false, dirs: [], protectedOnly: false });
+  });
+
+  it('PROTECTED_WRITE_HINT 文案', () => {
+    expect(PROTECTED_WRITE_HINT).toContain('自启动位置');
+    expect(PROTECTED_WRITE_HINT).toContain('告诉用户');
+    expect(PROTECTED_WRITE_HINT).toContain('不要换路径');
+  });
+});
+```
+
+`write-blocked-emit.test.ts` 新增两条（事件构造照该文件既有用例）：`inspectEventBatch：只含自启动位置的失败结果不产出授权信号`（result 文本含 `sandbox: seatbelt/net-on` 行与 `${path.join(os.homedir(), '.zshrc')}: Operation not permitted`，返回 `null`）；`混有普通路径时 dirs 不含自启动位置`（另一行是 `${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted`，返回的 `dirs` 等于 `[path.join(os.homedir(), '.cargo')]`——HOME 下的路径归并到第一级，不查磁盘）。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
+Expected: FAIL，`splitProtectedPaths` / `decideWriteBlock` / `PROTECTED_WRITE_HINT` 未导出
+
+- [ ] **Step 3: 实现并接入四处**
+
+`sandbox-write-hint.ts` 按 Interfaces 实现。
+
+`shell-tools.ts` 的 `bashOnce` 收尾（`const blocked = detectWriteBlocked(...)` 到 `resolve({...})`）换成：
+
+```ts
+const decision = decideWriteBlock(plan.tag, command, stderr, stdout, ctx.workspaceDir, os.homedir());
+if (decision.blocked) parts.push(WRITE_BLOCKED_HINT);
+else if (decision.protectedOnly) parts.push(PROTECTED_WRITE_HINT);
+resolve({ text: parts.join('\n\n'), blocked: decision.blocked, dirs: decision.dirs });
+```
+
+`shell-tools.ts` 的 `gateEndedCommand`：在构造 `blocked` 之前加
+
+```ts
+const extracted = extractBlockedPaths(cmd.command, `${errWindow}\n${outWindow}`, '', ctx.workspaceDir);
+const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
+const dirs = normalizeGrantDirs(others, os.homedir());
+if (protectedHit && dirs.length === 0) return PROTECTED_WRITE_HINT;
+```
+
+下面的 `dirs` 改用这个 `dirs`，其余不动——这里本来就不调 `detectWriteBlocked`，既有行为不变。
+
+`shell-background.ts` 显式后台握手段同 `bashOnce` 的换法。
+
+`write-blocked-emit.ts` 的 `inspectEventBatch`：`detectWriteBlocked('seatbelt/x', result)` 之后加
+
+```ts
+const extracted = extractBlockedPaths(command, result);
+const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
+const dirs = normalizeGrantDirs(others, os.homedir());
+if (protectedHit && dirs.length === 0) continue;
+```
+
+（替换原来那行 `const dirs = normalizeGrantDirs(extractBlockedPaths(command, result), os.homedir());`。）
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/ tests/sandbox/`
+Expected: PASS
+
+Run: `cd electron && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
+Expected: 退 0
+
+- [ ] **Step 5: 手工 eslint 并提交**
+
+Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
+Expected: 0 errors
+
+```bash
+git add electron/src/main/agent/tools/sandbox-write-hint.ts electron/src/main/agent/tools/shell-tools.ts electron/src/main/agent/tools/shell-background.ts electron/src/main/sandbox/write-blocked-emit.ts electron/tests/agent/tools/sandbox-write-hint.test.ts electron/tests/sandbox/write-blocked-emit.test.ts
+git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子进程三处与主进程迟到兜底统一剔除"
+```
+
+---
+
+### Task 5: 告知模型——bash 与进程工具的描述
+
+**Files:**
+- Modify: `electron/src/main/agent/tools/shell-tools.ts:136-224`
+- Modify: `electron/src/main/agent/tools/process-tools.ts:32`、`:59`
+- Test: `electron/tests/agent/tools/shell-tool-description.test.ts:70-90`、`electron/tests/agent/tools/process-tools.test.ts:239`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `shellToolDescription(platform, detectedShell)` 签名不变；linux 与 darwin 的返回文本自此不同
+
+- [ ] **Step 1: 写失败的测试**
+
+`shell-tool-description.test.ts` 把「posix：沙箱 / 进程语义逐字保留」换成两条逐字锁：
+
+```ts
+it('linux：公共段逐字', () => {
+  const expected = [
+    '在 workspace 根目录执行 shell 命令',
+    '（受 OS 沙箱约束：读全盘但凭据目录不可读；能写哪里取决于设置里的「文件写入范围」——「仅工作空间」时只能写 workspace 与临时目录，「整台电脑」时可写绝大多数位置、系统目录与凭据目录除外，命令结果里 sandbox 一行带 /fdw 即为「整台电脑」；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。需要打开网页时用 browser_navigate 等浏览器工具。',
+    '默认在前台等待 30s（timeoutMs 可调，最长 120s）；到点还没结束不会杀进程，而是转入后台并返回编号——之后用 bgId 读取它的后续输出与退出状态。不会自行结束的命令（服务、dev server、watch）和已知很耗时的命令，直接传 run_in_background: true。stdout+stderr 每次各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。',
+    'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。',
+    '支持 && 串联；外部程序从 PATH 解析——PATH 已并入用户登录 shell 的工具链目录（如 sdkman、homebrew），出现 command not found 通常确属未安装而非工具链不可见。',
+    '环境变量是受限白名单：只传 PATH/HOME 等基础变量，不要依赖 PATH 以外的自定义变量（自设的 API key 等取不到，需要时走专用工具）。',
+  ].join('');
+  expect(shellToolDescription('linux', null)).toBe(expected);
+});
+
+it('darwin：在 linux 文本的基础上多一段 macOS 事实，位置在进程生命周期段之后', () => {
+  const darwinFacts = 'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。';
+  expect(shellToolDescription('darwin', null)).toBe(shellToolDescription('linux', null).replace('支持 && 串联；', `${darwinFacts}支持 && 串联；`));
+});
+
+it('posix 不再有三处与事实不符的说法', () => {
+  for (const p of ['linux', 'darwin'] as const) {
+    const d = shellToolDescription(p, null);
+    expect(d).not.toContain('LaunchServices');
+    expect(d).not.toContain('必失败');
+    expect(d).not.toContain('仅可写 workspace 与 /tmp');
+  }
+  expect(shellToolDescription('linux', null)).not.toContain('osascript');
+  expect(shellToolDescription('linux', null)).not.toContain('launchctl');
+});
+```
+
+`process-tools.test.ts` 第 239 行的断言串换成 `'查看自己启动的进程用本工具，比 bash 里的 ps 可靠（macOS 沙箱内 ps 不可用）。'`；同文件新增一条：`process_kill` 的描述含 `'给沙箱外的进程发信号会被拒'`，且不含 `'会被系统拦截（EPERM）'`。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/shell-tool-description.test.ts tests/agent/tools/process-tools.test.ts`
+Expected: FAIL
+
+- [ ] **Step 3: 改描述**
+
+`shell-tools.ts`：
+
+- `SHELL_DESC_BASE_POSIX_SANDBOX` 换成测试里第二段的原文。
+- `SHELL_DESC_BASE_POSIX_PROCESS` 只保留「bash 启动的所有进程…」那一句，删掉其后「沙箱内 ps 与 kill 系统调用被拦截…」一句。
+- 新增常量 `SHELL_DESC_DARWIN_FACTS`，内容为测试里 `darwinFacts` 的原文，注释写明四项事实各对应设计 §8.1 的哪一条。
+- `shellToolDescription` 的非 win32 分支：darwin 时在 `SHELL_DESC_BASE_POSIX_PROCESS` 之后插入 `SHELL_DESC_DARWIN_FACTS`，linux 不插。
+
+`process-tools.ts`：
+
+- `process_list` 第二句换成 `'查看自己启动的进程用本工具，比 bash 里的 ps 可靠（macOS 沙箱内 ps 不可用）。'`
+- `process_kill` 的 `'只允许杀本回合自己启动的进程；沙箱内 bash kill/pkill 会被系统拦截（EPERM），关自己的服务一律用本工具。'` 换成 `'只允许杀本回合自己启动的进程；关自己的服务优先用本工具（按端口整组关闭最稳）。bash 里也可以给自己启动的子进程发信号，但给沙箱外的进程发信号会被拒。'`
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/ tests/agent/runtime-sandbox-probe-wiring.test.ts`
+Expected: PASS（`shell-tools.test.ts`、`shell-background.test.ts` 等文件里若有逐字引用旧描述的断言，一并改成新事实）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add electron/src/main/agent/tools/shell-tools.ts electron/src/main/agent/tools/process-tools.ts electron/tests/agent/tools/shell-tool-description.test.ts electron/tests/agent/tools/process-tools.test.ts
+git commit -m "feat(tools): bash 与进程工具描述改为陈述事实——写域随设置、按平台区分 ps 与信号、自启动位置与 Apple Events"
+```
+
+---
+
+### Task 6: 文档与账本
+
+**Files:**
+- Modify: `AGENTS.md`（项目概述、架构关键点、常见陷阱、关键文档四处）
+- Modify: `docs/specs/2026-09-10-shell-tools-os-sandbox-design.md`（稿顶加注与 §5.3 就地加注）
+- Modify: `docs/specs/2026-11-05-sandbox-full-disk-write-design.md`（稿顶加注与 §7 第 1 条就地加注）
+- Modify: `CHANGELOG.md`（「未发布」下新增一个小节，放在最前）
+
+- [ ] **Step 1: 三处就地加注**
+
+- `2026-09-10-shell-tools-os-sandbox-design.md`：稿顶状态行下加一行「**2026-12-20 加注**：§5.3 的 Seatbelt 剖面（deny default 加允许清单）自 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 起被取代，现行剖面以该设计为准；本文其余章节（探测、三态决策、写授权、Windows 路径）不变」。§5.3 标题下重复一句指向。
+- `2026-11-05-sandbox-full-disk-write-design.md`：稿顶加同样的指向；§7 第 1 条（「全盘可写的固有代价：`~/Library/LaunchAgents` 等…不另做子目录排除」）末尾加「2026-12-20 起自启动位置在两种写域下都拒写，见上述设计的 §5.3」。
+
+- [ ] **Step 2: `CHANGELOG.md`**
+
+在「## [未发布]」下新增小节「沙箱默认放行、只拒核心」，照既有小节的体例：一句依据（设计与计划路径）、`### 改动` 与 `### 防线` 两组条目。条目要点：profile 倒成默认放行；四条核心逐条；GPU 与硬件编码等能力可用；Docker 默认可用与其代价；`ps` / `sudo` / `launchctl` 仍不可用；工具描述改四处；原则锁、行为锁、自启动不弹卡的锁；Linux 只去 `~/.docker` 遮蔽。
+
+- [ ] **Step 3: `AGENTS.md`**
+
+- 项目概述：新增一条「沙箱默认放行、只拒核心（2026-12-19 设计，分支 `feat/sandbox-default-allow-core-deny`）」，体例照相邻条目——取舍一句话、依据与计划路径、要点、反目标；门禁数字留到任务 7 回填。
+- 架构关键点：新增一条，写清四条核心、profile 的四条顺序约束、Apple Events 拒绝、Docker 裁定与代价、seatbelt 固有不可用项、Linux 两处留后续。
+- 常见陷阱：新增三行——「`(deny signal (target others))` 无效，必须先 `(deny signal)` 再放行三个目标」「`(allow default)` 下 setuid 程序与 launchctl 仍不可用」「写域不管 UNIX 套接字：confined 下 Docker 套接字照样可达」。
+- 关键文档：设计与计划各加一条。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add AGENTS.md CHANGELOG.md docs/specs/2026-09-10-shell-tools-os-sandbox-design.md docs/specs/2026-11-05-sandbox-full-disk-write-design.md
+git commit -m "docs: 沙箱默认放行只拒核心——AGENTS.md 条目、旧设计加注、CHANGELOG"
+```
+
+---
+
+### Task 7: 全量门禁与隔离真机验收
+
+**Files:**
+- Modify: `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`（§12 回填）
+- Modify: `AGENTS.md`（门禁数字）
+- Modify: `.omo/feature-matrices/2026-12-19-sandbox-default-allow-core-deny.md`（W5 回填；gitignored）
+
+- [ ] **Step 1: 全量门禁**
+
+Run: `cd electron && npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
+Expected: 退 0
+
+Run: `cd electron && node scripts/test.mjs`，跑完再 `cd ../renderer && npx pnpm@9.0.0 vitest run`（依次，不并行，命令后面不加参数）
+Expected: 零失败；记下两个汇总行的文件数与用例数
+
+Run: `sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT name FROM workspaces"`
+Expected: 与跑前一致，没有测试夹具名
+
+- [ ] **Step 2: 隔离真机验收**
+
+用 `momo-acceptance` 技能，隔离实例、构建产物直启。按设计 §11 的六个锚点执行并留证据；探针用 `/private/var/folders/g0/0vb8n78d4v18wstl_tk1gsw40000gn/T/opencode/sb-probe/` 下的 `sbdeep`（GPU 与硬件编码）与 `docker` 五条命令。第 6 锚点回答两个未证实的点：沙箱内 `open -a` 能否真的启动应用；`osascript` 向其它应用发事件是否被拒、被拒时弹不弹系统授权框。
+
+- [ ] **Step 3: 回填**
+
+设计 §12 按第 6 锚点的结论改写 `open` 与 Apple Events 两条；矩阵每格填证据（测试名或报告路径），没有证据的写「待验证」；`AGENTS.md` 项目概述那条补上门禁数字与验收结论。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md AGENTS.md
+git commit -m "docs: 沙箱默认放行——门禁取数与真机验收结论回填"
+```
+
+---
+
+## 延后项（不在本计划处理）
+
+- **主进程迟到兜底不看写域**：`write-blocked-emit.ts` 的 `inspectEventBatch` 用写死的 `seatbelt/x` 调 `detectWriteBlocked`。full-disk 下读遮蔽的 EPERM（如 `ls ~/.ssh`）理论上也会经这条兜底弹卡。这是改动前就有的行为，本计划只让自启动位置绕开它。
+- **Linux 两处未对齐**：设备节点用 `--dev /dev` 最小集（用不了 `/dev/dri` 下的 GPU）；full-disk 下没有自启动保护。都要在 Linux 实机或 CI 上验证后再做。
+- **`open` 与 LaunchServices**：沙箱内可达，是否拦截待验收结论后另行立项。
+- **钥匙串经 securityd 可查**（`mach-lookup` 全放行）：既有已知边界，要堵需给系统服务列白名单，另行立项。
+
+## 执行台账
+
+`.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`（gitignored；目录名随计划文件；执行期修订记在计划文末）。
