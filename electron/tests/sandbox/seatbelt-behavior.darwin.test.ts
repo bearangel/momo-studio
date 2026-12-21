@@ -7,7 +7,7 @@
 // 验的是操作系统对 profile 的裁决、不是产品代码的分支，所以落地即绿；锁有没有牙靠
 // 变异自证（临时改 macos.ts 的规则与次序，对应用例必须变红，见计划的 Task 3）。
 //
-//   核心 1 别毁数据——confined 下不在可写面内的普通文件写不进；工作空间里写得进；两种写域下自启动位置都写不进
+//   核心 1 别毁数据——confined 下不在可写面内的普通文件写不进（网络开 / 关都验）；工作空间里写得进；两种写域下自启动位置都写不进
 //   核心 2 别泄密——凭据目录读不了
 //   核心 3 别留后门——动态授权了父目录（~/Library），自启动位置（LaunchAgents）仍写不进；自启动位置的覆写 /
 //     挪走 / 大小写变体 / 硬链接与符号链接落位都被拒；目录改名落位（把备好的目录改名到条目的父 / 祖先目录上，
@@ -266,6 +266,14 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
     expect(r.status).toBe(0);
     expect(r.stdout.trim()).toBe('x');
     expect(fs.readFileSync(path.join(r.ws, 'x'), 'utf-8')).toBe('ok\n');
+  });
+
+  // 新装实例的默认配置是「联网允许 × 仅工作空间」（整分支评审 I3）：拒全盘写在这一组合下同样成立。
+  // 探针不是自启动位置、不带授权——写不进只能是因为 (deny file-write* "/")
+  it('confined × 网络开（新装实例的默认配置）：拒全盘写——不在可写面内的普通文件写不进', () => {
+    const r = runSandboxed('confined', true, 'touch "$HOME/momo-plain-probe"');
+    expect(r.stderr).toContain('momo-plain-probe: Operation not permitted');
+    expect(fs.existsSync(path.join(home, 'momo-plain-probe'))).toBe(false);
   });
 
   // ───────── 核心 3：自启动位置的其余写形态（整分支评审 I4）─────────

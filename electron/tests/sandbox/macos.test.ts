@@ -63,6 +63,15 @@ describe('renderSeatbeltProfile', () => {
           // allow 不藏在别的行里（`(deny x) (allow y)` 同一行两条时行首检查看不见）：全文出现次数 = 行首 allow 行数
           const occurrences = p.split('(allow ').length - 1;
           expect(occurrences, `${combo}：有 allow 不在行首`).toBe(allowLines.length);
+          // 「不得有全盘写放行」在八种组合上都断言（整分支评审 I3）：原则锁对 (allow file-write* 是前缀放行，
+          // 两段快照都是 net-off，行为锁的写用例也都是 net-off——新装实例的默认配置是 net-on × confined，
+          // 一条只在 net-on 时追加的全盘写 allow（或只在 net-on 时漏渲染的拒全盘写）此前能穿过全部用例
+          if (writeScope === 'confined') {
+            expect(p, `${combo}：confined 缺拒全盘写`).toContain('(deny file-write* (subpath "/"))');
+            expect(p, `${combo}：confined 出现全盘写放行`).not.toContain('(allow file-write* (subpath "/"))');
+          } else {
+            expect(p, `${combo}：full-disk 不渲染拒全盘写`).not.toContain('(deny file-write* (subpath "/"))');
+          }
         }
       }
     }
