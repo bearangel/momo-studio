@@ -78,19 +78,17 @@ export function autostartProtectedPaths(home: string): string[] {
 
 /**
  * 文件写侧的自启动位置判定（2026-12-19 设计 §5.3；Task 4b 裁定）：一条路径是不是自启动
- * 位置。文件写工具不套 OS 沙箱——自启动位置同样没有授权出口，两个调用点据此拒写：
- *   - `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（最近存在祖先的
- *     realpath 上溯），排在逐根判定之前——已被授权的 extra 根、相对路径、rename 的目标端、
- *     删除与建目录都从这里过；
- *   - `agent/tools/write-grant-tool.ts` 的越界分支：文件工具在调写方法之前先有一道读模式的
- *     assertInWorkspace（取 readTracker / 账本的键），未被 extra 根覆盖的自启动位置在那里抛
- *     普通越界、到不了写模式的检查，所以越界路径按工作空间根解析后再问一次。
+ * 位置。文件写工具不套 OS 沙箱——自启动位置同样没有授权出口。唯一的调用点是
+ * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（最近存在祖先的 realpath
+ * 上溯），排在逐根判定之前——工具的写意图预检与写方法本身都从这里过，已被授权的 extra 根、
+ * 相对路径、rename 的目标端、删除与建目录都不例外。
  * 归一 realpath 优先、resolve 兜底（与授权存储侧 toolchain-grant.realpathOrResolve、
- * sandbox-write-hint 的 normalizeGrantDirs 同一归一）。home 取两种拼写：os.homedir() 的原样
- * （$HOME 可以是符号链接形态——macOS 的 /var → /private/var、Linux 的 /home → /data/home）
- * 与它的 realpath（WorkspaceFS 传进来的 canonical 是 realpath 形态）。只按一种建清单的话，
- * 另一种拼写的目标会漏网。命中 = 精确等于清单条目，或是它的子路径（文件与目录混排，
- * `x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的邻居不算）。
+ * sandbox-write-hint 的 normalizeGrantDirs 同一归一）。home 取两种拼写：调用方传进来的
+ * canonical 是 realpath 形态（$HOME 可以是符号链接形态——macOS 的 /var → /private/var、
+ * Linux 的 /home → /data/home），清单按 realpath(home) 建才对得上；os.homedir() 的原样拼写
+ * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。命中 = 精确等于清单条目，
+ * 或是它的子路径（文件与目录混排，`x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的
+ * 邻居不算）。
  * 命中规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
  * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案。
  */

@@ -118,9 +118,9 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
   });
 
   // $HOME 可以是符号链接形态（macOS 的 /var → /private/var、Linux 的 /home → /data/home）。
-  // WorkspaceFS 传进来的是 realpath 形态的 canonical，runWithWriteGrant 传的是 $HOME 原样拼写下
-  // 不存在的路径（realpath 抛错、落到 resolve，仍是原样拼写）——清单只按一种拼写建的话另一种漏网。
-  it('HOME 是符号链接形态时两种拼写都认：原样拼写（runWithWriteGrant 传的）与 realpath（WorkspaceFS 的 canonical）', () => {
+  // 调用方 WorkspaceFS 传进来的是 realpath 形态的 canonical；直接传 $HOME 原样拼写下不存在的路径
+  // （realpath 抛错、落到 resolve，仍是原样拼写）也认——清单只按一种拼写建的话另一种漏网。
+  it('HOME 是符号链接形态时两种拼写都认：原样拼写（$HOME 前缀的路径）与 realpath（WorkspaceFS 的 canonical）', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'policy-home-'));
     try {
       const real = path.join(tmp, 'real-home');

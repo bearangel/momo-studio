@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { WorkspaceFS, AutostartWriteError } from '../../src/main/files/workspace-fs';
+import { WorkspaceFS, AutostartWriteError, AUTOSTART_WRITE_DENIED_PREFIX } from '../../src/main/files/workspace-fs';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-fs-test-${Date.now()}`);
 let wsFs: WorkspaceFS;
@@ -224,6 +224,15 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     expect((err as Error).name).toBe('AutostartWriteError');
     expect((err as Error).message).toBe(`自启动位置禁止写入: ${target}`);
     expect(fs.existsSync(target)).toBe(false);
+  });
+
+  // 文案契约（2026-12-21 裁定 2）：runWithWriteGrant 除按类型辨认外，也按这个前缀辨认被包了一层
+  // 的错误（apply_patch 的执行体会把 op 阶段的错误包成普通 Error）——前缀从此改不得。
+  it('文案契约：AUTOSTART_WRITE_DENIED_PREFIX 逐字；AutostartWriteError 的 message 以它开头', () => {
+    expect(AUTOSTART_WRITE_DENIED_PREFIX).toBe('自启动位置禁止写入: ');
+    const e = new AutostartWriteError('/h/.zshrc');
+    expect(e.message.startsWith(AUTOSTART_WRITE_DENIED_PREFIX)).toBe(true);
+    expect(e.message).toBe('自启动位置禁止写入: /h/.zshrc');
   });
 
   it('extra 根已覆盖 HOME：writeFile(<HOME>/.zshrc) 拒绝，文件不存在', async () => {

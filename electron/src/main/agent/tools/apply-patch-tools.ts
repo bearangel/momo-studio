@@ -69,7 +69,8 @@ export class ApplyPatchTools implements ToolModule {
 async function executePatch(patchText: string, ctx: ToolContext): Promise<string> {
   const ast = parsePatch(patchText);
 
-  // 1. 路径校验：所有 op 路径走 assertInWorkspace；
+  // 1. 路径校验：所有 op 路径走 assertInWorkspace——写意图预检、写模式（2026-12-21 裁定 1）：
+  //    自启动位置在这里就抛 AutostartWriteError（add / update / delete 都是对该路径的写）。
   //    Add File 目标已存在 → 整个 patch 拒绝（V4A 语义，对齐 Codex：Add 只创建新文件）。
   //    必须在执行阶段之前拦截——否则 add-overwrite 成功后若后续 op 失败，回滚的
   //    addedFiles 清理会删掉被覆盖的原文件且无备份（终审 I1 回滚洞）
@@ -80,7 +81,7 @@ async function executePatch(patchText: string, ctx: ToolContext): Promise<string
   //    复用（hunk 应用 / delete 记账 / 守门指纹同源，消除同文件二次读）
   const currentBuffers = new Map<string, Buffer>();
   for (const op of ast.ops) {
-    const abs = ctx.wsFs.assertInWorkspace(op.path);
+    const abs = ctx.wsFs.assertInWorkspace(op.path, { write: true });
     if (op.kind === 'add' && fs.existsSync(abs)) {
       throw new Error(`apply_patch 失败: Add File 目标已存在: ${op.path}（如需修改请用 Update File）`);
     }

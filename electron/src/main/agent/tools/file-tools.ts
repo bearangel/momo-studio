@@ -5,6 +5,9 @@
 // 设计要点：
 //   - 工具的路径参数都是相对 workspace 根目录；实际沙箱校验由 WorkspaceFS
 //     .assertInWorkspace() 完成（含路径穿越 / 符号链接逃逸 / .git 保护）。
+//   - 写工具（write_file / edit_file / rm / mv）的第一道 assertInWorkspace 是写意图预检，走
+//     写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError、由
+//     runWithWriteGrant 回固定提示（设计 §5.3）。read_file 那一道只取 readTracker 的键，读模式。
 //   - 执行失败时抛错，由调用方（tool registry 的 execute 路由）捕获并转成
 //     tool result 文本回传给 LLM，使 LLM 能看到错误并自我纠正，而不是中断
 //     整轮对话。
@@ -190,7 +193,9 @@ export async function executeFileTool(
       const content = parseStringArg(args.content, 'content');
       // 硬门控（spec hard-gate §7）：越界 → 弹卡等待；covered 刷新 extra 根后重执行本体
       return runWithWriteGrant(ctx, 'write_file', filePath, async () => {
-        const abs = wsFs.assertInWorkspace(filePath);
+        // 写意图预检走写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError——
+        // 排在记账之前，不留下没发生的变更条目
+        const abs = wsFs.assertInWorkspace(filePath, { write: true });
         const existed = fs.existsSync(abs);
         // v2.5 变更账本：写前记账（write-ahead）——覆盖场景取旧内容为 before；
         // 记账失败不阻塞工具执行（Safe 包装内部降级）。
@@ -237,7 +242,8 @@ export async function executeFileTool(
       return runWithWriteGrant(ctx, 'edit_file', filePath, async () => {
         if (oldStr === newStr) throw new Error('oldString 与 newString 相同，无操作');
 
-        const abs = wsFs.assertInWorkspace(filePath);
+        // 写意图预检走写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError
+        const abs = wsFs.assertInWorkspace(filePath, { write: true });
         if (!fs.existsSync(abs)) throw new Error(`文件不存在: ${filePath}`);
 
         // B 方案收口：原内容经通道读取 + 密文安全闸（宁报错不毁文件——密文
@@ -297,9 +303,11 @@ export async function executeFileTool(
     }
     case 'rm': {
       const targetPath = parseStringArg(args.path, 'path');
-      // 硬门控（spec hard-gate §7）：越界抛在 toJournalRelPath 内的 assertInWorkspace，
-      // 先于记账——不越界记账铁律由包装 + 原语句顺序共同保证
+      // 硬门控（spec hard-gate §7）：越界抛在下面第一道写意图预检（写模式，2026-12-21 裁定 1），
+      // 先于记账——不越界记账铁律由包装 + 原语句顺序共同保证；自启动位置同样在这里就抛
+      // AutostartWriteError（toJournalRelPath 里的那道是读模式、只取账本键，不负责判）
       return runWithWriteGrant(ctx, 'rm', targetPath, async () => {
+        wsFs.assertInWorkspace(targetPath, { write: true });
         // v2.5 变更账本：删除前记账（删后内容不可再读，写前记账是唯一时机）。
         // recordDeleteTree 自辨单文件/目录（单文件 1 条、目录逐文件 delete）；
         // 目标不存在时 walker 短路返回空——实际删除仍由 deletePath 原样抛错
@@ -315,15 +323,17 @@ export async function executeFileTool(
     case 'mv': {
       const src = parseStringArg(args.src, 'src');
       const dst = parseStringArg(args.dst, 'dst');
-      // 硬门控（spec hard-gate §7）：src/dst 任一越界均捕获（pathArg 双路径合并展示）
+      // 硬门控（spec hard-gate §7）：src/dst 任一越界均捕获（pathArg 双路径合并展示）。
+      // 两端的预检都是写模式（2026-12-21 裁定 1）：目标是自启动位置、或把自启动文件移走，都抛
+      // AutostartWriteError——与 deletePath 拒绝对齐（移走也是改动自启动状态）
       return runWithWriteGrant(ctx, 'mv', `${src} → ${dst}`, async () => {
         // v2.5 变更账本：移动前记账。rename(2) 语义：目标文件已存在时被静默覆盖
         // ——先为被覆盖目标叠一条 modify（before=目标旧内容, after=源内容）再记
         // rename 本体；撤销逆序（created_at DESC）先逆 rename（目标移回源）再逆
         // modify（重建目标旧内容），端态双文件均正确。目录移动逐文件记 rename
         const rc = buildRecordCtx('mv', ctx);
-        const srcAbs = wsFs.assertInWorkspace(src);
-        const dstAbs = wsFs.assertInWorkspace(dst);
+        const srcAbs = wsFs.assertInWorkspace(src, { write: true });
+        const dstAbs = wsFs.assertInWorkspace(dst, { write: true });
         const srcRel = toJournalRelPath(ctx, src);
         const dstRel = toJournalRelPath(ctx, dst);
         if (!fs.existsSync(srcAbs)) {

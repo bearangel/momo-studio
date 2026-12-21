@@ -151,13 +151,14 @@ describe('apply_patch 硬门控', () => {
   });
 });
 
-// === Task 4b（2026-12-21 裁定）：自启动位置 × 真实工具链（设计 §5.3）===
+// === Task 4b（2026-12-21 裁定 1）：自启动位置 × 真实工具链（设计 §5.3）===
 // 契约锁：真实 WorkspaceFS + 真实 FileTools / ApplyPatchTools，只替换 IPC 边界的等待与上报。
-// 盖住两条路——① 未被 extra 根覆盖：工具在读模式预检（取 readTracker / 账本的键）处抛普通越界，
-// runWithWriteGrant 的越界分支判成自启动位置；② 已被 extra 根覆盖：预检放行，WorkspaceFS 的写
-// 模式在写入之前抛 AutostartWriteError。**HOME 指到临时目录**（os.homedir() 现读 $HOME）——检查
-// 一旦失效，这些用例会去写真文件。HOME 用 mkdtemp 的原样拼写（macOS 上是 /var → /private/var
-// 的符号链接形态，extra 根经 realpath 归一后与它不同串）。
+// 只有一条路：自启动位置一律由 WorkspaceFS 的写模式抛 AutostartWriteError——工具的写意图预检
+// （write_file / edit_file / mv 的源与目标 / rm / apply_patch 的路径校验，未被授权时在第一道检查就
+// 抛）或写方法本身（mkdir 等没有预检的，以及已被 extra 根覆盖时的纵深防御），runWithWriteGrant
+// 见到就回固定提示、不弹卡。**HOME 指到临时目录**（os.homedir() 现读 $HOME）——检查一旦失效，这些
+// 用例会去写真文件。HOME 用 mkdtemp 的原样拼写（macOS 上是 /var → /private/var 的符号链接形态，
+// extra 根经 realpath 归一后与它不同串）。
 describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () => {
   let origHome: string | undefined;
   let home: string;
@@ -216,13 +217,71 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
     expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
   });
 
-  // 这条经哪条路拿到提示，断言分辨不出（未被覆盖时越界分支也会判成自启动位置）；「写模式的
-  // 检查排在逐根判定之前」由 tests/files/workspace-fs.test.ts 的相对路径用例（无 extra 根那半）
-  // 直接断言错误文案锁住。
+  // mkdir 没有预检，提示来自写方法 createDir 的写模式检查（排在逐根判定之前——见
+  // tests/files/workspace-fs.test.ts 的相对路径用例）。
   it('① 未被授权的 mkdir：<HOME>/Library/LaunchAgents/sub 同样回固定提示、目录未建', async () => {
     const wait = noWait();
     const target = path.join(home, 'Library', 'LaunchAgents', 'sub');
     const r = await new FileTools().execute('mkdir', { path: target }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  // 五处写意图预检的接线锁（write_file 由上面两条锁；下面五条各锁一处）。预检若是读模式，未被授权
+  // 时抛的是普通「路径越界」、照常弹卡——这些用例就红。
+  it('① 未被授权的 edit_file：预检抛 AutostartWriteError → 固定提示，不弹卡、不等待', async () => {
+    const wait = noWait();
+    const target = path.join(home, '.zshrc');
+    const r = await new FileTools().execute('edit_file', { path: target, oldString: 'a', newString: 'b' }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('① 未被授权的 mv：目标是自启动位置 → 固定提示，源不动、目标不存在', async () => {
+    const wait = noWait();
+    const src = path.join(wsDir, 'a.txt');
+    fs.writeFileSync(src, 'a');
+    const dst = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
+    const r = await new FileTools().execute('mv', { src, dst }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.readFileSync(src, 'utf-8')).toBe('a');
+    expect(fs.existsSync(dst)).toBe(false);
+  });
+
+  it('① 未被授权的 mv：源是自启动位置（把它移走也是改动自启动状态）→ 固定提示', async () => {
+    const wait = noWait();
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'orig\n');
+    const r = await new FileTools().execute('mv', { src: rc, dst: path.join(wsDir, 'moved.txt') }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('orig\n');
+    expect(fs.existsSync(path.join(wsDir, 'moved.txt'))).toBe(false);
+  });
+
+  it('① 未被授权的 rm：目标是自启动位置 → 固定提示，文件还在', async () => {
+    const wait = noWait();
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'orig\n');
+    const r = await new FileTools().execute('rm', { path: rc }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('orig\n');
+  });
+
+  it('① 未被授权的 apply_patch：Add File 目标是自启动位置 → 固定提示，不落盘', async () => {
+    const wait = noWait();
+    const target = path.join(home, '.zlogout');
+    const patch = `*** Add File: ${target}\n+x\n`;
+    const r = await new ApplyPatchTools().execute('apply_patch', { patch }, homeCtx);
     expect(r).toBe(PROTECTED_WRITE_HINT);
     expect(wait).not.toHaveBeenCalled();
     expect(capturedSends).toHaveLength(0);
@@ -256,16 +315,15 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
     expect(capturedSends).toHaveLength(0);
   });
 
-  // apply_patch 的执行体把 op 阶段的错误包成普通 Error（「apply_patch 失败，已回滚…」）再上抛——
-  // 已被授权时类型化错误到不了 runWithWriteGrant 的映射，模型收到的是包了一层的原文；不变的是
-  // 不落盘、不弹卡。
-  it('② 已被授权：apply_patch 的 Add File 目标是自启动位置 → 不落盘、不弹卡，错误带「自启动位置禁止写入」', async () => {
+  // apply_patch 的执行体把 op 阶段的错误包成普通 Error（「apply_patch 失败，已回滚（…）: <原文>」）
+  // 再上抛——类型认不出，runWithWriteGrant 按文案前缀认（裁定 2），模型收到的仍是固定提示。
+  it('② 已被授权：apply_patch 的 Add File 目标是自启动位置 → 固定提示（被包了一层的错误），不落盘、不弹卡', async () => {
     const wait = noWait();
     homeWfs.setExtraRootDirs([home]);
     const target = path.join(home, '.zlogout');
     const patch = `*** Add File: ${target}\n+x\n`;
-    await expect(new ApplyPatchTools().execute('apply_patch', { patch }, homeCtx))
-      .rejects.toThrow(/自启动位置禁止写入/);
+    const r = await new ApplyPatchTools().execute('apply_patch', { patch }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
     expect(fs.existsSync(target)).toBe(false);
     expect(wait).not.toHaveBeenCalled();
     expect(capturedSends).toHaveLength(0);

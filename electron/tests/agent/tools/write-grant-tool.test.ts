@@ -167,15 +167,31 @@ describe('runWithWriteGrant × AutostartWriteError（WorkspaceFS 写模式，Tas
     expect(capturedSends).toHaveLength(0);
     expect(calls).toBe(1);
   });
+
+  // 裁定 2：apply_patch 的执行体会把 op 阶段的错误包成普通 Error（类型认不出、文案还在）——
+  // 映射同时认文案前缀 AUTOSTART_WRITE_DENIED_PREFIX（契约锁在 tests/files/workspace-fs.test.ts）。
+  it('被包了一层的错误（apply_patch 已回滚的包装）也返回固定提示', async () => {
+    const wait = vi.fn();
+    __setWriteGrantToolForTest({ wait });
+    let calls = 0;
+    const r = await runWithWriteGrant(mkCtx(), 'apply_patch', '/h/Library/LaunchAgents/x.plist', async () => {
+      calls += 1;
+      throw new Error(
+        'apply_patch 失败，已回滚（已应用 0/1 ops）: 自启动位置禁止写入: /h/Library/LaunchAgents/x.plist',
+      );
+    });
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(calls).toBe(1);
+  });
 });
 
-// === Task 4b：越界分支里的同一判定——不是死代码 ===
-// 文件工具在调写方法之前先有一道**读模式**的 assertInWorkspace（取 readTracker / 账本的键：
-// file-tools 的 write_file / edit_file / mv、rm 经 toJournalRelPath、apply_patch 的路径校验循环），
-// 未被 extra 根覆盖的自启动位置在那里就抛普通「路径越界」、到不了写模式的检查——所以提取出
-// 越界路径之后还要判一次。相对路径按工作空间根解析（与 WorkspaceFS 同一基准）。
-// HOME 指到临时目录：判定的归一会读文件系统，不依赖真实家目录里 .zshrc 的形态。
-describe('runWithWriteGrant × 越界分支的自启动位置（读模式预检先抛普通越界的工具走这里）', () => {
+// === Task 4b（裁定 1）：越界分支里不再判自启动位置——只留一条路 ===
+// 自启动位置一律由 WorkspaceFS 的写模式（工具的写意图预检、或写方法本身）抛 AutostartWriteError，
+// 上面的映射接住；走到这里的越界路径都是普通的越界（弹卡）。HOME 指到临时目录：normalizeGrantDirs
+// 的归并按 os.homedir() 分支，不依赖真实家目录。
+describe('runWithWriteGrant × 普通越界路径（越界分支不判自启动位置）', () => {
   let origHome: string | undefined;
   let home: string;
   let wsDir: string;
@@ -204,52 +220,6 @@ describe('runWithWriteGrant × 越界分支的自启动位置（读模式预检�
       wsFs: { setExtraRootDirs: vi.fn() },
     } as unknown as ToolContext;
   }
-
-  it('自启动文件（未被 extra 根覆盖）：读模式预检抛普通越界 → 仍回 PROTECTED_WRITE_HINT，不上报、不等待、不重执行', async () => {
-    const wait = vi.fn();
-    __setWriteGrantToolForTest({ wait });
-    const target = path.join(home, '.zshrc');
-    let calls = 0;
-    const r = await runWithWriteGrant(mkCtxWs(), 'write_file', target, async () => {
-      calls += 1;
-      throw new Error(`路径越界: ${target} 不在 workspace 内`);
-    });
-    expect(r).toBe(PROTECTED_WRITE_HINT);
-    expect(wait).not.toHaveBeenCalled();
-    expect(capturedSends).toHaveLength(0);
-    expect(calls).toBe(1);
-  });
-
-  it('LaunchAgents 目录形态（未被 extra 根覆盖）同样', async () => {
-    const wait = vi.fn();
-    __setWriteGrantToolForTest({ wait });
-    const target = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
-    let calls = 0;
-    const r = await runWithWriteGrant(mkCtxWs(), 'write_file', target, async () => {
-      calls += 1;
-      throw new Error(`路径越界: ${target} 不在 workspace 内`);
-    });
-    expect(r).toBe(PROTECTED_WRITE_HINT);
-    expect(wait).not.toHaveBeenCalled();
-    expect(capturedSends).toHaveLength(0);
-    expect(calls).toBe(1);
-  });
-
-  // WorkspaceFS 报的是工具入参的原样路径（相对路径原样）——按工作空间根解析才判得成；
-  // 按 process.cwd() 解析的话 ../.zshrc 落到别处、照常弹卡。
-  it('相对路径 ../.zshrc：按工作空间根解析后同样判成自启动位置', async () => {
-    const wait = vi.fn();
-    __setWriteGrantToolForTest({ wait });
-    let calls = 0;
-    const r = await runWithWriteGrant(mkCtxWs(), 'write_file', '../.zshrc', async () => {
-      calls += 1;
-      throw new Error('路径越界: ../.zshrc 不在 workspace 内');
-    });
-    expect(r).toBe(PROTECTED_WRITE_HINT);
-    expect(wait).not.toHaveBeenCalled();
-    expect(capturedSends).toHaveLength(0);
-    expect(calls).toBe(1);
-  });
 
   it('普通越界路径行为不变：仍然弹卡等待授权', async () => {
     const wait = vi.fn(async () => ({ kind: 'denied' as const }));

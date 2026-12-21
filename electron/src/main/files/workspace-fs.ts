@@ -111,6 +111,14 @@ export function getDefaultContentIoForTest(): ContentIo | null {
 }
 
 /**
+ * AutostartWriteError 的文案前缀——**契约**（2026-12-21 裁定 2）：runWithWriteGrant 除按类型
+ * 辨认外，也按它辨认被包了一层的错误（apply_patch 的执行体会把 op 阶段的错误包成普通 Error：
+ * 「apply_patch 失败，已回滚（…）: <原文>」——类型认不出、文案还在）。改这串字等于改线协议。
+ * 逐字锁在 tests/files/workspace-fs.test.ts。
+ */
+export const AUTOSTART_WRITE_DENIED_PREFIX = '自启动位置禁止写入: ';
+
+/**
  * 写模式撞上自启动位置（2026-12-19 设计 §5.3；Task 4b 裁定）：WorkspaceFS 的写方法经
  * assertInWorkspace(path, { write: true }) 抛出。LaunchAgents / shell 启动文件没有授权卡出口，
  * 文件写工具又不像 bash 那样套 OS 沙箱——这里是它唯一的闸。辨认方是
@@ -118,7 +126,7 @@ export function getDefaultContentIoForTest(): ContentIo | null {
  */
 export class AutostartWriteError extends Error {
   constructor(path: string) {
-    super(`自启动位置禁止写入: ${path}`);
+    super(`${AUTOSTART_WRITE_DENIED_PREFIX}${path}`);
     this.name = 'AutostartWriteError';
   }
 }

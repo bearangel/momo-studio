@@ -7,10 +7,10 @@
 // 被拦路径只含它时不弹授权卡、只附固定提示。判定只住在这里，不许各写一份：不带 tag
 // 的核心是 splitProtectedWrite（提取 → 剔 → 归一 → 空判），带 tag 的封装是
 // decideWriteBlock；子进程三处收尾与主进程迟到兜底都调它们（2026-12-21 评审修复：
-// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写侧（WorkspaceFS 的
-// 写模式 / write-grant-tool 的越界分支）不在这里判——住 sandbox/policy.ts 的
-// isProtectedWritePath（叶子模块，import 不了本文件）；命中规则与此处的 splitProtectedPaths
-// 相同，两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案（Task 4b）。
+// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写侧不在这里判——住
+// sandbox/policy.ts 的 isProtectedWritePath（叶子模块，import 不了本文件），由 WorkspaceFS 的
+// 写模式调用；命中规则与此处的 splitProtectedPaths 相同，两份由 tests/sandbox/policy.test.ts
+// 的同步锁钉成同一个答案（Task 4b）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { autostartProtectedPaths } from '../../sandbox/policy';
