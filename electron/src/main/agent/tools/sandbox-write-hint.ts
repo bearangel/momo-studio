@@ -7,9 +7,10 @@
 // 被拦路径只含它时不弹授权卡、只附固定提示。判定只住在这里，不许各写一份：不带 tag
 // 的核心是 splitProtectedWrite（提取 → 剔 → 归一 → 空判），带 tag 的封装是
 // decideWriteBlock；子进程三处收尾与主进程迟到兜底都调它们（2026-12-21 评审修复：
-// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写工具不套 OS
-// 沙箱、没有错误行可提取——它的硬门控（write-grant-tool 的 runWithWriteGrant）拿单条
-// 越界路径直接问 isProtectedWritePath（归一 → 同一命中规则，Task 4b）。
+// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写侧（WorkspaceFS 的
+// 写模式 / write-grant-tool 的越界分支）不在这里判——住 sandbox/policy.ts 的
+// isProtectedWritePath（叶子模块，import 不了本文件）；命中规则与此处的 splitProtectedPaths
+// 相同，两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案（Task 4b）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { autostartProtectedPaths } from '../../sandbox/policy';
@@ -249,21 +250,4 @@ export function decideWriteBlock(
   const protectedOnly = SANDBOXED_TAG.test(tag) && core.protectedOnly;
   const blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly;
   return { blocked, dirs: blocked ? core.dirs : [], protectedOnly };
-}
-
-/**
- * 文件写工具的硬门控用（write-grant-tool 的 runWithWriteGrant，2026-12-21 Task 4b）：一条
- * 越界路径是不是自启动位置。文件写工具（write_file / edit_file / apply_patch，以及同样经
- * 它的 mkdir / rm / mv）不套 OS 沙箱，走 WorkspaceFS 加授权卡——自启动位置同样没有授权
- * 出口，而且这里弹了卡、放行后真的写得成（授权的 extra 根覆盖该路径，重执行就过了
- * assertInWorkspace），所以调用方据它不弹卡、直接回 PROTECTED_WRITE_HINT。
- * 与 bash 那条链只差在入口：这边没有错误行可提取，拿到的是 WorkspaceFS 报出的那一条
- * 原始路径，先归一再判。归一复用 normalizeRealPath（realpath 优先、resolve 兜底）——
- * 与 normalizeGrantDirs 同一个函数，符号链接按真实目标、`..` 段按词法消解（不存在的
- * 路径 realpath 抛错、落到 resolve），两处口径一致；相对路径同样按 process.cwd() 归一
- * （同一局限）。命中规则不另写一份：单条路径装进数组交给 splitProtectedPaths，对照
- * autostartProtectedPaths(home)。
- */
-export function isProtectedWritePath(rawPath: string, home: string): boolean {
-  return splitProtectedPaths([normalizeRealPath(rawPath)], autostartProtectedPaths(home)).protectedHit;
 }

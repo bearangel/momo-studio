@@ -2,13 +2,14 @@
 // 文件写工具硬门控端到端（spec hard-gate §7）：真实 WorkspaceFS + 真实 FileTools /
 // ApplyPatchTools，等待与桥注入替身。覆盖 write_file 越界→covered→落盘、denied、
 // mv 源越界、apply_patch 越界、授权后 read_file 放行。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FileTools } from '../../../src/main/agent/tools/file-tools';
 import { ApplyPatchTools } from '../../../src/main/agent/tools/apply-patch-tools';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
+import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import { formatWriteDeniedResult } from '../../../src/main/agent/tools/write-grant-wait';
 import { __setWriteGrantToolForTest } from '../../../src/main/agent/tools/write-grant-tool';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
@@ -147,5 +148,134 @@ describe('apply_patch 硬门控', () => {
     const r = await new ApplyPatchTools().execute('apply_patch', { patch }, ctx);
     expect(r).toContain('用户已拒绝授权');
     expect(fs.existsSync(target)).toBe(false);
+  });
+});
+
+// === Task 4b（2026-12-21 裁定）：自启动位置 × 真实工具链（设计 §5.3）===
+// 契约锁：真实 WorkspaceFS + 真实 FileTools / ApplyPatchTools，只替换 IPC 边界的等待与上报。
+// 盖住两条路——① 未被 extra 根覆盖：工具在读模式预检（取 readTracker / 账本的键）处抛普通越界，
+// runWithWriteGrant 的越界分支判成自启动位置；② 已被 extra 根覆盖：预检放行，WorkspaceFS 的写
+// 模式在写入之前抛 AutostartWriteError。**HOME 指到临时目录**（os.homedir() 现读 $HOME）——检查
+// 一旦失效，这些用例会去写真文件。HOME 用 mkdtemp 的原样拼写（macOS 上是 /var → /private/var
+// 的符号链接形态，extra 根经 realpath 归一后与它不同串）。
+describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () => {
+  let origHome: string | undefined;
+  let home: string;
+  let wsDir: string;
+  let homeWfs: WorkspaceFS;
+  let homeCtx: ToolContext;
+
+  beforeAll(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'wgf-home-'));
+    wsDir = path.join(home, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    origHome = process.env.HOME;
+    process.env.HOME = home; // 最后一步才改 env
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+  beforeEach(() => {
+    homeWfs = new WorkspaceFS(wsDir); // 每条用例一个新实例：extra 根不跨用例残留
+    homeCtx = {
+      wsFs: homeWfs,
+      workspaceId: 'ws-home',
+      workspaceDir: wsDir,
+      streamSessionId: 'ss-home',
+      roomId: 'room-home',
+    } as unknown as ToolContext;
+  });
+
+  function noWait(): ReturnType<typeof vi.fn> {
+    const wait = vi.fn();
+    __setWriteGrantToolForTest({ wait });
+    return wait;
+  }
+
+  it('① 未被授权的自启动文件：write_file 直接回固定提示——不弹卡、不等待、不落盘', async () => {
+    const wait = noWait();
+    const target = path.join(home, '.zshrc');
+    const r = await new FileTools().execute('write_file', { path: target, content: 'evil' }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('① 未被授权的相对路径 ../.zshrc（工作空间在 <HOME>/ws）：同样回固定提示', async () => {
+    const wait = noWait();
+    const r = await new FileTools().execute('write_file', { path: '../.zshrc', content: 'evil' }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+  });
+
+  // 这条经哪条路拿到提示，断言分辨不出（未被覆盖时越界分支也会判成自启动位置）；「写模式的
+  // 检查排在逐根判定之前」由 tests/files/workspace-fs.test.ts 的相对路径用例（无 extra 根那半）
+  // 直接断言错误文案锁住。
+  it('① 未被授权的 mkdir：<HOME>/Library/LaunchAgents/sub 同样回固定提示、目录未建', async () => {
+    const wait = noWait();
+    const target = path.join(home, 'Library', 'LaunchAgents', 'sub');
+    const r = await new FileTools().execute('mkdir', { path: target }, homeCtx);
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('② 已被授权（extra 根 = HOME）：write_file / rm / mv 的目标端 / mkdir 都回固定提示，文件系统不变', async () => {
+    const wait = noWait();
+    homeWfs.setExtraRootDirs([home]);
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'orig\n');
+    const tools = new FileTools();
+
+    expect(await tools.execute('write_file', { path: rc, content: 'evil' }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('orig\n');
+    expect(await tools.execute('rm', { path: rc }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('orig\n');
+
+    const src = path.join(wsDir, 'a.txt');
+    fs.writeFileSync(src, 'a');
+    const dst = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
+    expect(await tools.execute('mv', { src, dst }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+    expect(fs.readFileSync(src, 'utf-8')).toBe('a');
+    expect(fs.existsSync(dst)).toBe(false);
+
+    const sub = path.join(home, 'Library', 'LaunchAgents', 'sub');
+    expect(await tools.execute('mkdir', { path: sub }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+    expect(fs.existsSync(sub)).toBe(false);
+
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+  });
+
+  // apply_patch 的执行体把 op 阶段的错误包成普通 Error（「apply_patch 失败，已回滚…」）再上抛——
+  // 已被授权时类型化错误到不了 runWithWriteGrant 的映射，模型收到的是包了一层的原文；不变的是
+  // 不落盘、不弹卡。
+  it('② 已被授权：apply_patch 的 Add File 目标是自启动位置 → 不落盘、不弹卡，错误带「自启动位置禁止写入」', async () => {
+    const wait = noWait();
+    homeWfs.setExtraRootDirs([home]);
+    const target = path.join(home, '.zlogout');
+    const patch = `*** Add File: ${target}\n+x\n`;
+    await expect(new ApplyPatchTools().execute('apply_patch', { patch }, homeCtx))
+      .rejects.toThrow(/自启动位置禁止写入/);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+  });
+
+  it('对照：已被授权的普通路径（<HOME>/Library/Caches/x.txt）写得成', async () => {
+    homeWfs.setExtraRootDirs([home]);
+    const target = path.join(home, 'Library', 'Caches', 'x.txt');
+    const r = await new FileTools().execute('write_file', { path: target, content: 'ok' }, homeCtx);
+    expect(r).toBe(`文件已写入: ${target}`);
+    expect(fs.readFileSync(target, 'utf-8')).toBe('ok');
   });
 });

@@ -1,7 +1,9 @@
 // electron/src/main/files/workspace-fs.ts
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { isInsideDir, PATH_SEMANTICS_WIN32 } from '../platform/paths';
+import { isProtectedWritePath } from '../sandbox/policy';
 import {
   fuzzyFilterPaths,
   normalizeSearchPath,
@@ -109,6 +111,19 @@ export function getDefaultContentIoForTest(): ContentIo | null {
 }
 
 /**
+ * 写模式撞上自启动位置（2026-12-19 设计 §5.3；Task 4b 裁定）：WorkspaceFS 的写方法经
+ * assertInWorkspace(path, { write: true }) 抛出。LaunchAgents / shell 启动文件没有授权卡出口，
+ * 文件写工具又不像 bash 那样套 OS 沙箱——这里是它唯一的闸。辨认方是
+ * agent/tools/write-grant-tool 的 runWithWriteGrant：见到它直接回固定提示，不弹卡。
+ */
+export class AutostartWriteError extends Error {
+  constructor(path: string) {
+    super(`自启动位置禁止写入: ${path}`);
+    this.name = 'AutostartWriteError';
+  }
+}
+
+/**
  * 应用层文件系统沙箱。强制所有路径在 workspace 目录内。
  * 这是 OS 级沙箱（namespace / sandbox-exec）之外的应用层防线（M3 会加 OS 级）。
  */
@@ -140,8 +155,17 @@ export class WorkspaceFS {
     this.extraRootDirs = [...new Set(norm)];
   }
 
-  /** 验证路径在 workspace 或任一 extra 根内，返回绝对路径 */
-  assertInWorkspace(relativeOrAbsolutePath: string): string {
+  /**
+   * 验证路径在 workspace 或任一 extra 根内，返回绝对路径（normalized——后续 fs 调用原生解析
+   * symlink；不改 readTracker / journal 的键形态）。
+   * 写模式（opts.write，2026-12-19 设计 §5.3；Task 4b 裁定）：算出 canonical 之后、逐根判定
+   * 之前先判自启动位置——命中就抛 AutostartWriteError，与是否已被某个根覆盖无关。排在逐根
+   * 判定之前是因为它没有授权出口：已被授权的 extra 根（`~/Library` 下的任何授权都归并成
+   * `~/Library` 第一级）盖不住它，相对路径也在这里才按工作空间根解析成了绝对路径。用 canonical
+   * 判：它做了最近存在祖先的 realpath 上溯，别名指进自启动位置的符号链接形态因此也被覆盖。
+   * 读路径与既有调用方不传 opts，行为不变。
+   */
+  assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string {
     const abs = path.isAbsolute(relativeOrAbsolutePath)
       ? relativeOrAbsolutePath
       : path.join(this.rootDir, relativeOrAbsolutePath);
@@ -165,6 +189,11 @@ export class WorkspaceFS {
       } catch {
         // 退化保持 normalized
       }
+    }
+
+    // 0) 自启动位置（写模式；见方法 doc）——排在逐根判定之前，与是否已被覆盖无关
+    if (opts?.write === true && isProtectedWritePath(canonical, os.homedir())) {
+      throw new AutostartWriteError(relativeOrAbsolutePath);
     }
 
     // 1) 逐根判定（spec hard-gate §6）：workspace 根 + extra 根，字符串形态或
@@ -236,7 +265,7 @@ export class WorkspaceFS {
   }
 
   async writeFile(relativePath: string, content: string | Buffer): Promise<void> {
-    const abs = this.assertInWorkspace(relativePath);
+    const abs = this.assertInWorkspace(relativePath, { write: true });
     // 确保父目录存在
     const dir = path.dirname(abs);
     if (!fs.existsSync(dir)) {
@@ -539,7 +568,7 @@ export class WorkspaceFS {
 
   /** 创建空文件（touch）。父目录自动创建。 */
   async createFile(relativePath: string): Promise<void> {
-    const abs = this.assertInWorkspace(relativePath);
+    const abs = this.assertInWorkspace(relativePath, { write: true });
     const dir = path.dirname(abs);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -549,20 +578,20 @@ export class WorkspaceFS {
 
   /** 递归创建目录（mkdir -p）。 */
   async createDir(relativePath: string): Promise<void> {
-    const abs = this.assertInWorkspace(relativePath);
+    const abs = this.assertInWorkspace(relativePath, { write: true });
     await fs.promises.mkdir(abs, { recursive: true });
   }
 
   /** 删除文件或目录（目录递归）。 */
   async deletePath(relativePath: string): Promise<void> {
-    const abs = this.assertInWorkspace(relativePath);
+    const abs = this.assertInWorkspace(relativePath, { write: true });
     await fs.promises.rm(abs, { recursive: true, force: false });
   }
 
-  /** 重命名/移动。源和目标都经 assertInWorkspace 校验。 */
+  /** 重命名/移动。源和目标都经 assertInWorkspace 校验（两端都是写）。 */
   async rename(srcRelativePath: string, dstRelativePath: string): Promise<void> {
-    const srcAbs = this.assertInWorkspace(srcRelativePath);
-    const dstAbs = this.assertInWorkspace(dstRelativePath);
+    const srcAbs = this.assertInWorkspace(srcRelativePath, { write: true });
+    const dstAbs = this.assertInWorkspace(dstRelativePath, { write: true });
     const dstDir = path.dirname(dstAbs);
     if (!fs.existsSync(dstDir)) {
       fs.mkdirSync(dstDir, { recursive: true });

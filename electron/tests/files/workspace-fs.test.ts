@@ -1,9 +1,9 @@
 // electron/tests/files/workspace-fs.test.ts
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { WorkspaceFS, AutostartWriteError } from '../../src/main/files/workspace-fs';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-fs-test-${Date.now()}`);
 let wsFs: WorkspaceFS;
@@ -172,5 +172,134 @@ describe('extraRootDirs（spec hard-gate §6）', () => {
       fs.rmSync(alias, { force: true });
       fs.rmSync(outside2, { recursive: true, force: true });
     }
+  });
+});
+
+// === Task 4b（2026-12-21 裁定）：写模式下的自启动位置保护（设计 §5.3）===
+// 检查在 assertInWorkspace 的写模式里、逐根判定之前——已被授权的 extra 根、相对路径、rename 的
+// 目标端、删除与建目录都从这里过；读模式（缺省）不受影响。
+// **HOME 必须指到临时目录**：os.homedir() 在 POSIX 上现读 $HOME，检查一旦失效，拿真实 .zshrc
+// 当目标的测试会覆盖用户的真实文件。HOME 特意用 mkdtemp 的原样拼写（不做 realpath）——macOS 上
+// 它是 /var → /private/var 的符号链接形态，而 WorkspaceFS 的 canonical 是 realpath 形态，正是
+// 「HOME 两种拼写」那条分支的真实场景。
+describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）', () => {
+  let origHome: string | undefined;
+  let home: string;
+  let wsDir: string;
+  let homeWs: WorkspaceFS; // 工作空间建在 <HOME>/ws（相对路径形态用）
+  let extraWs: WorkspaceFS; // 工作空间在别处，extra 根 = HOME
+
+  beforeAll(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-autostart-home-'));
+    wsDir = path.join(home, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(path.join(home, 'elsewhere'), { recursive: true });
+    homeWs = new WorkspaceFS(wsDir);
+    extraWs = new WorkspaceFS(path.join(home, 'elsewhere'));
+    origHome = process.env.HOME;
+    process.env.HOME = home; // 最后一步才改 env：前面任何一步抛错都不留悬挂的 HOME
+  });
+
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('前提：临时 HOME 就是当前的 os.homedir()', () => {
+    expect(os.homedir()).toBe(home);
+  });
+
+  it('错误类型：拒绝抛的是 AutostartWriteError（name + 中文文案带原始路径）', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const target = path.join(home, '.zshrc');
+    const err = await extraWs.writeFile(target, 'evil').then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(AutostartWriteError);
+    expect((err as Error).name).toBe('AutostartWriteError');
+    expect((err as Error).message).toBe(`自启动位置禁止写入: ${target}`);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it('extra 根已覆盖 HOME：writeFile(<HOME>/.zshrc) 拒绝，文件不存在', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const target = path.join(home, '.zshrc');
+    await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  // 裁定原文写的是 `../../.zshrc`——从 <HOME>/ws 出发它落在 <HOME>/../.zshrc、是 HOME 之外的
+  // 普通越界；到 <HOME>/.zshrc 的相对写法是 `../.zshrc`。有 / 无 extra 根都拒：写模式的检查排在
+  // 逐根判定之前，不依赖「已被覆盖」。
+  it('相对路径形态：工作空间建在 <HOME>/ws，writeFile(../.zshrc) 同样拒绝（有 / 无 extra 根）', async () => {
+    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    homeWs.setExtraRootDirs([home]);
+    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+  });
+
+  it('rename 的目标端拒绝：源不动、目标不存在', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const src = path.join(home, 'elsewhere', 'a.txt');
+    fs.writeFileSync(src, 'payload');
+    const dst = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
+    await expect(extraWs.rename(src, dst)).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.readFileSync(src, 'utf-8')).toBe('payload');
+    expect(fs.existsSync(dst)).toBe(false);
+  });
+
+  it('deletePath(<HOME>/.zshrc)、createDir(<HOME>/Library/LaunchAgents/sub)、createFile(<HOME>/.zlogout) 拒绝，文件系统不变', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'export FOO=1\n');
+    await expect(extraWs.deletePath(rc)).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('export FOO=1\n');
+    const sub = path.join(home, 'Library', 'LaunchAgents', 'sub');
+    await expect(extraWs.createDir(sub)).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(sub)).toBe(false);
+    const logout = path.join(home, '.zlogout');
+    await expect(extraWs.createFile(logout)).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(logout)).toBe(false);
+  });
+
+  // 符号链接形态靠 canonical（最近存在祖先的 realpath 上溯）覆盖：别名指进自启动位置的也算。
+  it('符号链接别名指进自启动位置：文件别名与目录别名都拒绝', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'export FOO=1\n');
+    const alias = path.join(home, 'rc-alias');
+    fs.symlinkSync(rc, alias);
+    await expect(extraWs.writeFile(alias, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('export FOO=1\n');
+
+    fs.mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+    const laLink = path.join(home, 'la-link');
+    fs.symlinkSync(path.join(home, 'Library', 'LaunchAgents'), laLink);
+    const viaLink = path.join(laLink, 'y.plist');
+    await expect(extraWs.writeFile(viaLink, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    expect(fs.existsSync(viaLink)).toBe(false);
+  });
+
+  it('读不受影响：extra 根 = HOME 时读模式的 assertInWorkspace 不抛、readFile(<HOME>/.zshrc) 读得到', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, 'export BAR=2\n');
+    expect(extraWs.assertInWorkspace(rc)).toBe(path.normalize(rc));
+    expect((await extraWs.readFile(rc)).toString('utf-8')).toBe('export BAR=2\n');
+  });
+
+  it('不在清单里的兄弟路径在 extra 根 = HOME 时写得成（<HOME>/.zshrc.bak、<HOME>/Library/Caches/x）', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const bak = path.join(home, '.zshrc.bak');
+    await extraWs.writeFile(bak, 'backup');
+    expect(fs.readFileSync(bak, 'utf-8')).toBe('backup');
+    const cache = path.join(home, 'Library', 'Caches', 'x');
+    await extraWs.writeFile(cache, 'cache');
+    expect(fs.readFileSync(cache, 'utf-8')).toBe('cache');
   });
 });
