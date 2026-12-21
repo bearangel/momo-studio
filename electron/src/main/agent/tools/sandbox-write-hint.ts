@@ -7,7 +7,9 @@
 // 被拦路径只含它时不弹授权卡、只附固定提示。判定只住在这里，不许各写一份：不带 tag
 // 的核心是 splitProtectedWrite（提取 → 剔 → 归一 → 空判），带 tag 的封装是
 // decideWriteBlock；子进程三处收尾与主进程迟到兜底都调它们（2026-12-21 评审修复：
-// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。
+// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。文件写工具不套 OS
+// 沙箱、没有错误行可提取——它的硬门控（write-grant-tool 的 runWithWriteGrant）拿单条
+// 越界路径直接问 isProtectedWritePath（归一 → 同一命中规则，Task 4b）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { autostartProtectedPaths } from '../../sandbox/policy';
@@ -197,10 +199,11 @@ export function splitProtectedPaths(
  * 写拦截判定里不带 tag 的核心——四处调用点共用的那一份（2026-12-21 评审修复：此前
  * 两处调用点各拼了一份同形管线）。提取被拦路径 → 剔掉自启动位置 → 归一剩下的；确实
  * 命中过自启动位置、且剩下的归一后为空，才算 protectedOnly。
- * 顺序不可换：先归一再剔的话「只含自启动位置」判不成——bash 的错误行
- * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash`
- * 归一后落在系统根拒绝清单里、不是可授权对象；LaunchAgents 下的路径归一后会变成可授权
- * 的 ~/Library。
+ * 顺序不可换，让顺序要紧的只有**目录形态**：`~/Library/LaunchAgents/x.plist` 归一后会变成
+ * 可授权的 ~/Library，先归一它就不再精确命中清单、protectedOnly 判不成。另两类对顺序
+ * 不敏感——文件形态（`~/.zshrc`）归一后仍是它自己、照样精确命中；bash 错误行
+ * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 里顺带提取出的 `/bin/bash` 噪声，
+ * 两种顺序下都被系统根拒绝清单丢掉，与判定无关。
  * tag 条件不在这里：前台与显式后台由 decideWriteBlock 加，读取门控与迟到兜底的入口各有
  * 一道沙箱化 tag 的门。text 是检测文本（子进程传 stderr + '\n' + stdout，主进程传整段
  * 工具结果）；cwd 提供时相对路径按它归一，缺省时相对 token 跳过。
@@ -246,4 +249,21 @@ export function decideWriteBlock(
   const protectedOnly = SANDBOXED_TAG.test(tag) && core.protectedOnly;
   const blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly;
   return { blocked, dirs: blocked ? core.dirs : [], protectedOnly };
+}
+
+/**
+ * 文件写工具的硬门控用（write-grant-tool 的 runWithWriteGrant，2026-12-21 Task 4b）：一条
+ * 越界路径是不是自启动位置。文件写工具（write_file / edit_file / apply_patch，以及同样经
+ * 它的 mkdir / rm / mv）不套 OS 沙箱，走 WorkspaceFS 加授权卡——自启动位置同样没有授权
+ * 出口，而且这里弹了卡、放行后真的写得成（授权的 extra 根覆盖该路径，重执行就过了
+ * assertInWorkspace），所以调用方据它不弹卡、直接回 PROTECTED_WRITE_HINT。
+ * 与 bash 那条链只差在入口：这边没有错误行可提取，拿到的是 WorkspaceFS 报出的那一条
+ * 原始路径，先归一再判。归一复用 normalizeRealPath（realpath 优先、resolve 兜底）——
+ * 与 normalizeGrantDirs 同一个函数，符号链接按真实目标、`..` 段按词法消解（不存在的
+ * 路径 realpath 抛错、落到 resolve），两处口径一致；相对路径同样按 process.cwd() 归一
+ * （同一局限）。命中规则不另写一份：单条路径装进数组交给 splitProtectedPaths，对照
+ * autostartProtectedPaths(home)。
+ */
+export function isProtectedWritePath(rawPath: string, home: string): boolean {
+  return splitProtectedPaths([normalizeRealPath(rawPath)], autostartProtectedPaths(home)).protectedHit;
 }

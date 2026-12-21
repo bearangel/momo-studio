@@ -10,6 +10,7 @@ import {
   decideWriteBlock,
   extractBlockedPaths,
   isDirCovered,
+  isProtectedWritePath,
   normalizeGrantDirs,
   splitProtectedPaths,
   WRITE_BLOCKED_HINT,
@@ -301,13 +302,32 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
   });
 });
 
+// === Task 4b（2026-12-21）：文件写工具的硬门控用的单路径判定 ===
+// 文件写工具（write_file / edit_file / apply_patch）不套 OS 沙箱、不经错误行提取——
+// runWithWriteGrant 拿到的那一条越界路径直接问 isProtectedWritePath。归一走 realpath 优先、
+// resolve 兜底（与 normalizeGrantDirs 同一个函数），命中规则复用 splitProtectedPaths。
+// 接入处的真跑锁见 write-grant-tool.test.ts。
+describe('isProtectedWritePath（文件写工具的门控用，Task 4b）', () => {
+  it('自启动文件与目录前缀命中；兄弟路径不命中', () => {
+    expect(isProtectedWritePath('/h/.zshrc', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/Library/LaunchAgents/x.plist', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/.zshrc.bak', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/Library/Caches', '/h')).toBe(false);
+  });
+
+  it('.. 段词法消解后再判（不存在的路径 realpath 兜底为 resolve）', () => {
+    expect(isProtectedWritePath('/h/Library/Caches/../LaunchAgents/x.plist', '/h')).toBe(true);
+  });
+});
+
 // === 2026-12-21 评审修复：判定只住在一处（源码读取型锁，先例 win-process-registry.test.ts 的「两端契约」）===
 // 评审发现：子进程与主进程的两处调用点各拼了一份「提取 → 剔 → 归一 → 空判」，与
 // decideWriteBlock 的函数体逐字同形——任何一份单独演化都无声（LaunchAgents 目录形态下
 // 顺序被换掉，当时的全部锁照绿）。收敛成 splitProtectedWrite 之后用这把锁钉住：自启动
 // 位置剔除的两个原语（splitProtectedPaths / autostartProtectedPaths）只许在判定模块与
 // 清单模块（policy.ts 的定义与 buildPolicy）里被调，调用点一律经 splitProtectedWrite /
-// decideWriteBlock。新增合法调用点要同步改 ALLOWED。
+// decideWriteBlock（文件写工具的门控经同模块的 isProtectedWritePath）。新增合法调用点要
+// 同步改 ALLOWED。
 describe('判定只住在一处（源码读取型锁）', () => {
   const SRC_MAIN = path.resolve(__dirname, '../../../src/main');
   /** 允许直接调原语的文件（相对 src/main，正斜杠）：判定模块本体；清单模块的定义与 buildPolicy */

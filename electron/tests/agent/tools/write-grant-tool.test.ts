@@ -2,12 +2,15 @@
 // 文件写工具的写授权硬门控包装（spec hard-gate §7）：越界捕获 → 上报 → 等待三态 →
 // covered 刷新 extra 根重执行。等待/桥均注入替身（非 fork 环境桥不可达——IPC 边界替身）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import os from 'node:os';
 import path from 'node:path';
 import {
   runWithWriteGrant,
   extractOutOfWsPath,
   __setWriteGrantToolForTest,
 } from '../../../src/main/agent/tools/write-grant-tool';
+import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { formatWriteDeniedResult } from '../../../src/main/agent/tools/write-grant-wait';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 const capturedSends: Array<Record<string, unknown>> = [];
@@ -128,5 +131,62 @@ describe('runWithWriteGrant（spec §7）', () => {
       }),
     ).rejects.toThrow('路径越界');
     expect(calls).toBe(4); // 3 轮等待 + 末轮重执行
+  });
+});
+
+// === Task 4b（2026-12-21）：自启动位置没有授权卡出口（设计 §5.3）===
+// 文件写工具不套 OS 沙箱，本 helper 是它唯一的闸：此前指向自启动位置照常弹卡，而卡放行后
+// extra 根覆盖该路径、重执行写得成——与「沙箱始终不允许 Agent 写入」矛盾。现在在提取出
+// 越界路径之后直接回固定提示：不上报、不等待、不重执行。
+// 路径只在字符串里用、不落盘；os.homedir() 是真实家目录（realpath 归一会读文件系统，
+// 所以这里选的条目在本机是普通文件 / 目录，不是指出去的符号链接）。
+describe('runWithWriteGrant × 自启动位置（设计 §5.3，Task 4b）', () => {
+  const home = os.homedir();
+
+  it('自启动文件：不弹卡、不等待，直接返回 PROTECTED_WRITE_HINT', async () => {
+    const wait = vi.fn();
+    __setWriteGrantToolForTest({ wait });
+    const target = path.join(home, '.zshrc');
+    let calls = 0;
+    const r = await runWithWriteGrant(mkCtx(), 'write_file', target, async () => {
+      calls += 1;
+      throw new Error(`路径越界: ${target} 不在 workspace 内`);
+    });
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0); // 不上报 write-blocked-report
+    expect(calls).toBe(1); // 不重执行
+  });
+
+  it('LaunchAgents 目录形态同样不弹卡', async () => {
+    const wait = vi.fn();
+    __setWriteGrantToolForTest({ wait });
+    const target = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
+    let calls = 0;
+    const r = await runWithWriteGrant(mkCtx(), 'write_file', target, async () => {
+      calls += 1;
+      throw new Error(`路径越界: ${target} 不在 workspace 内`);
+    });
+    expect(r).toBe(PROTECTED_WRITE_HINT);
+    expect(wait).not.toHaveBeenCalled();
+    expect(capturedSends).toHaveLength(0);
+    expect(calls).toBe(1);
+  });
+
+  it('普通越界路径行为不变：仍然弹卡等待授权', async () => {
+    const wait = vi.fn(async () => ({ kind: 'denied' as const }));
+    __setWriteGrantToolForTest({ wait });
+    const target = path.join(home, 'Library', 'Caches', 'x');
+    let calls = 0;
+    const r = await runWithWriteGrant(mkCtx(), 'write_file', target, async () => {
+      calls += 1;
+      throw new Error(`路径越界: ${target} 不在 workspace 内`);
+    });
+    expect(r).toBe(formatWriteDeniedResult([path.join(home, 'Library')]));
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(calls).toBe(1); // denied 不重执行（既有语义）
+    const report = capturedSends.find((m) => m.type === 'write-blocked-report');
+    expect(report).toBeDefined();
+    expect(report?.dirs).toEqual([path.join(home, 'Library')]);
   });
 });

@@ -3,8 +3,16 @@
 // 越界异常 → 上报弹卡（复用 write-blocked-report 通道）→ 无限等待三态出口 →
 // covered 刷新 extra 根后重执行。bash 不走本 helper（shell-tools 自带轮次循环
 // ——其检测在结果文本侧）。
+// 自启动位置例外（2026-12-19 设计 §5.3）：越界路径是自启动位置时没有授权卡出口，
+// 上报之前就返回固定提示——不弹卡、不等待、不重执行（判定见 sandbox-write-hint 的
+// isProtectedWritePath）。
 import os from 'node:os';
-import { normalizeGrantDirs, isDirCovered } from './sandbox-write-hint';
+import {
+  normalizeGrantDirs,
+  isDirCovered,
+  isProtectedWritePath,
+  PROTECTED_WRITE_HINT,
+} from './sandbox-write-hint';
 import { requestEffectiveNetwork } from './net-trust-bridge';
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import type { ToolContext } from './types';
@@ -49,6 +57,9 @@ export async function runWithWriteGrant<T>(
       rawPath = extractOutOfWsPath(msg);
       if (rawPath === null) throw err; // 非越界错误不进门控
     }
+    // 自启动位置（设计 §5.3）：授权卡放不开它——这里弹了卡、放行后反而写得成（文件写
+    // 工具不套 OS 沙箱，extra 根一覆盖重执行就过）。不上报、不等待、不重执行，直接回提示。
+    if (isProtectedWritePath(rawPath, os.homedir())) return PROTECTED_WRITE_HINT;
     const dirs = normalizeGrantDirs([rawPath], os.homedir());
     // 哨兵门（internal-event.ts hasChildIpcChannel 同源）：宿主/测试进程不发
     if (process.env.MOMO_RUNTIME_CHILD === '1') {
