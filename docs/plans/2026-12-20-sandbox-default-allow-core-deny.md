@@ -420,12 +420,17 @@ git commit -m "test(sandbox): 真实 sandbox-exec 行为锁——四条核心与
 - Produces:
   - `export const PROTECTED_WRITE_HINT: string`
   - `export function splitProtectedPaths(paths: string[], protectedPaths: readonly string[]): { others: string[]; protectedHit: boolean }`——命中 = `p === x || p.startsWith(x + '/')`；`others` 是未命中的原样路径
+  - `export function splitProtectedWrite(command: string, text: string, cwd: string | undefined, home: string): { dirs: string[]; protectedOnly: boolean }`——不带 tag 的核心，四处调用点共用的那一份（实施期修订，评审修复环第 1 轮）
   - `export interface WriteBlockDecision { blocked: boolean; dirs: string[]; protectedOnly: boolean }`
   - `export function decideWriteBlock(tag: string, command: string, stderr: string, stdout: string, cwd: string | undefined, home: string): WriteBlockDecision`
 
-`decideWriteBlock` 的语义：`extracted = extractBlockedPaths(command, stderr + '\n' + stdout, '', cwd)`；`{ others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home))`；`dirsIfAny = normalizeGrantDirs(others, home)`——系统根与定位不到的噪声在这里被剔掉（错误行 `/bin/bash: /home/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash` 归一后落在系统根拒绝清单里）；`protectedOnly = SANDBOXED_TAG.test(tag) && protectedHit && dirsIfAny.length === 0`；`blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly`；`dirs = blocked ? dirsIfAny : []`。
+`splitProtectedWrite` 的语义：`extracted = extractBlockedPaths(command, text, '', cwd)`；`{ others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home))`；`dirs = normalizeGrantDirs(others, home)`——系统根与定位不到的噪声在这里被剔掉（错误行 `/bin/bash: /home/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash` 归一后落在系统根拒绝清单里）；`protectedOnly = protectedHit && dirs.length === 0`。顺序不可换：LaunchAgents 下的路径归一后会变成可授权的 `~/Library`。
+
+`decideWriteBlock` 的语义：`core = splitProtectedWrite(command, stderr + '\n' + stdout, cwd, home)`；`protectedOnly = SANDBOXED_TAG.test(tag) && core.protectedOnly`；`blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly`；`dirs = blocked ? core.dirs : []`。
 
 实施期修订（2026-12-21，评审前，控制者裁定）：`protectedOnly` 原写作 `protectedHit && dirsIfAny.length === 0`、不看 tag，宽松模式（`unsandboxed:*`）下同样的输出也会附提示——那句提示针对的是沙箱拒绝，宽松模式下没有沙箱、EPERM 是真实的文件系统权限，「沙箱始终不允许 Agent 写入」是假话。加沙箱化 tag 这个条件；仍然不复用 `detectWriteBlocked` 的结论，因为 full-disk 的 tag 下签名检测不触发而自启动位置照拒、提示要照附。`gateEndedCommand` 不另加 tag 条件（入口条件见 Step 3）。
+
+实施期修订（2026-12-21，评审修复环第 1 轮，控制者裁定）：原稿 Step 3 让 `gateEndedCommand` 与 `inspectEventBatch` 各自手拼「提取 → 剔 → 归一 → 空判」，与 `decideWriteBlock` 的函数体逐字同形（只少 tag 一个合取项）——同一个判定三份，任何一份单独演化都无声（实测：把读取门控那一份的顺序换成「先归一再剔」，当时 55 条相关用例一条都不红）。收敛成上面的 `splitProtectedWrite`：`decideWriteBlock` = 核心加 tag 条件，`gateEndedCommand` 与 `inspectEventBatch` 直接调核心，两处入口条件一字不动。配套两件事：① LaunchAgents **目录形态**的用例（判定级与迟到兜底各一条）——此前的用例全是 `.zshrc` 文件形态，它对顺序不敏感（归一成 `~/.zshrc` 后仍精确命中清单），目录形态归一后变成可授权的 `~/Library`，顺序被换掉时会弹 `~/Library` 的卡；② 源码读取型锁「判定只住在一处」——剔除原语 `splitProtectedPaths` / `autostartProtectedPaths` 只许在 `sandbox-write-hint.ts` 与 `policy.ts` 里被调（实现者追加，先例 `win-process-registry.test.ts` 的「两端契约」）。
 
 `PROTECTED_WRITE_HINT` 定稿文案：
 
@@ -463,6 +468,17 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
       .toEqual({ blocked: false, dirs: [], protectedOnly: false });
   });
 
+  // 实施期追加（2026-12-21，评审修复环第 1 轮）：LaunchAgents 目录形态——.zshrc 文件形态对
+  // 「先剔再归一」的顺序不敏感（归一成 /h/.zshrc 后仍精确命中清单），目录形态归一后会变成
+  // 可授权的 /h/Library，只有先剔再归一才判得成 protectedOnly
+  it('LaunchAgents 目录形态同样只算 protectedOnly（归一后会变成可授权的 /h/Library——必须先剔再归一）', () => {
+    const err = `mkdir: /h/Library/LaunchAgents/x.plist: Operation not permitted`;
+    for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+      expect(decideWriteBlock(tag, 'mkdir -p ~/Library/LaunchAgents', err, '', '/ws', '/h'))
+        .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+  });
+
   it('混有普通路径 → 只对普通路径弹卡', () => {
     const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
     expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
@@ -489,6 +505,24 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
 
 `write-blocked-emit.test.ts` 新增两条（事件构造照该文件既有用例）：`inspectEventBatch：只含自启动位置的失败结果不产出授权信号`（result 文本含 `sandbox: seatbelt/net-on` 行与 `${path.join(os.homedir(), '.zshrc')}: Operation not permitted`，返回 `null`）；`混有普通路径时 dirs 不含自启动位置`（另一行是 `${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted`，返回的 `dirs` 等于 `[path.join(os.homedir(), '.cargo')]`——HOME 下的路径归并到第一级，不查磁盘）。
 
+实施期追加（2026-12-21，评审修复环第 1 轮）：迟到兜底同样补一条 LaunchAgents 目录形态——上面两条与判定级用例全是 `.zshrc` 文件形态，核心函数的顺序被换成「先归一再剔」时它们照绿、会弹 `~/Library` 的卡：
+
+```ts
+it('LaunchAgents 目录形态同样不产出授权信号（归一后会变成可授权的 ~/Library——必须先剔再归一）', () => {
+  const result = [
+    'exit_code: 1',
+    '',
+    'sandbox: seatbelt/net-on',
+    '',
+    'stderr:',
+    `mkdir: ${path.join(HOME, 'Library', 'LaunchAgents', 'x.plist')}: Operation not permitted`,
+  ].join('\n');
+  expect(inspectEventBatch([mkStart('c-au5', 'mkdir -p ~/Library/LaunchAgents'), mkResult('c-au5', result)])).toBeNull();
+});
+```
+
+变异自证（评审修复环第 1 轮）：把 `splitProtectedWrite` 的顺序改成「先归一再剔」→ 恰好上面两条目录形态用例变红，现有的 `.zshrc` 文件形态用例（判定级、四处接线、迟到兜底）全部保持绿。
+
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd electron && node scripts/test.mjs tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
@@ -507,31 +541,27 @@ else if (decision.protectedOnly) parts.push(PROTECTED_WRITE_HINT);
 resolve({ text: parts.join('\n\n'), blocked: decision.blocked, dirs: decision.dirs });
 ```
 
-`shell-tools.ts` 的 `gateEndedCommand`：在构造 `blocked` 之前加
+`shell-tools.ts` 的 `gateEndedCommand`：在构造 `blocked` 之前调核心（实施期修订，评审修复环第 1 轮——原稿在这里手拼了四行「提取 → 剔 → 归一 → 空判」）
 
 ```ts
-const extracted = extractBlockedPaths(cmd.command, `${errWindow}\n${outWindow}`, '', ctx.workspaceDir);
-const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
-const dirs = normalizeGrantDirs(others, os.homedir());
-if (protectedHit && dirs.length === 0) return PROTECTED_WRITE_HINT;
+const core = splitProtectedWrite(cmd.command, `${errWindow}\n${outWindow}`, ctx.workspaceDir, os.homedir());
+if (core.protectedOnly) return PROTECTED_WRITE_HINT;
 ```
 
-下面的 `dirs` 改用这个 `dirs`，其余不动——这里本来就不调 `detectWriteBlocked`，既有行为不变。
+下面的 `dirs` 用 `core.dirs`，其余不动——这里本来就不调 `detectWriteBlocked`，既有行为不变。
 
 实施期查证（2026-12-21）：`gateEndedCommand` 自身不看 tag，但入口有门——它只有一个调用方（`shell-tools.ts` 的 `execute` 把它作为回调交给 `readBackground`），`readBackground` 只在命令 `ended` 且第一次检查、`detectWriteBlocked(cmd.sandboxTag, …)` 命中时才调它，而 `detectWriteBlocked` 首行就是 `if (!SANDBOXED_TAG.test(tag)) return false`。非沙箱 tag 进不了门，所以这里不另加 tag 条件；配套的负控制（非沙箱 tag 的后台命令结束后读取照常返回形态 D、不换提示、不上报）在 `shell-background.test.ts` 的「后台命令读取门控的入口条件」。
 
 `shell-background.ts` 显式后台握手段同 `bashOnce` 的换法。
 
-`write-blocked-emit.ts` 的 `inspectEventBatch`：`detectWriteBlocked('seatbelt/x', result)` 之后加
+`write-blocked-emit.ts` 的 `inspectEventBatch`：`detectWriteBlocked('seatbelt/x', result)` 之后调核心（实施期修订，评审修复环第 1 轮——原稿同样手拼了四行）；信号里的 `dirs` 取 `core.dirs`
 
 ```ts
-const extracted = extractBlockedPaths(command, result);
-const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
-const dirs = normalizeGrantDirs(others, os.homedir());
-if (protectedHit && dirs.length === 0) continue;
+const core = splitProtectedWrite(command, result, undefined, os.homedir());
+if (core.protectedOnly) continue;
 ```
 
-（替换原来那行 `const dirs = normalizeGrantDirs(extractBlockedPaths(command, result), os.homedir());`。）
+（替换原来那行 `const dirs = normalizeGrantDirs(extractBlockedPaths(command, result), os.homedir());`。主进程没有工作空间语境，`cwd` 不传——与原先 `extractBlockedPaths(command, result)` 的缺省一致。）
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -555,8 +585,9 @@ git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子�
 
 - **接线锁**：原稿只点名两个测试文件，子进程三处收尾没有锁——把 `bashOnce` 整段退回旧逻辑，判定矩阵照样全绿。`shell-tools.test.ts` 补两条 `bashOnce` 的真跑接线（只含自启动位置 → 不上报、不进等待循环、结果尾部逐字附提示；混有普通路径 → 照常上报与等待、`dirs` 只含普通路径）与一条负控制（非沙箱 tag → 不附提示）；`shell-background.test.ts` 补两条（显式后台握手形态 A；后台命令结束后的第一次读取）与一条负控制（读取门控的入口条件，见 Step 3 的实施期查证）。命令都只回显一行同形错误、不写任何真文件；真跑 seatbelt 的用例是 `itDarwin`。
 - **迟到兜底用例多断一个形态**：`write-blocked-emit.test.ts` 的「只含自启动位置」除原稿的 result 文本外，还断了结果尾部已带 `PROTECTED_WRITE_HINT` 的形态（子进程收尾改完后事件流里的真实形状）同样返回 `null`。
-- **提交与 Step 5 的出入**：代码是两条提交——上面这条 `feat`（实际 8 个文件，含两个接线锁文件），以及 tag 条件的修复 `fix(sandbox): 自启动位置提示只在沙箱化 tag 下附带——宽松模式下的 EPERM 是真实权限，不是沙箱拒绝`。
+- **提交与 Step 5 的出入**：代码是三条提交——上面这条 `feat`（实际 8 个文件，含两个接线锁文件）、tag 条件的修复 `fix(sandbox): 自启动位置提示只在沙箱化 tag 下附带——宽松模式下的 EPERM 是真实权限，不是沙箱拒绝`、评审修复环第 1 轮的收敛 `refactor(sandbox): 自启动位置的判定收敛成一个核心函数 splitProtectedWrite——四处调用点不再各拼一份`（见下一条）。
 - **tag 条件的变异自证**：去掉 `decideWriteBlock` 的 `SANDBOXED_TAG.test(tag) &&` → 恰好「非沙箱 tag」用例与 `bashOnce` 的负控制变红；把 `readBackground` 结束检测里的 `cmd.sandboxTag` 换成写死的 `seatbelt/x` → 恰好读取门控入口的负控制变红（该文件其余既有用例都抓不住这个变异）。
+- **评审修复环第 1 轮（判定收敛，2026-12-21）**：原稿的 `gateEndedCommand` 与 `inspectEventBatch` 各手拼一份管线，与 `decideWriteBlock` 的函数体逐字同形——同一个判定三份。收敛成 `splitProtectedWrite`（Interfaces 里的实施期修订有全文），两处调用点各剩一行调用、入口条件一字不动；`sandbox-write-hint.ts` 的头注与 `write-blocked-emit.ts` 的注释改成与代码一致。变异自证（都在 `refactor` 提交上）：核心的顺序换成「先归一再剔」→ 恰好两条目录形态用例变红、其余 141 条全绿；在调用点重新手拼一份（顺序正确）→ 142 条行为用例全绿、只有源码读取型锁变红。实现者报告 §1「四处调用点都调它，没有任何一处重写判断」当时与代码不符，已订正。
 
 ---
 
