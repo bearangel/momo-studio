@@ -413,6 +413,7 @@ git commit -m "test(sandbox): 真实 sandbox-exec 行为锁——四条核心与
 - Modify: `electron/src/main/agent/tools/shell-background.ts:499-512`
 - Modify: `electron/src/main/sandbox/write-blocked-emit.ts:442-443`
 - Test: `electron/tests/agent/tools/sandbox-write-hint.test.ts`、`electron/tests/sandbox/write-blocked-emit.test.ts`
+- Test（实施期追加，见文末「实施期修订」）：`electron/tests/agent/tools/shell-tools.test.ts`、`electron/tests/agent/tools/shell-background.test.ts`——子进程三处收尾的真跑接线锁
 
 **Interfaces:**
 - Consumes: Task 1 的 `autostartProtectedPaths`（从 `sandbox-write-hint.ts` 里 `import { autostartProtectedPaths } from '../../sandbox/policy'`——该模块只依赖 fs / os / path）
@@ -422,7 +423,9 @@ git commit -m "test(sandbox): 真实 sandbox-exec 行为锁——四条核心与
   - `export interface WriteBlockDecision { blocked: boolean; dirs: string[]; protectedOnly: boolean }`
   - `export function decideWriteBlock(tag: string, command: string, stderr: string, stdout: string, cwd: string | undefined, home: string): WriteBlockDecision`
 
-`decideWriteBlock` 的语义：`extracted = extractBlockedPaths(command, stderr + '\n' + stdout, '', cwd)`；`{ others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home))`；`dirsIfAny = normalizeGrantDirs(others, home)`——系统根与定位不到的噪声在这里被剔掉（错误行 `/bin/bash: /home/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash` 归一后落在系统根拒绝清单里）；`protectedOnly = protectedHit && dirsIfAny.length === 0`；`blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly`；`dirs = blocked ? dirsIfAny : []`。
+`decideWriteBlock` 的语义：`extracted = extractBlockedPaths(command, stderr + '\n' + stdout, '', cwd)`；`{ others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home))`；`dirsIfAny = normalizeGrantDirs(others, home)`——系统根与定位不到的噪声在这里被剔掉（错误行 `/bin/bash: /home/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash` 归一后落在系统根拒绝清单里）；`protectedOnly = SANDBOXED_TAG.test(tag) && protectedHit && dirsIfAny.length === 0`；`blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly`；`dirs = blocked ? dirsIfAny : []`。
+
+实施期修订（2026-12-21，评审前，控制者裁定）：`protectedOnly` 原写作 `protectedHit && dirsIfAny.length === 0`、不看 tag，宽松模式（`unsandboxed:*`）下同样的输出也会附提示——那句提示针对的是沙箱拒绝，宽松模式下没有沙箱、EPERM 是真实的文件系统权限，「沙箱始终不允许 Agent 写入」是假话。加沙箱化 tag 这个条件；仍然不复用 `detectWriteBlocked` 的结论，因为 full-disk 的 tag 下签名检测不触发而自启动位置照拒、提示要照附。`gateEndedCommand` 不另加 tag 条件（入口条件见 Step 3）。
 
 `PROTECTED_WRITE_HINT` 定稿文案：
 
@@ -451,6 +454,13 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
       expect(decideWriteBlock(tag, 'true >> ~/.zshrc', err, '', '/ws', '/h'))
         .toEqual({ blocked: false, dirs: [], protectedOnly: true });
     }
+  });
+
+  // 实施期追加（2026-12-21，控制者裁定）：提示只针对沙箱拒绝——宽松模式下没有沙箱，
+  // 同样的 EPERM 是真实的文件系统权限，不算 protectedOnly、不附提示
+  it('非沙箱 tag（宽松模式）→ 同样的输出不算 protectedOnly：没有沙箱，EPERM 是真实权限，不附提示', () => {
+    expect(decideWriteBlock('unsandboxed:x', 'true >> ~/.zshrc', '/bin/bash: /h/.zshrc: Operation not permitted', '', '/ws', '/h'))
+      .toEqual({ blocked: false, dirs: [], protectedOnly: false });
   });
 
   it('混有普通路径 → 只对普通路径弹卡', () => {
@@ -508,6 +518,8 @@ if (protectedHit && dirs.length === 0) return PROTECTED_WRITE_HINT;
 
 下面的 `dirs` 改用这个 `dirs`，其余不动——这里本来就不调 `detectWriteBlocked`，既有行为不变。
 
+实施期查证（2026-12-21）：`gateEndedCommand` 自身不看 tag，但入口有门——它只有一个调用方（`shell-tools.ts` 的 `execute` 把它作为回调交给 `readBackground`），`readBackground` 只在命令 `ended` 且第一次检查、`detectWriteBlocked(cmd.sandboxTag, …)` 命中时才调它，而 `detectWriteBlocked` 首行就是 `if (!SANDBOXED_TAG.test(tag)) return false`。非沙箱 tag 进不了门，所以这里不另加 tag 条件；配套的负控制（非沙箱 tag 的后台命令结束后读取照常返回形态 D、不换提示、不上报）在 `shell-background.test.ts` 的「后台命令读取门控的入口条件」。
+
 `shell-background.ts` 显式后台握手段同 `bashOnce` 的换法。
 
 `write-blocked-emit.ts` 的 `inspectEventBatch`：`detectWriteBlocked('seatbelt/x', result)` 之后加
@@ -538,6 +550,13 @@ Expected: 0 errors
 git add electron/src/main/agent/tools/sandbox-write-hint.ts electron/src/main/agent/tools/shell-tools.ts electron/src/main/agent/tools/shell-background.ts electron/src/main/sandbox/write-blocked-emit.ts electron/tests/agent/tools/sandbox-write-hint.test.ts electron/tests/sandbox/write-blocked-emit.test.ts
 git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子进程三处与主进程迟到兜底统一剔除"
 ```
+
+实施期修订（2026-12-21）：
+
+- **接线锁**：原稿只点名两个测试文件，子进程三处收尾没有锁——把 `bashOnce` 整段退回旧逻辑，判定矩阵照样全绿。`shell-tools.test.ts` 补两条 `bashOnce` 的真跑接线（只含自启动位置 → 不上报、不进等待循环、结果尾部逐字附提示；混有普通路径 → 照常上报与等待、`dirs` 只含普通路径）与一条负控制（非沙箱 tag → 不附提示）；`shell-background.test.ts` 补两条（显式后台握手形态 A；后台命令结束后的第一次读取）与一条负控制（读取门控的入口条件，见 Step 3 的实施期查证）。命令都只回显一行同形错误、不写任何真文件；真跑 seatbelt 的用例是 `itDarwin`。
+- **迟到兜底用例多断一个形态**：`write-blocked-emit.test.ts` 的「只含自启动位置」除原稿的 result 文本外，还断了结果尾部已带 `PROTECTED_WRITE_HINT` 的形态（子进程收尾改完后事件流里的真实形状）同样返回 `null`。
+- **提交与 Step 5 的出入**：代码是两条提交——上面这条 `feat`（实际 8 个文件，含两个接线锁文件），以及 tag 条件的修复 `fix(sandbox): 自启动位置提示只在沙箱化 tag 下附带——宽松模式下的 EPERM 是真实权限，不是沙箱拒绝`。
+- **tag 条件的变异自证**：去掉 `decideWriteBlock` 的 `SANDBOXED_TAG.test(tag) &&` → 恰好「非沙箱 tag」用例与 `bashOnce` 的负控制变红；把 `readBackground` 结束检测里的 `cmd.sandboxTag` 换成写死的 `seatbelt/x` → 恰好读取门控入口的负控制变红（该文件其余既有用例都抓不住这个变异）。
 
 ---
 
