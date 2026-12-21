@@ -6,6 +6,20 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 成员级模型配置与会话临时模型（alpha.99 打包）
+
+`2.1.0-alpha.99`。本日打包覆盖 12-15 之后合入的四批特性（任务看板 UI 优化、成员级模型配置与会话临时模型、用户插话回应义务、工作空间删除与解散会话的数据收尾）；后三者的账本见下方既有小节，本节补「成员级模型配置与会话临时模型」此前缺失的研发账本（上游只改了版本号为 alpha.97 又未打包）。
+
+依据 spec `docs/specs/2026-12-15-member-session-model-override-design.md`（实施期修订见附录 C，R-P1–R-P14）与计划 `docs/plans/2026-12-16-member-session-model-override.md`（13 个任务）；分支 `feat/member-session-model-override`；消费面矩阵 `.omo/feature-matrices/2026-12-15-member-session-model-override.md`（W1–W5 已回填）；隔离真机验收首轮 pass 22 / 27、验收缺陷修复波回归 pass 10 / 10（缺陷 0）。
+
+- **模型三层取值**（会话临时 > 成员配置 > 资源库定义）：取舍「**模型从定义上的一个字段变成三层取值——成员配置落库、改配置不停机，会话临时模型按轮随 task-config 下发、不动运行时池**」；解析链单点 `agent/member-model.ts`（`resolveMemberModel` / `resolveTurnModel` / `applyMemberModel` / `buildTurnModelOverride`），直读锁 `member-model-lookup-lock.test.ts` 与叶子锁 `member-model.test.ts` 把守；思维配置按层取值（成员 / 会话留空 = 跟随模型级，不继承定义的）
+- **新增迁移 097**：`workspace_agent_members` 加模型三列与密钥归属列（`api_key_override_provider_id`）、新表 `session_model_overrides`（按会话 + 成员一行）
+- **写入与生效**：`agent:setMemberModel` 成员配置走池内重配置（池内换芯下一轮生效）；`session:setModelOverride` 单事务、返回更新后的会话成员清单、不触发任何重配置（选了与配置相同 = 清除临时行）；`AgentRunner.executeTask` 单点解析临时模型随 `task-config` 按轮下发（十字段全必填、`streamIdleTimeoutMs` 恒发实际供应商有效值）；未配置成员按会话临时模型冷启动（`RouterService.pullUpRunner` 四个自动拉起点 + `task/resume.ts`），回合起点三层皆空以明确错误收尾；成员配置 / 定义 / 自改模型写入后广播 `session:listChanged`
+- **成员密钥覆盖绑定「成员 + 供应商」**：`resolveApiKey(instanceId, providerId)` 仅在归属匹配时才用覆盖密钥——成员 / 会话换到别的供应商时不会把 A 的密钥发给 B；删供应商：定义与成员配置引用阻断、会话临时引用自动清除后放行
+- **跨节点镜像**：快照按成员配置模型导出（不含会话临时），落位写成员覆盖、定义零写入；镜像链选中的供应商与模型就是目标定义已有的 → 不写（R-P13）；顺手修 main 既有两个缺陷——重镜像复用既有定义时思维配置被清成 NULL、成员卡片模型名被悬停操作行挤没
+- **界面四处**：成员编辑弹窗与成员卡片（空串模型名单点 `session-model-label.ts` 显示「未配置」）、会话头部模型芯片 `SessionModelChip`（16px 轨道下限收缩方案）+ 两级联动浮层 `ModelCascadePopover` + 同步弹窗 `SyncModelDialog` + `SessionMemberPanel` 单成员换模；打开浮层无条件后台重拉当前会话成员
+- **悬置与已知限制**：头部芯片收缩方案（设计 R-P10，含 16px 下限）待负责人在预览门禁确认；真实模型 / 密钥下的端到端、真实双节点与 Windows 未验；main 既有 K7（会话头部工具按钮窄列折行）/ K8（改写定义模型后不重配置 / 不广播的四条路径）/ K9（成员改能力仍提示需重启）另行立项
+
 ## [未发布] — 工作空间删除与解散会话的数据收尾（修复删除报错，删除后不留归属数据）
 
 依据 spec `docs/specs/2026-12-19-workspace-delete-teardown-design.md`（附录 A 为负责人裁定 U1–U5、附录 B 为审稿修订 R1–R6、附录 C 为实施期修订 C1–C10；已知限制见其 §8）与计划 `docs/plans/2026-12-19-workspace-delete-teardown.md`（13 个任务，第 13 个是隔离真机验收；执行期修订 R-1…R-13 与文末「执行期核对（续）」）。分支 `fix/workspace-delete-teardown`（基线 `main@65c86cfb`，代码提交 `c42b27fe` … `afe3bb37`，2026-12-19 / 20；整分支评审修复波 `4e943474` … `0f5191d1`，2026-12-20）；消费面矩阵 `.omo/feature-matrices/2026-12-19-workspace-delete-teardown.md`（gitignored，W5 已回填自动化证据）；执行台账 `.superpowers/sdd/2026-12-19-workspace-delete-teardown/progress.md`。**本批未动版本号（修复类，三处 `package.json` 仍为 `2.1.0-alpha.98`）。** 背景：用户删除工作空间报 `FOREIGN KEY constraint failed`、删不掉——指向 `workspaces` 的外键里有两条没有 `ON DELETE CASCADE`（`session_groups`、`memories`），建过会话分组 / 有工作空间级记忆的空间都删不掉（负责人库里 6 个有 4 个）；另有一批表根本没有外键，删除后留下没人清的孤儿行——解散会话只删会话行，是孤儿数据的主要来源（负责人库里 355 条消息的会话已不存在、拖着约 16 万条事件）。
