@@ -594,23 +594,27 @@ git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子�
 ### Task 4b: 文件写工具的硬门控对自启动位置不弹卡
 
 **Files:**
-- Modify: `electron/src/main/agent/tools/write-grant-tool.ts:35-92`（`runWithWriteGrant`）
-- Modify: `electron/src/main/agent/tools/sandbox-write-hint.ts`（新增导出 `isProtectedWritePath`；订正 `splitProtectedWrite` 的 doc——它把 bash 错误行的 `/bin/bash` 噪声写成「顺序不可换」的成因，其实对顺序不敏感，真正让顺序要紧的只有目录形态）
-- Test: `electron/tests/agent/tools/write-grant-tool.test.ts`、`electron/tests/agent/tools/sandbox-write-hint.test.ts`
+- Modify: `electron/src/main/sandbox/policy.ts`（新增导出 `isProtectedWritePath`——文件写侧的自启动位置判定；叶子模块，`files/` 可以依赖它，反过来不行）
+- Modify: `electron/src/main/files/workspace-fs.ts`（`assertInWorkspace` 加可选的写模式 `{ write?: boolean }`；新增导出 `AutostartWriteError`；`writeFile` / `createFile` / `createDir` / `deletePath` / `rename`〔源与目标都传〕传 `{ write: true }`）
+- Modify: `electron/src/main/agent/tools/write-grant-tool.ts`（`runWithWriteGrant`：`AutostartWriteError` → 固定提示；越界分支对提取出的越界路径按工作空间根解析后再判一次）
+- Modify: `electron/src/main/agent/tools/sandbox-write-hint.ts`（订正 `splitProtectedWrite` 的 doc——它把 bash 错误行的 `/bin/bash` 噪声写成「顺序不可换」的成因，其实对顺序不敏感，真正让顺序要紧的只有目录形态；`isProtectedWritePath` 首轮曾落在这里，第 2 轮挪到 `policy.ts`）
+- Test: `electron/tests/sandbox/policy.test.ts`、`electron/tests/files/workspace-fs.test.ts`、`electron/tests/agent/tools/write-grant-tool.test.ts`、`electron/tests/agent/tools/write-grant-file-tools.test.ts`、`electron/tests/agent/tools/sandbox-write-hint.test.ts`
 
 **Interfaces:**
 - Consumes: Task 1 的 `autostartProtectedPaths(home)`；Task 4 的 `PROTECTED_WRITE_HINT`
-- Produces: `export function isProtectedWritePath(rawPath: string, home: string): boolean`——先按「realpath 优先、resolve 兜底」归一（与 `normalizeGrantDirs` 的归一同一个函数），再用与 `splitProtectedPaths` 相同的命中规则（`p === x || p.startsWith(x + '/')`）对照 `autostartProtectedPaths(home)`。`splitProtectedPaths` 的纯字符串逻辑不动。
-- 行为：`runWithWriteGrant` 在从越界错误里提取出 `rawPath` 之后、`normalizeGrantDirs` 之前，若 `isProtectedWritePath(rawPath, os.homedir())` 为真，直接返回 `PROTECTED_WRITE_HINT`——不上报 `write-blocked-report`、不进等待、不重执行。
+- Produces: `export function isProtectedWritePath(rawPath: string, home: string): boolean`（`sandbox/policy.ts`）——先按「realpath 优先、resolve 兜底」归一，再按 `p === x || p.startsWith(x + '/')` 对照 `autostartProtectedPaths(home)`；home 取 `os.homedir()` 的原样拼写与它的 realpath 两种（`$HOME` 可以是符号链接形态，而 WorkspaceFS 传进来的 canonical 是 realpath 形态）。命中规则与 `splitProtectedPaths` 相同，两份由 `tests/sandbox/policy.test.ts` 的同步锁钉成同一个答案（`policy.ts` 是叶子，import 不了 `sandbox-write-hint.ts`——会成环）。`splitProtectedPaths` 的纯字符串逻辑不动。
+- Produces: `export class AutostartWriteError extends Error`（`files/workspace-fs.ts`；`name = 'AutostartWriteError'`，文案 `自启动位置禁止写入: <原始路径>`）
+- Produces: `WorkspaceFS.assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string`——写模式下，算出 `canonical` 之后、逐根判定之前，`isProtectedWritePath(canonical, os.homedir())` 为真就抛 `AutostartWriteError`，与是否已被某个根覆盖无关。读路径（`readFile` / `readFiles` / `statSize` / `listDir` / `exists`）与既有调用方不传 `opts`，行为不变。
+- 行为：`runWithWriteGrant` 在 catch 里、`extractOutOfWsPath` 之前遇到 `AutostartWriteError` 直接返回 `PROTECTED_WRITE_HINT`（不上报、不等待、不重执行）。越界分支（提取出 `rawPath` 之后、`normalizeGrantDirs` 之前）保留同一判定、相对路径按 `ctx.workspaceDir` 解析——它不是死代码，见下面「裁定修订（第 2 轮）」的出入 ①。
 
-背景（执行期补立，2026-12-21）：文件写工具（`write_file` / `edit_file` / `apply_patch`）不套 OS 沙箱，走 `WorkspaceFS` 加授权卡；此前指向自启动位置会弹卡、用户放行后写得成，与「自启动位置没有授权卡出口」不一致。设计 §5.3 的行为要求是概括的，计划原先只在 bash 的四处落了这一条。
+背景（执行期补立，2026-12-21）：文件写工具（`write_file` / `edit_file` / `apply_patch`）不套 OS 沙箱，走 `WorkspaceFS` 加授权卡；此前指向自启动位置会弹卡、用户放行后写得成，与「自启动位置没有授权卡出口」不一致。设计 §5.3 的行为要求是概括的，计划原先只在 bash 的四处落了这一条。首轮只在越界分支里判；控制者评审前裁定把检查挪到写入之前（`WorkspaceFS` 写模式），盖住首轮漏掉的「已授权的 extra 根」「相对路径」两种形态。
 
 - [ ] **Step 1: 写失败的测试**
 
-`sandbox-write-hint.test.ts` 新增：
+`sandbox/policy.test.ts` 新增（前两条是首轮的原样代码、随函数挪家；后两条第 2 轮追加）：
 
 ```ts
-describe('isProtectedWritePath（文件写工具的门控用，Task 4b）', () => {
+describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b）', () => {
   it('自启动文件与目录前缀命中；兄弟路径不命中', () => {
     expect(isProtectedWritePath('/h/.zshrc', '/h')).toBe(true);
     expect(isProtectedWritePath('/h/Library/LaunchAgents/x.plist', '/h')).toBe(true);
@@ -621,47 +625,88 @@ describe('isProtectedWritePath（文件写工具的门控用，Task 4b）', () =
   it('.. 段词法消解后再判（不存在的路径 realpath 兜底为 resolve）', () => {
     expect(isProtectedWritePath('/h/Library/Caches/../LaunchAgents/x.plist', '/h')).toBe(true);
   });
+
+  it('HOME 是符号链接形态时两种拼写都认：原样拼写（runWithWriteGrant 传的）与 realpath（WorkspaceFS 的 canonical）', …);
+
+  it('与 splitProtectedPaths 的命中规则同步（同一批输入同一个答案）', …);
 });
 ```
 
-`write-grant-tool.test.ts` 新增三条（夹具与替身照该文件既有用例的写法；路径用 `path.join(os.homedir(), …)`，只在字符串里用、不落盘）：
+`files/workspace-fs.test.ts` 新增一组 `WorkspaceFS 写模式 × 自启动位置`——**HOME 必须指到临时目录**（`beforeAll` 记下原值并设成临时目录、`afterAll` 还原并删除；`os.homedir()` 在 POSIX 上现读 `$HOME`；检查一旦失效，拿真实 `.zshrc` 当目标的测试会覆盖用户的真实文件）。HOME 用 `mkdtemp` 的原样拼写（macOS 上是 `/var → /private/var` 的符号链接形态）：
 
 | 用例名 | 安排 | 断言 |
 |---|---|---|
-| 自启动文件：不弹卡、不等待，直接返回 `PROTECTED_WRITE_HINT` | `op` 抛 `路径越界: <home>/.zshrc 不在 workspace 内`；替身 `wait` 是 `vi.fn()` | 返回值 `.toBe(PROTECTED_WRITE_HINT)`；`wait` 没被调用 |
-| LaunchAgents 目录形态同样不弹卡 | 同上，路径换成 `<home>/Library/LaunchAgents/x.plist` | 同上 |
-| 普通越界路径行为不变：仍然等待授权 | `op` 抛 `<home>/Library/Caches/x` 的越界；替身 `wait` 返回 denied | 返回值等于 `formatWriteDeniedResult([<home>/Library])`；`wait` 被调用一次 |
+| 错误类型 | extra 根 = HOME | `writeFile(<HOME>/.zshrc)` 抛 `AutostartWriteError`，`name` 与文案（带原始路径）对；文件不存在 |
+| extra 根已覆盖 HOME | 同上 | 拒绝，文件不存在 |
+| 相对路径形态 | 工作空间建在 `<HOME>/ws` | `writeFile('../.zshrc')` 拒绝（有 / 无 extra 根都是） |
+| rename 的目标端 | extra 根 = HOME | `rename(<源>, <HOME>/Library/LaunchAgents/x.plist)` 拒绝；源不动、目标不存在 |
+| 删除 / 建目录 / touch | 同上 | `deletePath(<HOME>/.zshrc)`、`createDir(<HOME>/Library/LaunchAgents/sub)`、`createFile(<HOME>/.zlogout)` 拒绝；文件系统不变 |
+| 符号链接别名 | 同上 | 文件别名、目录别名指进自启动位置的都拒绝 |
+| 读不受影响 | 预置 `.zshrc`，extra 根 = HOME | 读模式的 `assertInWorkspace` 不抛；`readFile` 读得到 |
+| 兄弟路径 | extra 根 = HOME | `<HOME>/.zshrc.bak`、`<HOME>/Library/Caches/x` 写得成 |
+
+`write-grant-tool.test.ts`（HOME 指临时目录；替身只有 `wait` 与 `process.send`）：
+
+| 用例名 | 安排 | 断言 |
+|---|---|---|
+| 自启动文件（`AutostartWriteError`） | `op` 抛 `new AutostartWriteError('/h/.zshrc')`；替身 `wait` 是 `vi.fn()` | 返回值 `.toBe(PROTECTED_WRITE_HINT)`；`wait` 未调用；`capturedSends` 为空；`op` 恰好执行一次 |
+| LaunchAgents 目录形态（`AutostartWriteError`） | 同上，路径换成 `/h/Library/LaunchAgents/x.plist` | 同上 |
+| 越界分支：自启动文件（未被 extra 根覆盖） | `op` 抛 `路径越界: <HOME>/.zshrc 不在 workspace 内` | 同上 |
+| 越界分支：LaunchAgents 目录形态 | 同上 | 同上 |
+| 越界分支：相对路径 `../.zshrc` | `ctx.workspaceDir = <HOME>/ws`；`op` 抛 `路径越界: ../.zshrc 不在 workspace 内` | 同上 |
+| 普通越界路径行为不变 | `op` 抛 `<HOME>/Library/Caches/x` 的越界；替身 `wait` 返回 denied | 返回值等于 `formatWriteDeniedResult([<HOME>/Library])`；`wait` 被调用一次；上报的 `dirs` 是 `[<HOME>/Library]` |
+
+`write-grant-file-tools.test.ts` 新增端到端一组（真实 `WorkspaceFS` + 真实 `FileTools` / `ApplyPatchTools`，HOME 指临时目录）：未被授权的 `write_file`（绝对路径、相对路径 `../.zshrc`）与 `mkdir` 直接回固定提示；已被授权（extra 根 = HOME）的 `write_file` / `rm` / `mv` 的目标端 / `mkdir` 回固定提示、文件系统不变；已被授权的 `apply_patch`（Add File 目标是自启动位置）不落盘、不弹卡，错误带「自启动位置禁止写入」；对照——已被授权的 `<HOME>/Library/Caches/x.txt` 写得成。
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cd electron && node scripts/test.mjs tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/sandbox-write-hint.test.ts`
-Expected: FAIL，`isProtectedWritePath` 未导出
+Run: `cd electron && node scripts/test.mjs tests/files/ tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/sandbox/policy.test.ts tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
+Expected: FAIL，16 failed / 383 passed——`policy.test.ts` 四条（函数未挪家）、`workspace-fs` 六条写用例（写模式未实现）、类型化错误两条（类不存在）、相对路径两条（按 `process.cwd()` 解析判不成）、已被授权三条（写得成）；未授权的 `write_file`（绝对路径）与 `mkdir` 两条 e2e 在首轮的越界分支上本来就绿。
 
 - [ ] **Step 3: 实现**
 
-`sandbox-write-hint.ts` 新增 `isProtectedWritePath`，归一复用文件里的 `normalizeRealPath`；订正 `splitProtectedWrite` 的 doc。`write-grant-tool.ts` 的 `runWithWriteGrant` 在 `rawPath === null` 的判断之后加提前返回。Task 4 修复环追加的源码读取型锁「判定只住在一处」只限制 `splitProtectedPaths(` 与 `autostartProtectedPaths(` 的调用位置——新函数住在判定模块本体里，`write-grant-tool.ts` 只调 `isProtectedWritePath`，不应触犯；若它变红，按它报出的出路处理，不要放宽锁。
+`policy.ts` 新增 `isProtectedWritePath`（复用文件里现成的私有 `realpath` 助手）。`workspace-fs.ts` 导出 `AutostartWriteError`，`assertInWorkspace` 加写模式，五个写方法传 `{ write: true }`。`write-grant-tool.ts` 的 `runWithWriteGrant` 在 catch 里先认 `AutostartWriteError`；越界分支的提前返回保留、相对路径改按 `ctx.workspaceDir` 解析（不是死代码，见下面「裁定修订（第 2 轮）」的出入 ①）。`sandbox-write-hint.ts` 去掉首轮的 `isProtectedWritePath`、订正 `splitProtectedWrite` 的 doc。源码读取型锁「判定只住在一处」只限制 `splitProtectedPaths(` 与 `autostartProtectedPaths(` 的调用位置——`isProtectedWritePath` 住在 `policy.ts`（在 ALLOWED 里），`write-grant-tool.ts` 与 `workspace-fs.ts` 只调 `isProtectedWritePath(`，不触犯；锁的 ALLOWED 与扫描逻辑未改，只在该锁的注释里补一句文件写侧的判定住哪里。
 
 - [ ] **Step 4: 变异自证后跑测试确认通过**
 
-去掉提前返回：上表前两条必须变红，其余保持绿。改回来后：
+七个形态，各自恰好击中目标断言（数字见下面第 2 轮记录）：去掉写模式检查；去掉 `runWithWriteGrant` 的映射；删掉越界分支的提前返回；相对路径改回按 `process.cwd()` 解析；HOME 只取原样拼写 / 只取 realpath 拼写；写模式检查挪到逐根判定之后。改回来后：
 
-Run: `cd electron && node scripts/test.mjs tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
-Expected: PASS
+Run: `cd electron && node scripts/test.mjs tests/files/ tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/sandbox/policy.test.ts tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
+Expected: PASS，27 文件 / 399 用例
 
 Run: `cd electron && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
 Expected: 退 0
 
 - [ ] **Step 5: 手工 eslint 并提交**
 
-Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/sandbox-write-hint.test.ts`
+Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/files/workspace-fs.test.ts tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/sandbox/policy.test.ts tests/agent/tools/sandbox-write-hint.test.ts src/main/sandbox/policy.ts src/main/files/workspace-fs.ts src/main/agent/tools/write-grant-tool.ts src/main/agent/tools/sandbox-write-hint.ts`
 Expected: 0 errors
 
 ```bash
-git add electron/src/main/agent/tools/write-grant-tool.ts electron/src/main/agent/tools/sandbox-write-hint.ts electron/tests/agent/tools/write-grant-tool.test.ts electron/tests/agent/tools/sandbox-write-hint.test.ts
-git commit -m "feat(sandbox): 文件写工具指向自启动位置时不弹授权卡——直接返回固定提示"
+git add electron/src/main/sandbox/policy.ts electron/src/main/files/workspace-fs.ts electron/src/main/agent/tools/write-grant-tool.ts electron/src/main/agent/tools/sandbox-write-hint.ts electron/tests/sandbox/policy.test.ts electron/tests/files/workspace-fs.test.ts electron/tests/agent/tools/write-grant-tool.test.ts electron/tests/agent/tools/write-grant-file-tools.test.ts electron/tests/agent/tools/sandbox-write-hint.test.ts
+git commit -m "feat(sandbox): 文件写工具写自启动位置改为写入前拒绝——WorkspaceFS 写模式抛类型化错误，已授权目录与相对路径同样拦住"
 ```
 
-实施期修订（2026-12-21）：
+裁定修订（第 2 轮，2026-12-21）——控制者读了首轮报告的顾虑 1（已授权的 extra 根之下，文件写工具写自启动位置不报错、无卡无提示、写得成）与顾虑 2（相对路径判不成）后裁定：检查挪到写入之前，落在 `WorkspaceFS` 一处。上面的 Files / Interfaces / Step 1–5 已按实际做法改写；下面的首轮记录留作历史。
+
+- **与裁定的出入（都没自行扩大范围，留给控制者裁定）**：
+  - ① **越界分支的提前返回没有删**（裁定第 3 步说它「随之成为死代码」——与仓库现状对不上）：`file-tools.ts` 的 `write_file`（`:193`）/ `edit_file`（`:240`）/ `mv`（`:325-326`）、`rm`（经 `shared/change-journal.ts:54` 的 `toJournalRelPath`）、`apply_patch`（`apply-patch-tools.ts:83` 的路径校验循环）都在调写方法之前先有一道**读模式**的 `assertInWorkspace`（取 readTracker / 账本的键），未被 extra 根覆盖的自启动位置在那里抛普通「路径越界」、到不了写模式的检查。删掉它：e2e「未被授权的 `write_file <HOME>/.zshrc`」回到弹卡（变异 M3，5 条红）。要真的只剩一条路，得把这些读模式预检改成写模式——动的是裁定说「零改动」的调用方，没做。判定函数仍然只有一份（`policy.ts`），只是两个调用点。
+  - ② **越界分支的相对路径改按工作空间根解析**（`ctx.workspaceDir`，与 `WorkspaceFS` 同一基准）：不改的话顾虑 2 在未被授权的形态下还在——`WorkspaceFS` 报的是入参原样路径，按 `process.cwd()` 解析判不成（变异 M4）。
+  - ③ **HOME 取两种拼写**：裁定写「用 `canonical` 判」——`$HOME` 是符号链接形态时（macOS 的 `os.tmpdir()`、Linux 的 `/home → /data/home`）canonical 是 realpath 形态、清单若只按原样拼写建就对不上。只取原样拼写 → `WorkspaceFS` 的写用例全部漏网（变异 M5a，9 条红）；只取 realpath 拼写 → 越界分支漏网（M5b，3 条红）。
+  - ④ **相对路径用例的路径**：裁定写「工作空间建在 `<HOME>/ws`，`writeFile('../../.zshrc')`」——从 `<HOME>/ws` 出发它落在 `<HOME>/../.zshrc`、是 HOME 之外的普通越界；到 `<HOME>/.zshrc` 的相对写法是 `../.zshrc`，用例按后者写。
+  - ⑤ **同步锁**：命中规则现在有两份（`splitProtectedPaths` 与 `policy.ts` 的内联——`policy.ts` import 不了 `sandbox-write-hint.ts`，会成环），`policy.test.ts` 加一条对同一批输入断言两者同答案。
+  - ⑥ **e2e 的「未授权 mkdir」**：断言分辨不出它经哪条路拿到提示（未被覆盖时越界分支也会判成自启动位置），标题只说可观察的事实；「写模式的检查排在逐根判定之前」由 `workspace-fs.test.ts` 相对路径用例的无 extra 根那半直接断言错误文案。
+- **RED / GREEN**：实现前 16 failed / 383 passed（形状见 Step 2）；实现后 27 文件 / 399 用例全过。
+- **变异自证（七个形态，各自恰好击中目标断言；每次从快照还原并 `cmp` 逐字节核对）**：M1 去掉写模式检查 → `workspace-fs` 六条写用例 + e2e「已被授权」两条红（8 / 97）；M2 去掉映射 → 类型化错误两条 + e2e「未授权 mkdir」「已被授权」组红（4 / 101）；M3 删掉越界分支的提前返回 → 越界分支三条 + e2e「未授权 `write_file`（绝对 / 相对）」红（5 / 100）；M4 相对路径改回按 cwd 解析 → 相对路径两条红（2 / 103）；M5a HOME 只取原样拼写 → 9 红（`policy` 的符号链接用例、`workspace-fs` 六条、e2e「已被授权」两条）；M5b 只取 realpath 拼写 → 3 红（`policy` 的符号链接用例、e2e「未授权 `write_file`（绝对 / 相对）」）；M6 写模式检查挪到逐根判定之后 → 8 红（命中根即 return，够不着检查）。
+- **回归范围**：裁定点名的集合 27 文件 / 399 用例全过；先重建 `electron/dist` 再跑 electron 全量——808 个文件（804 过 / 3 跳过 / 1 红）、9601 用例（9581 过 / 19 跳过 / 1 红），唯一的红是 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（首轮已在基线上证明是 AGENTS.md 记在案的对检出路径长度脆弱的断言，本轮未碰那个模块）。typecheck / lint 退 0；九个改动文件手工 eslint 0 errors / 0 warnings。全量前后核对真实家目录：6 个 shell 启动文件的 sha256 与 `~/Library/LaunchAgents` 的目录列表逐行一致，`~/.zshrc` 的 mtime / 大小 / 哈希未变。
+- **连带后果与已知缺口（探针坐实，全部在临时 HOME 里做、未入库；未自行处理）**：
+  - **悬空符号链接绕过**：`<HOME>/alias -> <HOME>/.zlogout`（目标尚不存在）时 `writeFile(<HOME>/alias)` 写得成、`.zlogout` 被创建；经真实 `write_file` 工具同样写得成（`.zlogin` 被创建）。裁定说符号链接形态靠 `canonical` 覆盖——对非悬空别名成立（用例已锁），悬空的不成立：`fs.existsSync` 跟随链接、目标不存在即判「不存在」，最近存在祖先的上溯把它当成普通的不存在路径名跳过，随后 `fs.writeFile` 跟着链接把目标建出来。根因是 `WorkspaceFS` 逃逸防线的既有盲区——对照探针：工作空间内的悬空链接指向工作空间外尚不存在的文件，同样写得成、外部文件被创建（与本轮改动无关）。`ln -s` 一条悬空链接再 `write_file` 即可创建新的自启动文件，建议另行立项修 `canonical` 的上溯（`lstat` 识别悬空链接并解析其目标）。
+  - **工作空间落在自启动条目之下**：把 `~/.config/nushell` 这类目录当工作空间打开时，工作空间内的写入也被拒（`writeFile('config.nu')` → `AutostartWriteError`）——检查排在逐根判定之前、不看命中的是哪个根。与 seatbelt 的「自启动 deny 排在全部写 allow 之后」一致，但 `WorkspaceFS` 的写方法还被主进程渲染层 IPC 调（`files/ipc.handlers.ts:78-116`，界面里的新建 / 重命名 / 删除 / 保存），同一道检查对它们也生效。
+  - **`apply_patch` 已被授权时的文案**：执行体把 op 阶段的错误包成普通 `Error`（「apply_patch 失败，已回滚（已应用 0/1 ops）: 自启动位置禁止写入: …」），类型化错误到不了 `runWithWriteGrant` 的映射，模型收到的不是固定提示；不变的是不落盘、不弹卡。
+  - **已被授权时的账本孤儿条目**：`write_file` / `rm` / `apply_patch` 的账本条目录在写方法抛错之前，会留下一条没发生的变更（由 revert 的 no-op 守卫兜底，与写盘失败同类）。
+- **提交**：代码一条 `feat(sandbox): 文件写工具写自启动位置改为写入前拒绝——WorkspaceFS 写模式抛类型化错误，已授权目录与相对路径同样拦住`（`a7dba2a6`，九个文件）；计划文档另起一条 `docs:`。
+
+首轮实施期修订（2026-12-21；其中「命中规则的落法」「已知的环境依赖与局限」①③ 两条已被第 2 轮改写——函数挪到 `policy.ts`、相对路径按工作空间根解析、带真实家目录的用例换成 HOME 指临时目录。以下为首轮当时的记录，留作历史）：
 
 - **命中规则的落法**：`isProtectedWritePath` 不另写一份 `p === x || p.startsWith(x + '/')`——归一后的单条路径装进数组交给 `splitProtectedPaths`、取 `protectedHit`，规则只存在于那一个函数里。两个原语的调用都落在判定模块本体，源码读取型锁「判定只住在一处」照绿（ALLOWED 未改、未放宽），只在该锁的注释里补一句「文件写工具的门控经同模块的 isProtectedWritePath」。
 - **行为用例比用例表多断两件事**：前两条除返回值与 `wait` 未调用外，还断 `capturedSends` 长度为 0（不上报 `write-blocked-report`）与 `op` 恰好执行一次（不重执行）——对应 Interfaces 行为里的三件事；第三条另断上报过的 `write-blocked-report` 的 `dirs` 是 `[<home>/Library]`。
