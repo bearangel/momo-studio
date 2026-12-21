@@ -13,7 +13,7 @@ function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   createdTmpDirs.push(tmp);
   return {
     workspaceDir: tmp, homeDir: '/Users/dev', tmpDir: '/private/var/folders/xx/T',
-    sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', ...over,
+    sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWritePaths: [], ...over,
   };
 }
 
@@ -65,6 +65,7 @@ describe('renderSeatbeltProfile', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
+      protectedWritePaths: [],
     };
     expect(renderSeatbeltProfile(p)).toMatchInlineSnapshot(`
       "(version 1)
@@ -109,6 +110,7 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     workspaceDir: '/Users/dev/snapshot-ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
+    protectedWritePaths: [],
   };
 
   it('快照：全盘 allow → 核心 deny 逐条 → /usr/local re-allow 殿后（后匹配优先——次序即正确性）', () => {
@@ -164,6 +166,7 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
     workspaceDir: '/Users/dev/ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
+    protectedWritePaths: [],
   };
 
   it('sensitiveDirs 逐条生成 file-write* deny（读写双遮蔽）', () => {

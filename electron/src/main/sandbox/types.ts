@@ -16,6 +16,9 @@ export interface ShellSandboxPolicy {
   /** 存在于磁盘的敏感路径（~/.ssh 目录、~/.netrc 文件等）；linux 按类型遮盖
    * （目录 --tmpfs / 文件 --ro-bind /dev/null），darwin 用 file-read* deny 规则 */
   sensitiveDirs: string[];
+  /** 自启动位置，两种写域下都拒写、不做存在性过滤（2026-12-19 设计 §5.3）；
+   * 清单见 policy.ts 的 autostartProtectedPaths */
+  protectedWritePaths: string[];
   networkEnabled: boolean;
   /** 写授权目录（spec 2026-10-03 §6.2）：预置清单 ∪ 动态授权并集——展开归一
    * 后的绝对路径；空数组 = 仅工作空间/tmp 可写（默认安全方向） */

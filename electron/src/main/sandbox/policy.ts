@@ -29,8 +29,9 @@ function realpath(p: string): string {
 /**
  * 敏感目录/文件清单（spec §5.3/§5.4）：读 deny（seatbelt）/ tmpfs 或
  * /dev/null 遮盖（bwrap，按条目磁盘类型分派——见 linux.ts）。
- * 审查 F4 扩充：kube（集群凭据）/ docker（registry 凭据）/ netrc（FTP 凭据，
- * 普通文件形态）与 ssh/gpg/aws/gcloud 同为高价值凭据面。
+ * 审查 F4 扩充：kube（集群凭据）/ netrc（FTP 凭据，普通文件形态）与
+ * ssh/gpg/aws/gcloud 同为高价值凭据面。
+ * 不含 ~/.docker：Docker 默认可用，2026-12-19 设计 §6（整目录不再屏蔽）。
  * 导出供单测直接断言清单形态（DEFAULT_MAX_DEPTH 先例）。
  */
 export function sensitiveCandidates(home: string): string[] {
@@ -40,11 +41,39 @@ export function sensitiveCandidates(home: string): string[] {
     path.join(home, '.aws'),
     path.join(home, '.config', 'gcloud'),
     path.join(home, '.kube'),
-    path.join(home, '.docker'),
     path.join(home, '.netrc'),
   ];
   if (process.platform === 'darwin') base.push(path.join(home, 'Library', 'Keychains'));
   return base;
+}
+
+/**
+ * 自启动位置清单（2026-12-19 设计 §5.3）：两种写域下都拒写、没有授权出口。
+ * 固定超集、不按 $SHELL 分支——PATH 探测在沙箱外执行 `$SHELL -l -c` 会加载
+ * 启动文件，agent 能写它就等于能在沙箱外执行代码。顺序锁定，单测逐条断言。
+ * 导出供单测直接断言清单形态（sensitiveCandidates 先例）。
+ */
+export function autostartProtectedPaths(home: string): string[] {
+  return [
+    path.join(home, 'Library', 'LaunchAgents'),
+    path.join(home, '.zshenv'),
+    path.join(home, '.zprofile'),
+    path.join(home, '.zshrc'),
+    path.join(home, '.zlogin'),
+    path.join(home, '.zlogout'),
+    path.join(home, '.bashrc'),
+    path.join(home, '.bash_profile'),
+    path.join(home, '.bash_login'),
+    path.join(home, '.profile'),
+    path.join(home, '.kshrc'),
+    path.join(home, '.tcshrc'),
+    path.join(home, '.cshrc'),
+    path.join(home, '.login'),
+    path.join(home, '.config', 'fish', 'config.fish'),
+    path.join(home, '.config', 'fish', 'conf.d'),
+    path.join(home, '.xonshrc'),
+    path.join(home, '.config', 'nushell'),
+  ];
 }
 
 export function buildPolicy(
@@ -70,5 +99,8 @@ export function buildPolicy(
     //（spec §9：安装动作会创建它），全局过滤会让 grant 后写入仍 EPERM
     extraWriteDirs: [...new Set(extraWriteDirs)],
     writeScope,
+    // 自启动位置：与上面 sensitiveDirs 相反，刻意不做磁盘存在性过滤——目录
+    // 不存在时也要挡住「创建它」这个动作（2026-12-19 设计 §5.3）
+    protectedWritePaths: autostartProtectedPaths(home),
   };
 }

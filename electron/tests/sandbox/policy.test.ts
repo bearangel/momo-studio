@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildPolicy, sensitiveCandidates, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW } from '../../src/main/sandbox/policy';
+import { buildPolicy, sensitiveCandidates, autostartProtectedPaths, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW } from '../../src/main/sandbox/policy';
 
 describe('buildPolicy', () => {
   // 每用例新建 tmp（原 describe 级单例 + afterEach 删除会让后续用例拿到已删
@@ -25,17 +25,33 @@ describe('buildPolicy', () => {
     for (const dir of policy.sensitiveDirs) expect(fs.existsSync(dir)).toBe(true);
   });
 
-  it('敏感清单覆盖 kube / docker / netrc（审查 F4 扩充）', () => {
+  it('敏感清单不再含 ~/.docker（Docker 默认可用，spec §6）', () => {
     const home = '/home/t';
     const list = sensitiveCandidates(home);
-    expect(list).toContain(path.join(home, '.ssh'));
-    expect(list).toContain(path.join(home, '.gnupg'));
-    expect(list).toContain(path.join(home, '.aws'));
-    expect(list).toContain(path.join(home, '.config', 'gcloud'));
-    expect(list).toContain(path.join(home, '.kube'));
-    expect(list).toContain(path.join(home, '.docker'));
-    // .netrc 是普通文件（FTP 凭据）——清单承载路径形态，bwrap 侧按文件类型遮盖
+    expect(list).not.toContain(path.join(home, '.docker'));
+    for (const seg of [['.ssh'], ['.gnupg'], ['.aws'], ['.config', 'gcloud'], ['.kube']]) {
+      expect(list).toContain(path.join(home, ...seg));
+    }
     expect(list).toContain(path.join(home, '.netrc'));
+  });
+
+  it('autostartProtectedPaths：固定超集 18 条、顺序锁定', () => {
+    expect(autostartProtectedPaths('/home/t')).toEqual([
+      '/home/t/Library/LaunchAgents',
+      '/home/t/.zshenv', '/home/t/.zprofile', '/home/t/.zshrc', '/home/t/.zlogin', '/home/t/.zlogout',
+      '/home/t/.bashrc', '/home/t/.bash_profile', '/home/t/.bash_login', '/home/t/.profile',
+      '/home/t/.kshrc',
+      '/home/t/.tcshrc', '/home/t/.cshrc', '/home/t/.login',
+      '/home/t/.config/fish/config.fish', '/home/t/.config/fish/conf.d',
+      '/home/t/.xonshrc',
+      '/home/t/.config/nushell',
+    ]);
+  });
+
+  it('buildPolicy 把自启动清单透传进 protectedWritePaths，不做存在性过滤', () => {
+    const p = buildPolicy(tmp, false);
+    expect(p.protectedWritePaths).toEqual(autostartProtectedPaths(fs.realpathSync(os.homedir())));
+    for (const x of p.protectedWritePaths) expect(x.startsWith(p.homeDir)).toBe(true);
   });
 
   it('networkEnabled 透传', () => {
