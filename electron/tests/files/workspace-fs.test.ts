@@ -359,3 +359,188 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     expect(fs.existsSync(path.join(conf, 'evil.fish'))).toBe(false);
   });
 });
+
+// === 整分支评审 I2（2026-12-22）：悬空符号链接与指向已存在目标的链接同一判法 ===
+// 根因（main 既有）：canonical 的「最近存在祖先上溯」用 fs.existsSync——它跟随链接，目标尚不存在的悬空
+// 链接被判成「不存在」、当成普通的不存在路径名跳过，canonical 停在链接自身上；自启动判定与逃逸检查
+// 都用这个 canonical，于是一路放行，fs.writeFile 跟着链接把目标建出来——两步、不弹卡、不附提示、
+// 不需要任何授权（在工作空间里建链接不碰目标）。.zshenv / .zlogin / .zlogout / 新 plist 多数机器上
+// 本来就不存在，「新建」正是最典型的形态；同一根因也是 main 上的通用逃逸面（指向任意尚不存在路径的
+// 悬空链接，write_file 无卡写入成功，包括凭据目录）。
+// 修法：lstat 语义上溯（悬空链接算「存在」）+ readlink 解析目标（相对目标按链接所在目录解析、链式有上限、
+// 循环 / 异常 / win32 退化保持改前的判法）。悬空链接与指向已存在目标的链接**同一判法**——不自创语义。
+// **HOME 指到临时目录**（同上）；每条用例新建 WorkspaceFS 实例，extra 根不跨用例残留。夹具路径一律取
+// realpath（生产同形：真实家目录不在符号链接之下，extra 根又是 realpath 归一后的形态）——macOS 上 mkdtemp
+// 的原样拼写是 /var/…，与归一后的 /private/var/… 不同串，字符串形态对不上 extra 根时走的是普通「路径
+// 越界」而不是逃逸检查，测不到链接。
+describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
+  let origHome: string | undefined;
+  let homeRaw: string;
+  let home: string;
+  let wsDir: string;
+
+  beforeAll(() => {
+    homeRaw = fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-dangling-home-'));
+    home = fs.realpathSync(homeRaw);
+    wsDir = path.join(home, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    origHome = process.env.HOME;
+    process.env.HOME = homeRaw; // 最后一步才改 env（os.homedir() 是原样拼写，WorkspaceFS 的 canonical 是 realpath 形态）
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(homeRaw, { recursive: true, force: true });
+    }
+  });
+
+  /** 取 reject 的原因（不抛则 null） */
+  async function rejection(p: Promise<unknown>): Promise<Error | null> {
+    return p.then(() => null, (e: unknown) => e as Error);
+  }
+
+  // 第 1 类：悬空链接指向自启动位置 → AutostartWriteError（与「链接指向已存在的 .zshrc」同判）
+  it('第 1 类：悬空链接指向自启动位置（目标尚不存在）→ AutostartWriteError，目标没被建出来——无 extra 根', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    const logout = path.join(home, '.zlogout');
+    const plist = path.join(home, 'Library', 'LaunchAgents', 'evil.plist');
+    const linkLogout = path.join(wsDir, 'alias-logout');
+    const linkPlist = path.join(wsDir, 'alias-plist');
+    fs.symlinkSync(logout, linkLogout);
+    fs.symlinkSync(plist, linkPlist);
+    try {
+      const e1 = await rejection(wfs.writeFile(linkLogout, 'evil'));
+      expect(e1).toBeInstanceOf(AutostartWriteError);
+      expect(e1?.message).toBe(`自启动位置禁止写入: ${linkLogout}`);
+      const e2 = await rejection(wfs.writeFile(linkPlist, 'evil'));
+      expect(e2).toBeInstanceOf(AutostartWriteError);
+      // 对照：同样的链接、目标已存在时（改前就已被拦的形态）错误类型相同
+      fs.writeFileSync(logout, 'orig\n');
+      const e3 = await rejection(wfs.writeFile(linkLogout, 'evil'));
+      expect(e3).toBeInstanceOf(AutostartWriteError);
+      expect(fs.readFileSync(logout, 'utf-8')).toBe('orig\n');
+    } finally {
+      fs.rmSync(linkLogout, { force: true });
+      fs.rmSync(linkPlist, { force: true });
+      fs.rmSync(logout, { force: true });
+      fs.rmSync(path.join(home, 'Library'), { recursive: true, force: true });
+    }
+    expect(fs.existsSync(logout)).toBe(false);
+    expect(fs.existsSync(plist)).toBe(false);
+  });
+
+  it('第 1 类：相对目标的悬空链接、跨两级链接的悬空链接同样拒绝；rename 的目标端 / deletePath 也拒绝', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    // 相对目标：链接在 <HOME>/ws 里，../.zlogin 解析到 <HOME>/.zlogin
+    const linkRel = path.join(wsDir, 'alias-rel');
+    fs.symlinkSync(path.join('..', '.zlogin'), linkRel);
+    // 链式：alias-chain -> alias-rel（链接到链接）-> ../.zlogin
+    const linkChain = path.join(wsDir, 'alias-chain');
+    fs.symlinkSync('alias-rel', linkChain);
+    try {
+      expect(await rejection(wfs.writeFile(linkRel, 'evil'))).toBeInstanceOf(AutostartWriteError);
+      expect(await rejection(wfs.writeFile(linkChain, 'evil'))).toBeInstanceOf(AutostartWriteError);
+      // rename 的目标端是悬空链接：源不动、目标（链接指向的位置）不存在
+      const src = path.join(wsDir, 'payload.txt');
+      fs.writeFileSync(src, 'payload');
+      expect(await rejection(wfs.rename(src, linkRel))).toBeInstanceOf(AutostartWriteError);
+      expect(fs.readFileSync(src, 'utf-8')).toBe('payload');
+      // 删除 / 改名「链接自身」按目标判——与指向已存在目标的链接现状一致，不另开分支
+      expect(await rejection(wfs.deletePath(linkRel))).toBeInstanceOf(AutostartWriteError);
+      expect(fs.lstatSync(linkRel).isSymbolicLink()).toBe(true); // 链接自身没被删（检查先于 fs 调用）
+    } finally {
+      fs.rmSync(linkRel, { force: true });
+      fs.rmSync(linkChain, { force: true });
+    }
+    expect(fs.existsSync(path.join(home, '.zlogin'))).toBe(false);
+  });
+
+  // 第 2 类：悬空链接指向工作空间外的普通路径 → 普通越界（与指向已存在目标的外部链接同判——既有判法是
+  // 「符号链接逃逸」，因为路径的字符串形态在工作空间内、由逃逸检查拦）
+  it('第 2 类：悬空链接指向工作空间外的普通路径 → 与指向已存在目标的外部链接同判（符号链接逃逸），目标没被建出来', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    const existing = path.join(home, 'existing-outside.txt');
+    fs.writeFileSync(existing, 'orig\n');
+    const danglingTarget = path.join(home, 'new-outside.txt');
+    const linkExisting = path.join(wsDir, 'alias-existing');
+    const linkDangling = path.join(wsDir, 'alias-dangling');
+    fs.symlinkSync(existing, linkExisting);
+    fs.symlinkSync(danglingTarget, linkDangling);
+    try {
+      const viaExisting = await rejection(wfs.writeFile(linkExisting, 'evil'));
+      const viaDangling = await rejection(wfs.writeFile(linkDangling, 'evil'));
+      expect(viaExisting?.message).toMatch(/^符号链接逃逸: /);
+      expect(viaDangling?.message).toBe(`符号链接逃逸: ${linkDangling}`);
+      expect(viaDangling?.name).toBe(viaExisting?.name);
+      expect(fs.readFileSync(existing, 'utf-8')).toBe('orig\n');
+    } finally {
+      fs.rmSync(linkExisting, { force: true });
+      fs.rmSync(linkDangling, { force: true });
+    }
+    expect(fs.existsSync(danglingTarget)).toBe(false);
+  });
+
+  it('第 2 类：悬空链接指向凭据目录里尚不存在的文件（main 既有的植入面）→ 同样拒，文件没被建出来', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    fs.mkdirSync(path.join(home, '.ssh'));
+    const keys = path.join(home, '.ssh', 'authorized_keys');
+    const link = path.join(wsDir, 'alias-keys');
+    fs.symlinkSync(keys, link);
+    try {
+      expect(await rejection(wfs.writeFile(link, 'ssh-ed25519 AAAA…'))).toBeInstanceOf(Error);
+    } finally {
+      fs.rmSync(link, { force: true });
+    }
+    expect(fs.existsSync(keys)).toBe(false);
+  });
+
+  // 第 3 类：链接自身在 extra 根内、目标在两根之外 → 同第 2 类（逃逸检查相对该 extra 根）
+  it('第 3 类：链接自身在 extra 根内、目标在外（悬空）→ 符号链接逃逸，与指向已存在外部目标的链接同判', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    const extra = path.join(home, 'extra-root');
+    fs.mkdirSync(extra);
+    wfs.setExtraRootDirs([extra]);
+    const existing = path.join(home, 'existing-outside.txt');
+    fs.writeFileSync(existing, 'orig\n');
+    const danglingTarget = path.join(home, 'new-outside.txt');
+    const linkExisting = path.join(extra, 'alias-existing');
+    const linkDangling = path.join(extra, 'alias-dangling');
+    fs.symlinkSync(existing, linkExisting);
+    fs.symlinkSync(danglingTarget, linkDangling);
+    try {
+      const viaExisting = await rejection(wfs.writeFile(linkExisting, 'evil'));
+      const viaDangling = await rejection(wfs.writeFile(linkDangling, 'evil'));
+      expect(viaExisting?.message).toMatch(/^符号链接逃逸: /);
+      expect(viaDangling?.message).toBe(`符号链接逃逸: ${linkDangling}`);
+      // extra 根里的普通写入照常（阴性对照：链接不是 extra 根的锅）
+      await wfs.writeFile(path.join(extra, 'plain.txt'), 'ok');
+      expect(fs.readFileSync(path.join(extra, 'plain.txt'), 'utf-8')).toBe('ok');
+    } finally {
+      fs.rmSync(linkExisting, { force: true });
+      fs.rmSync(linkDangling, { force: true });
+    }
+    expect(fs.existsSync(danglingTarget)).toBe(false);
+  });
+
+  // 悬空链接指向两根之内的尚不存在路径：合法（resolve 到的落点在根内）——不是「一见悬空链接就拒」
+  it('悬空链接指向工作空间内尚不存在的路径：写得进（落点在根内）', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    const target = path.join(wsDir, 'not-yet.txt');
+    const link = path.join(wsDir, 'alias-inside');
+    fs.symlinkSync(target, link);
+    await wfs.writeFile(link, 'inside');
+    expect(fs.readFileSync(target, 'utf-8')).toBe('inside');
+  });
+
+  // 退化路径（裁定要求写清）：循环链接解析不了——保持改前的判法（检查放行，fs 调用自己报 ELOOP），不抛新错
+  it('退化：自指的循环链接解析不了——检查保持改前的判法（不抛），fs 调用自己报 ELOOP', async () => {
+    const wfs = new WorkspaceFS(wsDir);
+    const loop = path.join(wsDir, 'alias-loop');
+    fs.symlinkSync('alias-loop', loop);
+    expect(() => wfs.assertInWorkspace(loop, { write: true })).not.toThrow();
+    const e = await rejection(wfs.writeFile(loop, 'x'));
+    expect(e?.message).toMatch(/ELOOP|too many levels/);
+  });
+});

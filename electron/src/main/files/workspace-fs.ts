@@ -132,6 +132,77 @@ export class AutostartWriteError extends Error {
   }
 }
 
+/** 符号链接解析的跳数上限（POSIX SYMLOOP_MAX 同值）：超过视为循环，解析器回 null、调用方退化保持改前的判法 */
+const SYMLINK_HOP_LIMIT = 40;
+
+/** lstat 语义的「存在」：符号链接自身在就算——目标不存在的悬空链接，existsSync（跟随链接）会判成不存在 */
+function lstatExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 把一条绝对路径解析成「不含符号链接」的形态，不存在的尾段原样保留（2026-12-22 整分支评审 I2）。
+ * 与 fs.realpathSync 只差一点：**悬空链接（目标尚不存在）也解析**——realpathSync 对它抛 ENOENT，
+ * 而改前的最近存在祖先上溯用 existsSync，跟随链接把悬空链接判成「不存在」、当成普通的不存在路径名跳过，
+ * canonical 于是停在链接自身上：在工作空间里 `ln -s ~/.zlogout alias` 之后 `writeFile(alias)` 一路放行、
+ * 跟着链接把目标建出来（自启动位置与工作空间外的任意位置都写得成，无卡、无提示）。逐段解析后，
+ * 悬空链接与指向已存在目标的链接同一判法——自启动判定、extra 根判定、逃逸检查三处同时受益。
+ * 逐段做而不是「最近存在祖先 + realpath」：链接可以在路径中段，`..` 只能相对已解析的目录消解。
+ * 返回 null = 解析不了，调用方退化保持改前的判法（existsSync 上溯 + realpathSync）：
+ *   - win32 一律不解析（junction、`\\?\` 长路径前缀、盘符别名的解析形态本分支不处理——行为不劣于改前）；
+ *   - lstat / readlink 抛 ENOENT / ENOTDIR 之外的错误（EACCES 等），或跳数超过上限（循环链接），
+ *     或链接目标为空 / readlink 不支持（某些平台的魔术链接）。
+ */
+function resolveThroughSymlinks(absPath: string): string | null {
+  if (process.platform === 'win32') return null;
+  const segmentsOf = (p: string, from: number): string[] =>
+    p.slice(from).split(path.sep).filter((seg) => seg.length > 0 && seg !== '.');
+  const root = path.parse(absPath).root;
+  let resolved = root;
+  const queue = segmentsOf(absPath, root.length);
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    // resolved 不含链接，`..` 相对它消解就是内核的语义
+    if (seg === '..') {
+      resolved = path.dirname(resolved);
+      continue;
+    }
+    const next = path.join(resolved, seg);
+    let isLink: boolean;
+    try {
+      isLink = fs.lstatSync(next).isSymbolicLink();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // 这一段不存在：它后面的段都无从是链接，原样接上
+      if (code === 'ENOENT' || code === 'ENOTDIR') return path.join(next, ...queue);
+      return null;
+    }
+    if (!isLink) {
+      resolved = next;
+      continue;
+    }
+    hops += 1;
+    if (hops > SYMLINK_HOP_LIMIT) return null;
+    let target: string;
+    try {
+      target = fs.readlinkSync(next);
+    } catch {
+      return null;
+    }
+    if (target.length === 0) return null;
+    // 相对目标按链接所在目录解析（链接名已出队，resolved 就是它所在的目录）；绝对目标从目标 的根重新走
+    if (path.isAbsolute(target)) resolved = path.parse(target).root;
+    queue.unshift(...segmentsOf(target, path.isAbsolute(target) ? path.parse(target).root.length : 0));
+  }
+  return resolved;
+}
+
 /**
  * 应用层文件系统沙箱。强制所有路径在 workspace 目录内。
  * 这是 OS 级沙箱（namespace / sandbox-exec）之外的应用层防线（M3 会加 OS 级）。
@@ -171,7 +242,8 @@ export class WorkspaceFS {
    * 之前先判自启动位置——命中就抛 AutostartWriteError，与是否已被某个根覆盖无关。排在逐根
    * 判定之前是因为它没有授权出口：已被授权的 extra 根（`~/Library` 下的任何授权都归并成
    * `~/Library` 第一级）盖不住它，相对路径也在这里才按工作空间根解析成了绝对路径。用 canonical
-   * 判：它做了最近存在祖先的 realpath 上溯，别名指进自启动位置的符号链接形态因此也被覆盖。
+   * 判：它是逐段解析符号链接的产物（悬空链接也解析——见 resolveThroughSymlinks），别名指进自启动位置
+   * 的符号链接形态因此也被覆盖，目标尚不存在的也一样（2026-12-22 整分支评审 I2）。
    * 读路径与既有调用方不传 opts，行为不变。
    */
   assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string {
@@ -181,22 +253,27 @@ export class WorkspaceFS {
 
     const normalized = path.normalize(abs);
 
-    // 规范形态（终审 Important#1 / Ruling 8）：对 normalized 做最近存在祖先上溯
-    // （与逃逸检查的 anchor walk 同一逻辑），realpathSync 解析锚点后拼接剩余后缀
-    // 段。setExtraRootDirs 的根是 realpath 产物，而 LLM 重试常以别名前缀原始形态
-    // （macOS /tmp → /private/tmp）到达——词法 isInsideDir 前缀失配会让 covered
-    // 后的重执行再越界、ping-pong 烧完轮次。上溯到文件系统根仍不存在则退化保持
-    // normalized；realpath 异常（权限等极端态）同样退化——行为回落修复前。
-    let canonAnchor = normalized;
-    while (canonAnchor !== path.dirname(canonAnchor) && !fs.existsSync(canonAnchor)) {
-      canonAnchor = path.dirname(canonAnchor);
-    }
+    // 规范形态：逐段解析符号链接（悬空链接也算——改前用 existsSync 上溯，悬空链接被当成普通的不存在
+    // 路径名跳过，canonical 停在链接自身上）。解析不了（win32 / 循环 / 异常）时退化保持改前的判法：
+    // 最近 existsSync 祖先上溯（终审 Important#1 / Ruling 8），realpathSync 解析锚点后拼接剩余后缀段。
+    // setExtraRootDirs 的根是 realpath 产物，而 LLM 重试常以别名前缀原始形态（macOS /tmp → /private/tmp）
+    // 到达——词法 isInsideDir 前缀失配会让 covered 后的重执行再越界、ping-pong 烧完轮次。退化分支里
+    // 上溯到文件系统根仍不存在则保持 normalized；realpath 异常（权限等极端态）同样退化——行为回落修复前。
+    const resolved = resolveThroughSymlinks(normalized);
     let canonical = normalized;
-    if (fs.existsSync(canonAnchor)) {
-      try {
-        canonical = path.join(fs.realpathSync(canonAnchor), normalized.slice(canonAnchor.length));
-      } catch {
-        // 退化保持 normalized
+    if (resolved !== null) {
+      canonical = resolved;
+    } else {
+      let canonAnchor = normalized;
+      while (canonAnchor !== path.dirname(canonAnchor) && !fs.existsSync(canonAnchor)) {
+        canonAnchor = path.dirname(canonAnchor);
+      }
+      if (fs.existsSync(canonAnchor)) {
+        try {
+          canonical = path.join(fs.realpathSync(canonAnchor), normalized.slice(canonAnchor.length));
+        } catch {
+          // 退化保持 normalized
+        }
       }
     }
 
@@ -217,15 +294,20 @@ export class WorkspaceFS {
 
       // 2) 符号链接逃逸检查（相对该根；逐级上溯支持尚未创建的文件路径）——仅
       //    字符串形态命中时执行，语义与文案不变；规范形态命中时跳过：canonical
-      //    本身就是 realpath 解析产物（锚点已解析到根内），构造上无逃逸面。
+      //    本身就是逐段解析的产物（悬空链接也解析到了落点），构造上无逃逸面。
+      //    锚点上溯与改前的差别只在「悬空链接算存在」：链接自身就是锚点（改前它被跳过、
+      //    一路上溯到根，检查空转）；锚点是悬空链接时 realpathSync 会抛 ENOENT，改用同一个
+      //    解析器。解析不了（resolved 为 null）时整段回到改前的 existsSync + realpathSync。
       if (viaString) {
         let anchor = normalized;
-        while (anchor !== root && !fs.existsSync(anchor)) {
+        while (anchor !== root && !(resolved !== null ? lstatExists(anchor) : fs.existsSync(anchor))) {
           anchor = path.dirname(anchor);
         }
         if (anchor !== root) {
           const realRoot = fs.realpathSync(root);
-          const realAnchor = fs.realpathSync(anchor);
+          const realAnchor = resolved !== null
+            ? (resolveThroughSymlinks(anchor) ?? fs.realpathSync(anchor))
+            : fs.realpathSync(anchor);
           if (realAnchor !== realRoot && !realAnchor.startsWith(realRoot + path.sep)) {
             escapeErr ??= new Error(`符号链接逃逸: ${relativeOrAbsolutePath}`);
             continue;

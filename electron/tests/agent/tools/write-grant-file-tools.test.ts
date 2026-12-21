@@ -365,4 +365,46 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
     expect(r).toBe(`文件已写入: ${target}`);
     expect(fs.readFileSync(target, 'utf-8')).toBe('ok');
   });
+
+  // 整分支评审 I2（2026-12-22）：悬空符号链接指向自启动位置（目标尚不存在）。改前 WorkspaceFS 的 canonical
+  // 上溯用 existsSync 跟随链接、把悬空链接当成普通的不存在路径名跳过，write_file 无卡、无提示地把
+  // ~/.zlogout 建出来——两步、不需要任何授权（在工作空间里建链接不碰目标）。
+  it('悬空符号链接指向自启动位置（目标尚不存在）：write_file 回固定提示——不弹卡、不等待、目标没被建出来（无 / 有 extra 根）', async () => {
+    const wait = noWait();
+    const target = path.join(home, '.zlogout');
+    const link = path.join(wsDir, 'alias-logout');
+    fs.symlinkSync(target, link);
+    try {
+      // 未被授权
+      expect(await new FileTools().execute('write_file', { path: link, content: 'evil' }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+      expect(fs.existsSync(target)).toBe(false);
+      // 已被授权（extra 根 = HOME）——检查排在逐根判定之前，同样回固定提示
+      homeWfs.setExtraRootDirs([home]);
+      expect(await new FileTools().execute('write_file', { path: link, content: 'evil' }, homeCtx)).toBe(PROTECTED_WRITE_HINT);
+      expect(fs.existsSync(target)).toBe(false);
+      expect(wait).not.toHaveBeenCalled();
+      expect(capturedSends).toHaveLength(0);
+    } finally {
+      fs.rmSync(link, { force: true });
+    }
+  });
+
+  // 同一根因的通用逃逸面（main 既有）：悬空链接指向工作空间外尚不存在的普通文件。改前无卡写入成功
+  //（授权卡被整条绕过）；改后与指向已存在目标的外部链接同判——普通越界，照常走授权卡
+  it('悬空符号链接指向工作空间外尚不存在的普通文件：普通越界（与指向已存在目标的外部链接同判）——进门控，目标没被建出来', async () => {
+    const outsideTarget = path.join(home, 'new-outside.txt');
+    const link = path.join(wsDir, 'alias-outside');
+    fs.symlinkSync(outsideTarget, link);
+    const wait = vi.fn(async () => ({ kind: 'denied' as const }));
+    __setWriteGrantToolForTest({ wait });
+    try {
+      const r = await new FileTools().execute('write_file', { path: link, content: 'evil' }, homeCtx);
+      // 与「链接指向已存在的外部文件」同一结局：越界 → 进门控 → 等待 → 拒绝文案（不是静默写成功）
+      expect(wait).toHaveBeenCalledTimes(1);
+      expect(r).toContain('用户已拒绝授权');
+      expect(fs.existsSync(outsideTarget)).toBe(false);
+    } finally {
+      fs.rmSync(link, { force: true });
+    }
+  });
 });
