@@ -127,7 +127,7 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
     __setSandboxStateForTest({ platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec', available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0 });
   });
 
-  const run = (script: string): Promise<ReturnType<typeof execSandboxed>> =>
+  const run = (script: string): ReturnType<typeof execSandboxed> =>
     execSandboxed({ argv: [NODE, '-e', script], cwd: tmpWs, timeoutMs: 10_000, maxOutputBytes: 64 * 1024, env: ENV });
 
   itSeatbelt('seatbelt 下写自启动位置被拒：裸 EPERM 之后逐字附 PROTECTED_WRITE_HINT，文件没被建出来', async () => {
