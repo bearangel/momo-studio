@@ -2,6 +2,7 @@
 
 - 日期：2026-11-05
 - 状态：待审（Draft）
+- **2026-12-21 加注**：§5.4 的 macOS 写剖面形态（全盘 allow 行加后置 deny；其上游 `2026-09-10-shell-tools-os-sandbox-design.md` §5.3 的 deny default 剖面）自 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 起被取代，现行剖面以该设计为准——full-disk 分支不再有全盘 allow 行与 `/dev/null` 的 literal allow 行（两者都由 `(allow default)` 覆盖），§5.4 的写域清单（七个系统目录 deny、凭据目录写 deny、`/usr/local` re-allow）不变；§2 的凭据读遮蔽清单里的 `~/.docker` 自同一设计 §6 起不再屏蔽（Docker 默认可用）；§7 第 1 条另见就地加注
 - 上游：用户需求「优化安全沙箱：添加一个开关，开启后除操作系统核心目录外，其他目录都允许读写」
 - 关联：v2.4 沙箱架构（`docs/specs` 沙箱系列）、2026-10-03 hard-gate 写授权、2026-10-04 v2.5 工具链机制移除
 
@@ -217,6 +218,7 @@ Linux `buildBwrapArgs`（`--ro-bind / /` + workspace/extraDirs `--bind` RW）。
 
 1. **全盘可写的固有代价**：用户目录内持久化位面（`~/Library/LaunchAgents` 等）可被 agent 写——这是
    「全盘可写」字面语义的固有面，确认对话框警示文案覆盖，不另做子目录排除（YAGNI，需要时二期加清单）。
+   **2026-12-21 加注**：自「默认放行、只拒核心」起（`docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`，2026-12-21 实施），自启动位置（`~/Library/LaunchAgents` 与各 shell 启动文件）在两种写域下都拒写、没有授权卡出口，见该设计的 §5.3；bash 与文件写工具两侧的落法见其附录 B。
 2. mach-lookup 全放行的既有已知边界（v2.4 文档化）不变，与本设计无覆盖关系。
 3. permissive 模式下开关无行为差异（文档化，UI 不做互斥禁用——strict/permissive 与写域正交）。
 4. seatbelt/bwrap 对「后置覆盖」语义的依赖是本设计正确性支点——两平台快照测试必须锁**规则顺序**，

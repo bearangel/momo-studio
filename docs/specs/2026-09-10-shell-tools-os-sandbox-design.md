@@ -1,6 +1,7 @@
 # ShellTools OS 沙箱设计（v2.4.0 系列 · 工具防御第二期）
 
 - **状态**：已批准（brainstorming 完成，2026-09-10）
+- **2026-12-21 加注**：§5.3 的 Seatbelt 剖面（deny default 加允许清单）自 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 起被取代，现行剖面以该设计为准；本文其余章节（探测、三态决策、写授权、Windows 路径）不变。随剖面一起变的另有一处表述：§5.6 里 Seatbelt「网络关时无 allow 行、靠 deny default 兜底」的那半句，现为网络关时追加 `(deny network*)` 且恒为最后一条、网络开时不写任何 network 规则
 - **上游**：工具体系对标分析报告（vs Claude Code / Codex CLI / Cursor / Cline / Copilot）10 项改进之 P0-4
 - **前序**：`2026-09-10-file-tools-defense-hardening-design.md`（v2.3.0，已合并）
 - **下游**：spec #8「Windows 平台支持」（本 spec 沉淀 Windows shell 路径）
@@ -74,6 +75,8 @@ bash 结果首行追加 `sandbox: <seatbelt|bwrap|win-powershell|unsandboxed:<�
 
 ### 5.3 macOS Seatbelt 剖面
 
+> **2026-12-21 加注**：本节的剖面（`(deny default)` 加允许清单）已被 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 取代——现行剖面是 `(allow default)` 加四条核心拒绝，以该设计的 §5 为准；本节留作历史参考。
+
 ```
 sandbox-exec -p <profile-file> /bin/bash -c '<command>'
 ```
@@ -127,6 +130,8 @@ bwrap
 - 黑名单增补（win32 侧）：`format`（卷格式化）、`Remove-Item -Recurse` 作用于盘根、`bcdedit`、`vssadmin delete shadows`、`reg add ...\Run`（自启动持久化）
 
 ### 5.6 网络策略
+
+> **2026-12-21 加注**：Seatbelt 那半句随剖面的更换而变——profile 现为 `(allow default)` 居首，网络开时不写任何 network 规则，网络关时追加 `(deny network*)` 且恒为最后一条（`docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` §5.1）。bwrap 的说法不变。
 
 on/off 二值（settings `sandbox:network`，默认 off）。off：bwrap `--unshare-net` / Seatbelt 无 allow 行（deny default 兜底）；on：对应放行。仅影响沙箱内 bash；主进程 LLM API 调用不受影响。域名白名单已回收（D6）。
 

@@ -162,7 +162,7 @@ git commit -m "feat(sandbox): 敏感清单去掉 ~/.docker，新增自启动位�
 
 夹具：`mkPolicy` 默认 `protectedWritePaths: ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']`，两个 `fd` 夹具同值。删掉旧用例「骨架：deny default…」「网络关 → 无 network 放行…」「/dev/null 写入常态放行」的旧断言与两段 inline 快照，按下面重写。
 
-实施期修订（2026-12-21，控制者裁定）：旧用例「敏感目录生成后置 deny 规则（覆盖前置 allow read）」一并删除——它断言读 deny 排在 `(allow file-read* (subpath "/"))` 之后，新 profile 没有这一行、`indexOf` 得 -1、断言空转；同一事实由下面的「凭据目录读 deny 在 allow default 之后」接住。「confined」用例里 workspace 的断言引用 `policy.workspaceDir`——`mkPolicy` 的 `workspaceDir` 是 `mkdtempSync` 出来的随机路径，不是快照夹具的固定值，原稿写死的 `/Users/dev/snapshot-ws` 必红。原则锁由 9 个拼写黑名单改成白名单（任务评审 Important，控制者裁定）：每个以 `(allow ` 开头的行必须恰为 `(allow default)`、以 `(allow file-write* ` 开头、或恰为三目标 signal 放行，并在 `networkEnabled` × `writeScope` × `extraWriteDirs` 的八种组合上各检一遍——两段快照只盖住 net-off × 空 `extraWriteDirs` 的两种写域，黑名单又拦不住 `(allow mach*)` 这类不在清单里的拼写；用例里的实现比裁定多两处收紧（行先 `trim`、全文 `(allow ` 出现次数等于行首 allow 行数），拦住缩进的 allow 与藏进别的规则同一行的 allow。
+实施期修订（2026-12-21，控制者裁定）：旧用例「敏感目录生成后置 deny 规则（覆盖前置 allow read）」一并删除——它断言读 deny 排在 `(allow file-read* (subpath "/"))` 之后，新 profile 没有这一行、`indexOf` 得 -1、断言空转；同一事实由下面的「凭据目录读 deny 在 allow default 之后」接住。「confined」用例里 workspace 的断言引用 `policy.workspaceDir`——`mkPolicy` 的 `workspaceDir` 是 `mkdtempSync` 出来的随机路径，不是快照夹具的固定值，原稿写死的 `/Users/dev/snapshot-ws` 必红。原则锁由 9 个拼写黑名单改成白名单（任务评审 Important，控制者裁定）：每个以 `(allow ` 开头的行必须恰为 `(allow default)`、以 `(allow file-write* ` 开头、或恰为三目标 signal 放行，并在 `networkEnabled` × `writeScope` × `extraWriteDirs` 的八种组合上各检一遍——两段快照只盖住 net-off × 空 `extraWriteDirs` 的两种写域，黑名单又拦不住 `(allow mach*)` 这类不在清单里的拼写；用例里的实现比裁定多三处收紧（非空转守卫——过滤器至少要认出 `(allow default)`；行先 `trim`；全文 `(allow ` 出现次数等于行首 allow 行数），后两处拦住缩进的 allow 与藏进别的规则同一行的 allow（2026-12-21 文档任务订正：原写「两处」，漏了非空转守卫——台账 Task 2 的 minor (deferred)）。
 
 ```ts
 it('骨架：allow default 居首，不再有 deny default', () => {
@@ -362,7 +362,7 @@ const skipAll = process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbo
 describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整组跳过）', () => { … });
 ```
 
-**HOME 在测试内指到临时目录。** electron 的测试护栏只隔离用户数据目录、不重定向 HOME（2026-12-21 核对：`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 里都没有改 HOME）。不处理的话 `buildPolicy` 会把真实家目录的 `~/.ssh`、`~/.zshrc`、`~/Library/LaunchAgents` 渲染进 profile，行为锁一旦回归，测试命令就碰到用户的真实文件。做法：`beforeAll` 里 `fs.mkdtempSync` 建 `tmpHome`，记下原来的 `process.env.HOME` 后设成 `tmpHome`；`afterAll` 还原 `HOME` 并删除 `tmpHome`。`os.homedir()` 在 POSIX 上现读 `$HOME`，改环境变量即生效。下文所有 `home` 都指 `tmpHome`。
+**HOME 在测试内指到临时目录。** electron 的测试护栏只隔离用户数据目录、不重定向 HOME（2026-12-21 核对：`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 里都没有改 HOME）。不处理的话 `buildPolicy` 会把真实家目录的 `~/.ssh`、`~/.zshrc`、`~/Library/LaunchAgents` 渲染进 profile，行为锁一旦回归，测试命令就碰到用户的真实文件。做法：`beforeAll` 里先记下原来的 `process.env.HOME`，再用 `fs.mkdtempSync` 在 `/private/var/tmp` 下建临时目录、取它的 realpath 作为 `tmpHome` 并设成 `HOME`；`afterAll` 还原 `HOME` 并删除 `tmpHome`。（实施期订正，2026-12-21，按台账给文档任务的指针同步：原写「`fs.mkdtempSync` 建 `tmpHome`」，没说基目录与 realpath——`os.tmpdir()` 在 confined 可写面里、符号链接形态的路径对 seatbelt 的 `subpath` 过滤器不生效，理由见测试文件头与下文的实施期修订。）`os.homedir()` 在 POSIX 上现读 `$HOME`，改环境变量即生效。下文所有 `home` 都指 `tmpHome`。
 
 辅助函数 `runSandboxed(scope, network, command, extraWriteDirs = [])`：`buildPolicy(ws, network, extraWriteDirs, scope)` → `renderSeatbeltProfile` → 写临时 `.sb` → `spawnSync('/usr/bin/sandbox-exec', ['-f', profile, '/bin/bash', '-c', command], { env: { HOME: home, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR }, encoding: 'utf8', timeout: 15000 })`，返回 `{ status, stdout, stderr }`；`ws` 与 profile 都建在临时目录，`afterEach` 清理。`beforeAll` 里建 `path.join(home, '.ssh')` 与 `path.join(home, 'Library', 'LaunchAgents')` 两个夹具目录。
 
@@ -839,11 +839,13 @@ git commit -m "feat(tools): bash 与进程工具描述改为陈述事实——�
 - Modify: `docs/specs/2026-09-10-shell-tools-os-sandbox-design.md`（稿顶加注与 §5.3 就地加注）
 - Modify: `docs/specs/2026-11-05-sandbox-full-disk-write-design.md`（稿顶加注与 §7 第 1 条就地加注）
 - Modify: `CHANGELOG.md`（「未发布」下新增一个小节，放在最前）
+- Modify: `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`（执行期加项：附录 B「实施期修订（2026-12-21）」——执行期补立的 Task 4b 与若干裁定；稿顶状态行加索引，§5.3 / §9 / §12 / §13 各加一句指向）
+- Modify: `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md`（本任务自己的 Files 与 Step 同步；Task 2、Task 3 的两处正文按台账指针订正）
 
 - [ ] **Step 1: 三处就地加注**
 
-- `2026-09-10-shell-tools-os-sandbox-design.md`：稿顶状态行下加一行「**2026-12-20 加注**：§5.3 的 Seatbelt 剖面（deny default 加允许清单）自 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 起被取代，现行剖面以该设计为准；本文其余章节（探测、三态决策、写授权、Windows 路径）不变」。§5.3 标题下重复一句指向。
-- `2026-11-05-sandbox-full-disk-write-design.md`：稿顶加同样的指向；§7 第 1 条（「全盘可写的固有代价：`~/Library/LaunchAgents` 等…不另做子目录排除」）末尾加「2026-12-20 起自启动位置在两种写域下都拒写，见上述设计的 §5.3」。
+- `2026-09-10-shell-tools-os-sandbox-design.md`：稿顶状态行下加一行「**2026-12-21 加注**：§5.3 的 Seatbelt 剖面（deny default 加允许清单）自 `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` 起被取代，现行剖面以该设计为准；本文其余章节（探测、三态决策、写授权、Windows 路径）不变」。§5.3 标题下重复一句指向。（实施期追加：§5.6 里 Seatbelt「网络关时无 allow 行、靠 deny default 兜底」的那半句随剖面一起变，稿顶加注与 §5.6 各带一句。）
+- `2026-11-05-sandbox-full-disk-write-design.md`：稿顶加同样的指向；§7 第 1 条（「全盘可写的固有代价：`~/Library/LaunchAgents` 等…不另做子目录排除」）末尾加「自「默认放行、只拒核心」起（2026-12-21 实施）自启动位置在两种写域下都拒写，见上述设计的 §5.3」。（实施期追加：稿顶加注另记两件事——full-disk 分支不再有全盘 allow 行、写域清单不变；§2 的凭据读遮蔽清单里的 `~/.docker` 不再屏蔽。）
 
 - [ ] **Step 2: `CHANGELOG.md`**
 
@@ -853,7 +855,7 @@ git commit -m "feat(tools): bash 与进程工具描述改为陈述事实——�
 
 - 项目概述：新增一条「沙箱默认放行、只拒核心（2026-12-19 设计，分支 `feat/sandbox-default-allow-core-deny`）」，体例照相邻条目——取舍一句话、依据与计划路径、要点、反目标；门禁数字留到任务 7 回填。
 - 架构关键点：新增一条，写清四条核心、profile 的四条顺序约束、Apple Events 拒绝、Docker 裁定与代价、seatbelt 固有不可用项、Linux 两处留后续。
-- 常见陷阱：新增三行——「`(deny signal (target others))` 无效，必须先 `(deny signal)` 再放行三个目标」「`(allow default)` 下 setuid 程序与 launchctl 仍不可用」「写域不管 UNIX 套接字：confined 下 Docker 套接字照样可达」。
+- 常见陷阱：新增三行——「`(deny signal (target others))` 无效，必须先 `(deny signal)` 再放行三个目标」「`(allow default)` 下 setuid 程序与 launchctl 仍不可用」「写域不管 UNIX 套接字：confined 下 Docker 套接字照样可达」。（执行期追加，见文末「实施期修订」：另补三行——「electron 的单元测试护栏不重定向 HOME」「`fs.realpathSync` 在大小写不敏感卷上保留输入拼写」「文件写工具不套 OS 沙箱」；并把「测试写进真实钥匙串」一行里不准确的「护栏环境（HOME 重定向）」就地改准。）
 - 关键文档：设计与计划各加一条。
 
 - [ ] **Step 4: 提交**
@@ -862,6 +864,14 @@ git commit -m "feat(tools): bash 与进程工具描述改为陈述事实——�
 git add AGENTS.md CHANGELOG.md docs/specs/2026-09-10-shell-tools-os-sandbox-design.md docs/specs/2026-11-05-sandbox-full-disk-write-design.md
 git commit -m "docs: 沙箱默认放行只拒核心——AGENTS.md 条目、旧设计加注、CHANGELOG"
 ```
+
+实施期修订（2026-12-21，控制者派单时加项与订正）：
+
+- **范围加一项——设计文档的附录 B**：执行期补立了 Task 4b（文件写工具不套 OS 沙箱、`WorkspaceFS` 写模式、`AutostartWriteError`、反向规则、大小写折叠、`office_copy`）与若干裁定（`protectedOnly` 的沙箱化 tag 条件、判定收敛成 `splitProtectedWrite`、原则锁白名单、`process_kill` 的平台限定），设计正文只写到 bash 那条链的两条实现约束——规格是权威、不能落后于实现。给设计文档加「附录 B：实施期修订（2026-12-21）」，逐条（B1–B13）写改了什么、为什么、落在哪；稿顶状态行加索引，§5.3（实现约束三）、§9（补立的消费面）、§12（执行期发现的已知限制指向 B12）、§13（定稿指向 B11）各加一句指向。上面的 Files 已同步。
+- **常见陷阱多补三行**（都是这次执行里踩到或坐实的）：electron 的单元测试护栏不重定向 HOME（只隔离 `AP_USER_DATA_DIR`——`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 都不改 HOME，拿家目录路径做写入类测试必须在测试内把 HOME 指到临时目录）；`fs.realpathSync`（JS 实现）在大小写不敏感卷上保留输入拼写（拿它的结果做大小写敏感的字符串比较在 macOS 默认文件系统上失效——要么折叠，要么换判法）；文件写工具不套 OS 沙箱（`WorkspaceFS` 加授权卡就是它们的全部防线，bash 那边的 seatbelt 规则对它们不生效——给 bash 加「核心」类的拒绝时要单独看文件写工具这边）。另把「测试写进真实钥匙串」一行里不准确的「护栏环境（HOME 重定向）」就地改准。
+- **Step 1 的日期**：加注日期由 12-20 改为 12-21（加注与实现都发生在 12-21）；「2026-12-20 起…拒写」改为不绑定日期的说法。旧设计里随剖面一起变的另外两处表述（09-10 §5.6 的 Seatbelt 网络规则、11-05 §2 的 `~/.docker` 读屏蔽）一并加注。
+- **提交**：不按 Step 4 的一条，按文件分三条 `docs:` 提交——旧设计加注 + 设计附录 B + 本计划的同步 / `CHANGELOG.md` / `AGENTS.md`。
+- **门禁数字与验收结论不写**，留任务 7 回填；`AGENTS.md` 项目概述那条里写明「全量门禁与隔离真机验收尚未执行」。
 
 ---
 
@@ -889,7 +899,7 @@ Expected: 与跑前一致，没有测试夹具名
 
 - [ ] **Step 3: 回填**
 
-设计 §12 按第 6 锚点的结论改写 `open` 与 Apple Events 两条；矩阵每格填证据（测试名或报告路径），没有证据的写「待验证」；`AGENTS.md` 项目概述那条补上门禁数字与验收结论。
+设计 §12 按第 6 锚点的结论改写 `open` 与 Apple Events 两条（执行期发现的其余已知限制已由 Task 6 记进设计附录 B 的 B12、§12 末尾有指向，不必重复回填）；矩阵每格填证据（测试名或报告路径），没有证据的写「待验证」（W2 补 Task 4b 的消费面——台账的指针只点了 `agent/tools/write-grant-tool.ts`，实际还有 `files/workspace-fs.ts`、`agent/tools/file-tools.ts`、`apply-patch-tools.ts`、`office-tools.ts` 与 `sandbox/policy.ts` 的 `isProtectedWritePath`，见设计附录 B 的 B1）；`AGENTS.md` 项目概述那条补上门禁数字与验收结论。
 
 - [ ] **Step 4: 提交**
 
