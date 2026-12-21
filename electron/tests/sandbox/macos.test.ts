@@ -1,6 +1,9 @@
 // electron/tests/sandbox/macos.test.ts
 // Seatbelt 无法在 Linux 容器实测——快照测试锁 profile 字符串，
 // macOS 主机验收（spec §8）负责真机迭代。
+// 2026-12-19 设计起 profile 是「默认放行加四条核心拒绝」（设计 §3 / §5.1）：本文件锁
+// 骨架、四条核心各自的规则与四条顺序约束，外加原则锁（不得出现兼容性的逐项 allow，
+// 设计 §2.3 反目标）。真实 sandbox-exec 的行为不在这里验。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,12 +11,16 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
 import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
+/** 自启动位置夹具：一个目录 + 一个文件，覆盖清单（policy.ts 的 autostartProtectedPaths）里的两种形态 */
+const AUTOSTART_PATHS = ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc'];
+
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-test-'));
   createdTmpDirs.push(tmp);
   return {
     workspaceDir: tmp, homeDir: '/Users/dev', tmpDir: '/private/var/folders/xx/T',
-    sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWritePaths: [], ...over,
+    sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined',
+    protectedWritePaths: AUTOSTART_PATHS, ...over,
   };
 }
 
@@ -25,29 +32,42 @@ afterEach(() => {
 });
 
 describe('renderSeatbeltProfile', () => {
-  it('骨架：deny default + 全盘读 + workspace/tmp 写 + 进程放行', () => {
-    const p = renderSeatbeltProfile(mkPolicy());
-    expect(p).toContain('(version 1)');
-    expect(p).toContain('(deny default)');
-    expect(p).toContain('(allow file-read* (subpath "/"))');
-    expect(p).toContain('(allow file-write*');
-    expect(p).toContain('(allow process-exec process-fork)');
+  it('骨架：allow default 居首，不再有 deny default', () => {
+    const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
+    const rules = p.split('\n').filter((l) => l !== '' && !l.startsWith(';'));
+    expect(rules.slice(0, 2)).toEqual(['(version 1)', '(allow default)']);
+    expect(p).not.toContain('(deny default)');
   });
 
-  it('敏感目录生成后置 deny 规则（覆盖前置 allow read）', () => {
+  it('原则锁：不含任何兼容性的逐项 allow（设计 §2.3 反目标）', () => {
+    const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
+    for (const banned of ['(allow iokit-open', '(allow ipc-posix', '(allow process-info', '(allow pseudo-tty',
+      '(allow mach-lookup', '(allow file-ioctl', '(allow sysctl-read', '(allow process-exec', '(allow file-map-executable']) {
+      expect(p).not.toContain(banned);
+    }
+  });
+
+  it('凭据目录读 deny 在 allow default 之后', () => {
     const p = renderSeatbeltProfile(mkPolicy({ sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'] }));
-    expect(p.indexOf('(deny file-read* (subpath "/Users/dev/.ssh"))')).toBeGreaterThan(p.indexOf('(allow file-read* (subpath "/"))'));
-    expect(p).toContain('(subpath "/Users/dev/.gnupg")');
+    expect(p.indexOf('(deny file-read* (subpath "/Users/dev/.ssh"))')).toBeGreaterThan(p.indexOf('(allow default)'));
+    expect(p).toContain('(deny file-read* (subpath "/Users/dev/.gnupg"))');
   });
 
-  it('网络关 → 无 network 放行；开 → allow network*（含 bind/inbound——dev server 监听场景）', () => {
-    expect(renderSeatbeltProfile(mkPolicy({ networkEnabled: false }))).not.toContain('network');
-    expect(renderSeatbeltProfile(mkPolicy({ networkEnabled: true }))).toContain('(allow network*)');
+  it('confined：先拒全盘写，再放行 workspace / tmp、/dev/null、伪终端节点', () => {
+    const policy = mkPolicy();
+    const p = renderSeatbeltProfile(policy);
+    expect(p.indexOf('(deny file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(allow file-write*'));
+    expect(p).toContain(`(allow file-write* (subpath "${policy.workspaceDir}")`);
+    expect(p).toContain('(allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))');
+    expect(p).toContain('(allow file-write* (regex #"^/dev/ttys[0-9]+"))');
+    expect(p).not.toContain('(allow file-write* (subpath "/"))');
   });
 
-  it('/dev/null 写入常态放行（shell 重定向惯用法 2>/dev/null）', () => {
-    const profile = renderSeatbeltProfile(mkPolicy({ networkEnabled: false }));
-    expect(profile).toContain('(allow file-write* (literal "/dev/null"))');
+  it('网络开 → 无任何 network 规则；关 → (deny network*) 是最后一条规则', () => {
+    expect(renderSeatbeltProfile(mkPolicy({ networkEnabled: true }))).not.toContain('network');
+    const off = renderSeatbeltProfile(mkPolicy({ networkEnabled: false }));
+    expect(off.trimEnd().endsWith('(deny network*)')).toBe(true);
+    expect(off).not.toContain('(allow network');
   });
 
   it('路径含空格/引号转义', () => {
@@ -65,23 +85,27 @@ describe('renderSeatbeltProfile', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
-      protectedWritePaths: [],
+      protectedWritePaths: AUTOSTART_PATHS,
     };
     expect(renderSeatbeltProfile(p)).toMatchInlineSnapshot(`
       "(version 1)
-      (deny default)
-      (allow file-read* (subpath "/"))
+      (allow default)
       (deny file-read* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/"))
       (allow file-write* (subpath "/Users/dev/snapshot-ws") (subpath "/private/var/folders/xx/T") (subpath "/private/tmp"))
-      (allow file-write* (literal "/dev/null"))
-      (allow process-exec process-fork)
-      (allow signal (target self))
-      (allow file-ioctl sysctl-read mach-lookup)
+      (allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
+      (allow file-write* (regex #"^/dev/ttys[0-9]+"))
+      (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
+      (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny signal)
+      (allow signal (target self) (target children) (target same-sandbox))
+      (deny appleevent-send)
+      (deny network*)
       "
     `);
   });
 
-  it('授权态：工具链目录逐个出现在 allow file-write*，deny default 语义不变', () => {
+  it('授权态：工具链目录逐个出现在 allow file-write*，凭据读 deny 不受影响', () => {
     const p = mkPolicy({
       networkEnabled: true,
       extraWriteDirs: ['/Users/dev/.rustup', '/Users/dev/.cargo'],
@@ -89,7 +113,7 @@ describe('renderSeatbeltProfile', () => {
     const prof = renderSeatbeltProfile(p);
     expect(prof).toContain('(allow file-write* (subpath "/Users/dev/.rustup"))');
     expect(prof).toContain('(allow file-write* (subpath "/Users/dev/.cargo"))');
-    // 敏感 deny 不受授权影响（后置覆盖语义保留——授权只扩写维度，不动读遮蔽）
+    // 凭据读 deny 与写授权是两种操作（file-read* / file-write*），互不影响——授权只扩写维度，不动读遮蔽
     expect(prof).toContain('(deny file-read* (subpath "/Users/dev/.ssh"))');
   });
 
@@ -103,6 +127,28 @@ describe('renderSeatbeltProfile', () => {
     const prof = renderSeatbeltProfile(mkPolicy({ extraWriteDirs: ['/Users/dev/Library/Python'] }));
     expect(prof).toContain('(allow file-write* (subpath "/Users/dev/Library/Python"))');
   });
+
+  it('自启动位置：两种写域下都有写 deny，排在全部写 allow 之后（含动态授权与 /usr/local re-allow）', () => {
+    for (const scope of ['confined', 'full-disk'] as const) {
+      const p = renderSeatbeltProfile(mkPolicy({ writeScope: scope, extraWriteDirs: ['/Users/dev/.rustup'] }));
+      const lastAllowWrite = p.lastIndexOf('(allow file-write*');
+      expect(lastAllowWrite).toBeGreaterThan(-1);
+      expect(p.indexOf('(deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))')).toBeGreaterThan(lastAllowWrite);
+      expect(p.indexOf('(deny file-write* (subpath "/Users/dev/.zshrc"))')).toBeGreaterThan(lastAllowWrite);
+    }
+  });
+
+  it('信号：先 deny signal，再放行 self / children / same-sandbox；没有 target others', () => {
+    const p = renderSeatbeltProfile(mkPolicy());
+    expect(p.indexOf('(deny signal)')).toBeLessThan(p.indexOf('(allow signal (target self) (target children) (target same-sandbox))'));
+    expect(p).not.toContain('target others');
+    expect(p).not.toContain('(allow signal (target self))');
+  });
+
+  it('Apple Events：(deny appleevent-send) 在位，位于信号段之后', () => {
+    const p = renderSeatbeltProfile(mkPolicy());
+    expect(p.indexOf('(deny appleevent-send)')).toBeGreaterThan(p.indexOf('(allow signal (target self)'));
+  });
 });
 
 describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', () => {
@@ -110,16 +156,14 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     workspaceDir: '/Users/dev/snapshot-ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: [],
+    protectedWritePaths: AUTOSTART_PATHS,
   };
 
-  it('快照：全盘 allow → 核心 deny 逐条 → /usr/local re-allow 殿后（后匹配优先——次序即正确性）', () => {
+  it('快照：allow default 已放开全盘写 → 系统目录 deny 逐条 → 凭据写 deny → /usr/local re-allow（后匹配优先——次序即正确性）', () => {
     expect(renderSeatbeltProfile(fd)).toMatchInlineSnapshot(`
       "(version 1)
-      (deny default)
-      (allow file-read* (subpath "/"))
+      (allow default)
       (deny file-read* (subpath "/Users/dev/.ssh"))
-      (allow file-write* (subpath "/"))
       (deny file-write* (subpath "/System"))
       (deny file-write* (subpath "/bin"))
       (deny file-write* (subpath "/sbin"))
@@ -129,17 +173,18 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
       (deny file-write* (subpath "/Library"))
       (deny file-write* (subpath "/Users/dev/.ssh"))
       (allow file-write* (subpath "/usr/local"))
-      (allow file-write* (literal "/dev/null"))
-      (allow process-exec process-fork)
-      (allow signal (target self))
-      (allow file-ioctl sysctl-read mach-lookup)
+      (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
+      (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny signal)
+      (allow signal (target self) (target children) (target same-sandbox))
+      (deny appleevent-send)
+      (deny network*)
       "
     `);
   });
 
-  it('次序锁：全盘 allow 在所有核心 deny 之前；re-allow 在 deny /usr 之后', () => {
+  it('次序锁：/usr/local re-allow 在 deny /usr 之后', () => {
     const p = renderSeatbeltProfile(fd);
-    expect(p.indexOf('(allow file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(deny file-write* (subpath "/System"))'));
     expect(p.indexOf('(allow file-write* (subpath "/usr/local"))')).toBeGreaterThan(p.indexOf('(deny file-write* (subpath "/usr"))'));
   });
 
@@ -152,21 +197,21 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     expect(renderSeatbeltProfile(c)).not.toContain('(allow file-write* (subpath "/"))');
   });
 
-  it('full-disk 态 extraWriteDirs 授权行不渲染（全盘 allow 已覆盖，spec §5.4 省略语义）', () => {
+  it('full-disk 态 extraWriteDirs 授权行不渲染（全盘可写已覆盖，spec §5.4 省略语义）', () => {
     const p = renderSeatbeltProfile({ ...fd, extraWriteDirs: ['/Users/dev/.rustup'] });
     expect(p).not.toContain('.rustup');
   });
 });
 
 describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2026-11-05）', () => {
-  // 主机实证：full-disk 语义下 file-read* deny 不拦写——新建/覆写/整目录替换
-  // 三向量全部穿透（authorized_keys 植入面）。修复：full-disk 分支对 sensitiveDirs
-  // 追加 file-write* deny（后匹配优先压过 allow /），与 Linux tmpfs 遮蔽语义对齐。
+  // 主机实证：file-read* deny 不拦写——新建/覆写/整目录替换三向量全部穿透
+  //（authorized_keys 植入面）。full-disk 下全盘写由 (allow default) 放开，所以对
+  // sensitiveDirs 另渲染 file-write* deny，与 Linux tmpfs 遮蔽语义对齐（读写双遮蔽）。
   const fd: ShellSandboxPolicy = {
     workspaceDir: '/Users/dev/ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: [],
+    protectedWritePaths: AUTOSTART_PATHS,
   };
 
   it('sensitiveDirs 逐条生成 file-write* deny（读写双遮蔽）', () => {
@@ -175,14 +220,14 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
     expect(p).toContain('(deny file-write* (subpath "/Users/dev/.gnupg"))');
   });
 
-  it('次序锁：写 deny 在全盘 allow 之后（后匹配优先才生效），在读 deny 邻近处', () => {
+  it('次序锁：写 deny 在 (allow default) 之后（后匹配优先才压得住全盘写）', () => {
     const p = renderSeatbeltProfile(fd);
     expect(p.indexOf('(deny file-write* (subpath "/Users/dev/.ssh"))'))
-      .toBeGreaterThan(p.indexOf('(allow file-write* (subpath "/"))'));
+      .toBeGreaterThan(p.indexOf('(allow default)'));
   });
 
-  it('confined 态不新增写 deny（deny default 已兜住——既有行为反证）', () => {
+  it('confined 态没有凭据目录的写 deny 行（全盘写 deny 已兜住，不逐条渲染）', () => {
     const p = renderSeatbeltProfile({ ...fd, writeScope: 'confined' as const });
-    expect(p).not.toContain('(deny file-write*');
+    expect(p).not.toContain('(deny file-write* (subpath "/Users/dev/.ssh"))');
   });
 });

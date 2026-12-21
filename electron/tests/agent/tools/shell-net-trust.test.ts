@@ -13,7 +13,8 @@
 // wrapped 分支——本文件原只注入 linux/bwrap 状态（macOS 主机上全红：plan
 // blocked，spawn 永不发生）。现按宿主平台选择注入状态：linux → bwrap
 //（--unshare-net 标记网络关），darwin → seatbelt（spawn 时即时读 profile，
-// (allow network*) 缺失标记网络关）——两平台同一套接线语义各自锁定。
+// 末尾的 (deny network*) 标记网络关——profile 默认放行，网络开时不写 network 规则）
+// ——两平台同一套接线语义各自锁定。
 //
 // 确定性策略：vi.mock net-trust-bridge（业务边界外的 IPC 桥）+ vi.mock
 // node:child_process 的 spawn（进程边界——无 bwrap/sandbox-exec 也能锁 wrapped 分支）。
@@ -86,10 +87,10 @@ function lastSpawnArgs(): string[] {
 /** darwin seatbelt：spawn 时即时读 profile 内容（close 回调会 unlink 清理，事后读不到） */
 let lastProfile: string | null = null;
 
-/** 断言本次 spawn 的网络态：linux=bwrap args 的 --unshare-net；darwin=profile 的 (allow network*) */
+/** 断言本次 spawn 的网络态：linux=bwrap args 的 --unshare-net；darwin=profile 的 (deny network*) */
 function expectNet(expected: 'on' | 'off'): void {
   if (IS_DARWIN) {
-    expect(lastProfile?.includes('(allow network*)')).toBe(expected === 'on');
+    expect(lastProfile?.includes('(deny network*)')).toBe(expected === 'off');
   } else {
     expect(lastSpawnArgs().includes('--unshare-net')).toBe(expected === 'off');
   }

@@ -64,10 +64,10 @@ describe('resolveSandboxedSpawn（任意 argv 包裹，net-off 固定）', () =>
       expect(fs.existsSync(plan.args[1]!)).toBe(true); // profile 已写盘
       expect(plan.args.slice(2)).toEqual(ARGV);
       expect(plan.cleanupFiles).toHaveLength(1);
-      // net-off 的 OS 层断言（终审 triage）：profile 必须 (deny default) 且不含 allow network*
+      // net-off 的 OS 层断言：profile 默认放行，断网靠末尾的 (deny network*)
       const profile = fs.readFileSync(plan.args[1]!, 'utf-8');
-      expect(profile).toContain('(deny default)');
-      expect(profile).not.toContain('(allow network*');
+      expect(profile).toContain('(allow default)');
+      expect(profile.trimEnd().endsWith('(deny network*)')).toBe(true);
       try { fs.unlinkSync(plan.args[1]!); } catch { /* 清理容错 */ }
     }
   });
@@ -113,8 +113,11 @@ describe('resolveSandboxedSpawn 写域接线（2026-11-05 spec §5.5：主进程
     const plan = resolveSandboxedSpawn('/ws', ARGV);
     if (plan.kind !== 'wrapped') throw new Error('应 wrapped');
     expect(plan.tag).toBe('seatbelt/net-off/fdw');
+    // full-disk 写剖面：没有 confined 的全盘写 deny 行，全盘写由 (allow default) 放开、
+    // 靠系统目录 deny 逐条收窄（2026-12-19 设计 §5.2）
     const profile = fs.readFileSync(plan.args[1]!, 'utf-8');
-    expect(profile).toContain('(allow file-write* (subpath "/"))');
+    expect(profile).toContain('(deny file-write* (subpath "/System"))');
+    expect(profile).not.toContain('(deny file-write* (subpath "/"))');
     try { fs.unlinkSync(plan.args[1]!); } catch { /* 清理容错 */ }
   });
 });
