@@ -594,20 +594,21 @@ git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子�
 ### Task 4b: 文件写工具的硬门控对自启动位置不弹卡
 
 **Files:**
-- Modify: `electron/src/main/sandbox/policy.ts`（新增导出 `isProtectedWritePath`——文件写侧的自启动位置判定；叶子模块，`files/` 可以依赖它，反过来不行）
+- Modify: `electron/src/main/sandbox/policy.ts`（新增导出 `isProtectedWritePath`——文件写侧的自启动位置判定；叶子模块，`files/` 可以依赖它，反过来不行。修复环第 1 轮：补反向规则与大小写折叠）
 - Modify: `electron/src/main/files/workspace-fs.ts`（`assertInWorkspace` 加可选的写模式 `{ write?: boolean }`；新增导出 `AutostartWriteError` 与文案前缀常量 `AUTOSTART_WRITE_DENIED_PREFIX`；`writeFile` / `createFile` / `createDir` / `deletePath` / `rename`〔源与目标都传〕传 `{ write: true }`——界面 IPC 等其它调用方的纵深防御）
 - Modify: `electron/src/main/agent/tools/file-tools.ts`（`write_file` / `edit_file` / `mv`〔源与目标〕的写意图预检传 `{ write: true }`；`rm` 在 op 开头加一道显式的写意图预检——它的第一道检查原先藏在共享的 `toJournalRelPath` 里）
 - Modify: `electron/src/main/agent/tools/apply-patch-tools.ts`（`apply_patch` 路径校验循环里的预检传 `{ write: true }`）
+- Modify: `electron/src/main/agent/tools/office-tools.ts`（修复环第 1 轮：`office_copy` 目标端的预检传 `{ write: true }`，排在读源与记账之前，命中直接回固定提示；源端保持读模式）
 - Modify: `electron/src/main/agent/tools/write-grant-tool.ts`（`runWithWriteGrant`：按类型或文案前缘认 `AutostartWriteError` → 固定提示；越界分支不再判自启动位置）
 - Modify: `electron/src/main/agent/tools/sandbox-write-hint.ts`（订正 `splitProtectedWrite` 的 doc——它把 bash 错误行的 `/bin/bash` 噪声写成「顺序不可换」的成因，其实对顺序不敏感，真正让顺序要紧的只有目录形态；`isProtectedWritePath` 首轮曾落在这里，第 2 轮挪到 `policy.ts`）
-- Test: `electron/tests/sandbox/policy.test.ts`、`electron/tests/files/workspace-fs.test.ts`、`electron/tests/agent/tools/write-grant-tool.test.ts`、`electron/tests/agent/tools/write-grant-file-tools.test.ts`、`electron/tests/agent/tools/sandbox-write-hint.test.ts`
+- Test: `electron/tests/sandbox/policy.test.ts`、`electron/tests/files/workspace-fs.test.ts`、`electron/tests/agent/tools/write-grant-tool.test.ts`、`electron/tests/agent/tools/write-grant-file-tools.test.ts`、`electron/tests/agent/tools/sandbox-write-hint.test.ts`、`electron/tests/agent/tools/office/office-tools.test.ts`
 
 **Interfaces:**
 - Consumes: Task 1 的 `autostartProtectedPaths(home)`；Task 4 的 `PROTECTED_WRITE_HINT`
-- Produces: `export function isProtectedWritePath(rawPath: string, home: string): boolean`（`sandbox/policy.ts`）——先按「realpath 优先、resolve 兜底」归一，再按 `p === x || p.startsWith(x + '/')` 对照 `autostartProtectedPaths(home)`；home 取 `os.homedir()` 的原样拼写与它的 realpath 两种（`$HOME` 可以是符号链接形态，而 WorkspaceFS 传进来的 canonical 是 realpath 形态）。命中规则与 `splitProtectedPaths` 相同，两份由 `tests/sandbox/policy.test.ts` 的同步锁钉成同一个答案（`policy.ts` 是叶子，import 不了 `sandbox-write-hint.ts`——会成环）。`splitProtectedPaths` 的纯字符串逻辑不动。唯一的调用方是 `WorkspaceFS` 的写模式。
+- Produces: `export function isProtectedWritePath(rawPath: string, home: string): boolean`（`sandbox/policy.ts`）——先按「realpath 优先、resolve 兜底」归一，再对照 `autostartProtectedPaths(home)`。**两条规则**：正向——等于清单条目，或在条目之下（`p === x || p.startsWith(x + '/')`）；反向（修复环第 1 轮，发现 1）——是清单条目的真祖先（`x.startsWith(p + '/')`，按段算）：`rm` / `mv` 一个「包含条目」的父目录（`~/.config/fish`、`~/.config`、`~/Library`、`~`）同样改动自启动状态；与条目无关的路径（`~/.config/<别的 app>`）不受影响；副作用可接受——`write_file <已存在的这类目录>` 由 EISDIR 变成固定提示、`mkdir <已存在的 ~/.config>` 由空操作变成拒绝。**大小写折叠**（发现 2）——darwin / win32 上两侧按小写折叠后再比（卷大小写不敏感，而归一用的 `fs.realpathSync` 保留输入拼写；清单条目里 `Library` / `LaunchAgents` 有大写，不能只折一侧），linux 精确比较。home 取 `os.homedir()` 的原样拼写与它的 realpath 两种（`$HOME` 可以是符号链接形态，而 WorkspaceFS 传进来的 canonical 是 realpath 形态）。正向规则与 `splitProtectedPaths` 相同，两份由 `tests/sandbox/policy.test.ts` 的同步锁钉成同一个答案（`policy.ts` 是叶子，import 不了 `sandbox-write-hint.ts`——会成环）；反向规则与折叠是文件写侧独有，bash 侧刻意不跟（它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下的具体路径）。`splitProtectedPaths` 的纯字符串逻辑不动。唯一的调用方是 `WorkspaceFS` 的写模式。
 - Produces: `export class AutostartWriteError extends Error`（`files/workspace-fs.ts`；`name = 'AutostartWriteError'`，文案 `AUTOSTART_WRITE_DENIED_PREFIX + <原始路径>`）与 `export const AUTOSTART_WRITE_DENIED_PREFIX = '自启动位置禁止写入: '`——**前缀是契约**（第 3 轮裁定 2）：`runWithWriteGrant` 按它辨认被包了一层的错误；逐字锁在 `tests/files/workspace-fs.test.ts`。
 - Produces: `WorkspaceFS.assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string`——写模式下，算出 `canonical` 之后、逐根判定之前，`isProtectedWritePath(canonical, os.homedir())` 为真就抛 `AutostartWriteError`，与是否已被某个根覆盖无关。读路径（`readFile` / `readFiles` / `statSize` / `listDir` / `exists`）与既有调用方不传 `opts`，行为不变。传 `{ write: true }` 的有两类：五个写方法（纵深防御），与工具的五处写意图预检（第 3 轮裁定 1：`write_file` / `edit_file` / `mv` 的源与目标 / `rm` / `apply_patch` 的路径校验——未被授权时在第一道检查就抛类型化错误）。
-- 行为：自启动位置**只有一条路**——工具的写意图预检、或写方法本身抛 `AutostartWriteError`，`runWithWriteGrant` 在 catch 里、`extractOutOfWsPath` 之前遇到它直接返回 `PROTECTED_WRITE_HINT`（不上报、不等待、不重执行）。辨认同时认两种：`instanceof AutostartWriteError`，或错误文案含 `AUTOSTART_WRITE_DENIED_PREFIX`（`apply_patch` 的执行体会把 op 阶段的错误包成普通 `Error`）。越界分支（提取出 `rawPath` 之后）只管普通越界，不再判自启动位置（第 2 轮保留的提前返回已在第 3 轮删除）。
+- 行为：自启动位置**只有一条路**——工具的写意图预检、或写方法本身抛 `AutostartWriteError`，`runWithWriteGrant` 在 catch 里、`extractOutOfWsPath` 之前遇到它直接返回 `PROTECTED_WRITE_HINT`（不上报、不等待、不重执行）。辨认同时认两种：`instanceof AutostartWriteError`，或错误文案含 `AUTOSTART_WRITE_DENIED_PREFIX`（`apply_patch` 的执行体会把 op 阶段的错误包成普通 `Error`）。越界分支（提取出 `rawPath` 之后）只管普通越界，不再判自启动位置（第 2 轮保留的提前返回已在第 3 轮删除）。`office_copy` 不经 `runWithWriteGrant`（它从来不为普通越界弹卡，包进去等于给普通越界凭空加上弹卡行为）：目标端的写意图预检排在读源与记账之前，自己接 `AutostartWriteError`、命中直接返回 `PROTECTED_WRITE_HINT`——不写账本条目、不弹卡。
 
 背景（执行期补立，2026-12-21）：文件写工具（`write_file` / `edit_file` / `apply_patch`）不套 OS 沙箱，走 `WorkspaceFS` 加授权卡；此前指向自启动位置会弹卡、用户放行后写得成，与「自启动位置没有授权卡出口」不一致。设计 §5.3 的行为要求是概括的，计划原先只在 bash 的四处落了这一条。首轮只在越界分支里判；控制者评审前裁定把检查挪到写入之前（`WorkspaceFS` 写模式），盖住首轮漏掉的「已授权的 extra 根」「相对路径」两种形态。
 
@@ -628,9 +629,13 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
     expect(isProtectedWritePath('/h/Library/Caches/../LaunchAgents/x.plist', '/h')).toBe(true);
   });
 
+  it('反向规则：条目的真祖先也命中（/h、/h/Library、/h/.config、/h/.config/fish）；与条目无关的不命中', …);   // 修复环第 1 轮
+
+  it('大小写折叠：/h/Library/LAUNCHagents/x.plist 在 darwin / win32 上命中，linux 上不命中', …);            // 修复环第 1 轮
+
   it('HOME 是符号链接形态时两种拼写都认：原样拼写（$HOME 前缀的路径）与 realpath（WorkspaceFS 的 canonical）', …);
 
-  it('与 splitProtectedPaths 的命中规则同步（同一批输入同一个答案）', …);
+  it('与 splitProtectedPaths 的命中规则同步（非祖先形态的输入同一个答案）', …);
 });
 ```
 
@@ -647,6 +652,8 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
 | 符号链接别名 | 同上 | 文件别名、目录别名指进自启动位置的都拒绝 |
 | 读不受影响 | 预置 `.zshrc`，extra 根 = HOME | 读模式的 `assertInWorkspace` 不抛；`readFile` 读得到 |
 | 兄弟路径 | extra 根 = HOME | `<HOME>/.zshrc.bak`、`<HOME>/Library/Caches/x` 写得成 |
+| 反向规则（修复环第 1 轮） | extra 根 = HOME；评审探针的三步 | `rename(<staged>, <HOME>/.config/fish)`（目标尚不存在）、`deletePath(<HOME>/.config/fish)`、`rename(<HOME>/.config/fish, <…>/fish-bak)` 都拒绝；`conf.d/01.fish` 原样、`fish-bak` 不存在 |
+| 大小写折叠（修复环第 1 轮） | extra 根 = `<HOME>/.config` | `writeFile(<HOME>/.config/Fish/conf.d/evil.fish)` 在 darwin / win32 上拒绝（linux 上它是另一个目录、写得成）；真实的 `<HOME>/.config/fish/conf.d/` 里没有 `evil.fish` |
 
 `write-grant-tool.test.ts`（前三条纯映射、不碰文件系统；最后一条 HOME 指临时目录；替身只有 `wait` 与 `process.send`）：
 
@@ -657,36 +664,49 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
 | 被包了一层的错误（第 3 轮裁定 2） | `op` 抛 `new Error('apply_patch 失败，已回滚（已应用 0/1 ops）: 自启动位置禁止写入: /h/Library/LaunchAgents/x.plist')` | 同上 |
 | 普通越界路径行为不变 | `op` 抛 `<HOME>/Library/Caches/x` 的越界；替身 `wait` 返回 denied | 返回值等于 `formatWriteDeniedResult([<HOME>/Library])`；`wait` 被调用一次；上报的 `dirs` 是 `[<HOME>/Library]` |
 
-`write-grant-file-tools.test.ts` 新增端到端一组（真实 `WorkspaceFS` + 真实 `FileTools` / `ApplyPatchTools`，HOME 指临时目录）——五处写意图预检各有一条接线锁（预检若是读模式，未被授权时抛的是普通越界、照常弹卡，用例就红）：未被授权的 `write_file`（绝对路径、相对路径 `../.zshrc`）/ `edit_file` / `mv`（目标是自启动位置；源是自启动位置）/ `rm` / `apply_patch`，以及没有预检的 `mkdir`，都直接回固定提示、不弹卡、不等待、文件系统不变；已被授权（extra 根 = HOME）的 `write_file` / `rm` / `mv` 的目标端 / `mkdir` / `apply_patch` 回固定提示、文件系统不变；对照——已被授权的 `<HOME>/Library/Caches/x.txt` 写得成。
+`write-grant-file-tools.test.ts` 新增端到端一组（真实 `WorkspaceFS` + 真实 `FileTools` / `ApplyPatchTools`，HOME 指临时目录）——五处写意图预检各有一条接线锁（预检若是读模式，未被授权时抛的是普通越界、照常弹卡，用例就红）：未被授权的 `write_file`（绝对路径、相对路径 `../.zshrc`）/ `edit_file` / `mv`（目标是自启动位置；源是自启动位置）/ `rm` / `apply_patch`，以及没有预检的 `mkdir`，都直接回固定提示、不弹卡、不等待、文件系统不变；已被授权（extra 根 = HOME）的 `write_file` / `rm` / `mv` 的目标端 / `mkdir` / `apply_patch` 回固定提示、文件系统不变；`rm` 指向 `<HOME>/.config/fish`（包含条目 `conf.d` 的父目录，目录形态）——未被授权、以及 extra 根 = `<HOME>/.config`（评审探针的前提）两种形态都回固定提示、目录原样（修复环第 1 轮）；对照——已被授权的 `<HOME>/Library/Caches/x.txt` 写得成。
+
+`office-tools.test.ts` 新增一组 `office_copy × 自启动位置`（HOME 指临时目录；账本走夹具里的真实 store）：未被授权与已被授权（extra 根 = HOME）两种形态下，目标是 `<HOME>/.config/fish/conf.d/evil.fish` → 返回 `PROTECTED_WRITE_HINT`、目标不存在、账本零条目、`wait` 替身未被调用、没有 `write-blocked-report` 上报（修复环第 1 轮）。
 
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd electron && node scripts/test.mjs tests/files/ tests/agent/tools/ tests/sandbox/policy.test.ts tests/sandbox/write-blocked-emit.test.ts`
-Expected: FAIL——第 3 轮的 RED 分两段（数字见下面第 3 轮记录）：裁定 2 的部分 3 failed / 1149 passed（文案契约常量未导出、被包一层的单测、已被授权的 `apply_patch`）；删掉越界分支的提前返回而五处预检还是读模式时，七条未授权形态的接线锁红（回到弹卡）。第 2 轮的 RED（16 failed / 383 passed）是第 2 轮实现前的形状，留在其记录里。
+Expected: FAIL——第 3 轮的 RED 分两段（数字见下面第 3 轮记录）：裁定 2 的部分 3 failed / 1149 passed（文案契约常量未导出、被包一层的单测、已被授权的 `apply_patch`）；删掉越界分支的提前返回而五处预检还是读模式时，七条未授权形态的接线锁红（回到弹卡）。修复环第 1 轮的 RED 是 8 failed / 1152 passed（反向规则四条、折叠两条、`office_copy` 两条，见下面修复环的记录）。第 2 轮的 RED（16 failed / 383 passed）是第 2 轮实现前的形状，留在其记录里。
 
 - [ ] **Step 3: 实现**
 
-`policy.ts` 新增 `isProtectedWritePath`（复用文件里现成的私有 `realpath` 助手）。`workspace-fs.ts` 导出 `AutostartWriteError` 与文案前缀常量 `AUTOSTART_WRITE_DENIED_PREFIX`，`assertInWorkspace` 加写模式，五个写方法传 `{ write: true }`。`file-tools.ts` 的 `write_file` / `edit_file` / `mv`（源与目标）预检、`rm` op 开头新增的显式预检，与 `apply-patch-tools.ts` 路径校验循环的预检，都传 `{ write: true }`（第 3 轮裁定 1）。`write-grant-tool.ts` 的 `runWithWriteGrant` 在 catch 里按类型**或**文案前缘认自启动拒写（裁定 2）并回固定提示；越界分支的提前返回删除（第 3 轮）。`sandbox-write-hint.ts` 去掉首轮的 `isProtectedWritePath`、订正 `splitProtectedWrite` 的 doc。源码读取型锁「判定只住在一处」只限制 `splitProtectedPaths(` 与 `autostartProtectedPaths(` 的调用位置——`isProtectedWritePath` 住在 `policy.ts`（在 ALLOWED 里），`workspace-fs.ts` 只调 `isProtectedWritePath(`，不触犯；锁的 ALLOWED 与扫描逻辑未改，只在该锁的注释里补一句文件写侧的判定住哪里。
+`policy.ts` 新增 `isProtectedWritePath`（复用文件里现成的私有 `realpath` 助手）——两条规则（正向：等于条目或在条目之下；反向：是条目的真祖先）加平台条件的大小写折叠（darwin / win32 折，linux 精确）。`workspace-fs.ts` 导出 `AutostartWriteError` 与文案前缀常量 `AUTOSTART_WRITE_DENIED_PREFIX`，`assertInWorkspace` 加写模式，五个写方法传 `{ write: true }`。`file-tools.ts` 的 `write_file` / `edit_file` / `mv`（源与目标）预检、`rm` op 开头新增的显式预检，与 `apply-patch-tools.ts` 路径校验循环的预检，都传 `{ write: true }`（第 3 轮裁定 1）。`office-tools.ts` 的 `office_copy` 目标端预检传 `{ write: true }`、排在读源与记账之前，自己接 `AutostartWriteError` 回固定提示（修复环第 1 轮，发现 3；源端保持读模式）。`write-grant-tool.ts` 的 `runWithWriteGrant` 在 catch 里按类型**或**文案前缘认自启动拒写（裁定 2）并回固定提示；越界分支的提前返回删除（第 3 轮）。`sandbox-write-hint.ts` 去掉首轮的 `isProtectedWritePath`、订正 `splitProtectedWrite` 的 doc。源码读取型锁「判定只住在一处」只限制 `splitProtectedPaths(` 与 `autostartProtectedPaths(` 的调用位置——`isProtectedWritePath` 住在 `policy.ts`（在 ALLOWED 里），`workspace-fs.ts` 只调 `isProtectedWritePath(`，不触犯；锁的 ALLOWED 与扫描逻辑未改，只在该锁的注释里补一句文件写侧的判定住哪里。
 
 - [ ] **Step 4: 变异自证后跑测试确认通过**
 
-第 3 轮的十一个形态，各自恰好击中目标断言（数字见下面第 3 轮记录）：五处预检一起去掉写模式；逐处去掉（`write_file` / `edit_file` / `mv` 的目标端 / `mv` 的源端 / `rm` / `apply_patch`）；映射只认类型；映射只认文案前缀；文案前缀常量少一个空格；去掉 `assertInWorkspace` 里的写模式检查。第 2 轮的七个形态留在第 2 轮记录里。改回来后：
+修复环第 1 轮的五个形态，各自恰好击中目标断言（数字见下面修复环的记录）：去掉反向规则；去掉大小写折叠；`office_copy` 的预检改回读模式；反向规则丢分隔符边界；只折叠路径一侧。第 3 轮的十一个形态与第 2 轮的七个形态留在各自的记录里。改回来后：
 
 Run: `cd electron && node scripts/test.mjs tests/files/ tests/agent/tools/ tests/sandbox/policy.test.ts tests/sandbox/write-blocked-emit.test.ts`
-Expected: PASS，85 文件 / 1152 用例
+Expected: PASS，85 文件 / 1160 用例
 
 Run: `cd electron && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
 Expected: 退 0
 
 - [ ] **Step 5: 手工 eslint 并提交**
 
-Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/files/workspace-fs.test.ts tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/sandbox/policy.test.ts tests/agent/tools/sandbox-write-hint.test.ts src/main/sandbox/policy.ts src/main/files/workspace-fs.ts src/main/agent/tools/write-grant-tool.ts src/main/agent/tools/sandbox-write-hint.ts src/main/agent/tools/file-tools.ts src/main/agent/tools/apply-patch-tools.ts`
+Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/files/workspace-fs.test.ts tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/sandbox/policy.test.ts tests/agent/tools/sandbox-write-hint.test.ts tests/agent/tools/office/office-tools.test.ts src/main/sandbox/policy.ts src/main/files/workspace-fs.ts src/main/agent/tools/write-grant-tool.ts src/main/agent/tools/sandbox-write-hint.ts src/main/agent/tools/file-tools.ts src/main/agent/tools/apply-patch-tools.ts src/main/agent/tools/office-tools.ts`
 Expected: 0 errors
 
 ```bash
-git add electron/src/main/sandbox/policy.ts electron/src/main/files/workspace-fs.ts electron/src/main/agent/tools/file-tools.ts electron/src/main/agent/tools/apply-patch-tools.ts electron/src/main/agent/tools/write-grant-tool.ts electron/src/main/agent/tools/sandbox-write-hint.ts electron/tests/sandbox/policy.test.ts electron/tests/files/workspace-fs.test.ts electron/tests/agent/tools/write-grant-tool.test.ts electron/tests/agent/tools/write-grant-file-tools.test.ts electron/tests/agent/tools/sandbox-write-hint.test.ts
-git commit -m "refactor(sandbox): 文件写工具的写意图预检改成写模式——自启动位置判定只剩一条路，映射同时认类型与文案前缀"
+git add electron/src/main/sandbox/policy.ts electron/src/main/files/workspace-fs.ts electron/src/main/agent/tools/file-tools.ts electron/src/main/agent/tools/apply-patch-tools.ts electron/src/main/agent/tools/office-tools.ts electron/src/main/agent/tools/write-grant-tool.ts electron/src/main/agent/tools/sandbox-write-hint.ts electron/tests/sandbox/policy.test.ts electron/tests/files/workspace-fs.test.ts electron/tests/agent/tools/write-grant-tool.test.ts electron/tests/agent/tools/write-grant-file-tools.test.ts electron/tests/agent/tools/sandbox-write-hint.test.ts electron/tests/agent/tools/office/office-tools.test.ts
+git commit -m "fix(sandbox): 自启动位置判定补反向规则与大小写折叠——rm / mv 包含条目的父目录、大小写变体拼写同样拦住；office_copy 目标端预检改写模式"
 ```
+
+修复环第 1 轮（2026-12-21）——任务评审用探针坐实两种绕过形态，另有三处小项，控制者裁定一并处理。上面的 Files / Interfaces / Step 1 / Step 3–5 已按实际做法改写。
+
+- **发现 1（祖先目录形态绕过）→ 反向规则**：`isProtectedWritePath` 只判「等于条目或在条目之下」，`~/.config/fish`、`~/.config`、`~/Library`、`~` 都是条目的祖先、判成 false——评审在 `electron/dist` 上用临时 HOME 探过：`deletePath(~/.config/fish)` 与 `rename(~/.config/fish, <ws>/fish-bak)` 都不报错，随后在工作空间里写 `fish-bak/conf.d/evil.fish`、再 `rename(<ws>/fish-bak, ~/.config/fish)` 也不报错，`~/.config/fish/conf.d/evil.fish` 落位，全程无卡、无提示。前提很低：`normalizeGrantDirs` 把 `~/.config/<任何 app>/x` 归并成 `~/.config` 第一级，放行过一次 `~/.config` 就是常驻 extra 根。修法：归一后的 `p` 是某条目的真祖先（`x.startsWith(p + '/')`，按段算）也判命中。bash 侧的 `splitProtectedPaths` 不跟——它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下的具体路径；同步锁那张表里的祖先形态输入（`/h`、`/h/Library`）相应拿掉、改由「反向规则」那条锁。副作用按裁定接受：`write_file <已存在的这类目录>` 由 EISDIR 变成固定提示，`mkdir <已存在的 ~/.config>` 由空操作变成拒绝。
+- **发现 2（大小写变体拼写）→ 大小写折叠**：`isProtectedWritePath` 是大小写敏感的字符串比较，而归一用的 `fs.realpathSync`（JS 实现）在大小写不敏感卷上保留输入拼写（`.zshrc` 存在时 `realpathSync(~/.ZSHRC)` 返回 `…/.ZSHRC`）——评审探针：extra 根 = `~/.config`，`writeFile(~/.config/Fish/conf.d/evil.fish)` 判成 false、写得成，真实的 `~/.config/fish/conf.d/` 里出现 `evil.fish`。修法：darwin / win32 上两侧按小写折叠后再比（清单条目里 `Library` / `LaunchAgents` 有大写，不能只折一侧），linux 精确比较。对不存在的目标 `realpathSync.native` 取不到盘上拼写，所以折叠是必要的。
+- **发现 3（`office_copy`）**：它不在 `runWithWriteGrant` 之内、目标端预检仍是读模式——目标是自启动位置时 `writeFile` 的写模式拦住，但 `recordChangeSafe` 先于 `writeFile` 执行，账本留一条没发生的 create / modify，模型收到的是裸文案。修法：目标端预检改成写模式（源端是读，保持读模式），排在读源与记账之前，命中直接返回 `PROTECTED_WRITE_HINT`——不写账本条目、不弹卡。**做法选「自己 catch」而不是包进 `runWithWriteGrant`**：`office_copy` 从来不为普通越界弹卡，包进去等于给普通越界凭空加上弹卡行为，超出「不弹卡」的裁定；普通越界照旧原样上抛。
+- **发现 4、5（随手订正）**：`policy.test.ts` 的头注仍写「两个调用点……`runWithWriteGrant` 的越界分支」，改成只有 `WorkspaceFS` 一处；`write-grant-file-tools.test.ts` 里 `apply_patch` 那条的标题与注释说「被包了一层的错误」，而第 3 轮 M2 证明它走的是类型化那条路，改成只陈述可观察事实。
+- **RED / GREEN**：实现前 8 failed / 1152 passed——`policy` 的反向规则与折叠各一条、`workspace-fs` 的反向规则与折叠各一条、e2e `rm` 目录形态两条（未授权、extra 根 = `<HOME>/.config`）、`office_copy` 两条（未授权、已被授权）；实现后裁定点名的集合 85 文件 / 1160 用例全过。
+- **变异自证（五个形态，各自恰好击中目标断言；每次从快照还原并 `cmp` 逐字节核对；六个相关测试文件共 127 条）**：M1 去掉反向规则 → 4 条红（`policy` 的反向规则、`workspace-fs` 的反向规则、e2e `rm` 目录形态两条），折叠用例保持绿；M2 去掉大小写折叠 → 在 macOS 上 2 条红（`policy` 的折叠、`workspace-fs` 的折叠）；M3 `office_copy` 的预检改回读模式 → 2 条红；M4 反向规则丢分隔符边界 → `policy` 的反向规则那条红（靠三个按段算的负例 `/h/.config/f`、`/h/L`、`/h/.z`——原有的负例抓不住这个变异）；M5 只折叠路径一侧 → 28 条全红（连 `LaunchAgents` 的基本命中都对不上）。M1 第一次跑时多红了一条折叠用例——同组用例共用临时 HOME，反向规则那条在变异下把 `fish` 真的放了进去、留下 `evil.fish`；两条用例各加一句「开头先清掉 `~/.config/fish`」后重跑，归因干净。
+- **回归范围**：裁定点名的集合 85 文件 / 1160 用例全过；先重建 `electron/dist` 再跑 electron 全量——808 个文件（804 过 / 3 跳过 / 1 红）、9613 用例（9593 过 / 19 跳过 / 1 红），唯一的红仍是 `win-process-view.test.ts:482` 那条既有的对检出路径长度脆弱的断言。typecheck / lint 退 0；七个改动文件手工 eslint 0 errors / 0 warnings。全量前后核对真实家目录：`~/.zshrc`（mtime / 大小 / sha256）、`~/.config/fish` 的目录树与文件哈希、`~/Library/LaunchAgents` 的 `ls -la` 逐行一致。
+- **提交**：代码一条 `fix(sandbox): 自启动位置判定补反向规则与大小写折叠——rm / mv 包含条目的父目录、大小写变体拼写同样拦住；office_copy 目标端预检改写模式`（`32a46eb7`，七个文件）；计划文档另起一条 `docs:`。
 
 裁定修订（第 3 轮，2026-12-21）——控制者读第 2 轮报告后裁定：五处写意图预检改成写模式、越界分支的提前返回删掉、只留一条路（裁定 1）；映射同时认类型与文案前缀（裁定 2）。上面的 Files / Interfaces / Step 1–5 已按实际做法改写；第 2 轮记录里的「出入 ①②」与「`apply_patch` 已被授权时的文案」「已被授权时的账本孤儿条目」两条连带后果已由本轮处理，留作历史。
 
