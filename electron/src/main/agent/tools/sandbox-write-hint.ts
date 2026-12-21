@@ -42,9 +42,16 @@ const PATH_TOKEN = /(?<![\w~])(\/[^\s'"`:,;|<>()[\]]+)/g;
  * 2026-10-14 后台链授权卡死根因配套：workspace 相对路径写目标（mkdir out/、
  * cmd > file.txt）产生 `mkdir: out: Operation not permitted` 形态——旧 PATH_TOKEN
  * 只认绝对路径 → 提取空 → 授权卡「未能定位」+ 拒绝记忆键塌缩成通配键。
+ * errno 词后面紧跟冒号的不是这种形态（2026-12-22 整分支评审修复波 A11）：Node 的报错行
+ * `Error: EPERM: operation not permitted, open '<路径>'` 是 `<词>: <错误码>: <说明>`——不加排除的话
+ * `Error` 被当成冒号前的路径、按 cwd 归一成 <cwd>/Error（自启动位置写失败时 protectedOnly 判不成，
+ * 给工作空间目录弹卡而不是附固定提示；普通路径写失败时授权目录里多出工作空间）。真正的工具错误行
+ * errno 文案在行尾（`mkdir: out: Operation not permitted`），不受影响；被排除的行路径交给后面的
+ * 绝对路径 token 提取（引号里的那一个）。cargo / rustup 的 `error: Permission denied (os error 13)`
+ * 是另一种形态（errno 后跟括注、没有第二处冒号可辨），不在这条排除的范围内。
  */
 const UTILITY_ERROR_PATH =
-  /(?:^|\s)([^\s:]+):\s*(?:Operation not permitted|Permission denied|Read-only file system|EPERM)/;
+  /(?:^|\s)([^\s:]+):\s*(?:Operation not permitted|Permission denied|Read-only file system|EPERM)(?!:)/;
 
 /** 只从「错误相关行」提路径：签名/失败动词所在行 */
 const ERROR_LINE = /(error|caused by|failed|cannot|denied|not permitted|permission|read-only)/i;

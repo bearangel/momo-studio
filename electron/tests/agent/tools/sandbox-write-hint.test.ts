@@ -215,6 +215,23 @@ describe('extractBlockedPaths 相对路径 + cwd 语境（F6）', () => {
     // sed 报的是临时文件全路径（提取层给确切目标；目录上溯由 normalizeGrantDirs 负责）
     expect(out).toEqual(['/ws/proj/out/sedXYZ']);
   });
+
+  // 整分支评审修复波 A11（2026-12-22，控制者裁定）：Node 的报错行是
+  // `Error: EPERM: operation not permitted, open '<路径>'`——`<错误码>:` 的形态。工具错误格式（`<路径>: <errno>`）
+  // 的捕获把 `Error` 当成了冒号前的路径，带 cwd 时按工作空间归一成 <cwd>/Error：自启动位置写失败时
+  // protectedOnly 判不成（给工作空间目录弹卡而不是附固定提示），普通路径写失败时多出一个授权目录。
+  // errno 词后面紧跟冒号的是错误码、不是行尾文案——不当成工具错误格式，路径交给后面的绝对路径 token
+  // 提取（引号里的那一个）。上面 mkdir / sed 两条是真工具错误形态，提取结果不变。
+  it('Node 形态（Error: EPERM: operation not permitted, open \'<路径>\'）只提出引号里的路径——不把 Error 当成相对路径', () => {
+    const err = "Error: EPERM: operation not permitted, open '/Users/u/.zshrc'\n    at Object.openSync (node:fs:597:3)";
+    expect(extractBlockedPaths('', err, '', '/ws')).toEqual(['/Users/u/.zshrc']);
+    // mkdir / rename 形态同理（rename 的两端都提）
+    expect(extractBlockedPaths('', "Error: EPERM: operation not permitted, mkdir '/Users/u/.config/fish'", '', '/ws'))
+      .toEqual(['/Users/u/.config/fish']);
+    expect(
+      extractBlockedPaths('', "Error: EPERM: operation not permitted, rename '/Users/u/.config/fish' -> '/Users/u/fish.orig'", '', '/ws'),
+    ).toEqual(['/Users/u/.config/fish', '/Users/u/fish.orig']);
+  });
 });
 
 // === 2026-10-15 会话验收 P1-3 回归锁：授权覆盖子路径语义（与 OS 沙箱 subpath 对齐）===
@@ -316,6 +333,27 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
     // splitProtectedPaths 的 others 保留原拼写（归一化只用于比较）
     expect(splitProtectedPaths([`${nfdHome}/.cargo/registry/a`], [`${nfcHome}/.zshrc`]))
       .toEqual({ others: [`${nfdHome}/.cargo/registry/a`], protectedHit: false });
+  });
+
+  // 整分支评审修复波 A11（2026-12-22，控制者裁定）：bash 里跑 node / python 之外的 Node 系工具时，报错行是
+  // `Error: EPERM: operation not permitted, open '<路径>'`。修前提取器把 `Error` 当成相对路径、按 cwd 归一成
+  // <cwd>/Error——自启动位置写失败时 protectedOnly 判不成（给工作空间目录弹卡而不是附固定提示），普通路径写
+  // 失败时授权目录里多出工作空间。cwd 用磁盘上真实存在的临时目录：归一时上溯到它才停——生产里的工作空间
+  // 目录就是存在的，不存在的 cwd 会让这条误提取在归一处被系统根拒绝清单吞掉、看不出来。
+  it('Node 形态的报错行：自启动位置 → 只算 protectedOnly；普通路径 → 只对那个路径弹卡（不多出 <cwd>/Error）', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-hint-node-'));
+    const nodeErr = (target: string): string => `Error: EPERM: operation not permitted, open '${target}'`;
+    try {
+      for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+        expect(decideWriteBlock(tag, 'node -e "…"', nodeErr('/h/.zshrc'), '', cwd, '/h'), tag)
+          .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+      }
+      // 普通路径：照常弹卡，授权目录只有它归一后的那一个——没有 <cwd>/Error 归出来的工作空间
+      expect(decideWriteBlock('seatbelt/net-on', 'node -e "…"', nodeErr('/h/.cargo/registry/a'), '', cwd, '/h'))
+        .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it('签名命中但提取不到路径 → 行为不变（blocked、dirs 空）', () => {

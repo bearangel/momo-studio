@@ -11,7 +11,8 @@
 // v2.5 工具链机制整体移除（2026-10-04）：net-trust payload 仅 {netOn, extraDirs}
 // 两字段，toolchainOn 已从契约下线。__setNetQueryForTest 替身形状相应精简。
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -45,6 +46,10 @@ vi.mock('../../../src/main/sandbox/path-resolve', async (importOriginal) => {
 function settings(mode: 'strict' | 'permissive', networkPolicy: 'deny' | 'allow') {
   return { mode, networkPolicy, writePolicy: 'confined' as const };
 }
+
+/** PATH 上有 node 才跑文末「bash 跑 node 写自启动位置」那条真链路锁（沙箱外的探测；不用 process.execPath——
+ *  测试进程跑在 Electron 二进制下，不带 ELECTRON_RUN_AS_NODE 直接起它会拉起 GUI） */
+const nodeOk = spawnSync('node', ['--version'], { encoding: 'utf8', timeout: 15_000 }).status === 0;
 
 let tmpRoot: string;
 let tmpDir: string;
@@ -730,4 +735,63 @@ describe('bash 参数表', () => {
     expect(props.bgId!.description).toBe('读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态');
     expect(props.waitMs!.description).toBe('配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询');
   });
+});
+
+// ═══ Node 形态的报错行走真实链路（整分支评审修复波 A11，2026-12-22）═══
+// bash 里跑 node 写自启动位置：node 的报错行是 `Error: EPERM: operation not permitted, open '<路径>'`。
+// 提取器此前把 `Error` 当成工具错误格式（`<路径>: <errno>`）里冒号前的路径、按工作空间归一成 <工作空间>/Error
+// ——自启动位置写失败时 protectedOnly 判不成，给工作空间目录弹授权卡而不是附固定提示。这里用真实 seatbelt +
+// 真实 node 锁整条链：被拒 → 结果尾部逐字附固定提示 → 不上报、不进等待循环。判定级的锁见
+// sandbox-write-hint.test.ts（Node 形态只提出引号里的路径）。
+// **HOME 指到临时目录**：profile 的清单、子进程的 os.homedir() 与判定的 home 都读它——探针指向 <临时 HOME>/.zshrc，
+// 不是真实的。建在 /private/var/tmp 而不是 os.tmpdir()：后者在 confined 可写面里（seatbelt-behavior 同款理由）。
+describe('bash 跑 node 写自启动位置——Node 形态的报错行（整分支评审修复波 A11）', () => {
+  const itDarwinNode = process.platform === 'darwin' && nodeOk ? it : it.skip;
+  let tmpHome = '';
+  let origHome: string | undefined;
+  beforeAll(() => {
+    origHome = process.env.HOME;
+    tmpHome = fs.mkdtempSync(process.platform === 'darwin' ? '/private/var/tmp/momo-shelltools-home-' : path.join(os.tmpdir(), 'momo-shelltools-home-'));
+    process.env.HOME = tmpHome; // 最后一步才改 env
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+  afterEach(() => {
+    __setBashWriteWaitForTest(null);
+    __setNetQueryForTest(null);
+  });
+
+  itDarwinNode('真实 seatbelt 下 node 的 EPERM 报错 → 结果尾部逐字附固定提示，不上报、不进等待循环', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    let waitCalls = 0;
+    __setBashWriteWaitForTest({
+      wait: async () => {
+        waitCalls += 1;
+        return { kind: 'denied' as const };
+      },
+    });
+    const result = await new ShellTools().execute('bash', {
+      command: `node -e "require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')"`,
+    }, ctx);
+    expect(result).toContain('sandbox: seatbelt/net-on');
+    expect(result).toMatch(/EPERM: operation not permitted/);
+    // 固定提示逐字追加在结果尾部；写拦截提示不出现
+    expect(result.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(result).not.toContain(WRITE_BLOCKED_HINT);
+    expect(result).not.toContain('用户已拒绝授权');
+    // 不进等待循环
+    expect(waitCalls).toBe(0);
+    expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
+  }, 15_000);
 });
