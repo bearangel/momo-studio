@@ -591,6 +591,88 @@ git commit -m "feat(sandbox): 自启动位置写失败不弹授权卡——子�
 
 ---
 
+### Task 4b: 文件写工具的硬门控对自启动位置不弹卡
+
+**Files:**
+- Modify: `electron/src/main/agent/tools/write-grant-tool.ts:35-92`（`runWithWriteGrant`）
+- Modify: `electron/src/main/agent/tools/sandbox-write-hint.ts`（新增导出 `isProtectedWritePath`；订正 `splitProtectedWrite` 的 doc——它把 bash 错误行的 `/bin/bash` 噪声写成「顺序不可换」的成因，其实对顺序不敏感，真正让顺序要紧的只有目录形态）
+- Test: `electron/tests/agent/tools/write-grant-tool.test.ts`、`electron/tests/agent/tools/sandbox-write-hint.test.ts`
+
+**Interfaces:**
+- Consumes: Task 1 的 `autostartProtectedPaths(home)`；Task 4 的 `PROTECTED_WRITE_HINT`
+- Produces: `export function isProtectedWritePath(rawPath: string, home: string): boolean`——先按「realpath 优先、resolve 兜底」归一（与 `normalizeGrantDirs` 的归一同一个函数），再用与 `splitProtectedPaths` 相同的命中规则（`p === x || p.startsWith(x + '/')`）对照 `autostartProtectedPaths(home)`。`splitProtectedPaths` 的纯字符串逻辑不动。
+- 行为：`runWithWriteGrant` 在从越界错误里提取出 `rawPath` 之后、`normalizeGrantDirs` 之前，若 `isProtectedWritePath(rawPath, os.homedir())` 为真，直接返回 `PROTECTED_WRITE_HINT`——不上报 `write-blocked-report`、不进等待、不重执行。
+
+背景（执行期补立，2026-12-21）：文件写工具（`write_file` / `edit_file` / `apply_patch`）不套 OS 沙箱，走 `WorkspaceFS` 加授权卡；此前指向自启动位置会弹卡、用户放行后写得成，与「自启动位置没有授权卡出口」不一致。设计 §5.3 的行为要求是概括的，计划原先只在 bash 的四处落了这一条。
+
+- [ ] **Step 1: 写失败的测试**
+
+`sandbox-write-hint.test.ts` 新增：
+
+```ts
+describe('isProtectedWritePath（文件写工具的门控用，Task 4b）', () => {
+  it('自启动文件与目录前缀命中；兄弟路径不命中', () => {
+    expect(isProtectedWritePath('/h/.zshrc', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/Library/LaunchAgents/x.plist', '/h')).toBe(true);
+    expect(isProtectedWritePath('/h/.zshrc.bak', '/h')).toBe(false);
+    expect(isProtectedWritePath('/h/Library/Caches', '/h')).toBe(false);
+  });
+
+  it('.. 段词法消解后再判（不存在的路径 realpath 兜底为 resolve）', () => {
+    expect(isProtectedWritePath('/h/Library/Caches/../LaunchAgents/x.plist', '/h')).toBe(true);
+  });
+});
+```
+
+`write-grant-tool.test.ts` 新增三条（夹具与替身照该文件既有用例的写法；路径用 `path.join(os.homedir(), …)`，只在字符串里用、不落盘）：
+
+| 用例名 | 安排 | 断言 |
+|---|---|---|
+| 自启动文件：不弹卡、不等待，直接返回 `PROTECTED_WRITE_HINT` | `op` 抛 `路径越界: <home>/.zshrc 不在 workspace 内`；替身 `wait` 是 `vi.fn()` | 返回值 `.toBe(PROTECTED_WRITE_HINT)`；`wait` 没被调用 |
+| LaunchAgents 目录形态同样不弹卡 | 同上，路径换成 `<home>/Library/LaunchAgents/x.plist` | 同上 |
+| 普通越界路径行为不变：仍然等待授权 | `op` 抛 `<home>/Library/Caches/x` 的越界；替身 `wait` 返回 denied | 返回值等于 `formatWriteDeniedResult([<home>/Library])`；`wait` 被调用一次 |
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/sandbox-write-hint.test.ts`
+Expected: FAIL，`isProtectedWritePath` 未导出
+
+- [ ] **Step 3: 实现**
+
+`sandbox-write-hint.ts` 新增 `isProtectedWritePath`，归一复用文件里的 `normalizeRealPath`；订正 `splitProtectedWrite` 的 doc。`write-grant-tool.ts` 的 `runWithWriteGrant` 在 `rawPath === null` 的判断之后加提前返回。Task 4 修复环追加的源码读取型锁「判定只住在一处」只限制 `splitProtectedPaths(` 与 `autostartProtectedPaths(` 的调用位置——新函数住在判定模块本体里，`write-grant-tool.ts` 只调 `isProtectedWritePath`，不应触犯；若它变红，按它报出的出路处理，不要放宽锁。
+
+- [ ] **Step 4: 变异自证后跑测试确认通过**
+
+去掉提前返回：上表前两条必须变红，其余保持绿。改回来后：
+
+Run: `cd electron && node scripts/test.mjs tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/write-grant-file-tools.test.ts tests/agent/tools/sandbox-write-hint.test.ts tests/sandbox/write-blocked-emit.test.ts`
+Expected: PASS
+
+Run: `cd electron && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
+Expected: 退 0
+
+- [ ] **Step 5: 手工 eslint 并提交**
+
+Run: `cd electron && npx pnpm@9.0.0 exec eslint tests/agent/tools/write-grant-tool.test.ts tests/agent/tools/sandbox-write-hint.test.ts`
+Expected: 0 errors
+
+```bash
+git add electron/src/main/agent/tools/write-grant-tool.ts electron/src/main/agent/tools/sandbox-write-hint.ts electron/tests/agent/tools/write-grant-tool.test.ts electron/tests/agent/tools/sandbox-write-hint.test.ts
+git commit -m "feat(sandbox): 文件写工具指向自启动位置时不弹授权卡——直接返回固定提示"
+```
+
+实施期修订（2026-12-21）：
+
+- **命中规则的落法**：`isProtectedWritePath` 不另写一份 `p === x || p.startsWith(x + '/')`——归一后的单条路径装进数组交给 `splitProtectedPaths`、取 `protectedHit`，规则只存在于那一个函数里。两个原语的调用都落在判定模块本体，源码读取型锁「判定只住在一处」照绿（ALLOWED 未改、未放宽），只在该锁的注释里补一句「文件写工具的门控经同模块的 isProtectedWritePath」。
+- **行为用例比用例表多断两件事**：前两条除返回值与 `wait` 未调用外，还断 `capturedSends` 长度为 0（不上报 `write-blocked-report`）与 `op` 恰好执行一次（不重执行）——对应 Interfaces 行为里的三件事；第三条另断上报过的 `write-blocked-report` 的 `dirs` 是 `[<home>/Library]`。
+- **RED 的形状**：实现前两条单测红在 `isProtectedWritePath is not a function`；两条自启动行为用例红在 `wait.kind`（`Cannot read properties of undefined`）——旧代码对自启动路径已经发出 `write-blocked-report` 并进了等待，坐实旧用例对这条路径零覆盖；「普通越界」那条在旧代码上本来就绿。
+- **变异自证（四种形态，各自恰好击中目标断言）**：① 去掉提前返回（Step 4 指定）→ 恰好前两条自启动用例变红、其余 46 条绿；② `isProtectedWritePath` 不归一直接判 → 恰好「`..` 段词法消解」那一条变红；③ 提前返回挪到上报之后 → 恰好前两条变红，且红在「不上报」断言上（`expected [ { …(5) } ] to have a length of +0 but got 1`）——返回值与 `wait` 断言都过，多出来的上报断言是「位置在上报之前」的唯一防线；④ 判定恒真 → 「兄弟路径不命中」单测、新加的「普通越界」用例与既有四条普通越界行为用例共 6 条变红。每次变异后从快照还原并 `cmp` 逐字节核对。
+- **回归范围**：Step 4 清单 4 个文件 / 84 用例全过；另跑 `tests/agent/tools`、`tests/sandbox`、`tests/files` 三个目录——110 个文件（107 过 / 2 跳过 / 1 红）、1592 用例（1574 过 / 17 跳过 / 1 红）。唯一的红是 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`：把本任务的两个生产文件退回基线单跑同样红（1 failed / 40 passed），是 AGENTS.md 记在案的对检出路径长度脆弱的断言（received 结尾 `…Electron: bad op`），与本任务无关。typecheck / lint 退 0；两个测试文件手工 eslint 0 errors / 0 warnings。
+- **已知的环境依赖与局限（未改需求，留给评审裁定）**：① 带真实家目录的两条行为用例依赖 `~/.zshrc` 是普通文件或不存在、`~/Library` 不是符号链接——归一是 realpath 优先，`.zshrc` 若是指向清单外的符号链接（dotfiles 用户常见），按真实目标判、不命中，用例会在那台机器上红（本机与 CI 的 macOS runner 都满足前提）。② 命中规则里的 `x + '/'` 是 POSIX 分隔符——win32 下文件形态条目（精确相等）命中、目录条目的子路径（反斜杠）不命中；两条 `/h` 字面量单测在 win32 上也不成立（`path.resolve` 带盘符而 `path.join('/h', …)` 不带），与同文件既有 `normalizeGrantDirs` 用例的 `${home}/` 假设同一性质；Windows CI 的单测步骤是 `continue-on-error`，阻塞门禁只有 macOS。③ 相对路径按 `process.cwd()` 归一（`WorkspaceFS` 报的是调用方给的原始路径），与 `normalizeGrantDirs` 同一局限——工作空间在家目录下、模型用 `../.zshrc` 这类相对路径时判不成，会照常弹卡。
+- **提交**：代码一条 `feat(sandbox): 文件写工具指向自启动位置时不弹授权卡——直接返回固定提示`（恰四个文件，与 Step 5 一致）；计划文档另起一条 `docs:`。
+
+---
+
 ### Task 5: 告知模型——bash 与进程工具的描述
 
 **Files:**
