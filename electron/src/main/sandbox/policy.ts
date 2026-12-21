@@ -119,18 +119,22 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
 /**
  * 文件写侧的自启动位置判定（2026-12-19 设计 §5.3；Task 4b 裁定）：一条路径是不是自启动
  * 位置。文件写工具不套 OS 沙箱——自启动位置同样没有授权出口。唯一的调用点是
- * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（最近存在祖先的 realpath
- * 上溯），排在逐根判定之前——工具的写意图预检与写方法本身都从这里过，已被授权的 extra 根、
- * 相对路径、rename 的目标端、删除与建目录都不例外。
+ * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（逐段解析符号链接的规范形态，
+ * 悬空链接也解析到落点），排在逐根判定之前——工具的写意图预检与写方法本身都从这里过，已被授权的
+ * extra 根、相对路径、rename 的目标端、删除与建目录都不例外。
  * 两条规则（修复环第 1 轮，发现 1）：
  *   - 正向：等于清单条目，或在条目之下（文件与目录混排，`x + '/'` 前缀对两者都成立；
  *     `~/.zshrc.bak` 这类同前缀的邻居不算）——与 bash 侧的 splitProtectedPaths 相同；
  *   - 反向：是清单条目的真祖先——rm / mv 一个「包含条目」的父目录（`~/.config/fish`、`~/.config`、
  *     `~/Library`、`~`）同样改动自启动状态。只判正向的话 deletePath(~/.config/fish)、
- *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。bash 侧刻意不跟：
- *     它是错误文本解析，seatbelt 逐文件 deny、错误行给的就是条目之下的具体路径。副作用可接受：
- *     `write_file <已存在的这类目录>` 由 EISDIR 变成固定提示，`mkdir <已存在的 ~/.config>` 由
- *     空操作变成拒绝。与条目无关的路径（`~/.config/<别的 app>`）不受影响。
+ *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。bash 侧的提示判定
+ *     （splitProtectedPaths）不跟——它是错误文本解析，错误行给的就是条目之下的具体路径；内核端的
+ *     强制则同形：macos.ts 对这些祖先目录各渲染一条 literal 写 deny（整分支评审 I1 之前只有逐条目的
+ *     subpath deny，「把备好的目录改名到父 / 祖先目录上」落得了位）。副作用可接受：
+ *     `write_file <已存在的这类目录>` 由 EISDIR 变成固定提示；`mkdir ~/.config` 被拒——目录已存在时
+ *     由空操作变成拒绝，不存在时同样被拒（它不存在也要挡住「创建它」这个动作）；bash 侧在祖先
+ *     literal deny 落地后同形（`~/.config` 不存在的机器上 `mkdir ~/.config` / `mkdir -p ~/.config/<x>`
+ *     都被拒）。与条目无关的路径（`~/.config/<别的 app>`）不受影响。
  * 大小写折叠（修复环第 1 轮，发现 2）：macOS 默认 APFS 与 Windows 的卷大小写不敏感，而归一用的
  *   fs.realpathSync（JS 实现）在大小写不敏感卷上保留输入拼写（`.zshrc` 存在时
  *   realpathSync(~/.ZSHRC) 返回 …/.ZSHRC），对不存在的目标更拿不到盘上拼写——不折叠的话
@@ -143,7 +147,7 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。
  * 正向规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
  * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案
- * （反向规则与折叠是文件写侧独有，不在同步锁的表里）。
+ * （反向规则、大小写折叠与 Unicode 归一化是文件写侧独有，不在同步锁的表里）。
  */
 export function isProtectedWritePath(rawPath: string, home: string): boolean {
   const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
