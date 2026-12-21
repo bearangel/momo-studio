@@ -195,7 +195,7 @@ export interface WriteBlockDecision {
   blocked: boolean;
   /** blocked 时给授权卡的归一目录候选（非 blocked 恒空） */
   dirs: string[];
-  /** 被拦路径只含自启动位置：不弹卡，结果尾部只附 PROTECTED_WRITE_HINT */
+  /** 沙箱拒绝的被拦路径只含自启动位置：不弹卡，结果尾部只附 PROTECTED_WRITE_HINT */
   protectedOnly: boolean;
 }
 
@@ -205,8 +205,10 @@ export interface WriteBlockDecision {
  * protectedOnly。不先剔再判的话「只含自启动位置」永远判不成：bash 的错误行
  * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 会被提取成两条路径，其中
  * `/bin/bash` 归一后落在系统根拒绝清单里，不是可授权对象。
- * protectedOnly 不看 tag：full-disk 写域下自启动位置同样拒写——签名检测对 full-disk
- * 不触发，提示照附。
+ * protectedOnly 只在沙箱化 tag 下成立，且不看写域：full-disk 写域下自启动位置同样
+ * 拒写——签名检测对 full-disk 不触发，提示照附，所以这里用 SANDBOXED_TAG 而不是复用
+ * detectWriteBlocked 的结论。宽松模式（unsandboxed:*）下没有沙箱，同样的 EPERM 是真实
+ * 的文件系统权限，「沙箱始终不允许 Agent 写入」是假话——不附（2026-12-21 控制者裁定）。
  */
 export function decideWriteBlock(
   tag: string,
@@ -219,7 +221,7 @@ export function decideWriteBlock(
   const extracted = extractBlockedPaths(command, `${stderr}\n${stdout}`, '', cwd);
   const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home));
   const dirsIfAny = normalizeGrantDirs(others, home);
-  const protectedOnly = protectedHit && dirsIfAny.length === 0;
+  const protectedOnly = SANDBOXED_TAG.test(tag) && protectedHit && dirsIfAny.length === 0;
   const blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly;
   return { blocked, dirs: blocked ? dirsIfAny : [], protectedOnly };
 }

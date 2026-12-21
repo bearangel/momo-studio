@@ -421,6 +421,14 @@ describe('bash PATH 登录 shell 工具链增补', () => {
 const itDarwin = process.platform === 'darwin' ? it : it.skip;
 /** 与真实 rustup 失败同形的 stderr 签名（locale 无关——写死文案而非依赖 strerror） */
 const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation not permitted' >&2; exit 1";
+// 自启动位置的同形错误（2026-12-19 设计 §5.3 的接线锁共用，正负控制都在下面）：命令只回显
+// 一行与真实被拦同形的错误，不写任何真文件（/bin/bash 是错误行自带的系统根噪声，归一后
+// 落在系统根拒绝清单里）
+const AUTOSTART_FILE = path.join(os.homedir(), '.zshrc');
+const PROTECTED_ONLY_CMD = `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; exit 1`;
+const MIXED_AUTOSTART_CMD =
+  `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; `
+  + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
 
 describe('bash HOME 写拦截提示层（spec §7）', () => {
   itDarwin('沙箱 tag + EPERM 签名 + HOME 特征 → 结果尾部逐字追加 WRITE_BLOCKED_HINT', async () => {
@@ -453,6 +461,20 @@ describe('bash HOME 写拦截提示层（spec §7）', () => {
     const tools = new ShellTools();
     const result = await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
     expect(result).toContain('sandbox: unsandboxed:bwrap 未安装');
+    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
+  });
+
+  // 2026-12-21 控制者裁定：自启动位置的提示只针对沙箱拒绝。宽松模式（unsandboxed:*）下
+  // 没有沙箱，同样的 EPERM 是真实的文件系统权限——「沙箱始终不允许 Agent 写入」是假话，
+  // 不附。判定层的锁见 sandbox-write-hint.test.ts（decideWriteBlock 的非沙箱 tag 用例），
+  // 这里锁 bashOnce 收尾在非沙箱 tag 下的真跑接线。
+  it('非沙箱 tag → 自启动位置的同形输出不附 PROTECTED_WRITE_HINT（负控制：没有沙箱，EPERM 是真实权限）', async () => {
+    // beforeEach 的 permissive + 不可用 → plain 直跑；结果里只有回显的那一行错误
+    const tools = new ShellTools();
+    const result = await tools.execute('bash', { command: PROTECTED_ONLY_CMD }, ctx);
+    expect(result).toContain('sandbox: unsandboxed:bwrap 未安装');
+    expect(result).toContain(`${AUTOSTART_FILE}: Operation not permitted`);
+    expect(result).not.toContain(PROTECTED_WRITE_HINT);
     expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
   });
 });
@@ -633,13 +655,7 @@ describe('bash 写授权硬门控等待（spec hard-gate §5）', () => {
   // 2026-12-19 设计 §5.3：自启动位置（LaunchAgents / shell 启动文件）两种写域下都拒写、
   // 没有授权出口——只含它的写失败不弹授权卡（授权卡放不开它，弹了只会空转到轮次上限）。
   // 判定纯函数 decideWriteBlock 的矩阵见 sandbox-write-hint.test.ts；这里锁 bashOnce 收尾
-  // 的真跑接线。命令只回显一行与真实被拦同形的错误，不写任何真文件（/bin/bash 是错误行
-  // 自带的系统根噪声，归一后落在系统根拒绝清单里）。
-  const AUTOSTART_FILE = path.join(os.homedir(), '.zshrc');
-  const PROTECTED_ONLY_CMD = `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; exit 1`;
-  const MIXED_AUTOSTART_CMD =
-    `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; `
-    + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
+  // 在真沙箱 tag 下的接线（命令与负控制见上方「HOME 写拦截提示层」的 PROTECTED_ONLY_CMD）。
 
   itDarwin('自启动位置：只含它 → 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
     __setSandboxSettingsForTest(settings('strict', 'allow'));
@@ -647,8 +663,7 @@ describe('bash 写授权硬门控等待（spec hard-gate §5）', () => {
       platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
       available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
     });
-    // netOn: true → tag 是 seatbelt/net-on（断言踩在真沙箱 tag 上——unsandboxed tag 下
-    // 这条输出同样会附提示，不算证明沙箱路径被走到）
+    // netOn: true → tag 是 seatbelt/net-on（断言踩在真沙箱 tag 上：提示只针对沙箱拒绝）
     __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
     let waitCalls = 0;
     __setBashWriteWaitForTest({

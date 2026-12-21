@@ -169,6 +169,14 @@ const SIGNED_AUTO_CMD = "sleep 3; echo 'x: Operation not permitted'; exit 1";
 /** Task 7 用：同上，显式后台形态（签名写 stderr，落进日志文件） */
 const SIGNED_EXPLICIT_CMD = "sleep 3; echo 'x: Operation not permitted' >&2; exit 1";
 
+/** 2026-12-19 设计 §5.3：自启动位置的同形错误（正负控制共用）——只回显一行与真实被拦
+ * 同形的错误，不写任何真文件（/bin/bash 是错误行自带的系统根噪声，归一后落在系统根拒绝
+ * 清单里） */
+const PROTECTED_ONLY_AUTOSTART =
+  `echo '/bin/bash: ${path.join(os.homedir(), '.zshrc')}: Operation not permitted' >&2; exit 1`;
+/** 同上的 auto 形态：先睡过转后台那一刻再输出（理由同 SIGNED_AUTO_CMD） */
+const PROTECTED_ONLY_AUTO_CMD = `sleep 3; ${PROTECTED_ONLY_AUTOSTART}`;
+
 /** 把 process.send 换成收集器并返回数组；遇到 net-trust-op 抛错让桥快速 reject
  * （真实子进程有主进程应答；测试环境无桥——吞掉请求会让桥等到 60 秒超时，
  * 同 shell-tools.test.ts「进程组上报」那条），其余消息收集。restoreSend() 复原。
@@ -805,12 +813,7 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
   // 2026-12-19 设计 §5.3：自启动位置没有授权出口——只含它的写失败不弹授权卡。判定纯
   // 函数见 sandbox-write-hint.test.ts、前台收尾的接线见 shell-tools.test.ts；这里锁另外
   // 两处：显式后台握手的形态 A 收尾、后台命令已结束后的第一次读取（gateEndedCommand）。
-  // 命令只回显一行与真实被拦同形的错误，不写任何真文件（/bin/bash 是错误行自带的系统根
-  // 噪声，归一后落在系统根拒绝清单里）。
-  const PROTECTED_ONLY_AUTOSTART =
-    `echo '/bin/bash: ${path.join(os.homedir(), '.zshrc')}: Operation not permitted' >&2; exit 1`;
-  /** auto 形态：先睡过转后台那一刻再输出（理由同 SIGNED_AUTO_CMD） */
-  const PROTECTED_ONLY_AUTO_CMD = `sleep 3; ${PROTECTED_ONLY_AUTOSTART}`;
+  // 命令见文件头的 PROTECTED_ONLY_AUTOSTART / PROTECTED_ONLY_AUTO_CMD。
 
   itDarwin('自启动位置：显式后台握手形态 A 命中 → 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
     __setBashWriteWaitForTest({
@@ -846,5 +849,41 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     expect(waits).toHaveLength(0);
     expect(reportCount()).toBe(0);
     expect(listBgCommands(ctx.streamSessionId)).toHaveLength(1);
+  }, 20_000);
+});
+
+// ═══ 读取门控的入口条件（2026-12-21 控制者裁定配套的负控制）═══
+// gateEndedCommand 自身不看 tag：它只在 readBackground 的结束检测
+// detectWriteBlocked(cmd.sandboxTag, …) 命中时才被调——非沙箱 tag 进不了门。自启动
+// 位置的提示只针对沙箱拒绝（宽松模式下同样的 EPERM 是真实的文件系统权限），所以这道
+// 门必须一直在：这里用文件级 beforeEach 的 permissive + 不可用夹具（plain 直跑、
+// unsandboxed tag）锁住「非沙箱 tag 的后台命令结束后读取照常返回形态 D、不换提示、不上报」。
+describe('后台命令读取门控的入口条件（非沙箱 tag 不进门）', () => {
+  /** 简写：execute('bash', args) */
+  function exec(args: Record<string, unknown>): Promise<string> {
+    return new ShellTools().execute('bash', args, ctx);
+  }
+  /** 简写：读一条后台命令的形态 D 文本 */
+  function read(bgId: string, waitMs?: number): Promise<string> {
+    return new ShellTools().execute('bash', waitMs === undefined ? { bgId } : { bgId, waitMs }, ctx);
+  }
+
+  itPosix('非沙箱 tag：已结束后的读取不换 PROTECTED_WRITE_HINT、不上报，照常返回形态 D', async () => {
+    const sent = captureSend();
+    try {
+      const first = await exec({ command: PROTECTED_ONLY_AUTO_CMD, timeoutMs: 1000 });
+      expect(first).toContain('sandbox: unsandboxed:bwrap 未安装'); // plain 直跑
+      const bgId = bgIdOf(first);
+      // 同组同一写法：先钉住 ended 再读，消除输出与退出的竞速抖动
+      await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+      const r = await read(bgId, 6000);
+      expect(r).toContain('已结束');
+      expect(r).toContain('Operation not permitted'); // 回显的那一行原样交付
+      expect(r).not.toContain(PROTECTED_WRITE_HINT);
+      expect(r).not.toContain(WRITE_BLOCKED_HINT);
+      expect(sent.filter((m) => (m as { type?: string }).type === 'write-blocked-report')).toHaveLength(0);
+    } finally {
+      restoreSend?.();
+    }
   }, 20_000);
 });

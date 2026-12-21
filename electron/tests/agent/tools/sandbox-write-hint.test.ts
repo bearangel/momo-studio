@@ -258,6 +258,14 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
     }
   });
 
+  // 2026-12-21 控制者裁定（评审前的正确性修复）：protectedOnly 只在沙箱化 tag 下成立。
+  // 提示针对的是沙箱拒绝；宽松模式（unsandboxed:*）下没有沙箱，同样的 EPERM 是真实的
+  // 文件系统权限——附「沙箱始终不允许 Agent 写入」是假话。修复前这条返回 protectedOnly: true。
+  it('非沙箱 tag（宽松模式）→ 同样的输出不算 protectedOnly：没有沙箱，EPERM 是真实权限，不附提示', () => {
+    expect(decideWriteBlock('unsandboxed:x', 'true >> ~/.zshrc', '/bin/bash: /h/.zshrc: Operation not permitted', '', '/ws', '/h'))
+      .toEqual({ blocked: false, dirs: [], protectedOnly: false });
+  });
+
   it('混有普通路径 → 只对普通路径弹卡', () => {
     const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
     expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
