@@ -351,7 +351,7 @@ Builder Check 提出三个问题与一处更正。
 
 ## 附录 B：实施期修订（2026-12-21）
 
-任务 1–5 与执行期补立的 Task 4b 已在分支 `feat/sandbox-default-allow-core-deny` 实施并逐任务通过评审（2026-12-21）。计划 Task 7 的全量门禁与隔离真机验收尚未执行——§11 第 6 锚点的两个未证实的点（沙箱内 `open -a` 能否真的启动应用；`osascript` 向其它应用发事件被拒时弹不弹系统授权框——§12 的 Apple Events 一条写着「待验收确认」）、GPU 与硬件编码的真机实测与门禁数字待它回填。本附录记执行期对正文的修订，每条写改了什么、为什么、落在哪；逐条的完整记录在计划 `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md` 各任务的「实施期修订」段与就地改写的正文里，以及执行台账（`.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`）的 `Ruling:` 行。分三类：补立的消费面（B1–B4）、裁定（B5–B10）、随实现定稿的细节（B11）；执行期发现的已知限制与待办单列（B12–B13）。测试与计划的同步（夹具补 `protectedWritePaths` 字段、旧 profile 事实的断言换成新事实、清单锁的期望值改用 `path.join` 构造）不改行为，记在计划里，不在这里重复。
+任务 1–5 与执行期补立的 Task 4b 已在分支 `feat/sandbox-default-allow-core-deny` 实施并逐任务通过评审（2026-12-21）。计划 Task 7 的全量门禁与隔离真机验收尚未执行——§11 第 6 锚点的两个未证实的点（沙箱内 `open -a` 能否真的启动应用；`osascript` 向其它应用发事件被拒时弹不弹系统授权框——§12 的 Apple Events 一条写着「待验收确认」）、GPU 与硬件编码的真机实测与门禁数字待它回填。本附录记执行期对正文的修订，每条写改了什么、为什么、落在哪；逐条的完整记录在计划 `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md` 各任务的「实施期修订」段与就地改写的正文里，以及执行台账（`.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`）的 `Ruling:` 行。分四组：补立的消费面（B1–B4）、裁定（B5–B9）、实现与正文的出入（B10，待整分支评审斟酌）、随实现定稿的细节（B11）；执行期发现的已知限制与待办单列（B12–B13）。测试与计划的同步（夹具补 `protectedWritePaths` 字段、旧 profile 事实的断言换成新事实、清单锁的期望值改用 `path.join` 构造）不改行为，记在计划里，不在这里重复。
 
 **B1 文件写工具不套 OS 沙箱——自启动位置的拒绝落在 `WorkspaceFS.assertInWorkspace` 的写模式上（执行期补立 Task 4b；台账「计划缺口」与第 2 轮裁定）。**
 
@@ -400,7 +400,7 @@ Builder Check 提出三个问题与一处更正。
 **B8 真实 sandbox-exec 行为锁（Task 3）：HOME 在测试内指到临时目录；补 confined 拒全盘写的探针。**
 
 - §10 写「凭据目录不可读（测试的 HOME 已被重定向到临时目录，先在里面建 `.ssh`）」——前提不成立：electron 的测试护栏只隔离用户数据目录（`AP_USER_DATA_DIR`），不重定向 HOME（`tests/setup/`、`vitest.config.ts`、`scripts/test.mjs` 均不改）。`buildPolicy` 的 home 取自 `os.homedir()`，不处理的话渲染进 profile 的就是真实家目录的 `~/.ssh`、`~/.zshrc`、`~/Library/LaunchAgents`，行为锁一旦回归、测试命令碰到的就是用户的真实文件。改为测试内重定向：`beforeAll` 先记下原来的 `HOME` 再设成临时目录（建在 `/private/var/tmp`、取 realpath——seatbelt 的 `subpath` 按规范路径字面匹配，`os.tmpdir()` 又在 confined 可写面里），`afterAll` 还原并删除；`os.homedir()` 在 POSIX 上现读 `$HOME`、不缓存；HOME 没能重定向时逐条 skip，绝不在真实家目录上跑（`tests/sandbox/seatbelt-behavior.darwin.test.ts`，预检裁定）。代价：还原若遗漏会影响同一 worker 里后续的测试文件（forks 池按文件隔离，风险低）。Task 4b 的 `tests/files/workspace-fs.test.ts` 同此。
-- 用例表补「confined：拒全盘写」的普通文件探针（评审 Important）：原表没有依赖 confined `(deny file-write* (subpath "/"))` 的用例——删掉该行仍 10/10 绿，confined 退化成「除自启动 / 凭据外随处可写」时行为锁看不出来。补上后每条写规则都有依赖它的用例；confined 的 `~/.zshrc` 用例作为合取锁保留（同时被拒全盘写与自启动 deny 拦住）（`d6e6ff40`）。
+- 用例表补「confined：拒全盘写」的普通文件探针（评审 Important）：原表没有依赖 confined `(deny file-write* (subpath "/"))` 的用例——删掉该行仍 10/10 绿，confined 退化成「除自启动 / 凭据外随处可写」时行为锁看不出来。补上之后有依赖它的用例的写规则是三条——confined 的拒全盘写（这条探针）、confined 的自启动 deny（「授权父目录后自启动位置仍不可写」）、full-disk 的自启动 deny（「自启动位置写入被拒（full-disk）」）；confined 的 `~/.zshrc` 用例作为合取锁保留（同时被拒全盘写与自启动 deny 拦住）。不是「每条写规则」——confined 可写面 allow 的阳性半边与 ttys regex 没有用例（台账 Task 3 的 minor (deferred)：计划 Task 3 实施期修订里「每条规则都有依赖它的用例」按字面不成立）（`d6e6ff40`）。
 - 计划 Step 3 变异自证的预期红用例订正：信号规则改成 `(deny signal (target others))` 时变红的是「杀沙箱外的进程被拒」，原稿写的「授权父目录」是笔误。
 - `(deny appleevent-send)` 没有行为用例是设计定的（§5.6 / §10：单元套件里不发真实的 Apple 事件），它的证据是 profile 锁加主机验收第 6 锚点。
 
