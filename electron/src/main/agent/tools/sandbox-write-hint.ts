@@ -4,8 +4,10 @@
 // 通用化：HOME 特征从触发必要条件降级为提取辅助（任何工作空间外写拒绝都触发）；
 // 新增路径提取器与「显示即所授」归一规则。
 // 自启动位置剔除（2026-12-19 设计 §5.3）：LaunchAgents / shell 启动文件没有授权出口，
-// 被拦路径只含它时不弹授权卡、只附固定提示——判定只住在这里，子进程三处收尾与
-// 主进程迟到兜底都调它，不许各写一份。
+// 被拦路径只含它时不弹授权卡、只附固定提示。判定只住在这里，不许各写一份：不带 tag
+// 的核心是 splitProtectedWrite（提取 → 剔 → 归一 → 空判），带 tag 的封装是
+// decideWriteBlock；子进程三处收尾与主进程迟到兜底都调它们（2026-12-21 评审修复：
+// 此前两处调用点各拼了一份同形的管线，任何一份单独演化都无声）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { autostartProtectedPaths } from '../../sandbox/policy';
@@ -174,7 +176,8 @@ export const PROTECTED_WRITE_HINT =
  * 两种写域下都拒写、没有授权出口——授权卡放不开它，弹了只会空转到轮次上限，所以它
  * 不进授权候选。命中 = 精确等于清单条目，或是它的子路径（清单里文件与目录混排，
  * `x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的邻居不算）。`others` 是未命中的
- * 原样路径，留给授权。子进程三处收尾与主进程迟到兜底都调它——判定只有这一份。
+ * 原样路径，留给授权。生产里只由下面的 splitProtectedWrite 调它——四处调用点都经那一个
+ * 核心（单测直接断言规则）。
  */
 export function splitProtectedPaths(
   paths: string[],
@@ -190,6 +193,30 @@ export function splitProtectedPaths(
   return { others, protectedHit };
 }
 
+/**
+ * 写拦截判定里不带 tag 的核心——四处调用点共用的那一份（2026-12-21 评审修复：此前
+ * 两处调用点各拼了一份同形管线）。提取被拦路径 → 剔掉自启动位置 → 归一剩下的；确实
+ * 命中过自启动位置、且剩下的归一后为空，才算 protectedOnly。
+ * 顺序不可换：先归一再剔的话「只含自启动位置」判不成——bash 的错误行
+ * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 会被提取成两条路径，`/bin/bash`
+ * 归一后落在系统根拒绝清单里、不是可授权对象；LaunchAgents 下的路径归一后会变成可授权
+ * 的 ~/Library。
+ * tag 条件不在这里：前台与显式后台由 decideWriteBlock 加，读取门控与迟到兜底的入口各有
+ * 一道沙箱化 tag 的门。text 是检测文本（子进程传 stderr + '\n' + stdout，主进程传整段
+ * 工具结果）；cwd 提供时相对路径按它归一，缺省时相对 token 跳过。
+ */
+export function splitProtectedWrite(
+  command: string,
+  text: string,
+  cwd: string | undefined,
+  home: string,
+): { dirs: string[]; protectedOnly: boolean } {
+  const extracted = extractBlockedPaths(command, text, '', cwd);
+  const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home));
+  const dirs = normalizeGrantDirs(others, home);
+  return { dirs, protectedOnly: protectedHit && dirs.length === 0 };
+}
+
 export interface WriteBlockDecision {
   /** 按写拦截处理：上报、等授权、附 WRITE_BLOCKED_HINT */
   blocked: boolean;
@@ -200,15 +227,12 @@ export interface WriteBlockDecision {
 }
 
 /**
- * 一次命令收尾的写拦截判定（子进程前台收尾与显式后台握手形态 A 共用）。
- * 顺序不可换：先从提取结果里剔掉自启动位置，再归一剩下的——剩下的归一后为空才算
- * protectedOnly。不先剔再判的话「只含自启动位置」永远判不成：bash 的错误行
- * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 会被提取成两条路径，其中
- * `/bin/bash` 归一后落在系统根拒绝清单里，不是可授权对象。
- * protectedOnly 只在沙箱化 tag 下成立，且不看写域：full-disk 写域下自启动位置同样
- * 拒写——签名检测对 full-disk 不触发，提示照附，所以这里用 SANDBOXED_TAG 而不是复用
- * detectWriteBlocked 的结论。宽松模式（unsandboxed:*）下没有沙箱，同样的 EPERM 是真实
- * 的文件系统权限，「沙箱始终不允许 Agent 写入」是假话——不附（2026-12-21 控制者裁定）。
+ * 一次命令收尾的写拦截判定（子进程前台收尾与显式后台握手形态 A 共用）= 核心判定
+ * （splitProtectedWrite）加 tag 条件。protectedOnly 只在沙箱化 tag 下成立，且不看写域：
+ * full-disk 写域下自启动位置同样拒写——签名检测对 full-disk 不触发，提示照附，所以这里
+ * 用 SANDBOXED_TAG 而不是复用 detectWriteBlocked 的结论。宽松模式（unsandboxed:*）下没有
+ * 沙箱，同样的 EPERM 是真实的文件系统权限，「沙箱始终不允许 Agent 写入」是假话——不附
+ * （2026-12-21 控制者裁定）。
  */
 export function decideWriteBlock(
   tag: string,
@@ -218,10 +242,8 @@ export function decideWriteBlock(
   cwd: string | undefined,
   home: string,
 ): WriteBlockDecision {
-  const extracted = extractBlockedPaths(command, `${stderr}\n${stdout}`, '', cwd);
-  const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(home));
-  const dirsIfAny = normalizeGrantDirs(others, home);
-  const protectedOnly = SANDBOXED_TAG.test(tag) && protectedHit && dirsIfAny.length === 0;
+  const core = splitProtectedWrite(command, `${stderr}\n${stdout}`, cwd, home);
+  const protectedOnly = SANDBOXED_TAG.test(tag) && core.protectedOnly;
   const blocked = detectWriteBlocked(tag, stderr, stdout) && !protectedOnly;
-  return { blocked, dirs: blocked ? dirsIfAny : [], protectedOnly };
+  return { blocked, dirs: blocked ? core.dirs : [], protectedOnly };
 }

@@ -32,13 +32,10 @@ import { OUTPUT_LIMITS } from './shared/output-truncate';
 import { createUtf8Collector } from './shared/stream-decode';
 import { parseStringArg } from './shared/arg-parse';
 import { getSandboxState } from '../../sandbox';
-import { autostartProtectedPaths } from '../../sandbox/policy';
 import {
   decideWriteBlock,
-  extractBlockedPaths,
   isDirCovered,
-  normalizeGrantDirs,
-  splitProtectedPaths,
+  splitProtectedWrite,
   WRITE_BLOCKED_HINT,
   PROTECTED_WRITE_HINT,
 } from './sandbox-write-hint';
@@ -357,16 +354,16 @@ export class ShellTools implements ToolModule {
   private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<string> {
     const errWindow = cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS);
     const outWindow = cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS);
-    // 自启动位置（2026-12-19 设计 §5.3）：提取结果只含它（其余是归一不掉的系统根噪声）
-    // 时不进授权循环——授权卡放不开它，这次读取的结果换成固定提示
-    const extracted = extractBlockedPaths(cmd.command, `${errWindow}\n${outWindow}`, '', ctx.workspaceDir);
-    const { others, protectedHit } = splitProtectedPaths(extracted, autostartProtectedPaths(os.homedir()));
-    const dirs = normalizeGrantDirs(others, os.homedir());
-    if (protectedHit && dirs.length === 0) return PROTECTED_WRITE_HINT;
+    // 自启动位置（2026-12-19 设计 §5.3）：被拦路径只含它时不进授权循环——授权卡放不开它，
+    // 这次读取的结果换成固定提示。判定调与前台、迟到兜底同一个核心（splitProtectedWrite）；
+    // 沙箱化 tag 的条件在入口——readBackground 只在 detectWriteBlocked(cmd.sandboxTag, …)
+    // 命中时才调这个回调，这里不另判
+    const core = splitProtectedWrite(cmd.command, `${errWindow}\n${outWindow}`, ctx.workspaceDir, os.homedir());
+    if (core.protectedOnly) return PROTECTED_WRITE_HINT;
     const blocked: BashRunResult = {
       text: '',
       blocked: true,
-      dirs,
+      dirs: core.dirs,
     };
     return this.runWriteGate(cmd.command, blocked, ctx, () =>
       cmd.mode === 'explicit'

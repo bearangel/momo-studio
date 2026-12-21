@@ -136,7 +136,7 @@ describe('inspectEventBatch（spec §5.3）', () => {
   });
 
   // 2026-12-19 设计 §5.3（附录 A R3）：自启动位置没有授权出口——授权卡放不开它。主进程
-  // 的迟到兜底与子进程三处收尾用同一套剔除（sandbox-write-hint 的 splitProtectedPaths）：
+  // 的迟到兜底与子进程三处收尾用同一个核心判定（sandbox-write-hint 的 splitProtectedWrite）：
   // 提取到的被拦路径只含自启动位置时不产出授权信号。错误行自带的 /bin/bash 归一后落在
   // 系统根拒绝清单里，不算普通路径。
   it('只含自启动位置的失败结果不产出授权信号', () => {
@@ -160,6 +160,21 @@ describe('inspectEventBatch（spec §5.3）', () => {
     ].join('\n');
     const sig = inspectEventBatch([mkStart('c-au3', 'cp x ~/.cargo/registry/a'), mkResult('c-au3', result)]);
     expect(sig?.dirs).toEqual([path.join(HOME, '.cargo')]); // HOME 一级归并，自启动位置不在其中
+  });
+
+  // 2026-12-21 评审修复：LaunchAgents 目录形态。上面的用例全是 .zshrc 文件形态——它对「先剔
+  // 再归一」的顺序不敏感（归一成 ~/.zshrc 后仍精确命中清单）；目录形态归一后会变成可授权的
+  // ~/Library，顺序被换掉时会弹 ~/Library 的卡。只有这一条能抓住。
+  it('LaunchAgents 目录形态同样不产出授权信号（归一后会变成可授权的 ~/Library——必须先剔再归一）', () => {
+    const result = [
+      'exit_code: 1',
+      '',
+      'sandbox: seatbelt/net-on',
+      '',
+      'stderr:',
+      `mkdir: ${path.join(HOME, 'Library', 'LaunchAgents', 'x.plist')}: Operation not permitted`,
+    ].join('\n');
+    expect(inspectEventBatch([mkStart('c-au5', 'mkdir -p ~/Library/LaunchAgents'), mkResult('c-au5', result)])).toBeNull();
   });
 });
 

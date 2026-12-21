@@ -237,8 +237,9 @@ describe('isDirCovered（授权目录覆盖判定）', () => {
 
 // === 2026-12-19 设计 §5.3：自启动位置写失败不弹授权卡 ===
 // LaunchAgents / shell 启动文件两种写域下都拒写、没有授权出口——授权卡放不开它，
-// 弹了只会空转到轮次上限。子进程三处收尾与主进程迟到兜底共用这里的判定
-//（decideWriteBlock / splitProtectedPaths）；接入处的真跑锁见 shell-tools.test.ts、
+// 弹了只会空转到轮次上限。不带 tag 的核心是 splitProtectedWrite（提取 → 剔 → 归一 →
+// 空判），带 tag 的封装是 decideWriteBlock；子进程三处收尾与主进程迟到兜底都经它们
+//（「只住在一处」由文末的源码读取型锁钉住）。接入处的真跑锁见 shell-tools.test.ts、
 // shell-background.test.ts、tests/sandbox/write-blocked-emit.test.ts。
 describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，设计 §5.3）', () => {
   const PROTECTED = ['/h/Library/LaunchAgents', '/h/.zshrc'];
@@ -266,6 +267,17 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
       .toEqual({ blocked: false, dirs: [], protectedOnly: false });
   });
 
+  // 2026-12-21 评审修复：LaunchAgents 目录形态。.zshrc 文件形态对「先剔再归一」的顺序不敏感
+  //（归一成 /h/.zshrc 后仍精确命中清单），目录形态归一后会变成可授权的 /h/Library——只有
+  // 先剔再归一才判得成 protectedOnly。顺序被改掉的变异只让这一条红、文件形态用例照绿。
+  it('LaunchAgents 目录形态同样只算 protectedOnly（归一后会变成可授权的 /h/Library——必须先剔再归一）', () => {
+    const err = `mkdir: /h/Library/LaunchAgents/x.plist: Operation not permitted`;
+    for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+      expect(decideWriteBlock(tag, 'mkdir -p ~/Library/LaunchAgents', err, '', '/ws', '/h'))
+        .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+  });
+
   it('混有普通路径 → 只对普通路径弹卡', () => {
     const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
     expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
@@ -286,5 +298,43 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
     expect(PROTECTED_WRITE_HINT).toContain('自启动位置');
     expect(PROTECTED_WRITE_HINT).toContain('告诉用户');
     expect(PROTECTED_WRITE_HINT).toContain('不要换路径');
+  });
+});
+
+// === 2026-12-21 评审修复：判定只住在一处（源码读取型锁，先例 win-process-registry.test.ts 的「两端契约」）===
+// 评审发现：子进程与主进程的两处调用点各拼了一份「提取 → 剔 → 归一 → 空判」，与
+// decideWriteBlock 的函数体逐字同形——任何一份单独演化都无声（LaunchAgents 目录形态下
+// 顺序被换掉，当时的全部锁照绿）。收敛成 splitProtectedWrite 之后用这把锁钉住：自启动
+// 位置剔除的两个原语（splitProtectedPaths / autostartProtectedPaths）只许在判定模块与
+// 清单模块（policy.ts 的定义与 buildPolicy）里被调，调用点一律经 splitProtectedWrite /
+// decideWriteBlock。新增合法调用点要同步改 ALLOWED。
+describe('判定只住在一处（源码读取型锁）', () => {
+  const SRC_MAIN = path.resolve(__dirname, '../../../src/main');
+  /** 允许直接调原语的文件（相对 src/main，正斜杠）：判定模块本体；清单模块的定义与 buildPolicy */
+  const ALLOWED = new Set(['agent/tools/sandbox-write-hint.ts', 'sandbox/policy.ts']);
+  const PRIMITIVES = ['splitProtectedPaths(', 'autostartProtectedPaths('];
+
+  function listTs(dir: string): string[] {
+    return fs.readdirSync(dir, { withFileTypes: true }).flatMap((ent) => {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) return listTs(full);
+      return ent.name.endsWith('.ts') ? [full] : [];
+    });
+  }
+
+  it('调用点不得直接调剔除原语——只经 splitProtectedWrite / decideWriteBlock', () => {
+    const offenders: string[] = [];
+    for (const file of listTs(SRC_MAIN)) {
+      const rel = path.relative(SRC_MAIN, file).split(path.sep).join('/');
+      if (ALLOWED.has(rel)) continue;
+      // 剥除注释后再找（注释里提到名字不算调用；剥法同 win-process-registry.test.ts）
+      const code = fs.readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+      for (const prim of PRIMITIVES) {
+        if (code.includes(prim)) offenders.push(`${rel}: ${prim}`);
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });
