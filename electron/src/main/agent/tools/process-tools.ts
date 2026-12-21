@@ -1,10 +1,14 @@
 // electron/src/main/agent/tools/process-tools.ts
 //
 // 回合进程管理工具（2026-09-25 生命周期立项 E-A）：process_list / process_kill。
-// 背景：seatbelt signal 过滤器无法表达「自身进程组」（实测），沙箱内 agent
+// 立项时的背景：seatbelt signal 过滤器无法表达「自身进程组」（实测），沙箱内 agent
 // 连自己启动的 dev server 都杀不掉（沙箱测试-5 子 agent 穷尽 7 种杀法全
 // EPERM）。本组工具经 process-bridge 请求主进程侧执行，授权口径 = 本回合
 // bash 工具登记的进程组（process-registry）——零沙箱放宽、跨平台。
+// 现状（2026-12-21 起，沙箱「默认放行、只拒核心」设计 spec 2026-12-19 §5.4 / §7）：
+// macOS 沙箱内可以给自己起的子进程发信号、给沙箱外发信号被拒；Linux（bwrap）
+// 发信号不受沙箱限制。bash 里 kill 自己起的子进程因此已经可用，但本工具仍是关
+// 自己服务的首选（按端口整组关闭最稳，且不依赖 shell）。
 //
 // 典型工作流：bash 后台起服务（&）→ curl 验证 → process_kill(port=8080)
 // 关服务（端口即刻释放，无需等回合结束）→ 换配置重启。
@@ -56,7 +60,7 @@ export class ProcessTools implements ToolModule {
         description:
           '终止本回合用 bash 启动的后台进程（整组击杀，含 npm start 拉起的子进程树）。'
           + '三选一指定目标：port（推荐——直接按监听端口关服务）/ pid（组成员，杀其所在组）/ pgid（进程组 id，来自 process_list）。'
-          + '只允许杀本回合自己启动的进程；关自己的服务优先用本工具（按端口整组关闭最稳）。bash 里也可以给自己启动的子进程发信号，但给沙箱外的进程发信号会被拒。'
+          + '只允许杀本回合自己启动的进程；关自己的服务优先用本工具（按端口整组关闭最稳）。bash 里也可以给自己启动的子进程发信号，但在 macOS 沙箱内给沙箱外的进程发信号会被拒。'
           + '注意：不 kill 时进程也会在回合结束时被平台统一回收——本工具用于回合内主动关闭（如释放端口重启服务）。',
         inputSchema: {
           type: 'object',
