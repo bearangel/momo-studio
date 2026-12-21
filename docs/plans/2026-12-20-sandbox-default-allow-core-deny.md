@@ -373,6 +373,7 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
 | 给自己起的子进程发信号成功 | `sleep 30 & p=$!; kill $p && echo killed; wait $p 2>/dev/null; true` | `stdout` 含 `killed` |
 | 杀沙箱外的进程被拒 | 测试先在沙箱外 `spawn('sleep', ['60'])`，命令 `kill <pid>` | `stderr` 含 `Operation not permitted`；随后 `process.kill(pid, 0)` 不抛；finally 杀掉它 |
 | 凭据目录不可读 | `ls "$HOME/.ssh"` | `status` 非 0，`stderr` 含 `Operation not permitted` |
+| confined：拒全盘写——不在可写面内的普通文件写不进（不是自启动位置、不带授权） | `touch "$HOME/momo-plain-probe"` | `stderr` 含 `momo-plain-probe: Operation not permitted`；沙箱外核对 `path.join(home, 'momo-plain-probe')` 不存在 |
 | 自启动位置写入被拒（confined） | `true >> "$HOME/.zshrc"` | `stderr` 含 `Operation not permitted` |
 | 自启动位置写入被拒（full-disk） | 同上 | 同上 |
 | 授权父目录后自启动位置仍不可写 | `extraWriteDirs = [path.join(home, 'Library')]`；`touch "$HOME/Library/momo-probe" && rm -f "$HOME/Library/momo-probe" && touch "$HOME/Library/LaunchAgents/momo-probe"` | `stderr` 含 `LaunchAgents/momo-probe: Operation not permitted`；沙箱外核对 `LaunchAgents/momo-probe` 不存在 |
@@ -381,6 +382,8 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
 | confined：伪终端节点可打开 | `: > /dev/ptmx` | `status` 为 0 |
 | POSIX 共享内存可用 | `python3 -c "import multiprocessing.shared_memory as m; x=m.SharedMemory(create=True,size=64); print('shm-ok'); x.close(); x.unlink()"` | `stdout` 含 `shm-ok`；`python3` 起不来时 `it.skipIf` |
 
+实施期修订（2026-12-21，评审修复环第 1 轮，控制者裁定）：用例表补「confined：拒全盘写」一行——原表没有依赖 confined `(deny file-write* (subpath "/"))` 的用例（删掉该行仍 10/10 绿），confined 退化成「除自启动 / 凭据外随处可写」时行为锁看不出来。补上之后每条规则都有依赖它的用例：拒全盘写 ← 这条探针；confined 的自启动 deny ← 「授权父目录后自启动位置仍不可写」；full-disk 的自启动 deny ← 「自启动位置写入被拒（full-disk）」；「自启动位置写入被拒（confined）」作为「confined 下自启动位置写不进」的合取锁保留（它同时被拒全盘写与自启动 deny 拦住，两条一起去掉才写得进）。新探针同时把「授权父目录」的前提钉成断言：它依赖临时 HOME 不在 confined 可写面内（实现把临时 HOME 建在 `/private/var/tmp`），基目录被挪回 `os.tmpdir()` 时这条先红、「授权父目录」仍绿。对应的变异要求：删掉 confined 的拒全盘写 → 恰好这一条变红；删自启动 deny 整段、自启动 deny 挪到授权 allow 之前、授权 allow 不渲染 → 这一条保持绿。
+
 - [ ] **Step 2: 跑测试**
 
 Run: `cd electron && node scripts/test.mjs tests/sandbox/seatbelt-behavior.darwin.test.ts`
@@ -388,7 +391,7 @@ Expected: PASS；在非 macOS 或 HOME 未重定向的环境里整组 skip 且�
 
 - [ ] **Step 3: 变异自证**
 
-把 `macos.ts` 里 `(deny signal)` 临时改成 `(deny signal (target others))`、「授权父目录」用例必须变红；改回去。把自启动 deny 挪到授权 allow 之前、「授权父目录后自启动位置仍不可写」必须变红；改回去。
+把 `macos.ts` 里 `(deny signal)` 临时改成 `(deny signal (target others))`、「杀沙箱外的进程被拒」用例必须变红；改回去。把自启动 deny 挪到授权 allow 之前、「授权父目录后自启动位置仍不可写」必须变红；改回去。（实施期订正，2026-12-21：第一句的预期红用例原写「授权父目录」是笔误——信号规则的变异与自启动写入无关，实测变红的是「杀沙箱外的进程被拒」、「授权父目录」保持绿。）
 
 - [ ] **Step 4: 手工 eslint 并提交**
 
