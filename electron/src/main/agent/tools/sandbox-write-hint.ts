@@ -49,6 +49,10 @@ const PATH_TOKEN = /(?<![\w~])(\/[^\s'"`:,;|<>()[\]]+)/g;
  * errno 文案在行尾（`mkdir: out: Operation not permitted`），不受影响；被排除的行路径交给后面的
  * 绝对路径 token 提取（引号里的那一个）。cargo / rustup 的 `error: Permission denied (os error 13)`
  * 是另一种形态（errno 后跟括注、没有第二处冒号可辨），不在这条排除的范围内。
+ * 这条排除在理论上的代价：`<相对路径>: <errno 文案>: <补充说明>` 这种「相对路径 + errno 后面还有冒号
+ * 文案」的行同样被排除，那个相对路径提取不到（改前提取得到）。不知道有哪个工具这样输出，既有夹具里
+ * 也没有；真遇到时按「签名命中但提取不到路径」走——blocked、dirs 空（授权卡定位不到目标的降级路径），
+ * 不会静默放行。
  */
 const UTILITY_ERROR_PATH =
   /(?:^|\s)([^\s:]+):\s*(?:Operation not permitted|Permission denied|Read-only file system|EPERM)(?!:)/;
