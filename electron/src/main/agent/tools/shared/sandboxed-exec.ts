@@ -126,7 +126,12 @@ export async function execSandboxed(req: SandboxedExecRequest): Promise<Sandboxe
       // 按既有规则跳过、只留绝对路径。（首次落地时还有第二个理由：Node 的报错行 `Error: EPERM: …` 会被
       // 提取器把 `Error` 当成相对路径、传 cwd 就多提一个 <cwd>/Error。整分支评审修复波 A11 起提取器不再
       // 这么认，那个理由已不成立；不传 cwd 的做法不变。）
-      const decision = decideWriteBlock(plan.tag, req.argv.join(' '), stderrText, stdoutText, undefined, os.homedir());
+      // 命令文本传空串（残留修复 R1，2026-12-22）：此前传 `argv.join(' ')`，而提取器有一道「命令参数兜底」
+      // 会扫命令文本里的绝对路径 token——argv[0] 恒为可执行文件的绝对路径、脚本文本里还有 `'/.zshrc'`
+      // 这类片段；脚本里只要出现 error / failed / cannot 这类词（console.error 是最常见的写法），整行被
+      // 当成错误行，这些片段被当成「其余路径」，dirs 非空、protectedOnly 判不成——提示就被吃掉、只剩裸
+      // EPERM（seatbelt 仍拦得住）。Node 的报错行自带引号里的绝对路径，命令文本兜底在这里只帮倒忙。
+      const decision = decideWriteBlock(plan.tag, '', stderrText, stdoutText, undefined, os.homedir());
       const hintTail = decision.protectedOnly
         ? `${stderrText.length > 0 && !stderrText.endsWith('\n') ? '\n' : ''}${PROTECTED_WRITE_HINT}`
         : '';

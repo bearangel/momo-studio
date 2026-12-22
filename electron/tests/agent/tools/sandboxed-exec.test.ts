@@ -149,6 +149,30 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
     expect(fs.existsSync(path.join(tmpHome, 'momo-plain-probe'))).toBe(false);
   });
 
+  // 残留修复 R1（2026-12-22，整分支评审修复波的残留）：run_js 的提示不再被 argv 文本吃掉。本通道此前把
+  // `argv.join(' ')` 当命令文本传给 decideWriteBlock，提取器的「命令参数兜底」会扫它——argv[0] 恒为可执行
+  // 文件的绝对路径，脚本文本里还有 `'/.zshrc'` 这类片段；脚本里只要出现 error / failed / cannot 这类词
+  //（console.error 是最常见的写法），整行被当成错误行，这些片段被当成「其余路径」，dirs 非空、
+  // protectedOnly 判不成——自启动位置的写失败没有提示、只剩裸 EPERM（seatbelt 仍拦得住）。
+  itSeatbelt('脚本文本里带 error / failed 这类词（console.error 等）→ 自启动位置的写失败仍逐字附 PROTECTED_WRITE_HINT', async () => {
+    const r = await run("console.error('failed to load config'); require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')");
+    expect(r.spawnTag).toContain('seatbelt/');
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr).toContain('failed to load config'); // 脚本自己的输出在前
+    expect(r.stderr).toMatch(/operation not permitted/i);
+    expect(r.stderr.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(PROTECTED_WRITE_HINT));
+    expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
+  });
+
+  itSeatbelt('负控制：同样的脚本文本（带 error / failed 这类词）写工作空间外的普通路径 → 仍只有裸 EPERM，不附自启动提示', async () => {
+    const r = await run("console.error('failed to load config'); require('node:fs').appendFileSync(require('node:os').homedir() + '/momo-plain-probe', 'x')");
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr).toMatch(/operation not permitted/i);
+    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+    expect(fs.existsSync(path.join(tmpHome, 'momo-plain-probe'))).toBe(false);
+  });
+
   it('负控制：非沙箱 tag（permissive 降级直跑）下同形输出不附提示——没有沙箱，EPERM 是真实权限', async () => {
     __setSandboxSettingsForTest({ mode: 'permissive', networkPolicy: 'deny', writePolicy: 'confined' });
     __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测钉 plain', windowsShell: null, executionPolicy: null, probedAt: 0 });
