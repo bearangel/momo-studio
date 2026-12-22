@@ -4,7 +4,7 @@
 // DB 初始化沿用仓库既定模式（参考 crud-custom-def.test.ts / team-crud.test.ts）：
 // AP_USER_DATA_DIR 指向临时目录 + runMigrations 全量迁移；成员夹具用真实 addMember
 // 造（momo-test-rules：业务逻辑用真实实现，不 mock DB）。
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -27,9 +27,21 @@ import { scanGitRepoSkills, importGitRepoSkills } from '../../src/main/skill/git
 import { setSkillCategory } from '../../src/main/skill/category';
 import type { McpToolInfo } from '../../src/main/mcp/types';
 import { McpHttpError } from '../../src/main/mcp/http-client';
-import { executeResourceOp, buildConfirmPayload } from '../../src/main/agent/resource-ops';
+import {
+  executeResourceOp,
+  buildConfirmPayload,
+  INSTALL_NEXT_STEP,
+  dropInstallPrep,
+  installPrepCountForTest,
+  prepareInstallSkill,
+  stashInstallPrep,
+} from '../../src/main/agent/resource-ops';
 import type { AgentOpConfirmPayload } from '../../src/main/agent/agent-op-confirm';
-import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps, ResourceListResult } from '../../src/main/agent/resource-ops';
+import type { InstallPrep, InstallSkillResult, ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps, ResourceListResult } from '../../src/main/agent/resource-ops';
+import { MAX_SKILL_ARCHIVE_BYTES } from '../../src/main/skill/skill-archive-base';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { __resolveForTest, resolvePendingByChildExit } from '../../src/main/agent/agent-op-confirm';
+import { seedPluginSkill } from '../skill/plugin-skill-fixture';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
 import { listResources } from '../../src/main/resource/library';
@@ -1787,5 +1799,583 @@ describe('updateSkill', () => {
       { slug: 'skill', skillMd: '---\nname: n\ndescription: d\n---\nb' }, wsId)) as { agentsUsingIt: number; needsRestart: boolean };
     expect(r.agentsUsingIt).toBe(0);
     expect(r.needsRestart).toBe(false);
+  });
+});
+
+// ─── installSkill（技能包安装通道设计 2026-12-22 §6.4）──────────────────────────────
+// 三阶段：卡前（prepareInstallSkill：形状先验 → 取归档 → 扫描 + 撞名校验 → 归档暂存到 tmp）
+// → 确认卡（桥建卡，载荷读暂存里的 plans / overwrite / unchanged）→ 用户同意后落盘
+//（opInstallSkill）。op 可独立调用：没有暂存时自己走一遍卡前阶段，单测直接调
+// executeResourceOp 不经桥也走得通。识别 / 校验 / 落盘的语义由 tests/skill/archive-install.test.ts
+// 锁，这里锁「安装入口」这一层。
+describe('installSkill', () => {
+  const REPO_URL = 'https://github.com/obra/skills';
+  /** 缺省暂存目录 = <AP_USER_DATA_DIR>/tmp（resolveTmpDir） */
+  const tmpDir = path.join(tmpRoot, 'tmp');
+  const skillMd = (slug: string, body: string): string =>
+    `---\nname: ${slug}\ndescription: 技能包\n---\n\n${body}\n`;
+  const categoryRow = (slug: string): { category: string } | undefined =>
+    getDb()
+      .prepare("SELECT category FROM skill_categories WHERE source = 'custom' AND slug = ?")
+      .get(slug) as { category: string } | undefined;
+
+  /** 仓库形态的归档（repo 规则：恒剥顶层 repo-main/） */
+  function repoArchive(slug: string, body = 'v1'): Buffer {
+    const zip = new AdmZip();
+    zip.addFile(`repo-main/skills/${slug}/SKILL.md`, Buffer.from(skillMd(slug, body), 'utf-8'));
+    return zip.toBuffer();
+  }
+  /** zip 文件形态的归档（zip 规则：<slug>/ 直接含 SKILL.md → 不剥，slug = 目录名） */
+  function zipArchive(slug: string, body = 'v1'): Buffer {
+    const zip = new AdmZip();
+    zip.addFile(`${slug}/SKILL.md`, Buffer.from(skillMd(slug, body), 'utf-8'));
+    return zip.toBuffer();
+  }
+  /** 往磁盘写一个 zip 文件并返回它的绝对路径（zipPath 用例用；同一路径可再写换内容） */
+  function writeZipFile(file: string, slug: string, body = 'v1'): string {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, zipArchive(slug, body));
+    return file;
+  }
+  /** 暂存目录里的 skill-install-* 文件名（升序） */
+  const installArchives = (): string[] =>
+    fs.existsSync(tmpDir)
+      ? fs.readdirSync(tmpDir).filter((f) => f.startsWith('skill-install-')).sort()
+      : [];
+
+  /** fetchZip 替身：记下去下载的地址，回给定的归档 */
+  function fetchReturning(buffer: Buffer): { fetchZip: (url: string) => Promise<Buffer>; received: string[]; calls: () => number } {
+    const received: string[] = [];
+    const fetchZip = vi.fn(async (url: string): Promise<Buffer> => {
+      received.push(url);
+      return buffer;
+    });
+    return { fetchZip, received, calls: () => fetchZip.mock.calls.length };
+  }
+
+  // 测试不得触真实网络：本组把全局 fetch 换成一碰就抛的桩。url 用例一律经 deps.fetchZip 注入
+  // 归档；直接调 executeResourceOp（没有注入口）的用例走本地 zip。实现若意外走了真实下载，
+  // 这里立刻红，而不是悄悄去连 GitHub。
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((): Promise<void> => {
+        throw new Error('测试不得触真实网络');
+      }),
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('形状先验：都给 / 都不给 / 非字符串 → 中文错误并列出期望形状与实际收到的键；不下载、不落临时文件', async () => {
+    const { fetchZip, calls } = fetchReturning(repoArchive('never-installed'));
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{}, /url 与 zipPath 须提供其中一个.*实际收到的键: \[\(空\)\]/],
+      [{ url: REPO_URL, zipPath: 'a.zip' }, /url 与 zipPath 只能提供一个.*实际收到的键: \[url, zipPath\]/],
+      [{ url: 42, category: 'x' }, /url 必须为字符串.*实际收到的键: \[url, category\]/],
+      [{ zipPath: ['/a.zip'] }, /zipPath 必须为字符串.*实际收到的键: \[zipPath\]/],
+      // 载荷被包进别的键（create_skill 实证过的形状）：把真正收到的键列出来
+      [{ _raw: { url: REPO_URL } }, /url 与 zipPath 须提供其中一个.*实际收到的键: \[_raw\]/],
+    ];
+    for (const [args, expected] of cases) {
+      await expect(prepareInstallSkill(args, wsId, { fetchZip, tmpDir }), JSON.stringify(args)).rejects.toThrow(expected);
+    }
+    expect(calls()).toBe(0);
+    expect(installArchives()).toEqual([]);
+    // op 直接调（不经桥）走同一套先验
+    await expect(executeResourceOp('installSkill', { url: REPO_URL, zipPath: 'a.zip' }, wsId)).rejects.toThrow(/只能提供一个/);
+    expect(calls()).toBe(0);
+  });
+
+  it('空白串与 null 视同没给：url 是空白、zipPath 有值 → 按 zipPath 走', async () => {
+    const zipFile = writeZipFile(path.join(tmpRoot, 'blank.zip'), 'blank-skill');
+    const { fetchZip, calls } = fetchReturning(repoArchive('x'));
+    const prep = await prepareInstallSkill({ url: '   ', zipPath: zipFile, category: null }, wsId, { fetchZip, tmpDir });
+    expect(prep.source).toBe(zipFile);
+    expect(prep.plans.map((p) => p.slug)).toEqual(['blank-skill']);
+    expect(calls()).toBe(0);
+  });
+
+  it('url 非白名单 host / 非 https / 缺 owner-repo → 中文错误拒绝，不下载', async () => {
+    const { fetchZip, calls } = fetchReturning(repoArchive('x'));
+    await expect(prepareInstallSkill({ url: 'https://gitee.com/octo/skills' }, wsId, { fetchZip, tmpDir })).rejects.toThrow('暂不支持 gitee.com');
+    await expect(prepareInstallSkill({ url: 'http://github.com/octo/skills' }, wsId, { fetchZip, tmpDir })).rejects.toThrow('https://');
+    await expect(prepareInstallSkill({ url: 'https://github.com/octo' }, wsId, { fetchZip, tmpDir })).rejects.toThrow('需含');
+    expect(calls()).toBe(0);
+    expect(installArchives()).toEqual([]);
+  });
+
+  it('url 三种形态：下载地址、标签与来源规则都取自地址解析（仓库 / archive 直链 → repo；Release 资产 → zip）', async () => {
+    const release = 'https://github.com/obra/skills/releases/download/v8/ppt-master-skill-v8.0.0.zip';
+    const cases = [
+      { url: REPO_URL, download: 'https://codeload.github.com/obra/skills/zip/HEAD', label: 'skills', origin: 'repo' },
+      { url: 'https://github.com/obra/skills/archive/HEAD.zip', download: 'https://github.com/obra/skills/archive/HEAD.zip', label: 'skills', origin: 'repo' },
+      { url: release, download: release, label: 'ppt-master-skill-v8.0.0', origin: 'zip' },
+    ];
+    for (const c of cases) {
+      const { fetchZip, received } = fetchReturning(repoArchive('shape-skill'));
+      const prep = await prepareInstallSkill({ url: c.url }, wsId, { fetchZip, tmpDir });
+      expect(received, c.url).toEqual([c.download]);
+      expect(prep, c.url).toMatchObject({ source: c.url, label: c.label, origin: c.origin });
+      fs.rmSync(prep.archivePath, { force: true });
+    }
+  });
+
+  it('zipPath：相对路径按调用方工作空间的目录解析；工作空间不存在 → 拒绝（不落到进程当前目录）', async () => {
+    const wsDir = path.join(tmpRoot, 'ws-dir');
+    writeZipFile(path.join(wsDir, 'pkg.zip'), 'rel-skill');
+    getDb()
+      .prepare(
+        `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+         VALUES ('ws-rel', '相对路径空间', '', ?, 0, '@owner:s', '📁')`,
+      )
+      .run(wsDir);
+    const { fetchZip, calls } = fetchReturning(repoArchive('x'));
+
+    const prep = await prepareInstallSkill({ zipPath: 'pkg.zip' }, 'ws-rel', { fetchZip, tmpDir });
+    expect(prep.source).toBe(path.join(wsDir, 'pkg.zip'));
+    expect(prep).toMatchObject({ label: 'pkg', origin: 'zip' });
+    expect(prep.plans.map((p) => p.slug)).toEqual(['rel-skill']);
+    fs.rmSync(prep.archivePath, { force: true });
+
+    await expect(prepareInstallSkill({ zipPath: 'pkg.zip' }, 'ws-missing', { fetchZip, tmpDir })).rejects.toThrow(/工作空间.*ws-missing/);
+    // 绝对路径不需要工作空间
+    const abs = await prepareInstallSkill({ zipPath: path.join(wsDir, 'pkg.zip') }, 'ws-missing', { fetchZip, tmpDir });
+    expect(abs.plans.map((p) => p.slug)).toEqual(['rel-skill']);
+    expect(abs.source).toBe(path.join(wsDir, 'pkg.zip'));
+    fs.rmSync(abs.archivePath, { force: true });
+    expect(calls()).toBe(0);
+    expect(installArchives()).toEqual([]);
+  });
+
+  it('zipPath：不存在 / 目录 / 非 .zip / 超过上限 → 逐项中文错误，不落临时文件', async () => {
+    const base = path.join(tmpRoot, 'zips');
+    fs.mkdirSync(path.join(base, 'folder.zip'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'plain.txt'), '这不是压缩包');
+    const big = path.join(base, 'big.zip');
+    fs.writeFileSync(big, '');
+    fs.truncateSync(big, MAX_SKILL_ARCHIVE_BYTES + 1); // 稀疏文件：只占 inode，不占盘
+    try {
+      const run = (name: string): Promise<InstallPrep> =>
+        prepareInstallSkill({ zipPath: path.join(base, name) }, wsId, { tmpDir });
+      await expect(run('nope.zip')).rejects.toThrow('zip 文件不存在');
+      await expect(run('folder.zip')).rejects.toThrow('普通文件');
+      await expect(run('plain.txt')).rejects.toThrow('.zip');
+      await expect(run('big.zip')).rejects.toThrow('超过大小上限');
+      expect(installArchives()).toEqual([]);
+    } finally {
+      fs.rmSync(big, { force: true });
+    }
+  });
+
+  // AGENTS.md 陷阱表「electron 的测试护栏不重定向 HOME」：os.homedir() 在 POSIX 上现读 $HOME，
+  // 这组在测试内把 HOME 指到临时目录（beforeAll 记原值并设、afterAll 还原并删）；没能重定向时
+  // 逐条 skip——绝不在真实家目录上跑。
+  describe('zipPath 的 ~ 按家目录展开', () => {
+    const realHome = process.env.HOME;
+    let fakeHome = '';
+    let redirected = false;
+
+    beforeAll(() => {
+      fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-install-home-'));
+      process.env.HOME = fakeHome;
+      redirected = os.homedir() === fakeHome;
+    });
+    afterAll(() => {
+      process.env.HOME = realHome;
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    });
+
+    it('~/… 与单独的 ~ 都按 os.homedir() 展开', async (ctx) => {
+      if (!redirected) ctx.skip();
+      const zipFile = writeZipFile(path.join(fakeHome, 'downloads', 'home-skill.zip'), 'home-skill');
+      const prep = await prepareInstallSkill({ zipPath: '~/downloads/home-skill.zip' }, wsId, { tmpDir });
+      // 展开到的是重定向后的家目录（os.homedir() 现读 $HOME）
+      expect(prep.source).toBe(zipFile);
+      expect(prep.source.startsWith(fakeHome + path.sep)).toBe(true);
+      expect(prep.plans.map((p) => p.slug)).toEqual(['home-skill']);
+    });
+
+    it('~user/… 不展开（不是家目录的写法），照普通路径解析——不存在就报不存在', async (ctx) => {
+      if (!redirected) ctx.skip();
+      await expect(prepareInstallSkill({ zipPath: '~nobody/x.zip' }, wsId, { tmpDir })).rejects.toThrow('zip 文件不存在');
+    });
+  });
+
+  it('prepare：下载 → 扫描 → 校验 → 归档落 tmp；返回 plans / overwrite / unchanged', async () => {
+    const buffer = repoArchive('ppt-master', 'v1');
+    const { fetchZip, received } = fetchReturning(buffer);
+    const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+    // 下载的是地址解析出的归档地址；标签 / 来源是 repo 规则
+    expect(received).toEqual(['https://codeload.github.com/obra/skills/zip/HEAD']);
+    expect(prep).toMatchObject({ source: REPO_URL, label: 'skills', origin: 'repo' });
+    expect(prep.plans.map((p) => p.slug)).toEqual(['ppt-master']);
+    // 全新技能：既不覆盖也不跳过
+    expect(prep.overwrite).toEqual([]);
+    expect(prep.unchanged).toEqual([]);
+    // 归档原样暂存在 tmp（安装时读回的就是这一份）
+    expect(installArchives()).toHaveLength(1);
+    expect(prep.archivePath).toBe(path.join(tmpDir, installArchives()[0]!));
+    expect(fs.readFileSync(prep.archivePath).equals(buffer)).toBe(true);
+
+    // 装上 v1 之后：同内容 → unchanged；新内容 → overwrite；别的技能 → 两边都不在
+    const installed = await executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, { background: false, installPrep: prep });
+    expect((installed as InstallSkillResult).imported.map((s) => s.outcome)).toEqual(['installed']);
+
+    const same = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: fetchReturning(repoArchive('ppt-master', 'v1')).fetchZip, tmpDir });
+    expect(same.unchanged).toEqual(['ppt-master']);
+    expect(same.overwrite).toEqual([]);
+    const next = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: fetchReturning(repoArchive('ppt-master', 'v2')).fetchZip, tmpDir });
+    expect(next.overwrite).toEqual(['ppt-master']);
+    expect(next.unchanged).toEqual([]);
+    const other = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: fetchReturning(repoArchive('brand-new')).fetchZip, tmpDir });
+    expect(other.overwrite).toEqual([]);
+    expect(other.unchanged).toEqual([]);
+
+    // 目录在而 .sha256 不在（手工拷进技能目录的）：安装核会把它换掉，卡片也要说「将覆盖」——宁可说大
+    const manual = path.join(getSkillsDir(), 'hand-copied');
+    fs.mkdirSync(manual, { recursive: true });
+    fs.writeFileSync(path.join(manual, 'SKILL.md'), skillMd('hand-copied', '手工'));
+    const overManual = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: fetchReturning(repoArchive('hand-copied')).fetchZip, tmpDir });
+    expect(overManual.overwrite).toEqual(['hand-copied']);
+  });
+
+  it('category：留空 / 空串 / 纯空白 / null 都视同没填（装完不写分类行）；显式分类 trim 后记行；非法分类名 → 拒绝且不下载', async () => {
+    const { fetchZip, calls } = fetchReturning(repoArchive('cat-skill'));
+    for (const category of [undefined, '', '   ', null]) {
+      const prep = await prepareInstallSkill({ url: REPO_URL, category }, wsId, { fetchZip, tmpDir });
+      expect(prep.plans.map((p) => p.slug), String(category)).toEqual(['cat-skill']);
+      fs.rmSync(prep.archivePath, { force: true });
+    }
+    // 留空装完：不写分类行（读侧按来源派生「未分类」）
+    const blankArgs = { url: REPO_URL, category: '' };
+    await executeResourceOp('installSkill', blankArgs, wsId, undefined, {
+      background: false,
+      installPrep: await prepareInstallSkill(blankArgs, wsId, { fetchZip, tmpDir }),
+    });
+    expect(categoryRow('cat-skill')).toBeUndefined();
+    // 显式分类：归一后记行
+    const explicitArgs = { url: REPO_URL, category: '  演示  ' };
+    await executeResourceOp('installSkill', explicitArgs, wsId, undefined, {
+      background: false,
+      installPrep: await prepareInstallSkill(explicitArgs, wsId, { fetchZip, tmpDir }),
+    });
+    expect(categoryRow('cat-skill')).toEqual({ category: '演示' });
+
+    // 非法分类名：校验先于下载
+    await expect(prepareInstallSkill({ url: REPO_URL, category: '坏\n分类' }, wsId, { fetchZip, tmpDir })).rejects.toThrow('分类名不能含换行');
+    await expect(prepareInstallSkill({ url: REPO_URL, category: 123 }, wsId, { fetchZip, tmpDir })).rejects.toThrow('分类名必须是字符串');
+    expect(calls()).toBe(6);
+  });
+
+  it('prepare：撞插件名 / 撞系统预置名 / 包里没有 SKILL.md / 不是压缩包 / 下载失败 → 拒绝，tmp 下没有 skill-install-* 残留', async () => {
+    seedPluginSkill(path.join(tmpRoot, 'plugins'), 'superpowers-plugin', 'brainstorming');
+    const run = (buffer: Buffer): Promise<InstallPrep> =>
+      prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: async () => buffer, tmpDir });
+    await expect(run(repoArchive('brainstorming'))).rejects.toThrow('插件 superpowers-plugin 已提供技能 brainstorming');
+    await expect(run(repoArchive('create-skill'))).rejects.toThrow('系统预置技能已使用该名字：create-skill');
+    const noSkill = new AdmZip();
+    noSkill.addFile('repo-main/README.md', Buffer.from('# 不是技能包'));
+    await expect(run(noSkill.toBuffer())).rejects.toThrow('未发现 SKILL.md');
+    await expect(run(Buffer.from('这不是压缩包'))).rejects.toThrow('不是有效的压缩包');
+    await expect(
+      prepareInstallSkill({ url: REPO_URL }, wsId, {
+        fetchZip: async () => {
+          throw new Error('下载停滞超过 30 秒，网络不稳定，请稍后重试');
+        },
+        tmpDir,
+      }),
+    ).rejects.toThrow('下载停滞超过 30 秒');
+    expect(installArchives()).toEqual([]);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'brainstorming'))).toBe(false);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'create-skill'))).toBe(false);
+  });
+
+  it('残留清扫按龄：满 1 小时的 skill-install-* 被清掉；新的与别的文件不动', async () => {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const stale = path.join(tmpDir, 'skill-install-stale.zip');
+    fs.writeFileSync(stale, 'old');
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(stale, past, past);
+    const fresh = path.join(tmpDir, 'skill-install-fresh.zip');
+    fs.writeFileSync(fresh, 'new');
+    const other = path.join(tmpDir, 'git-import-keep.zip');
+    fs.writeFileSync(other, 'keep');
+
+    await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip: fetchReturning(repoArchive('sweep-skill')).fetchZip, tmpDir });
+    expect(fs.existsSync(stale)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.readFileSync(fresh, 'utf-8')).toBe('new');
+    expect(fs.existsSync(other)).toBe(true);
+  });
+
+  it('op：有 prep → 从暂存归档安装并删除临时文件；返回 imported 与 nextStep（不再下载）', async () => {
+    const { fetchZip, calls } = fetchReturning(repoArchive('staged-skill'));
+    const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+    expect(calls()).toBe(1);
+
+    const result = (await executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, {
+      background: false,
+      installPrep: prep,
+    })) as InstallSkillResult;
+    // 装的是暂存的那一份，没有再下载
+    expect(calls()).toBe(1);
+    expect(result).toEqual({
+      source: REPO_URL,
+      imported: [
+        {
+          slug: 'staged-skill',
+          name: 'staged-skill',
+          description: '技能包',
+          dir: path.join(getSkillsDir(), 'staged-skill'),
+          files: 1,
+          bytes: expect.any(Number),
+          topLevel: ['SKILL.md'],
+          outcome: 'installed',
+        },
+      ],
+      failures: [],
+      nextStep: INSTALL_NEXT_STEP,
+    });
+    expect(INSTALL_NEXT_STEP).toContain('update_agent_capabilities');
+    expect(fs.readFileSync(path.join(getSkillsDir(), 'staged-skill', 'SKILL.md'), 'utf-8')).toContain('v1');
+    // 安装标记 = 卡前算出的内容 hash
+    expect(fs.readFileSync(path.join(getSkillsDir(), 'staged-skill', '.sha256'), 'utf-8')).toBe(prep.plans[0]!.hash);
+    expect(listInstalled().find((s) => s.slug === 'staged-skill')?.source).toBe('custom');
+    expect(fs.existsSync(prep.archivePath)).toBe(false);
+  });
+
+  it('op：没有 prep → 自己取归档（直接调 executeResourceOp 可走通），装完不留临时归档', async () => {
+    const zipFile = writeZipFile(path.join(tmpRoot, 'direct.zip'), 'direct-skill');
+    const result = (await executeResourceOp('installSkill', { zipPath: zipFile }, wsId)) as InstallSkillResult;
+    expect(result.source).toBe(zipFile);
+    expect(result.imported.map((s) => [s.slug, s.outcome])).toEqual([['direct-skill', 'installed']]);
+    expect(result.nextStep).toBe(INSTALL_NEXT_STEP);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'direct-skill', 'SKILL.md'))).toBe(true);
+    expect(installArchives()).toEqual([]);
+  });
+
+  it('op：内容未变 → imported 的 outcome 为 skipped（零写盘）；内容变了 → overwritten', async () => {
+    const file = writeZipFile(path.join(tmpRoot, 'idem.zip'), 'idem-skill', 'v1');
+    const install = async (): Promise<InstallSkillResult> =>
+      (await executeResourceOp('installSkill', { zipPath: file }, wsId)) as InstallSkillResult;
+    expect((await install()).imported.map((s) => s.outcome)).toEqual(['installed']);
+    const skillMdPath = path.join(getSkillsDir(), 'idem-skill', 'SKILL.md');
+    const past = new Date('2020-01-02T03:04:05.000Z');
+    fs.utimesSync(skillMdPath, past, past);
+    expect((await install()).imported.map((s) => s.outcome)).toEqual(['skipped']);
+    // 跳过 = 不动盘
+    expect(fs.statSync(skillMdPath).mtime).toEqual(past);
+    writeZipFile(file, 'idem-skill', 'v2');
+    expect((await install()).imported.map((s) => s.outcome)).toEqual(['overwritten']);
+    expect(fs.readFileSync(skillMdPath, 'utf-8')).toContain('v2');
+  });
+
+  it('op：暂存的归档已不在 → 自己重新取归档再安装；重新扫到的技能与确认时不同 → 拒绝、零写入', async () => {
+    // 归档被清走（残留清扫 / 用户清了临时目录）：按原参数再取一遍，装完同样不留暂存
+    const file = writeZipFile(path.join(tmpRoot, 'refetch.zip'), 'refetch-skill', 'v1');
+    const gone = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+    fs.rmSync(gone.archivePath);
+    const refetched = (await executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, {
+      background: false,
+      installPrep: gone,
+    })) as InstallSkillResult;
+    expect(refetched.imported.map((s) => s.outcome)).toEqual(['installed']);
+    expect(installArchives()).toEqual([]);
+
+    // 用户确认的是卡上列出的技能：重新取到的包技能变了就不能装
+    const swapped = writeZipFile(path.join(tmpRoot, 'swapped.zip'), 'confirmed-skill', 'v1');
+    const confirmed = await prepareInstallSkill({ zipPath: swapped }, wsId, { tmpDir });
+    fs.rmSync(confirmed.archivePath);
+    writeZipFile(swapped, 'other-skill', 'v1');
+    await expect(
+      executeResourceOp('installSkill', { zipPath: swapped }, wsId, undefined, { background: false, installPrep: confirmed }),
+    ).rejects.toThrow('与确认时扫描到的不一致');
+    expect(fs.existsSync(path.join(getSkillsDir(), 'confirmed-skill'))).toBe(false);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'other-skill'))).toBe(false);
+    expect(installArchives()).toEqual([]);
+  });
+
+  it('op：安装阶段抛错 → 错误回给调用方，暂存归档照样删除', async () => {
+    const file = writeZipFile(path.join(tmpRoot, 'corrupt.zip'), 'corrupt-skill');
+    const prep = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+    fs.writeFileSync(prep.archivePath, '确认之后被写坏的归档');
+    await expect(
+      executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, { background: false, installPrep: prep }),
+    ).rejects.toThrow('不是有效的压缩包');
+    expect(fs.existsSync(prep.archivePath)).toBe(false);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'corrupt-skill'))).toBe(false);
+  });
+
+  it('暂存表：stash → drop 删表项与临时文件（重复 drop / 未知键不报错）；同键重复 stash 不漏掉旧文件', async () => {
+    const a = await prepareInstallSkill({ zipPath: writeZipFile(path.join(tmpRoot, 'stash-a.zip'), 'stash-a') }, wsId, { tmpDir });
+    const b = await prepareInstallSkill({ zipPath: writeZipFile(path.join(tmpRoot, 'stash-b.zip'), 'stash-b') }, wsId, { tmpDir });
+    expect(installPrepCountForTest()).toBe(0);
+
+    stashInstallPrep('me:1:r1', a);
+    expect(installPrepCountForTest()).toBe(1);
+    // 同键再 stash：旧的那份先被丢掉（它的临时文件不漏）
+    stashInstallPrep('me:1:r1', b);
+    expect(installPrepCountForTest()).toBe(1);
+    expect(fs.existsSync(a.archivePath)).toBe(false);
+    expect(fs.existsSync(b.archivePath)).toBe(true);
+
+    dropInstallPrep('me:1:r1');
+    expect(installPrepCountForTest()).toBe(0);
+    expect(fs.existsSync(b.archivePath)).toBe(false);
+    // 文件已不在 / 表里没有这个键：不报错
+    expect(() => {
+      dropInstallPrep('me:1:r1');
+      dropInstallPrep('never-stashed');
+    }).not.toThrow();
+  });
+
+  it('确认载荷与安装结果同源：卡片说「将覆盖」的装完是 overwritten，说「相同将跳过」的装完是 skipped', async () => {
+    const file = writeZipFile(path.join(tmpRoot, 'tie.zip'), 'tie-skill', 'v1');
+    await executeResourceOp('installSkill', { zipPath: file }, wsId);
+
+    writeZipFile(file, 'tie-skill', 'v2');
+    const over = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+    expect(buildConfirmPayload('installSkill', { zipPath: file }, wsId, over)!.riskNote).toContain('将覆盖已装技能：tie-skill');
+    const overwritten = (await executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, { background: false, installPrep: over })) as InstallSkillResult;
+    expect(overwritten.imported.map((s) => s.outcome)).toEqual(['overwritten']);
+
+    const same = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+    expect(buildConfirmPayload('installSkill', { zipPath: file }, wsId, same)!.riskNote).toContain('内容与已装版本相同，将跳过');
+    const skipped = (await executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, { background: false, installPrep: same })) as InstallSkillResult;
+    expect(skipped.imported.map((s) => s.outcome)).toEqual(['skipped']);
+  });
+
+  // 真实链路：生产的卡前钩子（prepareInstallSkill）+ 真实 executor（executeResourceOp）+ 真实确认通道
+  //（agent-op-confirm，只把窗口换成假件）。桥文件自己的用例注入了钩子与 executor 替身，这里补上
+  // 「三段真的接在一起」的那一环——尤其是拒绝 / 子进程退出时的零写入与暂存清理。
+  describe('经确认桥端到端（生产卡前钩子 + 真实 executor + 真实确认通道）', () => {
+    const bridgeCtx = { background: false, callerInstanceId: 'me', childKey: 'me:1' };
+    let handle: typeof import('../../src/main/agent/resource-ops-bridge').handleResourceOpMessage;
+    let childKeyFor: typeof import('../../src/main/agent/resource-ops-bridge').childKeyFor;
+
+    beforeAll(async () => {
+      ({ handleResourceOpMessage: handle, childKeyFor } = await import('../../src/main/agent/resource-ops-bridge'));
+    });
+
+    /** 注入一个假窗口收集主进程广播给渲染层的载荷；run 结束后还原（第一个带 requestId 的是确认卡） */
+    async function withWindow<T>(run: (broadcasts: unknown[]) => Promise<T>): Promise<T> {
+      const broadcasts: unknown[] = [];
+      __setElectronApisForTest({
+        BrowserWindow: {
+          getAllWindows: () => [
+            {
+              isDestroyed: () => false,
+              webContents: {
+                send: (_channel: string, payload: unknown) => {
+                  broadcasts.push(payload);
+                },
+              },
+            },
+          ],
+        },
+      });
+      try {
+        return await run(broadcasts);
+      } finally {
+        __setElectronApisForTest(null);
+      }
+    }
+    const confirmCard = (broadcasts: unknown[]): AgentOpConfirmPayload | undefined =>
+      broadcasts.find((p) => typeof (p as { requestId?: unknown }).requestId === 'string') as AgentOpConfirmPayload | undefined;
+
+    it('无人在场（零窗口）→ 确认通道按拒绝收敛：零写入、暂存清空', async () => {
+      const zipFile = writeZipFile(path.join(tmpRoot, 'nobody.zip'), 'nobody-skill');
+      const send = vi.fn();
+      const consumed = await handle(
+        { type: 'resource-op', id: 'r-nobody', op: 'installSkill', args: { zipPath: zipFile } },
+        wsId, send, undefined, bridgeCtx,
+      );
+      expect(consumed).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'resource-op', id: 'r-nobody', error: expect.stringContaining('拒绝'),
+      }));
+      expect(fs.existsSync(path.join(getSkillsDir(), 'nobody-skill'))).toBe(false);
+      expect(installArchives()).toEqual([]);
+      expect(installPrepCountForTest()).toBe(0);
+    });
+
+    it('同意：先扫描暂存、再弹卡（卡挂起时还没写盘），卡上列出将安装的技能；同意后落盘、暂存清空', async () => {
+      await withWindow(async (broadcasts) => {
+        const zipFile = writeZipFile(path.join(tmpRoot, 'agree.zip'), 'agree-skill');
+        const send = vi.fn();
+        const done = handle(
+          { type: 'resource-op', id: 'r-agree', op: 'installSkill', args: { zipPath: zipFile, category: '演示' } },
+          wsId, send, undefined, bridgeCtx,
+        );
+        await vi.waitFor(() => expect(confirmCard(broadcasts)).toBeDefined());
+        expect(confirmCard(broadcasts)).toMatchObject({
+          workspaceId: wsId,
+          requester: { agentName: zipFile, op: 'installSkill', toolName: 'install_skill' },
+          diff: {
+            target: { kind: 'skill', name: zipFile, workspaceName: '测试空间' },
+            adds: [{ field: 'skills', ref: 'agree-skill' }],
+            fieldChanges: [{ field: 'source', after: zipFile }, { field: 'category', after: '演示' }],
+          },
+          riskNote: '将安装第三方技能（含指令与脚本）到本机',
+        });
+        // 卡挂起期间：技能目录一个文件都没写，扫描好的归档在暂存里
+        expect(fs.existsSync(path.join(getSkillsDir(), 'agree-skill'))).toBe(false);
+        expect(installPrepCountForTest()).toBe(1);
+        expect(installArchives()).toHaveLength(1);
+
+        await __resolveForTest(confirmCard(broadcasts)!.requestId, true);
+        await done;
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'resource-op', id: 'r-agree',
+          result: expect.objectContaining({
+            source: zipFile,
+            imported: [expect.objectContaining({ slug: 'agree-skill', outcome: 'installed' })],
+            nextStep: INSTALL_NEXT_STEP,
+          }),
+        }));
+        expect(fs.existsSync(path.join(getSkillsDir(), 'agree-skill', 'SKILL.md'))).toBe(true);
+        expect(categoryRow('agree-skill')).toEqual({ category: '演示' });
+        expect(installPrepCountForTest()).toBe(0);
+        expect(installArchives()).toEqual([]);
+      });
+    });
+
+    it('子进程退出：在途确认按拒绝收敛（键与 runtime-registry 同源）→ 零写入、暂存清空；在途标记解除', async () => {
+      await withWindow(async (broadcasts) => {
+        const zipFile = writeZipFile(path.join(tmpRoot, 'exit.zip'), 'exit-skill');
+        const send = vi.fn();
+        const done = handle(
+          { type: 'resource-op', id: 'r-exit', op: 'installSkill', args: { zipPath: zipFile } },
+          wsId, send, undefined, bridgeCtx,
+        );
+        await vi.waitFor(() => expect(confirmCard(broadcasts)).toBeDefined());
+        // runtime-registry 的 onExit 用的就是这个键（childKeyFor 单源派生）
+        resolvePendingByChildExit(childKeyFor('me', { pid: 1 }));
+        await done;
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'resource-op', id: 'r-exit', error: expect.stringContaining('运行时已退出'),
+        }));
+        expect(fs.existsSync(path.join(getSkillsDir(), 'exit-skill'))).toBe(false);
+        expect(installPrepCountForTest()).toBe(0);
+        expect(installArchives()).toEqual([]);
+
+        // 该子进程的在途标记已解除：下一个安装请求照常进卡前阶段、照常弹卡
+        broadcasts.length = 0;
+        const again = handle(
+          { type: 'resource-op', id: 'r-again', op: 'installSkill', args: { zipPath: zipFile } },
+          wsId, send, undefined, bridgeCtx,
+        );
+        await vi.waitFor(() => expect(confirmCard(broadcasts)).toBeDefined());
+        await __resolveForTest(confirmCard(broadcasts)!.requestId, false);
+        await again;
+        expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+          type: 'resource-op', id: 'r-again', error: expect.stringContaining('拒绝'),
+        }));
+        expect(installArchives()).toEqual([]);
+      });
+    });
   });
 });

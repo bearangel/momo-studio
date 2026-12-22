@@ -36,6 +36,22 @@ import {
 import { loadSkillCategoryDeps } from '../skill/category';
 import { normalizeOptionalSkillCategory, resolveSkillCategory } from '../skill/category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
+// install_skill 的归档安装核与下载（技能包安装通道设计 2026-12-22 §6.4）。两个模块的静态闭包
+//（paths / zip-uploader / category-rules / archive-install / skill-archive-base / plugin/assembly）
+// 都在本文件已有的静态闭包里，静态 import 不新增导入环（按编译产物的 require 图核对过）；它们对
+// agent/runtime-registry 没有静态依赖（设计 §4）
+import {
+  installSkillArchive,
+  scanSkillArchive,
+  validateSkillPlans,
+  type ArchiveOrigin,
+  type InstalledSkill,
+  type InstallOutcome,
+  type SkillPlan,
+} from '../skill/archive-install';
+import { archiveLabelOf, archiveOriginOf, fetchSkillArchive, resolveSkillSourceUrl } from '../skill/git-import';
+import { MAX_SKILL_ARCHIVE_BYTES } from '../skill/skill-archive-base';
+import { resolveTmpDir } from '../paths';
 import { parseSkillMd } from '../skill/loader';
 import { listRegistered, registerMcpDefinition } from '../mcp/host-manager';
 import { McpClient } from '../mcp/client';
@@ -48,11 +64,12 @@ import { getDb } from '../storage/db';
 import { isValidSlug } from '../marketplace/types';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { logger } from '../logger';
 import type { AgentOpConfirmPayload } from './agent-op-confirm';
 
-/** 白名单 op 枚举——桥面只放行这十二个入口（spec §6：桥不是通用 RPC 面） */
+/** 白名单 op 枚举——桥面只放行这十三个入口（spec §6：桥不是通用 RPC 面） */
 export const RESOURCE_OP_NAMES = [
   'list',
   'createAgent',
@@ -66,6 +83,7 @@ export const RESOURCE_OP_NAMES = [
   'describeAgent',
   'updateCapabilities',
   'updateProfile',
+  'installSkill',
 ] as const;
 
 /** op 执行上下文（spec 2026-11-12 §6）：background=后台派发；callerInstanceId=
@@ -73,21 +91,27 @@ export const RESOURCE_OP_NAMES = [
  *  桥接线（Task 10）从 spawn 上下文填充；缺省视为前台且无自身调用。
  *  sessionId（spec 2026-12-15-member-session-model-override §5.3 #12）= 发起本次 op 的
  *  回合所在会话：describeAgent 据此报该成员在**本会话**的实际模型（会话临时 ?? 成员配置 ??
- *  定义）；缺省 = 不知道会话，只报到成员配置这一层。 */
+ *  定义）；缺省 = 不知道会话，只报到成员配置这一层。
+ *  installPrep（技能包安装通道设计 2026-12-22 §6.4）= installSkill 专属：确认桥卡前阶段的
+ *  暂存，用户同意后随 ctx 交给 op——op 读它指向的暂存归档落盘。只有桥会填；缺省 = 没有暂存，
+ *  opInstallSkill 自己走一遍卡前阶段（op 保持可独立调用） */
 export interface OpContext {
   background: boolean;
   callerInstanceId?: string;
   sessionId?: string;
+  installPrep?: InstallPrep;
 }
 
 // ── 确认档位与确认载荷（spec 2026-11-12 §5.6/§7.1——桥面确认门的单一真相源）──
 
-/** 确认档位矩阵（spec §5.6）：updateProfile / updateSkill / updateMcp 恒确认；
+/** 确认档位矩阵（spec §5.6）：updateProfile / updateSkill / updateMcp / installSkill 恒确认；
  *  updateCapabilities 含任一非空 add（含加 skill）或 scope='definition' 需确认，
  *  纯 member 纯 remove（纯减权，方向安全可逆）免确认；其余 op（含全部既有
- *  create 族与只读族）一律 none。args 宽容读取（桥面在形状先验之前判档） */
+ *  create 族与只读族）一律 none。args 宽容读取（桥面在形状先验之前判档）。
+ *  installSkill 恒确认（技能包安装通道设计 §6.4）：安装第三方技能 = 把别人的指令与脚本写到
+ *  本机——卡在下载与扫描之后弹，但一次都不免确认 */
 export function confirmTierForOp(op: string, args: Record<string, unknown>): 'required' | 'none' {
-  if (op === 'updateProfile' || op === 'updateSkill' || op === 'updateMcp') return 'required';
+  if (op === 'updateProfile' || op === 'updateSkill' || op === 'updateMcp' || op === 'installSkill') return 'required';
   if (op === 'updateCapabilities') {
     if (args['scope'] === 'definition') return 'required';
     // add 类别集单源自 delta 模块（2026-11-13 审查跟进）：delta 未来扩容新
@@ -104,6 +128,7 @@ const OP_TOOL_NAMES: Readonly<Record<string, string>> = {
   updateProfile: 'update_agent_profile',
   updateSkill: 'update_skill',
   updateMcp: 'update_mcp',
+  installSkill: 'install_skill',
 };
 
 /**
@@ -170,14 +195,18 @@ function workspaceNameOf(workspaceId: string): string | undefined {
 
 /**
  * 确认卡结构化 diff（spec §7.1）——主进程真相源，renderer 只渲染。
- * 只对 tier=required 的 4 个 op 产出非 null；其余返回 null（桥面判档在前，
+ * 只对 tier=required 的 5 个 op 产出非 null；其余返回 null（桥面判档在前，
  * 不会对 none 档调用）。before 值一律省略（只展示 after，避免回显 prompt
  * 全文翻倍）；systemPrompt / skillMd 经 preview 截断。
+ * prep（技能包安装通道设计 2026-12-22 §6.4）= installSkill 的卡前结果：将安装 / 将覆盖 /
+ * 将跳过的技能都从它来。installSkill 没有 prep → 返回 null（桥按「确认载荷构建失败」
+ * fail-closed——卡前列不出的东西不给确认）。
  */
 export function buildConfirmPayload(
   op: string,
   args: Record<string, unknown>,
   workspaceId: string,
+  prep?: InstallPrep,
 ): Omit<AgentOpConfirmPayload, 'requestId' | 'expiresAt'> | null {
   const toolName = OP_TOOL_NAMES[op] ?? op;
   const wsName = workspaceNameOf(workspaceId);
@@ -303,6 +332,32 @@ export function buildConfirmPayload(
     };
   }
 
+  if (op === 'installSkill') {
+    if (!prep) return null;
+    // 分类只是展示（diff 是展示面）：归一与校验在 prepareInstallSkill 已经做过
+    const category = optStr(args['category'])?.trim();
+    const risks = ['将安装第三方技能（含指令与脚本）到本机'];
+    if (prep.overwrite.length > 0) risks.push(`将覆盖已装技能：${prep.overwrite.join('、')}`);
+    // 全部与已装内容相同才说「将跳过」；有新有旧时只报覆盖清单
+    if (prep.plans.length > 0 && prep.unchanged.length === prep.plans.length) risks.push('内容与已装版本相同，将跳过');
+    return {
+      workspaceId,
+      // 照 updateSkill 的既有做法：agentName 一栏放这次操作的对象（这里是来源地址或路径）
+      requester: { agentName: prep.source, op, toolName },
+      diff: {
+        target: targetWith('skill', prep.source),
+        // 卡片按既有渲染显示为「+ 技能 <slug>」——载荷形状与渲染层都不改
+        adds: prep.plans.map((p) => ({ field: 'skills' as const, ref: p.slug })),
+        removes: [],
+        fieldChanges: [
+          { field: 'source', after: prep.source },
+          ...(category ? [{ field: 'category', after: category }] : []),
+        ],
+      },
+      riskNote: risks.join('；'),
+    };
+  }
+
   return null;
 }
 
@@ -408,6 +463,7 @@ export async function executeResourceOp(
     case 'describeAgent': return opDescribeAgent(a, workspaceId, ctx);
     case 'updateCapabilities': return opUpdateCapabilities(a, workspaceId, ctx);
     case 'updateProfile': return opUpdateProfile(a, workspaceId, ctx);
+    case 'installSkill': return opInstallSkill(a, workspaceId, ctx?.installPrep);
     default: throw new Error(`未知 resource op: ${op}`);
   }
 }
@@ -1356,6 +1412,343 @@ function opUpdateSkill(a: Record<string, unknown>): UpdateSkillResult {
   // 写盘成功 → 全部在线成员池内重配置（触发源补全：技能内容下一轮生效）
   reconfigureAfterResourceWrite('技能更新', { slug });
   return { slug, name: def.name, refCount: refs.length, agentsUsingIt, needsRestart: agentsUsingIt > 0 };
+}
+
+// ── installSkill（技能包安装通道设计 2026-12-22 §6.4）——三个阶段 ──
+//   ① 卡前 prepareInstallSkill：形状先验 → 取归档（下载，或读本地 zip）→ 扫描 + 撞名校验 →
+//      归档暂存到 <userData>/tmp。只读技能目录、只写临时目录；注定失败的请求在这一步回错，
+//      不弹卡。确认桥在判档、后台链 fail-closed 之后调它，钩子抛错原样回子进程。
+//   ② 确认卡：桥用暂存里的 plans / overwrite / unchanged 建卡（buildConfirmPayload），
+//      逐个列出将安装与将覆盖的技能。
+//   ③ 用户同意之后 opInstallSkill：读暂存的归档交安装核落盘，删暂存。
+// op 保持可独立调用：没有暂存（或暂存的归档已被清走）时自己走一遍卡前阶段——单测直接调
+// executeResourceOp 不经桥也走得通。识别 / 校验 / 落盘的语义都在安装核
+//（skill/archive-install.ts），这里只管取归档、暂存与结果形状。
+
+/** install_skill 卡前阶段的产物：确认卡的依据，也是用户同意后安装的来源 */
+export interface InstallPrep {
+  /** 用户给的 url 原文，或解析后的 zipPath 绝对路径——确认卡上「来源」那一行 */
+  source: string;
+  /** 安装核的标签（根级 SKILL.md 没有 name 时取 slug）与来源规则（决定顶层目录怎么剥） */
+  label: string;
+  origin: ArchiveOrigin;
+  /** 暂存的归档：<tmpDir>/skill-install-<随机 id>.zip */
+  archivePath: string;
+  /** 扫描到的技能 */
+  plans: SkillPlan[];
+  /** 已装且内容不同的 slug——确认卡说「将覆盖」 */
+  overwrite: string[];
+  /** 已装且内容相同的 slug——确认卡说「将跳过」 */
+  unchanged: string[];
+}
+
+/** install_skill 返回：安装核的结果 + 一句下一步（装完的技能还没挂到任何智能体） */
+export interface InstallSkillResult {
+  source: string;
+  imported: InstalledSkill[];
+  failures: InstallOutcome['failures'];
+  nextStep: string;
+}
+
+/** 装完之后 agent 的下一步（配置代际：正在跑的那一轮不变，挂载后从下一轮起可用） */
+export const INSTALL_NEXT_STEP =
+  '技能已安装但未挂到任何智能体；要让当前智能体使用，请调用 update_agent_capabilities（add.skills 含上面的 slug）——挂载后从下一轮起可用。';
+
+/** 卡前阶段的注入口（仅测试）：下载实现与暂存目录 */
+export interface InstallPrepareDeps {
+  fetchZip?: (url: string) => Promise<Buffer>;
+  tmpDir?: string;
+}
+
+/** 暂存归档的文件名前缀（<tmpDir>/skill-install-<uuid>.zip） */
+const INSTALL_ARCHIVE_PREFIX = 'skill-install-';
+/**
+ * 残留暂存的龄期门槛：文件 mtime 距今满这么久才回收。按龄不按「见到就删」——确认要等用户
+ *（最长 10 分钟），别的 agent 进程可能正有一个在途的暂存；见了就删会让它落到「暂存已不在、
+ * 重新取归档」的兜底路径（能用，但白白再下载一次）。
+ */
+const INSTALL_STALE_MS = 60 * 60 * 1000;
+
+/** 形状先验里报错用的期望形状 */
+const INSTALL_SHAPE_HINT =
+  'install_skill 需要 url（GitHub / GitLab 仓库地址或 Release 的 zip 地址）与 zipPath（本地 zip 文件路径）二选一，都须为非空字符串；可选 category';
+
+/** install_skill 的来源：url 与 zipPath 之一（非空字符串） */
+interface InstallSource {
+  kind: 'url' | 'zipPath';
+  value: string;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** 入参值的人话描述（形状错误里点名收到了什么） */
+function describeArgValue(v: unknown): string {
+  if (Array.isArray(v)) return '数组';
+  if (typeof v === 'object') return '对象';
+  return typeof v === 'number' ? '数字' : typeof v === 'boolean' ? '布尔值' : typeof v;
+}
+
+function installShapeError(detail: string, a: Record<string, unknown>): Error {
+  return new Error(
+    `${detail}。期望形状：${INSTALL_SHAPE_HINT}。实际收到的键: [${Object.keys(a).join(', ') || '(空)'}]`,
+  );
+}
+
+/**
+ * 形状先验：url 与 zipPath 恰有一个非空字符串。null / undefined / 空白串都算没给（模型把
+ * 没用的那个写成空串是常态，不该因此报错）；出现了却不是字符串 → 报错并点名。
+ */
+function parseInstallSource(a: Record<string, unknown>): InstallSource {
+  const isGiven: Record<'url' | 'zipPath', boolean> = { url: false, zipPath: false };
+  for (const key of ['url', 'zipPath'] as const) {
+    const v = a[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'string') throw installShapeError(`${key} 必须为字符串（收到${describeArgValue(v)}）`, a);
+    isGiven[key] = v.trim() !== '';
+  }
+  if (isGiven.url === isGiven.zipPath) {
+    throw installShapeError(
+      isGiven.url ? 'url 与 zipPath 只能提供一个' : 'url 与 zipPath 须提供其中一个',
+      a,
+    );
+  }
+  const key = isGiven.url ? 'url' : 'zipPath';
+  return { kind: key, value: a[key] as string };
+}
+
+/**
+ * zipPath → 绝对路径：`~` 按家目录展开（os.homedir()，POSIX 上现读 $HOME）；相对路径按**调用方
+ * 工作空间的目录**解析——工作空间不存在就拒绝，不落到进程当前目录（那是主进程启动时所在的
+ * 位置，对用户毫无意义）。然后逐项校验：存在的普通文件、.zip 扩展名、不超过归档体积上限。
+ */
+function resolveZipPath(raw: string, workspaceId: string): string {
+  let p = raw;
+  if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) p = path.join(os.homedir(), p.slice(1));
+  if (!path.isAbsolute(p)) {
+    const workspaceDir = getWorkspace(workspaceId)?.directoryPath;
+    if (!workspaceDir) {
+      throw new Error(
+        `找不到工作空间 ${workspaceId}，无法按工作空间目录解析相对路径：${raw}（zipPath 请传绝对路径）`,
+      );
+    }
+    p = path.resolve(workspaceDir, p);
+  }
+  // 绝对路径也过一遍 resolve：只是字符串归一（消掉 .. 与多余分隔符，不碰文件系统），确认卡上的来源是规范写法
+  p = path.resolve(p);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(p);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw new Error(`zip 文件不存在：${p}`);
+    throw new Error(`无法访问 zip 文件：${p}（${code ?? errorMessage(err)}）`);
+  }
+  if (!stat.isFile()) throw new Error(`zipPath 必须指向普通文件（这里不是文件）：${p}`);
+  if (path.extname(p).toLowerCase() !== '.zip') throw new Error(`zipPath 必须是 .zip 文件：${p}`);
+  if (stat.size > MAX_SKILL_ARCHIVE_BYTES) throw new Error(`zip 文件超过大小上限（100MB）：${p}`);
+  return p;
+}
+
+/**
+ * 卡前阶段：取归档 → 扫描 → 撞名校验 → 暂存，回确认卡的依据（InstallPrep）。
+ * 只读技能目录、只写临时目录。任何一步失败都抛中文错误，且不留暂存——注定失败的请求
+ *（白名单外、路径不存在、下载失败、包里没有技能、撞名……）到不了确认卡。
+ * 同步的形状校验（来源二选一、地址解析、分类名）全部排在取归档之前：注定失败的请求不下载。
+ */
+export async function prepareInstallSkill(
+  a: Record<string, unknown>,
+  workspaceId: string,
+  deps: InstallPrepareDeps = {},
+): Promise<InstallPrep> {
+  const picked = parseInstallSource(a);
+  // category 留空（undefined / null / 空串 / 纯空白）同义，校验点唯一（normalizeOptionalSkillCategory）。
+  // 这里只校验、不带走归一结果：安装时仍从入参取，安装核落盘前会再归一一次
+  normalizeOptionalSkillCategory(a['category'] as string | null | undefined);
+
+  let label: string;
+  let origin: ArchiveOrigin;
+  let source: string;
+  let getArchive: () => Promise<Buffer>;
+  if (picked.kind === 'url') {
+    // 地址解析：仓库地址 → 默认分支归档；Release / archive 直链原样下载。白名单外、非 https、
+    // 缺 owner/repo 在这里拒
+    const resolved = resolveSkillSourceUrl(picked.value);
+    label = archiveLabelOf(resolved);
+    origin = archiveOriginOf(resolved);
+    source = picked.value;
+    const archiveUrl = resolved.url;
+    const fetchZip = deps.fetchZip ?? fetchSkillArchive;
+    getArchive = () => fetchZip(archiveUrl);
+  } else {
+    const zipPath = resolveZipPath(picked.value, workspaceId);
+    label = path.basename(zipPath).replace(/\.zip$/i, '');
+    origin = 'zip';
+    source = zipPath;
+    getArchive = async (): Promise<Buffer> => {
+      try {
+        return await fs.promises.readFile(zipPath);
+      } catch (err) {
+        throw new Error(`读取 zip 文件失败：${zipPath}（${errorMessage(err)}）`);
+      }
+    };
+  }
+
+  const tmpDir = deps.tmpDir ?? resolveTmpDir();
+  sweepStaleInstallArchives(tmpDir);
+  const buffer = await getArchive();
+  const archivePath = path.join(tmpDir, `${INSTALL_ARCHIVE_PREFIX}${randomUUID()}.zip`);
+  try {
+    // 识别 + 撞名校验（插件已提供 / 系统预置 / 包内重名）都在安装核；不过就抛
+    const plans = scanSkillArchive(buffer, label, origin);
+    validateSkillPlans(plans);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(archivePath, buffer);
+    const { overwrite, unchanged } = classifyAgainstInstalled(plans);
+    return { source, label, origin, archivePath, plans, overwrite, unchanged };
+  } catch (err) {
+    removeFileQuietly(archivePath);
+    throw err;
+  }
+}
+
+/**
+ * 将覆盖 / 将跳过：与安装核落盘时的判据同一条——已装的 `.sha256` 内容等于技能的内容 hash
+ * → 内容相同（跳过）；不等 → 覆盖。目录在而没有 `.sha256`（手工拷进技能目录的）也算覆盖：
+ * 安装核会把它整个换掉，卡片宁可把影响面说大、不说小。
+ */
+function classifyAgainstInstalled(plans: SkillPlan[]): { overwrite: string[]; unchanged: string[] } {
+  const overwrite: string[] = [];
+  const unchanged: string[] = [];
+  for (const plan of plans) {
+    const dir = path.join(getSkillsDir(), plan.slug);
+    if (readInstalledHash(dir) === plan.hash) unchanged.push(plan.slug);
+    else if (fs.existsSync(dir)) overwrite.push(plan.slug);
+  }
+  return { overwrite, unchanged };
+}
+
+/** 已装技能的内容 hash（安装核写的 `.sha256`）；没有标记文件 / 读不了 → undefined */
+function readInstalledHash(dir: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(dir, '.sha256'), 'utf-8').trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 用户同意之后：读暂存的归档交安装核落盘，删暂存。
+ * 没有暂存、或暂存的归档已被清走（残留清扫 / 用户清了临时目录）→ 按原参数自己再走一遍卡前
+ * 阶段——op 不硬依赖暂存。重新取到的包技能清单必须与用户确认时一致：卡上列的是技能，
+ * 清单变了就是未经确认的内容，拒绝并让 agent 重新发起。
+ */
+export async function opInstallSkill(
+  a: Record<string, unknown>,
+  workspaceId: string,
+  prep?: InstallPrep,
+): Promise<InstallSkillResult> {
+  let archive = prep;
+  if (archive === undefined || !fs.existsSync(archive.archivePath)) {
+    const fresh = await prepareInstallSkill(a, workspaceId);
+    if (prep !== undefined && !sameSkillSlugs(prep.plans, fresh.plans)) {
+      removeFileQuietly(fresh.archivePath);
+      throw new Error(
+        `安装包与确认时扫描到的不一致：重新获取后技能清单变了（确认时 [${prep.plans.map((p) => p.slug).join(', ')}]，` +
+          `现在 [${fresh.plans.map((p) => p.slug).join(', ')}]），已拒绝安装，请重新调用 install_skill`,
+      );
+    }
+    archive = fresh;
+  }
+  try {
+    const outcome = await installSkillArchive(
+      await fs.promises.readFile(archive.archivePath),
+      archive.label,
+      archive.origin,
+      { category: a['category'] as string | undefined },
+    );
+    logger.info('会话内安装技能包', {
+      label: archive.label,
+      imported: outcome.imported.map((s) => s.slug),
+      failures: outcome.failures.map((f) => f.slug),
+    });
+    return {
+      source: archive.source,
+      imported: outcome.imported,
+      failures: outcome.failures,
+      nextStep: INSTALL_NEXT_STEP,
+    };
+  } finally {
+    // 安装成功、安装抛错——暂存都不留
+    removeFileQuietly(archive.archivePath);
+  }
+}
+
+/** 两份扫描结果的技能清单是否相同（只比 slug 集合，不看顺序） */
+function sameSkillSlugs(a: SkillPlan[], b: SkillPlan[]): boolean {
+  const left = a.map((p) => p.slug).sort();
+  const right = b.map((p) => p.slug).sort();
+  return left.length === right.length && left.every((slug, i) => slug === right[i]);
+}
+
+/** 删一个文件，不在不报错；删不掉只 warn（暂存文件留在 tmp，下次卡前阶段按龄清扫回收） */
+function removeFileQuietly(file: string): void {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (err) {
+    logger.warn('删除安装暂存文件失败（留在 tmp，按龄清扫会回收）', { file, error: errorMessage(err) });
+  }
+}
+
+/**
+ * 残留暂存的清扫：上次崩溃 / 请求落定后没删干净的 skill-install-*，文件 mtime 距今满
+ * INSTALL_STALE_MS 才回收。尽力而为——读不了目录就当没有，删不掉只 warn，不让安装失败。
+ */
+function sweepStaleInstallArchives(tmpDir: string): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+  } catch {
+    return; // 目录还没有 / 读不了 = 没有可清的
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith(INSTALL_ARCHIVE_PREFIX)) continue;
+    const file = path.join(tmpDir, entry.name);
+    try {
+      if (now - fs.statSync(file).mtimeMs < INSTALL_STALE_MS) continue;
+      fs.rmSync(file, { force: true });
+    } catch (err) {
+      logger.warn('安装暂存残留清理失败', { file, error: errorMessage(err) });
+    }
+  }
+}
+
+/**
+ * 卡前阶段的暂存表（主进程内存；键 = `${childKey}:${请求 id}`，由确认桥写）。暂存的是
+ * 「用户确认的就是这一份归档」的那一份：同意后 op 读它落盘，其余出口（拒绝 / 超时 /
+ * 子进程退出 / 载荷构建失败 / 执行抛错）由桥 dropInstallPrep 删表项与临时文件。
+ */
+const installPreps = new Map<string, InstallPrep>();
+
+export function stashInstallPrep(key: string, prep: InstallPrep): void {
+  // 同键不该有第二份；真有就先丢掉旧的，别让它的临时文件漏在 tmp 里
+  dropInstallPrep(key);
+  installPreps.set(key, prep);
+}
+
+/** 删表项 + 临时文件（文件不在不报错；表里没有这个键 = 无事可做） */
+export function dropInstallPrep(key: string): void {
+  const prep = installPreps.get(key);
+  if (!prep) return;
+  installPreps.delete(key);
+  removeFileQuietly(prep.archivePath);
+}
+
+/** 【仅测试】暂存表里的条目数 */
+export function installPrepCountForTest(): number {
+  return installPreps.size;
 }
 
 // ── createMcp（先测后落库，spec §5.5：瞬态客户端不经进程池、失败零落库）──
