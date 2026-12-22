@@ -70,6 +70,7 @@ import { migration094 } from './094_team_capabilities';
 import { migration095 } from './095_skill_categories';
 import { migration096 } from './096_model_providers_stream_idle_timeout';
 import { migration097 } from './097_member_session_model_override';
+import { migration098 } from './098_momo_install_skill_tool';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1380,6 +1381,15 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 097_member_session_model_override.ts（约定同 032-096）。
     version: migration097.version,
     sql: migration097.sql,
+  },
+  {
+    // Momo 技能包安装工具回填（技能包安装通道设计稿 §6.4，spec
+    // 2026-12-22-skill-external-install-and-bundled-files）：agent 侧新增 install_skill，
+    // 内置 Momo 的 default_tools 整列替换为 64 项全集（090 的 63 项 + install_skill，
+    // 「资源创建」7 → 8）。先例 074-090。SQL 住在独立模块
+    // 098_momo_install_skill_tool.ts（约定同 032-097）。
+    version: migration098.version,
+    sql: migration098.sql,
   },
 ];
 

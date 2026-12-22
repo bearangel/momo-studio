@@ -81,8 +81,8 @@ describe('syncBuiltinPresetVersions', () => {
     syncBuiltinPresetVersions();
 
     const def = getAgentDefinition('builtin-general-assistant')!;
-    // 版本跟随 YAML（2026-11-30 v2.5.0：带队协作段增补——山海小队队长路由纪律）
-    expect(def.version).toBe('2.5.0');
+    // 版本跟随 YAML（2026-12-22 v2.6.0：技能包安装——defaultTools += install_skill）
+    expect(def.version).toBe('2.6.0');
     // 用户配置不被 YAML 覆盖（YAML 解析出的 provider/model 均为缺省值）
     expect(def.modelProviderId).toBe('user-provider');
     expect(def.modelName).toBe('user-model');

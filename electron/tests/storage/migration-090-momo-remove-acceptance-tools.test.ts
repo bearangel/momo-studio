@@ -12,7 +12,7 @@
 //
 // 覆盖：089 终态库上的真实升级路径（65 → 63）、替换而非并入、非目标行零改动、
 // 重复重放幂等、冻结名单与 ALL_BUILTIN_TOOLS 全集一致（含顺序——顺序即落库顺序）、
-// 末位哨兵（已随 097 移交）、YAML 与冻结名单一致。
+// 末位哨兵（已随 098 移交）、YAML 与冻结名单一致。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +26,10 @@ import {
   migration090,
   MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/090_momo_remove_acceptance_tools';
+// 末位哨兵已随迁移 098（Momo 技能包安装工具回填，63 → 64，技能包安装通道）移交：用例 D 的
+// 「与 ALL_BUILTIN_TOOLS 全集一致」、用例 E 的末位哨兵与用例 F 的 YAML 一致性改指 098；
+// 本文件 63 项名单与 SQL 保持冻结——用例 A-C 仍锁 090 自身行为
+import { MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/098_momo_install_skill_tool';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-mig090-test-${Date.now()}-${process.pid}`);
 
@@ -99,30 +103,33 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
     expect(readTools('momo')).toEqual(first);
   });
 
-  it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致）', () => {
-    expect([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
+  it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致；名单已随 098 移交）', () => {
+    // 末位哨兵随最新迁移移交：087（62 → 65）→ 090（Momo 验收工具删除，65 → 63，派发链摘出任务看板 P2）
+    // → 098（Momo 技能包安装工具回填，63 → 64，技能包安装通道）。
+    expect([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
     // 冻结名单文档声称「顺序即落库顺序」——与 catalog 注册顺序（模块注册序）锁死
-    expect([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
-    expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).toHaveLength(63);
-    expect(new Set(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS.length);
-    expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).not.toContain('accept_task');
-    expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).not.toContain('reject_task');
+    expect([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
+    expect(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).toHaveLength(64);
+    expect(new Set(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS.length);
+    // 090 的删除不被后续迁移带回
+    expect(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).not.toContain('accept_task');
+    expect(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).not.toContain('reject_task');
   });
 
-  it('用例 E：090 注册为顺延迁移（末位哨兵随 097 落地移交）', () => {
+  it('用例 E：090 注册为顺延迁移（末位哨兵随 098 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(97); // 末位哨兵随迁移 097（成员模型配置列与会话临时模型表）落地移交
+    expect(versions.at(-1)).toBe(98); // 末位哨兵随迁移 098（Momo 技能包安装工具回填）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });
 
-  it('用例 F：YAML 的 defaultTools 与冻结名单一致；版本 2.5.0（启动时按版本再同步内置预置）', () => {
+  it('用例 F：YAML 的 defaultTools 与冻结名单一致；版本 2.6.0（启动时按版本再同步内置预置）', () => {
     const file = path.resolve(__dirname, '../../resources/agents/general-assistant.yaml');
     const yaml = load(fs.readFileSync(file, 'utf8')) as {
       metadata: { version: string };
       spec: { defaultTools: Array<{ kind: string; ref: string }> };
     };
-    expect(yaml.metadata.version).toBe('2.5.0');
-    expect(yaml.spec.defaultTools.map((t) => t.ref)).toEqual([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS]);
+    expect(yaml.metadata.version).toBe('2.6.0');
+    expect(yaml.spec.defaultTools.map((t) => t.ref)).toEqual([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS]);
   });
 });

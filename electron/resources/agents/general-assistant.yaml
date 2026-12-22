@@ -34,12 +34,14 @@
 # 65 → 63（迁移 090 整列替换；版本号递增使启动时按版本再同步内置预置）。
 #
 # 2026-11-30 v2.5.0：+带队协作段（山海小队队长路由纪律，spec 2026-11-30-builtin-shanhai-team §5.4）
+#
+# 2026-12-22 技能包安装：defaultTools += install_skill（spec 2026-12-22-skill-external-install-and-bundled-files）
 apiVersion: v1
 kind: AgentDefinition
 metadata:
   name: Momo
   slug: general-assistant
-  version: 2.5.0
+  version: 2.6.0
   description: 系统默认的万能综合 agent：问答、写作、编码、终端、Git、网页与文件处理，一个入口全搞定。
   iconEmoji: "🐾"
 spec:
@@ -190,6 +192,8 @@ spec:
       ref: add_agent_member
     - kind: builtin
       ref: create_skill
+    - kind: builtin
+      ref: install_skill
     - kind: builtin
       ref: create_mcp
     - kind: builtin

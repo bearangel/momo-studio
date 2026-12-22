@@ -2,7 +2,7 @@
 //
 // 迁移 093 专项（oauth_connections + client_origin，清空 Client ID 后不再复用预注册
 // 客户端）：锁什么：
-//   - 093 已注册进 MIGRATIONS：version=93（末位哨兵已随 097 移交）、链升序完整
+//   - 093 已注册进 MIGRATIONS：version=93（末位哨兵已随 098 移交）、链升序完整
 //   - 092 终态库上的存量行升级后 client_origin 为 NULL（旧行零回填——升级前的连接
 //     都来自动态注册，NULL 即「自动获得」；store 的插入缺省路径测不出这一点，
 //     必须在迁移层裸 SQL 造存量行验证）
@@ -69,7 +69,7 @@ function columnsOf(db: DB, table: string): string[] {
 }
 
 describe('migration 093 —— 注册与升级兼容', () => {
-  it('093：oauth_connections 加 nullable 列 client_origin，存量行升级后为 NULL（链升序哨兵断言，末位已随 097 移交）', () => {
+  it('093：oauth_connections 加 nullable 列 client_origin，存量行升级后为 NULL（链升序哨兵断言，末位已随 098 移交）', () => {
     const { db, cleanup } = openTempDb();
     try {
       applyUpTo(db, 92);
@@ -81,7 +81,7 @@ describe('migration 093 —— 注册与升级兼容', () => {
         .get('conn-092') as { client_origin: string | null };
       expect(conn.client_origin).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(97); // 末位哨兵随迁移 097（成员模型配置列与会话临时模型表）落地移交
+      expect(versions.at(-1)).toBe(98); // 末位哨兵随迁移 098（Momo 技能包安装工具回填）落地移交
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
       cleanup();

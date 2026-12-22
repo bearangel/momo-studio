@@ -1,7 +1,8 @@
 // electron/src/main/agent/tools/resource-tools.ts
 //
-// 资源工具模块（spec 2026-11-09 资源创建 + spec 2026-11-12 能力管理 §5）：
-// 资源创建七工具 + 资源管理五工具，经 resource-ops 桥在主进程执行。
+// 资源工具模块（spec 2026-11-09 资源创建 + spec 2026-11-12 能力管理 §5 +
+// spec 2026-12-22-skill-external-install-and-bundled-files §6.4）：
+// 资源创建八工具（2026-12-22 +install_skill）+ 资源管理五工具，经 resource-ops 桥在主进程执行。
 // workspaceId 不经工具入参——主进程侧从 spawn 上下文注入（子进程不可伪造）。
 // callOp 构造注入：生产默认 requestResourceOp；测试注入 fake（momo-test-rules）。
 import type { LLMToolDef } from '../llm-provider';
@@ -30,6 +31,7 @@ const TOOL_TO_OP: Record<string, string> = {
   create_agent: 'createAgent',
   add_agent_member: 'addMember',
   create_skill: 'createSkill',
+  install_skill: 'installSkill',
   create_mcp: 'createMcp',
   create_team: 'createTeam',
   list_models: 'listModels',
@@ -47,6 +49,7 @@ const CATALOG_META: Record<string, ToolMeta> = {
   create_agent: { displayName: '创建 Agent', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
   add_agent_member: { displayName: '加工作空间成员', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
   create_skill: { displayName: '创建技能', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
+  install_skill: { displayName: '安装技能包', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
   create_mcp: { displayName: '接入 MCP', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
   create_team: { displayName: '组建团队', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
   list_models: { displayName: '查询模型清单', category: '资源创建', categoryEmoji: '🧱', defaultOn: false },
@@ -131,6 +134,21 @@ export class ResourceTools implements ToolModule {
             },
           },
           required: ['slug', 'skillMd'],
+        },
+      },
+      {
+        // 说明逐字取设计稿 §6.4 定稿（与 create_skill 分流：现成的包用本工具，起草的用
+        // create_skill）。没有无条件必填的参数——url / zipPath 二选一由 op 校验
+        name: 'install_skill',
+        description:
+          '安装别人做好的技能包。用户给出 GitHub / GitLab 仓库地址、GitHub Release 的 zip 地址，或本地 zip 文件路径时使用。url 与 zipPath 二选一。先下载并扫描，再弹用户确认卡，卡上列出将安装的技能（安装第三方技能 = 把它的指令和脚本写到本机）。同名技能会被覆盖，内容没变则跳过。装完的技能还没挂到任何智能体——要让它生效，再调 update_agent_capabilities（add.skills），会再弹一次确认卡。自己起草的新技能用 create_skill，不要用本工具。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            url: { type: 'string', description: 'GitHub / GitLab 仓库地址，或 GitHub Release 的 zip 地址（与 zipPath 二选一）' },
+            zipPath: { type: 'string', description: '本地 zip 文件路径，相对路径按当前工作空间目录解析（与 url 二选一）' },
+            category: { type: 'string', description: '可选：技能归属的分类名；留空 = 未分类' },
+          },
         },
       },
       {

@@ -119,9 +119,11 @@ describe('catalog 内联项 ↔ YAML 目录 slug 对应锁（评审补 2026-11-3
 });
 
 describe('general-assistant 2.5.0 带队纪律增补（spec §5.4）', () => {
-  it('manifest：version 2.5.0，systemPrompt 含「带队协作」段与四条路由关键词', () => {
+  it('manifest：version 跟随 YAML 当前值（2.6.0），systemPrompt 含「带队协作」段与四条路由关键词', () => {
     const { def } = readBuiltinManifestBySlug('general-assistant');
-    expect(def.version, 'general-assistant 版本应为 2.5.0').toBe('2.5.0');
+    // 带队纪律增补落在 2.5.0；版本断言跟随 YAML 当前值（2026-12-22 起为 2.6.0：技能包安装把
+    // install_skill 加进默认工具，spec 2026-12-22-skill-external-install-and-bundled-files §6.4）
+    expect(def.version, 'general-assistant 版本应为 2.6.0').toBe('2.6.0');
     expect(def.systemPrompt, 'systemPrompt 缺「带队协作」段头').toContain(
       '带队协作（协作会话中你是队长时）：',
     );
@@ -139,7 +141,7 @@ describe('general-assistant 2.5.0 带队纪律增补（spec §5.4）', () => {
     );
   });
 
-  describe('再同步保配置（存量行升级到 2.5.0，镜像 builtin-resync.test.ts）', () => {
+  describe('再同步保配置（存量行升级到 YAML 当前版本 2.6.0，镜像 builtin-resync.test.ts）', () => {
     const resyncRoot = path.join(os.tmpdir(), `ap-shanhai-resync-${Date.now()}`);
 
     /** 种子：模拟 2.4.0 存量行——用户已配模型 + thinkingJson + deniedTools（升级不得清空）。 */
@@ -172,14 +174,14 @@ describe('general-assistant 2.5.0 带队纪律增补（spec §5.4）', () => {
       delete process.env.AP_USER_DATA_DIR;
     });
 
-    it('2.4.0 存量行升级到 2.5.0：带队协作段到达，用户配置原值保留', () => {
+    it('2.4.0 存量行升级到 2.6.0：带队协作段到达，用户配置原值保留', () => {
       seedLegacyRow();
 
       syncBuiltinPresetVersions();
 
       const def = getAgentDefinition('builtin-general-assistant')!;
-      // 版本跟随 YAML（2026-11-30 v2.5.0：带队协作段增补）
-      expect(def.version).toBe('2.5.0');
+      // 版本跟随 YAML 当前值（2026-12-22 起为 2.6.0；带队协作段增补落在 2.5.0）
+      expect(def.version).toBe('2.6.0');
       expect(def.systemPrompt, '再同步后 prompt 缺带队协作段').toContain(
         '带队协作（协作会话中你是队长时）：',
       );
