@@ -58,7 +58,7 @@ import {
 import { MAX_SKILL_ARCHIVE_BYTES } from '../../src/main/skill/skill-archive-base';
 import { closeDb, runMigrations } from '../../src/main/storage/db';
 import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
-import { upsertPlugin } from '../../src/main/plugin/registry';
+import { seedPluginSkill } from './plugin-skill-fixture';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-git-import-${Date.now()}`);
 const skillsDir = path.join(tmpRoot, 'skills');
@@ -789,24 +789,8 @@ describe('直链导入 — 两种直链的识别规则与 label', () => {
 
 // ─── 扫描阶段撞名：校验在建会话之前——不过就抛 ──────────────────────────────────
 describe('扫描阶段撞名（校验在建立会话之前）', () => {
-  /** dev 源插件提供技能 <slug>（listAllPluginSkills 真实扫描链） */
-  function seedPluginSkill(pluginId: string, slug: string): void {
-    const root = path.join(tmpRoot, 'plugins', pluginId);
-    fs.mkdirSync(path.join(root, 'skills', slug), { recursive: true });
-    fs.writeFileSync(
-      path.join(root, 'skills', slug, 'SKILL.md'),
-      `---\nname: ${slug}\ndescription: 插件技能\n---\n`,
-    );
-    const manifest = JSON.stringify({
-      id: pluginId, name: pluginId, version: '1.0.0', description: '',
-      components: { skills: './skills' },
-    });
-    fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
-    upsertPlugin({
-      id: pluginId, version: '1.0.0', manifestJson: manifest, state: 'active',
-      source: 'dev', sourcePath: root, installedAt: new Date().toISOString(),
-    });
-  }
+  // dev 源插件提供技能 <slug>（listAllPluginSkills 真实扫描链）——共享夹具
+  const pluginsRoot = path.join(tmpRoot, 'plugins');
 
   const scanWith = (entries: Record<string, string>) =>
     scanGitRepoSkills('https://github.com/obra/superpowers', {
@@ -827,7 +811,7 @@ describe('扫描阶段撞名（校验在建立会话之前）', () => {
   });
 
   it('撞插件已提供的技能名 → scan 拒绝（此前只有 zip 上传拦），不建会话', async () => {
-    seedPluginSkill('superpowers-plugin', 'brainstorming');
+    seedPluginSkill(pluginsRoot, 'superpowers-plugin', 'brainstorming');
     await expect(
       scanWith({ 'superpowers-main/skills/brainstorming/SKILL.md': SKILL_MD('Brainstorming', '副本') }),
     ).rejects.toThrow('插件 superpowers-plugin 已提供技能 brainstorming，无需导入副本');

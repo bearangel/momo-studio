@@ -62,7 +62,7 @@ import {
 } from '../../src/main/skill/zip-uploader';
 import { SkillInstallPartialError } from '../../src/main/skill/archive-install';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
-import { upsertPlugin } from '../../src/main/plugin/registry';
+import { seedPluginSkill } from './plugin-skill-fixture';
 import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
 import { logger } from '../../src/main/logger';
 
@@ -168,25 +168,6 @@ async function thrownBy(run: () => Promise<unknown>): Promise<unknown> {
   } catch (err) {
     return err;
   }
-}
-
-/** dev 源插件提供技能 <slug>（listAllPluginSkills 真实扫描链） */
-function seedPluginSkill(pluginId: string, slug: string): void {
-  const root = path.join(tmpRoot, 'plugins', pluginId);
-  fs.mkdirSync(path.join(root, 'skills', slug), { recursive: true });
-  fs.writeFileSync(
-    path.join(root, 'skills', slug, 'SKILL.md'),
-    `---\nname: ${slug}\ndescription: 插件技能\n---\n`,
-  );
-  const manifest = JSON.stringify({
-    id: pluginId, name: pluginId, version: '1.0.0', description: '',
-    components: { skills: './skills' },
-  });
-  fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
-  upsertPlugin({
-    id: pluginId, version: '1.0.0', manifestJson: manifest, state: 'active',
-    source: 'dev', sourcePath: root, installedAt: new Date().toISOString(),
-  });
 }
 
 describe('skill zip 上传 — 模式 B（单子目录包裹，向后兼容）', () => {
@@ -419,7 +400,7 @@ describe('skill zip 上传 — 错误场景', () => {
 // ─── 同名拦截：校验阶段整包全有或全无（设计 §6.1 落盘第 1、2 步）────────────────
 describe('skill zip 上传 — 同名拦截（插件技能 / 系统预置技能）', () => {
   it('插件已提供同名 slug → 拒绝 + 人话「插件 {id} 已提供技能 {slug}，无需导入副本」', async () => {
-    seedPluginSkill('superpowers', 'brainstorming');
+    seedPluginSkill(path.join(tmpRoot, 'plugins'), 'superpowers', 'brainstorming');
     await expect(uploadSkillZip(makeSkillZip('brainstorming', '副本'), 'brainstorming.zip')).rejects.toThrow(
       '插件 superpowers 已提供技能 brainstorming，无需导入副本',
     );
@@ -435,7 +416,7 @@ describe('skill zip 上传 — 同名拦截（插件技能 / 系统预置技能�
   });
 
   it('无插件同名 → 照常导入（拦截不误伤正常上传）', async () => {
-    seedPluginSkill('superpowers', 'brainstorming');
+    seedPluginSkill(path.join(tmpRoot, 'plugins'), 'superpowers', 'brainstorming');
     const result = await uploadSkillZip(makeSkillZip('my-own-skill', '正常'), 'my-own-skill.zip');
     expect(result).toHaveLength(1);
     expect(fs.existsSync(path.join(skillsDir, 'my-own-skill', 'SKILL.md'))).toBe(true);
@@ -596,7 +577,7 @@ describe('skill zip 上传 — 可选分类', () => {
 
   it('第 2 个技能撞插件名：整包拒绝，第 1 个也不落盘、不记分类', async () => {
     // 插件占位：blocked-skill 由插件提供
-    seedPluginSkill('cat-plugin', 'blocked-skill');
+    seedPluginSkill(path.join(tmpRoot, 'plugins'), 'cat-plugin', 'blocked-skill');
 
     const zip = makeZip({
       'a-first-ok/SKILL.md': '---\nname: first-ok\ndescription: 先处理\n---\n',
