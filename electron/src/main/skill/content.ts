@@ -4,9 +4,9 @@
 // 列出附属文件，给详情面板当数据源。
 //
 // **只读、不依赖 electron 的纯模块**（node:fs / node:path / js-yaml，外加复用 loader.ts 的
-// 分离正则与行尾归一）——「在文件夹中显示」归 IPC handler。**不抛错**：目录不在、
-// SKILL.md 读不了、frontmatter 解析不出，都退化成空值（frontmatter 为 null 时
-// body = 全文），不让详情面板整段报错。
+// 分离正则与行尾归一、skill-archive-base.ts 的 UTF-8 截断边界回退）——「在文件夹中显示」
+// 归 IPC handler。**不抛错**：目录不在、SKILL.md 读不了、frontmatter 解析不出，都退化成
+// 空值（frontmatter 为 null 时 body = 全文），不让详情面板整段报错。
 //
 // 读出的文本（skillMd / body）行尾归一为 \n，与 loader.ts 的 parseSkillMd 同一份
 // 归一、同一个分离正则——所以 body 恒为 skillMd 的后缀。
@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { load as yamlLoad } from 'js-yaml';
 import { FRONTMATTER_RE, normalizeLineEndings } from './loader';
+import { utf8Boundary } from './skill-archive-base';
 import type { SkillFrontmatter } from './types';
 
 /** SKILL.md 的读取上限（字节）：文件超过它即截断并标 truncated */
@@ -126,35 +127,6 @@ function readSkillMd(filePath: string): SkillMdText | null {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-/** UTF-8 多字节序列里首字节之后的续字节都是 10xxxxxx */
-function isContinuationByte(byte: number): boolean {
-  return (byte & 0xc0) === 0x80;
-}
-
-/** 首字节声明的序列长度；ASCII 与非法首字节按 1 算 */
-function utf8SequenceLength(lead: number): number {
-  if (lead >= 0xc2 && lead <= 0xdf) return 2;
-  if (lead >= 0xe0 && lead <= 0xef) return 3;
-  if (lead >= 0xf0 && lead <= 0xf4) return 4;
-  return 1;
-}
-
-/**
- * buf[0, end) 若切在多字节字符中间，退到该字符首字节之前；返回新的结束位置（只减不增）。
- * 末尾最多 3 个续字节可能属于被切开的序列：回看它们前面的首字节，它声明的长度比
- * 「首字节 + 已有续字节」还长，就是切在字符中间了。末字节本身是首字节（后面一个
- * 续字节都没跟上）同理。源文件自带的非法字节不在这里处理——那是文件自己的问题，
- * 不是截断造成的。
- */
-function utf8Boundary(buf: Buffer, end: number): number {
-  let continuationBytes = 0;
-  while (continuationBytes < 3 && isContinuationByte(buf[end - 1 - continuationBytes] ?? 0)) {
-    continuationBytes += 1;
-  }
-  const leadIndex = end - 1 - continuationBytes;
-  return utf8SequenceLength(buf[leadIndex] ?? 0) > continuationBytes + 1 ? leadIndex : end;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

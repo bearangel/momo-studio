@@ -6,11 +6,18 @@
 // 用 js-yaml 的 load（manifest-parser 同款），CJS 友好无 ESM 冲突。
 // 正则分离 frontmatter/body 后对捕获组做显式判空（noUncheckedIndexedAccess 下
 // 捕获组类型为 string | undefined）。
+//
+// 另有 readSkillResource——readResource 的 Layer 3（设计 2026-12-22 §6.6）：读技能目录下的
+// 资源文件。path 是目录时列目录，二进制只报大小与路径，大文本截断到 256KB。
+// 导入纪律：本文件被 content.ts 引用，不能再反向 import content.ts——截断要用的
+// utf8Boundary 住在叶子模块 skill-archive-base.ts；列目录复用 bundled-files.ts 的扫描。
 
 import { load as yamlLoad } from 'js-yaml';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { utf8Boundary } from './skill-archive-base';
+import { listDirLines } from './bundled-files';
 import type { SkillDefinition, SkillFrontmatter } from './types';
 
 /** 匹配 --- 包围的 YAML frontmatter + 其后的 Markdown 正文。
@@ -67,14 +74,31 @@ export function parseSkillMd(content: string, cachePath: string): SkillDefinitio
   };
 }
 
+/** 单个资源文件返回给模型的上限（字节）：超过即截断并注明总大小（与 SKILL_MD_MAX_BYTES 同值） */
+export const SKILL_RESOURCE_MAX_BYTES = 256 * 1024;
+/** 列目录至多列出的条目数：超过即停在这里并注明另有几项 */
+export const SKILL_DIR_LIST_MAX = 200;
+/** 二进制嗅探窗口（字节）：文件开头这么多字节里出现 NUL 字节即按二进制处理 */
+const SKILL_BINARY_SNIFF_BYTES = 8 * 1024;
+
 /**
- * 读取 skill 目录下的附加资源文件（相对于 skill cachePath）。文件不存在会抛 fs 错误。
+ * 读取 skill 目录下的附加资源文件（相对于 skill cachePath）——readResource 的 Layer 3
+ * （设计 2026-12-22 §6.6）。三种返回形态：
+ *   - 目录（解析后是目录，或 path 以 / 结尾）：一层清单（bundled-files.ts 的 listDirLines）。
+ *     以 / 结尾却不是目录、或根本不存在 → 抛「目录不存在：<path>」。
+ *   - 二进制（开头 SKILL_BINARY_SNIFF_BYTES 字节含 NUL——ppt / 图片 / 音频，读出来是乱码）：
+ *     不读内容，只返回「[二进制文件] <path>（N 字节）——未读取内容；用 bash 处理，绝对路径：<绝对路径>」。
+ *   - 文本：不超过 SKILL_RESOURCE_MAX_BYTES 时原样返回（与改动前的 readFileSync 逐字相同）；
+ *     超过则只返回前 SKILL_RESOURCE_MAX_BYTES 字节（截断点退到 UTF-8 字符边界），末尾注明
+ *     文件总大小。行尾不归一。
  *
  * 安全：对解析后的路径做沙箱检查，防止 LLM 通过 resourcePath（如 `../../etc/passwd`、
- * 绝对路径或符号链接）读取 cachePath 之外的文件。优先对已存在的目标做 realpath 校验；
- * 目标尚不存在时回退到父目录校验。
+ * 绝对路径或符号链接）读取 cachePath 之外的文件——目录路径同样先过这道校验，越界的目录
+ * 不列清单。优先对已存在的目标做 realpath 校验；目标尚不存在时回退到父目录校验。
  */
 export function readSkillResource(cachePath: string, resourcePath: string): string {
+  // 以 / 结尾的 path 按目录处理。空串与 '.' 解析后就是技能根目录，走下面的目录分支。
+  const wantsDir = resourcePath.endsWith('/');
   const fullPath = path.resolve(cachePath, resourcePath);
   const realCachePath = realpathSync(cachePath);
 
@@ -86,12 +110,55 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
     try {
       realAnchor = realpathSync(path.dirname(fullPath));
     } catch {
-      throw new Error(`资源路径无效: ${resourcePath}`);
+      // 目标与它的父目录都解析不出。目录形态的路径走到这里就是「目录不存在」
+      throw new Error(wantsDir ? `目录不存在：${resourcePath}` : `资源路径无效: ${resourcePath}`);
     }
   }
   // 解析后的真实路径必须在 cachePath 目录内（防 ../ 与符号链接穿越）
   if (realAnchor !== realCachePath && !realAnchor.startsWith(realCachePath + path.sep)) {
     throw new Error(`资源路径越界: ${resourcePath}`);
   }
-  return readFileSync(fullPath, 'utf-8');
+
+  const stat = statSync(fullPath, { throwIfNoEntry: false });
+  if (wantsDir && stat?.isDirectory() !== true) {
+    // 不存在，或以 / 结尾却解析到了一个文件：没有这样的目录
+    throw new Error(`目录不存在：${resourcePath}`);
+  }
+  if (stat?.isDirectory()) {
+    return listDirLines(fullPath, SKILL_DIR_LIST_MAX).join('\n');
+  }
+  // 文件。文件形态的不存在路径照旧由 open 抛 ENOENT（既有行为）
+  return readResourceFile(fullPath, resourcePath);
+}
+
+/**
+ * 读一个资源文件（调用方已过越界校验、已排除目录）。
+ * 至多读 SKILL_RESOURCE_MAX_BYTES + 1 字节——多读的 1 个字节用来判断「后面还有」，
+ * 不把整个大文件读进内存；截断的字符边界从切点之前的字节回看，不需要读到切点之后。
+ */
+function readResourceFile(fullPath: string, resourcePath: string): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(fullPath, 'r');
+    const buf = Buffer.allocUnsafe(SKILL_RESOURCE_MAX_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const bytesRead = readSync(fd, buf, total, buf.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    const size = fstatSync(fd).size;
+    // 二进制判定只看开头 SKILL_BINARY_SNIFF_BYTES 字节；先于大文本截断
+    if (buf.subarray(0, Math.min(total, SKILL_BINARY_SNIFF_BYTES)).includes(0)) {
+      return `[二进制文件] ${resourcePath}（${size} 字节）——未读取内容；用 bash 处理，绝对路径：${fullPath}`;
+    }
+    const truncated = total > SKILL_RESOURCE_MAX_BYTES;
+    // 截断点若切在多字节字符中间，退到该字符的首字节之前
+    const end = truncated ? utf8Boundary(buf, SKILL_RESOURCE_MAX_BYTES) : total;
+    const text = buf.subarray(0, end).toString('utf8');
+    if (!truncated) return text;
+    return `${text}\n\n…（文件共 ${size} 字节，已截断；需要更多用 bash 分段读取）`;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }

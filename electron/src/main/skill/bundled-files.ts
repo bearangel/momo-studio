@@ -22,6 +22,10 @@
 //     被截断的目录计数只是下界，写成 `名字/（N+）` 并向祖先传播；根目录里没处理的条目计入
 //     末行「另有 N 项未列出」的 N。降序与目录内的处理都按名字升序，排在截断点之前的计数仍精确
 //   - 目录不存在 / 读不了：没有清单，不抛（清单是附带信息，不能让 loadSkill 失败）
+//
+// readResource 列目录（设计 §6.6）复用同一套扫描：listDirLines(dir, maxEntries) 返回被列目录的
+// 一层条目（不展开子项），条目写法、跳过规则、访问条目预算与（N+）的写法都与清单相同；
+// 至多 maxEntries 项，超出停在那里并加一行「（另有 N 项）」。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -212,6 +216,30 @@ function fileListLines(dir: string): string[] {
 export function listBundledFiles(dir: string): string {
   const lines = fileListLines(dir);
   return lines.length === 0 ? '' : lines.join('\n');
+}
+
+/**
+ * 一层目录清单（readResource 列目录用，设计 §6.6）：返回清单的各行；没有可列的条目 → 空数组。
+ *
+ * 条目写法与附带文件清单相同（formatEntry）——目录在前、各组内名字升序，目录带递归文件数、
+ * 文件带字节数——但只列 dir 这一层，不展开子项。跳过规则、访问条目预算与（N+）的写法照旧；
+ * 每次调用各有一份预算，所以一次列目录至多花 SKILL_FILE_SCAN_MAX_ENTRIES 个条目的成本。
+ *
+ * 至多列 maxEntries 项，按清单顺序截断，其后加一行「（另有 N 项）」——N 是没列出的条目数，
+ * 加上这一层因预算用完而没处理的条目数（被列的目录自己就有上万个条目时才会出现后者）。
+ *
+ * 被列的目录按「非技能根」扫描（scanDir 的 depth 传 1）：SKILL.md 在这里只是目录里真实存在的
+ * 一个文件，照列；子项也不必留给清单展开。目录不存在 / 读不了：空数组，不抛（目录在不在由
+ * 调用方先判——readResource 对不存在的目录要报「目录不存在」）。
+ */
+export function listDirLines(dir: string, maxEntries: number): string[] {
+  const result = scanDir(dir, 1, { visited: 0 });
+  const entries = result.entries;
+  if (entries.length <= maxEntries && result.unprocessed === 0) return entries.map(formatEntry);
+  const listed = Math.min(entries.length, maxEntries);
+  // N = 没列出的 + 这一层没处理的
+  const rest = entries.length - listed + result.unprocessed;
+  return [...entries.slice(0, listed).map(formatEntry), `（另有 ${rest} 项）`];
 }
 
 /**

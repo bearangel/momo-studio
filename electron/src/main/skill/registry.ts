@@ -5,7 +5,7 @@
 //
 //   Layer 1  getIndex()        frontmatter 摘要（~100 tokens/skill），始终注入 system prompt
 //   Layer 2  loadFull(slug)    技能目录头部 + 完整 SKILL.md 正文（~2-3k tokens），LLM 主动调 loadSkill 加载
-//   Layer 3  loadResource(...) 附加资源文件，LLM 主动调 readResource 读取
+//   Layer 3  loadResource(...) 附加资源文件，LLM 主动调 readResource 读取；path 是目录时返回一层清单
 //
 // 同一 skill 重复注册会覆盖（以 slug 为 key），便于热更新。
 
@@ -53,7 +53,11 @@ export class SkillRegistry {
     return buildSkillHeader(def.cachePath, def.slug) + def.body;
   }
 
-  /** 读取附加资源文件（Layer 3 — LLM 通过 readResource 虚拟工具触发）。 */
+  /**
+   * 读取附加资源文件（Layer 3 — LLM 通过 readResource 虚拟工具触发）。
+   * path 是目录（或以 / 结尾）时返回一层清单；二进制文件只返回大小与绝对路径；
+   * 超过 SKILL_RESOURCE_MAX_BYTES 的文本截断并注明总大小（分支都在 readSkillResource）。
+   */
   loadResource(slug: string, resourcePath: string): string {
     const def = this.skills.get(slug);
     if (!def) throw new Error(`Skill 不存在: ${slug}`);

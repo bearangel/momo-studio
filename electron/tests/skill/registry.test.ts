@@ -95,6 +95,51 @@ describe('skill/registry', () => {
     expect(res).toContain('项A');
   });
 
+  // 2026-12-22 §6.6：readResource 的 path 是目录时返回一层清单——与 loadSkill 头部同一种条目写法
+  it('loadResource 列目录：path 是目录 / 以 / 结尾 / 为空 → 该目录的一层清单（目录带递归文件数、文件带字节数）', () => {
+    const skillDir = path.join(tmpDir, 'dir-skill');
+    const skillMd = '---\nname: dir-skill\ndescription: 带目录\n---\n正文';
+    fs.mkdirSync(path.join(skillDir, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(skillDir, 'refs'));
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), skillMd);
+    fs.writeFileSync(path.join(skillDir, 'scripts', 'run.py'), 'print(1)\n');
+    fs.writeFileSync(path.join(skillDir, 'refs', 'checklist.md'), '# 检查清单\n');
+
+    const registry = new SkillRegistry();
+    registry.register(skillDir);
+
+    expect(registry.loadResource('dir-skill', 'refs')).toBe('checklist.md（15）');
+    expect(registry.loadResource('dir-skill', 'scripts/')).toBe('run.py（9）');
+    // 技能根目录：目录在前，SKILL.md 是目录里真实存在的文件
+    expect(registry.loadResource('dir-skill', '')).toBe(
+      `refs/（1）\nscripts/（1）\nSKILL.md（${Buffer.byteLength(skillMd)}）`,
+    );
+  });
+
+  it('loadResource 对二进制返回提示：只有大小与绝对路径，不含文件内容', () => {
+    const skillDir = path.join(tmpDir, 'bin-skill');
+    fs.mkdirSync(path.join(skillDir, 'assets'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: bin-skill\ndescription: 带二进制\n---\n正文',
+    );
+    // PNG 签名 + IHDR 块头（长度字段里就有 NUL）
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+      Buffer.from('IHDRBINARY-MARKER'),
+    ]);
+    fs.writeFileSync(path.join(skillDir, 'assets', 'logo.png'), png);
+
+    const registry = new SkillRegistry();
+    registry.register(skillDir);
+
+    const res = registry.loadResource('bin-skill', 'assets/logo.png');
+    expect(res).toBe(
+      `[二进制文件] assets/logo.png（${png.length} 字节）——未读取内容；用 bash 处理，绝对路径：${path.join(skillDir, 'assets', 'logo.png')}`,
+    );
+    expect(res).not.toContain('BINARY-MARKER');
+  });
+
   it('register 目录缺 SKILL.md 抛错', () => {
     const emptyDir = path.join(tmpDir, 'empty-skill');
     fs.mkdirSync(emptyDir);
@@ -133,6 +178,9 @@ describe('skill/registry', () => {
     expect(() => registry.loadResource('safe-skill', path.join(secretDir, 'passwd'))).toThrow(
       '越界',
     );
+    // 目录形态的穿越同样拒绝：不列目录（2026-12-22 §6.6 列目录分支之前先过越界校验）
+    expect(() => registry.loadResource('safe-skill', '../secret/')).toThrow('越界');
+    expect(() => registry.loadResource('safe-skill', secretDir)).toThrow('越界');
   });
 
   it('getIndex 空注册表返回空字符串', () => {

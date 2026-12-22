@@ -2,9 +2,11 @@
 //
 // 技能归档的基础助手——零业务依赖的叶子模块（技能包安装通道设计 2026-12-22 §6.1）。
 //
-// 这里放三类东西：技能归档的两个大小上限、解析 SKILL.md frontmatter 与 slug / 条目过滤的
-// 纯函数、内置技能目录的定位。zip-uploader、archive-install、git-import、plugin/installer、
-// spawn-helpers 等都从这里取同一份实现（2026-12-22 之前前四个函数住在 zip-uploader，靠它再导出）。
+// 这里放四类东西：技能归档的两个大小上限、解析 SKILL.md frontmatter 与 slug / 条目过滤的
+// 纯函数、内置技能目录的定位、UTF-8 截断的字符边界回退。zip-uploader、archive-install、
+// git-import、plugin/installer、spawn-helpers 等都从这里取同一份实现（2026-12-22 之前前四个
+// 函数住在 zip-uploader，靠它再导出；utf8Boundary 原是 content.ts 的私有函数，readResource
+// 截断大文本也要用，而 loader.ts 不能反向 import content.ts）。
 //
 // **硬约束：本模块是叶子**——不 import skill/ 下别的模块、不 import agent/、不顶层 import electron。
 // 原因是引用图：spawn-helpers（agent 运行时的静态闭包）静态引用 resolveBuiltinSkillsDir，
@@ -101,4 +103,39 @@ export function listBuiltinSkillSlugs(): string[] {
     .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(builtinDir, entry.name, 'SKILL.md')))
     .map((entry) => entry.name)
     .sort();
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// UTF-8 截断的字符边界
+// ──────────────────────────────────────────────────────────────────────────
+// 按字节上限截断文本时用（content.ts 读 SKILL.md、loader.ts 读资源文件）。函数体 2026-12-22
+// 从 content.ts 原样搬来，行为逐字不变。
+
+/** UTF-8 多字节序列里首字节之后的续字节都是 10xxxxxx */
+function isContinuationByte(byte: number): boolean {
+  return (byte & 0xc0) === 0x80;
+}
+
+/** 首字节声明的序列长度；ASCII 与非法首字节按 1 算 */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 1;
+}
+
+/**
+ * buf[0, end) 若切在多字节字符中间，退到该字符首字节之前；返回新的结束位置（只减不增）。
+ * 末尾最多 3 个续字节可能属于被切开的序列：回看它们前面的首字节，它声明的长度比
+ * 「首字节 + 已有续字节」还长，就是切在字符中间了。末字节本身是首字节（后面一个
+ * 续字节都没跟上）同理。源文件自带的非法字节不在这里处理——那是文件自己的问题，
+ * 不是截断造成的。
+ */
+export function utf8Boundary(buf: Buffer, end: number): number {
+  let continuationBytes = 0;
+  while (continuationBytes < 3 && isContinuationByte(buf[end - 1 - continuationBytes] ?? 0)) {
+    continuationBytes += 1;
+  }
+  const leadIndex = end - 1 - continuationBytes;
+  return utf8SequenceLength(buf[leadIndex] ?? 0) > continuationBytes + 1 ? leadIndex : end;
 }
