@@ -1,8 +1,11 @@
 // electron/src/main/agent/turn-context.ts
 // ExpandedContext → <user-context> XML 块渲染（v2.11，spec 2026-09-16 §5.5；
-// session 指针块见 spec 2026-09-30 §6；folder 清单块见 spec 2026-12-13 §4.4.3）。
+// session 指针块见 spec 2026-09-30 §6；folder 清单块见 spec 2026-12-13 §4.4.3；
+// skill 块的技能目录头部见 spec 2026-12-22 §6.7）。
 // 纯函数：只做字符串组装，IO（skill 加载 / 文件读取 / 目录清单）全部在主进程 context-expander。
-import type { ExpandedContext } from './runtime-config';
+// skill 块的技能目录头部（buildSkillHeader）传 withFileList: false——不列目录，这里同样没有 IO。
+import type { ExpandedContext, ExpandedSkillItem } from './runtime-config';
+import { buildSkillHeader } from '../skill/bundled-files';
 
 /** 单文件超大 / 读取失败的降级提示行（LLM 可据此转用文件工具自读） */
 const FILE_FALLBACK_HINT = '文件过大，请用文件工具按需读取';
@@ -13,7 +16,7 @@ const FOLDER_TOOL_GUIDE =
 export function renderUserContext(context: ExpandedContext): string {
   const parts: string[] = [];
   for (const s of context.skills) {
-    parts.push(`<skill name="${escapeAttr(s.name)}">\n${s.body}\n</skill>`);
+    parts.push(`<skill name="${escapeAttr(s.name)}">\n${renderSkillBody(s)}\n</skill>`);
   }
   for (const f of context.files) {
     parts.push(
@@ -82,6 +85,21 @@ export function renderTurnBody(body: string, context?: ExpandedContext): string 
   const block = renderUserContext(context);
   if (block === '') return body;
   return body === '' ? block : `${block}\n\n${body}`;
+}
+
+/**
+ * <skill> 标签内的内容（spec 2026-12-22 §6.7）：技能项带技能目录时，正文前拼与 loadSkill
+ * 同一个头部（buildSkillHeader，四行——目录行 + 两行指引，不带文件清单）——SKILL.md 里的
+ * 相对路径都相对技能目录，不告诉模型目录在哪它找不到脚本与资源。
+ * dir 不在场时逐字不变：旧载荷、不可用占位项（context-expander 不给它 dir）。dir 是线协议
+ * 上 context 里的可选字段、消费点不校验元素形状——只有非空字符串才算在场，undefined /
+ * 空串 / null / 非字符串一律按没有处理（拼上去只会给模型一个错的目录）。
+ */
+function renderSkillBody(s: ExpandedSkillItem): string {
+  const { dir } = s;
+  return typeof dir === 'string' && dir !== ''
+    ? `${buildSkillHeader(dir, s.slug, { withFileList: false })}${s.body}`
+    : s.body;
 }
 
 /** steer 载荷 context 字段的形状收窄（unknown → ExpandedContext | undefined） */

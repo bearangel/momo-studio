@@ -290,6 +290,12 @@ export interface ExpandedSkillItem {
   name: string;
   /** SKILL.md 正文 */
   body: string;
+  /**
+   * 技能目录绝对路径（SKILL.md 所在目录，spec 2026-12-22 §6.7）：SKILL.md 里的相对路径都相对它。
+   * 可选——不可用占位项（body 为 `[skill 已不可用]`）与旧载荷没有；消费点（turn-context 的
+   * renderUserContext）只在它在场时于正文前拼技能目录头部，没有时逐字不变。
+   */
+  dir?: string;
 }
 
 /** 主进程展开后下发给子进程的上下文项——文件（content=null = 超 64KB/读取失败/总量超限降级） */

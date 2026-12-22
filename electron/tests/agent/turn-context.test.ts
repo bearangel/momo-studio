@@ -1,12 +1,16 @@
 // electron/tests/agent/turn-context.test.ts
 // turn-context：ExpandedContext → 本轮用户正文包装（<user-context> 块）。
 // 错误路径铁律：content=null 的文件渲染为「按需读取」提示行，不是吞掉。
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { renderTurnBody, renderUserContext } from '../../src/main/agent/turn-context';
 import type {
   ExpandedContext,
   ExpandedFolderItem,
   ExpandedSessionItem,
+  ExpandedSkillItem,
 } from '../../src/main/agent/runtime-config';
 
 const ctx: ExpandedContext = {
@@ -49,6 +53,102 @@ describe('renderTurnBody', () => {
     expect(renderTurnBody('你好', ctx)).toContain('你好');
     expect(renderTurnBody('', ctx)).toContain('<user-context>');
     expect(renderTurnBody('', ctx).endsWith('\n\n')).toBe(false);
+  });
+});
+
+// === 技能目录（@技能引用，spec 2026-12-22 §6.7）：技能项带 dir 时正文前拼技能目录头部 ===
+// 头部与 loadSkill 同一个生成函数（buildSkillHeader：四行、不带文件清单）；没有 dir 的项
+// （旧载荷 / 不可用占位项）逐字不变——<skill> 标签与 name 属性两种情形都不改。
+describe('renderUserContext skill 块的技能目录（@技能引用带技能目录）', () => {
+  let skillDir: string;
+
+  beforeAll(() => {
+    // 真实目录 + 附带文件：dir 被错传成带清单（withFileList: true）时清单会出现在输出里
+    skillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-turn-ctx-skill-'));
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: PPT 大师\n---\n逐页生成幻灯片。');
+    fs.mkdirSync(path.join(skillDir, 'scripts'));
+    fs.writeFileSync(path.join(skillDir, 'scripts', 'build.py'), 'print("ok")');
+  });
+
+  afterAll(() => {
+    fs.rmSync(skillDir, { recursive: true, force: true });
+  });
+
+  /** 只有技能项的上下文（其余引用为空） */
+  const onlySkills = (...skills: ExpandedSkillItem[]): ExpandedContext => ({
+    skills,
+    files: [],
+    images: [],
+    droppedImages: [],
+  });
+
+  it('有 dir 的技能项：<skill> 内正文前有 [技能目录] 行与两行指引、不含文件清单', () => {
+    const out = renderUserContext(
+      onlySkills({ slug: 'ppt-master', name: 'PPT 大师', body: '逐页生成幻灯片。', dir: skillDir }),
+    );
+    expect(out).toBe(
+      '<user-context>\n' +
+        '<skill name="PPT 大师">\n' +
+        `[技能目录] ${skillDir}\n` +
+        '技能自带的文件都在这个目录下；SKILL.md 里的相对路径（scripts/…、references/…、templates/…）都相对它。\n' +
+        // 指引里的技能标识取 s.slug（不是展示名 s.name）
+        '- 读文本文件：readResource(skill="ppt-master", path="references/xxx.md")；path 是目录时返回该目录的清单。\n' +
+        `- 运行脚本、复制模板或其它二进制文件：用 bash 写绝对路径，如 python3 "${skillDir}/scripts/xxx.py"。当前目录是工作空间；不要往技能目录里写，产物写到工作空间。\n` +
+        '\n' +
+        '逐页生成幻灯片。\n' +
+        '</skill>\n' +
+        '</user-context>',
+    );
+    // 目录里有 scripts/build.py——@技能 的头部不带文件清单
+    expect(out).not.toContain('附带文件');
+    expect(out).not.toContain('build.py');
+  });
+
+  it('无 dir 的技能项逐字不变（既有断言不动即绿）', () => {
+    // 旧载荷：没有 dir 键
+    expect(
+      renderUserContext(onlySkills({ slug: 'code-review', name: '代码审查', body: '逐条审查变更' })),
+    ).toBe('<user-context>\n<skill name="代码审查">\n逐条审查变更\n</skill>\n</user-context>');
+    // 不可用占位项（context-expander 不给它 dir）
+    expect(
+      renderUserContext(onlySkills({ slug: 'gone', name: '已删除', body: '[skill 已不可用]' })),
+    ).toBe('<user-context>\n<skill name="已删除">\n[skill 已不可用]\n</skill>\n</user-context>');
+  });
+
+  it('dir 算作没有：键在但值为 undefined / 空串 / null / 非字符串（线协议漂移）→ 逐字不变、不拼头部', () => {
+    const verbatim = '<user-context>\n<skill name="代码审查">\n逐条审查变更\n</skill>\n</user-context>';
+    for (const dir of [undefined, '', null, 42, {}]) {
+      expect(
+        renderUserContext(
+          onlySkills({
+            slug: 'code-review',
+            name: '代码审查',
+            body: '逐条审查变更',
+            dir,
+          } as unknown as ExpandedSkillItem),
+        ),
+        `dir=${String(dir)}`,
+      ).toBe(verbatim);
+    }
+  });
+
+  it('同一个上下文里有 dir 与无 dir 的技能项各按各的渲染，先后顺序不变', () => {
+    const out = renderUserContext(
+      onlySkills(
+        { slug: 'ppt-master', name: 'PPT 大师', body: '逐页生成幻灯片。', dir: skillDir },
+        { slug: 'code-review', name: '代码审查', body: '逐条审查变更' },
+        { slug: 'gone', name: '已删除', body: '[skill 已不可用]' },
+      ),
+    );
+    expect(out.indexOf('<skill name="PPT 大师">')).toBeLessThan(out.indexOf('<skill name="代码审查">'));
+    expect(out.indexOf('<skill name="代码审查">')).toBeLessThan(out.indexOf('<skill name="已删除">'));
+    expect(out).toContain(
+      '逐页生成幻灯片。\n</skill>\n' +
+        '<skill name="代码审查">\n逐条审查变更\n</skill>\n' +
+        '<skill name="已删除">\n[skill 已不可用]\n</skill>',
+    );
+    // 头部只出现在带 dir 的那一项里
+    expect(out.match(/\[技能目录\]/g) ?? []).toHaveLength(1);
   });
 });
 

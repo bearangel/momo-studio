@@ -160,19 +160,26 @@ function locateSkillMd(slug: string): string | null {
   return null;
 }
 
-/** SKILL.md 定位 + frontmatter 剥离（name 从 frontmatter 提取，body 为其后的正文） */
-function resolveSkillMarkdown(slug: string): { name: string; body: string } | null {
+/**
+ * SKILL.md 定位 + frontmatter 剥离（name 从 frontmatter 提取，body 为其后的正文）。
+ * dir 是 SKILL.md 所在目录的绝对路径（spec 2026-12-22 §6.7，@技能 引用带技能目录）：
+ * 用 locateSkillMd 已经定位到的文件路径取上一级，不重复定位——三个来源（custom 根 /
+ * builtin 根 / marketplace 的 cache_path）同一判法。
+ */
+function resolveSkillMarkdown(slug: string): { name: string; body: string; dir: string } | null {
   const file = locateSkillMd(slug);
   if (!file) return null;
   try {
     const raw = fs.readFileSync(file, 'utf-8');
+    const dir = path.dirname(file);
     const fm = raw.match(FRONTMATTER_RE);
-    if (!fm) return { name: slug, body: raw.trim() };
+    if (!fm) return { name: slug, body: raw.trim(), dir };
     const yamlText = fm[1];
     const nameMatch = yamlText?.match(/^name:\s*(.+)$/m);
     return {
       name: nameMatch?.[1]?.trim() || slug,
       body: raw.slice(fm[0].length).trim(),
+      dir,
     };
   } catch (err) {
     logger.warn('context-expander：SKILL.md 读取失败，降级占位', {
@@ -484,13 +491,14 @@ export async function expandMessageContext(
   // 1. skills：逐 slug 展开；失败降级占位（不阻塞）。
   //    I5 元素级防御：非 {slug,name:string} 形状的元素直接跳过——IPC 入口
   //    sanitizeMessageContext 已剔除，此处兜底绕过入口的路径（resume 重放 /
-  //    历史行 context_json），「永不抛错」契约不能依赖上游全对
+  //    历史行 context_json），「永不抛错」契约不能依赖上游全对。
+  //    展开成功的项带技能目录 dir（spec 2026-12-22 §6.7）；占位项不带——没有可给的目录
   const skills: ExpandedSkillItem[] = [];
   for (const s of context.skills) {
     if (typeof s?.slug !== 'string' || typeof s?.name !== 'string') continue;
     const found = resolveSkillMarkdown(s.slug);
     if (found) {
-      skills.push({ slug: s.slug, name: found.name, body: found.body });
+      skills.push({ slug: s.slug, name: found.name, body: found.body, dir: found.dir });
     } else {
       logger.warn('context-expander：skill 不可用，降级占位', { slug: s.slug });
       skills.push({ slug: s.slug, name: s.name, body: SKILL_UNAVAILABLE });

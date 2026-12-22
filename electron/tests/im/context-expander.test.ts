@@ -2,7 +2,7 @@
 // context-expander：skill 展开（成功/不可用占位）+ 文件读取（内联/超大/总量/逃逸/不存在）。
 // momo-test-rules：文件系统用真实临时目录（不 mock fs）；skill 用真实 SKILL.md 文件；
 // 错误路径与空输入专项用例全覆盖（总量累计超限 / workspaceId=null / 空 context）。
-import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach, beforeEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +17,9 @@ import {
   MAX_TOTAL_INLINE_BYTES,
   setExpanderDeps,
 } from '../../src/main/im/context-expander';
+import { renderUserContext } from '../../src/main/agent/turn-context';
+import type { ExpandedContext } from '../../src/main/agent/runtime-config';
+import { logger } from '../../src/main/logger';
 import { __closeFileIoForTest, getFileIoService } from '../../src/main/files/file-io/index';
 import { resolveFileIoSettings } from '../../src/main/files/file-io/file-io-settings';
 import type { ContentIo } from '../../src/main/files/file-io/types';
@@ -371,6 +374,150 @@ describe('expandMessageContext', () => {
     ]);
     // 畸形元素不进 droppedImages（path 可能都不是字符串，无法构成占位）
     expect(r.droppedImages).toEqual([]);
+  });
+});
+
+// === 技能目录（spec 2026-12-22 §6.7）：@技能 展开项带技能目录 dir，占位项不带 ===
+// 契约：ExpandedSkillItem.dir 可选——定位到 SKILL.md 的项带「SKILL.md 所在目录」的绝对路径
+// （locateSkillMd 已经拿到的文件路径取上一级，不重复定位）；不可用占位项不带（没有可给的目录）。
+// 消费点 agent/turn-context.ts 的 renderUserContext 只在 dir 在场时于正文前拼技能目录头部。
+describe('expandMessageContext skills 的 dir（@技能引用带技能目录）', () => {
+  /** Windows 的权限位不按 POSIX 生效、root 不受权限位约束：这两种环境下造不出「无读权限的文件」 */
+  const cannotMakeUnreadable =
+    process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0);
+  let rootA: string;
+  let rootB: string;
+  /** 降级分支的 warn：静音（测试输出不留杂音），同时用它断言失败留痕 */
+  let warnSpy: MockInstance<typeof logger.warn>;
+  /** 还原文件级 beforeAll 注入的 deps（不能置空——同文件其它 describe 依赖它） */
+  const restoreDeps = () =>
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => path.join(tmpRoot, 'ws1'),
+    });
+
+  beforeAll(() => {
+    rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ctx-dir-a-'));
+    rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ctx-dir-b-'));
+    // rootA：带 frontmatter 与附带文件的技能（大技能包形态）
+    fs.mkdirSync(path.join(rootA, 'deck', 'scripts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootA, 'deck', 'SKILL.md'),
+      '---\nname: 幻灯片\ndescription: 做幻灯片\n---\n\n先问清主题。',
+    );
+    fs.writeFileSync(path.join(rootA, 'deck', 'scripts', 'build.py'), 'print("ok")');
+    // rootB：没有 frontmatter 的技能（name 回退 slug）——定位到后一个根时 dir 也跟着落在那个根下
+    fs.mkdirSync(path.join(rootB, 'plain'), { recursive: true });
+    fs.writeFileSync(path.join(rootB, 'plain', 'SKILL.md'), '直接写正文。');
+    // rootB：SKILL.md 的位置上是个目录——定位得到（existsSync 为真）但读不了
+    fs.mkdirSync(path.join(rootB, 'dirmd', 'SKILL.md'), { recursive: true });
+  });
+
+  afterAll(() => {
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    setExpanderDeps({ skillRoots: [rootA, rootB], workspaceDir: () => null });
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+    restoreDeps();
+  });
+
+  it('skill 展开带 dir（定位到的技能目录绝对路径）；不可用占位项不带 dir', async () => {
+    const r = await expandMessageContext('ws-dir', {
+      skills: [
+        { slug: 'deck', name: '幻灯片' },
+        { slug: 'plain', name: '随便填的展示名' },
+        { slug: 'gone', name: '已删除' },
+        { slug: '../../etc', name: 'evil' },
+      ],
+      files: [],
+    });
+    // 定位到 rootA 的技能：dir = SKILL.md 所在目录的绝对路径
+    expect(r.skills[0]).toEqual({
+      slug: 'deck',
+      name: '幻灯片',
+      body: '先问清主题。',
+      dir: path.join(rootA, 'deck'),
+    });
+    // 定位到后一个根：dir 跟着定位结果落在 rootB 下（不是恒取第一个根）
+    expect(r.skills[1]).toEqual({
+      slug: 'plain',
+      name: 'plain',
+      body: '直接写正文。',
+      dir: path.join(rootB, 'plain'),
+    });
+    expect(path.isAbsolute(r.skills[0]!.dir ?? '')).toBe(true);
+    expect(path.isAbsolute(r.skills[1]!.dir ?? '')).toBe(true);
+    // 不可用占位项（找不到 / 恶意 slug）：没有 dir 键
+    expect(r.skills[2]).toEqual({ slug: 'gone', name: '已删除', body: '[skill 已不可用]' });
+    expect(r.skills[3]).toEqual({ slug: '../../etc', name: 'evil', body: '[skill 已不可用]' });
+    expect(r.skills[2]).not.toHaveProperty('dir');
+    expect(r.skills[3]).not.toHaveProperty('dir');
+    // 失败留痕
+    expect(warnSpy).toHaveBeenCalledWith('context-expander：skill 不可用，降级占位', { slug: 'gone' });
+    expect(warnSpy).toHaveBeenCalledWith('context-expander：skill 不可用，降级占位', {
+      slug: '../../etc',
+    });
+  });
+
+  it('SKILL.md 定位得到但读不了（位置上是个目录）→ 降级占位、不带 dir（不抛错）', async () => {
+    const r = await expandMessageContext('ws-dir', {
+      skills: [{ slug: 'dirmd', name: '读不了' }],
+      files: [],
+    });
+    expect(r.skills).toEqual([{ slug: 'dirmd', name: '读不了', body: '[skill 已不可用]' }]);
+    expect(r.skills[0]).not.toHaveProperty('dir');
+    expect(warnSpy).toHaveBeenCalledWith('context-expander：SKILL.md 读取失败，降级占位', {
+      slug: 'dirmd',
+      error: expect.stringMatching(/\S/),
+    });
+  });
+
+  it.skipIf(cannotMakeUnreadable)('SKILL.md 无读权限 → 同样降级占位、不带 dir（不抛错）', async () => {
+    const locked = path.join(rootA, 'deck', 'SKILL.md');
+    fs.chmodSync(locked, 0o000);
+    try {
+      const r = await expandMessageContext('ws-dir', {
+        skills: [{ slug: 'deck', name: '幻灯片' }],
+        files: [],
+      });
+      expect(r.skills).toEqual([{ slug: 'deck', name: '幻灯片', body: '[skill 已不可用]' }]);
+      expect(r.skills[0]).not.toHaveProperty('dir');
+      expect(warnSpy).toHaveBeenCalledWith('context-expander：SKILL.md 读取失败，降级占位', {
+        slug: 'deck',
+        error: expect.stringMatching(/^EACCES/),
+      });
+    } finally {
+      fs.chmodSync(locked, 0o644); // 权限改回去，afterAll 才能删掉临时目录
+    }
+  });
+
+  it('契约：展开结果经 JSON 往返后由 renderUserContext 直接消费——<skill> 内正文前有技能目录头部（不含文件清单），占位项逐字', async () => {
+    const r = await expandMessageContext('ws-dir', {
+      skills: [
+        { slug: 'deck', name: '幻灯片' },
+        { slug: 'gone', name: '已删除' },
+      ],
+      files: [],
+    });
+    // 线协议是 JSON（task-config / steer 经 IPC 下发）：往返一次再交给消费点，不经手写构造的中间数据
+    const out = renderUserContext(JSON.parse(JSON.stringify(r)) as ExpandedContext);
+    expect(out).toContain(`<skill name="幻灯片">\n[技能目录] ${path.join(rootA, 'deck')}\n`);
+    expect(out).toContain('readResource(skill="deck", path="references/xxx.md")');
+    expect(out).toContain(`python3 "${path.join(rootA, 'deck')}/scripts/xxx.py"`);
+    // 头部以空行结尾，其后是原正文
+    expect(out).toContain('产物写到工作空间。\n\n先问清主题。\n</skill>');
+    // deck 里有 scripts/build.py——@技能 的头部不带文件清单
+    expect(out).not.toContain('附带文件');
+    expect(out).not.toContain('build.py');
+    // 占位项没有 dir：逐字
+    expect(out).toContain('<skill name="已删除">\n[skill 已不可用]\n</skill>');
   });
 });
 
