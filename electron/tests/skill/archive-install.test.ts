@@ -64,11 +64,13 @@ import os from 'node:os';
 import * as base from '../../src/main/skill/skill-archive-base';
 import * as zipUploader from '../../src/main/skill/zip-uploader';
 import {
+  MAX_SKILL_ARCHIVE_BYTES,
   MAX_SKILL_UNPACKED_BYTES,
   listBuiltinSkillSlugs,
 } from '../../src/main/skill/skill-archive-base';
 import {
   SkillInstallPartialError,
+  __setUnpackedLimitForTest,
   installSkillArchive,
   scanSkillArchive,
   validateSkillPlans,
@@ -168,6 +170,25 @@ function seedPluginSkill(pluginId: string, slug: string): void {
   });
 }
 
+/**
+ * 构造 STORED（不压缩）条目的 zip，可把条目头的声明大小（uncompressed size）改成谎报的值：
+ * STORED 的实际长度 = 压缩数据的长度，读的时候不受声明约束——压缩包可以对声明的解压后大小撒谎。
+ * 分两步：先按真实大小打包（STORED），读回后只改声明大小再序列化（compressedSize / crc 保持真实，
+ * 条目照样读得出来）。declaredSize 为 null 时不改（如实声明）。
+ */
+function makeStoredArchive(entries: Record<string, Buffer>, declaredSize: number | null): Buffer {
+  const zip = new AdmZip();
+  for (const [name, data] of Object.entries(entries)) {
+    zip.addFile(name, data);
+    zip.getEntry(name)!.header.method = 0; // STORED
+  }
+  const reparsed = new AdmZip(zip.toBuffer());
+  if (declaredSize !== null) {
+    for (const name of Object.keys(entries)) reparsed.getEntry(name)!.header.size = declaredSize;
+  }
+  return reparsed.toBuffer();
+}
+
 /** skillsDir 下的临时目录残留（落盘途中崩溃 / 失败后不该留） */
 function tmpLeftovers(dir: string = skillsDir): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -259,6 +280,19 @@ describe('scanSkillArchive', () => {
     expect(plans[0]!.slug).toBe('pkg');
     expect(plans[0]!.name).toBe('pkg');
     expect(plans[0]!.description).toBe('');
+  });
+
+  it('frontmatter 文档不是对象（---\\nnull\\n--- 解析出 null）→ 当没有：name 回落 slug、description 为空，不抛', () => {
+    // 根级技能（顶层平铺两个条目，没有包裹可剥）：name 取不到，slug 与 name 都落到 label
+    const plans = scanSkillArchive(
+      makeArchive({ 'SKILL.md': '---\nnull\n---\n正文', 'x.txt': 'x' }),
+      'pkg',
+      'zip',
+    );
+    expect(plans[0]!.slug).toBe('pkg');
+    expect(plans[0]!.name).toBe('pkg');
+    expect(plans[0]!.description).toBe('');
+    expect(plans[0]!.fileCount).toBe(2);
   });
 
   it("批量：'a/SKILL.md' + 'b/SKILL.md' → 两个技能", () => {
@@ -368,6 +402,79 @@ describe('scanSkillArchive', () => {
     expect(scanSkillArchive(zip.toBuffer(), 'edge.zip', 'zip').map((p) => p.slug)).toEqual(['edge']);
   });
 
+  it('归档超过 MAX_SKILL_ARCHIVE_BYTES（100MB）→ 抛「压缩包超过大小上限」，不去解析、不落盘', async () => {
+    const oversized = Buffer.alloc(MAX_SKILL_ARCHIVE_BYTES + 1);
+    expect(() => scanSkillArchive(oversized, 'x.zip', 'zip')).toThrow('压缩包超过大小上限（100MB）');
+    await expect(installSkillArchive(oversized, 'x.zip', 'zip', { skillsDir })).rejects.toThrow(
+      '压缩包超过大小上限（100MB）',
+    );
+    expect(fs.existsSync(skillsDir)).toBe(false);
+    // 恰好到上限的归档不被这一道拦（后面的解析会报「不是有效的压缩包」，说明已经放行到解析）
+    expect(() => scanSkillArchive(Buffer.alloc(MAX_SKILL_ARCHIVE_BYTES), 'x.zip', 'zip')).toThrow('不是有效的压缩包');
+  });
+
+  it('条目声明大小为 0 却带数据 → 抛人话错误、不读条目数据', () => {
+    // adm-zip 的解压上限只在声明值 > 0 时生效（maxOutputLength），CRC 又以压缩包自己的中央目录为准：
+    // 把声明大小写成 0 就能无上限地整个解压。先把条目头的声明大小改成 0，再把载荷弄坏——
+    // 真去读数据会得到 CRC 错；拿到的是「不可信」那一句 = 判定发生在读条目数据之前。
+    const zip = new AdmZip();
+    zip.addFile('zero/SKILL.md', Buffer.from(SKILL_MD('Zero', '声明 0 却带数据')));
+    const reparsed = new AdmZip(zip.toBuffer());
+    expect(reparsed.getEntry('zero/SKILL.md')!.header.compressedSize).toBeGreaterThan(2);
+    reparsed.getEntry('zero/SKILL.md')!.header.size = 0;
+    const buf = reparsed.toBuffer();
+    const payloadOffset = 30 /* local file header */ + buf.readUInt16LE(26) /* filename length */ + 4;
+    buf.writeUInt8(buf.readUInt8(payloadOffset) ^ 0xff, payloadOffset);
+    expect(() => new AdmZip(buf).getEntry('zero/SKILL.md')!.getData()).toThrow(); // 对照：载荷确实读不出来
+    expect(() => scanSkillArchive(buf, 'zero.zip', 'zip')).toThrow(
+      '压缩包不可信：条目 zero/SKILL.md 声明大小为 0 却带有数据',
+    );
+
+    // 真正的空文件不误伤，两种写法：adm-zip 自己写出的（size 0、压缩数据 0 字节），以及别的打包工具
+    // 写出的空 DEFLATE 流（压缩数据恰 2 字节）——规则里的「> 2」就是为它留的
+    const withEmpty = new AdmZip();
+    withEmpty.addFile('honest/SKILL.md', Buffer.from(SKILL_MD('Honest', 'd')));
+    withEmpty.addFile('honest/empty.txt', Buffer.alloc(0));
+    withEmpty.addFile('honest/deflated-empty.txt', Buffer.from([0x03, 0x00]));
+    withEmpty.getEntry('honest/deflated-empty.txt')!.header.method = 0; // 这 2 个字节原样存放
+    const reparsedEmpty = new AdmZip(withEmpty.toBuffer());
+    const deflatedEmpty = reparsedEmpty.getEntry('honest/deflated-empty.txt')!;
+    deflatedEmpty.header.method = 8; // 再改成「空 DEFLATE 条目」：声明 0、压缩数据 2 字节
+    deflatedEmpty.header.size = 0;
+    deflatedEmpty.header.crc = 0; // 空数据的 CRC32 是 0
+    expect(deflatedEmpty.header.compressedSize).toBe(2);
+    const honestPlan = scanSkillArchive(reparsedEmpty.toBuffer(), 'honest.zip', 'zip')[0]!;
+    expect(honestPlan.fileCount).toBe(3);
+    expect(honestPlan.bytes).toBe(Buffer.byteLength(SKILL_MD('Honest', 'd')));
+  });
+
+  it('实际解压量累计超过上限 → 抛（STORED 条目谎报小 size：实际长度 = 压缩数据长度，声明管不着）', () => {
+    // 三个 STORED 条目各声明 1 字节，实际解出 600 + 600 + SKILL.md
+    const entries = {
+      'liar/a.bin': Buffer.alloc(600, 0x61),
+      'liar/b.bin': Buffer.alloc(600, 0x61),
+      'liar/SKILL.md': Buffer.from(SKILL_MD('Liar', 'd')),
+    };
+    const actualBytes = 600 + 600 + Buffer.byteLength(SKILL_MD('Liar', 'd'));
+    // 上限做成测试可注入的小值：1000 字节。谎报的归档声明合计只有 3 字节——前两道闸都放行，
+    // 靠读取时的实际累计拦下
+    __setUnpackedLimitForTest(1000);
+    try {
+      expect(() => scanSkillArchive(makeStoredArchive(entries, 1), 'liar.zip', 'zip')).toThrow(
+        '压缩包解压后超过上限（1000 字节）',
+      );
+      // 对照：同一份归档如实声明（合计 1240）在同一上限下被前一道闸拦下
+      expect(() => scanSkillArchive(makeStoredArchive(entries, null), 'liar.zip', 'zip')).toThrow(
+        '压缩包解压后超过上限（1000 字节）',
+      );
+    } finally {
+      __setUnpackedLimitForTest(undefined);
+    }
+    // 恢复缺省上限之后两份都能读，实际字节数照实统计
+    expect(scanSkillArchive(makeStoredArchive(entries, 1), 'liar.zip', 'zip')[0]!.bytes).toBe(actualBytes);
+    expect(scanSkillArchive(makeStoredArchive(entries, null), 'liar.zip', 'zip')[0]!.bytes).toBe(actualBytes);
+  });
+
   it('不是 zip 的字节 → 抛「不是有效的压缩包」', () => {
     expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/不是有效的压缩包/);
     expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/^不是有效的压缩包：.+$/);
@@ -438,6 +545,20 @@ describe('scanSkillArchive', () => {
         'zip',
       ),
     ).toThrow('非法 slug：aa\\bb');
+  });
+
+  it('点开头的 slug 拒绝（装进去 listInstalled 不列，名字恰为 .tmp-… 还会被按龄清扫当残留删掉）', () => {
+    // 来源一：嵌套目录名以点开头（根级另放一个文件，顶层就不止一个条目、没有包裹可剥——
+    // 本用例只考「点开头」，不绑「zip 来源剥不剥顶层」）
+    expect(() =>
+      scanSkillArchive(makeArchive({ '.foo/SKILL.md': SKILL_MD('Foo', 'd'), 'README.md': '# x' }), 'pkg', 'zip'),
+    ).toThrow('非法 slug：.foo（不能以点开头）');
+    // 来源二：根级无 frontmatter name，slug 落到 label
+    expect(() =>
+      scanSkillArchive(makeArchive({ 'SKILL.md': '---\ndescription: d\n---\n正文' }), '.foo.zip', 'zip'),
+    ).toThrow('非法 slug：.foo（不能以点开头）');
+    // 判定在写盘之前：目标目录不会被建出来
+    expect(fs.existsSync(skillsDir)).toBe(false);
   });
 });
 

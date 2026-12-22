@@ -23,11 +23,13 @@ import { listAllPluginSkills } from '../plugin/assembly';
 import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import {
+  MAX_SKILL_ARCHIVE_BYTES,
   MAX_SKILL_UNPACKED_BYTES,
   isIgnoredEntry,
   listBuiltinSkillSlugs,
   nameToSlug,
   parseFrontmatter,
+  type SkillFrontmatter,
 } from './skill-archive-base';
 
 /**
@@ -95,6 +97,26 @@ const ASIDE_DIR_INFIX = '.old-';
  */
 const RESIDUE_MIN_AGE_MS = 60 * 60 * 1000;
 
+/**
+ * 解压后总量上限（字节），缺省 MAX_SKILL_UNPACKED_BYTES。
+ * 真要超过 1GB 才触发的路径没法在单测里用真实数据走到（STORED 条目的实际长度受归档体积约束、
+ * DEFLATE 条目被声明值封顶），所以留一个只给测试用的注入口，把上限换成一个小值。
+ */
+let unpackedLimitBytes = MAX_SKILL_UNPACKED_BYTES;
+
+/** 【仅测试】注入解压后总量上限；传 undefined 恢复缺省。用完必须恢复，否则会影响同一进程里的后续用例。 */
+export function __setUnpackedLimitForTest(bytes: number | undefined): void {
+  unpackedLimitBytes = bytes ?? MAX_SKILL_UNPACKED_BYTES;
+}
+
+/** 上限的人话写法：1024 的整数次幂用 KB / MB / GB，其余写字节 */
+function formatLimit(bytes: number): string {
+  if (bytes % 1024 ** 3 === 0) return `${bytes / 1024 ** 3}GB`;
+  if (bytes % 1024 ** 2 === 0) return `${bytes / 1024 ** 2}MB`;
+  if (bytes % 1024 === 0) return `${bytes / 1024}KB`;
+  return `${bytes} 字节`;
+}
+
 /** 归档里一个将落盘的文件：rel 相对技能根 */
 interface SkillFile {
   rel: string;
@@ -123,7 +145,8 @@ function frontText(value: string | undefined): string {
  * 形式、没有用标签（去 .zip）。一个技能根里嵌着更深的 SKILL.md 时，外层仍是一个技能（文件集
  * 含内层）、内层另算一个。
  *
- * 抛错（都是中文人话）：不是有效的压缩包 / 解压后超过上限 / 未发现 SKILL.md / 非法 slug。
+ * 抛错（都是中文人话）：压缩包超过大小上限 / 不是有效的压缩包 / 压缩包不可信（条目声明大小为 0 却带数据）/
+ * 解压后超过上限 / 无法解压条目 / 未发现 SKILL.md / 非法 slug。
  */
 export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): SkillPlan[] {
   return scanArchive(buffer, label, origin).map((skill) => {
@@ -133,17 +156,38 @@ export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveO
 }
 
 function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): ScannedSkill[] {
+  // 归档体积上限：先于解析——超限的字节连看都不看。三个入口不必各自再判一遍（下载侧的流式上限照旧保留）
+  if (buffer.byteLength > MAX_SKILL_ARCHIVE_BYTES) {
+    throw new Error('压缩包超过大小上限（100MB）');
+  }
   const entries = parseArchive(buffer).filter((entry) => !isSkippedEntry(entry));
 
-  // 解压后总量上限：按条目头声明的大小累计，判在任何 getData() 之前——一个几十字节的归档
-  // 声称解压后有十几 GB 时，不能先把它读进内存再发现
+  // 解压后总量上限，三道，都不让超限的数据进内存：
+  // ① 声明大小为 0 却带数据的条目直接拒绝、不读。adm-zip 的解压上限只在声明值 > 0 时生效（zlib 的
+  //    maxOutputLength），CRC 又以压缩包自己的中央目录为准——声明写成 0 就能无上限地整个解压，
+  //    ② 的合计还会恒为 0。真空文件（size 0、压缩数据 0 字节；空 DEFLATE 流也只有 2 字节）不在此列。
+  for (const entry of entries) {
+    if (entry.header.size === 0 && entry.header.compressedSize > 2) {
+      throw new Error(`压缩包不可信：条目 ${entry.entryName} 声明大小为 0 却带有数据`);
+    }
+  }
+  // ② 按条目头声明的大小累计，判在任何 getData() 之前——一个几十字节的归档声称解压后有十几 GB 时，
+  //    不能先把它读进内存再发现。DEFLATE 条目的实际输出被声明值封顶，声明 0 的已在 ① 拒掉。
   let declaredBytes = 0;
   for (const entry of entries) declaredBytes += entry.header.size;
-  if (declaredBytes > MAX_SKILL_UNPACKED_BYTES) {
-    throw new Error('压缩包解压后超过上限（1GB）');
+  if (declaredBytes > unpackedLimitBytes) {
+    throw new Error(`压缩包解压后超过上限（${formatLimit(unpackedLimitBytes)}）`);
   }
-
-  const files = resolveTopLevel(entries, origin).map(({ entry, rel }) => ({ rel, data: readEntry(entry) }));
+  // ③ 读取时按实际解压出的字节数累计——兜 STORED 条目：它的实际长度 = 压缩数据的长度，声明管不着
+  let actualBytes = 0;
+  const files = resolveTopLevel(entries, origin).map(({ entry, rel }) => {
+    const data = readEntry(entry);
+    actualBytes += data.length;
+    if (actualBytes > unpackedLimitBytes) {
+      throw new Error(`压缩包解压后超过上限（${formatLimit(unpackedLimitBytes)}）`);
+    }
+    return { rel, data };
+  });
   const skillMdFiles = files.filter((file) => file.rel === SKILL_MD || file.rel.endsWith(`/${SKILL_MD}`));
   if (skillMdFiles.length === 0) {
     throw new Error('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）');
@@ -151,15 +195,17 @@ function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): Scan
 
   const skills = skillMdFiles.map((skillMd): ScannedSkill => {
     const dirPrefix = skillMd.rel === SKILL_MD ? '' : skillMd.rel.slice(0, skillMd.rel.length - SKILL_MD.length);
-    const front = parseFrontmatter(skillMd.data.toString('utf-8'));
+    const front = frontmatterOf(skillMd.data.toString('utf-8'));
     // parseFrontmatter 只做类型断言、不校验：YAML 里把 name / description 写成数字或列表的当没有
     const frontName = frontText(front.name);
     const slug =
       dirPrefix === ''
         ? nameToSlug(frontName) || label.replace(/\.zip$/i, '')
         : (dirPrefix.slice(0, -1).split('/').pop() ?? '');
-    // 路径防御前置：这几种 slug 拼到 <skillsDir>/<slug> 都会跑出技能目录（`.` 是技能目录本身）
-    if (isIllegalSlug(slug)) throw new Error(`非法 slug：${slug || '(空)'}`);
+    // 路径防御前置：这几种 slug 拼到 <skillsDir>/<slug> 都会跑出技能目录；点开头的装进去还看不见
+    if (isIllegalSlug(slug)) {
+      throw new Error(`非法 slug：${slug || '(空)'}${slug.startsWith('.') ? '（不能以点开头）' : ''}`);
+    }
     // 文件集 = 技能根前缀下的全部条目（根级 = 整包）；路径改成相对技能根——落盘与 hash 都用它。
     // 原始名含 `..` 的条目在入口已滤掉，这里切出来的相对路径不会再含 `..`。
     const skillFiles: SkillFile[] = [];
@@ -233,9 +279,22 @@ function resolveTopLevel(
   }));
 }
 
-/** slug 非法：空、`.`、含 `..`、含路径分隔符 */
+/**
+ * slug 非法：空、以 `.` 开头、含 `..`、含路径分隔符。
+ * 以 `.` 开头的含 `.` 本身（拼上去就是技能目录自己）；一般的 `.foo` 装进去 `listInstalled` 不列，
+ * 名字恰为 `.tmp-…` 的还会在 1 小时后被残留清扫当成残留删掉——所以一律拒绝。
+ */
 function isIllegalSlug(slug: string): boolean {
-  return slug === '' || slug === '.' || slug.includes('..') || slug.includes('/') || slug.includes('\\');
+  return slug === '' || slug.startsWith('.') || slug.includes('..') || slug.includes('/') || slug.includes('\\');
+}
+
+/**
+ * frontmatter 只在解析出来是对象时才用：`---\nnull\n---` 解析出 null（parseFrontmatter 对 yamlLoad 的
+ * 结果只做类型断言），直接取字段会抛英文 TypeError。不是对象就当没有 frontmatter。
+ */
+function frontmatterOf(md: string): SkillFrontmatter {
+  const parsed: unknown = parseFrontmatter(md);
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : {};
 }
 
 /** 逐技能内容 hash：相对路径排序后「路径\0内容\0」串接的 SHA-256（跨包同内容才相等） */
