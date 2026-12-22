@@ -1,44 +1,29 @@
 // electron/src/main/skill/zip-uploader.ts
 //
-// 自定义 Skill zip 上传：解压 + SHA256 校验 + 注册到 <userData>/skills/<slug>/。
+// 自定义 skill 的三件事：zip 上传入口 uploadSkillZip、已装清单 listInstalled、删除 deleteCustomSkill。
 //
-// v1.6.2 起支持三种 zip 结构：
-//   - 模式 A（扁平）：SKILL.md 在根目录，slug 取 frontmatter.name 或 zip filename
-//   - 模式 B（单子目录包裹）：<slug>/SKILL.md，slug = 子目录名（向后兼容）
-//   - 模式 C（多子目录批量）：一个 zip 含多个 <slug>/SKILL.md，每个独立安装
+// uploadSkillZip 自 2026-12-22 起是归档安装核（./archive-install，技能包安装通道设计 §6.1 / §6.2）
+// 上的薄入口：识别（任意深度找 SKILL.md，技能根 = SKILL.md 所在目录）、整包校验（撞插件技能 /
+// 撞系统预置 / 包内重名 / 非法分类名 → 一个文件都不写）、幂等（逐技能内容 hash 相同跳过）、
+// 覆盖（挪开旧版本再换入）、分类、落盘后的池内重配置都在核里；这里只做两件事——把 zip 来源
+// 与标签交给它、把结果映射成 UploadedSkill[]。写入阶段有技能失败时抛 SkillInstallPartialError
+// （返回形状装不下 failures，界面上传靠这一条消息同时把「已装」与「失败」交给人）。
 //
-// 校验规则：
-//   - 缺 SKILL.md → 抛错
-//   - SKILL.md 路径深度 > 2 段（如 a/b/SKILL.md）→ 抛错
-//   - 自动忽略 OS 元数据：__MACOSX/、.DS_Store、._*、Thumbs.db、*.bak
-//   - 同 slug 同 SHA256 → 幂等跳过（不重写）
-//   - 同 slug 不同 SHA256 → 备份旧目录后覆盖
-//   - 每个 skill 独立判断幂等（批量场景部分跳过部分覆盖）
-//   - 所有 entry 做三层路径防御（entryName 含 `..` / rel 含 `..` / resolved 沙箱）
+// 既有的三种 zip 结构照旧装得上：扁平（SKILL.md 在根目录，slug 取 frontmatter.name 的 kebab
+// 形式、没有用 zip 文件名）/ 单目录包裹（<slug>/SKILL.md，slug = 目录名）/ 多目录批量。
+// OS 元数据（__MACOSX/、.DS_Store、._*、Thumbs.db、*.bak）自动忽略；路径防御在核里。
 //
-// .sha256 标记文件写在 <targetDir>/.sha256——这是区分 custom（用户上传）vs
-// marketplace（市场安装写 skill_definitions 表，cache_path 在别处）的关键：
+// .sha256 标记文件写在 <targetDir>/.sha256（内容是逐技能内容 hash）——这是区分 custom
+// （用户上传）vs marketplace（市场安装写 skill_definitions 表，cache_path 在别处）的关键：
 // listInstalled 据此判定 custom；deleteCustomSkill 据此拒绝删 builtin/marketplace。
 
-import AdmZip from 'adm-zip';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { resolveSkillsDir } from '../paths';
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
-import { listAllPluginSkills } from '../plugin/assembly';
-// 可选分类归一 normalizeOptionalSkillCategory 住在 ./category-rules（规则唯一校验点、
-// 零依赖叶子）——本模块按需 import，不本地定义、也不转发导出。
-import { normalizeOptionalSkillCategory } from './category-rules';
-import { upsertSkillCategory } from '../storage/skill-categories/repo';
-import { reconfigureAfterSkillWrite } from './archive-install';
-import {
-  isIgnoredEntry,
-  nameToSlug,
-  parseFrontmatter,
-  resolveBuiltinSkillsDir,
-} from './skill-archive-base';
+import { installSkillArchive, SkillInstallPartialError } from './archive-install';
+import { parseFrontmatter, resolveBuiltinSkillsDir } from './skill-archive-base';
 
 // 四个助手住在 ./skill-archive-base（零业务依赖的叶子，2026-12-22 归档安装核立项时搬过去）；
 // 这里原样再导出——既有引用方（plugin/installer、spawn-helpers、context-expander、hub/publish、
@@ -75,178 +60,28 @@ export function getSkillsDir(): string {
 }
 
 /**
- * 上传 zip → 解压到 <skillsDir>/<slug>/ + 写 .sha256 标记。
+ * 上传 zip → 落到 <skillsDir>/<slug>/（经归档安装核）。
  *
- * v1.6.2 支持三种结构（详见文件头注释）。返回 UploadedSkill[]——即使只装一个 skill
- * 也返回长度为 1 的数组（IPC 返回类型 breaking change，调用方需协调）。
+ * 返回 UploadedSkill[]——即使只装一个 skill 也返回长度为 1 的数组。来源恒为 zip 文件
+ * （origin 'zip'：唯一的顶层目录直接含 SKILL.md 时不剥，包裹结构 slug = 目录名）；
+ * 标签 = 文件名去 .zip（根级 SKILL.md 没有 frontmatter.name 时取 slug 用）。
  *
- * 每个 skill 独立做 SHA256 幂等判断：同 hash 跳过，不同 hash 覆盖。
- * 因此批量场景（模式 C）下部分 skill 可能跳过、部分覆盖，结果数组记录全部处理结果。
+ * 失败形态（设计 §6.2「界面上传怎么交给人」）：
+ *   - 校验阶段（非法分类名 / 非法 slug / 撞插件技能 / 撞系统预置 / 包内重名 / 不是有效的压缩包）
+ *     → 安装核直接抛中文错误，一个文件都不写、不记分类；
+ *   - 写入阶段有技能失败（磁盘满、杀软锁目录一类）→ 已装的保持已装，这里抛
+ *     SkillInstallPartialError：message 同时列出已装与失败，imported / failures 原样可读。
  *
- * category 可选（任务 5）：留空 = 不改动已有分类；非空先校验（先于解压/写盘），
- * 落库在 finally 里覆盖抛错前已推入结果数组的技能。
+ * category 可选（任务 5）：留空 = 不改动已有分类；记给安装成功的技能（含幂等跳过的）。
  */
-export function uploadSkillZip(
+export async function uploadSkillZip(
   buffer: Buffer,
   filename: string,
   category?: string,
-): UploadedSkill[] {
-  // 分类名校验先于解压/写盘：非法名时文件与分类表零变化
-  const normalizedCategory = normalizeOptionalSkillCategory(category);
-  const zip = new AdmZip(buffer);
-  const allEntries = zip.getEntries();
-
-  // 找全部 SKILL.md entry（过滤掉 OS 元数据后）
-  const skillEntries = allEntries.filter(
-    (e) =>
-      !e.isDirectory &&
-      !isIgnoredEntry(e.entryName) &&
-      (e.entryName === 'SKILL.md' || e.entryName.endsWith('/SKILL.md')),
-  );
-  if (skillEntries.length === 0) {
-    throw new Error('zip 内未找到 SKILL.md（要求 SKILL.md 在根目录或 <slug>/SKILL.md 结构）');
-  }
-
-  // 整个 zip 的 SHA256——批量场景下所有 skill 共享同一 hash（因为是同一个 zip）
-  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-  const skillsDir = getSkillsDir();
-  const results: UploadedSkill[] = [];
-  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
-  const writtenSlugs: string[] = [];
-
-  // try/finally（T6 评审 Minor 9）：zip 内第 N 个 skill 抛错（如路径过深校验）
-  // 时，前 N−1 个已落盘的仍要触发重配置——它们已进 AGENT_CONFIG 的解析域。
-  // 异常本身照常上抛，调用方照旧收到失败。
-  try {
-    for (const skillEntry of skillEntries) {
-      // 校验 SKILL.md 路径深度：≤ 2 段（SKILL.md 或 <slug>/SKILL.md）
-      const parts = skillEntry.entryName.split('/');
-      if (parts.length > 2) {
-        throw new Error(
-          `SKILL.md 路径过深：${skillEntry.entryName}（要求 SKILL.md 或 <slug>/SKILL.md）`,
-        );
-      }
-
-      // 解析 frontmatter 取 name + description
-      const md = skillEntry.getData().toString('utf-8');
-      const front = parseFrontmatter(md);
-      const name = front.name ?? '';
-      const description = front.description ?? '';
-
-      // 推断 slug：
-      //   - <subdir>/SKILL.md → slug = 子目录名（frontmatter.name 不覆盖，模式 B/C）
-      //   - SKILL.md（根目录）→ slug = frontmatter.name 转 kebab → 否则 filename 去 .zip（模式 A）
-      let slug: string;
-      if (parts.length === 2 && parts[0]) {
-        slug = parts[0];
-      } else {
-        const fromName = nameToSlug(name);
-        slug = fromName || filename.replace(/\.zip$/i, '');
-      }
-
-      // slug 合法性：空串 / 含 `..` / 含路径分隔符 → 抛错（路径防御前置）
-      if (!slug || slug.includes('..') || slug.includes('/') || slug.includes('\\')) {
-        throw new Error(`非法 slug：${slug || '(空)'}`);
-      }
-
-      // M5.1 §1.3 导入拦截：插件已提供同名 slug → 拒绝导入副本（与 hub 安装
-      // 拦截同口径——插件行优先，本地副本经库页提示条一键清理消化）
-      const pluginOwner = listAllPluginSkills().find((s) => s.slug === slug);
-      if (pluginOwner) {
-        throw new Error(`插件 ${pluginOwner.pluginId} 已提供技能 ${slug}，无需导入副本`);
-      }
-
-      const targetDir = path.join(skillsDir, slug);
-      const hashFile = path.join(targetDir, '.sha256');
-
-      // SHA256 幂等检查：同 hash 跳过（每个 skill 独立判断）
-      let skipped = false;
-      if (fs.existsSync(hashFile)) {
-        const existingHash = fs.readFileSync(hashFile, 'utf-8').trim();
-        if (existingHash === hash) {
-          logger.info('Skill zip 同 hash 幂等跳过', { slug, hash });
-          skipped = true;
-        }
-      }
-
-      if (!skipped) {
-        // 覆盖：备份旧目录并立即清理（同 slug 不同 hash）
-        if (fs.existsSync(targetDir)) {
-          const bak = `${targetDir}.bak.${Date.now()}`;
-          fs.renameSync(targetDir, bak);
-          fs.rmSync(bak, { recursive: true, force: true });
-        }
-
-        // 解压到目标目录——对每个 entry 做三层路径防御
-        fs.mkdirSync(targetDir, { recursive: true });
-        const resolvedTarget = path.resolve(targetDir);
-        // 扁平结构（SKILL.md 在根目录）→ 收集全部非元数据 entry；
-        // 包裹结构 → 仅收集 <slug>/ 前缀下的 entry
-        const isFlat = parts.length === 1;
-
-        for (const entry of allEntries) {
-          if (entry.isDirectory) continue;
-          // OS 元数据忽略（__MACOSX / .DS_Store / Thumbs.db / ._ / *.bak）
-          if (isIgnoredEntry(entry.entryName)) continue;
-          // 路径防御 1：原始 entryName 含 `..` 一律跳过
-          if (entry.entryName.includes('..')) continue;
-
-          let rel: string;
-          if (isFlat) {
-            rel = entry.entryName;
-          } else {
-            if (!entry.entryName.startsWith(`${slug}/`)) continue;
-            rel = entry.entryName.slice(slug.length + 1);
-          }
-          // 路径防御 2：相对路径为空或含 `..` 一律跳过
-          if (!rel || rel.includes('..')) continue;
-
-          const dest = path.join(targetDir, rel);
-          // 路径防御 3：解析后必须在 targetDir 内（防符号链接 / 绝对路径穿越）
-          const resolvedDest = path.resolve(dest);
-          if (
-            resolvedDest !== resolvedTarget &&
-            !resolvedDest.startsWith(resolvedTarget + path.sep)
-          ) {
-            continue;
-          }
-
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, entry.getData());
-        }
-
-        // 写 hash 标记文件——区分 custom（有此文件）vs marketplace（无此文件）的关键
-        fs.writeFileSync(hashFile, hash);
-        logger.info('Skill zip 上传成功', { slug, hash });
-        writtenSlugs.push(slug);
-      }
-
-      results.push({ slug, name: name || slug, description });
-    }
-  } finally {
-    // 写成功（含部分落盘）→ 全部在线成员池内重配置；至少一个 skill 实际落盘才发
-    if (writtenSlugs.length > 0) {
-      reconfigureAfterSkillWrite(writtenSlugs);
-    }
-    // 分类落库（任务 5）：对象是「抛错前已推入结果数组」的技能，正常结束走同一段；
-    // 留空整段跳过（不改动已有分类行）。逐 slug 包一层只告警的 try / catch
-    //（F4 / 台账 L89 评审裁定）：记分类失败（库不可用等）只在日志留痕——安装本身
-    // 已成功，循环先抛出的原始异常必须原样冒给调用方，不得被 DB 写失败盖掉。
-    if (normalizedCategory !== undefined) {
-      for (const result of results) {
-        try {
-          upsertSkillCategory('custom', result.slug, normalizedCategory);
-        } catch (err) {
-          logger.warn('Skill zip 上传后的分类写入失败（安装已成功）', {
-            slug: result.slug,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
-  }
-
-  return results;
+): Promise<UploadedSkill[]> {
+  const outcome = await installSkillArchive(buffer, filename.replace(/\.zip$/i, ''), 'zip', { category });
+  if (outcome.failures.length > 0) throw new SkillInstallPartialError(outcome);
+  return outcome.imported.map(({ slug, name, description }) => ({ slug, name, description }));
 }
 
 /**

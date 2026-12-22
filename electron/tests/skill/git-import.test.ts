@@ -14,10 +14,21 @@
 //   7. 幂等：同内容重扫重导 → .sha256 内容一致（内部跳过重写）
 //   8. 覆盖更新：SKILL.md 内容变化后重导入 → 目标目录为新版
 //   9. importId 一次性：同 importId 二次 import 抛「失效」
-//   10. 路径防御：entry 名含 .. → 跳过不越界落盘；slug 为 .. → scan 抛「非法 slug」
+//   10. 路径防御：entry 名含 .. → 该条目不计入（不越界落盘）；只有这种条目的归档 → scan 抛
+//
+// 2026-12-22 起识别与落盘委托归档安装核（技能包安装通道设计 §6.2 / §6.3，语义由
+// tests/skill/archive-install.test.ts 锁），本文件追加锁「Git 导入入口」这一层：
+//   11. resolveSkillSourceUrl：仓库地址 → repo（codeload HEAD）；github.com 的
+//       /archive/<ref>.zip → archive-direct（按 repo 规则恒剥顶层）；releases/download/
+//       <tag>/<file>.zip → zip-direct（按 zip 规则、label = 文件名去 .zip）；非白名单 /
+//       非 https 抛中文错
+//   12. fetchSkillArchive（真实下载实现 + fetch 桩）：停滞 30 秒、总时长 10 分钟、
+//       慢而不断装得完、大小上限、404 / 401 文案
+//   13. 扫描阶段撞名（插件技能 / 系统预置）→ scan 拒绝，不建会话
 //
 // 隔离策略（mock 收窄——只 mock 网络边界）：
-//   - fetchZip 注入 fixture zip（AdmZip 现场打包），零真实网络
+//   - fetchZip 注入 fixture zip（AdmZip 现场打包），零真实网络；下载用例只桩全局 fetch，
+//     fetchSkillArchive 本体照跑
 //   - tmpDir / skillsDir 注入临时目录，不依赖 AP_USER_DATA_DIR
 //   - 解析 / 剥顶层 / 扫描 / 落盘全部走真实实现
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -40,10 +51,14 @@ import path from 'node:path';
 import os from 'node:os';
 import AdmZip from 'adm-zip';
 import {
-  buildArchiveUrl, scanGitRepoSkills, importGitRepoSkills,
+  FETCH_STALL_MS, FETCH_TOTAL_MS,
+  archiveLabelOf, archiveOriginOf, buildArchiveUrl,
+  fetchSkillArchive, importGitRepoSkills, resolveSkillSourceUrl, scanGitRepoSkills,
 } from '../../src/main/skill/git-import';
+import { MAX_SKILL_ARCHIVE_BYTES } from '../../src/main/skill/skill-archive-base';
 import { closeDb, runMigrations } from '../../src/main/storage/db';
 import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
+import { upsertPlugin } from '../../src/main/plugin/registry';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-git-import-${Date.now()}`);
 const skillsDir = path.join(tmpRoot, 'skills');
@@ -185,7 +200,9 @@ describe('scanGitRepoSkills — 下载 + 全深度扫描', () => {
     expect(fs.existsSync(path.join(tmpRoot, 'git-import-stale.zip'))).toBe(false);
   });
 
-  it('SKILL.md 父目录名为 .. → scan 阶段抛「非法 slug」（路径防御前置）', async () => {
+  it('SKILL.md 所在条目名含 .. → 该条目被路径防御跳过，整包没有别的 SKILL.md → scan 阶段抛「未发现 SKILL.md」', async () => {
+    // 2026-12-22 起条目过滤在归档安装核里：原始名含 `..` 的条目整条不计入（路径防御 1），
+    // 不再走到「非法 slug」——无论哪一种，都是 scan 阶段拒绝、不建会话、零写入
     await expect(
       scanGitRepoSkills('https://github.com/obra/superpowers', {
         // qz/ 占位 → 二进制替换为 ../（AdmZip addFile 会归一化 ..，见 helper 注释）
@@ -194,7 +211,8 @@ describe('scanGitRepoSkills — 下载 + 全深度扫描', () => {
         ]),
         tmpDir: tmpRoot,
       }),
-    ).rejects.toThrow(/非法 slug/);
+    ).rejects.toThrow('未发现 SKILL.md');
+    expect(fs.readdirSync(tmpRoot).filter((f) => f.startsWith('git-import-'))).toEqual([]);
   });
 });
 
@@ -451,5 +469,339 @@ describe('git 导入 — 可选分类', () => {
     const imp = await importGitRepoSkills(s.importId, { skillsDir }, '正确类');
     expect(imp.imported.map((x) => x.slug)).toEqual(['cat-retry']);
     expect(getSkillCategoryMap().get('custom:cat-retry')).toBe('正确类');
+  });
+});
+
+// ─── 地址解析：仓库地址 / archive 直链 / Release 直链（技能包安装通道设计 §6.3）──────
+// 界面 Git 导入与 agent 的 install_skill 共用这一个解析（Task 4 复用）：仓库地址 → 默认分支
+// 归档；github.com 的两种 zip 直链原样下载；其余一律回落 buildArchiveUrl（白名单不放松）。
+describe('resolveSkillSourceUrl / archiveOriginOf / archiveLabelOf', () => {
+  it('仓库地址 → repo（codeload HEAD）；/tree/main 等多余段忽略', () => {
+    const repo = {
+      kind: 'repo',
+      url: 'https://codeload.github.com/obra/superpowers/zip/HEAD',
+      repoName: 'superpowers',
+    };
+    expect(resolveSkillSourceUrl('https://github.com/obra/superpowers')).toEqual(repo);
+    expect(resolveSkillSourceUrl('https://github.com/obra/superpowers/tree/main/skills')).toEqual(repo);
+    expect(resolveSkillSourceUrl('https://gitlab.com/gitlab-org/gitlab.git')).toEqual({
+      kind: 'repo',
+      url: 'https://gitlab.com/gitlab-org/gitlab/-/archive/HEAD/gitlab.zip',
+      repoName: 'gitlab',
+    });
+  });
+
+  it('releases/download/<tag>/<file>.zip → zip-direct，url 原样，label = 文件名去 .zip', () => {
+    const raw = 'https://github.com/hugohe3/ppt-master/releases/download/v8.0.0/ppt-master-skill-v8.0.0.zip';
+    expect(resolveSkillSourceUrl(raw)).toEqual({
+      kind: 'zip-direct',
+      url: raw,
+      repoName: 'ppt-master',
+      label: 'ppt-master-skill-v8.0.0',
+    });
+  });
+
+  it('archive/<ref>.zip → archive-direct，url 原样', () => {
+    for (const raw of [
+      'https://github.com/hugohe3/ppt-master/archive/refs/heads/main.zip',
+      'https://github.com/hugohe3/ppt-master/archive/abc1234.zip',
+      'https://www.github.com/hugohe3/ppt-master/archive/main.zip',
+    ]) {
+      expect(resolveSkillSourceUrl(raw)).toEqual({ kind: 'archive-direct', url: raw, repoName: 'ppt-master' });
+    }
+  });
+
+  it('非白名单 host / 非 https → 抛中文错（buildArchiveUrl 原口径）', () => {
+    expect(() => resolveSkillSourceUrl('https://gitee.com/x/y/releases/download/v1/a.zip')).toThrow(/暂不支持/);
+    expect(() => resolveSkillSourceUrl('http://github.com/x/y/archive/main.zip')).toThrow(/https/);
+    expect(() => resolveSkillSourceUrl('https://github.com/x')).toThrow(/需含 <owner>\/<repo>/);
+  });
+
+  it('直链只认 github.com 的两种路径形态：其余 host 的归档地址、形态不符的 .zip 一律回落「仓库地址 → HEAD 归档」', () => {
+    // gitlab 的归档直链不是直链形态：回落成 HEAD 归档（多余段忽略）
+    expect(resolveSkillSourceUrl('https://gitlab.com/x/y/-/archive/main/y-main.zip')).toEqual({
+      kind: 'repo',
+      url: 'https://gitlab.com/x/y/-/archive/HEAD/y.zip',
+      repoName: 'y',
+    });
+    // github.com 上别的 .zip 路径（如 /raw/）同样回落
+    expect(resolveSkillSourceUrl('https://github.com/x/y/raw/main/pkg.zip')).toEqual({
+      kind: 'repo',
+      url: 'https://codeload.github.com/x/y/zip/HEAD',
+      repoName: 'y',
+    });
+  });
+
+  it('archiveOriginOf / archiveLabelOf：zip-direct → zip + 文件名标签；其余 → repo + 仓库名', () => {
+    const release = resolveSkillSourceUrl('https://github.com/o/r/releases/download/v1/pkg.zip');
+    const archive = resolveSkillSourceUrl('https://github.com/o/r/archive/main.zip');
+    const repo = resolveSkillSourceUrl('https://gitlab.com/o/r');
+    expect([archiveOriginOf(release), archiveLabelOf(release)]).toEqual(['zip', 'pkg']);
+    expect([archiveOriginOf(archive), archiveLabelOf(archive)]).toEqual(['repo', 'r']);
+    expect([archiveOriginOf(repo), archiveLabelOf(repo)]).toEqual(['repo', 'r']);
+  });
+});
+
+// ─── 下载（fetchSkillArchive）：真实下载实现 + 全局 fetch 桩 ──────────────────────
+// 停滞判定与总时长是两条独立的线（设计 §5 E-1）：连续 30 秒没有新字节才算断，慢而不断的
+// 网络装得完；总时长另有 10 分钟上限。假定时器推进，流是真实的 ReadableStream——
+// 它不会随 abort 拒绝 read()，正合「超时由定时器自己收口、不指望流替我们结束」的形态。
+describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实 fetch 桩）', () => {
+  const ARCHIVE_URL = 'https://codeload.github.com/obra/superpowers/zip/HEAD';
+  const CHUNK = Buffer.from('PK\u0003\u0004chunk-of-archive', 'latin1');
+  /** 最近一次 fetch 收到的 abort signal（断言「到点 / 超限中断连接」用） */
+  let lastSignal: AbortSignal | undefined;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** fetch 桩的 200 响应的吐块节奏 */
+  interface StreamShape {
+    chunk: Uint8Array;
+    /** 之后每多少毫秒再吐一块（不给 = 紧接着吐，或只吐一块——见 count） */
+    everyMs?: number;
+    /** 吐满几块关闭流。不给：有节奏就一直吐、不关闭；没节奏只吐一块、不关闭（停滞的形态） */
+    count?: number;
+    headers?: Record<string, string>;
+  }
+
+  /**
+   * fetch 桩的 200 响应：body 是真实 ReadableStream，并照真实 fetch 的行为响应 init.signal——
+   * 连接被 abort 时流出错、挂着的 read() 以 abort 的理由拒绝。真实实现正靠这一点才需要
+   * 「先让竞速以人话落定、再 abort」的次序；桩不仿真，次序写反也测不出来。
+   */
+  function streamingResponse(shape: StreamShape, signal?: AbortSignal): Response {
+    const { chunk, everyMs, count, headers } = shape;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const abortSignal = signal;
+        if (abortSignal) {
+          abortSignal.addEventListener('abort', () => controller.error(abortSignal.reason), { once: true });
+        }
+        const push = (): void => {
+          // 连接已断（abort 让流出了错）：真实连接不会再有数据来，桩也不许再碰控制器
+          if (abortSignal?.aborted) return;
+          controller.enqueue(chunk);
+          sent += 1;
+          if (sent === count) {
+            controller.close();
+            return;
+          }
+          if (everyMs !== undefined) timer = setTimeout(push, everyMs);
+          else if (count !== undefined) push();
+        };
+        push();
+      },
+      cancel() {
+        clearTimeout(timer);
+      },
+    });
+    return new Response(stream, { status: 200, headers });
+  }
+
+  /** 桩全局 fetch：响应体按 shape 吐块；记下收到的 signal */
+  function stubFetch(shape: StreamShape): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        lastSignal = init?.signal;
+        return Promise.resolve(streamingResponse(shape, init?.signal));
+      }),
+    );
+  }
+
+  /** 把下载的结局收成值：resolve → 归档字节，reject → Error 本身 */
+  function settle(promise: Promise<Buffer>): Promise<Buffer | Error> {
+    return promise.then(
+      (buffer) => buffer,
+      (err: Error) => err,
+    );
+  }
+
+  /** 此刻看一眼结局：还没结束 → 'still-pending'（每次调用现竞速，不能提前建好——那就永远是最早那一刻的值） */
+  async function peek(settled: Promise<Buffer | Error>): Promise<Buffer | Error | 'still-pending'> {
+    return Promise.race([settled, Promise.resolve('still-pending' as const)]);
+  }
+
+  it('下载停滞：30 秒没有新字节 → 拒绝「下载停滞超过 30 秒」，并中断连接', async () => {
+    vi.useFakeTimers();
+    stubFetch({ chunk: CHUNK });
+    const settled = settle(fetchSkillArchive(ARCHIVE_URL));
+    await vi.advanceTimersByTimeAsync(FETCH_STALL_MS - 1);
+    expect(await peek(settled)).toBe('still-pending');
+    await vi.advanceTimersByTimeAsync(2);
+    expect(await peek(settled)).toMatchObject({ message: '下载停滞超过 30 秒，网络不稳定，请稍后重试' });
+    expect(lastSignal?.aborted).toBe(true);
+  });
+
+  it('下载总时长超过 10 分钟 → 拒绝「下载超过 10 分钟」（期间一直有数据、从不停滞）', async () => {
+    vi.useFakeTimers();
+    stubFetch({ chunk: CHUNK, everyMs: 20_000 });
+    const settled = settle(fetchSkillArchive(ARCHIVE_URL));
+    await vi.advanceTimersByTimeAsync(FETCH_TOTAL_MS - 1);
+    expect(await peek(settled)).toBe('still-pending');
+    await vi.advanceTimersByTimeAsync(2);
+    expect(await peek(settled)).toMatchObject({ message: '下载超过 10 分钟，请检查网络' });
+    expect(lastSignal?.aborted).toBe(true);
+  });
+
+  it('慢而不断的网络装得完：每 20 秒一块、共 2 分钟 → 不判停滞，完整返回', async () => {
+    vi.useFakeTimers();
+    stubFetch({ chunk: CHUNK, everyMs: 20_000, count: 7 });
+    const settled = settle(fetchSkillArchive(ARCHIVE_URL));
+    // 60 秒：单看时长早已超过停滞阈值，但数据一直在来——不该被判失败
+    await vi.advanceTimersByTimeAsync(FETCH_STALL_MS * 2);
+    expect(await peek(settled)).toBe('still-pending');
+    await vi.advanceTimersByTimeAsync(20_000 * 5);
+    expect(await peek(settled)).toEqual(Buffer.concat(Array(7).fill(CHUNK)));
+  });
+
+  it('下载到的不是 zip（HTML，HTTP 200）→ scanGitRepoSkills 拒绝「不是有效的压缩包」，不建会话', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response('<!DOCTYPE html><html><body>门户劫持页</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      ),
+    );
+    await expect(scanGitRepoSkills('https://github.com/obra/superpowers')).rejects.toThrow(
+      '不是有效的压缩包',
+    );
+    // 不建会话：tmp 下没有落下 git-import-*
+    expect(fs.readdirSync(path.join(tmpRoot, 'tmp')).filter((f) => f.startsWith('git-import-'))).toEqual([]);
+  });
+
+  it('404 / 401 → 「仓库不存在或为私有」；其它非 2xx → 带 HTTP 状态', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Not Found', { status: 404 })));
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库不存在或为私有，当前仅支持公开仓库');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Unauthorized', { status: 401 })));
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库不存在或为私有，当前仅支持公开仓库');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('oops', { status: 503 })));
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包下载失败：HTTP 503');
+  });
+
+  it('content-length 超过 100MB → 不读响应体，拒绝「超过大小上限」', async () => {
+    stubFetch({ chunk: CHUNK, headers: { 'content-length': String(MAX_SKILL_ARCHIVE_BYTES + 1) } });
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+  });
+
+  it('响应体累计超过 100MB（响应头没报长度）→ 流式上限拒绝，并中断连接', async () => {
+    const big = Buffer.alloc(51 * 1024 * 1024); // 两块 = 102MB，超过上限
+    stubFetch({ chunk: big, count: 2 });
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+    expect(lastSignal?.aborted).toBe(true);
+  });
+});
+
+// ─── 直链导入：archive 直链按 repo 规则、Release 资产按 zip 规则 ────────────────────
+describe('直链导入 — 两种直链的识别规则与 label', () => {
+  const RELEASE_URL =
+    'https://github.com/hugohe3/ppt-master/releases/download/v8.0.0/ppt-master-skill-v8.0.0.zip';
+  const ARCHIVE_DIRECT_URL = 'https://github.com/hugohe3/ppt-master/archive/refs/heads/main.zip';
+
+  /** 扫描并记下 fetchZip 收到的地址 */
+  async function scanDirect(url: string, archive: Buffer): Promise<{ received: string[]; scan: Awaited<ReturnType<typeof scanGitRepoSkills>> }> {
+    const received: string[] = [];
+    const scan = await scanGitRepoSkills(url, {
+      fetchZip: async (fetchUrl) => {
+        received.push(fetchUrl);
+        return archive;
+      },
+      tmpDir: tmpRoot,
+    });
+    return { received, scan };
+  }
+
+  it('Release 直链：deps.fetchZip 收到原地址，识别按 zip 规则（顶层直接含 SKILL.md 时不剥）', async () => {
+    const { received, scan } = await scanDirect(
+      RELEASE_URL,
+      makeArchive({
+        'my-release-skill/SKILL.md': SKILL_MD('Release Skill', '发布资产'),
+        'my-release-skill/scripts/run.sh': 'echo hi',
+      }),
+    );
+    expect(received).toEqual([RELEASE_URL]);
+    // zip 规则：唯一的顶层目录直接含 SKILL.md → 不剥，slug = 目录名
+    // （repo 规则会恒剥、技能变成根级、slug 落到 frontmatter name 的 kebab 形式 = release-skill）
+    expect(scan.skills.map((s) => [s.slug, s.name])).toEqual([['my-release-skill', 'Release Skill']]);
+    const imp = await importGitRepoSkills(scan.importId, { skillsDir });
+    expect(imp.imported.map((s) => s.slug)).toEqual(['my-release-skill']);
+    expect(imp.failures).toEqual([]);
+    expect(fs.existsSync(path.join(skillsDir, 'my-release-skill', 'scripts', 'run.sh'))).toBe(true);
+  });
+
+  it('Release 直链 + 根级 SKILL.md 无 name → slug 用文件名去 .zip（会话里的 label）', async () => {
+    const { scan } = await scanDirect(
+      RELEASE_URL,
+      makeArchive({ 'SKILL.md': '---\ndescription: 根级无名字\n---\n\n正文\n' }),
+    );
+    expect(scan.skills.map((s) => s.slug)).toEqual(['ppt-master-skill-v8.0.0']);
+    const imp = await importGitRepoSkills(scan.importId, { skillsDir });
+    expect(imp.imported.map((s) => s.slug)).toEqual(['ppt-master-skill-v8.0.0']);
+  });
+
+  it('archive/<ref>.zip 直链：deps.fetchZip 收到原地址，识别按 repo 规则（恒剥顶层）', async () => {
+    const { received, scan } = await scanDirect(
+      ARCHIVE_DIRECT_URL,
+      makeArchive({ 'ppt-master-main/SKILL.md': SKILL_MD('PPT Master', '仓库归档') }),
+    );
+    expect(received).toEqual([ARCHIVE_DIRECT_URL]);
+    // repo 规则：仓库归档必带「仓库-分支/」顶层，哪怕顶层直接含 SKILL.md 也剥——技能是根级的，
+    // slug 取 frontmatter name（zip 规则下会是不剥的目录名 ppt-master-main）
+    expect(scan.skills.map((s) => s.slug)).toEqual(['ppt-master']);
+  });
+});
+
+// ─── 扫描阶段撞名：校验在建会话之前——不过就抛 ──────────────────────────────────
+describe('扫描阶段撞名（校验在建立会话之前）', () => {
+  /** dev 源插件提供技能 <slug>（listAllPluginSkills 真实扫描链） */
+  function seedPluginSkill(pluginId: string, slug: string): void {
+    const root = path.join(tmpRoot, 'plugins', pluginId);
+    fs.mkdirSync(path.join(root, 'skills', slug), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'skills', slug, 'SKILL.md'),
+      `---\nname: ${slug}\ndescription: 插件技能\n---\n`,
+    );
+    const manifest = JSON.stringify({
+      id: pluginId, name: pluginId, version: '1.0.0', description: '',
+      components: { skills: './skills' },
+    });
+    fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
+    upsertPlugin({
+      id: pluginId, version: '1.0.0', manifestJson: manifest, state: 'active',
+      source: 'dev', sourcePath: root, installedAt: new Date().toISOString(),
+    });
+  }
+
+  const scanWith = (entries: Record<string, string>) =>
+    scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () => makeArchive(entries),
+      tmpDir: tmpRoot,
+    });
+
+  it('撞系统预置名 → scan 拒绝，不建会话（随后 import 抛「导入会话已失效」）', async () => {
+    await expect(
+      scanWith({ 'superpowers-main/skills/create-skill/SKILL.md': SKILL_MD('Create Skill', '顶掉内置指南') }),
+    ).rejects.toThrow('系统预置技能已使用该名字：create-skill');
+    // 不建会话：tmp 下没有落下归档；任意 importId 都消费不到
+    expect(fs.readdirSync(tmpRoot).filter((f) => f.startsWith('git-import-'))).toEqual([]);
+    await expect(importGitRepoSkills('00000000-0000-4000-8000-000000000000', { skillsDir })).rejects.toThrow(
+      '导入会话已失效',
+    );
+    expect(fs.existsSync(path.join(skillsDir, 'create-skill'))).toBe(false);
+  });
+
+  it('撞插件已提供的技能名 → scan 拒绝（此前只有 zip 上传拦），不建会话', async () => {
+    seedPluginSkill('superpowers-plugin', 'brainstorming');
+    await expect(
+      scanWith({ 'superpowers-main/skills/brainstorming/SKILL.md': SKILL_MD('Brainstorming', '副本') }),
+    ).rejects.toThrow('插件 superpowers-plugin 已提供技能 brainstorming，无需导入副本');
+    expect(fs.readdirSync(tmpRoot).filter((f) => f.startsWith('git-import-'))).toEqual([]);
   });
 });

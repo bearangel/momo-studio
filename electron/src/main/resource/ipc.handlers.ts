@@ -44,10 +44,11 @@ import { emitPluginEvent } from '../plugin/event-sources';
 //   - registerMcp / uploadSkill 是注册表写入口，语义归 resource 域：registerMcp
 //     落库 source='custom' 后复用 library 的 custom 映射取回 ResourceItem 返回。
 //
-// 广播口径：resource:changed 全窗口广播只在两处发出——setSkillCategory（按已装技能
-// 改分类，skill/category.ts）与 agent 自改资源（resource-ops-bridge）；本文件的
-// resource:setSkillCategory 通道即经前者广播。创建类写通道（registerMcp / uploadSkill /
-// createSkill / importGitRepoSkills）的 handler 自身不发起广播，创建成功后由 renderer
+// 广播口径：resource:changed 全窗口广播只在三处发出——setSkillCategory（按已装技能
+// 改分类，skill/category.ts）、agent 自改资源（resource-ops-bridge）与 uploadSkill 的写入阶段
+// 部分失败（已有技能落盘时先广播再抛，设计 2026-12-22 §6.2）；本文件的
+// resource:setSkillCategory 通道即经前者广播。创建类写通道（registerMcp / uploadSkill 的
+// 正常路径 / createSkill / importGitRepoSkills）的 handler 自身不发起广播，创建成功后由 renderer
 // 经 onSuccess 主动重拉列表（上传 / Git 导入 / MCP 注册）。
 //
 
@@ -94,6 +95,7 @@ import {
   type BundlePreview,
 } from '../mcp/bundle-import';
 import { deleteCustomSkill, uploadSkillZip } from '../skill/zip-uploader';
+import { SkillInstallPartialError } from '../skill/archive-install';
 import { createSkillFromForm, type SkillCreateInput } from '../skill/form-create';
 import { importGitRepoSkills, scanGitRepoSkills } from '../skill/git-import';
 import { setSkillCategory } from '../skill/category';
@@ -104,6 +106,7 @@ import { broadcastSessionListChanged } from '../im/session-service';
 import { listBuiltinPresetAgents, previewBuiltinPresetAgent } from '../agent/builtin';
 import { getActiveWorkspaceId } from '../workspace/ipc.handlers';
 import { toUserFacingError } from '../util/user-facing-error';
+import { broadcastResourceChanged } from './changed-emit';
 
 /** resource:registerMcp 入参——注册自定义 MCP 的最小配置（id / version 由主进程补全） */
 export interface RegisterMcpInput {
@@ -304,13 +307,21 @@ export function registerResourceHandlers(): void {
   // renderer 经 preload 用 Uint8Array 传输（contextBridge 里 Node Buffer 跨 IPC
   // structured clone 会损坏），main 收到后转回 Buffer。第三参可选分类（2026-12-04）：
   // 留空 = 不改动已有分类，非空由 uploadSkillZip 内统一校验。
-  // 本通道不广播 resource:changed（uploadSkillZip 不广播；renderer 拿到返回后经
-  // onSuccess 主动重拉列表——见文件头「广播口径」）。
+  // uploadSkillZip 自 2026-12-22 起是异步的（归档安装核分批让出事件循环）——必须 await。
+  // 写入阶段部分失败时（技能包安装通道设计 §6.2）：返回形状装不下 failures，uploadSkillZip
+  // 抛的是一条同时列出「已装」与「失败」的错误；已有技能落盘就先广播一次 resource:changed
+  // 让列表把它们刷出来，再把这条消息原样交给人。一个都没装成时盘上什么都没变，不广播；
+  // 正常路径照旧不广播（renderer 拿到返回后经 onSuccess 主动重拉——见文件头「广播口径」）。
   ipcMain.handle(
     'resource:uploadSkill',
     async (_evt, data: Uint8Array | Buffer, filename: string, category?: string) => {
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      return uploadSkillZip(buffer, filename, category);
+      try {
+        return await uploadSkillZip(buffer, filename, category);
+      } catch (err) {
+        if (err instanceof SkillInstallPartialError && err.imported.length > 0) broadcastResourceChanged();
+        throw err;
+      }
     },
   );
 

@@ -1,29 +1,34 @@
 // electron/src/main/skill/git-import.ts
 // P2.6：从 Git 仓库导入 skill（spec 2026-09-24 §3，D1-D6）。
-// 机制：HTTPS zip 归档下载（零 git 依赖）→ AdmZip 解析 → 剥顶层归档目录 →
-// 全深度扫 **/SKILL.md → 每个父目录一个 skill，落 <skillsDir>/<slug>/。
-// 两通道经 importId 关联：scan 下载落 tmp，import 一次性消费后清理；
-// 幂等/覆盖/路径防御与 zip 上传同语义，hash 为逐 skill 目录内容 hash（D4）。
+// 机制：HTTPS zip 归档下载（零 git 依赖）→ 归档安装核识别（任意深度、整包校验）→ 预览清单；
+// 确认后从 tmp 读回归档交安装核落盘——幂等 / 覆盖 / 路径防御 / 分类 / 落盘后的池内重配置
+// 都在核里（2026-12-22 技能包安装通道设计 §6.2 / §6.3）。
+// 两通道经 importId 关联：scan 下载落 tmp，import 一次性消费后清理。
+//
+// 地址三种形态（resolveSkillSourceUrl，界面 Git 导入与 agent 的 install_skill 共用）：
+//   - 仓库地址 → 默认分支归档（buildArchiveUrl，白名单 host）；
+//   - github.com/<o>/<r>/archive/<ref>.zip → 原样下载，按 repo 规则识别（恒剥顶层）；
+//   - github.com/<o>/<r>/releases/download/<tag>/<file>.zip → 原样下载，按 zip 规则识别，
+//     根级技能没有 name 时 slug 取文件名去 .zip。
+// 直链只对 github.com 的这两种路径形态开放（设计 §8：下载源白名单不放松）。
+//
+// 导入纪律：本模块对 agent/runtime-registry 没有任何依赖——落盘后的池内重配置由安装核的
+// reconfigureAfterSkillWrite 调用期动态 import 发起（静态边会让 skill/ 模块进运行时注册表的
+// 静态闭包而成环，设计 §4）。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import AdmZip from 'adm-zip';
 import { logger } from '../logger';
 import { resolveTmpDir } from '../paths';
-import {
-  getSkillsDir,
-  isIgnoredEntry,
-  nameToSlug,
-  parseFrontmatter,
-  type UploadedSkill,
-} from './zip-uploader';
+import { getSkillsDir, type UploadedSkill } from './zip-uploader';
 import { normalizeOptionalSkillCategory } from './category-rules';
-import { upsertSkillCategory } from '../storage/skill-categories/repo';
-import { reconfigureAfterSkillWrite } from './archive-install';
-
-/** 下载超时（ms）与大小上限（字节） */
-const FETCH_TIMEOUT_MS = 60_000;
-const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+import {
+  installSkillArchive,
+  scanSkillArchive,
+  validateSkillPlans,
+  type ArchiveOrigin,
+} from './archive-install';
+import { MAX_SKILL_ARCHIVE_BYTES } from './skill-archive-base';
 
 export interface ScannedSkill { slug: string; name: string; description: string }
 
@@ -33,11 +38,22 @@ const HOST_ADAPTERS: Array<{ hosts: string[]; build: (owner: string, repo: strin
   { hosts: ['gitlab.com'], build: (o, r) => `https://gitlab.com/${o}/${r}/-/archive/HEAD/${r}.zip` },
 ];
 
+/** 解析仓库 URL：非 https / 不是合法 URL 抛中文错 */
+function parseHttpsUrl(rawUrl: string): URL {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { throw new Error('仓库地址不是合法 URL'); }
+  if (u.protocol !== 'https:') throw new Error('仓库地址必须以 https:// 开头');
+  return u;
+}
+
+/** URL 里的仓库名（路径第二段，.git 后缀剥掉）——根级 SKILL.md 没有 name 时 slug 兜底用 */
+function repoNameOf(u: URL): string {
+  return (u.pathname.split('/').filter(Boolean)[1] ?? '').replace(/\.git$/, '');
+}
+
 /** 解析仓库 URL → 归档 zip URL。非 https / 未知 host / 缺 owner-repo 抛中文错 */
 export function buildArchiveUrl(repoUrl: string): string {
-  let u: URL;
-  try { u = new URL(repoUrl); } catch { throw new Error('仓库地址不是合法 URL'); }
-  if (u.protocol !== 'https:') throw new Error('仓库地址必须以 https:// 开头');
+  const u = parseHttpsUrl(repoUrl);
   const segs = u.pathname.split('/').filter(Boolean).map((s) => s.replace(/\.git$/, ''));
   if (segs.length < 2 || !segs[0] || !segs[1]) {
     throw new Error('仓库地址需含 <owner>/<repo>（如 https://github.com/obra/superpowers）');
@@ -48,113 +64,139 @@ export function buildArchiveUrl(repoUrl: string): string {
   return adapter.build(segs[0]!, segs[1]!);
 }
 
-/** 默认下载实现：超时 + 流式大小上限（D6）。404/401 归一为「私有/不存在」中文报错 */
-async function defaultFetchZip(url: string): Promise<Buffer> {
+/**
+ * 技能来源地址（技能包安装通道设计 §6.3）。url 是真正去下载的地址；repoName / label 供
+ * 归档安装核在根级 SKILL.md 没有 frontmatter.name 时取 slug（archiveLabelOf）。
+ *   - repo：仓库地址 → 默认分支归档（buildArchiveUrl 的结果）；
+ *   - archive-direct：github.com/<o>/<r>/archive/<ref>.zip，原样下载，按 repo 规则识别；
+ *   - zip-direct：github.com/<o>/<r>/releases/download/<tag>/<file>.zip，原样下载，按 zip 规则识别。
+ */
+export type SkillSourceUrl =
+  | { kind: 'repo'; url: string; repoName: string }
+  | { kind: 'archive-direct'; url: string; repoName: string }
+  | { kind: 'zip-direct'; url: string; repoName: string; label: string };
+
+/** 直链放行的 host——与仓库地址的 github 适配器同一份名单 */
+const DIRECT_LINK_HOSTS = ['github.com', 'www.github.com'];
+/** github.com/<owner>/<repo>/releases/download/<tag>/<file>.zip（Release 资产） */
+const RELEASE_DOWNLOAD_RE = /^\/([^/]+)\/([^/]+)\/releases\/download\/[^/]+\/([^/]+)\.zip$/i;
+/** github.com/<owner>/<repo>/archive/<ref>.zip（<ref> 可以是短 sha，也可以是 refs/heads/<分支>） */
+const ARCHIVE_ZIP_RE = /^\/([^/]+)\/([^/]+)\/archive\/.+\.zip$/i;
+
+/** 解析用户给的地址：直链形态之外一律回落 buildArchiveUrl（白名单、https、缺 owner/repo 的中文报错都在那里） */
+export function resolveSkillSourceUrl(rawUrl: string): SkillSourceUrl {
+  const u = parseHttpsUrl(rawUrl);
+  if (DIRECT_LINK_HOSTS.includes(u.host)) {
+    const release = RELEASE_DOWNLOAD_RE.exec(u.pathname);
+    if (release) {
+      return {
+        kind: 'zip-direct',
+        url: u.href,
+        repoName: repoNameOf(u),
+        label: release[3]!.replace(/\.zip$/i, ''),
+      };
+    }
+    if (ARCHIVE_ZIP_RE.test(u.pathname)) return { kind: 'archive-direct', url: u.href, repoName: repoNameOf(u) };
+  }
+  return { kind: 'repo', url: buildArchiveUrl(rawUrl), repoName: repoNameOf(u) };
+}
+
+/** 归档安装核的来源：Release 资产是 zip 文件，其余是带「仓库-分支/」顶层的仓库归档 */
+export function archiveOriginOf(source: SkillSourceUrl): ArchiveOrigin {
+  return source.kind === 'zip-direct' ? 'zip' : 'repo';
+}
+
+/** 归档安装核的标签（根级 SKILL.md 没有 name 时取 slug）：Release 资产 = 文件名去 .zip，其余 = 仓库名 */
+export function archiveLabelOf(source: SkillSourceUrl): string {
+  return source.kind === 'zip-direct' ? source.label : source.repoName;
+}
+
+/** 下载停滞判定（ms）：连续这么久没有收到新字节才算断——真断网 30 秒内报错，慢而不断的网络装得完 */
+export const FETCH_STALL_MS = 30_000;
+/** 下载总时长上限（ms） */
+export const FETCH_TOTAL_MS = 10 * 60_000;
+
+/**
+ * 默认下载实现（原 defaultFetchZip；界面 Git 导入与 agent 的 install_skill 共用）：
+ *   - 停滞判定：每收到一块数据重置 FETCH_STALL_MS 定时器（响应头到达也算收到了数据）；
+ *   - 总时长：另设 FETCH_TOTAL_MS 定时器。任一到点就中断连接并以对应的中文报错收口；
+ *   - 大小上限：content-length 预检 + 流式累计，超过 MAX_SKILL_ARCHIVE_BYTES 即断；
+ *   - 404 / 401 归一为「私有 / 不存在」中文报错。
+ */
+export async function fetchSkillArchive(url: string): Promise<Buffer> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  // 超时由定时器自己收口，abort 只是顺手断开连接：流的 read() 不保证随 abort 拒绝，
+  // 干等它就永远不会结束。下载正常结束时 timedOut 永远悬着；万一它还是拒绝了，
+  // 不能变成未处理拒绝——先挂一个空 catch，竞速的那一份照样拿得到。
+  let rejectTimeout: ((err: Error) => void) | undefined;
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  timedOut.catch(() => {});
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  // 先让竞速以这条消息落定、再断开连接：反过来的话，流随 abort 的拒绝可能抢在前面，
+  // 调用方拿到的就是 AbortError 而不是这句人话
+  const timeOut = (message: string): void => {
+    rejectTimeout?.(new Error(message));
+    controller.abort();
+  };
+  // 两个定时器都 unref：下载结束 / 失败时在 finally 里清掉；万一漏清（或进程正在退出），
+  // 一个还没到点的定时器也不该吊住主进程
+  const armStall = (): void => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(
+      () => timeOut('下载停滞超过 30 秒，网络不稳定，请稍后重试'),
+      FETCH_STALL_MS,
+    );
+    stallTimer.unref();
+  };
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    armStall();
+    totalTimer = setTimeout(() => timeOut('下载超过 10 分钟，请检查网络'), FETCH_TOTAL_MS);
+    totalTimer.unref();
+    const res = await Promise.race([fetch(url, { signal: controller.signal }), timedOut]);
     if (res.status === 404 || res.status === 401) {
       throw new Error('仓库不存在或为私有，当前仅支持公开仓库');
     }
     if (!res.ok) throw new Error(`仓库压缩包下载失败：HTTP ${res.status}`);
     const lenHeader = Number(res.headers.get('content-length') ?? 0);
-    if (lenHeader > MAX_ARCHIVE_BYTES) throw new Error(`仓库压缩包超过大小上限（100MB）`);
+    if (lenHeader > MAX_SKILL_ARCHIVE_BYTES) throw new Error('仓库压缩包超过大小上限（100MB）');
     if (!res.body) throw new Error('仓库压缩包下载失败：无响应体');
+    armStall();
     const chunks: Buffer[] = [];
     let total = 0;
     const reader = res.body.getReader();
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), timedOut]);
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_ARCHIVE_BYTES) {
+      if (total > MAX_SKILL_ARCHIVE_BYTES) {
         controller.abort();
         throw new Error('仓库压缩包超过大小上限（100MB）');
       }
       chunks.push(Buffer.from(value));
+      armStall();
     }
     return Buffer.concat(chunks);
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw new Error('仓库压缩包下载超时（60s）');
-    throw err;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(stallTimer);
+    clearTimeout(totalTimer);
   }
-}
-
-/** 解析后的归档视图：剥顶层目录后的全部文件条目（含原始 entryName 与剥后相对路径） */
-interface ArchiveFile { entryName: string; rel: string; data: Buffer }
-
-/** zip 条目清洗 + 顶层剥除（全条目共享同一首段才剥——D2/顶层剥除判定） */
-function collectFiles(zip: AdmZip): ArchiveFile[] {
-  const entries = zip.getEntries().filter(
-    (e) => !e.isDirectory && !isIgnoredEntry(e.entryName) && !e.entryName.split('/').includes('.git'),
-  );
-  if (entries.length === 0) throw new Error('仓库压缩包为空');
-  const firstSegs = new Set(entries.map((e) => e.entryName.split('/')[0]));
-  const strip = firstSegs.size === 1 ? `${entries[0]!.entryName.split('/')[0]}/` : '';
-  return entries.map((e) => ({
-    entryName: e.entryName,
-    rel: strip && e.entryName.startsWith(strip) ? e.entryName.slice(strip.length) : e.entryName,
-    data: e.getData(),
-  }));
-}
-
-/** skill 根识别：rel === 'SKILL.md' → 根级（skill 覆盖全部文件）；否则取父目录前缀 */
-interface SkillRoot { slug: string; dirPrefix: string } // dirPrefix '' = 根级
-
-function collectSkillRoots(files: ArchiveFile[], repoName: string): SkillRoot[] {
-  const skillFiles = files.filter((f) => f.rel === 'SKILL.md' || f.rel.endsWith('/SKILL.md'));
-  if (skillFiles.length === 0) throw new Error('未发现 SKILL.md（要求仓库内含 SKILL.md 文件）');
-  const roots: SkillRoot[] = [];
-  for (const f of skillFiles) {
-    let slug: string;
-    let dirPrefix: string;
-    if (f.rel === 'SKILL.md') {
-      slug = nameToSlug(parseFrontmatter(f.data.toString('utf-8')).name ?? '') || repoName;
-      dirPrefix = '';
-    } else {
-      dirPrefix = `${f.rel.slice(0, f.rel.length - 'SKILL.md'.length)}`; // 含尾斜杠
-      slug = dirPrefix.slice(0, -1).split('/').pop() ?? '';
-    }
-    if (!slug || slug.includes('..') || slug.includes('/') || slug.includes('\\')) {
-      throw new Error(`非法 slug：${slug || '(空)'}`);
-    }
-    roots.push({ slug, dirPrefix });
-  }
-  return roots;
-}
-
-/** 逐 skill 目录内容 hash（相对路径排序 + 内容串接——D4，跨仓库重导入同内容才跳过） */
-function hashSkillFiles(items: Array<{ rel: string; data: Buffer }>): string {
-  const h = crypto.createHash('sha256');
-  for (const it of [...items].sort((a, b) => (a.rel < b.rel ? -1 : 1))) {
-    h.update(it.rel); h.update('\0'); h.update(it.data); h.update('\0');
-  }
-  return h.digest('hex');
 }
 
 /**
- * scan→import 会话表：importId → tmp zip 路径 + 仓库名（一次性，取出即删——D5）。
- * repoName 供 import 阶段根级无 name 条目的 slug 兜底——与 scan 阶段同源，
- * 保证「根级无 frontmatter.name」条目 scan/import 两阶段 slug 一致（Minor ①）。
+ * scan→import 会话表：importId → tmp zip 路径 + 归档安装核要的标签与来源（一次性，取出即删——D5）。
+ * label / origin 取自 scan 时的地址解析，import 阶段原样交给安装核——保证根级无 name 条目
+ * scan/import 两阶段 slug 一致（Minor ①），以及直链按 scan 时定下的规则识别。
  */
-const IMPORT_SESSIONS = new Map<string, { tmpPath: string; repoName: string }>();
-
-/** URL 里的仓库名（根级 SKILL.md slug 兜底用） */
-function repoNameFromUrl(repoUrl: string): string {
-  try {
-    const segs = new URL(repoUrl).pathname.split('/').filter(Boolean);
-    return (segs[1] ?? '').replace(/\.git$/, '');
-  } catch { return ''; }
-}
+const IMPORT_SESSIONS = new Map<string, { tmpPath: string; label: string; origin: ArchiveOrigin }>();
 
 export async function scanGitRepoSkills(
   repoUrl: string,
   deps: { fetchZip?: (url: string) => Promise<Buffer>; tmpDir?: string } = {},
 ): Promise<{ importId: string; skills: ScannedSkill[] }> {
-  const archiveUrl = buildArchiveUrl(repoUrl);
+  const source = resolveSkillSourceUrl(repoUrl);
   const tmpDir = deps.tmpDir ?? resolveTmpDir();
   // 残留清理（进程崩溃兜底——D5）
   for (const f of fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir) : []) {
@@ -162,29 +204,29 @@ export async function scanGitRepoSkills(
       try { fs.rmSync(path.join(tmpDir, f), { force: true }); } catch { /* 尽力 */ }
     }
   }
-  const buffer = await (deps.fetchZip ?? defaultFetchZip)(archiveUrl);
-  const files = collectFiles(new AdmZip(buffer));
-  const repoName = repoNameFromUrl(repoUrl);
-  const roots = collectSkillRoots(files, repoName);
-  const skills: ScannedSkill[] = roots.map((r) => {
-    const md = files.find((f) => f.rel === `${r.dirPrefix}SKILL.md`)!.data.toString('utf-8');
-    const front = parseFrontmatter(md);
-    return { slug: r.slug, name: front.name || r.slug, description: front.description ?? '' };
-  });
+  const buffer = await (deps.fetchZip ?? fetchSkillArchive)(source.url);
+  // 识别 + 撞名校验都在建会话之前：不过就抛——不落 tmp、不建会话、不进预览
+  const origin = archiveOriginOf(source);
+  const label = archiveLabelOf(source);
+  const plans = scanSkillArchive(buffer, label, origin);
+  validateSkillPlans(plans);
+  const skills: ScannedSkill[] = plans.map(({ slug, name, description }) => ({ slug, name, description }));
   const importId = crypto.randomUUID();
   const tmpPath = path.join(tmpDir, `git-import-${importId}.zip`);
   fs.writeFileSync(tmpPath, buffer);
-  IMPORT_SESSIONS.set(importId, { tmpPath, repoName });
+  IMPORT_SESSIONS.set(importId, { tmpPath, label, origin });
   // 日志不打 URL 全文（可能带 token 形态查询串），只打 host + 数量
   logger.info('Git 仓库 skill 扫描完成', { host: new URL(repoUrl).host, count: skills.length });
   return { importId, skills };
 }
 
 /**
- * 消费扫描会话并落盘。category 可选（任务 5）：留空 = 不改动已有分类。
+ * 消费扫描会话并落盘：从 tmp 读回归档，交安装核按 scan 时定下的标签与来源安装，结果映射成
+ * 既有的 `{ imported, failures }`（单条 I/O 失败不中断，逐条明细由对话框留窗展示）。
+ *
+ * category 可选（任务 5）：留空 = 不改动已有分类。
  * 分类名校验先于 IMPORT_SESSIONS.delete——非法名时会话保持有效，用户可带
- * 正确分类重试；循环结束后只给 imported 里的 slug 记分类（含同 hash 跳过的），
- * failures 里的不记。
+ * 正确分类重试。分类记给 imported 里的技能（含同内容跳过的），failures 里的不记。
  */
 export async function importGitRepoSkills(
   importId: string,
@@ -195,71 +237,17 @@ export async function importGitRepoSkills(
   const session = IMPORT_SESSIONS.get(importId);
   if (!session) throw new Error('导入会话已失效，请重新扫描');
   IMPORT_SESSIONS.delete(importId);
-  const { tmpPath, repoName } = session;
+  const { tmpPath, label, origin } = session;
   const skillsDir = deps.skillsDir ?? getSkillsDir();
-  const imported: UploadedSkill[] = [];
-  const failures: Array<{ slug: string; reason: string }> = [];
-  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
-  const writtenSlugs: string[] = [];
   try {
-    const files = collectFiles(new AdmZip(fs.readFileSync(tmpPath)));
-    // 根级无 name 条目用会话携带的仓库名兜底——与 scan 阶段同源（Minor ①）
-    const roots = collectSkillRoots(files, repoName);
-    for (const root of roots) {
-      try {
-        // 该 skill 的文件集（根级 = 全部；包裹级 = dirPrefix 之下）+ 三层路径防御
-        const items: Array<{ rel: string; data: Buffer }> = [];
-        for (const f of files) {
-          const rel = root.dirPrefix === '' ? f.rel
-            : f.rel.startsWith(root.dirPrefix) ? f.rel.slice(root.dirPrefix.length) : null;
-          if (rel === null || !rel || rel.includes('..')) continue; // 防御 1/2
-          items.push({ rel, data: f.data });
-        }
-        const targetDir = path.join(skillsDir, root.slug);
-        const resolvedTarget = path.resolve(targetDir);
-        const hash = hashSkillFiles(items);
-        const hashFile = path.join(targetDir, '.sha256');
-        // 幂等：同 hash 跳过（D4）
-        if (fs.existsSync(hashFile) && fs.readFileSync(hashFile, 'utf-8').trim() === hash) {
-          const md = files.find((f) => f.rel === `${root.dirPrefix}SKILL.md`)!.data.toString('utf-8');
-          const front = parseFrontmatter(md);
-          imported.push({ slug: root.slug, name: front.name || root.slug, description: front.description ?? '' });
-          continue;
-        }
-        // 覆盖 = 全量替换（清旧目录防资产残留）
-        fs.rmSync(targetDir, { recursive: true, force: true });
-        fs.mkdirSync(targetDir, { recursive: true });
-        for (const it of items) {
-          const dest = path.join(targetDir, it.rel);
-          const resolvedDest = path.resolve(dest);
-          // 防御 3：解析后必须在 targetDir 内
-          if (resolvedDest !== resolvedTarget && !resolvedDest.startsWith(resolvedTarget + path.sep)) continue;
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, it.data);
-        }
-        fs.writeFileSync(hashFile, hash);
-        const front = parseFrontmatter(fs.readFileSync(path.join(targetDir, 'SKILL.md'), 'utf-8'));
-        imported.push({ slug: root.slug, name: front.name || root.slug, description: front.description ?? '' });
-        logger.info('Git 仓库 skill 导入成功', { slug: root.slug });
-        writtenSlugs.push(root.slug);
-      } catch (err) {
-        failures.push({ slug: root.slug, reason: err instanceof Error ? err.message : String(err) });
-      }
-    }
-    // 分类落库（任务 5）：只给 imported 里的 slug 记分类（含同 hash 跳过的），
-    // failures 不记；留空整段跳过（不改动已有分类行）
-    if (normalizedCategory !== undefined) {
-      for (const skill of imported) {
-        upsertSkillCategory('custom', skill.slug, normalizedCategory);
-      }
-    }
-    // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）。
-    // 重配置出口与 zip 上传共用 archive-install 的那一份（对注册表是调用期动态 import，
-    // git-import 自身的静态闭包不含 runtime-registry）
-    if (writtenSlugs.length > 0) {
-      reconfigureAfterSkillWrite(writtenSlugs);
-    }
-    return { imported, failures };
+    const outcome = await installSkillArchive(fs.readFileSync(tmpPath), label, origin, {
+      skillsDir,
+      category: normalizedCategory,
+    });
+    return {
+      imported: outcome.imported.map(({ slug, name, description }) => ({ slug, name, description })),
+      failures: outcome.failures,
+    };
   } finally {
     try { fs.rmSync(tmpPath, { force: true }); } catch { /* 尽力 */ }
   }

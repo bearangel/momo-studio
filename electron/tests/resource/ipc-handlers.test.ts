@@ -21,6 +21,10 @@
 // resource:danglingMcpRefs 三通道（spec §4.1/§4.2/§4.3）。业务语义（三级降级 /
 // compose 重组 / 悬空聚合）由 tests/resource/mcp-config.test.ts 真实 DB 覆盖，
 // 本文件只锁 IPC 边界：通道注册、参数透传、返回保真、中文异常上抛、空入参防御。
+//
+// 技能包安装通道（2026-12-22）任务 2 追加：resource:uploadSkill 写入阶段部分失败
+// （uploadSkillZip 抛 SkillInstallPartialError）→ 已有技能落盘时先广播一次
+// resource:changed 再以同一 message 拒绝；零落盘与校验阶段整包拒绝不广播。
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -53,6 +57,18 @@ vi.mock('../../src/main/mcp/host-manager', () => ({
 vi.mock('../../src/main/skill/zip-uploader', () => ({
   deleteCustomSkill: vi.fn(),
   uploadSkillZip: vi.fn(),
+}));
+
+// 技能包安装通道（2026-12-22）任务 2：resource:uploadSkill 写入阶段部分失败时先广播一次
+// resource:changed 再抛（设计 §6.2）——广播出口替身，断言调用事实（广播本身由
+// resource/changed-emit 负责，无窗口可推时静默）。vi.mock 工厂会被提升到文件顶部——
+// 共享替身须经 vi.hoisted 声明，避免 TDZ。
+const { broadcastResourceChangedMock } = vi.hoisted(() => ({
+  broadcastResourceChangedMock: vi.fn(),
+}));
+vi.mock('../../src/main/resource/changed-emit', () => ({
+  RESOURCE_CHANGED_CHANNEL: 'resource:changed',
+  broadcastResourceChanged: broadcastResourceChangedMock,
 }));
 
 // 技能库界面优化（2026-12-04）任务 6：三条技能通道的新依赖。目录定位 / 分类写入
@@ -163,6 +179,8 @@ import { registerResourceHandlers } from '../../src/main/resource/ipc.handlers';
 import { listResources, resolveResourceById } from '../../src/main/resource/library';
 import { deleteRegistered, registerMcpDefinition } from '../../src/main/mcp/host-manager';
 import { deleteCustomSkill, uploadSkillZip } from '../../src/main/skill/zip-uploader';
+// SkillInstallPartialError 用真实类：handler 以 instanceof 认它，替身拒绝时必须是同一个类
+import { SkillInstallPartialError } from '../../src/main/skill/archive-install';
 import { setSkillCategory } from '../../src/main/skill/category';
 import { locateSkillDir, resolveSkillDirCandidate } from '../../src/main/skill/locate';
 import { importGitRepoSkills } from '../../src/main/skill/git-import';
@@ -386,7 +404,7 @@ describe('registerResourceHandlers', () => {
 
   it('resource:uploadSkill 转调 uploadSkillZip（Uint8Array 转 Buffer）并返回 UploadedSkill[]', async () => {
     const uploaded = [{ slug: 'demo', name: 'Demo', description: '示例 skill' }];
-    (uploadSkillZip as ReturnType<typeof vi.fn>).mockReturnValueOnce(uploaded);
+    (uploadSkillZip as ReturnType<typeof vi.fn>).mockResolvedValueOnce(uploaded);
     const calls = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls;
     const uploadCall = calls.find((c: unknown[]) => c[0] === 'resource:uploadSkill');
     const handler = uploadCall![1] as (
@@ -1191,7 +1209,7 @@ describe('registerResourceHandlers', () => {
     });
 
     it('uploadSkill / importGitRepoSkills 把可选分类参数透传给服务函数', async () => {
-      (uploadSkillZip as ReturnType<typeof vi.fn>).mockReturnValueOnce([]);
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
       const upload = getHandler('resource:uploadSkill');
       await upload({}, new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'demo.zip', '办公');
       const [buf, filename, category] = (uploadSkillZip as ReturnType<typeof vi.fn>).mock
@@ -1205,6 +1223,85 @@ describe('registerResourceHandlers', () => {
       // 裁定 3：第二参是分类，调用服务函数时 deps 固定为空对象
       expect(importGitRepoSkills).toHaveBeenCalledWith('imp-1', {}, '效率');
       expect(result).toEqual({ imported: [], failures: [] });
+    });
+  });
+
+  // 技能包安装通道（2026-12-22）任务 2：uploadSkillZip 改异步、handler 加 await；写入阶段
+  // 部分失败时 uploadSkillZip 抛 SkillInstallPartialError——返回形状 UploadedSkill[] 装不下
+  // failures，设计 §6.2：已有技能落盘就先广播一次 resource:changed 让列表把它们刷出来，
+  // 再把那条「已装 + 失败」的消息原样交给人；一个都没装成时盘上什么都没变，不广播。
+  describe('任务 2：resource:uploadSkill — 写入阶段部分失败', () => {
+    const getHandler = (channel: string) => {
+      const calls = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls;
+      const call = calls.find((c: unknown[]) => c[0] === channel);
+      expect(call, `未注册 ${channel}`).toBeDefined();
+      return call![1] as (evt: unknown, ...args: unknown[]) => Promise<unknown>;
+    };
+    const ZIP_BYTES = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+    /** 安装核返回形状里「已落盘的一个技能」 */
+    const installed = (slug: string) => ({
+      slug, name: slug, description: '', dir: `/skills/${slug}`, files: 1, bytes: 1,
+      topLevel: ['SKILL.md'], outcome: 'installed' as const,
+    });
+
+    it('uploadSkillZip 以 SkillInstallPartialError 拒绝（已有技能落盘）→ 先广播一次，再以同一 message 拒绝', async () => {
+      const partial = new SkillInstallPartialError({
+        imported: [installed('a-ok'), installed('b-ok')],
+        failures: [{ slug: 'c-bad', reason: '磁盘满' }],
+      });
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockRejectedValueOnce(partial);
+      // 次序：广播发生在 handler 的 promise 拒绝之前（then 的 onRejected 是微任务，晚于同步的广播）
+      const order: string[] = [];
+      broadcastResourceChangedMock.mockImplementationOnce(() => {
+        order.push('broadcast');
+      });
+      const handler = getHandler('resource:uploadSkill');
+      const rejection = handler({}, ZIP_BYTES, 'batch.zip').then(
+        () => 'resolved',
+        (err: Error) => {
+          order.push(`rejected:${err.message}`);
+          throw err;
+        },
+      );
+      await expect(rejection).rejects.toThrow(partial.message);
+      expect(partial.message).toContain('失败：c-bad（磁盘满）');
+      expect(order).toEqual(['broadcast', `rejected:${partial.message}`]);
+    });
+
+    it('一个都没装成的 SkillInstallPartialError → 以同一 message 拒绝，但不广播（盘上什么都没变）', async () => {
+      const partial = new SkillInstallPartialError({
+        imported: [],
+        failures: [{ slug: 'lone', reason: '磁盘满' }],
+      });
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockRejectedValueOnce(partial);
+      // 「同一 message」要按对象断言：rejects.toThrow(字符串) 是子串匹配，handler 把消息改写成
+      // 「上传失败：<原消息>」也照样过
+      const caught = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'lone.zip').then(
+        () => null,
+        (err: Error) => err,
+      );
+      expect(caught).toBe(partial);
+      expect(broadcastResourceChangedMock).not.toHaveBeenCalled();
+    });
+
+    it('校验阶段的普通错误（整包拒绝、零写入）→ 原样拒绝、不广播', async () => {
+      const plain = new Error('插件 superpowers 已提供技能 brainstorming，无需导入副本');
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockRejectedValueOnce(plain);
+      const caught = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'x.zip').then(
+        () => null,
+        (err: Error) => err,
+      );
+      // 同一个错误对象原样上抛（同上，按对象断言）
+      expect(caught).toBe(plain);
+      expect(broadcastResourceChangedMock).not.toHaveBeenCalled();
+    });
+
+    it('替身正常 resolve → 返回原样透传、不广播（列表由 renderer 经 onSuccess 重拉）', async () => {
+      const uploaded = [{ slug: 'demo', name: 'Demo', description: '示例 skill' }];
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockResolvedValueOnce(uploaded);
+      const result = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'demo.zip', '办公');
+      expect(result).toBe(uploaded);
+      expect(broadcastResourceChangedMock).not.toHaveBeenCalled();
     });
   });
 });
