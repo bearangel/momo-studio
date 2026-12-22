@@ -1,0 +1,725 @@
+# 技能包安装通道与自带文件可达性 实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让带脚本 / 资源 / 二进制的大技能包（以 `hugohe3/ppt-master` 为样本：20.6MB、约 1.3 万个文件）装得上（URL、本地 zip、界面按钮三条路），装上之后 agent 自己知道技能目录在哪、能列目录、能跑里面的脚本。
+
+**Architecture:** 一个归档安装核（识别 → 整包校验 → 分批落盘 → 原子替换）配三个薄入口（界面「上传 zip」、界面「从 Git 导入」、新 agent 工具 `install_skill`）。agent 侧的安装分三段：卡前下载扫描（失败不弹卡）→ 确认卡列出将安装与将覆盖的技能 → 写入。运行时侧 `loadSkill` 返回开头带技能目录绝对路径与附带文件清单，`readResource` 支持列目录、拦二进制与大文本；`@技能` 引用注入同样带目录。
+
+**Tech Stack:** TypeScript strict（主进程 CommonJS）、adm-zip 0.6.0、better-sqlite3（迁移）、Electron IPC、React + vitest（渲染层只改文案）。
+
+**Spec:** `docs/specs/2026-12-22-skill-external-install-and-bundled-files-design.md`（下称「设计稿」；裁定清单在其 §12，评审记录在附录 B）。消费面矩阵：`.omo/feature-matrices/2026-12-22-skill-external-install-and-bundled-files.md`。
+
+## 全局约束
+
+- 基线 `main@757fa79a`：electron 808 文件 / 9660 用例，renderer 316 文件 / 5292 用例。在独立 worktree 的分支 `feat/skill-external-install` 上做（`using-git-worktrees`）——主检出上有另一个会话的 dev 实例在跑。
+- 测试命令：electron 一律 `cd electron && node scripts/test.mjs <文件>`（不要裸 vitest / 裸 node）；渲染层 `cd renderer && npx pnpm@9.0.0 vitest run <文件>`；类型检查 `npx pnpm@9.0.0 typecheck`（两个 workspace 都要过）。全量命令后面不加位置参数。
+- 测试位置：主进程测试在 `electron/tests/`（镜像 `src/` 结构）；渲染层贴源同目录。electron 的 lint 只扫 `src/`——改动的测试文件手工 `npx eslint <文件>`，0 errors / 0 warnings。
+- 测试保真度（`momo-test-rules`）：只 mock 进程 / 网络边界，业务逻辑走真实实现；**改写既有锁、给新行为补锁时做变异自证**（先坐实旧用例的盲区，再用至少两种形态的变异证明新用例有牙；每次变异后 `git checkout -- <生产文件>` 还原并核对 `git status --porcelain`；红 / 还原 / 绿的输出写进实现报告）。
+- 隔离：测试的用户数据目录一律经 `AP_USER_DATA_DIR` 指向临时目录（`paths.ts` 的解析函数会读它）；涉及家目录路径（`~` 展开）的测试在测试内把 `HOME` 指到临时目录（`beforeAll` 记原值并设、`afterAll` 还原并删除）。
+- 主进程导入纪律：`skill/` 下的模块不得静态依赖 `agent/runtime-registry`（重配置走调用期动态 import）；不得新增导入环。新模块不得顶层 import `electron`。
+- 跨进程契约：`AgentOpConfirmPayload`、`resource:uploadSkill` / `GitImportResult` / `ToolCatalogEntry` 的形状不变；新增字段（`ExpandedSkillItem.dir`、`OpContext.installPrep`）一律可选。
+- TypeScript strict：禁止 `any`、`@ts-ignore`、`as any`。注释、文档、commit 说明用中文；标识符英文。
+- Conventional Commits，一个提交一个类型；**不动版本号**。每个提交点上该任务列出的测试文件全绿。
+- 设计稿定值（逐字照用）：
+  - `MAX_SKILL_ARCHIVE_BYTES = 100 * 1024 * 1024`；`MAX_SKILL_UNPACKED_BYTES = 1024 * 1024 * 1024`
+  - `FETCH_STALL_MS = 30_000`；`FETCH_TOTAL_MS = 10 * 60_000`
+  - `INSTALL_OP_WAIT_MS = (10 + 10 + 5) * 60_000 + 30_000`（25.5 分钟）
+  - 落盘每 100 个文件让出一次事件循环；临时目录前缀 `.tmp-`；卡前暂存文件前缀 `skill-install-`
+  - `SKILL_FILE_LIST_MAX_LINES = 80`；`SKILL_DIR_EXPAND_CHILDREN = 12`
+  - `SKILL_RESOURCE_MAX_BYTES = 256 * 1024`；二进制嗅探前 8KB；`SKILL_DIR_LIST_MAX = 200`
+  - 内置 YAML `metadata.version`：`2.5.0` → `2.6.0`；迁移号 098
+- 渲染层本计划只改三个组件的文案（`UploadSkillDialog` / `GitImportDialog` / `AgentOpConfirmCard`），判级 P2：设计稿给出确切文案、单组件、不重排区块。免前置预览，事后截图在 Task 11。扫描中的提示放在**按钮文字里**（另起一行提示属于新增区块，会升成 P1）。
+- 写路径红线不涉及（不碰任务 / run / 人工请求）。
+
+## 评审关注点（Review Focus）
+
+设计稿没有明说、但真实输入会撞上的五种情况。每条都已挂到拥有该代码的任务：
+
+1. **压缩包很小、解压后极大**（zip 炸弹）——期望：在解压后总量的上限处拒绝，一个字节都不落盘。→ Task 1 测试「解压后总量超过 MAX_SKILL_UNPACKED_BYTES」。
+2. **下载到的是 HTML 错误页但 HTTP 200**（门户 / 代理劫持）——期望：人话「不是有效的压缩包」，不是 adm-zip 的英文栈。→ Task 2 测试「下载到的不是 zip」。
+3. **技能更新后文件变少**（旧版本多出的脚本）——期望：覆盖后旧文件消失，不留幽灵脚本。→ Task 1 测试「内容变化 → overwritten；旧版本多出的文件消失」。
+4. **大文本文件的截断点落在多字节字符中间**——期望：退到字符边界，返回串不含 U+FFFD。→ Task 6 测试「截断点不在多字节字符中间」。
+5. **归档里 `SKILL.md` 是目录条目**（畸形包）——期望：不当成技能根；整包没有真技能时报「未发现 SKILL.md」。→ Task 1 测试「SKILL.md 是目录条目」。
+
+## 文件结构
+
+| 文件 | 职责 | 任务 |
+|---|---|---|
+| `electron/src/main/skill/skill-archive-base.ts`（新） | 零业务依赖的叶子：`isIgnoredEntry` / `nameToSlug` / `parseFrontmatter` / `resolveBuiltinSkillsDir`（从 `zip-uploader.ts` 搬来）+ `listBuiltinSkillSlugs` + 两个大小常量；Task 6 再并入 `utf8Boundary` | 1、6 |
+| `electron/src/main/skill/archive-install.ts`（新） | 归档安装核：`scanSkillArchive` / `validateSkillPlans` / `installSkillArchive` / `SkillInstallPartialError` / `reconfigureAfterSkillWrite` | 1 |
+| `electron/src/main/skill/zip-uploader.ts` | `uploadSkillZip` 改异步委托安装核；四个助手改为从 base 再导出 | 1、2 |
+| `electron/src/main/skill/git-import.ts` | 下载停滞判定；`resolveSkillSourceUrl`（仓库 / archive 直链 / Release 直链）；扫描与导入委托安装核 | 2 |
+| `electron/src/main/resource/ipc.handlers.ts` | `resource:uploadSkill` handler：`await`；部分失败时广播一次 | 2 |
+| `electron/src/main/agent/tools/resource-tools.ts` | `install_skill` 工具声明与目录元数据；`create_skill` 说明分流句 | 3、8 |
+| `electron/resources/agents/general-assistant.yaml` + `storage/migrations/098_*.ts` | 内置智能体默认工具加 `install_skill` | 3 |
+| `electron/src/main/agent/resource-ops.ts` | `installSkill` op：`prepareInstallSkill` / `opInstallSkill` / 暂存表；确认档位与载荷 | 4 |
+| `electron/src/main/agent/resource-ops-bridge.ts` | 卡前阶段（只对 `installSkill`）；等待预算；在途互斥 | 4 |
+| `electron/src/main/skill/bundled-files.ts`（新）+ `skill/registry.ts` | `loadSkill` 头部（目录行 + 指引 + 清单） | 5 |
+| `electron/src/main/skill/loader.ts` + `skill/registry.ts` | `readResource` 列目录 / 二进制 / 大文本 | 6 |
+| `electron/src/main/im/context-expander.ts`、`agent/runtime-config.ts`、`agent/turn-context.ts` | `@技能` 注入带 `dir` | 7 |
+| `electron/resources/skills/create-skill/SKILL.md` + 渲染层三个组件 | 分流指南与文案 | 8 |
+
+---
+
+### Task 1：归档安装核
+
+**Files:**
+- Create: `electron/src/main/skill/skill-archive-base.ts`
+- Create: `electron/src/main/skill/archive-install.ts`
+- Modify: `electron/src/main/skill/zip-uploader.ts:94-157`（四个助手搬走并从 base 再导出；`listInstalled` 的 builtin 分支改用 base 的 `resolveBuiltinSkillsDir`，逻辑不动）
+- Test: `electron/tests/skill/archive-install.test.ts`
+
+**Interfaces:**
+- Produces（后续任务都依赖这些名字与形状）：
+
+```ts
+// skill-archive-base.ts
+export const MAX_SKILL_ARCHIVE_BYTES = 100 * 1024 * 1024;
+export const MAX_SKILL_UNPACKED_BYTES = 1024 * 1024 * 1024;
+export interface SkillFrontmatter { name?: string; description?: string; version?: string }
+export function isIgnoredEntry(entryName: string): boolean;
+export function nameToSlug(name: string): string;
+export function parseFrontmatter(md: string): SkillFrontmatter;
+export function resolveBuiltinSkillsDir(): string;
+/** 系统预置技能的 slug：内置目录下直接含 SKILL.md 的一层子目录 */
+export function listBuiltinSkillSlugs(): string[];
+
+// archive-install.ts
+export type ArchiveOrigin = 'repo' | 'zip'; // repo = 恒剥顶层；zip = 仅当唯一顶层目录不直接含 SKILL.md 时剥
+export interface SkillPlan {
+  slug: string; name: string; description: string;
+  dirPrefix: string;   // 相对归档根（剥顶层后），根级为 ''
+  fileCount: number; bytes: number; hash: string; // hash = 逐技能内容 hash（相对路径排序 + 内容串接）
+}
+export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): SkillPlan[];
+export function validateSkillPlans(plans: SkillPlan[]): void; // 撞插件 / 撞系统预置 / 包内重名 → 抛中文错误
+export type InstallOutcomeKind = 'installed' | 'overwritten' | 'skipped';
+export interface InstalledSkill {
+  slug: string; name: string; description: string; dir: string;
+  files: number; bytes: number; topLevel: string[]; outcome: InstallOutcomeKind;
+}
+export interface InstallOutcome { imported: InstalledSkill[]; failures: Array<{ slug: string; reason: string }> }
+export interface InstallOptions { skillsDir?: string; category?: string }
+export async function installSkillArchive(buffer: Buffer, label: string, origin: ArchiveOrigin, opts?: InstallOptions): Promise<InstallOutcome>;
+export class SkillInstallPartialError extends Error { readonly imported: InstalledSkill[]; readonly failures: InstallOutcome['failures'] }
+export function reconfigureAfterSkillWrite(slugs: string[]): void; // T6：调用期动态 import runtime-registry
+```
+
+- Consumes: `normalizeOptionalSkillCategory`（`skill/category-rules`）、`upsertSkillCategory`（`storage/skill-categories/repo`）、`listAllPluginSkills`（`plugin/assembly`）、`resolveSkillsDir`（`paths`）。
+
+**识别与落盘的规则（设计稿 §6.1）**
+- 条目过滤：跳过目录项、`isIgnoredEntry` 命中、路径含 `.git` 段。**先**按 `entry.header.size` 累计解压后总量，超过 `MAX_SKILL_UNPACKED_BYTES` 即抛「压缩包解压后超过上限（1GB）」——这一步在 `getData()` 之前。
+- `new AdmZip(buffer)` 抛错 → 重新抛「不是有效的压缩包：<原因>」。
+- 顶层剥除按 `origin` 分两条（设计稿 §6.1 识别第 2 步）。
+- 技能根 = `SKILL.md` 所在目录；slug = 嵌套时取目录名，根级取 `nameToSlug(frontmatter.name) || label`。slug 为空 / 含 `..` / 含路径分隔符 → `scanSkillArchive` 抛「非法 slug：…」（路径防御前置，沿用 Git 导入既有口径）。没有 `SKILL.md` → 抛「未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）」。
+- 写入：临时目录 `<skillsDir>/.tmp-<uuid>/` → 每写 100 个文件 `await new Promise((r) => setImmediate(r))` → 写 `.sha256` → `rmSync(目标)` 后 `renameSync(临时, 目标)`。已装且 `.sha256` 相同 → `skipped`。
+- 校验先于一切写盘：分类名（`normalizeOptionalSkillCategory`）与 `validateSkillPlans` 任一不过 → 直接抛，零写入。写入阶段的 I/O 失败逐技能落 `failures`，删临时目录、旧版本原样保留，后面的照常。
+
+- [ ] **Step 1：把四个助手搬进 `skill-archive-base.ts`（行为逐字不变）**
+
+  实现 `skill-archive-base.ts`（五个搬来的函数 + `listBuiltinSkillSlugs` + 两个常量）；`zip-uploader.ts` 删掉原实现，改为 `export { isIgnoredEntry, nameToSlug, parseFrontmatter, resolveBuiltinSkillsDir } from './skill-archive-base'`，自身内部使用也从 base import。
+
+- [ ] **Step 2：跑既有测试确认搬运零回归**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/skill/locate.test.ts tests/skill/form-create.test.ts`
+  Expected: 全绿（用例数不变）
+
+- [ ] **Step 3：写失败测试 `tests/skill/archive-install.test.ts`**
+
+  隔离照 `tests/skill/upload-zip.test.ts` 头部（`AP_USER_DATA_DIR` 临时目录 + `runMigrations()` + `closeDb()`；`vi.mock('../../src/main/agent/runtime-registry', …)` 同款替身拿到 `mockReconfigureAll`；分类 repo 的 `mockUpsertCategory` 包装同款）。夹具照 `tests/skill/git-import.test.ts` 的 `makeArchive(entries: Record<string, string>): Buffer` 与 `SKILL_MD(name, desc)`。
+
+  ```ts
+  describe('scanSkillArchive', () => {
+    it("zip 来源：'my-skill/SKILL.md' 不剥顶层，slug = my-skill", () => {
+      const plans = scanSkillArchive(makeArchive({ 'my-skill/SKILL.md': SKILL_MD('My Skill', 'd'), 'my-skill/scripts/a.py': 'x' }), 'pkg', 'zip');
+      expect(plans.map((p) => p.slug)).toEqual(['my-skill']);
+      expect(plans[0]!.name).toBe('My Skill'); expect(plans[0]!.fileCount).toBe(2);
+    });
+    it("zip 来源：'ppt-master/skills/ppt-master/SKILL.md' 剥顶层，slug = ppt-master；顶层 README 不入技能", () => { /* fileCount 只数 skills/ppt-master/ 之下 */ });
+    it("repo 来源：'repo-main/skills/ppt-master/SKILL.md' → ppt-master；'repo-main/SKILL.md'（顶层直接含）→ 根级", () => { /* … */ });
+    it('根级 SKILL.md：slug 取 name 的 kebab；无 name 用 label', () => {
+      expect(scanSkillArchive(makeArchive({ 'SKILL.md': '---\ndescription: d\n---\n正文' }), 'pkg', 'zip')[0]!.slug).toBe('pkg');
+    });
+    it("批量：'a/SKILL.md' + 'b/SKILL.md' → 两个技能", () => { /* … */ });
+    it("嵌套技能根：'a/SKILL.md' 与 'a/b/SKILL.md' → 两个，a 的文件集含 b/", () => { /* … */ });
+    it("SKILL.md 是目录条目 → 不当成技能根；整包没有真技能 → 抛「未发现 SKILL.md」", () => { /* addFile('a/SKILL.md/', Buffer.alloc(0)) */ });
+    it('解压后总量超过 MAX_SKILL_UNPACKED_BYTES → 抛「解压后超过上限」，且不读任何条目数据', () => { /* 把条目的 header.size 改成 2GiB 再打包 */ });
+    it('不是 zip 的字节 → 抛「不是有效的压缩包」', () => {
+      expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/不是有效的压缩包/);
+    });
+    it('OS 元数据与 .git 段忽略；entry 名含 .. 的条目不计入', () => { /* … */ });
+  });
+  describe('validateSkillPlans', () => {
+    it('撞插件已提供的技能 → 抛「插件 X 已提供技能 Y，无需导入副本」', () => { /* 夹具 upsertPlugin 照 upload-zip.test.ts:307-343 */ });
+    it('撞系统预置技能（create-skill）→ 抛「系统预置技能已使用该名字：create-skill」', () => { /* … */ });
+    it('包内两个技能同名 → 抛「压缩包内有重名技能」', () => { /* … */ });
+    it('合法 → 不抛', () => { /* … */ });
+  });
+  describe('installSkillArchive', () => {
+    it('落盘：SKILL.md + 资源 + .sha256；outcome=installed、topLevel 与 dir 正确', async () => { /* … */ });
+    it('同内容重装 → skipped，SKILL.md 的 mtime 不变', async () => { /* … */ });
+    it('内容变化 → overwritten；旧版本多出的文件消失（全量替换）', async () => { /* v1 有 scripts/old.py，v2 没有 → v2 落盘后 old.py 不存在 */ });
+    it('校验失败 → 零写入（目标目录不存在）', async () => { /* … */ });
+    it('非法分类名 → 零写入', async () => { /* … */ });
+    it('写入阶段第 N 个文件失败：旧版本原样保留、无 .tmp- 残留、落 failures、重配置被发起', async () => { /* vi.spyOn(fs, 'writeFileSync') 第 3 次抛 EACCES；await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalled()) */ });
+    it('2000 个文件的归档：安装期间 setTimeout(0) 回调至少触发 10 次', async () => { /* … */ });
+    it('分类：imported（含 skipped）记分类，failures 不记；记分类抛错只告警', async () => { /* … */ });
+  });
+  it('契约锁：zip-uploader 再导出的四个助手与 base 模块是同一函数引用', () => {
+    expect(zipUploader.nameToSlug).toBe(base.nameToSlug); // 其余三个同
+  });
+  ```
+
+- [ ] **Step 4：跑测试确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/archive-install.test.ts`
+  Expected: FAIL（`scanSkillArchive` 等未定义）
+
+- [ ] **Step 5：实现 `archive-install.ts`（按上方规则；`reconfigureAfterSkillWrite` 的实现照 `git-import.ts:32-49`；`zip-uploader.ts` 与 `git-import.ts` 里原两份同名助手留给 Task 2 删）**
+
+- [ ] **Step 6：跑测试确认通过**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/archive-install.test.ts`
+  Expected: PASS
+
+- [ ] **Step 7：变异自证（留证进报告）**
+
+  - 变异 A：把 `origin` 判断改成「恒剥顶层」→ 恰好「zip 来源：my-skill 不剥顶层」红；还原后改成「恒不剥」→ 恰好「ppt-master 剥顶层」红。
+  - 变异 B：把校验挪到第一个技能写盘之后 → 恰好「校验失败 → 零写入」与「非法分类名 → 零写入」红。
+  - 变异 C：去掉覆盖前的 `rmSync(目标)` → 恰好「旧版本多出的文件消失」红。
+  - 变异 D：去掉每 100 个文件的让出 → 恰好「setTimeout(0) 回调至少触发 10 次」红。
+
+- [ ] **Step 8：手工 eslint + 提交**
+
+  Run: `cd electron && npx eslint src/main/skill/skill-archive-base.ts src/main/skill/archive-install.ts src/main/skill/zip-uploader.ts tests/skill/archive-install.test.ts`
+  Expected: 0 errors / 0 warnings
+
+  ```bash
+  git add electron/src/main/skill/skill-archive-base.ts electron/src/main/skill/archive-install.ts electron/src/main/skill/zip-uploader.ts electron/tests/skill/archive-install.test.ts
+  git commit -m "feat: 归档安装核——任意深度识别、整包校验、分批落盘与原子替换"
+  ```
+
+---
+
+### Task 2：界面两个入口接安装核
+
+**Files:**
+- Modify: `electron/src/main/skill/zip-uploader.ts:159-332`（`uploadSkillZip` 改异步委托；删本地重配置助手）
+- Modify: `electron/src/main/skill/git-import.ts:23-111, 165-291`
+- Modify: `electron/src/main/resource/ipc.handlers.ts:303-315`
+- Test: `electron/tests/skill/upload-zip.test.ts`（改写）、`electron/tests/skill/git-import.test.ts`（增补）、`electron/tests/resource/ipc-handlers.test.ts`（增补）
+
+**Interfaces:**
+- Consumes: Task 1 的全部导出。
+- Produces:
+
+```ts
+// zip-uploader.ts（签名只多一个 Promise）
+export function uploadSkillZip(buffer: Buffer, filename: string, category?: string): Promise<UploadedSkill[]>;
+// 写入阶段有 failures → 抛 SkillInstallPartialError（message：「部分技能安装失败——已安装：a、b；失败：c（原因）」）
+
+// git-import.ts
+export const FETCH_STALL_MS = 30_000;
+export const FETCH_TOTAL_MS = 10 * 60_000;
+export type SkillSourceUrl =
+  | { kind: 'repo'; url: string; repoName: string }
+  | { kind: 'archive-direct'; url: string; repoName: string }          // github.com/<o>/<r>/archive/<ref>.zip → origin 'repo'
+  | { kind: 'zip-direct'; url: string; repoName: string; label: string }; // github.com/<o>/<r>/releases/download/<tag>/<file>.zip → origin 'zip'
+export function resolveSkillSourceUrl(rawUrl: string): SkillSourceUrl;  // 直链形态之外一律回落 buildArchiveUrl
+export function archiveOriginOf(source: SkillSourceUrl): ArchiveOrigin;
+export function fetchSkillArchive(url: string): Promise<Buffer>;        // 原 defaultFetchZip 导出（Task 4 复用）
+// scanGitRepoSkills / importGitRepoSkills / buildArchiveUrl 签名不变
+```
+
+- `scanGitRepoSkills`：取归档 → `scanSkillArchive` → `validateSkillPlans`（不过 → 抛，不建会话、不进预览）→ 会话里带上 `label` 与 `origin`。
+- `importGitRepoSkills`：读 tmp → `installSkillArchive(buffer, session.label, session.origin, { skillsDir, category })` → 映射成 `{ imported: UploadedSkill[], failures }`。
+- `fetchSkillArchive`：每收到一块数据重置一个 `FETCH_STALL_MS` 定时器，另设一个 `FETCH_TOTAL_MS` 定时器，任一到点 abort——停滞报「下载停滞超过 30 秒，网络不稳定，请稍后重试」，总时长报「下载超过 10 分钟，请检查网络」；大小上限与 404/401 文案不变。
+
+- [ ] **Step 1：改写 `tests/skill/upload-zip.test.ts`（先红）**
+
+  - 全部 `uploadSkillZip(...)` 改 `await`，`expect(() => …).toThrow` 改 `await expect(…).rejects.toThrow`。
+  - `:294`「SKILL.md 路径过深（a/b/SKILL.md）抛错」换成正锁「三层 `a/b/SKILL.md` → slug b，文件取自 b/ 之下」。
+  - `:126`「同 slug 同 SHA256 二次上传幂等」改为按 `SKILL.md` 的 mtime 断言「不重写」（不再断言 hash 值）。
+  - 约 398–545 行四组锁改用注入的 I/O 失败触发（`vi.spyOn(fs, 'writeFileSync')` 第 N 次抛），并按新语义改名：
+    - 「写入阶段第 2 个技能 I/O 失败：第 1 个已落盘的仍发起重配置」
+    - 「第 2 个技能撞插件名：整包拒绝，第 1 个也不落盘、不记分类」
+    - 「前一个同内容跳过、后一个 I/O 失败：被跳过的仍记上分类」
+    - 「写入失败 + 记分类失败 → 调用方拿到的仍是原始异常，且有一条告警日志」「全部成功但记分类失败 → 上传照常成功返回」
+  - 新增：「写入阶段部分失败 → 抛 SkillInstallPartialError，message 同时列出已装与失败，`imported` / `failures` 字段可读」。
+
+- [ ] **Step 2：增补 `tests/skill/git-import.test.ts`（先红）**
+
+  ```ts
+  describe('resolveSkillSourceUrl', () => {
+    it('仓库地址 → repo（codeload HEAD）；/tree/main 等多余段忽略', () => { /* … */ });
+    it('releases/download/<tag>/<file>.zip → zip-direct，url 原样，label = 文件名去 .zip', () => { /* … */ });
+    it('archive/<ref>.zip → archive-direct，url 原样', () => { /* … */ });
+    it('非白名单 host / 非 https → 抛中文错（buildArchiveUrl 原口径）', () => { /* … */ });
+  });
+  describe('fetchSkillArchive（真实 fetch 桩：vi.stubGlobal）', () => {
+    it('下载停滞：30 秒没有新字节 → 拒绝「下载停滞超过 30 秒」', async () => { /* vi.useFakeTimers；流只吐一块然后不结束；advanceTimersByTimeAsync(FETCH_STALL_MS + 1) */ });
+    it('下载总时长超过 10 分钟 → 拒绝「下载超过 10 分钟」', async () => { /* 每 20 秒吐一块，推进 FETCH_TOTAL_MS + 1 */ });
+    it('下载到的不是 zip（HTML，HTTP 200）→ scanGitRepoSkills 拒绝「不是有效的压缩包」', async () => { /* … */ });
+  });
+  it('Release 直链：deps.fetchZip 收到原地址，识别按 zip 规则（顶层直接含 SKILL.md 时不剥）', async () => { /* … */ });
+  it('扫描阶段撞系统预置名 → scan 拒绝，不建会话（随后 import 抛「导入会话已失效」）', async () => { /* … */ });
+  ```
+
+- [ ] **Step 3：增补 `tests/resource/ipc-handlers.test.ts`（先红）**
+
+  按该文件既有的 handler 捕获方式：`uploadSkillZip` 替身以 `SkillInstallPartialError` 拒绝 → `resource:uploadSkill` 的 handler 以同一 message 拒绝，且 `broadcastResourceChanged` 被调一次（该文件若尚未 mock `resource/changed-emit`，补一个 `vi.mock`）；替身正常 resolve → 返回原样透传、不广播。
+
+- [ ] **Step 4：跑三个文件确认新用例失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/resource/ipc-handlers.test.ts`
+  Expected: FAIL（新用例红；`upload-zip` 的旧用例因 `uploadSkillZip` 仍是同步而红）
+
+- [ ] **Step 5：实现**——`uploadSkillZip` 委托安装核（`label = filename.replace(/\.zip$/i, '')`，`origin = 'zip'`）；`git-import.ts` 按上方接口改；两处本地重配置助手删掉、统一调 `reconfigureAfterSkillWrite`；handler 加 `await`，捕获 `SkillInstallPartialError` 时先 `broadcastResourceChanged()` 再抛。
+
+- [ ] **Step 6：跑三个文件确认通过**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/resource/ipc-handlers.test.ts`
+  Expected: PASS
+
+- [ ] **Step 7：变异自证**——把停滞判定改成「总超时 60 秒」→「下载停滞」用例红而「总时长」用例不红；把直链识别去掉 → 两条直链用例红。
+
+- [ ] **Step 8：eslint + 提交**
+
+  ```bash
+  git add electron/src/main/skill/zip-uploader.ts electron/src/main/skill/git-import.ts electron/src/main/resource/ipc.handlers.ts electron/tests/skill/upload-zip.test.ts electron/tests/skill/git-import.test.ts electron/tests/resource/ipc-handlers.test.ts
+  git commit -m "feat: 技能 zip 上传与 Git 导入接归档安装核——任意深度、停滞判定、Release 直链"
+  ```
+
+---
+
+### Task 3：`install_skill` 进工具目录与内置默认工具
+
+工具全集 `ALL_BUILTIN_TOOLS` 是从模块声明派生的（`agent/tools/catalog.ts:44`）——声明一加，工具全集的计数锁与「冻结名单 = 全集」的锁同时变红。所以声明、迁移 098、YAML 与这些锁的改写**必须在同一个提交里**。
+
+**Files:**
+- Modify: `electron/src/main/agent/tools/resource-tools.ts:28-70, 110-135`
+- Modify: `electron/resources/agents/general-assistant.yaml`（`metadata.version` → `2.6.0`；`defaultTools` 在 `create_skill` 之后插 `- kind: builtin` / `ref: install_skill`；文件头加一行注释）
+- Create: `electron/src/main/storage/migrations/098_momo_install_skill_tool.ts`（照 `090_*.ts`：导出 `MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS`（090 的 63 项 + `install_skill`，插在 `create_skill` 之后）与 `migration098`，SQL 同式整列替换）
+- Modify: `electron/src/main/storage/migrations/index.ts`（import + 追加一项，注释写「约定同 032-097」）
+- Test: `electron/tests/storage/098-momo-install-skill-tool.test.ts`（新建，照 `migration-090-…test.ts` 的夹具与 A–F）；改 `tests/storage/migration-090-momo-remove-acceptance-tools.test.ts`（D / E / F 改指 098）、`tests/storage/087-momo-acceptance-tools.test.ts`（D 改指 098）、`tests/agent/tools-catalog.test.ts:34`（63 → 64）、`tests/agent/builtin.test.ts:252-255` 与 `tests/agent/builtin-resync.test.ts:84-85`（版本 `2.6.0`、资源创建工具数 +1）、`tests/agent/tools/resource-tools.test.ts`（增补）
+
+**Interfaces:**
+- Produces: 工具名 `install_skill` → op 名 `installSkill`（op 本体在 Task 4；在那之前调用会从 `executeResourceOp` 的白名单守卫拿到「未知 resource op: installSkill」——fail-closed）。
+
+```ts
+// resource-tools.ts
+TOOL_TO_OP['install_skill'] = 'installSkill';
+// getDefs：name 'install_skill'，inputSchema 三个可选字符串 url / zipPath / category，说明用设计稿 §6.4 的文字
+CATALOG_META['install_skill'] = { displayName: '安装技能包', category: '资源创建', categoryEmoji: '🧱', defaultOn: false };
+```
+
+- [ ] **Step 1：写 `tests/storage/098-momo-install-skill-tool.test.ts`（先红）**
+
+  ```ts
+  it('用例 A：097 终态库上的 63 项全集升级为 64 项（顺序即冻结名单顺序，install_skill 紧跟 create_skill）', () => { /* … toHaveLength(64) */ });
+  it('用例 B：非目标行零改动（custom agent / 其它 builtin slug）', () => { /* … */ });
+  it('用例 C：重复重放幂等（结果不变）', () => { /* … */ });
+  it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致）', () => { /* … */ });
+  it('用例 E：098 注册为顺延迁移（末位哨兵）', () => { expect(loadMigrations().map((m) => m.version).at(-1)).toBe(98); });
+  it('用例 F：YAML 的 defaultTools 与冻结名单一致；版本 2.6.0', () => { /* … */ });
+  ```
+
+  `tests/agent/tools/resource-tools.test.ts` 增补：`install_skill` 映射到 `installSkill`；`handles('install_skill')` 为真；目录条目显示名「安装技能包」且 `defaultOn: false`；`getDefs` 里 `install_skill` 的 schema 三个属性都是可选字符串。
+
+- [ ] **Step 2：跑相关测试确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/storage/098-momo-install-skill-tool.test.ts tests/storage/migration-090-momo-remove-acceptance-tools.test.ts tests/storage/087-momo-acceptance-tools.test.ts tests/agent/tools-catalog.test.ts tests/agent/builtin.test.ts tests/agent/builtin-resync.test.ts tests/agent/tools/resource-tools.test.ts`
+  Expected: FAIL（新文件全红；`tools-catalog` 因 `install_skill` 已进全集而红）
+
+- [ ] **Step 3：实现声明、目录元数据、迁移、注册、YAML；把旧测试的「与全集一致 / 末位哨兵 / YAML 版本」改指 098 与 `2.6.0`**
+
+- [ ] **Step 4：跑同上七个文件确认通过**
+
+  Expected: PASS
+
+- [ ] **Step 5：eslint + 提交**
+
+  ```bash
+  git add electron/src/main/agent/tools/resource-tools.ts electron/resources/agents/general-assistant.yaml electron/src/main/storage/migrations/098_momo_install_skill_tool.ts electron/src/main/storage/migrations/index.ts electron/tests/storage/098-momo-install-skill-tool.test.ts electron/tests/storage/migration-090-momo-remove-acceptance-tools.test.ts electron/tests/storage/087-momo-acceptance-tools.test.ts electron/tests/agent/tools-catalog.test.ts electron/tests/agent/builtin.test.ts electron/tests/agent/builtin-resync.test.ts electron/tests/agent/tools/resource-tools.test.ts
+  git commit -m "feat: install_skill 进工具目录与内置智能体默认工具（迁移 098，定义版本 2.6.0）"
+  ```
+
+---
+
+### Task 4：`install_skill` 的 op 与确认桥
+
+**Files:**
+- Modify: `electron/src/main/agent/resource-ops.ts:55-107, 384-413, 177-307`
+- Modify: `electron/src/main/agent/resource-ops-bridge.ts:14-22, 119-191`
+- Test: `electron/tests/agent/resource-ops.test.ts`、`electron/tests/agent/resource-ops-bridge.test.ts`
+
+**Interfaces:**
+- Consumes: Task 1（`SkillPlan` / `InstalledSkill` / `ArchiveOrigin` / `installSkillArchive` / `scanSkillArchive` / `validateSkillPlans`）、Task 2（`resolveSkillSourceUrl` / `archiveOriginOf` / `fetchSkillArchive`）、Task 3（工具名与 op 名）。
+- Produces:
+
+```ts
+// resource-ops.ts
+export interface InstallPrep {
+  source: string;      // 用户给的 url 或解析后的 zipPath 绝对路径
+  label: string; origin: ArchiveOrigin; archivePath: string; // <userData>/tmp/skill-install-<请求 id>.zip
+  plans: SkillPlan[];
+  overwrite: string[]; // 已装且内容不同的 slug
+  unchanged: string[]; // 已装且内容相同的 slug
+}
+export interface InstallSkillResult { source: string; imported: InstalledSkill[]; failures: InstallOutcome['failures']; nextStep: string }
+export const INSTALL_NEXT_STEP = '技能已安装但未挂到任何智能体；要让当前智能体使用，请调用 update_agent_capabilities（add.skills 含上面的 slug）——挂载后从下一轮起可用。';
+export async function prepareInstallSkill(a: Record<string, unknown>, workspaceId: string, deps?: { fetchZip?: (url: string) => Promise<Buffer>; tmpDir?: string }): Promise<InstallPrep>;
+export async function opInstallSkill(a: Record<string, unknown>, workspaceId: string, prep?: InstallPrep): Promise<InstallSkillResult>;
+// 暂存表（主进程内存；键 = `${childKey}:${请求 id}`）
+export function stashInstallPrep(key: string, prep: InstallPrep): void;
+export function dropInstallPrep(key: string): void;   // 删表项 + 临时文件（文件不在不报错）
+export function installPrepCountForTest(): number;
+// OpContext 加可选字段 installPrep?: InstallPrep；RESOURCE_OP_NAMES 加 'installSkill'
+// confirmTierForOp：'installSkill' → 'required'；OP_TOOL_NAMES.installSkill = 'install_skill'
+// buildConfirmPayload(op, args, workspaceId, prep?: InstallPrep)：installSkill 无 prep → 返回 null（桥 fail-closed）
+
+// resource-ops-bridge.ts
+export const INSTALL_OP_WAIT_MS = (10 + 10 + 5) * 60_000 + 30_000;
+export type PreConfirm = (args: Record<string, unknown>, workspaceId: string) => Promise<unknown>;
+// handleResourceOpMessage 增第 6 个可选参 preConfirm（缺省 = 生产钩子：prepareInstallSkill）
+```
+
+**三个阶段（设计稿 §6.4）**
+- `prepareInstallSkill`：形状先验（`url` / `zipPath` 恰一个非空字符串，否则报中文错误并列出实际收到的键）→ `url` 经 `resolveSkillSourceUrl`；`zipPath` 展开 `~`、相对路径按 `getWorkspace(workspaceId).directoryPath` 解析、必须是存在的普通 `.zip` 文件且 ≤ `MAX_SKILL_ARCHIVE_BYTES`（逐项中文错误）→ `category` 经 `normalizeOptionalSkillCategory`（留空 / 空串 / null 同义）→ 取归档（`deps.fetchZip ?? fetchSkillArchive`，或读本地文件）→ `scanSkillArchive` + `validateSkillPlans` → 落 `<tmpDir>/skill-install-<随机 id>.zip`；**这一步任何失败都删临时文件后抛**。开始前顺手清掉残留的 `skill-install-*`。`overwrite` / `unchanged` 由 `plans[].hash` 与 `<skillsDir>/<slug>/.sha256` 比对得出。
+- `opInstallSkill`：有 `prep` → 读 `prep.archivePath` 调 `installSkillArchive`，然后删文件；没有 → 自己 `prepareInstallSkill`。返回 `{ source, imported, failures, nextStep: INSTALL_NEXT_STEP }`。
+- 桥（只对 `installSkill` 生效，其余 op 的路径逐字不变）：判档 → 后台链 fail-closed（**在下载之前**）→ 调 `preConfirm` → `stashInstallPrep` → `buildConfirmPayload(op, args, workspaceId, prep)` → 卡 → 同意后 `opCtx.installPrep = prep` 交给 executor。`dropInstallPrep` 兜底包住取到 prep 之后的全部出口：同意（执行完）、拒绝、确认超时、载荷构建失败、执行抛错。子进程退出经既有 `resolvePendingByChildExit` 让确认以拒绝收敛——走的是同一个出口。同一子进程已有在途卡前阶段 → 第二个请求直接回错「已有一个安装请求在等待确认」（`finally` 里解除）。
+- 确认载荷：`target = { kind: 'skill', name: source }`；`diff.adds = plans.map((p) => ({ field: 'skills', ref: p.slug }))`；`fieldChanges` 列 `source` 与 `category`；`riskNote` = 「将安装第三方技能（含指令与脚本）到本机」+（`overwrite` 非空：「；将覆盖已装技能：a、b」）+（全部 `unchanged`：「内容与已装版本相同，将跳过」）。
+- 等待预算：`confirmWaitBudgetMs('installSkill')` = `INSTALL_OP_WAIT_MS`；其余 op 不变。
+
+- [ ] **Step 1：写失败测试——`tests/agent/resource-ops.test.ts` 新增 `describe('installSkill')`**
+
+  隔离照该文件头部；`deps.fetchZip` 注入归档字节。
+
+  ```ts
+  it('形状先验：都给 / 都不给 / 非字符串 → 中文错误并列出实际收到的键', async () => { /* … */ });
+  it('url 非白名单 host → 拒绝「暂不支持 …」', async () => { /* … */ });
+  it('zipPath：相对路径按工作空间目录解析；不存在 / 非 .zip / 超过上限 → 逐项中文错误', async () => { /* … */ });
+  it('zipPath 的 ~ 按家目录展开', async () => { /* HOME 指到临时目录（beforeAll 记原值并设、afterAll 还原） */ });
+  it('prepare：下载 → 扫描 → 校验 → 临时归档落 tmp；返回 plans / overwrite / unchanged', async () => { /* 先装一份旧内容，再 prepare 新内容 → overwrite 含该 slug；再 prepare 与已装相同的内容 → unchanged 含该 slug */ });
+  it('prepare：category 留空 / 空串 / null 归一为 undefined；非法分类名 → 拒绝', async () => { /* … */ });
+  it('prepare：撞插件名或系统预置名 → 拒绝，tmp 下没有 skill-install-* 残留', async () => { /* … */ });
+  it('op：有 prep → 从临时归档安装并删除临时文件；返回 imported 与 nextStep', async () => { /* … */ });
+  it('op：没有 prep → 自己取归档（直接调 executeResourceOp 可走通）', async () => { /* … */ });
+  it('op：内容未变 → imported 的 outcome 为 skipped', async () => { /* … */ });
+  ```
+
+- [ ] **Step 2：写失败测试——`tests/agent/resource-ops-bridge.test.ts` 增补**
+
+  注入 `preConfirm` 替身（返回完整的 `InstallPrep`，`archivePath` 指向一个真实临时文件）与 executor 替身；确认通道替身沿用该文件既有做法。
+
+  ```ts
+  it('installSkill 档位 required；等待预算 INSTALL_OP_WAIT_MS（25.5 分钟）', () => { /* confirmTierForOp / confirmWaitBudgetMs */ });
+  it('卡前阶段先于确认卡：preConfirm 抛错 → 不弹卡、错误回子进程', async () => { /* … */ });
+  it('同意 → executor 的第 5 参 ctx.installPrep 就是 preConfirm 的结果；执行后暂存清空', async () => { /* installPrepCountForTest() === 0 */ });
+  it('拒绝 → executor 不执行、暂存文件已删、暂存表为空', async () => { /* … */ });
+  it('确认超时 → executor 不执行、暂存文件已删', async () => { /* … */ });
+  it('后台链 fail-closed：preConfirm 不被调用（下载之前就拒）', async () => { /* … */ });
+  it('同一子进程已有在途请求 → 第二个回错「已有一个安装请求在等待确认」', async () => { /* 第一个 preConfirm 挂起不 resolve */ });
+  it('其它 op 不经卡前阶段：updateSkill / createSkill / list 的 preConfirm 不被调用', async () => { /* … */ });
+  it('确认载荷：diff.adds 逐个列出技能、riskNote 含覆盖清单', async () => { /* buildConfirmPayload('installSkill', args, ws, prep) */ });
+  ```
+
+- [ ] **Step 3：跑两个文件确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/agent/resource-ops.test.ts tests/agent/resource-ops-bridge.test.ts`
+  Expected: FAIL
+
+- [ ] **Step 4：实现**（按上方三个阶段；既有桥测试不改即绿）
+
+- [ ] **Step 5：跑两个文件确认通过**
+
+  Run: 同 Step 3
+  Expected: PASS
+
+- [ ] **Step 6：变异自证**——把暂存删除从「拒绝也删」改成「只在同意后删」→「拒绝 → 暂存文件已删」红；把后台链检查挪到 `preConfirm` 之后 →「下载之前就拒」红。
+
+- [ ] **Step 7：eslint + 提交**
+
+  ```bash
+  git add electron/src/main/agent/resource-ops.ts electron/src/main/agent/resource-ops-bridge.ts electron/tests/agent/resource-ops.test.ts electron/tests/agent/resource-ops-bridge.test.ts
+  git commit -m "feat: install_skill 的 op 与确认桥——卡前下载扫描、确认卡列出将安装与将覆盖的技能"
+  ```
+
+---
+
+### Task 5：`loadSkill` 带技能目录与附带文件清单
+
+**Files:**
+- Create: `electron/src/main/skill/bundled-files.ts`（只依赖 `node:fs` / `node:path`）
+- Modify: `electron/src/main/skill/registry.ts:44-49`、`electron/src/main/agent/builtin-tools.ts:62-69`
+- Test: `electron/tests/skill/bundled-files.test.ts`、`electron/tests/skill/registry.test.ts`
+
+**Interfaces:**
+- Produces:
+
+```ts
+// bundled-files.ts
+export const SKILL_FILE_LIST_MAX_LINES = 80;
+export const SKILL_DIR_EXPAND_CHILDREN = 12;
+export function listBundledFiles(dir: string): string;   // 清单正文（多行）；没有附带文件返回 ''
+export function buildSkillHeader(dir: string, slug: string, opts?: { withFileList?: boolean }): string; // 以空行结尾
+// SkillRegistry.loadFull(slug) = buildSkillHeader(def.cachePath, def.slug) + def.body
+```
+
+头部文字（设计稿 §6.5，逐字；`<绝对路径>` 与 `<slug>` 为变量）：
+
+```
+[技能目录] <绝对路径>
+技能自带的文件都在这个目录下；SKILL.md 里的相对路径（scripts/…、references/…、templates/…）都相对它。
+- 读文本文件：readResource(skill="<slug>", path="references/xxx.md")；path 是目录时返回该目录的清单。
+- 运行脚本、复制模板或其它二进制文件：用 bash 写绝对路径，如 python3 "<绝对路径>/scripts/xxx.py"。当前目录是工作空间；不要往技能目录里写，产物写到工作空间。
+```
+
+清单规则：一层条目全列，目录在前、名字升序；文件 `名字（字节数）`，目录 `名字/（递归文件数）`；一层的目录若直接子项 ≤ `SKILL_DIR_EXPAND_CHILDREN` 个，子项缩进两格列出；点开头的条目与 `.sha256` 不列；总行数（含缩进行）上限 `SKILL_FILE_LIST_MAX_LINES`，超出注明「（另有 N 项未列出，用 readResource 列目录）」。目录不存在或读不了 → 只有目录行，不抛。
+
+- [ ] **Step 1：写失败测试 `tests/skill/bundled-files.test.ts`**
+
+  ```ts
+  it('无附带文件 → 只有目录行与两行指引', () => { /* … */ });
+  it('一层条目全列：目录在前、文件带字节数、目录带递归文件数', () => { /* … */ });
+  it('一层的目录直接子项 ≤ 12 个 → 子项缩进列出；13 个只列目录行', () => { /* … */ });
+  it('总行数上限 80，超出注明省略了多少项', () => { /* 造 100 个一层文件 */ });
+  it('点开头的条目与 .sha256 不列', () => { /* … */ });
+  it('目录不存在 → 只有目录行，不抛', () => { /* … */ });
+  it('withFileList: false → 不含清单段', () => { /* … */ });
+  ```
+
+  `tests/skill/registry.test.ts` 增：「`loadFull` 以 `[技能目录] <cachePath>` 开头、含清单行、原正文完整跟在头部之后」。
+
+- [ ] **Step 2：跑确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/bundled-files.test.ts tests/skill/registry.test.ts`
+  Expected: FAIL
+
+- [ ] **Step 3：实现**；`builtin-tools.ts` 里 `loadSkill` 的说明补一句「返回内容开头给出技能目录的绝对路径与附带文件清单」。
+
+- [ ] **Step 4：跑确认通过**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/bundled-files.test.ts tests/skill/registry.test.ts tests/skill/builtin-resource-skills.test.ts`
+  Expected: PASS（`builtin-resource-skills` 里经 `loadFull` 读内置五册指南的断言仍绿）
+
+- [ ] **Step 5：提交**
+
+  ```bash
+  git add electron/src/main/skill/bundled-files.ts electron/src/main/skill/registry.ts electron/src/main/agent/builtin-tools.ts electron/tests/skill/bundled-files.test.ts electron/tests/skill/registry.test.ts
+  git commit -m "feat: loadSkill 返回带技能目录与附带文件清单"
+  ```
+
+---
+
+### Task 6：`readResource` 支持列目录、拦截二进制与大文本
+
+**Files:**
+- Modify: `electron/src/main/skill/loader.ts:70-97`、`electron/src/main/skill/registry.ts:51-56`、`electron/src/main/agent/builtin-tools.ts:70-81`
+- Modify: `electron/src/main/skill/skill-archive-base.ts`、`electron/src/main/skill/content.ts`（`utf8Boundary` 及其两个小助手搬进 base；`content.ts` 改为从 base import——`content.ts` 已 import `loader.ts`，`loader.ts` 不能反向 import `content.ts`）
+- Test: `electron/tests/skill/loader.test.ts`（增补）、`electron/tests/skill/registry.test.ts`（增补）
+
+**Interfaces:**
+- Produces（`readSkillResource` 签名不变，行为分支如下）：
+
+```ts
+// loader.ts
+export const SKILL_RESOURCE_MAX_BYTES = 256 * 1024;
+export const SKILL_DIR_LIST_MAX = 200;
+export function readSkillResource(cachePath: string, resourcePath: string): string;
+```
+
+- `resourcePath` 为空、`.`、以 `/` 结尾，或解析后是目录 → 一层清单：目录在前、名字升序；目录 `名字/（递归文件数）`，文件 `名字（字节数）`；跳过点开头条目；超过 `SKILL_DIR_LIST_MAX` 项注明「（另有 N 项）」。目录不存在 → 「目录不存在：<相对路径>」。
+- 文件前 8KB 含 NUL 字节 → 「[二进制文件] <相对路径>（N 字节）——未读取内容；用 bash 处理，绝对路径：<绝对路径>」。
+- 文件超过 `SKILL_RESOURCE_MAX_BYTES` → 只返回前 `SKILL_RESOURCE_MAX_BYTES` 字节（截断点退到 UTF-8 字符边界）+ 「\n\n…（文件共 N 字节，已截断；需要更多用 bash 分段读取）」。
+- 小文本文件的返回不变（纯内容）。越界防御不变（realpath 必须在技能目录内）。
+- `readResource` 的说明改为：「读取技能自带的资源文件。path 是相对技能目录的路径；path 是目录时返回该目录的一层清单。二进制文件只返回大小与绝对路径。」
+
+- [ ] **Step 1：写失败测试 `tests/skill/loader.test.ts` 增补**
+
+  ```ts
+  describe('readSkillResource', () => {
+    it('path 是目录 → 一层清单（目录在前、目录带递归文件数、文件带字节数、跳过点开头、上限 200）', () => { /* … */ });
+    it("path 为空 / '.' / 以 / 结尾 → 当目录处理；目录不存在 → 「目录不存在」", () => { /* … */ });
+    it('二进制（前 8KB 含 NUL）→ 返回大小与绝对路径，不含文件内容', () => { /* … */ });
+    it('大文本超过 256KB → 截断并注明总大小', () => { /* … */ });
+    it('截断点不在多字节字符中间（返回串不含 U+FFFD）', () => { /* 文件由重复的 3 字节字符构成，256KB 处正好切在字符中间 */ });
+    it('小文本 → 返回纯内容（既有行为）', () => { /* … */ });
+    it('越界（../ 与绝对路径）仍然拒绝', () => { /* … */ });
+  });
+  ```
+
+  `tests/skill/registry.test.ts` 增：「`loadResource` 列目录」「`loadResource` 对二进制返回提示」各一条。
+
+- [ ] **Step 2：跑确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/loader.test.ts tests/skill/registry.test.ts`
+  Expected: FAIL
+
+- [ ] **Step 3：实现**
+
+- [ ] **Step 4：跑确认通过**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/loader.test.ts tests/skill/registry.test.ts tests/skill/content.test.ts`
+  Expected: PASS
+
+- [ ] **Step 5：变异自证**——去掉字符边界回退 →「截断点不在多字节字符中间」红；把嗅探窗口改成 0 字节 →「二进制」红。
+
+- [ ] **Step 6：提交**
+
+  ```bash
+  git add electron/src/main/skill/loader.ts electron/src/main/skill/registry.ts electron/src/main/skill/skill-archive-base.ts electron/src/main/skill/content.ts electron/src/main/agent/builtin-tools.ts electron/tests/skill/loader.test.ts electron/tests/skill/registry.test.ts
+  git commit -m "feat: readResource 支持列目录、拦截二进制与大文本"
+  ```
+
+---
+
+### Task 7：`@技能` 引用注入带技能目录
+
+**Files:**
+- Modify: `electron/src/main/agent/runtime-config.ts:288-293`、`electron/src/main/im/context-expander.ts:143-184, 484-497`、`electron/src/main/agent/turn-context.ts:13-17`
+- Test: `electron/tests/im/context-expander.test.ts`（增补）、`electron/tests/agent/turn-context.test.ts`（增补）
+
+**Interfaces:**
+- Consumes: Task 5 的 `buildSkillHeader`。
+- Produces: `ExpandedSkillItem` 加可选字段 `dir?: string`（技能目录绝对路径；占位项不带）。`ExpandedContext` 对象在插话重放队列（`runtime-entry.ts` 约 1700–1725 行的 `pendingSteers[].context`）里整体透传，`dir` 随对象走——读码确认即可，不改 `runtime-entry.ts`。
+- `turn-context.ts`：技能项有 `dir` 时，`<skill name="…">` 内为 `buildSkillHeader(dir, slug, { withFileList: false }) + body`；没有 `dir` 时逐字不变。
+
+- [ ] **Step 1：写失败测试**
+
+  `tests/im/context-expander.test.ts`：
+  ```ts
+  it('skill 展开带 dir（定位到的技能目录绝对路径）；不可用占位项不带 dir', async () => { /* … */ });
+  ```
+  `tests/agent/turn-context.test.ts`：
+  ```ts
+  it('有 dir 的技能项：<skill> 内正文前有 [技能目录] 行与两行指引、不含文件清单', () => { /* … */ });
+  it('无 dir 的技能项逐字不变（既有断言不动即绿）', () => { /* … */ });
+  ```
+
+- [ ] **Step 2：跑确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/im/context-expander.test.ts tests/agent/turn-context.test.ts`
+  Expected: FAIL
+
+- [ ] **Step 3：实现**（`resolveSkillMarkdown` 一并返回 `dir`；`locateSkillMd` 已有文件路径，取上一级目录即可，不重复定位）
+
+- [ ] **Step 4：跑确认通过**
+
+  Run: `cd electron && node scripts/test.mjs tests/im/context-expander.test.ts tests/agent/turn-context.test.ts tests/agent/runtime-turn-context.test.ts`
+  Expected: PASS
+
+- [ ] **Step 5：提交**
+
+  ```bash
+  git add electron/src/main/agent/runtime-config.ts electron/src/main/im/context-expander.ts electron/src/main/agent/turn-context.ts electron/tests/im/context-expander.test.ts electron/tests/agent/turn-context.test.ts
+  git commit -m "feat: @技能引用注入带技能目录"
+  ```
+
+---
+
+### Task 8：分流指南与界面文案
+
+**Files:**
+- Modify: `electron/resources/skills/create-skill/SKILL.md`（「适用场景」加分流句；硬规则加一条）
+- Modify: `electron/src/main/agent/tools/resource-tools.ts`（`create_skill` 说明加分流句）
+- Modify: `renderer/src/components/agent/UploadSkillDialog.tsx:166-170`、`renderer/src/components/resource-library/GitImportDialog.tsx:146-148`、`renderer/src/components/AgentOpConfirmCard.tsx:38-56`
+- Test: `electron/tests/skill/builtin-resource-skills.test.ts:95`、`renderer/src/components/agent/UploadSkillDialog.test.tsx:183, 412-421`、`renderer/src/components/resource-library/GitImportDialog.test.tsx:100-109`、`renderer/src/components/AgentOpConfirmCard.test.tsx`
+
+**文案（设计稿 §6.4、§6.8，逐字）**
+- create-skill 指南「适用场景」加：「用户给的是仓库地址或 zip 包（别人做好的技能）→ 用 `install_skill` 安装，不走本技能的起草流程。」；硬规则加：「NEVER: 用 create_skill 安装现成的技能包（仓库地址 / zip 走 install_skill）」。
+- `create_skill` 说明加：「安装现成的技能包（仓库地址 / zip）用 install_skill。」
+- 上传弹窗说明行：「以 SKILL.md 所在目录为技能根，放在仓库的任意子目录都可以（如 `仓库/skills/<名字>/SKILL.md`）；一个包里有多个 SKILL.md 时批量安装。」
+- Git 导入扫描中的按钮文字：「扫描中…（大仓库可能需要几分钟）」（按钮 disabled 照旧）。
+- 确认卡：`requester.op === 'installSkill'` → 标题「<agent> 请求安装技能」；目标行「来源：<target.name>」。
+
+- [ ] **Step 1：写失败测试**
+  - `tests/skill/builtin-resource-skills.test.ts`：「全部工具名引用都在八工具集内」（允许集加 `install_skill`）；新增「create-skill 分流纪律在场：给仓库地址或 zip 包时用 install_skill；NEVER 用 create_skill 安装现成的技能包」。
+  - `UploadSkillDialog.test.tsx`：`:412-421` 的逐字断言换成 `screen.getByText(/以 SKILL.md 所在目录为技能根/)`；`:183` 的失败用例改用「zip 内未找到 SKILL.md」这条仍然存在的错误。
+  - `GitImportDialog.test.tsx:100-109`：按钮按 `/^扫描中…/` 查找，并断言文字含「大仓库可能需要几分钟」。
+  - `AgentOpConfirmCard.test.tsx`：新增「installSkill：标题『… 请求安装技能』、来源行、『+ 技能 <slug>』行、风险说明在场」。
+- [ ] **Step 2：跑确认失败**
+
+  Run: `cd electron && node scripts/test.mjs tests/skill/builtin-resource-skills.test.ts`；`cd renderer && npx pnpm@9.0.0 vitest run src/components/agent/UploadSkillDialog.test.tsx src/components/resource-library/GitImportDialog.test.tsx src/components/AgentOpConfirmCard.test.tsx`
+  Expected: FAIL
+- [ ] **Step 3：实现五处改动**
+- [ ] **Step 4：跑确认通过**——命令同 Step 2
+  Expected: PASS
+- [ ] **Step 5：双 workspace 类型检查 + eslint + 提交**
+
+  Run: `npx pnpm@9.0.0 typecheck`
+  Expected: 退 0
+
+  ```bash
+  git add electron/resources/skills/create-skill/SKILL.md electron/src/main/agent/tools/resource-tools.ts renderer/src/components/agent/UploadSkillDialog.tsx renderer/src/components/resource-library/GitImportDialog.tsx renderer/src/components/AgentOpConfirmCard.tsx electron/tests/skill/builtin-resource-skills.test.ts renderer/src/components/agent/UploadSkillDialog.test.tsx renderer/src/components/resource-library/GitImportDialog.test.tsx renderer/src/components/AgentOpConfirmCard.test.tsx
+  git commit -m "feat: 安装分流指南与界面文案——上传说明、扫描提示、确认卡"
+  ```
+
+---
+
+### Task 9：文档与矩阵回填
+
+**Files:**
+- Modify: `AGENTS.md`（「项目概述」加一条特性条目；「架构关键点」加「归档安装核与技能自带文件可达性」一条；「关键文档」加设计稿与计划两行）
+- Modify: `docs/specs/2026-12-22-skill-external-install-and-bundled-files-design.md`（状态行改为「已实施」；实施期与设计稿有出入的地方在文末「实施期修订」逐条记）
+- Modify: `.omo/feature-matrices/2026-12-22-skill-external-install-and-bundled-files.md`（W5 每格回填测试名）
+- Modify: 本计划文末「执行期核对」（实际执行顺序、与计划的出入、延后项）
+
+- [ ] **Step 1：回填矩阵 W5**（每格写测试文件与用例名；Task 11 的真机验收格在验收后补）
+- [ ] **Step 2：写 AGENTS.md 三个条目**——一句话取舍：「**一个归档安装核配三个薄入口；agent 安装先下载扫描再弹卡；`loadSkill` 开头给技能目录，`readResource` 能列目录**」。
+- [ ] **Step 3：提交**
+
+  ```bash
+  git add AGENTS.md docs/specs/2026-12-22-skill-external-install-and-bundled-files-design.md docs/plans/2026-12-22-skill-external-install-and-bundled-files.md
+  git commit -m "docs: 技能包安装通道与自带文件可达性——设计状态、AGENTS 条目与执行期核对"
+  ```
+
+---
+
+### Task 10：全量门禁
+
+- [ ] **Step 1：构建与静态检查**
+
+  Run: `npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
+  Expected: 三者退 0（新 worktree 先 `cd electron && npx electron-rebuild -f -o better-sqlite3,keytar`，再构建）
+
+- [ ] **Step 2：两个 workspace 依次各跑一遍**
+
+  Run: `cd electron && node scripts/test.mjs`；跑完再 `cd renderer && npx pnpm@9.0.0 vitest run`
+  Expected: 零失败。记录文件数 / 用例数并与基线（electron 808 / 9660，renderer 316 / 5292）对比；深路径 worktree 里 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 是已知对路径长度脆弱的断言，单跑三次确认后记为非回归；三条已知计时偶红（`process-registry › kill by port`、`shell-background › 握手窗口内启动进程退出…`、`runtime-loop-guard-bg-read › 带等待的读取连续 4 次…`）出现时单跑判别。
+
+- [ ] **Step 3：改动的测试文件手工 eslint**——0 errors / 0 warnings
+- [ ] **Step 4：真实库只读核对**——`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT count(*) FROM workspaces"` 前后一致（跑前 5 个）、测试夹具名不在里面。
+- [ ] **Step 5：导入环核对**——`electron/dist/main` 的静态导入环仍是 4 个既有环，成员不变。
+- [ ] **Step 6：把数字写进本计划文末与 AGENTS.md 条目**，提交 `docs: 全量门禁取数`
+
+---
+
+### Task 11：隔离真机验收（`momo-acceptance`）
+
+隔离实例 + mock 模型 + 构建产物直启；三处文案改动在本任务里截图（P2 事后验收）。素材：官方技能包 `ppt-master-skill-v8.0.0.zip`（20,622,558 字节，Release 资产）。
+
+- [ ] **Step 1：准备**——按 `momo-acceptance` 起隔离实例；官方技能包放在工作空间外的一个目录。本机复现时已下载一份：`/private/var/folders/g0/0vb8n78d4v18wstl_tk1gsw40000gn/T/opencode/ppt-master-probe/skill.zip`（20,622,558 字节；校验 `ls -l` 的字节数）；不在了就从 Release 重新下载（本机约 4 分钟）。
+- [ ] **Step 2：执行设计稿 §9 的七项**，逐项留证据（截图 / 日志行 / `sqlite3` 查询）：
+  1. 界面「上传 zip」装官方技能包成功；资源库出现该技能；安装期间界面可操作；上传弹窗说明行截图。
+  2. 界面「从 Git 仓库导入」填 `https://github.com/hugohe3/ppt-master`，扫描并导入成功（本机网络约 4 分钟）；扫描中的按钮文字截图；中途断网 30 秒内报「下载停滞」。
+  3. agent 经 `install_skill({ url })` 安装：先下载扫描 → 确认卡（标题「请求安装技能」、来源行、「+ 技能 ppt-master」）→ 同意 → 装好 → 挂载的第二张确认卡；卡片截图。
+  4. agent 经 `install_skill({ zipPath })` 安装本地 zip：成功；路径不存在 / 非 `.zip` 时**不弹卡**、agent 直接收到中文错误；仓库地址 404 不弹卡；拒绝确认卡后零写入、临时归档已删。
+  5. 挂载后新回合：`loadSkill("ppt-master")` 的返回以 `[技能目录]` 开头、含 `scripts/` 与 `requirements.txt`；`readResource(path="scripts/")` 返回清单；对 `.wav` 文件返回二进制提示与绝对路径；agent 用 bash 运行 `<技能目录>/scripts/` 下的脚本，命令到达脚本。
+  6. `@ppt-master 帮我做个 PPT`：注入上下文以 `[技能目录]` 开头。
+  7. 回归：扁平 / 单目录包裹 / 多目录批量的 zip 仍按原规则安装；小文本技能的 `readResource` 返回不变；内置五册指南的 `loadSkill` 正文完整；`@` 一个内置技能带 `[技能目录]` 行。
+- [ ] **Step 3：产出报告** `.omo/qa-reports/2026-12-22-skill-external-install-and-bundled-files/report.md`；缺陷进修复环；矩阵 W5 回填真机证据。
+- [ ] **Step 4：待负责人项写进报告与 AGENTS.md**——Windows 实机（路径形态、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 是否自己选对 `install_skill` / `create_skill`。
+
+---
+
+## 执行说明
+
+- 依赖顺序：1 → 2 → 3 → 4 → 8 → 9 → 10 → 11。Task 5、6、7 只依赖 Task 1 的 base 模块（Task 7 另依赖 Task 5 的 `buildSkillHeader`），可与 Task 2–4 并行。
+- 每个任务提交前跑该任务列出的测试文件；不要在全量命令后面加位置参数。
+- 执行台账落 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/progress.md`（gitignored）。
+
+## 执行期核对
+
+（执行时回填：实际执行顺序、各任务提交范围、与计划的出入、延后项。）
