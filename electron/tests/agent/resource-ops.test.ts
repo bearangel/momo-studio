@@ -290,8 +290,8 @@ describe('list skills — 分类键与资源库同源（F1 修复波真实链路
 
     // ① 表单新建 → custom
     createSkillFromForm({ name: 'Form Skill', description: '表单', body: '正文' });
-    // ② zip 导入 → custom
-    uploadSkillZip(zipArchive('zip-skill'), 'zip-skill.zip');
+    // ② zip 导入 → custom（uploadSkillZip 自 2026-12-22 起是异步的——必须 await，否则后面的断言靠时序通过）
+    await uploadSkillZip(zipArchive('zip-skill'), 'zip-skill.zip');
     // ③ Git 导入 → custom
     const gitTmp = path.join(tmpRoot, 'git-tmp');
     fs.mkdirSync(gitTmp, { recursive: true });

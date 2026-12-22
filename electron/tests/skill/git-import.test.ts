@@ -614,6 +614,17 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     );
   }
 
+  /** 桩全局 fetch：返回一个只有状态码、响应体不打算读的响应（「响应已到手就不读」的形态）；记下收到的 signal */
+  function stubStatus(status: number, body: string | null = 'x'): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        lastSignal = init?.signal;
+        return Promise.resolve(new Response(body, { status }));
+      }),
+    );
+  }
+
   /** 把下载的结局收成值：resolve → 归档字节，reject → Error 本身 */
   function settle(promise: Promise<Buffer>): Promise<Buffer | Error> {
     return promise.then(
@@ -689,6 +700,24 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
   it('content-length 超过 100MB → 不读响应体，拒绝「超过大小上限」', async () => {
     stubFetch({ chunk: CHUNK, headers: { 'content-length': String(MAX_SKILL_ARCHIVE_BYTES + 1) } });
     await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+  });
+
+  it('响应已到手就不读的退出（404 / 401、其它非 2xx、无响应体、content-length 超限）→ 报错前先断开连接', async () => {
+    // 响应体没人读，连接不该吊着：这几条都在响应头阶段退出、不经过竞速，直接 abort 再抛
+    const cases: ReadonlyArray<[number, string | null, string]> = [
+      [404, 'x', '仓库不存在或为私有，当前仅支持公开仓库'],
+      [401, 'x', '仓库不存在或为私有，当前仅支持公开仓库'],
+      [503, 'x', '仓库压缩包下载失败：HTTP 503'],
+      [204, null, '仓库压缩包下载失败：无响应体'],
+    ];
+    for (const [status, body, message] of cases) {
+      stubStatus(status, body);
+      await expect(fetchSkillArchive(ARCHIVE_URL), `HTTP ${status}`).rejects.toThrow(message);
+      expect(lastSignal?.aborted, `HTTP ${status}`).toBe(true);
+    }
+    stubFetch({ chunk: CHUNK, headers: { 'content-length': String(MAX_SKILL_ARCHIVE_BYTES + 1) } });
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+    expect(lastSignal?.aborted, 'content-length 超限').toBe(true);
   });
 
   it('响应体累计超过 100MB（响应头没报长度）→ 流式上限拒绝，并中断连接', async () => {

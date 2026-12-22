@@ -121,7 +121,8 @@ export const FETCH_TOTAL_MS = 10 * 60_000;
  *   - 停滞判定：每收到一块数据重置 FETCH_STALL_MS 定时器（响应头到达也算收到了数据）；
  *   - 总时长：另设 FETCH_TOTAL_MS 定时器。任一到点就中断连接并以对应的中文报错收口；
  *   - 大小上限：content-length 预检 + 流式累计，超过 MAX_SKILL_ARCHIVE_BYTES 即断；
- *   - 404 / 401 归一为「私有 / 不存在」中文报错。
+ *   - 404 / 401 归一为「私有 / 不存在」中文报错；
+ *   - 状态码不对、声明的大小超限、没有响应体——响应已到手就不读的退出，一律先断开连接再报错。
  */
 export async function fetchSkillArchive(url: string): Promise<Buffer> {
   const controller = new AbortController();
@@ -141,6 +142,14 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     rejectTimeout?.(new Error(message));
     controller.abort();
   };
+  // 响应已到手、不打算再读（状态码不对、声明的大小超限、没有响应体）：先断开连接再报错——
+  // 响应体没人读，连接不该吊着。这类退出不经过竞速，直接 abort 再抛；超时那条走上面的
+  // timeOut，次序另算。写成函数声明而不是箭头函数：只有函数声明才会被当成「不返回的调用」，
+  // `if (!res.body) failWithoutReading(…)` 之后 res.body 才收窄成非 null
+  function failWithoutReading(message: string): never {
+    controller.abort();
+    throw new Error(message);
+  }
   // 两个定时器都 unref：下载结束 / 失败时在 finally 里清掉；万一漏清（或进程正在退出），
   // 一个还没到点的定时器也不该吊住主进程
   const armStall = (): void => {
@@ -156,13 +165,11 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     totalTimer = setTimeout(() => timeOut('下载超过 10 分钟，请检查网络'), FETCH_TOTAL_MS);
     totalTimer.unref();
     const res = await Promise.race([fetch(url, { signal: controller.signal }), timedOut]);
-    if (res.status === 404 || res.status === 401) {
-      throw new Error('仓库不存在或为私有，当前仅支持公开仓库');
-    }
-    if (!res.ok) throw new Error(`仓库压缩包下载失败：HTTP ${res.status}`);
+    if (res.status === 404 || res.status === 401) failWithoutReading('仓库不存在或为私有，当前仅支持公开仓库');
+    if (!res.ok) failWithoutReading(`仓库压缩包下载失败：HTTP ${res.status}`);
     const lenHeader = Number(res.headers.get('content-length') ?? 0);
-    if (lenHeader > MAX_SKILL_ARCHIVE_BYTES) throw new Error('仓库压缩包超过大小上限（100MB）');
-    if (!res.body) throw new Error('仓库压缩包下载失败：无响应体');
+    if (lenHeader > MAX_SKILL_ARCHIVE_BYTES) failWithoutReading('仓库压缩包超过大小上限（100MB）');
+    if (!res.body) failWithoutReading('仓库压缩包下载失败：无响应体');
     armStall();
     const chunks: Buffer[] = [];
     let total = 0;
@@ -171,10 +178,7 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
       const { done, value } = await Promise.race([reader.read(), timedOut]);
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_SKILL_ARCHIVE_BYTES) {
-        controller.abort();
-        throw new Error('仓库压缩包超过大小上限（100MB）');
-      }
+      if (total > MAX_SKILL_ARCHIVE_BYTES) failWithoutReading('仓库压缩包超过大小上限（100MB）');
       chunks.push(Buffer.from(value));
       armStall();
     }
