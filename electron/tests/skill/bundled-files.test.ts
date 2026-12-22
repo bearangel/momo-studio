@@ -12,19 +12,22 @@
 //   - 行数上限 80（含标题行与缩进行）：放不下时停在上限，末行写省略了多少个一层条目
 //   - 点开头的条目（.sha256 / .DS_Store / .git）、符号链接不列也不计数
 //   - 目录不存在 / 读不了：只有头部四行，不抛
-//   - ppt-master 量级的技能包（约 1.3 万个文件）：清单有界、计数准确、只扫一遍
+//   - 只扫一遍：每个目录读一次、每个条目 stat 一次；遍历按清单顺序（目录在前、名字升序）
+//   - 访问条目预算（R28）：一次扫描最多访问 2 万个条目，超出的子目录不再往下读——
+//     被截断的目录计数是下界，渲染成（N+）并向祖先传播；预算内的目录仍精确
 //   - 叶子约束：bundled-files.ts 只依赖 node:fs / node:path
 //
 // 定值（80 / 12 / 各句文案）在用例里写字面量、不读生产常量——读了常量，「把上限改成
 // 别的数」的变异就存活了。
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   SKILL_DIR_EXPAND_CHILDREN,
   SKILL_FILE_LIST_MAX_LINES,
+  SKILL_FILE_SCAN_MAX_ENTRIES,
   buildSkillHeader,
   listBundledFiles,
 } from '../../src/main/skill/bundled-files';
@@ -309,51 +312,239 @@ describe('skill/bundled-files listBundledFiles（清单）', () => {
     },
   );
 
-  it('ppt-master 量级（约 1.3 万个文件，templates/ 下 1.2 万个）：清单有界、计数准确、只扫一遍', () => {
-    // 布局照设计稿 §6.5 的样本：references 38 个、scripts 6 个子目录共 360 个、
-    // templates 100 个子目录共 12400 个、根下一个 requirements.txt
-    const REFS = 38;
-    const SCRIPT_DIRS = 6;
-    const FILES_PER_SCRIPT_DIR = 60;
-    const TEMPLATE_DIRS = 100;
-    const FILES_PER_TEMPLATE_DIR = 124;
-    for (let i = 0; i < REFS; i++) write(`references/r${pad2(i)}.md`, 'x');
-    for (let d = 0; d < SCRIPT_DIRS; d++) {
-      for (let i = 0; i < FILES_PER_SCRIPT_DIR; i++) write(`scripts/mod${d}/s${i}.py`, 'x');
-    }
-    for (let d = 0; d < TEMPLATE_DIRS; d++) {
-      for (let i = 0; i < FILES_PER_TEMPLATE_DIR; i++) {
-        write(`templates/t${pad2(d)}/slide${i}.svg`, 'x');
-      }
-    }
-    write('requirements.txt', 'python-pptx\n'); // 12 字节
-
-    // 「只扫一遍」的锁：文件系统调用次数不超过条目数（每个条目至多 stat 一次、
-    // 每个目录读一次）——重复扫描会让 loadSkill 在运行时子进程里卡住事件循环。
-    // readdir 的次数写成等式：顺带证明桩确实拦到了生产模块的调用（lstat 那条是
-    // 上界，桩没拦到时会恒绿）。
-    const filesTotal = REFS + SCRIPT_DIRS * FILES_PER_SCRIPT_DIR + TEMPLATE_DIRS * FILES_PER_TEMPLATE_DIR + 1;
-    const dirsTotal = 1 + 1 + (1 + SCRIPT_DIRS) + (1 + TEMPLATE_DIRS); // 根 + references + scripts 族 + templates 族
+  it('只扫一遍：每个目录读一次、每个条目 stat 一次（小树上的等式锁）', () => {
+    // 6 个文件、3 个目录（不含根）。重复扫描会让 loadSkill 在运行时子进程里卡住事件循环。
+    // 写成等式——桩要是没拦到生产模块的调用，左边是 0，恒红而不是恒绿
+    write('a.txt', 'x');
+    write('b.txt', 'x');
+    write('d1/x.txt', 'x');
+    write('d1/y.txt', 'x');
+    write('d2/w.txt', 'x');
+    write('d2/sub/z.txt', 'x');
+    const readdirSpy = vi.spyOn(fs, 'readdirSync');
     const lstatSpy = vi.spyOn(fs, 'lstatSync');
+
+    listBundledFiles(skillDir);
+
+    expect(readdirSpy.mock.calls.length).toBe(1 + 3); // 根 + 3 个目录，各读一次
+    expect(lstatSpy.mock.calls.length).toBe(6 + 3); // 每个条目 stat 一次（根目录的 SKILL.md 按名字跳过，不 stat）
+  });
+
+  it('遍历按清单顺序：排好（目录在前、名字升序）再逐个往下降——预算在哪个目录上用完才是可预期的', () => {
+    // 两个名字让「系统给的目录顺序」与清单顺序必然不同：增补平面的 U+10000 与 U+E000——
+    // 按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）U+E000 在前，按码点序 U+10000 在前
+    write('\u{10000}/a.txt', 'x');
+    write('\uE000/b.txt', 'x');
+    write('zzz/c.txt', 'x');
     const readdirSpy = vi.spyOn(fs, 'readdirSync');
 
-    const lines = listLines();
+    listBundledFiles(skillDir);
 
-    expect(readdirSpy.mock.calls.length).toBe(dirsTotal);
-    expect(lstatSpy.mock.calls.length).toBeLessThanOrEqual(filesTotal + dirsTotal);
+    // 根 → zzz → U+10000 → U+E000：与下面清单里的先后一致，不是 readdirSync 给的顺序
+    expect(readdirSpy.mock.calls.map((call) => path.relative(skillDir, String(call[0])))).toEqual([
+      '',
+      'zzz',
+      '\u{10000}',
+      '\uE000',
+    ]);
+    // 清单里的先后与读取顺序一致（各只有一个子项，都展开了）
+    expect(listLines().slice(1)).toEqual([
+      'zzz/（1）',
+      '  c.txt（1）',
+      '\u{10000}/（1）',
+      '  a.txt（1）',
+      '\uE000/（1）',
+      '  b.txt（1）',
+    ]);
+  });
+});
+
+describe('skill/bundled-files 访问条目预算', () => {
+  // 一棵大树三条用例共用（beforeAll 建一次、afterAll 删）。外层是超预算的技能，里面套着一个
+  // 完整的 ppt-master 量级技能——它自己也是「预算内」那条用例的技能根：
+  //
+  //   <big>/SKILL.md
+  //   <big>/ppt-master/    排在第 1 个、预算内（12,912 个条目）：计数全部精确
+  //   <big>/x-overflow/    预算在这里用完
+  //   <big>/z-more/        排在超预算之后：一个目录都没读
+  //
+  // 「访问条目」= readdirSync 读到的每个子条目各计一次（含随后被跳过的点开头条目）。预算 20,000：
+  //   根 4 → ppt-master 12,912（含 3 个点开头条目）→ 12,916
+  //   x-overflow 12 → 12,928；q00–q05 各 500 → 15,928；q06 10 → 15,938
+  //   s00–s05 各 677 → 15,938 + 4,062 = 20,000（恰好等于预算——也算用完）
+  //   其后 s06–s09、q07–q11、z-more 都不再读
+  // 落点特意对在预算上：点开头的条目若不计（差 3）、或边界写成「大于」而不是「大于等于」，
+  // 都会再多读一个目录，下面的期望随即对不上。
+  let bigRoot: string;
+
+  /** 建一个空文件（open + close：比 writeFileSync 快三成——这棵树里两万多个文件靠它） */
+  function touch(rel: string): void {
+    const target = path.join(bigRoot, rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.closeSync(fs.openSync(target, 'w'));
+  }
+
+  /** 在 rel 目录下建 count 个空文件 f0 … f<count-1> */
+  function touchMany(rel: string, count: number): void {
+    for (let i = 0; i < count; i++) touch(`${rel}/f${i}`);
+  }
+
+  /** 测试这边的独立数法：递归数一个目录里的普通文件（不看清单一眼，自己走一遍；点开头的不算） */
+  function countFiles(dir: string): number {
+    let n = 0;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) n += countFiles(path.join(dir, entry.name));
+      else if (entry.isFile()) n += 1;
+    }
+    return n;
+  }
+
+  /** 测试这边的独立数法：整棵树全部走一遍会访问多少个条目（readdir 读到的名字都算，含点开头的） */
+  function countAllEntries(dir: string): number {
+    let n = 0;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      n += 1;
+      if (entry.isDirectory()) n += countAllEntries(path.join(dir, entry.name));
+    }
+    return n;
+  }
+
+  /**
+   * 清单里每个目录行的数字都要对得上：不带 + 的是精确值（== 实际文件数），带 + 的是下界
+   * （≤ 实际文件数）。缩进行的路径挂在它上面最近的一层目录上。
+   */
+  function expectDirectoryCounts(root: string, lines: string[]): number {
+    let parent = '';
+    let checked = 0;
+    for (const line of lines) {
+      const top = /^([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
+      const child = /^  ([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
+      const m = top ?? child;
+      if (!m) continue;
+      const rel = top ? m[1]! : `${parent}/${m[1]!}`;
+      if (top) parent = m[1]!;
+      const shown = Number(m[2]);
+      const actual = countFiles(path.join(root, rel));
+      if (m[3] === '+') expect(shown, `${rel} 带 +：下界`).toBeLessThanOrEqual(actual);
+      else expect(shown, `${rel} 不带 +：精确`).toBe(actual);
+      checked += 1;
+    }
+    // 自检：确实检查到了目录行（正则失效时会在这里红，不会悄悄恒绿）
+    expect(checked).toBeGreaterThan(0);
+    return checked;
+  }
+
+  beforeAll(() => {
+    bigRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-budget-'));
+    fs.writeFileSync(path.join(bigRoot, 'SKILL.md'), 'x');
+    // ppt-master 量级的技能：12,800 个文件 + 3 个点开头的条目（访问条目要算它们，文件数不算）
+    const ppt = 'ppt-master';
+    fs.mkdirSync(path.join(bigRoot, ppt), { recursive: true });
+    fs.writeFileSync(path.join(bigRoot, ppt, 'SKILL.md'), 'x');
+    fs.writeFileSync(path.join(bigRoot, ppt, 'requirements.txt'), 'python-pptx\n'); // 12 字节
+    touch(`${ppt}/.DS_Store`);
+    touchMany(`${ppt}/references`, 38);
+    for (let d = 0; d < 6; d++) touchMany(`${ppt}/scripts/mod${d}`, 60);
+    touch(`${ppt}/templates/.DS_Store`);
+    for (let d = 0; d < 100; d++) touchMany(`${ppt}/templates/t${pad2(d)}`, 124);
+    touch(`${ppt}/templates/t00/.DS_Store`);
+    // 超出预算的部分：q06 再往下分一层（截断从第三层传到第一层）
+    for (let q = 0; q < 6; q++) touchMany(`x-overflow/q${pad2(q)}`, 500);
+    for (let s = 0; s < 10; s++) touchMany(`x-overflow/q06/s${pad2(s)}`, 677);
+    for (let q = 7; q < 12; q++) touchMany(`x-overflow/q${pad2(q)}`, 40);
+    touchMany('z-more', 3);
+    touchMany('z-more/sub', 2);
+  });
+
+  afterAll(() => {
+    fs.rmSync(bigRoot, { recursive: true, force: true });
+  });
+
+  it('定值：访问条目预算 20_000', () => {
+    expect(SKILL_FILE_SCAN_MAX_ENTRIES).toBe(20_000);
+  });
+
+  // 用例 3：ppt-master 量级在预算内——计数精确、没有任何一行带 +
+  it('ppt-master 量级（约 1.3 万个条目，templates/ 下 1.2 万个）：清单有界、计数精确、没有任何一行带 +', () => {
+    const pptRoot = path.join(bigRoot, 'ppt-master');
+    const lines = listBundledFiles(pptRoot).split('\n');
     expect(lines).toEqual([
       TITLE,
       // 目录在前：三个目录（各自带递归文件数）
-      `references/（${REFS}）`, // 直接子项 38 > 12：不展开
-      `scripts/（${SCRIPT_DIRS * FILES_PER_SCRIPT_DIR}）`,
-      ...Array.from({ length: SCRIPT_DIRS }, (_, d) => `  mod${d}/（${FILES_PER_SCRIPT_DIR}）`),
-      `templates/（${TEMPLATE_DIRS * FILES_PER_TEMPLATE_DIR}）`, // 直接子项 100 > 12：不展开
+      'references/（38）', // 直接子项 38 > 12：不展开
+      'scripts/（360）',
+      ...Array.from({ length: 6 }, (_, d) => `  mod${d}/（60）`),
+      'templates/（12400）', // 直接子项 100 > 12：不展开
       // 文件在后
       'requirements.txt（12）',
     ]);
     // 没有截断：省略说明不出现（标题行里虽有「未列出」三个字，那是固定文案）
     expect(lines.some((line) => line.startsWith('（另有'))).toBe(false);
     expect(lines).toHaveLength(11);
+    // 在预算内：每个目录的计数都是精确值，没有一行带 +
+    expect(lines.filter((line) => line.endsWith('+）'))).toEqual([]);
+    expect(expectDirectoryCounts(pptRoot, lines)).toBe(9); // references / scripts / mod0–5 / templates
+  });
+
+  // 用例 1：超预算的树
+  it('超预算的树：预算用完后的目录计数是下界——渲染成（N+）并向祖先传播；预算内的兄弟目录仍精确、不带 +', () => {
+    const lines = listBundledFiles(bigRoot).split('\n');
+    expect(lines).toEqual([
+      TITLE,
+      // 排在超预算部分之前：计数精确
+      'ppt-master/（12800）',
+      '  references/（38）',
+      '  scripts/（360）',
+      '  templates/（12400）',
+      '  SKILL.md（1）', // 子目录里的 SKILL.md 是附带文件，照列
+      '  requirements.txt（12）',
+      // 预算在 q06 的子目录里用完：q06 数到 6 × 677 = 4062 个（实际 6770），x-overflow 是下界
+      // （3,000 + 4,062 = 7,062，实际 9,970）
+      'x-overflow/（7062+）',
+      '  q00/（500）',
+      '  q01/（500）',
+      '  q02/（500）',
+      '  q03/（500）',
+      '  q04/（500）',
+      '  q05/（500）',
+      '  q06/（4062+）',
+      // 预算用完之后：一个目录都没读——下界从 0 起（q07–q11 实际各有 40 个文件）
+      '  q07/（0+）',
+      '  q08/（0+）',
+      '  q09/（0+）',
+      '  q10/（0+）',
+      '  q11/（0+）',
+      'z-more/（0+）', // 实际 5 个文件
+    ]);
+    // 逐行核对数字的含义：带 + 的是下界、不带 + 的是精确值（测试这边自己数实际文件数）
+    expect(expectDirectoryCounts(bigRoot, lines)).toBe(18); // ppt-master、x-overflow、z-more + 它们展开的 15 个子目录
+    // 下界确实小于实际值，而不是碰巧相等
+    expect(countFiles(path.join(bigRoot, 'x-overflow'))).toBe(9_970);
+    expect(countFiles(path.join(bigRoot, 'z-more'))).toBe(5);
+  });
+
+  // 用例 2：预算确实生效（等式式断言：读到的条目数、读了哪些目录）
+  it('预算确实生效：访问条目数钳在预算附近（不超过预算 + 最后一个被读的目录的余量），没有把整棵树走完', () => {
+    const readdirSpy = vi.spyOn(fs, 'readdirSync');
+
+    listBundledFiles(bigRoot);
+
+    // 每次 readdir 读到的条目数，按读取顺序
+    const reads = readdirSpy.mock.results.map((result) => (result.value as string[]).length);
+    const visited = reads.reduce((sum, n) => sum + n, 0);
+    const last = reads[reads.length - 1]!;
+    // 整棵树 22,914 个条目、136 个目录：只读了 125 个目录、访问了 20,000 个条目
+    // （没读的 11 个：s06–s09、q07–q11、z-more 与它的子目录）
+    expect(countAllEntries(bigRoot)).toBe(22_914);
+    expect(reads).toHaveLength(125);
+    expect(visited).toBe(20_000);
+    expect(visited).toBeLessThan(22_914);
+    // 读到预算用完才停，且最后一个目录是在预算之内开始读的——读完最多超出「这个目录的条目数」
+    // （这个夹具恰好落在预算上；不等式对任意大小的目录都成立）
+    expect(visited).toBeGreaterThanOrEqual(SKILL_FILE_SCAN_MAX_ENTRIES);
+    expect(visited).toBeLessThanOrEqual(SKILL_FILE_SCAN_MAX_ENTRIES - 1 + last);
+    expect(last).toBe(677); // 最后读的是 s05（677 个文件）
   });
 });
 
