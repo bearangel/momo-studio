@@ -369,7 +369,12 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
   // 整分支评审 I2（2026-12-22）：悬空符号链接指向自启动位置（目标尚不存在）。改前 WorkspaceFS 的 canonical
   // 上溯用 existsSync 跟随链接、把悬空链接当成普通的不存在路径名跳过，write_file 无卡、无提示地把
   // ~/.zlogout 建出来——两步、不需要任何授权（在工作空间里建链接不碰目标）。
-  it('悬空符号链接指向自启动位置（目标尚不存在）：write_file 回固定提示——不弹卡、不等待、目标没被建出来（无 / 有 extra 根）', async () => {
+  // **win32 守卫**（残留修复 R3，2026-12-22）：WorkspaceFS 的符号链接解析在 win32 路径语义下一律不启用
+  //（设计 B12 第 16 条，退化保持改前的判法），下面两条锁的是解析器的行为，在 Windows 上没有可断言的东西——
+  // 按平台跳过（先例：shell-background.test.ts 等的 itPosix）。不 mock process.platform（会污染全局、误触发真实 PowerShell）。
+  const itPosix = process.platform === 'win32' ? it.skip : it;
+
+  itPosix('悬空符号链接指向自启动位置（目标尚不存在）：write_file 回固定提示——不弹卡、不等待、目标没被建出来（无 / 有 extra 根）', async () => {
     const wait = noWait();
     const target = path.join(home, '.zlogout');
     const link = path.join(wsDir, 'alias-logout');
@@ -391,7 +396,7 @@ describe('自启动位置 × 真实工具链（设计 §5.3，Task 4b）', () =>
 
   // 同一根因的通用逃逸面（main 既有）：悬空链接指向工作空间外尚不存在的普通文件。改前无卡写入成功
   //（授权卡被整条绕过）；改后与指向已存在目标的外部链接同判——普通越界，照常走授权卡
-  it('悬空符号链接指向工作空间外尚不存在的普通文件：普通越界（与指向已存在目标的外部链接同判）——进门控，目标没被建出来', async () => {
+  itPosix('悬空符号链接指向工作空间外尚不存在的普通文件：普通越界（与指向已存在目标的外部链接同判）——进门控，目标没被建出来', async () => {
     const outsideTarget = path.join(home, 'new-outside.txt');
     const link = path.join(wsDir, 'alias-outside');
     fs.symlinkSync(outsideTarget, link);
