@@ -1464,7 +1464,7 @@ export interface InstallPrepareDeps {
 const INSTALL_ARCHIVE_PREFIX = 'skill-install-';
 /**
  * 残留暂存的龄期门槛：文件 mtime 距今满这么久才回收。按龄不按「见到就删」——确认要等用户
- *（最长 10 分钟），别的 agent 进程可能正有一个在途的暂存；见了就删会让它落到「暂存已不在、
+ *（最长 10 分钟），别的 agent 的安装请求可能正有一个在途的暂存；见了就删会让它落到「暂存已不在、
  * 重新取归档」的兜底路径（能用，但白白再下载一次）。
  */
 const INSTALL_STALE_MS = 60 * 60 * 1000;
