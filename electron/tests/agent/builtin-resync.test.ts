@@ -9,6 +9,8 @@
 //      的 ON DELETE CASCADE）
 //   4. 幂等：版本一致时零写入（total_changes 不增 + 行相等双锁）
 //   5. 未启用的预置（无 DB 行）不受影响——按需启用语义不被启动钩子破坏
+//   6. 上一次版本（2.5.0）的存量行经再同步拿到新增的默认工具 install_skill——
+//      迁移 098 之外的另一条到达路径（版本号递增 → 启动时按版本再同步），用户配置原值保留
 //
 // 升级目标直读仓库真实 general-assistant.yaml（v2.3.0，72 工具 + 5 技能），
 // 不在 tmp 沙盒伪造目标数据——与 builtin.test.ts 引用一致性锁同一数据源。
@@ -35,8 +37,11 @@ const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
  * 种子：模拟存量——v2.0.0 Momo 行 + 用户已配模型 + thinkingJson 覆盖 + 一个成员行。
  * defaultTools/defaultSkills/systemPrompt 刻意停在旧态（077 只回填 tools 且新库
  * no-op，真实存量行的 skills 与 prompt 正是靠本钩子补齐）。
+ * at = '2.5.0' 时改成上一次版本的真实形态：工具面是当时的 63 项全集（迁移 090 落的
+ * 那一份 = 当前 YAML 去掉 install_skill），技能面与提示词已在场——与当前 YAML 只差
+ * 2.6.0 这一跳。用户配置的几个字段两种形态相同。
  */
-async function seedLegacyMomoRow(): Promise<void> {
+async function seedLegacyMomoRow(at: '2.0.0' | '2.5.0' = '2.0.0'): Promise<void> {
   const { def: parsed } = readBuiltinManifestBySlug('general-assistant');
   const legacy: AgentDefinition = {
     ...parsed,
@@ -52,6 +57,12 @@ async function seedLegacyMomoRow(): Promise<void> {
     thinkingJson: { mode: 'off', effort: null },
     source: 'builtin',
   };
+  if (at === '2.5.0') {
+    legacy.version = '2.5.0';
+    legacy.defaultTools = parsed.defaultTools.filter((t) => t.ref !== 'install_skill');
+    legacy.defaultSkills = parsed.defaultSkills;
+    legacy.systemPrompt = parsed.systemPrompt;
+  }
   saveAgentDefinition(legacy);
   const ws = await createWorkspace(
     { name: '测试 ws', directoryPath: path.join(tmpRoot, 'ws') },
@@ -96,6 +107,29 @@ describe('syncBuiltinPresetVersions', () => {
     expect(def.defaultSkills.map((s) => s.ref)).toContain('build-team');
     expect(def.systemPrompt).toContain('资源创建');
     // deniedTools 原样保留（M3 回归锁：YAML 无此字段，同步取 DB 行现值）
+    expect(def.deniedTools).toEqual(['plugin:foo/*']);
+  });
+
+  it('2.5.0 存量行再同步后拿到 install_skill（迁移之外的到达路径），用户配置原值保留', async () => {
+    await seedLegacyMomoRow('2.5.0');
+    const before = getAgentDefinition('builtin-general-assistant')!;
+    // 前置：上一次版本的已启用行确实没有 install_skill——否则这条锁是同义反复
+    expect(before.version).toBe('2.5.0');
+    expect(before.defaultTools.map((t) => t.ref)).not.toContain('install_skill');
+
+    syncBuiltinPresetVersions();
+
+    const def = getAgentDefinition('builtin-general-assistant')!;
+    // 版本跟随 YAML（2026-12-22 v2.6.0：技能包安装——defaultTools += install_skill）
+    expect(def.version).toBe('2.6.0');
+    // 工具面整列到达：与 YAML 当前值逐项相同（含顺序），新工具在其中
+    const yamlRefs = readBuiltinManifestBySlug('general-assistant').def.defaultTools.map((t) => t.ref);
+    expect(def.defaultTools.map((t) => t.ref)).toEqual(yamlRefs);
+    expect(def.defaultTools.map((t) => t.ref)).toContain('install_skill');
+    // 用户配置不被 YAML 覆盖（与上一条用例保真的字段相同）
+    expect(def.modelProviderId).toBe('user-provider');
+    expect(def.modelName).toBe('user-model');
+    expect(def.thinkingJson).toEqual({ mode: 'off', effort: null });
     expect(def.deniedTools).toEqual(['plugin:foo/*']);
   });
 
