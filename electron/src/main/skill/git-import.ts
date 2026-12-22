@@ -19,34 +19,7 @@ import {
 } from './zip-uploader';
 import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
-
-/** git 导入落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
- *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效。
- *  幂等跳过（零写盘）不触发——无效变更不抬代际（zip 上传同款 D17 口径）。
- *  **调用期动态 import**：让 git-import 自身的静态闭包不含 runtime-registry
- *  （与兄弟模块 zip-uploader 的 reconfigureAfterZipWrite 同款口径）；至于
- *  resource/ipc.handlers 的求值期图——它经 agent/crud 本就静态可达注册表，
- *  那条既有边不由本模块决定，也不是这里要动的东西。
- *  失败不回滚、不上抛（导入已成功返回）：逐作用域失败已在 runtime-registry 留痕，
- *  这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
-function reconfigureAfterGitImportWrite(slugs: string[]): void {
-  void import('../agent/runtime-registry')
-    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
-    .then((failed) => {
-      if (failed.length === 0) return;
-      logger.warn('技能导入后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
-        slugs,
-        failedScopeCount: failed.length,
-        failedScopes: failed.slice(0, 3),
-      });
-    })
-    .catch((err) =>
-      logger.warn('技能导入后的重配置失败（已写入）', {
-        slugs,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-}
+import { reconfigureAfterSkillWrite } from './archive-install';
 
 /** 下载超时（ms）与大小上限（字节） */
 const FETCH_TIMEOUT_MS = 60_000;
@@ -280,9 +253,11 @@ export async function importGitRepoSkills(
         upsertSkillCategory('custom', skill.slug, normalizedCategory);
       }
     }
-    // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）
+    // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）。
+    // 重配置出口与 zip 上传共用 archive-install 的那一份（对注册表是调用期动态 import，
+    // git-import 自身的静态闭包不含 runtime-registry）
     if (writtenSlugs.length > 0) {
-      reconfigureAfterGitImportWrite(writtenSlugs);
+      reconfigureAfterSkillWrite(writtenSlugs);
     }
     return { imported, failures };
   } finally {

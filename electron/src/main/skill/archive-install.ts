@@ -1,0 +1,448 @@
+// electron/src/main/skill/archive-install.ts
+//
+// 归档安装核（技能包安装通道设计 2026-12-22 §6.1）——三个入口（界面「上传 zip」、界面
+// 「从 Git 仓库导入」、agent 的 install_skill）共用的识别与落盘逻辑，只在这里写一遍：
+//
+//   - scanSkillArchive：纯解析不写盘。任意深度找 SKILL.md、定技能根与 slug、算逐技能内容 hash，
+//     产出 SkillPlan（确认卡与「已装且内容相同」的判断都读它）。
+//   - validateSkillPlans：撞名拦截（插件已提供的技能 / 系统预置技能 / 包内重名），抛中文错误。
+//   - installSkillArchive：校验阶段整包全有或全无、零写入 → 写入阶段逐技能落盘，单条 I/O
+//     失败不中断（旧版本原样保留、落 failures）。
+//
+// 导入纪律：对 agent/runtime-registry 只做调用期动态 import（reconfigureAfterSkillWrite）——
+// 静态边会让 skill/ 模块进入运行时注册表的静态闭包而成环（设计 §4）。
+// tests/skill/archive-install.test.ts 的「导入纪律」用源码读取锁住这条。
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import AdmZip from 'adm-zip';
+import { logger } from '../logger';
+import { resolveSkillsDir } from '../paths';
+import { listAllPluginSkills } from '../plugin/assembly';
+import { normalizeOptionalSkillCategory } from './category-rules';
+import { upsertSkillCategory } from '../storage/skill-categories/repo';
+import {
+  MAX_SKILL_UNPACKED_BYTES,
+  isIgnoredEntry,
+  listBuiltinSkillSlugs,
+  nameToSlug,
+  parseFrontmatter,
+} from './skill-archive-base';
+
+/**
+ * 归档来源，决定顶层目录怎么剥（设计 §6.1 识别第 2 步）：
+ *   - repo：仓库地址与 /archive/ 直链，归档必带「仓库-分支/」顶层 → 恒剥；
+ *   - zip：zip 文件（界面上传、zipPath、Release 资产）→ 仅当唯一的顶层目录不直接含 SKILL.md 时剥。
+ */
+export type ArchiveOrigin = 'repo' | 'zip';
+
+/** 识别出的一个技能（scanSkillArchive 的返回元素） */
+export interface SkillPlan {
+  slug: string;
+  /** 展示名：frontmatter.name，没有则用 slug 兜底 */
+  name: string;
+  description: string;
+  /** 技能根相对归档根（剥顶层后）的前缀，含尾斜杠；根级技能为 '' */
+  dirPrefix: string;
+  fileCount: number;
+  /** 技能文件集的解压后字节数 */
+  bytes: number;
+  /** 逐技能内容 hash：文件按相对路径排序后「路径\0内容\0」串接的 SHA-256 */
+  hash: string;
+}
+
+export type InstallOutcomeKind = 'installed' | 'overwritten' | 'skipped';
+
+/** 落盘（或幂等跳过）后的一个技能 */
+export interface InstalledSkill {
+  slug: string;
+  name: string;
+  description: string;
+  /** 技能目录路径 <skillsDir>/<slug>（缺省 skillsDir 时是绝对路径） */
+  dir: string;
+  files: number;
+  bytes: number;
+  /** 技能根目录一层条目名（去重、升序）——agent 据此一眼看到 requirements.txt、scripts/ 这些 */
+  topLevel: string[];
+  outcome: InstallOutcomeKind;
+}
+
+export interface InstallOutcome {
+  imported: InstalledSkill[];
+  failures: Array<{ slug: string; reason: string }>;
+}
+
+export interface InstallOptions {
+  /** 技能目录，缺省 resolveSkillsDir()（<userData>/skills） */
+  skillsDir?: string;
+  /** 可选分类：留空 = 不改动已有分类 */
+  category?: string;
+}
+
+/** 技能目录里的安装标记文件名——listInstalled 据此识别自定义技能，内容是逐技能内容 hash */
+const HASH_MARK = '.sha256';
+const SKILL_MD = 'SKILL.md';
+/** 落盘每写这么多个文件让出一次事件循环 */
+const YIELD_EVERY_FILES = 100;
+/** 落盘临时目录的前缀——点开头，listInstalled 不列 */
+const TMP_DIR_PREFIX = '.tmp-';
+
+/** 归档里一个将落盘的文件：rel 相对技能根 */
+interface SkillFile {
+  rel: string;
+  data: Buffer;
+}
+
+/** 识别阶段的技能：公开的 SkillPlan 加上落盘要用的文件集（文件内容不出模块） */
+interface ScannedSkill extends SkillPlan {
+  files: SkillFile[];
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** frontmatter 的字符串字段：不是字符串（没写、或 YAML 里是数字 / 列表）一律当空串 */
+function frontText(value: string | undefined): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * 识别归档里的技能（纯解析不写盘）。
+ *
+ * 条目过滤：跳过目录项、OS 元数据（isIgnoredEntry）、路径含 .git 段、原始名含 `..` 的条目。
+ * 技能根 = SKILL.md 所在目录：嵌套时 slug = 目录名，根级时 slug = frontmatter.name 的 kebab
+ * 形式、没有用标签（去 .zip）。一个技能根里嵌着更深的 SKILL.md 时，外层仍是一个技能（文件集
+ * 含内层）、内层另算一个。
+ *
+ * 抛错（都是中文人话）：不是有效的压缩包 / 解压后超过上限 / 未发现 SKILL.md / 非法 slug。
+ */
+export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): SkillPlan[] {
+  return scanArchive(buffer, label, origin).map((skill) => {
+    const { files: _files, ...plan } = skill;
+    return plan;
+  });
+}
+
+function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): ScannedSkill[] {
+  const entries = parseArchive(buffer).filter((entry) => !isSkippedEntry(entry));
+
+  // 解压后总量上限：按条目头声明的大小累计，判在任何 getData() 之前——一个几十字节的归档
+  // 声称解压后有十几 GB 时，不能先把它读进内存再发现
+  let declaredBytes = 0;
+  for (const entry of entries) declaredBytes += entry.header.size;
+  if (declaredBytes > MAX_SKILL_UNPACKED_BYTES) {
+    throw new Error('压缩包解压后超过上限（1GB）');
+  }
+
+  const files = resolveTopLevel(entries, origin).map(({ entry, rel }) => ({ rel, data: readEntry(entry) }));
+  const skillMdFiles = files.filter((file) => file.rel === SKILL_MD || file.rel.endsWith(`/${SKILL_MD}`));
+  if (skillMdFiles.length === 0) {
+    throw new Error('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）');
+  }
+
+  const skills = skillMdFiles.map((skillMd): ScannedSkill => {
+    const dirPrefix = skillMd.rel === SKILL_MD ? '' : skillMd.rel.slice(0, skillMd.rel.length - SKILL_MD.length);
+    const front = parseFrontmatter(skillMd.data.toString('utf-8'));
+    // parseFrontmatter 只做类型断言、不校验：YAML 里把 name / description 写成数字或列表的当没有
+    const frontName = frontText(front.name);
+    const slug =
+      dirPrefix === ''
+        ? nameToSlug(frontName) || label.replace(/\.zip$/i, '')
+        : (dirPrefix.slice(0, -1).split('/').pop() ?? '');
+    // 路径防御前置：这几种 slug 拼到 <skillsDir>/<slug> 都会跑出技能目录（`.` 是技能目录本身）
+    if (isIllegalSlug(slug)) throw new Error(`非法 slug：${slug || '(空)'}`);
+    // 文件集 = 技能根前缀下的全部条目（根级 = 整包）；路径改成相对技能根——落盘与 hash 都用它。
+    // 原始名含 `..` 的条目在入口已滤掉，这里切出来的相对路径不会再含 `..`。
+    const skillFiles: SkillFile[] = [];
+    for (const file of files) {
+      if (dirPrefix !== '' && !file.rel.startsWith(dirPrefix)) continue;
+      skillFiles.push({ rel: dirPrefix === '' ? file.rel : file.rel.slice(dirPrefix.length), data: file.data });
+    }
+    return {
+      slug,
+      name: frontName || slug,
+      description: frontText(front.description),
+      dirPrefix,
+      fileCount: skillFiles.length,
+      bytes: skillFiles.reduce((sum, file) => sum + file.data.length, 0),
+      hash: hashSkillFiles(skillFiles),
+      files: skillFiles,
+    };
+  });
+  // 处理次序确定：外层技能排在它内层的技能之前
+  skills.sort((a, b) => (a.dirPrefix < b.dirPrefix ? -1 : 1));
+  return skills;
+}
+
+/** 解析归档，返回全部条目：END 头在构造时读、中央目录到 getEntries() 才读——两步失败都是「不是有效的压缩包」 */
+function parseArchive(buffer: Buffer): AdmZip.IZipEntry[] {
+  try {
+    return new AdmZip(buffer).getEntries();
+  } catch (err) {
+    throw new Error(`不是有效的压缩包：${errMessage(err)}`);
+  }
+}
+
+/** 读一个条目的内容：读不出来（载荷损坏、条目加密）时点名条目，不让 adm-zip 的英文异常裸奔 */
+function readEntry(entry: AdmZip.IZipEntry): Buffer {
+  try {
+    return entry.getData();
+  } catch (err) {
+    throw new Error(`无法解压压缩包内的条目 ${entry.entryName}：${errMessage(err)}`);
+  }
+}
+
+/** 解压时跳过的条目：目录项、OS 元数据、.git 段、原始名含 `..`（路径防御 1） */
+function isSkippedEntry(entry: AdmZip.IZipEntry): boolean {
+  const name = entry.entryName;
+  return (
+    entry.isDirectory || isIgnoredEntry(name) || name.split('/').includes('.git') || name.includes('..')
+  );
+}
+
+/**
+ * 顶层剥除（设计 §6.1 识别第 2 步）。只有全部条目都在同一个顶层目录之下时才有包裹目录可剥；
+ * 顶层平铺着多个条目时没有包裹，不剥。有包裹时按来源分两条：
+ *   - repo 恒剥（归档必带「仓库-分支/」顶层，哪怕顶层直接含 SKILL.md）；
+ *   - zip 只在包裹目录自己不是技能（不直接含 SKILL.md）时剥——my-skill/SKILL.md 不剥，slug = my-skill。
+ */
+function resolveTopLevel(
+  entries: AdmZip.IZipEntry[],
+  origin: ArchiveOrigin,
+): Array<{ entry: AdmZip.IZipEntry; rel: string }> {
+  const tops = new Set(entries.map((entry) => entry.entryName.split('/')[0] ?? ''));
+  let strip = '';
+  if (tops.size === 1) {
+    const wrapper = `${[...tops][0] ?? ''}/`;
+    const wrapped = entries.every((entry) => entry.entryName.startsWith(wrapper));
+    const wrapperIsSkill = entries.some((entry) => entry.entryName === `${wrapper}${SKILL_MD}`);
+    if (wrapped && (origin === 'repo' || !wrapperIsSkill)) strip = wrapper;
+  }
+  return entries.map((entry) => ({
+    entry,
+    rel: strip !== '' && entry.entryName.startsWith(strip) ? entry.entryName.slice(strip.length) : entry.entryName,
+  }));
+}
+
+/** slug 非法：空、`.`、含 `..`、含路径分隔符 */
+function isIllegalSlug(slug: string): boolean {
+  return slug === '' || slug === '.' || slug.includes('..') || slug.includes('/') || slug.includes('\\');
+}
+
+/** 逐技能内容 hash：相对路径排序后「路径\0内容\0」串接的 SHA-256（跨包同内容才相等） */
+function hashSkillFiles(files: SkillFile[]): string {
+  const h = crypto.createHash('sha256');
+  for (const file of [...files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
+    h.update(file.rel);
+    h.update('\0');
+    h.update(file.data);
+    h.update('\0');
+  }
+  return h.digest('hex');
+}
+
+/**
+ * 撞名拦截，不过就抛中文错误（一条消息逐条点名出问题的技能），任一不过整包拒绝：
+ *   - 包内重名；
+ *   - 撞插件已提供的技能（zip 上传既有的导入拦截，统一到三个入口）；
+ *   - 撞系统预置技能（create-skill 等）——运行时对自定义目录优先于内置目录（resolveSkillSlugs），
+ *     同名的自定义技能会悄悄顶掉平台指南；agent 按地址安装第三方包时，用户确认的是地址不是 slug。
+ */
+export function validateSkillPlans(plans: SkillPlan[]): void {
+  const problems: string[] = [];
+
+  // 包内重名按大小写折叠比：macOS / Windows 默认文件系统大小写不敏感，a 与 A 会写进同一个目录
+  const seen = new Set<string>();
+  for (const plan of plans) {
+    const key = plan.slug.toLowerCase();
+    if (seen.has(key)) problems.push(`压缩包内有重名技能：${plan.slug}`);
+    seen.add(key);
+  }
+
+  // 撞插件技能按原样比：插件技能与自定义技能在运行时各按 slug 登记，与既有导入拦截同口径
+  const pluginSkills = listAllPluginSkills();
+  for (const plan of plans) {
+    const owner = pluginSkills.find((skill) => skill.slug === plan.slug);
+    if (owner) problems.push(`插件 ${owner.pluginId} 已提供技能 ${plan.slug}，无需导入副本`);
+  }
+
+  // 撞系统预置同样按大小写折叠比：顶掉内置指南的成因是路径存在性判定，Create-Skill 一样顶掉 create-skill
+  const builtin = new Set(listBuiltinSkillSlugs().map((slug) => slug.toLowerCase()));
+  for (const plan of plans) {
+    if (builtin.has(plan.slug.toLowerCase())) problems.push(`系统预置技能已使用该名字：${plan.slug}`);
+  }
+
+  if (problems.length > 0) throw new Error(problems.join('；'));
+}
+
+/**
+ * 安装归档（异步）。校验阶段不过 → 直接抛，一个文件都不写、不记分类。
+ * 写入阶段逐技能进行，单个技能的 I/O 失败只让它自己落 failures：临时目录删掉、它的旧版本
+ * 原样保留，前面的保持已装，后面的照常。
+ */
+export async function installSkillArchive(
+  buffer: Buffer,
+  label: string,
+  origin: ArchiveOrigin,
+  opts: InstallOptions = {},
+): Promise<InstallOutcome> {
+  // ── 校验阶段：整包全有或全无，零写入 ──
+  const normalizedCategory = normalizeOptionalSkillCategory(opts.category);
+  const skills = scanArchive(buffer, label, origin);
+  validateSkillPlans(skills);
+
+  // ── 写入阶段：逐技能，单条失败不中断 ──
+  const skillsDir = opts.skillsDir ?? resolveSkillsDir();
+  const imported: InstalledSkill[] = [];
+  const failures: InstallOutcome['failures'] = [];
+  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置
+  const writtenSlugs: string[] = [];
+
+  for (const skill of skills) {
+    try {
+      const targetDir = path.join(skillsDir, skill.slug);
+      const hashFile = path.join(targetDir, HASH_MARK);
+      const hadPrevious = fs.existsSync(targetDir);
+      let outcome: InstallOutcomeKind;
+      if (fs.existsSync(hashFile) && fs.readFileSync(hashFile, 'utf-8').trim() === skill.hash) {
+        // 幂等：已装且内容相同 → 跳过，不动盘
+        outcome = 'skipped';
+        logger.info('技能内容未变，跳过写入', { slug: skill.slug });
+      } else {
+        await writeSkillDir(skill, targetDir);
+        writtenSlugs.push(skill.slug);
+        outcome = hadPrevious ? 'overwritten' : 'installed';
+        logger.info('技能安装成功', { slug: skill.slug, hash: skill.hash });
+      }
+      imported.push({
+        slug: skill.slug,
+        name: skill.name,
+        description: skill.description,
+        dir: targetDir,
+        files: skill.fileCount,
+        bytes: skill.bytes,
+        topLevel: topLevelOf(skill.files),
+        outcome,
+      });
+    } catch (err) {
+      const reason = errMessage(err);
+      failures.push({ slug: skill.slug, reason });
+      logger.warn('技能安装失败（已装的旧版本如有则原样保留）', { slug: skill.slug, error: reason });
+    }
+  }
+
+  // 分类记给 imported 里的技能（含幂等跳过的），failures 不记；记分类失败只告警——安装本身已成功
+  if (normalizedCategory !== undefined) {
+    for (const skill of imported) {
+      try {
+        upsertSkillCategory('custom', skill.slug, normalizedCategory);
+      } catch (err) {
+        logger.warn('技能安装后的分类写入失败（安装已成功）', { slug: skill.slug, error: errMessage(err) });
+      }
+    }
+  }
+  // 至少一个技能实际落盘 → 发起池内重配置（写入阶段部分失败时，已落盘的照常发起）
+  if (writtenSlugs.length > 0) reconfigureAfterSkillWrite(writtenSlugs);
+
+  return { imported, failures };
+}
+
+/** 把一个技能的文件集写进临时目录，再换入目标目录。任何一步失败都带着异常返回，临时目录已删。 */
+async function writeSkillDir(skill: ScannedSkill, targetDir: string): Promise<void> {
+  // 临时目录与目标目录同一父目录：最后的 rename 不跨卷；点开头，listInstalled 不列
+  const tmpDir = path.join(path.dirname(targetDir), `${TMP_DIR_PREFIX}${crypto.randomUUID()}`);
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const resolvedTmp = path.resolve(tmpDir);
+    let written = 0;
+    for (const file of skill.files) {
+      const dest = path.join(tmpDir, file.rel);
+      // 路径防御 3：解析后必须落在技能根内（原始名含 `..`、相对路径为空或含 `..` 两道在识别阶段已过）
+      if (!path.resolve(dest).startsWith(resolvedTmp + path.sep)) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, file.data);
+      written += 1;
+      if (written % YIELD_EVERY_FILES === 0) {
+        // 让出事件循环：解压与写盘仍在主进程、总耗时不变，但大包安装期间界面不冻结
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    // 全部写完才写安装标记；然后删旧目录、把临时目录改名为目标目录（设计 §6.1 落盘第 4 步）。
+    // 到 rmSync 之前失败：只丢临时目录，旧版本原样。从 rmSync 起旧版本不再有保证——删到一半
+    // 失败、或删完之后改名失败（Windows 上杀软正扫着新文件时会这样）都只能落 failures 让用户重装。
+    fs.writeFileSync(path.join(tmpDir, HASH_MARK), skill.hash);
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    fs.renameSync(tmpDir, targetDir);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      /* 尽力 */
+    }
+    throw err;
+  }
+}
+
+/** 技能根目录一层条目名（去重、升序） */
+function topLevelOf(files: SkillFile[]): string[] {
+  return [...new Set(files.map((file) => file.rel.split('/')[0] ?? ''))].sort();
+}
+
+/**
+ * 写入阶段有技能失败时，给「返回形状装不下 failures 的入口」抛的错误（设计 §6.2：界面上传
+ * 返回 UploadedSkill[]，改抛一条同时列出已装与失败的消息）。安装核自己只返回
+ * `{ imported, failures }`，抛不抛由入口决定；两份清单原样带出，入口可以先用 `imported`
+ * 广播资源变更再抛。
+ *
+ * message：「部分技能安装失败——已安装：a、b；失败：c（原因）、d（原因）」；
+ * 一个都没装成时是「技能安装失败——失败：c（原因）」。
+ */
+export class SkillInstallPartialError extends Error {
+  readonly imported: InstalledSkill[];
+  readonly failures: InstallOutcome['failures'];
+
+  /** 传安装核的返回值：`imported` / `failures` 原样保存，不拷贝、不改写 */
+  constructor(outcome: Pick<InstallOutcome, 'imported' | 'failures'>) {
+    super(partialFailureMessage(outcome));
+    this.name = 'SkillInstallPartialError';
+    this.imported = outcome.imported;
+    this.failures = outcome.failures;
+  }
+}
+
+function partialFailureMessage({ imported, failures }: Pick<InstallOutcome, 'imported' | 'failures'>): string {
+  const failed = failures.map((failure) => `${failure.slug}（${failure.reason}）`).join('、');
+  if (imported.length === 0) return `技能安装失败——失败：${failed}`;
+  return `部分技能安装失败——已安装：${imported.map((skill) => skill.slug).join('、')}；失败：${failed}`;
+}
+
+/**
+ * 技能落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入 AGENT_CONFIG，
+ * 在线成员经 reconfigureAllRunningMembers 池内换芯、下一轮生效——此前只靠冷启动。
+ * 幂等跳过（零写盘）不触发：无效变更不抬代际、不杀在线成员的预热进程（D17 口径）。
+ *
+ * **必须调用期动态 import**：本模块在 spawn-helpers 的静态闭包上（spawn-helpers → zip-uploader →
+ * 本模块），而 runtime-registry 的静态闭包经 resource-ops 等反向牵回 skill/ 与 agent/ 的模块——
+ * 静态边即成环。
+ * 失败不回滚、不上抛（写已成功返回）：逐作用域失败已在 runtime-registry 留痕，这里补一条汇总
+ * warn；意外拒绝走 catch 兜底 warn。
+ */
+export function reconfigureAfterSkillWrite(slugs: string[]): void {
+  void import('../agent/runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn('技能安装后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
+        slugs,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn('技能安装后的重配置失败（已写入）', {
+        slugs,
+        error: errMessage(err),
+      }),
+    );
+}

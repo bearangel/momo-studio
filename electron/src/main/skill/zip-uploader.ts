@@ -24,43 +24,26 @@ import AdmZip from 'adm-zip';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { load as yamlLoad } from 'js-yaml';
 import { resolveSkillsDir } from '../paths';
 import { logger } from '../logger';
-import { isBundledRuntime } from '../util/bundled-runtime';
 import { getDb } from '../storage/db';
 import { listAllPluginSkills } from '../plugin/assembly';
 // 可选分类归一 normalizeOptionalSkillCategory 住在 ./category-rules（规则唯一校验点、
 // 零依赖叶子）——本模块按需 import，不本地定义、也不转发导出。
 import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
+import { reconfigureAfterSkillWrite } from './archive-install';
+import {
+  isIgnoredEntry,
+  nameToSlug,
+  parseFrontmatter,
+  resolveBuiltinSkillsDir,
+} from './skill-archive-base';
 
-/** 技能 zip 落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
- *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效——
- *  此前只靠冷启动。幂等跳过（零写盘）不触发：无效变更不抬代际、不杀在线成员的
- *  预热进程（workspace allocation D17 同款口径）。**必须调用期动态 import**：本
- *  模块在 spawn-helpers 的静态闭包上（resolveBuiltinSkillsDir 被其静态引用），而
- *  runtime-registry 的静态闭包经 resource-ops 反向牵回本模块——静态边即成环。
- *  失败不回滚、不上抛（写已成功返回）：逐作用域失败已在 runtime-registry 留痕，
- *  这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
-function reconfigureAfterZipWrite(slugs: string[]): void {
-  void import('../agent/runtime-registry')
-    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
-    .then((failed) => {
-      if (failed.length === 0) return;
-      logger.warn('技能上传后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
-        slugs,
-        failedScopeCount: failed.length,
-        failedScopes: failed.slice(0, 3),
-      });
-    })
-    .catch((err) =>
-      logger.warn('技能上传后的重配置失败（已写入）', {
-        slugs,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
-}
+// 四个助手住在 ./skill-archive-base（零业务依赖的叶子，2026-12-22 归档安装核立项时搬过去）；
+// 这里原样再导出——既有引用方（plugin/installer、spawn-helpers、context-expander、hub/publish、
+// locate、form-create 与各测试）不必改 import 路径。
+export { isIgnoredEntry, nameToSlug, parseFrontmatter, resolveBuiltinSkillsDir } from './skill-archive-base';
 
 /** 已安装 skill 的对外展示结构（listInstalled 返回） */
 export interface InstalledSkill {
@@ -89,71 +72,6 @@ export interface UploadedSkill {
 /** 自定义 skill zip 存放目录（<userData>/skills/）。内部统一走此函数。 */
 export function getSkillsDir(): string {
   return resolveSkillsDir();
-}
-
-/** frontmatter 最小结构（zip-uploader 只关心 name/description/version） */
-interface SkillFrontmatter {
-  name?: string;
-  description?: string;
-  version?: string;
-}
-
-/** 匹配 --- 包围的 YAML frontmatter（兼容 \n 与 \r\n 行尾） */
-const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
-
-/** 轻量 YAML frontmatter 解析（比 loader.ts 的 parseSkillMd 更宽容：不抛错）。P2.6 git-import 复用 */
-export function parseFrontmatter(md: string): SkillFrontmatter {
-  const m = md.match(FRONTMATTER_RE);
-  if (!m) return {};
-  const yamlText = m[1];
-  if (yamlText === undefined) return {};
-  try {
-    return yamlLoad(yamlText) as SkillFrontmatter;
-  } catch {
-    return {};
-  }
-}
-
-/**
- * v1.6.2：判断某 entry 是否为 OS 元数据（解压时跳过）。
- * macOS Finder 压缩会注入 __MACOSX/ + ._* AppleDouble；Windows 资源管理器注入 Thumbs.db。
- * 用户上传场景必须忽略这些，否则会把垃圾文件写进 skill 目录。P2.6 git-import 复用。
- */
-export function isIgnoredEntry(entryName: string): boolean {
-  const norm = entryName.replace(/\\/g, '/');
-  if (norm.startsWith('__MACOSX/')) return true;
-  // 逐段检查：.DS_Store / Thumbs.db / ._ 开头（AppleDouble 资源叉）/ .bak 后缀
-  for (const seg of norm.split('/')) {
-    if (seg === '.DS_Store' || seg === 'Thumbs.db') return true;
-    if (seg.startsWith('._')) return true;
-    if (seg.endsWith('.bak')) return true;
-  }
-  return false;
-}
-
-/**
- * v1.6.2：frontmatter.name → slug（kebab-case）。扁平结构（SKILL.md 在根目录）时使用。
- * 例："My Cool Skill" → "my-cool-skill"。空串则由调用方 fallback 到 zip filename。
- * v2.11 起导出：form-create.ts 表单创建路径（spec §5.1 唯一新 IPC）复用同一 slug 算法。
- */
-export function nameToSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
-}
-
-/**
- * 解析内置 skill 目录（dev: <repo>/electron/resources/skills/，packaged: resourcesPath/skills）。
- * 与 agent/builtin.ts 的 resolveBuiltinAgentsDir 同款模式。目录不存在时 listInstalled 返回空。
- * v2.11 起导出：context-expander 复用同一 builtin 根解析（单一真相源，防两处路径漂移）。
- */
-export function resolveBuiltinSkillsDir(): string {
-  if (isBundledRuntime()) {
-    return path.join(process.resourcesPath!, 'skills');
-  }
-  return path.join(__dirname, '..', '..', '..', 'resources', 'skills');
 }
 
 /**
@@ -308,7 +226,7 @@ export function uploadSkillZip(
   } finally {
     // 写成功（含部分落盘）→ 全部在线成员池内重配置；至少一个 skill 实际落盘才发
     if (writtenSlugs.length > 0) {
-      reconfigureAfterZipWrite(writtenSlugs);
+      reconfigureAfterSkillWrite(writtenSlugs);
     }
     // 分类落库（任务 5）：对象是「抛错前已推入结果数组」的技能，正常结束走同一段；
     // 留空整段跳过（不改动已有分类行）。逐 slug 包一层只告警的 try / catch

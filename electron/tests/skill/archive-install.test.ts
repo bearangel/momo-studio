@@ -1,0 +1,939 @@
+// electron/tests/skill/archive-install.test.ts
+//
+// 归档安装核（skill/archive-install.ts）与基础助手（skill/skill-archive-base.ts）测试
+// （技能包安装通道设计 2026-12-22 §6.1）。
+//
+// 测试覆盖：
+//   - scanSkillArchive：zip / repo 两条剥顶层规则、根级 / 嵌套 / 批量技能根、逐技能内容 hash、
+//     frontmatter 字段不是字符串、目录条目冒充 SKILL.md、解压后总量上限（在读任何条目数据之前判、
+//     恰好到上限不抛）、非法归档、载荷损坏、元数据 / .git / `..` 条目、
+//     非法 slug（空 / 含 .. / 含分隔符 / 目录名为 .）
+//   - validateSkillPlans：撞插件技能 / 撞系统预置 / 包内重名 → 抛中文错误；合法不抛
+//   - installSkillArchive：落盘形状与 topLevel、幂等跳过（mtime 不变）、覆盖全量替换、
+//     校验失败零写入、分类（imported 含 skipped 记、failures 不记、记分类失败只告警）、
+//     写入中途失败（旧版本原样保留、无 .tmp- 残留、单条失败不中断、已落盘的发起重配置）、
+//     分批让出事件循环
+//   - SkillInstallPartialError：message 同时列出已装与失败
+//   - 契约锁：zip-uploader 再导出的四个助手与 base 是同一函数引用；base 的叶子约束；
+//     archive-install 对 agent/runtime-registry 只有调用期动态 import
+//
+// 隔离策略照 tests/skill/upload-zip.test.ts：AP_USER_DATA_DIR 指向临时目录 + runMigrations()，
+// afterEach 里 closeDb() 并删临时目录。解析 / 剥顶层 / hash / 落盘 / 分类落库全部走真实实现
+// （真实文件系统、真库）；三处替身都是进程边界——runtime-registry（重配置出口，T6 触发源
+// 断言面）、日志（只静音）、分类 repo（默认逐调用委托真实实现，只有「记分类抛错只告警」
+// 用例让一次调用抛错）。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// 重配置出口整模块替身（T6 触发源断言面）：本文件只关心「写成功后被发起」，生效面在
+// config-trigger-sources.test.ts 覆盖。安装核对注册表是调用期动态 import，替身照常拦得到；
+// agent/crud 等静态引用方在本文件图上也会落到本替身——常用出口一并给桩。
+const { mockReconfigureAll } = vi.hoisted(() => ({
+  mockReconfigureAll: vi.fn(async (): Promise<string[]> => []),
+}));
+// 分类 repo：默认逐调用委托真实实现（其余用例照走真库）——「记分类抛错只告警」用例里用
+// mockImplementationOnce 临时让「记分类」抛错。直接 vi.mock 整模块会断掉其余用例的
+// 真库断言面（getSkillCategoryMap），故 importOriginal 展开、只包一层 upsertSkillCategory。
+const { mockUpsertCategory } = vi.hoisted(() => ({
+  mockUpsertCategory: vi.fn(),
+}));
+vi.mock('../../src/main/storage/skill-categories/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/skill-categories/repo')>();
+  mockUpsertCategory.mockImplementation(
+    (...args: Parameters<typeof actual.upsertSkillCategory>) => actual.upsertSkillCategory(...args),
+  );
+  return { ...actual, upsertSkillCategory: mockUpsertCategory };
+});
+vi.mock('../../src/main/agent/runtime-registry', () => ({
+  reconfigureAllRunningMembers: mockReconfigureAll,
+  reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
+  stopAgentRuntime: vi.fn(async (): Promise<void> => undefined),
+  broadcastWriteGrantDenied: vi.fn(),
+}));
+// 只静音日志（每条用例跑完整条迁移链会打近百行「Applying migration」）——库、目录全部真实
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import AdmZip from 'adm-zip';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import * as base from '../../src/main/skill/skill-archive-base';
+import * as zipUploader from '../../src/main/skill/zip-uploader';
+import {
+  MAX_SKILL_UNPACKED_BYTES,
+  listBuiltinSkillSlugs,
+} from '../../src/main/skill/skill-archive-base';
+import {
+  SkillInstallPartialError,
+  installSkillArchive,
+  scanSkillArchive,
+  validateSkillPlans,
+  type InstalledSkill,
+  type SkillPlan,
+} from '../../src/main/skill/archive-install';
+import { runMigrations, closeDb } from '../../src/main/storage/db';
+import { upsertPlugin } from '../../src/main/plugin/registry';
+import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
+import { logger } from '../../src/main/logger';
+
+let tmpRoot: string;
+let skillsDir: string;
+
+beforeEach(() => {
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-archive-install-'));
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  // 不传 skillsDir 时的默认落点：resolveSkillsDir() = <userData>/skills = <tmpRoot>/skills
+  skillsDir = path.join(tmpRoot, 'skills');
+  mockReconfigureAll.mockClear();
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+/** 现场打包一个 zip：条目名 → 文本内容（照 tests/skill/git-import.test.ts） */
+function makeArchive(entries: Record<string, string>): Buffer {
+  const zip = new AdmZip();
+  for (const [name, content] of Object.entries(entries)) zip.addFile(name, Buffer.from(content, 'utf-8'));
+  return zip.toBuffer();
+}
+
+const SKILL_MD = (name: string, desc: string) =>
+  `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(desc)}\n---\n\n正文 ${name}\n`;
+
+/**
+ * 构造 entry 名是「adm-zip addFile 会归一化掉」的原始形态的 zip（`..` 段、`./`、`//`、
+ * 反斜杠目录名——真实世界里来自别的打包工具，解析后原样保留）：先用等长占位段打包，再对
+ * buffer 做等长二进制替换（偏移与 filename length 字段零漂移）。entry 名在 zip 内出现两次
+ * （local header + central directory），替换计数不符即抛错——防压缩数据意外碰撞导致静默污染。
+ * 照 tests/skill/git-import.test.ts 的 makeArchiveWithDotDot。
+ */
+function makeArchiveWithRawNames(
+  patch: readonly [from: string, to: string],
+  entries: Record<string, string>,
+): Buffer {
+  const zip = new AdmZip();
+  for (const [name, content] of Object.entries(entries)) zip.addFile(name, Buffer.from(content, 'utf-8'));
+  const buf = zip.toBuffer();
+  const from = Buffer.from(patch[0], 'utf-8');
+  const to = Buffer.from(patch[1], 'utf-8');
+  if (from.length !== to.length) throw new Error('占位符与替换串必须等长');
+  const names = Object.keys(entries);
+  const expected = names.reduce((n, name) => n + name.split(patch[0]).length - 1, 0) * 2;
+  let idx = 0;
+  let patched = 0;
+  while ((idx = buf.indexOf(from, idx)) !== -1) {
+    to.copy(buf, idx);
+    idx += from.length;
+    patched += 1;
+  }
+  if (patched !== expected) {
+    throw new Error(`占位符替换数异常：期望 ${expected} 实际 ${patched}（占位符与压缩数据冲突，请换 token）`);
+  }
+  return buf;
+}
+
+/** dev 源插件提供技能 <slug>（listAllPluginSkills 真实扫描链，照 tests/skill/upload-zip.test.ts） */
+function seedPluginSkill(pluginId: string, slug: string): void {
+  const root = path.join(tmpRoot, 'plugins', pluginId);
+  fs.mkdirSync(path.join(root, 'skills', slug), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, 'skills', slug, 'SKILL.md'),
+    `---\nname: ${slug}\ndescription: 插件技能\n---\n`,
+  );
+  const manifest = JSON.stringify({
+    id: pluginId,
+    name: pluginId,
+    version: '1.0.0',
+    description: '',
+    components: { skills: './skills' },
+  });
+  fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
+  upsertPlugin({
+    id: pluginId,
+    version: '1.0.0',
+    manifestJson: manifest,
+    state: 'active',
+    source: 'dev',
+    sourcePath: root,
+    installedAt: new Date().toISOString(),
+  });
+}
+
+/** skillsDir 下的临时目录残留（落盘途中崩溃 / 失败后不该留） */
+function tmpLeftovers(dir: string = skillsDir): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((name) => name.startsWith('.tmp-'));
+}
+
+describe('scanSkillArchive', () => {
+  it("zip 来源：'my-skill/SKILL.md' 不剥顶层，slug = my-skill", () => {
+    const plans = scanSkillArchive(
+      makeArchive({ 'my-skill/SKILL.md': SKILL_MD('My Skill', 'd'), 'my-skill/scripts/a.py': 'x' }),
+      'pkg',
+      'zip',
+    );
+    expect(plans.map((p) => p.slug)).toEqual(['my-skill']);
+    expect(plans[0]!.name).toBe('My Skill');
+    expect(plans[0]!.fileCount).toBe(2);
+    // 这个例子里 frontmatter name 的 kebab 形式恰好也是 my-skill——光看 slug 分不出剥没剥，
+    // 技能根（dirPrefix）才是「不剥」的直接证据：剥了会变成根级（''）
+    expect(plans[0]!.dirPrefix).toBe('my-skill/');
+  });
+
+  it("zip 来源：'ppt-master/skills/ppt-master/SKILL.md' 剥顶层，slug = ppt-master；顶层 README 不入技能", () => {
+    const skillMd = SKILL_MD('PPT Master', '做 PPT');
+    const plans = scanSkillArchive(
+      makeArchive({
+        'ppt-master/skills/ppt-master/SKILL.md': skillMd,
+        'ppt-master/skills/ppt-master/scripts/a.py': 'print(1)',
+        'ppt-master/README.md': '# 仓库说明',
+      }),
+      'ppt-master-skill-v8.0.0.zip',
+      'zip',
+    );
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.slug).toBe('ppt-master');
+    // 剥掉的是仓库顶层 ppt-master/（目录名恰好与技能同名，仍要看技能根）
+    expect(plans[0]!.dirPrefix).toBe('skills/ppt-master/');
+    // fileCount / bytes 只数 skills/ppt-master/ 之下——仓库根的 README 不属于任何技能
+    expect(plans[0]!.fileCount).toBe(2);
+    expect(plans[0]!.bytes).toBe(Buffer.byteLength(skillMd) + Buffer.byteLength('print(1)'));
+    expect(plans[0]!.description).toBe('做 PPT');
+  });
+
+  it("repo 来源：'repo-main/skills/ppt-master/SKILL.md' → ppt-master；'repo-main/SKILL.md'（顶层直接含）→ 根级", () => {
+    const nested = scanSkillArchive(
+      makeArchive({
+        'repo-main/skills/ppt-master/SKILL.md': SKILL_MD('PPT Master', 'd'),
+        'repo-main/README.md': '# x',
+      }),
+      'ppt-master',
+      'repo',
+    );
+    expect(nested.map((p) => p.slug)).toEqual(['ppt-master']);
+    expect(nested[0]!.dirPrefix).toBe('skills/ppt-master/');
+    expect(nested[0]!.fileCount).toBe(1);
+
+    // 归档必带「仓库-分支/」顶层：顶层直接含 SKILL.md 也剥——剥完是根级技能，slug 取 frontmatter name
+    const wrapped = scanSkillArchive(
+      makeArchive({
+        'repo-main/SKILL.md': SKILL_MD('My Skill', 'd'),
+        'repo-main/scripts/a.py': 'x',
+      }),
+      'repo-main',
+      'repo',
+    );
+    expect(wrapped.map((p) => p.slug)).toEqual(['my-skill']);
+    expect(wrapped[0]!.dirPrefix).toBe('');
+    expect(wrapped[0]!.fileCount).toBe(2);
+  });
+
+  it('根级 SKILL.md：slug 取 name 的 kebab；无 name 用 label', () => {
+    const flat = { 'SKILL.md': '---\ndescription: d\n---\n正文', 'assets/a.md': '# a' };
+    expect(scanSkillArchive(makeArchive(flat), 'pkg', 'zip')[0]!.slug).toBe('pkg');
+    // 标签带 .zip 后缀时去掉（设计 §6.1 识别第 3 步）
+    expect(scanSkillArchive(makeArchive(flat), 'pkg.zip', 'zip')[0]!.slug).toBe('pkg');
+    // 有 name：取 name 的 kebab 形式，标签不参与
+    expect(scanSkillArchive(makeArchive({ 'SKILL.md': SKILL_MD('Cool Tool', 'd') }), 'pkg', 'zip')[0]!.slug).toBe(
+      'cool-tool',
+    );
+    // 根级技能的文件集 = 整包
+    expect(scanSkillArchive(makeArchive(flat), 'pkg', 'zip')[0]!.fileCount).toBe(2);
+  });
+
+  it('frontmatter 的 name / description 不是字符串（YAML 写成数字 / 列表）→ 当没有：slug 落到 label、description 为空，不抛', () => {
+    const plans = scanSkillArchive(
+      makeArchive({ 'SKILL.md': '---\nname: 123\ndescription: [a, b]\n---\n正文', 'x.txt': 'x' }),
+      'pkg',
+      'zip',
+    );
+    expect(plans[0]!.slug).toBe('pkg');
+    expect(plans[0]!.name).toBe('pkg');
+    expect(plans[0]!.description).toBe('');
+  });
+
+  it("批量：'a/SKILL.md' + 'b/SKILL.md' → 两个技能", () => {
+    const plans = scanSkillArchive(
+      makeArchive({
+        'b/SKILL.md': SKILL_MD('B', '技能 b'),
+        'a/SKILL.md': SKILL_MD('A', '技能 a'),
+        'a/scripts/a.sh': 'echo a',
+      }),
+      'pkg',
+      'zip',
+    );
+    expect(plans.map((p) => [p.slug, p.dirPrefix, p.fileCount])).toEqual([
+      ['a', 'a/', 2],
+      ['b', 'b/', 1],
+    ]);
+    expect(plans[1]!.description).toBe('技能 b');
+  });
+
+  it("嵌套技能根：'a/SKILL.md' 与 'a/b/SKILL.md' → 两个，a 的文件集含 b/", () => {
+    const plans = scanSkillArchive(
+      makeArchive({
+        'a/SKILL.md': SKILL_MD('A', '外层'),
+        'a/notes.md': 'n',
+        'a/b/SKILL.md': SKILL_MD('B', '内层'),
+        'a/b/c.md': 'c',
+      }),
+      'pkg',
+      'zip',
+    );
+    expect(plans.map((p) => p.slug)).toEqual(['a', 'b']);
+    const outer = plans.find((p) => p.slug === 'a')!;
+    const inner = plans.find((p) => p.slug === 'b')!;
+    expect(outer.fileCount).toBe(4); // SKILL.md + notes.md + b/SKILL.md + b/c.md
+    expect(inner.fileCount).toBe(2);
+    expect(outer.hash).not.toBe(inner.hash);
+  });
+
+  it('hash 是逐技能内容 hash：相对路径排序后「路径\\0内容\\0」串接的 SHA-256，与条目顺序和包里的位置无关', () => {
+    const skillMd = SKILL_MD('X', 'd');
+    const here = scanSkillArchive(
+      makeArchive({
+        'repo-main/skills/x/b.txt': 'B',
+        'repo-main/skills/x/SKILL.md': skillMd,
+        'repo-main/skills/x/a.txt': 'A',
+        'repo-main/README.md': '包里别的文件不影响这个技能的 hash',
+      }),
+      'repo-main',
+      'repo',
+    );
+    const there = scanSkillArchive(
+      makeArchive({
+        'other-repo-main/x/a.txt': 'A',
+        'other-repo-main/x/SKILL.md': skillMd,
+        'other-repo-main/x/b.txt': 'B',
+      }),
+      'other-repo-main',
+      'repo',
+    );
+    // 独立按算法算一遍（排序：SKILL.md < a.txt < b.txt）
+    const h = crypto.createHash('sha256');
+    for (const [rel, data] of [['SKILL.md', skillMd], ['a.txt', 'A'], ['b.txt', 'B']] as const) {
+      h.update(rel);
+      h.update('\0');
+      h.update(data);
+      h.update('\0');
+    }
+    expect(here[0]!.hash).toBe(h.digest('hex'));
+    expect(here[0]!.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(there[0]!.hash).toBe(here[0]!.hash);
+  });
+
+  it("SKILL.md 是目录条目 → 不当成技能根；整包没有真技能 → 抛「未发现 SKILL.md」", () => {
+    const zip = new AdmZip();
+    zip.addFile('a/SKILL.md/', Buffer.alloc(0)); // 尾斜杠 = 目录条目，不是文件
+    zip.addFile('a/README.md', Buffer.from('x'));
+    expect(() => scanSkillArchive(zip.toBuffer(), 'a.zip', 'zip')).toThrow(
+      '未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）',
+    );
+  });
+
+  it('空归档（只有目录条目 / 元数据）→ 抛「未发现 SKILL.md」', () => {
+    const zip = new AdmZip();
+    zip.addFile('empty/', Buffer.alloc(0));
+    zip.addFile('.DS_Store', Buffer.from('junk'));
+    expect(() => scanSkillArchive(zip.toBuffer(), 'empty.zip', 'zip')).toThrow(/未发现 SKILL\.md/);
+  });
+
+  it('解压后总量超过 MAX_SKILL_UNPACKED_BYTES → 抛「解压后超过上限」，且不读任何条目数据', () => {
+    // 条目头把解压后大小谎报成 2GiB（归档本身只有几十字节）；再把载荷弄坏——
+    // 真去读数据 adm-zip 会先报 CRC 错。拿到的是上限错误 = 判定发生在读任何条目数据之前。
+    const zip = new AdmZip();
+    zip.addFile('big/SKILL.md', Buffer.from(SKILL_MD('Big', '谎报解压后大小')));
+    zip.getEntry('big/SKILL.md')!.header.size = 2 * 1024 * 1024 * 1024;
+    const buf = zip.toBuffer();
+    const payloadOffset = 30 /* local file header */ + buf.readUInt16LE(26) /* filename length */ + 4;
+    buf.writeUInt8(buf.readUInt8(payloadOffset) ^ 0xff, payloadOffset);
+    // 对照：这个载荷确实读不出来
+    expect(() => new AdmZip(buf).getEntry('big/SKILL.md')!.getData()).toThrow();
+    expect(() => scanSkillArchive(buf, 'big.zip', 'zip')).toThrow('压缩包解压后超过上限（1GB）');
+  });
+
+  it('解压后总量恰好等于上限 → 不抛（超过才抛）', () => {
+    const zip = new AdmZip();
+    zip.addFile('edge/SKILL.md', Buffer.from(SKILL_MD('Edge', '恰好到上限')));
+    zip.getEntry('edge/SKILL.md')!.header.size = MAX_SKILL_UNPACKED_BYTES;
+    expect(scanSkillArchive(zip.toBuffer(), 'edge.zip', 'zip').map((p) => p.slug)).toEqual(['edge']);
+  });
+
+  it('不是 zip 的字节 → 抛「不是有效的压缩包」', () => {
+    expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/不是有效的压缩包/);
+    expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/^不是有效的压缩包：.+$/);
+  });
+
+  it('条目载荷损坏 → 抛「无法解压」并点名条目（不是 adm-zip 的英文异常）', () => {
+    const zip = new AdmZip();
+    zip.addFile('broken/SKILL.md', Buffer.from(SKILL_MD('Broken', '载荷损坏')));
+    const buf = zip.toBuffer();
+    const payloadOffset = 30 /* local file header */ + buf.readUInt16LE(26) /* filename length */ + 4;
+    buf.writeUInt8(buf.readUInt8(payloadOffset) ^ 0xff, payloadOffset);
+    expect(() => scanSkillArchive(buf, 'broken.zip', 'zip')).toThrow(/^无法解压压缩包内的条目 broken\/SKILL\.md：/);
+  });
+
+  it('OS 元数据与 .git 段忽略；entry 名含 .. 的条目不计入', () => {
+    // qz/ 占位 → 二进制替换为 ../（adm-zip addFile 会归一化掉 ..）。
+    // 目录名与 name 的 kebab 形式取同一个值：本用例只考条目过滤，不绑「zip 来源剥不剥顶层」
+    const skillMd = SKILL_MD('Skill', 'd');
+    const plans = scanSkillArchive(
+      makeArchiveWithRawNames(['qz/', '../'], {
+        'skill/SKILL.md': skillMd,
+        'skill/real.txt': 'keep',
+        'skill/.DS_Store': 'junk',
+        'skill/Thumbs.db': 'junk',
+        'skill/._real.txt': 'junk',
+        'skill/old.txt.bak': 'junk',
+        'skill/.git/config': 'junk',
+        'skill/nested/.git/HEAD': 'junk',
+        'skill/qz/qz/secret.txt': 'escaped',
+        '__MACOSX/skill/._SKILL.md': 'junk',
+      }),
+      'skill.zip',
+      'zip',
+    );
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.slug).toBe('skill');
+    expect(plans[0]!.fileCount).toBe(2);
+    expect(plans[0]!.bytes).toBe(Buffer.byteLength(skillMd) + Buffer.byteLength('keep'));
+  });
+
+  it('非法 slug（空 / 含 .. / 含路径分隔符 / 目录名为 .）→ 抛「非法 slug：…」', () => {
+    // 根级无 frontmatter name：slug 落到 label
+    const flat = { 'SKILL.md': '---\ndescription: d\n---\n正文' };
+    expect(() => scanSkillArchive(makeArchive(flat), '', 'zip')).toThrow('非法 slug：(空)');
+    expect(() => scanSkillArchive(makeArchive(flat), 'my..pkg', 'zip')).toThrow('非法 slug：my..pkg');
+    expect(() => scanSkillArchive(makeArchive(flat), 'a/b', 'zip')).toThrow('非法 slug：a/b');
+    // 目录名是 .（条目名 x/./SKILL.md，放在第二层——剥不剥顶层都轮到它当 slug）：
+    // <skillsDir>/<slug> 就会落在上一级，绝不能当成合法 slug
+    expect(() =>
+      scanSkillArchive(
+        makeArchiveWithRawNames(['QZQ', '/./'], { 'xQZQSKILL.md': SKILL_MD('Dot', 'd') }),
+        'dot.zip',
+        'zip',
+      ),
+    ).toThrow('非法 slug：.');
+    // 目录名为空（条目名 a//SKILL.md）
+    expect(() =>
+      scanSkillArchive(makeArchiveWithRawNames(['qq', '//'], { 'aqqSKILL.md': SKILL_MD('Empty', 'd') }), 'empty.zip', 'zip'),
+    ).toThrow('非法 slug：(空)');
+    // 目录名含反斜杠（条目名 aa\bb/SKILL.md）；根级另放一个文件，顶层就不止一个条目、没有包裹可剥
+    expect(() =>
+      scanSkillArchive(
+        makeArchiveWithRawNames(
+          ['zzqzz', 'aa\\bb'],
+          { 'zzqzz/SKILL.md': SKILL_MD('Backslash', 'd'), 'README.md': '# 仓库说明' },
+        ),
+        'bs.zip',
+        'zip',
+      ),
+    ).toThrow('非法 slug：aa\\bb');
+  });
+});
+
+describe('validateSkillPlans', () => {
+  const planOf = (slug: string): SkillPlan => ({
+    slug,
+    name: slug,
+    description: '',
+    dirPrefix: `${slug}/`,
+    fileCount: 1,
+    bytes: 1,
+    hash: 'h',
+  });
+
+  it('撞插件已提供的技能 → 抛「插件 X 已提供技能 Y，无需导入副本」', () => {
+    seedPluginSkill('superpowers', 'brainstorming');
+    expect(() => validateSkillPlans([planOf('brainstorming')])).toThrow(
+      '插件 superpowers 已提供技能 brainstorming，无需导入副本',
+    );
+    // 夹具自检：插件技能确实被真实扫描链看到，别的 slug 不受影响
+    expect(() => validateSkillPlans([planOf('my-own-skill')])).not.toThrow();
+  });
+
+  it('撞系统预置技能（create-skill）→ 抛「系统预置技能已使用该名字：create-skill」', () => {
+    expect(listBuiltinSkillSlugs()).toContain('create-skill');
+    expect(() => validateSkillPlans([planOf('create-skill')])).toThrow('系统预置技能已使用该名字：create-skill');
+  });
+
+  it('包内两个技能同名 → 抛「压缩包内有重名技能」', () => {
+    // 真实包形态：两个不同目录下的同名技能（scan 各自识别成一个技能）
+    const plans = scanSkillArchive(
+      makeArchive({
+        'repo-main/skills/a/SKILL.md': SKILL_MD('A', 'skills 目录下'),
+        'repo-main/plugins/a/SKILL.md': SKILL_MD('A', 'plugins 目录下'),
+      }),
+      'repo-main',
+      'repo',
+    );
+    expect(plans.map((p) => p.slug)).toEqual(['a', 'a']);
+    expect(() => validateSkillPlans(plans)).toThrow('压缩包内有重名技能：a');
+  });
+
+  it('大小写变体也算撞：macOS / Windows 默认文件系统大小写不敏感，会落进同一个目录', () => {
+    // 包内 a 与 A 会写进同一个 <skillsDir>/a（后者悄悄顶掉前者）
+    expect(() => validateSkillPlans([planOf('a'), planOf('A')])).toThrow('压缩包内有重名技能：A');
+    // Create-Skill 会在运行时顶掉系统预置的 create-skill（resolveSkillSlugs 按路径存在性判定、自定义优先）
+    expect(() => validateSkillPlans([planOf('Create-Skill')])).toThrow('系统预置技能已使用该名字：Create-Skill');
+  });
+
+  it('多处撞名一次报齐，逐条点名出问题的技能', () => {
+    seedPluginSkill('superpowers', 'brainstorming');
+    expect(() => validateSkillPlans([planOf('alpha'), planOf('brainstorming'), planOf('create-skill')])).toThrow(
+      '插件 superpowers 已提供技能 brainstorming，无需导入副本；系统预置技能已使用该名字：create-skill',
+    );
+  });
+
+  it('合法 → 不抛', () => {
+    expect(() => validateSkillPlans([planOf('my-own-skill'), planOf('another-one')])).not.toThrow();
+  });
+});
+
+describe('installSkillArchive', () => {
+  it('落盘：SKILL.md + 资源 + .sha256；outcome=installed、topLevel 与 dir 正确', async () => {
+    // 现场打包：带一个二进制资源（含 NUL 与 0xFF），验证原样落盘
+    const blob = Buffer.from([0x00, 0xff, 0x01, 0x00, 0x7f, 0x80, 0xfe, 0x00, 0x42]);
+    const zip = new AdmZip();
+    zip.addFile('my-skill/SKILL.md', Buffer.from(SKILL_MD('My Skill', '带资源的技能')));
+    zip.addFile('my-skill/scripts/a.py', Buffer.from('print(1)'));
+    zip.addFile('my-skill/references/r.md', Buffer.from('# r'));
+    zip.addFile('my-skill/requirements.txt', Buffer.from('pptx\n'));
+    zip.addFile('my-skill/assets/blob.bin', blob);
+    const buf = zip.toBuffer();
+
+    const outcome = await installSkillArchive(buf, 'my-skill.zip', 'zip', { skillsDir });
+    expect(outcome.failures).toEqual([]);
+    expect(outcome.imported).toHaveLength(1);
+    const skill = outcome.imported[0]!;
+    const dir = path.join(skillsDir, 'my-skill');
+    expect(skill.slug).toBe('my-skill');
+    expect(skill.name).toBe('My Skill');
+    expect(skill.description).toBe('带资源的技能');
+    expect(skill.dir).toBe(dir);
+    expect(skill.outcome).toBe('installed');
+    expect(skill.files).toBe(5);
+    // topLevel = 技能根目录一层条目名（升序）——agent 据此一眼看到 requirements.txt、scripts/ 这些
+    expect(skill.topLevel).toEqual(['SKILL.md', 'assets', 'references', 'requirements.txt', 'scripts']);
+    // 落盘事实：包裹前缀 my-skill/ 已剥，二进制原样
+    expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8')).toBe(SKILL_MD('My Skill', '带资源的技能'));
+    expect(fs.readFileSync(path.join(dir, 'scripts', 'a.py'), 'utf-8')).toBe('print(1)');
+    expect(fs.readFileSync(path.join(dir, 'references', 'r.md'), 'utf-8')).toBe('# r');
+    expect(fs.readFileSync(path.join(dir, 'requirements.txt'), 'utf-8')).toBe('pptx\n');
+    expect(fs.readFileSync(path.join(dir, 'assets', 'blob.bin'))).toEqual(blob);
+    // .sha256 = 逐技能内容 hash（与 scanSkillArchive 给出的一致）；无临时目录残留
+    const plan = scanSkillArchive(buf, 'my-skill.zip', 'zip')[0]!;
+    expect(plan.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(skill.bytes).toBe(plan.bytes);
+    expect(fs.readFileSync(path.join(dir, '.sha256'), 'utf-8')).toBe(plan.hash);
+    expect(tmpLeftovers()).toEqual([]);
+    // 实际落盘 → 发起一次全局池内重配置（T6）
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+  });
+
+  it('repo 来源：仓库归档形态「<仓库-分支>/skills/<名字>/」→ 落到 <skillsDir>/<名字>，仓库根的文件不落盘', async () => {
+    const outcome = await installSkillArchive(
+      makeArchive({
+        'ppt-master-main/skills/ppt-master/SKILL.md': SKILL_MD('PPT Master', 'd'),
+        'ppt-master-main/skills/ppt-master/scripts/a.py': 'x',
+        'ppt-master-main/README.md': '# 仓库说明',
+        'ppt-master-main/docs/logo.svg': '<svg/>',
+      }),
+      'ppt-master',
+      'repo',
+      { skillsDir },
+    );
+    expect(outcome.imported.map((s) => [s.slug, s.files, s.dir])).toEqual([
+      ['ppt-master', 2, path.join(skillsDir, 'ppt-master')],
+    ]);
+    expect(fs.existsSync(path.join(skillsDir, 'ppt-master', 'scripts', 'a.py'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'README.md'))).toBe(false);
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['ppt-master']);
+  });
+
+  it('不传 skillsDir → 落到 resolveSkillsDir()（<userData>/skills）', async () => {
+    const outcome = await installSkillArchive(
+      makeArchive({ 'default-dir/SKILL.md': SKILL_MD('Default Dir', 'd') }),
+      'd.zip',
+      'zip',
+    );
+    expect(outcome.imported[0]!.dir).toBe(path.join(skillsDir, 'default-dir'));
+    expect(fs.existsSync(path.join(skillsDir, 'default-dir', 'SKILL.md'))).toBe(true);
+  });
+
+  it('同内容重装 → skipped，SKILL.md 的 mtime 不变', async () => {
+    const buf = makeArchive({ 'same/SKILL.md': SKILL_MD('Same', '同内容'), 'same/scripts/a.py': 'a' });
+    const first = await installSkillArchive(buf, 'same.zip', 'zip', { skillsDir });
+    expect(first.imported[0]!.outcome).toBe('installed');
+    const skillMd = path.join(skillsDir, 'same', 'SKILL.md');
+    const past = new Date('2020-01-02T03:04:05.000Z');
+    fs.utimesSync(skillMd, past, past); // 拉开差距：重写了 mtime 一定变
+    // 重配置是 fire-and-forget：先等首装那一次落到替身上，再清计数
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    mockReconfigureAll.mockClear();
+    const second = await installSkillArchive(buf, 'another-name.zip', 'zip', { skillsDir });
+    expect(second.imported).toHaveLength(1);
+    expect(second.imported[0]!.outcome).toBe('skipped');
+    expect(fs.statSync(skillMd).mtime).toEqual(past);
+    // 零写盘不发起重配置（D17 口径）
+    await new Promise((r) => setTimeout(r, 20)); // flush 后台微任务
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+    expect(tmpLeftovers()).toEqual([]);
+  });
+
+  it('内容变化 → overwritten；旧版本多出的文件消失（全量替换）', async () => {
+    const v1 = makeArchive({ 'over/SKILL.md': SKILL_MD('Over', '旧'), 'over/scripts/old.py': 'old' });
+    await installSkillArchive(v1, 'over.zip', 'zip', { skillsDir });
+    expect(fs.existsSync(path.join(skillsDir, 'over', 'scripts', 'old.py'))).toBe(true);
+
+    const v2 = makeArchive({ 'over/SKILL.md': SKILL_MD('Over', '新'), 'over/scripts/new.py': 'new' });
+    const outcome = await installSkillArchive(v2, 'over.zip', 'zip', { skillsDir });
+    expect(outcome.failures).toEqual([]);
+    expect(outcome.imported[0]!.outcome).toBe('overwritten');
+    expect(outcome.imported[0]!.topLevel).toEqual(['SKILL.md', 'scripts']);
+    // 全量替换：旧版本多出的 old.py 不残留
+    expect(fs.existsSync(path.join(skillsDir, 'over', 'scripts', 'old.py'))).toBe(false);
+    expect(fs.readFileSync(path.join(skillsDir, 'over', 'scripts', 'new.py'), 'utf-8')).toBe('new');
+    expect(fs.readFileSync(path.join(skillsDir, 'over', 'SKILL.md'), 'utf-8')).toContain('新');
+    expect(fs.readFileSync(path.join(skillsDir, 'over', '.sha256'), 'utf-8')).toBe(
+      scanSkillArchive(v2, 'over.zip', 'zip')[0]!.hash,
+    );
+    expect(tmpLeftovers()).toEqual([]);
+  });
+
+  it('目标目录已存在但没有 .sha256（手工拷进技能目录的）→ 照常覆盖，outcome=overwritten', async () => {
+    const dir = path.join(skillsDir, 'manual');
+    fs.mkdirSync(path.join(dir, 'leftover'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '手工拷贝的旧文件');
+    const outcome = await installSkillArchive(
+      makeArchive({ 'manual/SKILL.md': SKILL_MD('Manual', 'd') }),
+      'manual.zip',
+      'zip',
+      { skillsDir },
+    );
+    expect(outcome.failures).toEqual([]);
+    expect(outcome.imported[0]!.outcome).toBe('overwritten');
+    expect(fs.existsSync(path.join(dir, 'leftover'))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8')).toContain('Manual');
+  });
+
+  it('校验失败 → 零写入（目标目录不存在）', async () => {
+    // 包里两个技能：撞插件名的 brainstorming 排在前面、合法的 ok-skill 排在后面
+    seedPluginSkill('superpowers', 'brainstorming');
+    await expect(
+      installSkillArchive(
+        makeArchive({
+          'brainstorming/SKILL.md': SKILL_MD('B', '副本'),
+          'ok-skill/SKILL.md': SKILL_MD('OK', '同包的合法技能'),
+        }),
+        'pkg.zip',
+        'zip',
+        { skillsDir, category: '归类' },
+      ),
+    ).rejects.toThrow('插件 superpowers 已提供技能 brainstorming，无需导入副本');
+    // 整包全有或全无：撞名的与同包合法的都不落盘，不记分类，不发起重配置
+    expect(fs.existsSync(path.join(skillsDir, 'brainstorming'))).toBe(false);
+    expect(fs.existsSync(path.join(skillsDir, 'ok-skill'))).toBe(false);
+    expect(getSkillCategoryMap().size).toBe(0);
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('非法分类名 → 零写入', async () => {
+    await expect(
+      installSkillArchive(makeArchive({ 'bad-cat/SKILL.md': SKILL_MD('Bad', 'x') }), 'bad.zip', 'zip', {
+        skillsDir,
+        category: '坏\n名',
+      }),
+    ).rejects.toThrow(/分类/);
+    expect(fs.existsSync(path.join(skillsDir, 'bad-cat'))).toBe(false);
+    expect(getSkillCategoryMap().size).toBe(0);
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('技能目录名为 .（条目名 x/./SKILL.md）→ 拒绝安装，已装的其它技能原样保留', async () => {
+    await installSkillArchive(
+      makeArchive({ 'existing/SKILL.md': SKILL_MD('Existing', '已装') }),
+      'existing.zip',
+      'zip',
+      { skillsDir },
+    );
+    // 目标本可以是 <skillsDir>/.（技能目录本身）——拦下之后一个文件都没动
+    await expect(
+      installSkillArchive(
+        makeArchiveWithRawNames(['QZQ', '/./'], { 'xQZQSKILL.md': SKILL_MD('Dot', '目录名是点') }),
+        'dot.zip',
+        'zip',
+        { skillsDir },
+      ),
+    ).rejects.toThrow('非法 slug：.');
+    expect(fs.readFileSync(path.join(skillsDir, 'existing', 'SKILL.md'), 'utf-8')).toContain('已装');
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['existing']);
+  });
+
+  it('路径防御：entry 名含 .. 的条目不落盘、不越界（技能目录之外什么都没写）', async () => {
+    // skillsDir 嵌套两层：越界路径 resolve 后落在 tmpRoot 内，断言完全隔离
+    const nestedSkillsDir = path.join(tmpRoot, 'nested', 'skills');
+    // qz/qz/qz 占位 → 二进制替换为 ../../../（adm-zip addFile 会归一化掉 ..）
+    const outcome = await installSkillArchive(
+      makeArchiveWithRawNames(
+        ['qz/', '../'],
+        {
+          'skill/SKILL.md': SKILL_MD('Skill', 'd'),
+          'skill/qz/qz/qz/etc/passwd': 'hacked',
+        },
+      ),
+      'skill.zip',
+      'zip',
+      { skillsDir: nestedSkillsDir },
+    );
+    expect(outcome.imported.map((s) => s.slug)).toEqual(['skill']);
+    expect(outcome.failures).toEqual([]);
+    expect(fs.readdirSync(path.join(nestedSkillsDir, 'skill')).sort()).toEqual(['.sha256', 'SKILL.md']);
+    // 越界条目若不被拦，会写到 <nestedSkillsDir>/.tmp-<uuid>/skill/../../../etc/passwd = <tmpRoot>/etc/passwd
+    expect(fs.existsSync(path.join(tmpRoot, 'etc'))).toBe(false);
+  });
+
+  it('写入阶段第 N 个文件失败：旧版本原样保留、无 .tmp- 残留、落 failures、重配置被发起', async () => {
+    // b-old 先装好旧版本——写入阶段失败时要原样保留的就是它
+    await installSkillArchive(
+      makeArchive({ 'b-old/SKILL.md': SKILL_MD('B Old', '旧版'), 'b-old/scripts/old.py': 'old' }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    const oldHash = fs.readFileSync(path.join(skillsDir, 'b-old', '.sha256'), 'utf-8');
+    // 重配置是 fire-and-forget：先等预装那一次落到替身上，再清计数
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    mockReconfigureAll.mockClear();
+
+    // 新包三个技能（按技能根排序：a-fresh、b-old、c-after）：a 新装、b 覆盖到一半失败、c 新装
+    const buf = makeArchive({
+      'a-fresh/SKILL.md': SKILL_MD('A', 'a'),
+      'b-old/SKILL.md': SKILL_MD('B Old', '新版'),
+      'b-old/scripts/new.py': 'new',
+      'c-after/SKILL.md': SKILL_MD('C', 'c'),
+    });
+    // 第 3 次 writeFileSync = b-old 的第 1 个文件（前两次是 a-fresh 的 SKILL.md 与 .sha256）→ 抛 EACCES
+    const realWrite = fs.writeFileSync;
+    let writes = 0;
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+      writes += 1;
+      if (writes === 3) {
+        throw Object.assign(new Error("EACCES: permission denied, open 'SKILL.md'"), { code: 'EACCES' });
+      }
+      Reflect.apply(realWrite, undefined, args);
+    });
+    let outcome: Awaited<ReturnType<typeof installSkillArchive>>;
+    try {
+      outcome = await installSkillArchive(buf, 'v2.zip', 'zip', { skillsDir });
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 单条失败不中断：a 与 c 照常落盘，b 落 failures
+    expect(outcome.imported.map((s) => [s.slug, s.outcome])).toEqual([
+      ['a-fresh', 'installed'],
+      ['c-after', 'installed'],
+    ]);
+    expect(outcome.failures).toEqual([{ slug: 'b-old', reason: "EACCES: permission denied, open 'SKILL.md'" }]);
+    // 旧版本原样保留：内容、多出的文件、.sha256 都是旧的
+    expect(fs.readFileSync(path.join(skillsDir, 'b-old', 'SKILL.md'), 'utf-8')).toContain('旧版');
+    expect(fs.readFileSync(path.join(skillsDir, 'b-old', 'scripts', 'old.py'), 'utf-8')).toBe('old');
+    expect(fs.existsSync(path.join(skillsDir, 'b-old', 'scripts', 'new.py'))).toBe(false);
+    expect(fs.readFileSync(path.join(skillsDir, 'b-old', '.sha256'), 'utf-8')).toBe(oldHash);
+    // 无 .tmp- 残留
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['a-fresh', 'b-old', 'c-after']);
+    expect(tmpLeftovers()).toEqual([]);
+    // 已落盘的（a、c）照常发起重配置——写入阶段部分失败不吞掉它（fire 是 fire-and-forget，异步等它）
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+  });
+
+  it('一个技能都没落盘（skillsDir 写不进）→ 全部落 failures，不记分类、不发起重配置', async () => {
+    const blocked = path.join(tmpRoot, 'blocked-skills');
+    fs.writeFileSync(blocked, '不是目录');
+    const outcome = await installSkillArchive(
+      makeArchive({ 'cat-fail/SKILL.md': SKILL_MD('Cat Fail', 'f') }),
+      'f.zip',
+      'zip',
+      { skillsDir: blocked, category: '归类' },
+    );
+    expect(outcome.imported).toEqual([]);
+    expect(outcome.failures.map((f) => f.slug)).toEqual(['cat-fail']);
+    expect(outcome.failures[0]!.reason).not.toBe('');
+    expect(getSkillCategoryMap().size).toBe(0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('2000 个文件的归档：安装期间 setTimeout(0) 回调至少触发 10 次', async () => {
+    const entries: Record<string, string> = { 'big/SKILL.md': SKILL_MD('Big', '两千个文件') };
+    for (let i = 0; i < 2000; i++) entries[`big/assets/f${i}.txt`] = 'x'.repeat(1024);
+    const buf = makeArchive(entries);
+    // 落盘全程同步占主进程的话，安装 resolve 之前一次定时器都轮不到
+    let ticks = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      ticks += 1;
+      timer = setTimeout(tick, 0);
+    };
+    timer = setTimeout(tick, 0);
+    try {
+      const outcome = await installSkillArchive(buf, 'big.zip', 'zip', { skillsDir });
+      expect(outcome.imported[0]!.files).toBe(2001);
+      expect(fs.readdirSync(path.join(skillsDir, 'big', 'assets'))).toHaveLength(2000);
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(ticks).toBeGreaterThanOrEqual(10);
+  });
+
+  it('分类：imported（含 skipped）记分类，failures 不记；记分类抛错只告警', async () => {
+    const archive = makeArchive({ 'cat-a/SKILL.md': SKILL_MD('Cat A', 'a') });
+    await installSkillArchive(archive, 'cat.zip', 'zip', { skillsDir, category: '归类' });
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('归类');
+    // 同内容重装（幂等跳过）→ 仍记分类（可更新）
+    const again = await installSkillArchive(archive, 'cat.zip', 'zip', { skillsDir, category: '新归类' });
+    expect(again.imported[0]!.outcome).toBe('skipped');
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
+    // 留空 → 不动已有分类行
+    await installSkillArchive(archive, 'cat.zip', 'zip', { skillsDir });
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
+    // failures 不记：skillsDir 指向一个文件 → 落盘必失败
+    const blocked = path.join(tmpRoot, 'blocked-skills');
+    fs.writeFileSync(blocked, '不是目录');
+    const failed = await installSkillArchive(
+      makeArchive({ 'cat-fail/SKILL.md': SKILL_MD('Cat Fail', 'f') }),
+      'f.zip',
+      'zip',
+      { skillsDir: blocked, category: '归类' },
+    );
+    expect(failed.imported).toEqual([]);
+    expect(failed.failures.map((f) => f.slug)).toEqual(['cat-fail']);
+    expect(getSkillCategoryMap().has('custom:cat-fail')).toBe(false);
+    // 记分类抛错只告警：安装照常成功返回
+    mockUpsertCategory.mockImplementationOnce(() => {
+      throw new Error('库锁住了（夹具）');
+    });
+    const warned = await installSkillArchive(
+      makeArchive({ 'cat-warn/SKILL.md': SKILL_MD('Cat Warn', 'w') }),
+      'w.zip',
+      'zip',
+      { skillsDir, category: '归类' },
+    );
+    expect(warned.imported.map((s) => s.slug)).toEqual(['cat-warn']);
+    expect(warned.failures).toEqual([]);
+    const warnCalls = vi.mocked(logger.warn).mock.calls.filter((c) => String(c[0]).includes('分类写入失败'));
+    expect(warnCalls).toHaveLength(1);
+    expect(JSON.stringify(warnCalls[0])).toContain('cat-warn');
+    expect(JSON.stringify(warnCalls[0])).toContain('库锁住了');
+  });
+});
+
+describe('SkillInstallPartialError', () => {
+  const imported: InstalledSkill[] = [
+    {
+      slug: 'a',
+      name: 'a',
+      description: '',
+      dir: '/skills/a',
+      files: 1,
+      bytes: 1,
+      topLevel: ['SKILL.md'],
+      outcome: 'installed',
+    },
+    {
+      slug: 'b',
+      name: 'b',
+      description: '',
+      dir: '/skills/b',
+      files: 1,
+      bytes: 1,
+      topLevel: ['SKILL.md'],
+      outcome: 'overwritten',
+    },
+  ];
+  const failures = [{ slug: 'c', reason: 'EACCES: permission denied' }];
+
+  it('message 同时列出已装与失败；imported / failures 可读', () => {
+    const err = new SkillInstallPartialError({ imported, failures });
+    expect(err.message).toBe('部分技能安装失败——已安装：a、b；失败：c（EACCES: permission denied）');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('SkillInstallPartialError');
+    expect(err.imported.map((s) => s.slug)).toEqual(['a', 'b']);
+    expect(err.failures).toEqual(failures);
+  });
+
+  it('一个都没装成 → 不说「部分」', () => {
+    const err = new SkillInstallPartialError({ imported: [], failures });
+    expect(err.message).toBe('技能安装失败——失败：c（EACCES: permission denied）');
+  });
+});
+
+describe('skill-archive-base', () => {
+  it('常量：归档 100MB、解压后 1GB', () => {
+    expect(base.MAX_SKILL_ARCHIVE_BYTES).toBe(100 * 1024 * 1024);
+    expect(MAX_SKILL_UNPACKED_BYTES).toBe(1024 * 1024 * 1024);
+  });
+
+  it('listBuiltinSkillSlugs：内置目录下直接含 SKILL.md 的一层子目录', () => {
+    const slugs = listBuiltinSkillSlugs();
+    expect(slugs).toContain('create-skill');
+    const builtinDir = base.resolveBuiltinSkillsDir();
+    const expected = fs
+      .readdirSync(builtinDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && fs.existsSync(path.join(builtinDir, e.name, 'SKILL.md')))
+      .map((e) => e.name)
+      .sort();
+    expect(slugs).toEqual(expected);
+  });
+});
+
+describe('模块纪律（源码读取锁）', () => {
+  const srcDir = path.resolve(__dirname, '../../src/main/skill');
+
+  /** 取出全部 import / re-export 语句的模块说明符（支持多行；先剥注释——注释里举例的 import 不算数） */
+  function importSpecifiers(source: string): string[] {
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const out: string[] = [];
+    const statement = /(?:^|\n)\s*(?:import|export)\b[^;'"]*?from\s*['"]([^'"]+)['"]/g;
+    const sideEffect = /(?:^|\n)\s*import\s*['"]([^'"]+)['"]/g;
+    for (const re of [statement, sideEffect]) {
+      for (const m of code.matchAll(re)) out.push(m[1]!);
+    }
+    return out;
+  }
+
+  it('契约锁：zip-uploader 再导出的四个助手与 base 模块是同一函数引用', () => {
+    expect(zipUploader.nameToSlug).toBe(base.nameToSlug);
+    expect(zipUploader.isIgnoredEntry).toBe(base.isIgnoredEntry);
+    expect(zipUploader.parseFrontmatter).toBe(base.parseFrontmatter);
+    expect(zipUploader.resolveBuiltinSkillsDir).toBe(base.resolveBuiltinSkillsDir);
+  });
+
+  it('叶子约束：skill-archive-base 只依赖 node 内建、js-yaml 与 util/bundled-runtime（不 import skill/ 其它模块、agent/、electron）', () => {
+    const specifiers = importSpecifiers(fs.readFileSync(path.join(srcDir, 'skill-archive-base.ts'), 'utf8'));
+    // 解析自检：认得既有的几条 import，防止解析失效后「零语句恒绿」
+    expect(specifiers).toContain('js-yaml');
+    expect(specifiers).toContain('../util/bundled-runtime');
+    const ALLOWED = ['node:fs', 'node:path', 'js-yaml', '../util/bundled-runtime'];
+    expect(specifiers.filter((s) => !ALLOWED.includes(s))).toEqual([]);
+  });
+
+  it('导入纪律：archive-install 对 agent/runtime-registry 只有调用期动态 import（静态边会成环）', () => {
+    const source = fs.readFileSync(path.join(srcDir, 'archive-install.ts'), 'utf8');
+    const specifiers = importSpecifiers(source);
+    // 解析自检：认得既有的静态 import
+    expect(specifiers).toContain('./skill-archive-base');
+    expect(specifiers).toContain('../plugin/assembly');
+    expect(specifiers.some((s) => s.includes('runtime-registry'))).toBe(false);
+    // 重配置出口确实在，且是动态 import
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    expect(code).toMatch(/\bimport\(\s*['"]\.\.\/agent\/runtime-registry['"]\s*\)/);
+  });
+});
