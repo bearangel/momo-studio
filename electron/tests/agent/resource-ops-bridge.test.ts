@@ -464,8 +464,12 @@ describe('installSkill 的卡前阶段', () => {
     async (_op: string, _args: unknown, _wsId: string, _deps: unknown, _ctx: unknown): Promise<unknown> => ({ ok: 'installSkill' }),
   );
   const send = vi.fn();
-  const childKey = 'me:1';
-  const bridgeCtx = { background: false, callerInstanceId: 'me', childKey };
+  // 每条用例一个子进程键、暂存条数按相对值断言：模块级的在途标记与暂存表没有测试后门，上一条
+  // 用例若中途失败（请求还挂着、暂存没丢），这样也不会把后面同键的用例连带带红
+  let childSeq = 0;
+  let childKey = '';
+  let bridgeCtx: BridgeOpContext;
+  let stashBase = 0;
   const SOURCE = 'https://github.com/octo/skills';
   const args = { url: SOURCE };
   const plan = (slug: string): SkillPlan => ({
@@ -505,6 +509,9 @@ describe('installSkill 的卡前阶段', () => {
   beforeEach(() => {
     executor.mockClear();
     send.mockClear();
+    childKey = `me:${++childSeq}`;
+    bridgeCtx = { background: false, callerInstanceId: 'me', childKey };
+    stashBase = installPrepCountForTest();
   });
 
   it('白名单与档位同在：installSkill 在 RESOURCE_OP_NAMES 里且恒确认——没有「免确认直通」的窗口', () => {
@@ -518,7 +525,9 @@ describe('installSkill 的卡前阶段', () => {
     const preConfirm = vi.fn(async (): Promise<InstallPrep> => prep);
     const confirm = pendingConfirm();
 
-    const done = request('r-allow', preConfirm);
+    const done = handleResourceOpMessage(
+      { type: 'resource-op', id: 'r-allow', op: 'installSkill', args, sessionId: 'sess-1' }, 'ws-1', send, executor, bridgeCtx, preConfirm,
+    );
     await confirm.entered; // 卡前阶段已过、卡已弹出
     expect(preConfirm).toHaveBeenCalledWith(args, 'ws-1');
     expect(confirmMock.requestAgentOpConfirm).toHaveBeenCalledTimes(1);
@@ -535,17 +544,18 @@ describe('installSkill 的卡前阶段', () => {
     });
     // 未经同意：绝不执行；暂存（表里 1 项 + 文件在）等裁决
     expect(executor).not.toHaveBeenCalled();
-    expect(installPrepCountForTest()).toBe(1);
+    expect(installPrepCountForTest()).toBe(stashBase + 1);
     expect(fs.existsSync(prep.archivePath)).toBe(true);
 
     confirm.settle({ allowed: true, reason: '' });
     await done;
     expect(executor).toHaveBeenCalledTimes(1);
     const ctxArg = executor.mock.calls[0]![4] as OpContext;
-    expect(ctxArg).toMatchObject({ background: false, callerInstanceId: 'me', childKey });
+    // 消息带的 sessionId 与卡前暂存并存在同一个 ctx 上（两个扩展互不抹掉），归属三件套原样
+    expect(ctxArg).toMatchObject({ background: false, callerInstanceId: 'me', childKey, sessionId: 'sess-1' });
     expect(ctxArg.installPrep).toBe(prep);
     expect(send).toHaveBeenCalledWith({ type: 'resource-op', id: 'r-allow', result: { ok: 'installSkill' } });
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
     expect(fs.existsSync(prep.archivePath)).toBe(false);
   });
 
@@ -557,7 +567,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(confirmMock.requestAgentOpConfirm).not.toHaveBeenCalled();
     expect(executor).not.toHaveBeenCalled();
     expect(sentFor('r-pre')).toEqual({ type: 'resource-op', id: 'r-pre', error: 'zip 文件不存在：/nope.zip' });
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('卡前结果不成形（钩子替身回了 undefined / 半截对象）→ 按「确认载荷构建失败」fail-closed：不弹卡、不执行、不暂存', async () => {
@@ -568,7 +578,7 @@ describe('installSkill 的卡前阶段', () => {
       expect(executor).not.toHaveBeenCalled();
       expect(sentFor('r-bad')).toEqual({ type: 'resource-op', id: 'r-bad', error: '确认载荷构建失败: installSkill' });
     }
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('拒绝 → executor 不执行、暂存文件已删、暂存表为空', async () => {
@@ -578,7 +588,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(executor).not.toHaveBeenCalled();
     expect(sentFor('r-deny')['error']).toBe(`用户拒绝了本次变更：${DENIED.reason}`);
     expect(fs.existsSync(prep.archivePath)).toBe(false);
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('确认超时 → executor 不执行、暂存文件已删', async () => {
@@ -588,7 +598,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(executor).not.toHaveBeenCalled();
     expect(sentFor('r-timeout')['error']).toContain('确认超时');
     expect(fs.existsSync(prep.archivePath)).toBe(false);
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('子进程退出（确认通道按拒绝收敛）/ 确认通道异常 → 同一个出口：不执行、暂存文件已删', async () => {
@@ -605,7 +615,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(executor).not.toHaveBeenCalled();
     expect(sentFor('r-crash')['error']).toContain('确认通道异常');
     expect(fs.existsSync(crashed.archivePath)).toBe(false);
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('执行抛错 → 错误回子进程、暂存照样清空（表与文件）', async () => {
@@ -617,7 +627,7 @@ describe('installSkill 的卡前阶段', () => {
     );
     expect(sentFor('r-throw')).toEqual({ type: 'resource-op', id: 'r-throw', error: '不是有效的压缩包' });
     expect(fs.existsSync(prep.archivePath)).toBe(false);
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('后台链 fail-closed：preConfirm 不被调用（下载之前就拒）、不弹卡、不执行', async () => {
@@ -637,7 +647,7 @@ describe('installSkill 的卡前阶段', () => {
     );
     expect(preConfirm).not.toHaveBeenCalled();
     expect(sentFor('r-bg2')['error']).toContain('后台');
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('同一子进程已有在途请求 → 第二个直接回错「已有一个安装请求在等待确认」；别的子进程不受影响；落定后解除', async () => {
@@ -660,7 +670,7 @@ describe('installSkill 的卡前阶段', () => {
 
     release(first);
     await confirm.entered; // 第一个请求的卡弹出来了，等用户裁决
-    expect(installPrepCountForTest()).toBe(1);
+    expect(installPrepCountForTest()).toBe(stashBase + 1);
     // 等裁决期间也算在途（同一子进程串行，设计 §8）：再来一个照旧回错
     await request('r-2b', preConfirm);
     expect(sentFor('r-2b')['error']).toContain('已有一个安装请求在等待确认');
@@ -668,7 +678,7 @@ describe('installSkill 的卡前阶段', () => {
     // 别的子进程各算各的：它的卡照常弹
     const other = makePrep();
     confirmMock.requestAgentOpConfirm.mockResolvedValueOnce(DENIED);
-    await request('r-other', async () => other, { ...bridgeCtx, childKey: 'me:2' });
+    await request('r-other', async () => other, { ...bridgeCtx, childKey: `other:${childSeq}` });
     expect(confirmMock.requestAgentOpConfirm).toHaveBeenCalledTimes(2);
     expect(fs.existsSync(other.archivePath)).toBe(false);
 
@@ -676,7 +686,7 @@ describe('installSkill 的卡前阶段', () => {
     await done;
     expect(executor).toHaveBeenCalledTimes(1);
     expect((executor.mock.calls[0]![4] as OpContext).installPrep).toBe(first);
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
     // 落定后在途标记解除：同一子进程的下一个请求照常进入卡前阶段、照常弹卡
     confirmMock.requestAgentOpConfirm.mockResolvedValueOnce(DENIED);
     await request('r-3', async () => makePrep());
@@ -703,7 +713,7 @@ describe('installSkill 的卡前阶段', () => {
       expect(executor.mock.calls[0]![4], op).toBe(bridgeCtx);
       expect(executor.mock.calls[0]![4], op).not.toHaveProperty('installPrep');
     }
-    expect(installPrepCountForTest()).toBe(0);
+    expect(installPrepCountForTest()).toBe(stashBase);
   });
 
   it('确认载荷：diff.adds 逐个列出技能、target 是来源、riskNote 按覆盖 / 跳过拼接；没有 prep → null', () => {

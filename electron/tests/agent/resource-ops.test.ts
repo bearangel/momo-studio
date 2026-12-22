@@ -1961,8 +1961,9 @@ describe('installSkill', () => {
         prepareInstallSkill({ zipPath: path.join(base, name) }, wsId, { tmpDir });
       await expect(run('nope.zip')).rejects.toThrow('zip 文件不存在');
       await expect(run('folder.zip')).rejects.toThrow('普通文件');
-      await expect(run('plain.txt')).rejects.toThrow('.zip');
-      await expect(run('big.zip')).rejects.toThrow('超过大小上限');
+      await expect(run('plain.txt')).rejects.toThrow('zipPath 必须是 .zip 文件');
+      // 体积上限在 zipPath 这一层就拒（不先把 100MB 读进内存再由安装核拒）——认 zipPath 自己的那句文案
+      await expect(run('big.zip')).rejects.toThrow('zip 文件超过大小上限');
       expect(installArchives()).toEqual([]);
     } finally {
       fs.rmSync(big, { force: true });
@@ -2090,6 +2091,34 @@ describe('installSkill', () => {
     expect(installArchives()).toEqual([]);
     expect(fs.existsSync(path.join(getSkillsDir(), 'brainstorming'))).toBe(false);
     expect(fs.existsSync(path.join(getSkillsDir(), 'create-skill'))).toBe(false);
+  });
+
+  it('暂存文件写到一半失败（磁盘满）→ 错误回给调用方，tmp 下不留半个归档', async () => {
+    // 只拦写进暂存目录的那一次写入（真实 logger 的文件传输也走 fs.writeFileSync，落在别处）：
+    // 先落下一截再抛，模拟写盘中途失败——扫描与撞名校验都排在写文件之前，这是「写了之后才失败」
+    // 的唯一入口
+    const realWrite = fs.writeFileSync;
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation(
+      (...args: Parameters<typeof fs.writeFileSync>) => {
+        const [file, data] = args;
+        if (typeof file === 'string' && file.startsWith(tmpDir + path.sep)) {
+          Reflect.apply(realWrite, undefined, [file, Buffer.from(data as Uint8Array).subarray(0, 8)]);
+          throw new Error('ENOSPC: no space left on device, write');
+        }
+        Reflect.apply(realWrite, undefined, args);
+      },
+    );
+    try {
+      await expect(
+        prepareInstallSkill({ url: REPO_URL }, wsId, {
+          fetchZip: fetchReturning(repoArchive('half-skill')).fetchZip,
+          tmpDir,
+        }),
+      ).rejects.toThrow('ENOSPC');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(installArchives()).toEqual([]);
   });
 
   it('残留清扫按龄：满 1 小时的 skill-install-* 被清掉；新的与别的文件不动', async () => {
@@ -2251,12 +2280,20 @@ describe('installSkill', () => {
   //（agent-op-confirm，只把窗口换成假件）。桥文件自己的用例注入了钩子与 executor 替身，这里补上
   // 「三段真的接在一起」的那一环——尤其是拒绝 / 子进程退出时的零写入与暂存清理。
   describe('经确认桥端到端（生产卡前钩子 + 真实 executor + 真实确认通道）', () => {
-    const bridgeCtx = { background: false, callerInstanceId: 'me', childKey: 'me:1' };
+    // 每条用例一个子进程键（pid 递增）、暂存条数按相对值断言——上一条用例若中途失败不连带后面的
+    let pid = 100;
+    let bridgeCtx = { background: false, callerInstanceId: 'me', childKey: 'me:100' };
+    let stashBase = 0;
     let handle: typeof import('../../src/main/agent/resource-ops-bridge').handleResourceOpMessage;
     let childKeyFor: typeof import('../../src/main/agent/resource-ops-bridge').childKeyFor;
 
     beforeAll(async () => {
       ({ handleResourceOpMessage: handle, childKeyFor } = await import('../../src/main/agent/resource-ops-bridge'));
+    });
+    beforeEach(() => {
+      pid += 1;
+      bridgeCtx = { background: false, callerInstanceId: 'me', childKey: `me:${pid}` };
+      stashBase = installPrepCountForTest();
     });
 
     /** 注入一个假窗口收集主进程广播给渲染层的载荷；run 结束后还原（第一个带 requestId 的是确认卡） */
@@ -2299,7 +2336,7 @@ describe('installSkill', () => {
       }));
       expect(fs.existsSync(path.join(getSkillsDir(), 'nobody-skill'))).toBe(false);
       expect(installArchives()).toEqual([]);
-      expect(installPrepCountForTest()).toBe(0);
+      expect(installPrepCountForTest()).toBe(stashBase);
     });
 
     it('同意：先扫描暂存、再弹卡（卡挂起时还没写盘），卡上列出将安装的技能；同意后落盘、暂存清空', async () => {
@@ -2323,7 +2360,7 @@ describe('installSkill', () => {
         });
         // 卡挂起期间：技能目录一个文件都没写，扫描好的归档在暂存里
         expect(fs.existsSync(path.join(getSkillsDir(), 'agree-skill'))).toBe(false);
-        expect(installPrepCountForTest()).toBe(1);
+        expect(installPrepCountForTest()).toBe(stashBase + 1);
         expect(installArchives()).toHaveLength(1);
 
         await __resolveForTest(confirmCard(broadcasts)!.requestId, true);
@@ -2338,7 +2375,7 @@ describe('installSkill', () => {
         }));
         expect(fs.existsSync(path.join(getSkillsDir(), 'agree-skill', 'SKILL.md'))).toBe(true);
         expect(categoryRow('agree-skill')).toEqual({ category: '演示' });
-        expect(installPrepCountForTest()).toBe(0);
+        expect(installPrepCountForTest()).toBe(stashBase);
         expect(installArchives()).toEqual([]);
       });
     });
@@ -2353,13 +2390,13 @@ describe('installSkill', () => {
         );
         await vi.waitFor(() => expect(confirmCard(broadcasts)).toBeDefined());
         // runtime-registry 的 onExit 用的就是这个键（childKeyFor 单源派生）
-        resolvePendingByChildExit(childKeyFor('me', { pid: 1 }));
+        resolvePendingByChildExit(childKeyFor('me', { pid }));
         await done;
         expect(send).toHaveBeenCalledWith(expect.objectContaining({
           type: 'resource-op', id: 'r-exit', error: expect.stringContaining('运行时已退出'),
         }));
         expect(fs.existsSync(path.join(getSkillsDir(), 'exit-skill'))).toBe(false);
-        expect(installPrepCountForTest()).toBe(0);
+        expect(installPrepCountForTest()).toBe(stashBase);
         expect(installArchives()).toEqual([]);
 
         // 该子进程的在途标记已解除：下一个安装请求照常进卡前阶段、照常弹卡
