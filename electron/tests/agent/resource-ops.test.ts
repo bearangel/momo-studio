@@ -1922,6 +1922,41 @@ describe('installSkill', () => {
     }
   });
 
+  // 修复环 R27①（2026-12-22 评审）：本文件其余 url 用例都注入了 fetchZip，`?? fetchSkillArchive` 右侧的
+  // 生产分支原先一次都没跑过。这条不注入，只把网络这一跳换成桩（真实 Response + ReadableStream 体），
+  // 下载实现照跑——证明生产的默认下载分支真的接得到
+  it('默认下载分支：不注入 fetchZip → 走生产的 fetchSkillArchive（fetch 桩回 ReadableStream 体），不触真实网络', async () => {
+    const buffer = repoArchive('downloaded-skill');
+    const half = Math.floor(buffer.length / 2);
+    const fetchStub = vi.fn((_url: string, _init?: { signal?: AbortSignal }) =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              // 分两块吐——下载实现要按流累计
+              controller.enqueue(new Uint8Array(buffer.subarray(0, half)));
+              controller.enqueue(new Uint8Array(buffer.subarray(half)));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { 'content-length': String(buffer.length) } },
+        ),
+      ),
+    );
+    // 顶掉本组「fetch 一碰就抛」的护栏（afterEach 的 unstubAllGlobals 照常还原）——仍然零真实网络
+    vi.stubGlobal('fetch', fetchStub);
+
+    const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { tmpDir });
+
+    // 下载的是地址解析出的归档地址，带 abort signal（停滞 / 总时长 / 超限靠它中断）
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+    expect(fetchStub.mock.calls[0]![0]).toBe('https://codeload.github.com/obra/skills/zip/HEAD');
+    expect(fetchStub.mock.calls[0]![1]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    // 流式累计后的字节原样进暂存，扫描结果来自这一份
+    expect(prep.plans.map((p) => p.slug)).toEqual(['downloaded-skill']);
+    expect(fs.readFileSync(prep.archivePath).equals(buffer)).toBe(true);
+  });
+
   it('zipPath：相对路径按调用方工作空间的目录解析；工作空间不存在 → 拒绝（不落到进程当前目录）', async () => {
     const wsDir = path.join(tmpRoot, 'ws-dir');
     writeZipFile(path.join(wsDir, 'pkg.zip'), 'rel-skill');
@@ -2094,18 +2129,18 @@ describe('installSkill', () => {
   });
 
   it('暂存文件写到一半失败（磁盘满）→ 错误回给调用方，tmp 下不留半个归档', async () => {
-    // 只拦写进暂存目录的那一次写入（真实 logger 的文件传输也走 fs.writeFileSync，落在别处）：
-    // 先落下一截再抛，模拟写盘中途失败——扫描与撞名校验都排在写文件之前，这是「写了之后才失败」
-    // 的唯一入口
-    const realWrite = fs.writeFileSync;
-    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation(
-      (...args: Parameters<typeof fs.writeFileSync>) => {
+    // 暂存是异步写（修复环 R27②：≤100MB 的写盘不占主进程）——只拦写进暂存目录的那一次写入
+    //（真实 logger 的文件传输也走 fs，落在别处）：先落下一截再抛，模拟写盘中途失败。扫描与撞名
+    // 校验都排在写文件之前，这是「写了之后才失败」的唯一入口
+    const realWriteFile = fs.promises.writeFile;
+    const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(
+      async (...args: Parameters<typeof fs.promises.writeFile>) => {
         const [file, data] = args;
         if (typeof file === 'string' && file.startsWith(tmpDir + path.sep)) {
-          Reflect.apply(realWrite, undefined, [file, Buffer.from(data as Uint8Array).subarray(0, 8)]);
+          await realWriteFile(file, Buffer.from(data as string | Uint8Array).subarray(0, 8));
           throw new Error('ENOSPC: no space left on device, write');
         }
-        Reflect.apply(realWrite, undefined, args);
+        return Reflect.apply(realWriteFile, undefined, args);
       },
     );
     try {
@@ -2201,28 +2236,19 @@ describe('installSkill', () => {
     expect(fs.readFileSync(skillMdPath, 'utf-8')).toContain('v2');
   });
 
-  it('op：暂存的归档已不在 → 自己重新取归档再安装；重新扫到的技能与确认时不同 → 拒绝、零写入', async () => {
-    // 归档被清走（残留清扫 / 用户清了临时目录）：按原参数再取一遍，装完同样不留暂存
-    const file = writeZipFile(path.join(tmpRoot, 'refetch.zip'), 'refetch-skill', 'v1');
-    const gone = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+  // 修复环 R25（2026-12-22 评审）：有暂存而暂存文件读不到 → fail-closed。确认卡列出的是当时扫描到的那
+  // 一份，重新下载的内容可能不同——不兜底重取，让 agent 重新发起（新的下载、新的确认卡）
+  it('op：有 prep 而暂存文件已不在 → 报「安装暂存已失效，请重新发起安装」：不重新下载、零写入', async () => {
+    const { fetchZip, calls } = fetchReturning(repoArchive('stale-skill'));
+    // 暂存文件被清走（残留清扫 / 用户清了临时目录）
+    const gone = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+    expect(calls()).toBe(1);
     fs.rmSync(gone.archivePath);
-    const refetched = (await executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, {
-      background: false,
-      installPrep: gone,
-    })) as InstallSkillResult;
-    expect(refetched.imported.map((s) => s.outcome)).toEqual(['installed']);
-    expect(installArchives()).toEqual([]);
-
-    // 用户确认的是卡上列出的技能：重新取到的包技能变了就不能装
-    const swapped = writeZipFile(path.join(tmpRoot, 'swapped.zip'), 'confirmed-skill', 'v1');
-    const confirmed = await prepareInstallSkill({ zipPath: swapped }, wsId, { tmpDir });
-    fs.rmSync(confirmed.archivePath);
-    writeZipFile(swapped, 'other-skill', 'v1');
     await expect(
-      executeResourceOp('installSkill', { zipPath: swapped }, wsId, undefined, { background: false, installPrep: confirmed }),
-    ).rejects.toThrow('与确认时扫描到的不一致');
-    expect(fs.existsSync(path.join(getSkillsDir(), 'confirmed-skill'))).toBe(false);
-    expect(fs.existsSync(path.join(getSkillsDir(), 'other-skill'))).toBe(false);
+      executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, { background: false, installPrep: gone }),
+    ).rejects.toThrow('安装暂存已失效，请重新发起安装');
+    expect(calls()).toBe(1);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'stale-skill'))).toBe(false);
     expect(installArchives()).toEqual([]);
   });
 
@@ -2375,6 +2401,32 @@ describe('installSkill', () => {
         }));
         expect(fs.existsSync(path.join(getSkillsDir(), 'agree-skill', 'SKILL.md'))).toBe(true);
         expect(categoryRow('agree-skill')).toEqual({ category: '演示' });
+        expect(installPrepCountForTest()).toBe(stashBase);
+        expect(installArchives()).toEqual([]);
+      });
+    });
+
+    // 修复环 R25：确认卡列出的是当时扫描到的那一份——卡挂着期间暂存被清走，同意后也不重新下载去装
+    it('卡挂着期间暂存被清走 → 同意后不装：回错「安装暂存已失效，请重新发起安装」、零写入、暂存清空', async () => {
+      await withWindow(async (broadcasts) => {
+        const zipFile = writeZipFile(path.join(tmpRoot, 'gone.zip'), 'gone-skill');
+        const send = vi.fn();
+        const done = handle(
+          { type: 'resource-op', id: 'r-gone', op: 'installSkill', args: { zipPath: zipFile } },
+          wsId, send, undefined, bridgeCtx,
+        );
+        await vi.waitFor(() => expect(confirmCard(broadcasts)).toBeDefined());
+        // 暂存被清走（用户清了临时目录 / 残留清扫）
+        expect(installArchives()).toHaveLength(1);
+        for (const name of installArchives()) fs.rmSync(path.join(tmpDir, name));
+
+        await __resolveForTest(confirmCard(broadcasts)!.requestId, true);
+        await done;
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'resource-op', id: 'r-gone', error: '安装暂存已失效，请重新发起安装',
+        }));
+        expect(fs.existsSync(path.join(getSkillsDir(), 'gone-skill'))).toBe(false);
         expect(installPrepCountForTest()).toBe(stashBase);
         expect(installArchives()).toEqual([]);
       });

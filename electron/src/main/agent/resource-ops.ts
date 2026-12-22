@@ -1420,10 +1420,10 @@ function opUpdateSkill(a: Record<string, unknown>): UpdateSkillResult {
 //      不弹卡。确认桥在判档、后台链 fail-closed 之后调它，钩子抛错原样回子进程。
 //   ② 确认卡：桥用暂存里的 plans / overwrite / unchanged 建卡（buildConfirmPayload），
 //      逐个列出将安装与将覆盖的技能。
-//   ③ 用户同意之后 opInstallSkill：读暂存的归档交安装核落盘，删暂存。
-// op 保持可独立调用：没有暂存（或暂存的归档已被清走）时自己走一遍卡前阶段——单测直接调
-// executeResourceOp 不经桥也走得通。识别 / 校验 / 落盘的语义都在安装核
-//（skill/archive-install.ts），这里只管取归档、暂存与结果形状。
+//   ③ 用户同意之后 opInstallSkill：读暂存的归档交安装核落盘，删暂存。暂存文件不在就不装
+//（不重新下载——卡上列的是当时扫描到的那一份），让 agent 重新发起。
+// op 保持可独立调用：没有暂存（直接调 executeResourceOp、不经桥）时自己走一遍卡前阶段。
+// 识别 / 校验 / 落盘的语义都在安装核（skill/archive-install.ts），这里只管取归档、暂存与结果形状。
 
 /** install_skill 卡前阶段的产物：确认卡的依据，也是用户同意后安装的来源 */
 export interface InstallPrep {
@@ -1464,8 +1464,8 @@ export interface InstallPrepareDeps {
 const INSTALL_ARCHIVE_PREFIX = 'skill-install-';
 /**
  * 残留暂存的龄期门槛：文件 mtime 距今满这么久才回收。按龄不按「见到就删」——确认要等用户
- *（最长 10 分钟），别的 agent 的安装请求可能正有一个在途的暂存；见了就删会让它落到「暂存已不在、
- * 重新取归档」的兜底路径（能用，但白白再下载一次）。
+ *（最长 10 分钟），别的 agent 的安装请求可能正有一个在途的暂存；见了就删，那次请求会在用户
+ * 同意之后因暂存失效被拒——用户白确认一次、agent 白等一场。
  */
 const INSTALL_STALE_MS = 60 * 60 * 1000;
 
@@ -1604,7 +1604,8 @@ export async function prepareInstallSkill(
     const plans = scanSkillArchive(buffer, label, origin);
     validateSkillPlans(plans);
     fs.mkdirSync(tmpDir, { recursive: true });
-    fs.writeFileSync(archivePath, buffer);
+    // 异步写：归档最大 100MB，同步写会占住主进程（与上面读 zipPath 的异步读同一口径）
+    await fs.promises.writeFile(archivePath, buffer);
     const { overwrite, unchanged } = classifyAgainstInstalled(plans);
     return { source, label, origin, archivePath, plans, overwrite, unchanged };
   } catch (err) {
@@ -1640,34 +1641,32 @@ function readInstalledHash(dir: string): string | undefined {
 
 /**
  * 用户同意之后：读暂存的归档交安装核落盘，删暂存。
- * 没有暂存、或暂存的归档已被清走（残留清扫 / 用户清了临时目录）→ 按原参数自己再走一遍卡前
- * 阶段——op 不硬依赖暂存。重新取到的包技能清单必须与用户确认时一致：卡上列的是技能，
- * 清单变了就是未经确认的内容，拒绝并让 agent 重新发起。
+ *  - 没有暂存（直接调 op、不经桥）→ 自己走一遍卡前阶段：op 保持可独立调用。
+ *  - 有暂存而暂存文件读不到 → fail-closed，报「安装暂存已失效，请重新发起安装」。确认卡列出的
+ *    是当时扫描到的那一份，重新下载的内容可能不同——不兜底重取；agent 重新发起会得到新的下载
+ *    与新的确认卡（修复环 R25，2026-12-22 评审）。
+ * 安装成功、安装抛错、暂存失效——暂存路径下的东西都不留。
  */
 export async function opInstallSkill(
   a: Record<string, unknown>,
   workspaceId: string,
   prep?: InstallPrep,
 ): Promise<InstallSkillResult> {
-  let archive = prep;
-  if (archive === undefined || !fs.existsSync(archive.archivePath)) {
-    const fresh = await prepareInstallSkill(a, workspaceId);
-    if (prep !== undefined && !sameSkillSlugs(prep.plans, fresh.plans)) {
-      removeFileQuietly(fresh.archivePath);
-      throw new Error(
-        `安装包与确认时扫描到的不一致：重新获取后技能清单变了（确认时 [${prep.plans.map((p) => p.slug).join(', ')}]，` +
-          `现在 [${fresh.plans.map((p) => p.slug).join(', ')}]），已拒绝安装，请重新调用 install_skill`,
-      );
-    }
-    archive = fresh;
-  }
+  const archive = prep ?? (await prepareInstallSkill(a, workspaceId));
   try {
-    const outcome = await installSkillArchive(
-      await fs.promises.readFile(archive.archivePath),
-      archive.label,
-      archive.origin,
-      { category: a['category'] as string | undefined },
-    );
+    let buffer: Buffer;
+    try {
+      buffer = await fs.promises.readFile(archive.archivePath);
+    } catch (err) {
+      if (prep !== undefined) {
+        logger.warn('安装暂存已失效，已拒绝安装', { archivePath: archive.archivePath, error: errorMessage(err) });
+        throw new Error('安装暂存已失效，请重新发起安装');
+      }
+      throw new Error(`读取安装暂存失败：${archive.archivePath}（${errorMessage(err)}）`);
+    }
+    const outcome = await installSkillArchive(buffer, archive.label, archive.origin, {
+      category: a['category'] as string | undefined,
+    });
     logger.info('会话内安装技能包', {
       label: archive.label,
       imported: outcome.imported.map((s) => s.slug),
@@ -1680,16 +1679,9 @@ export async function opInstallSkill(
       nextStep: INSTALL_NEXT_STEP,
     };
   } finally {
-    // 安装成功、安装抛错——暂存都不留
+    // 安装成功、安装抛错、暂存失效——暂存都不留
     removeFileQuietly(archive.archivePath);
   }
-}
-
-/** 两份扫描结果的技能清单是否相同（只比 slug 集合，不看顺序） */
-function sameSkillSlugs(a: SkillPlan[], b: SkillPlan[]): boolean {
-  const left = a.map((p) => p.slug).sort();
-  const right = b.map((p) => p.slug).sort();
-  return left.length === right.length && left.every((slug, i) => slug === right[i]);
 }
 
 /** 删一个文件，不在不报错；删不掉只 warn（暂存文件留在 tmp，下次卡前阶段按龄清扫回收） */
