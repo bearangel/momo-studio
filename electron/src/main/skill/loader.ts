@@ -15,7 +15,15 @@
 import { load as yamlLoad } from 'js-yaml';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { utf8Boundary } from './skill-archive-base';
 import { listDirLines } from './bundled-files';
 import type { SkillDefinition, SkillFrontmatter } from './types';
@@ -84,13 +92,15 @@ const SKILL_BINARY_SNIFF_BYTES = 8 * 1024;
 /**
  * 读取 skill 目录下的附加资源文件（相对于 skill cachePath）——readResource 的 Layer 3
  * （设计 2026-12-22 §6.6）。三种返回形态：
- *   - 目录（解析后是目录，或 path 以 / 结尾）：一层清单（bundled-files.ts 的 listDirLines）。
- *     以 / 结尾却不是目录、或根本不存在 → 抛「目录不存在：<path>」。
+ *   - 目录（解析后是目录，或 path 以 / 结尾）：一层清单（bundled-files.ts 的 listDirLines）；
+ *     没有可列的条目（空目录，或条目全是点开头的 / 符号链接被跳过）→ 一行「（空目录）」，
+ *     与空文件的空串区分开；目录读不了则照旧抛 fs 的错误。以 / 结尾却不是目录、或根本不存在
+ *     → 抛「目录不存在：<path>」。
  *   - 二进制（开头 SKILL_BINARY_SNIFF_BYTES 字节含 NUL——ppt / 图片 / 音频，读出来是乱码）：
  *     不读内容，只返回「[二进制文件] <path>（N 字节）——未读取内容；用 bash 处理，绝对路径：<绝对路径>」。
  *   - 文本：不超过 SKILL_RESOURCE_MAX_BYTES 时原样返回（与改动前的 readFileSync 逐字相同）；
  *     超过则只返回前 SKILL_RESOURCE_MAX_BYTES 字节（截断点退到 UTF-8 字符边界），末尾注明
- *     文件总大小。行尾不归一。
+ *     文件总大小。行尾不归一。文件不存在 → 抛「文件不存在：<path>」；权限等其它 I/O 错误照旧原样抛出。
  *
  * 安全：对解析后的路径做沙箱检查，防止 LLM 通过 resourcePath（如 `../../etc/passwd`、
  * 绝对路径或符号链接）读取 cachePath 之外的文件——目录路径同样先过这道校验，越界的目录
@@ -110,8 +120,8 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
     try {
       realAnchor = realpathSync(path.dirname(fullPath));
     } catch {
-      // 目标与它的父目录都解析不出。目录形态的路径走到这里就是「目录不存在」
-      throw new Error(wantsDir ? `目录不存在：${resourcePath}` : `资源路径无效: ${resourcePath}`);
+      // 目标与它的父目录都解析不出：按路径形态报「不存在」
+      throw new Error(wantsDir ? `目录不存在：${resourcePath}` : `文件不存在：${resourcePath}`);
     }
   }
   // 解析后的真实路径必须在 cachePath 目录内（防 ../ 与符号链接穿越）
@@ -125,9 +135,18 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
     throw new Error(`目录不存在：${resourcePath}`);
   }
   if (stat?.isDirectory()) {
-    return listDirLines(fullPath, SKILL_DIR_LIST_MAX).join('\n');
+    const lines = listDirLines(fullPath, SKILL_DIR_LIST_MAX);
+    if (lines.length > 0) return lines.join('\n');
+    // 清单为空：先确认这个目录真的读得了——读不了的目录（权限等）原样抛错，不能报成「空目录」。
+    // listDirLines 把读不了的目录当空目录处理（清单是附带信息）；这里的返回是模型的唯一依据
+    readdirSync(fullPath);
+    // 空目录，或条目全是点开头的 / 符号链接被跳过：给一行说明，与空文件的空串区分开
+    return '（空目录）';
   }
-  // 文件。文件形态的不存在路径照旧由 open 抛 ENOENT（既有行为）
+  if (stat === undefined) {
+    // 不存在。只认「不存在」：权限等其它 I/O 错误由下面的 open 原样抛出
+    throw new Error(`文件不存在：${resourcePath}`);
+  }
   return readResourceFile(fullPath, resourcePath);
 }
 

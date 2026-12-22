@@ -8,7 +8,10 @@
 //   - 列目录：path 是目录（或以 / 结尾）→ 一层清单，与 loadSkill 清单同一种条目写法、不展开子项；
 //     目录在前、名字升序；跳过点开头的条目与符号链接；上限 200，超出注明「另有 N 项」；
 //     递归文件数受访问条目预算约束（下界写成（N+））
-//   - 目录不存在 → 「目录不存在：<相对路径>」；文件形态的不存在路径照旧抛 fs 的 ENOENT
+//   - 空目录（或条目全是点开头的 / 符号链接被跳过）→ 一行「（空目录）」，与空文件的空串区分开；
+//     读不了的目录不报成「（空目录）」，照旧抛 fs 的错误
+//   - 路径不存在 → 目录形态「目录不存在：<相对路径>」、文件形态「文件不存在：<相对路径>」；
+//     其它 I/O 错误（EACCES 等）照旧原样抛出
 //   - 二进制：前 8KB 含 NUL → 只返回大小与绝对路径；窗口两端的边界（第 8192 / 8193 个字节）各锁一条
 //   - 大文本：超过 256KB 截断到 256KB 并注明总大小；恰好 256KB 不截断；截断点退到 UTF-8 字符边界；
 //     行尾不归一
@@ -164,6 +167,19 @@ function noteOf(size: number): string {
   return `…（文件共 ${size} 字节，已截断；需要更多用 bash 分段读取）`;
 }
 
+/** 调用 fn 并返回它抛出的错误的 message；没抛时本函数自己先红 */
+function thrownMessage(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).message;
+  }
+  throw new Error('期望抛错，却没有抛');
+}
+
+// root 不受权限位约束、Windows 的 chmod 不挡读——这两种环境下「读不了的文件」那条用例的前提不成立
+const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
 describe('skill/loader readSkillResource（readResource 的 Layer 3）', () => {
   it('path 是目录 → 一层清单：目录在前、各组名字升序（码点序）、目录带递归文件数、文件带字节数；只列一层、不展开', () => {
     write('zz.md', '# zz\n'); // 5 字节
@@ -220,16 +236,52 @@ describe('skill/loader readSkillResource（readResource 的 Layer 3）', () => {
       fs.symlinkSync(path.join(skillDir, 'scripts'), path.join(skillDir, 'c-linkdir')); // 指向目录
       fs.symlinkSync('..', path.join(skillDir, 'scripts', 'up')); // 指回技能根目录（跟了会成环）
       fs.symlinkSync('real.py', path.join(skillDir, 'scripts', 'alias.py'));
-      expect(read('').split('\n')).toEqual(['scripts/（1）', SKILL_MD_LINE, 'real.txt（1）']);
+      // 条目全是符号链接的目录：链接被跳过后同样算空
+      fs.mkdirSync(path.join(skillDir, 'links-only'));
+      fs.symlinkSync(
+        path.join(skillDir, 'real.txt'),
+        path.join(skillDir, 'links-only', 'a-link.txt'),
+      );
+      expect(read('').split('\n')).toEqual([
+        'links-only/（0）',
+        'scripts/（1）',
+        SKILL_MD_LINE,
+        'real.txt（1）',
+      ]);
       expect(read('scripts').split('\n')).toEqual(['real.py（1）']);
+      expect(read('links-only')).toBe('（空目录）');
     },
   );
 
-  it('空目录（或只有点开头的条目 / 符号链接）→ 清单是空串，不抛', () => {
-    write('empty/.keep', 'x');
-    expect(read('empty')).toBe('');
-    expect(read('empty/')).toBe('');
+  it('空目录 → 返回一行「（空目录）」，不抛（与空文件的空串区分开）；只有一个点开头条目的目录同样算空', () => {
+    // 真正的空目录
+    fs.mkdirSync(path.join(skillDir, 'empty'));
+    expect(read('empty')).toBe('（空目录）');
+    expect(read('empty/')).toBe('（空目录）');
+    // 只有一个点开头的条目：条目被跳过后没有可列的
+    write('dot-only/.keep', 'x');
+    expect(read('dot-only')).toBe('（空目录）');
+    // 对照：空文件是空串——两种「空」在返回上分得开
+    write('empty.txt', '');
+    expect(read('empty.txt')).toBe('');
   });
+
+  it.skipIf(process.platform === 'win32' || isRoot)(
+    '读不了的目录不报成「（空目录）」：权限等 I/O 错误照旧原样抛出（EACCES）',
+    () => {
+      const locked = path.join(skillDir, 'locked');
+      write('locked/secret.md', 'secret');
+      fs.chmodSync(locked, 0o000);
+      try {
+        const message = thrownMessage(() => read('locked/'));
+        expect(message).toMatch(/^EACCES/);
+        expect(message).not.toContain('空目录');
+        expect(message).not.toContain('secret');
+      } finally {
+        fs.chmodSync(locked, 0o700);
+      }
+    },
+  );
 
   it('定值：单文件上限 256KB、列目录上限 200 项', () => {
     expect(SKILL_RESOURCE_MAX_BYTES).toBe(256 * 1024);
@@ -309,12 +361,31 @@ describe('skill/loader readSkillResource（readResource 的 Layer 3）', () => {
     expect(() => read('SKILL.md/')).toThrow('目录不存在：SKILL.md/');
   });
 
-  it('文件形态的不存在路径不改文案（既有行为）：父目录在 → fs 的 ENOENT；父目录也不在 → 「资源路径无效」', () => {
+  it('文件形态的不存在路径 → 抛「文件不存在：<相对路径>」（父目录在不在都一样），不再是 Node 的英文 ENOENT', () => {
     write('refs/a.md', 'x');
-    expect(() => read('refs/nope.md')).toThrow(/ENOENT/);
-    expect(() => read('nope.md')).toThrow(/ENOENT/);
-    expect(() => read('refs/nope/nope.md')).toThrow('资源路径无效');
+    const message = thrownMessage(() => read('refs/nope.md'));
+    expect(message).toBe('文件不存在：refs/nope.md');
+    expect(message).not.toMatch(/ENOENT/);
+    expect(() => read('nope.md')).toThrow('文件不存在：nope.md');
+    // 连父目录都没有：同样是文件不存在（与目录形态的「目录不存在」对称）
+    expect(() => read('refs/nope/nope.md')).toThrow('文件不存在：refs/nope/nope.md');
   });
+
+  it.skipIf(process.platform === 'win32' || isRoot)(
+    '不是「不存在」的 I/O 错误不包装：读不了的文件照旧抛 fs 的 EACCES',
+    () => {
+      const locked = write('locked.md', 'secret');
+      fs.chmodSync(locked, 0o000);
+      try {
+        const message = thrownMessage(() => read('locked.md'));
+        expect(message).toMatch(/^EACCES/);
+        expect(message).not.toContain('文件不存在');
+        expect(message).not.toContain('secret');
+      } finally {
+        fs.chmodSync(locked, 0o700);
+      }
+    },
+  );
 
   it('二进制（前 8KB 含 NUL）→ 返回大小与绝对路径，不含文件内容', () => {
     // PNG 签名 + IHDR 块头（长度字段里就有 NUL）
@@ -487,9 +558,9 @@ describe('skill/loader readSkillResource（readResource 的 Layer 3）', () => {
     expect(() => read('../secret/nope')).toThrow('资源路径越界');
     expect(() => read(path.join(secretDir, 'nope'))).toThrow('资源路径越界');
     // 父目录也不在：校验没有可校验的对象——什么都没列、没读，只是文案不是「越界」
-    // （目录形态报「目录不存在」，文件形态照旧「资源路径无效」）
+    // （目录形态报「目录不存在」，文件形态报「文件不存在」）
     expect(() => read('../nope/x/')).toThrow('目录不存在：../nope/x/');
-    expect(() => read('../nope/x.md')).toThrow('资源路径无效');
+    expect(() => read('../nope/x.md')).toThrow('文件不存在：../nope/x.md');
   });
 
   it.skipIf(process.platform === 'win32')('指向技能目录外的符号链接（文件 / 目录）同样拒绝', () => {
