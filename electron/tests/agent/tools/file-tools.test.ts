@@ -379,6 +379,19 @@ describe('agent/builtin-tools getVirtualToolDefs（skill 渐进式披露）', ()
     const readResource = defs.find((d) => d.name === 'readResource')!;
     expect(readResource.inputSchema.required).toEqual(['skill', 'path']);
   });
+
+  // 2026-12-22 §6.6：loadSkill 的返回内容开头带技能目录与附带文件清单（SkillRegistry.loadFull）——
+  // 说明里要告诉模型，否则它不知道目录信息在返回内容的哪里
+  it('loadSkill 的说明写明返回内容开头给出技能目录的绝对路径与附带文件清单', () => {
+    const skillDir = path.join(skillTmp, 's3');
+    fs.mkdirSync(skillDir);
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: s3\ndescription: x\n---\n正文');
+    const registry = new SkillRegistry();
+    registry.register(skillDir);
+
+    const loadSkill = getVirtualToolDefs(registry).find((d) => d.name === 'loadSkill')!;
+    expect(loadSkill.description).toContain('返回内容开头给出技能目录的绝对路径与附带文件清单');
+  });
 });
 
 describe('agent/builtin-tools getDispatchToolDefs（主→子调度工具）', () => {

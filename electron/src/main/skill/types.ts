@@ -22,6 +22,6 @@ export interface SkillDefinition extends SkillFrontmatter {
   slug: string;
   /** skill 包在磁盘上的绝对路径（读取附加资源时作为基准目录） */
   cachePath: string;
-  /** Markdown 正文（不含 frontmatter），即 loadFull 返回的内容 */
+  /** Markdown 正文（不含 frontmatter）；loadFull 返回的是技能目录头部（bundled-files.ts）+ 这段正文 */
   body: string;
 }

@@ -52,15 +52,17 @@ export interface RuntimeSkillRef {
  * 渐进式披露虚拟工具定义（loadSkill / readResource）。
  * 仅当 registry 已注册至少一个 skill 时返回，避免向 LLM 暴露必然失败的虚拟工具。
  *
- * 这两个工具的「执行」没有真正的副作用——loadSkill 返回 SKILL.md 正文（Layer 2），
- * readResource 返回资源文件文本（Layer 3）——具体执行在 runtime-entry 的 executeTool 路由。
+ * 这两个工具的「执行」没有真正的副作用——loadSkill 返回技能目录头部（目录 + 附带文件
+ * 清单）与 SKILL.md 正文（Layer 2），readResource 返回资源文件文本（Layer 3）——具体执行在
+ * runtime-entry 的 executeTool 路由。
  */
 export function getVirtualToolDefs(skillRegistry: SkillRegistry): LLMToolDef[] {
   if (skillRegistry.list().length === 0) return [];
   return [
     {
       name: 'loadSkill',
-      description: '加载指定技能的完整指令到上下文。当任务匹配某技能描述时调用。',
+      description:
+        '加载指定技能的完整指令到上下文。当任务匹配某技能描述时调用。返回内容开头给出技能目录的绝对路径与附带文件清单。',
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string', description: '技能名（slug）' } },

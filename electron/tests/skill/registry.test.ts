@@ -48,6 +48,34 @@ describe('skill/registry', () => {
     expect(registry.list()).toHaveLength(1);
   });
 
+  // 2026-12-22 §6.5：loadFull 从「正文」变为「头部 + 正文」——头部给出技能目录与附带文件
+  // 清单（bundled-files.ts），模型才知道 SKILL.md 里的 scripts/… 相对哪个目录
+  it('loadFull 以 [技能目录] <cachePath> 开头、含清单行、原正文完整跟在头部之后', () => {
+    const skillDir = path.join(tmpDir, 'header-skill');
+    fs.mkdirSync(path.join(skillDir, 'refs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: header-skill\ndescription: 带目录\n---\n# 正文内容\n步骤1',
+    );
+    fs.writeFileSync(path.join(skillDir, 'refs', 'checklist.md'), '# 检查清单\n');
+
+    const registry = new SkillRegistry();
+    registry.register(skillDir);
+    const full = registry.loadFull('header-skill');
+
+    // 第一行是技能目录：cachePath 原样输出（不解析符号链接——tmpdir 在 macOS 上是链接）
+    expect(full.startsWith(`[技能目录] ${skillDir}\n`)).toBe(true);
+    // 清单行在头部里
+    const header = full.slice(0, full.length - '# 正文内容\n步骤1'.length);
+    expect(header.split('\n')).toContain('refs/（1）');
+    expect(header.split('\n')).toContain('  checklist.md（15）'); // '# 检查清单\n' 的 UTF-8 字节数
+    // 头部以空行结尾；原正文一字不差、只出现一次
+    expect(full.endsWith('\n\n# 正文内容\n步骤1')).toBe(true);
+    expect(full.match(/# 正文内容/g)).toHaveLength(1);
+    // SKILL.md 是正文本身，不在清单里
+    expect(header).not.toContain('SKILL.md（');
+  });
+
   it('loadResource 读取附加资源文件（Layer 3）', () => {
     const skillDir = path.join(tmpDir, 'res-skill');
     fs.mkdirSync(skillDir);
