@@ -6,7 +6,9 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
-## [未发布] — 沙箱默认放行、只拒核心（macOS seatbelt profile 倒成默认放行，Docker 默认可用）
+## [未发布] — 沙箱默认放行、只拒核心（alpha.100 打包；macOS seatbelt profile 倒成默认放行，Docker 默认可用）
+
+`2.1.0-alpha.100`。本日打包覆盖 12-21 之后合入的这一批特性（沙箱默认放行、只拒核心）；账本就是本节。整分支评审的修复波之后没有重做隔离真机验收，待负责人定的几项见下文「门禁与悬置」里的「仍待负责人」。
 
 依据 spec `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`（附录 A 为独立评审后的修订 R1–R4、附录 B 为实施期修订 B1–B14〔含执行期补立的 Task 4b 与执行期发现的已知限制〕；已知边界见其 §12）与计划 `docs/plans/2026-12-20-sandbox-default-allow-core-deny.md`（任务 1–5、执行期补立的 4b、任务 6 文档与任务 7 全量门禁与隔离真机验收；实施期修订记在任务里——任务 2–4b 有专门的「实施期修订」段，任务 1 与任务 5 是就地改写的正文与括注）。分支 `feat/sandbox-default-allow-core-deny`（基线 `main@deed6755`，代码提交 `05f3fbf5` … `9f132617`，2026-12-21；整分支评审修复波 `da41b396` … `ce716f41`，2026-12-22——设计附录 B 的 B14，修复之后**没有重做隔离真机验收**、全量门禁另派取数——已于 2026-12-22 取数，见「门禁与悬置」）；消费面矩阵 `.omo/feature-matrices/2026-12-19-sandbox-default-allow-core-deny.md`（gitignored）；执行台账 `.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/progress.md`（gitignored）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.98`）。** 背景：2026-12-13 至 12-18 的「鹈鹕踩单车视频生成」会话里，agent 要用硬件编码器出视频，`AVAssetWriter` 与 VideoToolbox 的像素缓冲池全部报 -6662、Metal 拿不到设备，多轮试探后只能下载 ffmpeg 做 CPU 软渲染，成片粗糙。根因只有一条：现行 profile 是 `(deny default)` 加一张允许清单、没有放行 `iokit-open`；同一成因还带来一批与安全无关的限制（给自己起的子进程发信号全部 EPERM、POSIX 共享内存不可用等，2026-12-18 在本机实测）。负责人的立场（2026-12-19）：除核心安全外都不应限制，否则是体验问题。**全量门禁与隔离真机验收（计划 Task 7）已执行（2026-12-21）——门禁数字与验收结论见下「门禁与悬置」与小节末尾；下列各项的行为证据是单元 / 集成套件里的锁，真机上的 GPU 与硬件编码、`open`、Apple Events 三项已随验收有了结论。**
 
