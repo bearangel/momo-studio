@@ -434,6 +434,19 @@ const PROTECTED_ONLY_CMD = `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not pe
 const MIXED_AUTOSTART_CMD =
   `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; `
   + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
+// 残留修复 R2（2026-12-22）：对自启动条目的祖先目录自身的操作被内核拒绝（祖先 literal deny，整分支评审
+// 修复波 A1），报错行给的是祖先路径。三种真实形态（原样取自 fix-wave-evidence/r2-probe-before.log，路径换成
+// 当前 home）——同样只回显、不写任何真文件。
+const AUTOSTART_ANCESTOR = path.join(os.homedir(), '.config');
+const ANCESTOR_ONLY_CMDS = [
+  `echo 'mkdir: ${AUTOSTART_ANCESTOR}: Operation not permitted' >&2; exit 1`,
+  `echo "xattr: [Errno 1] Operation not permitted: '${AUTOSTART_ANCESTOR}'" >&2; exit 1`,
+  // 真实形态是 `<home>/.`（`cp -Rp src/. ~/` 给家目录自身设时间戳）——`.` 是独立的路径段，不是 `<home>./`
+  `echo 'cp: utimensat: ${os.homedir()}/.: Operation not permitted' >&2; exit 1`,
+];
+const ANCESTOR_MIXED_CMD =
+  `echo 'mkdir: ${AUTOSTART_ANCESTOR}: Operation not permitted' >&2; `
+  + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
 
 describe('bash HOME 写拦截提示层（spec §7）', () => {
   itDarwin('沙箱 tag + EPERM 签名 + HOME 特征 → 结果尾部逐字追加 WRITE_BLOCKED_HINT', async () => {
@@ -706,6 +719,121 @@ describe('bash 写授权硬门控等待（spec hard-gate §5）', () => {
     expect(result).toContain('用户已拒绝授权');
     expect(result).not.toContain(PROTECTED_WRITE_HINT);
   });
+
+  // 残留修复 R2（2026-12-22）：整分支评审修复波 A1 给祖先目录加了 literal 写 deny，对祖先目录自身的操作被
+  // 内核拒绝、报错行给的是祖先路径；提示层修前不认它——默认写域下判成普通越界、弹 ~/.config 或 ~ 的授权卡并
+  // 进等待循环，用户放行后 allow 排在 literal deny 之前、仍 EPERM，空转到轮次上限（修前〔A1 之前〕这张卡放得开，
+  // 是修复波自己引入的回归）。判定级的锁见 sandbox-write-hint.test.ts（祖先目录形态）；这里锁 bashOnce 收尾
+  // 在真沙箱 tag 下的接线。
+  itDarwin('祖先目录：只含它（mkdir / xattr / cp utimensat 三种报错行）→ 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    let waitCalls = 0;
+    __setBashWriteWaitForTest({
+      wait: async () => {
+        waitCalls += 1;
+        return { kind: 'denied' as const };
+      },
+    });
+    const tools = new ShellTools();
+    for (const command of ANCESTOR_ONLY_CMDS) {
+      const result = await tools.execute('bash', { command }, ctx);
+      expect(result, command).toContain('sandbox: seatbelt/net-on');
+      expect(result.endsWith(PROTECTED_WRITE_HINT), command).toBe(true);
+      expect(result, command).not.toContain('工作空间外路径写入被沙箱拦截');
+      // 修前：进等待循环、被替身拒绝后结果被换成拒绝文案（那张卡放不开）
+      expect(result, command).not.toContain('用户已拒绝授权');
+    }
+    expect(waitCalls).toBe(0);
+    expect(capturedSends.filter((m) => m.type === 'write-blocked-report')).toHaveLength(0);
+  });
+
+  itDarwin('祖先目录：混有普通路径 → 照常上报与等待，dirs 只有普通路径（没有祖先目录）、不附自启动提示', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
+    const tools = new ShellTools();
+    const result = await tools.execute('bash', { command: ANCESTOR_MIXED_CMD }, ctx);
+    const reports = capturedSends.filter((m) => m.type === 'write-blocked-report');
+    expect(reports).toHaveLength(1);
+    // 修前 dirs 是 [~/.config, ~/.cargo]——第一项是放不开的死卡
+    const cargoDir = path.join(os.homedir(), '.cargo');
+    expect(reports[0]?.dirs).toEqual([fs.existsSync(cargoDir) ? fs.realpathSync(cargoDir) : cargoDir]);
+    expect(result).toContain('用户已拒绝授权');
+    expect(result).not.toContain(PROTECTED_WRITE_HINT);
+  });
+});
+
+// ═══ 对自启动条目的祖先目录自身的操作走真实链路（残留修复 R2，2026-12-22）═══
+// 真实 seatbelt 下 mkdir ~/.config（它不存在时要创建它自己）与 xattr -w … ~/.config 被祖先 literal deny 拒绝，
+// 报错行是内核与工具给的原文（不是回显）：被拒 → 结果尾部逐字附固定提示 → 不上报、不进等待循环。
+// **HOME 指到临时目录**：profile 的清单与祖先清单、子进程的 $HOME、判定的 home 都读它——探针指向
+// <临时 HOME>/.config，不是真实的。建在 /private/var/tmp 而不是 os.tmpdir()：后者在 confined 可写面里。
+describe('bash 对祖先目录自身的操作走真实链路（残留修复 R2）', () => {
+  let tmpHome = '';
+  let origHome: string | undefined;
+  beforeAll(() => {
+    origHome = process.env.HOME;
+    tmpHome = fs.mkdtempSync(process.platform === 'darwin' ? '/private/var/tmp/momo-shelltools-r2-home-' : path.join(os.tmpdir(), 'momo-shelltools-r2-home-'));
+    process.env.HOME = tmpHome; // 最后一步才改 env
+  });
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+  afterEach(() => {
+    __setBashWriteWaitForTest(null);
+    __setNetQueryForTest(null);
+  });
+
+  itDarwin('真实 seatbelt 下 mkdir ~/.config（不存在时）与 xattr -w ~/.config 被拒 → 逐字附固定提示，不上报、不进等待循环', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
+    let waitCalls = 0;
+    __setBashWriteWaitForTest({
+      wait: async () => {
+        waitCalls += 1;
+        return { kind: 'denied' as const };
+      },
+    });
+    const tools = new ShellTools();
+    // ① ~/.config 不存在：mkdir -p 要创建它自己——被祖先 literal deny 拒绝（报错行给的是 ~/.config）
+    fs.rmSync(path.join(tmpHome, '.config'), { recursive: true, force: true });
+    const r1 = await tools.execute('bash', { command: 'mkdir -p "$HOME/.config/momo-probe"' }, ctx);
+    expect(r1).toContain('sandbox: seatbelt/net-on');
+    expect(r1).toMatch(/mkdir: .*\/\.config: Operation not permitted/);
+    // 修前：进等待循环、被替身拒绝后结果被换成拒绝文案（目录：…/.config——放不开的卡）
+    expect(r1.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r1).not.toContain(WRITE_BLOCKED_HINT);
+    expect(r1).not.toContain('用户已拒绝授权');
+    expect(fs.existsSync(path.join(tmpHome, '.config'))).toBe(false);
+    // ② ~/.config 存在：对它自身设扩展属性——同样被祖先 literal deny 拒绝
+    fs.mkdirSync(path.join(tmpHome, '.config'));
+    const r2 = await tools.execute('bash', { command: 'xattr -w com.momo.probe 1 "$HOME/.config"' }, ctx);
+    expect(r2).toContain('sandbox: seatbelt/net-on');
+    expect(r2).toMatch(/xattr: \[Errno 1\] Operation not permitted: '.*\/\.config'/);
+    expect(r2.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r2).not.toContain(WRITE_BLOCKED_HINT);
+    expect(r2).not.toContain('用户已拒绝授权');
+    // 不进等待循环
+    expect(waitCalls).toBe(0);
+  }, 15_000);
 });
 
 // isCovered 源码锁（spec hard-gate §4.2）：防止 bug ① 复活——纯成员判定语义必须

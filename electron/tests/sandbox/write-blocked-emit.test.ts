@@ -176,6 +176,41 @@ describe('inspectEventBatch（spec §5.3）', () => {
     ].join('\n');
     expect(inspectEventBatch([mkStart('c-au5', 'mkdir -p ~/Library/LaunchAgents'), mkResult('c-au5', result)])).toBeNull();
   });
+
+  // 残留修复 R2（2026-12-22）：对自启动条目的祖先目录自身的操作被内核拒绝（祖先 literal deny，整分支评审修复波
+  // A1），报错行给的是祖先路径（~/.config、~）。修前迟到兜底把它当普通越界——整台电脑写域下也推上来一张
+  // ~/.config 或 ~ 的卡（用户放行后 allow 排在 literal deny 之前、仍 EPERM，放不开）。三种报错行是真实 seatbelt
+  // 下的原样（fix-wave-evidence/r2-probe-before.log）。语料只用 home 的字符串拼出，不碰盘。
+  it('只含祖先路径的失败结果不产出授权信号（mkdir / xattr / cp utimensat 三种报错行）', () => {
+    const ancestor = path.join(HOME, '.config');
+    const stderrLines = [
+      `mkdir: ${ancestor}: Operation not permitted`,
+      `xattr: [Errno 1] Operation not permitted: '${ancestor}'`,
+      `cp: utimensat: ${HOME}/.: Operation not permitted`, // 真实形态：`.` 是独立的路径段（cp -Rp src/. ~/）
+    ];
+    stderrLines.forEach((stderrLine, i) => {
+      const resultText = (tail: string): string =>
+        `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderrLine}${tail}`;
+      expect(inspectEventBatch([mkStart(`c-au6-${i}`, 'mkdir ~/.config'), mkResult(`c-au6-${i}`, resultText(''))]), stderrLine).toBeNull();
+      // 子进程收尾的实际形态：结果尾部已附固定提示（提示文本本身不扰动兜底链的判定）
+      expect(inspectEventBatch([mkStart(`c-au7-${i}`, 'mkdir ~/.config'), mkResult(`c-au7-${i}`, resultText(`\n\n${PROTECTED_WRITE_HINT}`))]), stderrLine).toBeNull();
+    });
+  });
+
+  it('祖先路径混有普通路径时 dirs 不含祖先目录', () => {
+    const result = [
+      'exit_code: 1',
+      '',
+      'sandbox: seatbelt/net-on',
+      '',
+      'stderr:',
+      `mkdir: ${path.join(HOME, '.config')}: Operation not permitted`,
+      `cp: ${path.join(HOME, '.cargo')}/registry/a: Operation not permitted`,
+    ].join('\n');
+    const sig = inspectEventBatch([mkStart('c-au8', 'mkdir -p ~/.config && cp x ~/.cargo/registry/a'), mkResult('c-au8', result)]);
+    // 修前是 [~/.config, ~/.cargo]——第一项是放不开的卡
+    expect(sig?.dirs).toEqual([path.join(HOME, '.cargo')]);
+  });
 });
 
 

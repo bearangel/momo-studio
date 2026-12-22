@@ -189,6 +189,15 @@ export const PROTECTED_WRITE_HINT =
  * `x + '/'` 前缀对两者都成立；`~/.zshrc.bak` 这类同前缀的邻居不算）。`others` 是未命中的
  * 原样路径，留给授权。生产里只由下面的 splitProtectedWrite 调它——四处调用点都经那一个
  * 核心（单测直接断言规则）。
+ * 反向规则（残留修复 R2，2026-12-22）：归一后的路径是某个条目的**真祖先**（`entry.startsWith(p + '/')`）
+ * 同样算受保护——与文件写侧 isProtectedWritePath 的反向规则同一判法（tests/sandbox/policy.test.ts 的
+ * 同步锁）。整分支评审修复波 A1 起 profile 对条目的真祖先目录（`~`、`~/Library`、`~/.config`、
+ * `~/.config/fish`）各有一条 literal 写 deny（堵目录改名落位）：对祖先目录自身的操作
+ * （`mkdir ~/.config`、`xattr -w … ~/.config`、`touch ~`、`cp -Rp src/. ~/` 的 `utimensat` 给出的 `~/.`）
+ * 被内核拒绝，报错行给的就是祖先路径——只认正向的话它们被判成普通越界，默认写域下弹 `~/.config` 或 `~` 的
+ * 授权卡；用户放行后 allow 排在 literal deny 之前、仍 EPERM，空转到轮次上限（一张放不开的死卡）。
+ * 比较前两侧都做词法消解（`path.resolve`：`.` / `..` 段与尾部分隔符——`<home>/.` 才等于家目录）与
+ * 下面的 Unicode 归一化；两者都只用于比较。
  * Unicode 归一化（2026-12-22 整分支评审修复波 A10）：darwin 上两侧一起归一到 NFC 再比——与文件写侧的
  * isProtectedWritePath 同一个 nfcIfDarwin、同一个判法（tests/sandbox/policy.test.ts 的同步锁）。APFS 归一化
  * 不敏感，家目录名含可分解字符时 HOME 取 NFC、错误行里的路径用 NFD 拼写（或反过来）是同一个目录；只做
@@ -199,12 +208,14 @@ export function splitProtectedPaths(
   paths: string[],
   protectedPaths: readonly string[],
 ): { others: string[]; protectedHit: boolean } {
-  const protectedFolded = protectedPaths.map(nfcIfDarwin);
+  const protectedFolded = protectedPaths.map((x) => nfcIfDarwin(path.resolve(x)));
   const others: string[] = [];
   let protectedHit = false;
   for (const p of paths) {
-    const folded = nfcIfDarwin(p);
-    const hit = protectedFolded.some((x) => folded === x || folded.startsWith(`${x}/`));
+    const folded = nfcIfDarwin(path.resolve(p));
+    const hit = protectedFolded.some(
+      (x) => folded === x || folded.startsWith(`${x}/`) || x.startsWith(`${folded}/`),
+    );
     if (hit) protectedHit = true;
     else others.push(p);
   }
@@ -215,11 +226,11 @@ export function splitProtectedPaths(
  * 写拦截判定里不带 tag 的核心——四处调用点共用的那一份（2026-12-21 评审修复：此前
  * 两处调用点各拼了一份同形管线）。提取被拦路径 → 剔掉自启动位置 → 归一剩下的；确实
  * 命中过自启动位置、且剩下的归一后为空，才算 protectedOnly。
- * 顺序不可换，让顺序要紧的只有**目录形态**：`~/Library/LaunchAgents/x.plist` 归一后会变成
- * 可授权的 ~/Library，先归一它就不再精确命中清单、protectedOnly 判不成。另两类对顺序
- * 不敏感——文件形态（`~/.zshrc`）归一后仍是它自己、照样精确命中；bash 错误行
- * `/bin/bash: /Users/u/.zshrc: Operation not permitted` 里顺带提取出的 `/bin/bash` 噪声，
- * 两种顺序下都被系统根拒绝清单丢掉，与判定无关。
+ * 顺序不可换（先剔再归一）。反向规则（R2）落地后要紧的是这一类：`~/.config/<x>`、`~/Library/<x>`
+ * 这类与条目无关的普通路径归一后是 HOME 第一级的 `~/.config` / `~/Library`——它们本身是条目的祖先，
+ * 先归一的话这些**可授权**的路径会被当成自启动位置剔掉、不弹卡。文件形态（`~/.zshrc`）归一后仍是
+ * 它自己；bash 错误行 `/bin/bash: /Users/u/.zshrc: Operation not permitted` 里顺带提取出的 `/bin/bash`
+ * 噪声，两种顺序下都不被清单命中、归一后被系统根拒绝清单丢掉，与判定无关。
  * tag 条件不在这里：前台与显式后台由 decideWriteBlock 加，读取门控与迟到兜底的入口各有
  * 一道沙箱化 tag 的门。text 是检测文本（子进程传 stderr + '\n' + stdout，主进程传整段
  * 工具结果）；cwd 提供时相对路径按它归一，缺省时相对 token 跳过。

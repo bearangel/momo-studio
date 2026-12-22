@@ -144,8 +144,8 @@ describe('writeScope + 核心目录清单（2026-11-05 全盘可写 spec §5.3�
 
 // === Task 4b（2026-12-21 裁定）：文件写侧的自启动位置判定，住 policy.ts（叶子模块）===
 // 唯一的调用点：WorkspaceFS 写模式的 assertInWorkspace（传 canonical）——工具的写意图预检与
-// 写方法都从这里过。归一 realpath 优先、resolve 兜底。两条规则：等于条目或在条目之下（与 bash 侧
-// 的 splitProtectedPaths 相同）、是条目的真祖先（文件写侧独有）；darwin / win32 上大小写折叠比较。
+// 写方法都从这里过。归一 realpath 优先、resolve 兜底。两条规则：等于条目或在条目之下、是条目的真祖先
+//（两条 bash 侧的 splitProtectedPaths 都有——反向那条自残留修复 R2 起）；darwin / win32 上大小写折叠比较。
 describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b）', () => {
   it('自启动文件与目录前缀命中；兄弟路径不命中', () => {
     expect(isProtectedWritePath('/h/.zshrc', '/h')).toBe(true);
@@ -225,29 +225,45 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
     }
   });
 
-  // 同步锁：正向那条命中规则（p === x || p.startsWith(x + '/')）在 sandbox-write-hint.ts 的
-  // splitProtectedPaths 里还有一份——policy.ts 不能 import 它（会成环）。两份在「等于条目 / 在
-  // 条目之下 / 与条目无关」三类输入上必须同答案。isProtectedWritePath 另有反向规则（条目的真祖先
-  // 也命中），bash 侧不跟——它是错误文本解析，内核端的强制在 seatbelt profile（逐条目 subpath deny +
-  // 祖先目录 literal deny，后者堵目录改名落位）；大小写折叠也只在文件写侧（bash 侧由 seatbelt 在
-  // 内核层拦、不经这行比较）。所以祖先形态与大小写变体的输入不在这张表里，分别由「反向规则」
-  //「大小写折叠」两条锁把守；Unicode 归一化两侧同做（修复波 A10），由下面那条锁把守。
-  it('与 splitProtectedPaths 的命中规则同步（非祖先形态的输入同一个答案）', () => {
-    const home = '/h';
-    const paths = [
-      '/h/.zshrc',
-      '/h/Library/LaunchAgents/x.plist',
-      '/h/Library/LaunchAgents',
-      '/h/.config/fish/conf.d/01.fish',
-      '/h/.config/nushell',
-      '/h/.zshrc.bak',
-      '/h/Library/Caches',
-      '/h/.config/foo/x.conf',
-      '/h/dev',
-    ];
-    for (const p of paths) {
-      expect(isProtectedWritePath(p, home))
-        .toBe(splitProtectedPaths([p], autostartProtectedPaths(home)).protectedHit);
+  // 同步锁：命中规则在 sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——policy.ts 不能 import 它
+  //（会成环）。正向那条（p === x || p.startsWith(x + '/')）与反向那条（条目的真祖先 x.startsWith(p + '/')）
+  // 两侧都有：反向规则自残留修复 R2（2026-12-22）起 bash 侧同做——整分支评审修复波 A1 给祖先目录加了
+  // literal 写 deny 之后，对祖先目录自身的操作被内核拒绝、报错行给的就是祖先路径，提示层不认它就弹一张
+  // 放不开的授权卡。所以四类输入（等于条目 / 在条目之下 / 条目的真祖先 / 与条目无关）两侧必须同答案。
+  // 大小写折叠只在文件写侧（bash 侧由 seatbelt 在内核层拦、不经这行比较），大小写变体的输入不在这张表里，
+  // 由「大小写折叠」那条锁把守；Unicode 归一化两侧同做（修复波 A10），由下面那条锁把守。
+  // home 取两种拼写各跑一遍：/h 与真实的 /Users/<user> 形态。
+  it('与 splitProtectedPaths 的命中规则同步（含祖先形态的输入——两侧同一个答案）', () => {
+    for (const home of ['/h', '/Users/u']) {
+      const rel = [
+        // 等于条目（文件与目录条目）
+        '.zshrc',
+        '.config/nushell',
+        'Library/LaunchAgents',
+        // 在条目之下
+        'Library/LaunchAgents/x.plist',
+        '.config/fish/conf.d/01.fish',
+        // 条目的真祖先（残留修复 R2）：~、~/Library、~/.config、~/.config/fish
+        '',
+        'Library',
+        '.config',
+        '.config/fish',
+        // 与条目无关
+        '.zshrc.bak',
+        'Library/Caches',
+        '.config/foo/x.conf',
+        'dev',
+      ];
+      for (const r of rel) {
+        const p = r === '' ? home : `${home}/${r}`;
+        const fileSide = isProtectedWritePath(p, home);
+        const bashSide = splitProtectedPaths([p], autostartProtectedPaths(home)).protectedHit;
+        expect(fileSide, `${p} @ ${home}`).toBe(bashSide);
+        // 祖先形态两侧都必须是真命中（不是「两侧都 false」的空转）
+        if (r === '' || r === 'Library' || r === '.config' || r === '.config/fish') {
+          expect(fileSide, `${p} @ ${home} 应命中反向规则`).toBe(true);
+        }
+      }
     }
   });
 

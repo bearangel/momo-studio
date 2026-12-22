@@ -15,6 +15,7 @@ import {
   WRITE_BLOCKED_HINT,
   PROTECTED_WRITE_HINT,
 } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { autostartProtectedPaths } from '../../../src/main/sandbox/policy';
 
 // 2026-10-03 hello-rust 会话实录（seq 964 形态）：cargo 错误全在 stdout、带完整路径
 const CARGO_STDOUT = [
@@ -354,6 +355,69 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  // 残留修复 R2（2026-12-22，整分支评审修复波留下的回归）：祖先目录的内核拒绝没有提示层对应面。整分支
+  // 评审修复波 A1 起 profile 对条目的真祖先目录（~、~/Library、~/.config、~/.config/fish）各有一条 literal 写 deny
+  // （堵目录改名落位）——对这四个目录自身的操作（mkdir ~/.config、xattr -w … ~/.config、touch ~、chmod ~）被内核
+  // 拒绝，报错行给的是祖先路径。提示层此前只认「等于条目或在条目之下」，祖先路径判成普通越界 → 默认写域下弹
+  // ~/.config 或 ~ 的授权卡；用户放行后 allow 排在 literal deny 之前、仍 EPERM，空转到轮次上限——一张放不开的
+  // 死卡（修前〔A1 之前〕这张卡放得开）。修法：splitProtectedPaths 加反向规则——归一后的路径是条目的真祖先也算
+  // 受保护（与文件写侧 isProtectedWritePath 的反向规则同一判法，tests/sandbox/policy.test.ts 的同步锁）。报错行
+  // 是真实 seatbelt 下的原样（fix-wave-evidence/r2-probe-before.log）。
+  it('祖先目录形态：mkdir / xattr / touch / chmod 对 ~ 与 ~/.config 的报错行 → 只算 protectedOnly（两种写域的 tag）；非沙箱 tag 不算', () => {
+    const errs = [
+      'mkdir: /h/.config: Operation not permitted',
+      "xattr: [Errno 1] Operation not permitted: '/h/.config'",
+      'touch: /h: Operation not permitted',
+      'chmod: Unable to change file mode on /h: Operation not permitted',
+      "xattr: [Errno 1] Operation not permitted: '/h'",
+    ];
+    for (const err of errs) {
+      for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+        expect(decideWriteBlock(tag, 'mkdir ~/.config', err, '', '/ws', '/h'), `${tag}：${err}`)
+          .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+      }
+    }
+    // 负控制：宽松模式下同样的输出不算 protectedOnly（没有沙箱，EPERM 是真实权限，不附提示）
+    expect(decideWriteBlock('unsandboxed:x', 'mkdir ~/.config', errs[0]!, '', '/ws', '/h'))
+      .toEqual({ blocked: false, dirs: [], protectedOnly: false });
+  });
+
+  // `cp -Rp src/. ~/` 的报错行是 `cp: utimensat: <home>/.: Operation not permitted`——路径带 `.` 段。
+  // 比较前词法消解（path.resolve）才等于家目录、命中反向规则；不消解的话原样拼写落到归一处变成可授权的 ~，
+  // 弹的就是 ~ 的死卡。others 保留原拼写（归一化只用于比较）。
+  it('带 . 段的祖先路径（<home>/.）比较前词法归一 → 同样命中；splitProtectedPaths 的 others 保留原拼写', () => {
+    for (const tag of ['seatbelt/net-on', 'seatbelt/net-on/fdw']) {
+      expect(decideWriteBlock(tag, 'cp -Rp src/. ~/', 'cp: utimensat: /h/.: Operation not permitted', '', '/ws', '/h'), tag)
+        .toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+    expect(splitProtectedPaths(['/h/.', '/h/./'], ['/h/.zshrc']))
+      .toEqual({ others: [], protectedHit: true });
+    // 四个祖先目录逐个命中（清单按 /h 建）；条目之下的路径仍是正向命中、与条目无关的照常留给授权
+    for (const p of ['/h', '/h/Library', '/h/.config', '/h/.config/fish', '/h/Library/LaunchAgents', '/h/.zshrc']) {
+      expect(splitProtectedPaths([p], autostartProtectedPaths('/h')), p).toEqual({ others: [], protectedHit: true });
+    }
+    for (const p of ['/h/dev', '/h/.config/foo', '/h/.config/f', '/h/L', '/h/.zshrc.bak', '/h/Library/Caches']) {
+      expect(splitProtectedPaths([p], autostartProtectedPaths('/h')), p).toEqual({ others: [p], protectedHit: false });
+    }
+    // 普通路径带 . 段：others 保留原拼写、留给归一（不因比较用的归一而改写）
+    expect(splitProtectedPaths(['/h/.cargo/registry/a'], ['/h/.zshrc']))
+      .toEqual({ others: ['/h/.cargo/registry/a'], protectedHit: false });
+  });
+
+  it('祖先路径混有普通路径 → 只对普通路径弹卡（dirs 里没有祖先目录）', () => {
+    const err = 'mkdir: /h/.config: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
+    expect(decideWriteBlock('seatbelt/net-on', 'mkdir -p ~/.config && cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
+    // 家目录自身混有普通路径同样：~ 不进 dirs
+    const errHome = 'touch: /h: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
+    expect(decideWriteBlock('seatbelt/net-on', 'touch ~ && cp x ~/.cargo/registry/a', errHome, '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: ['/h/.cargo'], protectedOnly: false });
+    // 祖先目录之下的普通路径不是祖先——照常弹卡（卡是 ~/.config，放行后子项写得进）。反向规则落地后「先剔再归一」
+    // 仍不可换：这条路径归一后就是 HOME 第一级的 /h/.config、本身是祖先，先归一的话它被当成自启动位置剔掉、不弹卡
+    expect(decideWriteBlock('seatbelt/net-on', 'mkdir ~/.config/momo-probe', 'mkdir: /h/.config/momo-probe: Operation not permitted', '', '/ws', '/h'))
+      .toEqual({ blocked: true, dirs: ['/h/.config'], protectedOnly: false });
   });
 
   it('签名命中但提取不到路径 → 行为不变（blocked、dirs 空）', () => {

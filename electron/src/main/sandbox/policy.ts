@@ -127,10 +127,13 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  *     `~/.zshrc.bak` 这类同前缀的邻居不算）——与 bash 侧的 splitProtectedPaths 相同；
  *   - 反向：是清单条目的真祖先——rm / mv 一个「包含条目」的父目录（`~/.config/fish`、`~/.config`、
  *     `~/Library`、`~`）同样改动自启动状态。只判正向的话 deletePath(~/.config/fish)、
- *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。bash 侧的提示判定
- *     （splitProtectedPaths）不跟——它是错误文本解析，错误行给的就是条目之下的具体路径；内核端的
- *     强制则同形：macos.ts 对这些祖先目录各渲染一条 literal 写 deny（整分支评审 I1 之前只有逐条目的
- *     subpath deny，「把备好的目录改名到父 / 祖先目录上」落得了位）。副作用可接受：
+ *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。
+ *     bash 侧的提示判定（splitProtectedPaths）自残留修复 R2（2026-12-22）起同跟——此前写它「不跟」的
+ *     理由是「它是错误文本解析，错误行给的就是条目之下的具体路径」，对祖先路径不成立：内核端的强制同形
+ *     （macos.ts 对这些祖先目录各渲染一条 literal 写 deny，整分支评审 I1 之前只有逐条目的 subpath deny，
+ *     「把备好的目录改名到父 / 祖先目录上」落得了位），落地之后 `mkdir ~/.config`、`xattr -w … ~/.config`、
+ *     `touch ~` 被内核拒绝、报错行给的就是祖先路径——提示层不认它就弹一张放不开的授权卡（用户放行后
+ *     allow 排在 literal deny 之前、仍 EPERM）。副作用可接受：
  *     `write_file <已存在的这类目录>` 由 EISDIR 变成固定提示；`mkdir ~/.config` 被拒——目录已存在时
  *     由空操作变成拒绝，不存在时同样被拒（它不存在也要挡住「创建它」这个动作）；bash 侧在祖先
  *     literal deny 落地后同形（`~/.config` 不存在的机器上 `mkdir ~/.config` / `mkdir -p ~/.config/<x>`
@@ -145,9 +148,10 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  * canonical 是 realpath 形态（$HOME 可以是符号链接形态——macOS 的 /var → /private/var、
  * Linux 的 /home → /data/home），清单按 realpath(home) 建才对得上；os.homedir() 的原样拼写
  * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。
- * 正向规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里还有一份——本模块
+ * 正向与反向两条规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里各有一份——本模块
  * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案
- * （反向规则与大小写折叠是文件写侧独有，不在同步锁的表里；Unicode 归一化两侧同做——都调 nfcIfDarwin，在表里）。
+ * （含祖先形态的输入；大小写折叠仍是文件写侧独有，不在同步锁的表里；Unicode 归一化两侧同做——都调
+ * nfcIfDarwin，在表里；bash 侧比较前另做词法消解，本函数经 realpath / resolve 已经做过）。
  */
 /**
  * 路径比较前的 Unicode 归一化（整分支评审 M2，2026-12-22；修复波 A10 起两侧共用）：APFS 归一化不敏感，
