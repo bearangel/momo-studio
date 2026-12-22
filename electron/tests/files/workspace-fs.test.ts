@@ -373,7 +373,12 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
 // realpath（生产同形：真实家目录不在符号链接之下，extra 根又是 realpath 归一后的形态）——macOS 上 mkdtemp
 // 的原样拼写是 /var/…，与归一后的 /private/var/… 不同串，字符串形态对不上 extra 根时走的是普通「路径
 // 越界」而不是逃逸检查，测不到链接。
+// **win32 守卫**（残留修复 R3，2026-12-22）：解析器在 win32 路径语义下一律回 null（设计 B12 第 16 条——junction、
+// `\\?\` 长路径前缀、盘符别名的解析形态不处理，退化保持改前的判法），本组用例锁的是解析器的行为，在 Windows 上没有
+// 可断言的东西——按平台跳过（先例：shell-background.test.ts 等的 itPosix）。不 mock process.platform（会污染全局、
+// 误触发真实 PowerShell）。
 describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
+  const itPosix = process.platform === 'win32' ? it.skip : it;
   let origHome: string | undefined;
   let homeRaw: string;
   let home: string;
@@ -402,7 +407,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
   }
 
   // 第 1 类：悬空链接指向自启动位置 → AutostartWriteError（与「链接指向已存在的 .zshrc」同判）
-  it('第 1 类：悬空链接指向自启动位置（目标尚不存在）→ AutostartWriteError，目标没被建出来——无 extra 根', async () => {
+  itPosix('第 1 类：悬空链接指向自启动位置（目标尚不存在）→ AutostartWriteError，目标没被建出来——无 extra 根', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const logout = path.join(home, '.zlogout');
     const plist = path.join(home, 'Library', 'LaunchAgents', 'evil.plist');
@@ -431,7 +436,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     expect(fs.existsSync(plist)).toBe(false);
   });
 
-  it('第 1 类：相对目标的悬空链接、跨两级链接的悬空链接同样拒绝；rename 的目标端 / deletePath 也拒绝', async () => {
+  itPosix('第 1 类：相对目标的悬空链接、跨两级链接的悬空链接同样拒绝；rename 的目标端 / deletePath 也拒绝', async () => {
     const wfs = new WorkspaceFS(wsDir);
     // 相对目标：链接在 <HOME>/ws 里，../.zlogin 解析到 <HOME>/.zlogin
     const linkRel = path.join(wsDir, 'alias-rel');
@@ -459,7 +464,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
 
   // 第 2 类：悬空链接指向工作空间外的普通路径 → 普通越界（与指向已存在目标的外部链接同判——既有判法是
   // 「符号链接逃逸」，因为路径的字符串形态在工作空间内、由逃逸检查拦）
-  it('第 2 类：悬空链接指向工作空间外的普通路径 → 与指向已存在目标的外部链接同判（符号链接逃逸），目标没被建出来', async () => {
+  itPosix('第 2 类：悬空链接指向工作空间外的普通路径 → 与指向已存在目标的外部链接同判（符号链接逃逸），目标没被建出来', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const existing = path.join(home, 'existing-outside.txt');
     fs.writeFileSync(existing, 'orig\n');
@@ -482,7 +487,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     expect(fs.existsSync(danglingTarget)).toBe(false);
   });
 
-  it('第 2 类：悬空链接指向凭据目录里尚不存在的文件（main 既有的植入面）→ 同样拒，文件没被建出来', async () => {
+  itPosix('第 2 类：悬空链接指向凭据目录里尚不存在的文件（main 既有的植入面）→ 同样拒，文件没被建出来', async () => {
     const wfs = new WorkspaceFS(wsDir);
     fs.mkdirSync(path.join(home, '.ssh'));
     const keys = path.join(home, '.ssh', 'authorized_keys');
@@ -497,7 +502,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
   });
 
   // 第 3 类：链接自身在 extra 根内、目标在两根之外 → 同第 2 类（逃逸检查相对该 extra 根）
-  it('第 3 类：链接自身在 extra 根内、目标在外（悬空）→ 符号链接逃逸，与指向已存在外部目标的链接同判', async () => {
+  itPosix('第 3 类：链接自身在 extra 根内、目标在外（悬空）→ 符号链接逃逸，与指向已存在外部目标的链接同判', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const extra = path.join(home, 'extra-root');
     fs.mkdirSync(extra);
@@ -525,7 +530,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
   });
 
   // 悬空链接指向两根之内的尚不存在路径：合法（resolve 到的落点在根内）——不是「一见悬空链接就拒」
-  it('悬空链接指向工作空间内尚不存在的路径：写得进（落点在根内）', async () => {
+  itPosix('悬空链接指向工作空间内尚不存在的路径：写得进（落点在根内）', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const target = path.join(wsDir, 'not-yet.txt');
     const link = path.join(wsDir, 'alias-inside');
@@ -535,7 +540,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
   });
 
   // 退化路径（裁定要求写清）：循环链接解析不了——保持改前的判法（检查放行，fs 调用自己报 ELOOP），不抛新错
-  it('退化：自指的循环链接解析不了——检查保持改前的判法（不抛），fs 调用自己报 ELOOP', async () => {
+  itPosix('退化：自指的循环链接解析不了——检查保持改前的判法（不抛），fs 调用自己报 ELOOP', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const loop = path.join(wsDir, 'alias-loop');
     fs.symlinkSync('alias-loop', loop);
