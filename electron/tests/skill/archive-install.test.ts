@@ -10,6 +10,8 @@
 //     非法 slug（空 / 含 .. / 含分隔符 / 目录名为 .）
 //   - validateSkillPlans：撞插件技能 / 撞系统预置 / 包内重名 → 抛中文错误；合法不抛
 //   - installSkillArchive：落盘形状与 topLevel、幂等跳过（mtime 不变）、覆盖全量替换、
+//     换入「挪开 → 换入 → 再删」（换入失败恢复旧版本、挪开失败旧版本原样、挪开目录最终删除、
+//     删不掉只告警）、残留按龄清扫（≥ 1 小时回收、1 小时内的不动、校验失败的包不触发）、
 //     校验失败零写入、分类（imported 含 skipped 记、failures 不记、记分类失败只告警）、
 //     写入中途失败（旧版本原样保留、无 .tmp- 残留、单条失败不中断、已落盘的发起重配置）、
 //     分批让出事件循环
@@ -71,6 +73,7 @@ import {
   scanSkillArchive,
   validateSkillPlans,
   type InstalledSkill,
+  type InstallOutcome,
   type SkillPlan,
 } from '../../src/main/skill/archive-install';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
@@ -621,6 +624,314 @@ describe('installSkillArchive', () => {
     expect(outcome.imported[0]!.outcome).toBe('overwritten');
     expect(fs.existsSync(path.join(dir, 'leftover'))).toBe(false);
     expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8')).toContain('Manual');
+  });
+
+  it('换入成功后挪开目录已删除（技能根下无 .old- 残留）', async () => {
+    await installSkillArchive(
+      makeArchive({ 'clean/SKILL.md': SKILL_MD('Clean', '旧版'), 'clean/scripts/old.py': 'old' }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    const outcome = await installSkillArchive(
+      makeArchive({ 'clean/SKILL.md': SKILL_MD('Clean', '新版') }),
+      'v2.zip',
+      'zip',
+      { skillsDir },
+    );
+    expect(outcome.failures).toEqual([]);
+    expect(outcome.imported[0]!.outcome).toBe('overwritten');
+    // 新版本在位；挪开的旧版本删掉了，技能目录下只剩它（没有 .old- / .tmp- 残留）
+    expect(fs.readFileSync(path.join(skillsDir, 'clean', 'SKILL.md'), 'utf-8')).toContain('新版');
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['clean']);
+  });
+
+  it('换入失败（第二个 rename 抛错）：旧版本仍在原位且内容未变、临时目录已清理、该技能落 failures、错误信息可读', async () => {
+    const dir = path.join(skillsDir, 'swap-fail');
+    await installSkillArchive(
+      makeArchive({
+        'swap-fail/SKILL.md': SKILL_MD('Swap Fail', '旧版'),
+        'swap-fail/scripts/old.py': 'old',
+      }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    const oldHash = fs.readFileSync(path.join(dir, '.sha256'), 'utf-8');
+    // 重配置是 fire-and-forget：先等预装那一次落到替身上，再清计数
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    mockReconfigureAll.mockClear();
+
+    // 第二个 rename = 把临时目录改名成目标目录 → 抛 EPERM（Windows 上杀软正扫着新文件时的形态）
+    const realRename = fs.renameSync;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((...args: Parameters<typeof fs.renameSync>) => {
+      if (path.basename(String(args[0])).startsWith('.tmp-')) {
+        throw Object.assign(
+          new Error("EPERM: operation not permitted, rename '…/.tmp-x' -> '…/swap-fail'"),
+          { code: 'EPERM' },
+        );
+      }
+      return Reflect.apply(realRename, undefined, args);
+    });
+    let outcome: Awaited<ReturnType<typeof installSkillArchive>>;
+    try {
+      outcome = await installSkillArchive(
+        makeArchive({ 'swap-fail/SKILL.md': SKILL_MD('Swap Fail', '新版') }),
+        'v2.zip',
+        'zip',
+        { skillsDir },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(outcome.imported).toEqual([]);
+    expect(outcome.failures.map((f) => f.slug)).toEqual(['swap-fail']);
+    // 旧版本仍在原位、内容未变（安装标记也是旧的）
+    expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8')).toContain('旧版');
+    expect(fs.readFileSync(path.join(dir, 'scripts', 'old.py'), 'utf-8')).toBe('old');
+    expect(fs.readFileSync(path.join(dir, '.sha256'), 'utf-8')).toBe(oldHash);
+    // 临时目录已清理，也没有挪开目录残留
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['swap-fail']);
+    // 错误信息说清了发生了什么、旧版本在哪
+    expect(outcome.failures[0]!.reason).toBe(
+      "换入新版本失败，旧版本已恢复原位：EPERM: operation not permitted, rename '…/.tmp-x' -> '…/swap-fail'",
+    );
+    // 没有技能落盘 → 不发起重配置
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('挪开失败（第一个 rename 抛错）：旧版本原样、临时目录已清理、落 failures', async () => {
+    const dir = path.join(skillsDir, 'move-fail');
+    await installSkillArchive(
+      makeArchive({
+        'move-fail/SKILL.md': SKILL_MD('Move Fail', '旧版'),
+        'move-fail/scripts/old.py': 'old',
+      }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    const oldHash = fs.readFileSync(path.join(dir, '.sha256'), 'utf-8');
+    const past = new Date('2020-01-02T03:04:05.000Z');
+    fs.utimesSync(path.join(dir, 'SKILL.md'), past, past); // 旧版本连 mtime 都不该动
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    mockReconfigureAll.mockClear();
+
+    // 第一个 rename = 把旧版本挪到旁边 → 抛 EACCES
+    const realRename = fs.renameSync;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((...args: Parameters<typeof fs.renameSync>) => {
+      if (path.basename(String(args[1])).includes('.old-')) {
+        throw Object.assign(
+          new Error("EACCES: permission denied, rename '…/move-fail' -> '…/.move-fail.old-x'"),
+          { code: 'EACCES' },
+        );
+      }
+      return Reflect.apply(realRename, undefined, args);
+    });
+    let outcome: Awaited<ReturnType<typeof installSkillArchive>>;
+    try {
+      outcome = await installSkillArchive(
+        makeArchive({ 'move-fail/SKILL.md': SKILL_MD('Move Fail', '新版') }),
+        'v2.zip',
+        'zip',
+        { skillsDir },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(outcome.imported).toEqual([]);
+    expect(outcome.failures).toEqual([
+      {
+        slug: 'move-fail',
+        reason: "挪开旧版本失败，旧版本原样保留：EACCES: permission denied, rename '…/move-fail' -> '…/.move-fail.old-x'",
+      },
+    ]);
+    // 旧版本原样：内容、mtime、安装标记都没动
+    expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8')).toContain('旧版');
+    expect(fs.statSync(path.join(dir, 'SKILL.md')).mtime).toEqual(past);
+    expect(fs.readFileSync(path.join(dir, 'scripts', 'old.py'), 'utf-8')).toBe('old');
+    expect(fs.readFileSync(path.join(dir, '.sha256'), 'utf-8')).toBe(oldHash);
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['move-fail']);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('安装开始时清掉 mtime ≥ 1 小时的 .tmp-* / .old-* 残留，1 小时内的不动', async () => {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    /** 造一个目录（里面有一个文件），可把目录自身的 mtime 拨到过去 */
+    const makeResidue = (name: string, dirMtime?: Date): string => {
+      const dir = path.join(skillsDir, name);
+      fs.mkdirSync(path.join(dir, 'x'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'x', 'f.txt'), 'residue');
+      if (dirMtime) fs.utimesSync(dir, dirMtime, dirMtime);
+      return dir;
+    };
+    /** 清扫是异步的：给它落地的时间，之后「不该删的还在」才算数 */
+    const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 50));
+    const staleTmp = makeResidue('.tmp-stale', twoHoursAgo);
+    const staleOld = makeResidue('.some-skill.old-11111111-2222-3333-4444-555555555555', twoHoursAgo);
+    const freshTmp = makeResidue('.tmp-fresh');
+    const freshOld = makeResidue('.other-skill.old-66666666-7777-8888-9999-aaaaaaaaaaaa');
+    const unrelatedDot = makeResidue('.unrelated', twoHoursAgo); // 点开头，但不是这两种残留
+    // mtime 很旧的已装技能：更不是清扫对象（清扫若只按龄不认名字，会把它排进删除、还会和随后的换入撞车）
+    const installedOld = path.join(skillsDir, 'installed-old');
+    fs.mkdirSync(installedOld, { recursive: true });
+    fs.writeFileSync(path.join(installedOld, 'SKILL.md'), SKILL_MD('Installed Old', 'd'));
+    fs.writeFileSync(path.join(installedOld, '.sha256'), 'deadbeef');
+    fs.utimesSync(installedOld, twoHoursAgo, twoHoursAgo);
+
+    // 校验失败的包不触发清扫——校验先于一切写盘
+    seedPluginSkill('superpowers', 'brainstorming');
+    await expect(
+      installSkillArchive(
+        makeArchive({ 'brainstorming/SKILL.md': SKILL_MD('Brainstorming', '副本') }),
+        'b.zip',
+        'zip',
+        { skillsDir },
+      ),
+    ).rejects.toThrow('已提供技能 brainstorming');
+    await settle();
+    expect(fs.existsSync(staleTmp)).toBe(true);
+    expect(fs.existsSync(staleOld)).toBe(true);
+
+    await installSkillArchive(
+      makeArchive({ 'sweeper/SKILL.md': SKILL_MD('Sweeper', 'd') }),
+      's.zip',
+      'zip',
+      { skillsDir },
+    );
+    await vi.waitFor(() => {
+      expect(fs.existsSync(staleTmp)).toBe(false);
+      expect(fs.existsSync(staleOld)).toBe(false);
+    });
+    await settle();
+    // 1 小时内的不动；不是这两种残留的目录（点开头的、已装技能）再旧也不动；本次安装的技能照常在
+    for (const kept of [freshTmp, freshOld, unrelatedDot]) {
+      expect(fs.existsSync(path.join(kept, 'x', 'f.txt'))).toBe(true);
+    }
+    expect(fs.existsSync(path.join(installedOld, 'SKILL.md'))).toBe(true);
+    expect(fs.readdirSync(skillsDir).sort()).toEqual([
+      '.other-skill.old-66666666-7777-8888-9999-aaaaaaaaaaaa',
+      '.tmp-fresh',
+      '.unrelated',
+      'installed-old',
+      'sweeper',
+    ]);
+  });
+
+  it('换入成功后挪开目录删不掉只告警（安装照常成功）；它不被当成已装技能，按龄清扫会回收', async () => {
+    const oldDir = path.join(skillsDir, 'aside-left');
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await installSkillArchive(
+      makeArchive({ 'aside-left/SKILL.md': SKILL_MD('Aside Left', '旧版') }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    // 旧版本是「两小时前」装的：目录自身的 mtime 很旧
+    fs.utimesSync(oldDir, twoHoursAgo, twoHoursAgo);
+    // 最终那一步 rmSync(挪开目录) 抛 EBUSY
+    const realRm = fs.rmSync;
+    const spy = vi.spyOn(fs, 'rmSync').mockImplementation((...args: Parameters<typeof fs.rmSync>) => {
+      if (String(args[0]).includes('.old-')) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked, rmdir'), { code: 'EBUSY' });
+      }
+      return Reflect.apply(realRm, undefined, args);
+    });
+    let outcome: Awaited<ReturnType<typeof installSkillArchive>>;
+    try {
+      outcome = await installSkillArchive(
+        makeArchive({ 'aside-left/SKILL.md': SKILL_MD('Aside Left', '新版') }),
+        'v2.zip',
+        'zip',
+        { skillsDir },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(outcome.failures).toEqual([]);
+    expect(outcome.imported[0]!.outcome).toBe('overwritten');
+    // 留下的挪开目录：名字是 .<slug>.old-<uuid>，有一条告警
+    const leftovers = fs.readdirSync(skillsDir).filter((name) => name.includes('.old-'));
+    expect(leftovers).toHaveLength(1);
+    const asideDir = path.join(skillsDir, leftovers[0]!);
+    expect(leftovers[0]).toMatch(/^\.aside-left\.old-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    const warnTexts = vi.mocked(logger.warn).mock.calls.map((call) => String(call[0]));
+    expect(warnTexts.filter((text) => text.includes('挪开的旧版本删除失败'))).toHaveLength(1);
+    // 挪开目录的 mtime 是「挪开那一刻」，不是旧版本上次的 mtime——并发的按龄清扫靠它不把刚挪开的
+    // 旧版本当残留（旧目录自身的 mtime 在改名前后都不动的话，它会立刻满足「满 1 小时」）
+    expect(fs.statSync(asideDir).mtimeMs).toBeGreaterThan(Date.now() - 5_000);
+    // 点开头：listInstalled 不把它当成已装技能
+    expect(zipUploader.listInstalled().filter((s) => s.source === 'custom').map((s) => s.slug)).toEqual([
+      'aside-left',
+    ]);
+    // 按龄清扫回收：拨到 2 小时前，再装一个别的技能
+    fs.utimesSync(asideDir, twoHoursAgo, twoHoursAgo);
+    await installSkillArchive(
+      makeArchive({ 'next-one/SKILL.md': SKILL_MD('Next One', 'd') }),
+      'n.zip',
+      'zip',
+      { skillsDir },
+    );
+    await vi.waitFor(() => expect(fs.existsSync(asideDir)).toBe(false));
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['aside-left', 'next-one']);
+  });
+
+  it('长安装进行到一半时另一个安装开始：按龄清扫回收陈旧残留，但不碰它进行中的临时目录', async () => {
+    // 只假 Date（setImmediate 与文件系统照常）：安装 A 从「现实时间 3 小时后」起算，每次让出之后把时钟
+    // 拨快 2 小时——A 的临时目录的真实 mtime 在假时钟看来早就过了龄，全靠写入途中不断刷新
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const realRm = fs.promises.rm;
+    const rmSpy = vi
+      .spyOn(fs.promises, 'rm')
+      .mockImplementation((...args: Parameters<typeof fs.promises.rm>) => Reflect.apply(realRm, undefined, args));
+    // 断言失败时安装可能还在跑：finally 里等它们落定，别把后台动作（落盘、重配置）漏给后面的用例
+    const pending: Array<Promise<InstallOutcome>> = [];
+    try {
+      vi.setSystemTime(new Date(Date.now() + 3 * 60 * 60 * 1000));
+      const stale = path.join(skillsDir, '.tmp-stale');
+      fs.mkdirSync(path.join(stale, 'x'), { recursive: true }); // 上次崩溃留下的残留
+      fs.writeFileSync(path.join(stale, 'x', 'f.txt'), 'residue');
+
+      const entries: Record<string, string> = { 'long-a/SKILL.md': SKILL_MD('Long A', 'd') };
+      for (let i = 0; i < 600; i++) entries[`long-a/assets/f${i}.txt`] = 'x'; // 600 个文件 → 让出 6 次
+      const installA = installSkillArchive(makeArchive(entries), 'a.zip', 'zip', { skillsDir });
+      pending.push(installA);
+      // installA 同步跑到第一个让出点才返回，此时 A 的临时目录已在
+      const tmpA = path.join(skillsDir, fs.readdirSync(skillsDir).find((name) => name.startsWith('.tmp-'))!);
+      for (let i = 0; i < 3; i++) {
+        vi.setSystemTime(new Date(Date.now() + 2 * 60 * 60 * 1000));
+        // 让事件循环转一圈：A 的续体先跑（写下一批之前把临时目录刷成「现在」），再轮到本用例
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(fs.existsSync(tmpA)).toBe(true);
+
+      // 时钟已拨快 9 小时，此刻安装 B 开始。B 只有一个文件、不让出，同步就跑完——它的清扫已经做完
+      const installB = installSkillArchive(
+        makeArchive({ 'short-b/SKILL.md': SKILL_MD('Short B', 'd') }),
+        'b.zip',
+        'zip',
+        { skillsDir },
+      );
+      pending.push(installB);
+      const swept = rmSpy.mock.calls.map((call) => String(call[0]));
+      expect(swept).toContain(stale); // 真正陈旧的残留回收
+      expect(swept).not.toContain(tmpA); // 进行中的临时目录不碰
+
+      const [outA, outB] = await Promise.all([installA, installB]);
+      expect(outA.failures).toEqual([]);
+      expect(outA.imported[0]!.files).toBe(601);
+      expect(outB.failures).toEqual([]);
+      expect(fs.readdirSync(path.join(skillsDir, 'long-a', 'assets'))).toHaveLength(600);
+      await vi.waitFor(() => expect(fs.existsSync(stale)).toBe(false));
+    } finally {
+      rmSpy.mockRestore();
+      vi.useRealTimers();
+      await Promise.allSettled(pending);
+    }
   });
 
   it('校验失败 → 零写入（目标目录不存在）', async () => {

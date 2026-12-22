@@ -7,7 +7,8 @@
 //     产出 SkillPlan（确认卡与「已装且内容相同」的判断都读它）。
 //   - validateSkillPlans：撞名拦截（插件已提供的技能 / 系统预置技能 / 包内重名），抛中文错误。
 //   - installSkillArchive：校验阶段整包全有或全无、零写入 → 写入阶段逐技能落盘，单条 I/O
-//     失败不中断（旧版本原样保留、落 failures）。
+//     失败不中断（旧版本原样保留、落 failures）。换入是「挪开 → 换入 → 再删」：旧目录先改名
+//     挪到旁边，新目录改名进来失败就把旧目录改回原名——任何一步失败旧版本都在。
 //
 // 导入纪律：对 agent/runtime-registry 只做调用期动态 import（reconfigureAfterSkillWrite）——
 // 静态边会让 skill/ 模块进入运行时注册表的静态闭包而成环（设计 §4）。
@@ -86,6 +87,13 @@ const SKILL_MD = 'SKILL.md';
 const YIELD_EVERY_FILES = 100;
 /** 落盘临时目录的前缀——点开头，listInstalled 不列 */
 const TMP_DIR_PREFIX = '.tmp-';
+/** 换入时旧版本挪到旁边的目录名中缀：.<slug>.old-<uuid>——点开头，listInstalled 不列 */
+const ASIDE_DIR_INFIX = '.old-';
+/**
+ * 残留清扫的龄期门槛：目录 mtime 距今满这么久才回收。按龄不按「见到就删」——界面安装与
+ * agent 安装可能同时在跑，无条件删会删掉别人进行中的临时目录、刚挪开的旧版本。
+ */
+const RESIDUE_MIN_AGE_MS = 60 * 60 * 1000;
 
 /** 归档里一个将落盘的文件：rel 相对技能根 */
 interface SkillFile {
@@ -294,6 +302,8 @@ export async function installSkillArchive(
 
   // ── 写入阶段：逐技能，单条失败不中断 ──
   const skillsDir = opts.skillsDir ?? resolveSkillsDir();
+  // 放在校验之后：校验不过的包连残留都不碰
+  sweepStaleResidue(skillsDir);
   const imported: InstalledSkill[] = [];
   const failures: InstallOutcome['failures'] = [];
   // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置
@@ -350,7 +360,7 @@ export async function installSkillArchive(
 
 /** 把一个技能的文件集写进临时目录，再换入目标目录。任何一步失败都带着异常返回，临时目录已删。 */
 async function writeSkillDir(skill: ScannedSkill, targetDir: string): Promise<void> {
-  // 临时目录与目标目录同一父目录：最后的 rename 不跨卷；点开头，listInstalled 不列
+  // 临时目录与目标目录同一父目录：换入时的 rename 不跨卷；点开头，listInstalled 不列
   const tmpDir = path.join(path.dirname(targetDir), `${TMP_DIR_PREFIX}${crypto.randomUUID()}`);
   try {
     fs.mkdirSync(tmpDir, { recursive: true });
@@ -364,23 +374,118 @@ async function writeSkillDir(skill: ScannedSkill, targetDir: string): Promise<vo
       fs.writeFileSync(dest, file.data);
       written += 1;
       if (written % YIELD_EVERY_FILES === 0) {
-        // 让出事件循环：解压与写盘仍在主进程、总耗时不变，但大包安装期间界面不冻结
+        // 让出事件循环：解压与写盘仍在主进程、总耗时不变，但大包安装期间界面不冻结。
+        // 顺手刷新临时目录自身的 mtime——往子目录里写文件不会动它，不刷的话长安装会被按龄清扫当成残留
+        touchDir(tmpDir);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
-    // 全部写完才写安装标记；然后删旧目录、把临时目录改名为目标目录（设计 §6.1 落盘第 4 步）。
-    // 到 rmSync 之前失败：只丢临时目录，旧版本原样。从 rmSync 起旧版本不再有保证——删到一半
-    // 失败、或删完之后改名失败（Windows 上杀软正扫着新文件时会这样）都只能落 failures 让用户重装。
+    // 全部写完才写安装标记，然后换入
     fs.writeFileSync(path.join(tmpDir, HASH_MARK), skill.hash);
-    fs.rmSync(targetDir, { recursive: true, force: true });
-    fs.renameSync(tmpDir, targetDir);
+    swapIntoPlace(tmpDir, targetDir);
   } catch (err) {
+    // 临时目录还在（换入之前失败）就删掉；挪开的旧目录由 swapIntoPlace 自己恢复原名或说明去向
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       /* 尽力 */
     }
     throw err;
+  }
+}
+
+/**
+ * 把写好的临时目录换入目标位置——挪开 → 换入 → 再删，任何一步失败旧版本都在：
+ *   1. 目标存在就先改名挪到旁边（.<slug>.old-<uuid>）。这一步失败直接抛：旧版本原位没动。
+ *   2. 临时目录改名成目标目录。失败就把挪开的旧版本改回原名再抛；恢复也失败时旧版本仍在
+ *      挪开的目录里——错误信息里写明路径，另留一条 warn。
+ *   3. 换入成功后删掉挪开的旧目录——尽力而为，失败只 warn（点开头，listInstalled 不列，
+ *      按龄清扫会回收）。
+ */
+function swapIntoPlace(tmpDir: string, targetDir: string): void {
+  const slug = path.basename(targetDir);
+  let asideDir: string | null = null;
+  if (fs.existsSync(targetDir)) {
+    asideDir = path.join(path.dirname(targetDir), `.${slug}${ASIDE_DIR_INFIX}${crypto.randomUUID()}`);
+    try {
+      fs.renameSync(targetDir, asideDir);
+    } catch (err) {
+      throw new Error(`挪开旧版本失败，旧版本原样保留：${errMessage(err)}`);
+    }
+    // 不赌各平台改名会不会动目录自身的 mtime：刷成现在，免得并发的按龄清扫把刚挪开的旧版本当残留
+    touchDir(asideDir);
+  }
+  try {
+    fs.renameSync(tmpDir, targetDir);
+  } catch (err) {
+    if (asideDir !== null) {
+      try {
+        fs.renameSync(asideDir, targetDir);
+      } catch (restoreErr) {
+        logger.warn('技能换入失败，旧版本恢复原名也失败（旧版本仍在挪开的目录里）', {
+          slug,
+          asideDir,
+          error: errMessage(restoreErr),
+        });
+        throw new Error(`换入新版本失败，旧版本未能恢复原名、留在 ${asideDir}：${errMessage(err)}`);
+      }
+    }
+    throw new Error(`换入新版本失败${asideDir !== null ? '，旧版本已恢复原位' : ''}：${errMessage(err)}`);
+  }
+  if (asideDir !== null) {
+    try {
+      fs.rmSync(asideDir, { recursive: true, force: true });
+    } catch (err) {
+      logger.warn('挪开的旧版本删除失败（不会被当成已装技能，按龄清扫会回收）', {
+        asideDir,
+        error: errMessage(err),
+      });
+    }
+  }
+}
+
+/** 把目录自身的 mtime 刷成现在：残留清扫按它判龄。刷不动就算了——大不了按目录原本的 mtime 判。 */
+function touchDir(dir: string): void {
+  const now = new Date();
+  try {
+    fs.utimesSync(dir, now, now);
+  } catch {
+    /* 尽力而为 */
+  }
+}
+
+/** 挪开的旧版本目录名：.<slug>.old-<uuid>（中缀同 ASIDE_DIR_INFIX） */
+const ASIDE_DIR_RE = /^\..*\.old-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** 落盘留下的残留目录名：写到一半的临时目录 .tmp-*，或挪开的旧版本 .<slug>.old-<uuid> */
+function isResidueName(name: string): boolean {
+  return name.startsWith(TMP_DIR_PREFIX) || ASIDE_DIR_RE.test(name);
+}
+
+/**
+ * 残留清扫：上次崩溃 / 失败留下的落盘临时目录与挪开的旧版本，目录 mtime 距今满
+ * RESIDUE_MIN_AGE_MS 才回收。异步删、不等它——清残留不该拖慢这次安装，也不该让它失败。
+ */
+function sweepStaleResidue(skillsDir: string): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+  } catch {
+    return; // 技能目录还没有 / 读不了 = 没有可清的
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    // 只认目录（不跟随符号链接）、只认这两种名字
+    if (!entry.isDirectory() || !isResidueName(entry.name)) continue;
+    const residue = path.join(skillsDir, entry.name);
+    try {
+      if (now - fs.statSync(residue).mtimeMs < RESIDUE_MIN_AGE_MS) continue;
+    } catch {
+      continue; // stat 不了（刚被别的安装清掉）就不管
+    }
+    void fs.promises.rm(residue, { recursive: true, force: true }).catch((err) =>
+      logger.warn('技能目录残留清理失败', { dir: residue, error: errMessage(err) }),
+    );
   }
 }
 
