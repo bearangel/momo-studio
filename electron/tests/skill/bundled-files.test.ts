@@ -13,8 +13,9 @@
 //   - 点开头的条目（.sha256 / .DS_Store / .git）、符号链接不列也不计数
 //   - 目录不存在 / 读不了：只有头部四行，不抛
 //   - 只扫一遍：每个目录读一次、每个条目 stat 一次；遍历按清单顺序（目录在前、名字升序）
-//   - 访问条目预算（R28）：一次扫描最多访问 2 万个条目，超出的子目录不再往下读——
-//     被截断的目录计数是下界，渲染成（N+）并向祖先传播；预算内的目录仍精确
+//   - 访问条目预算（R28）：一次扫描最多访问 2 万个条目——预算逐个条目地用，用完之后不再读
+//     下一个子目录、大目录里余下的条目也不再处理；被截断的目录计数是下界，渲染成（N+）
+//     并向祖先传播；预算内的目录仍精确
 //   - 叶子约束：bundled-files.ts 只依赖 node:fs / node:path
 //
 // 定值（80 / 12 / 各句文案）在用例里写字面量、不读生产常量——读了常量，「把上限改成
@@ -28,6 +29,7 @@ import {
   SKILL_DIR_EXPAND_CHILDREN,
   SKILL_FILE_LIST_MAX_LINES,
   SKILL_FILE_SCAN_MAX_ENTRIES,
+  __setSkillFileScanBudgetForTest,
   buildSkillHeader,
   listBundledFiles,
 } from '../../src/main/skill/bundled-files';
@@ -77,6 +79,52 @@ function headerLines(dir: string, slug: string): string[] {
     `- 读文本文件：readResource(skill="${slug}", path="references/xxx.md")；path 是目录时返回该目录的清单。`,
     `- 运行脚本、复制模板或其它二进制文件：用 bash 写绝对路径，如 python3 "${dir}/scripts/xxx.py"。当前目录是工作空间；不要往技能目录里写，产物写到工作空间。`,
   ];
+}
+
+/** 测试这边的独立数法：递归数一个目录里的普通文件（不看清单一眼，自己走一遍；点开头的不算） */
+function countFiles(dir: string): number {
+  let n = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    if (entry.isDirectory()) n += countFiles(path.join(dir, entry.name));
+    else if (entry.isFile()) n += 1;
+  }
+  return n;
+}
+
+/** 测试这边的独立数法：整棵树全部走一遍会访问多少个条目（readdir 读到的名字都算，含点开头的） */
+function countAllEntries(dir: string): number {
+  let n = 0;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    n += 1;
+    if (entry.isDirectory()) n += countAllEntries(path.join(dir, entry.name));
+  }
+  return n;
+}
+
+/**
+ * 清单里每个目录行的数字都要对得上：不带 + 的是精确值（== 实际文件数），带 + 的是下界
+ * （≤ 实际文件数）。缩进行的路径挂在它上面最近的一层目录上。
+ */
+function expectDirectoryCounts(root: string, lines: string[]): number {
+  let parent = '';
+  let checked = 0;
+  for (const line of lines) {
+    const top = /^([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
+    const child = /^  ([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
+    const m = top ?? child;
+    if (!m) continue;
+    const rel = top ? m[1]! : `${parent}/${m[1]!}`;
+    if (top) parent = m[1]!;
+    const shown = Number(m[2]);
+    const actual = countFiles(path.join(root, rel));
+    if (m[3] === '+') expect(shown, `${rel} 带 +：下界`).toBeLessThanOrEqual(actual);
+    else expect(shown, `${rel} 不带 +：精确`).toBe(actual);
+    checked += 1;
+  }
+  // 自检：确实检查到了目录行（正则失效时会在这里红，不会悄悄恒绿）
+  expect(checked).toBeGreaterThan(0);
+  return checked;
 }
 
 /** 在技能根目录下写 n 个一层文件 f000.txt …（每个 1 字节）；先清掉上一轮的 */
@@ -389,52 +437,6 @@ describe('skill/bundled-files 访问条目预算', () => {
     for (let i = 0; i < count; i++) touch(`${rel}/f${i}`);
   }
 
-  /** 测试这边的独立数法：递归数一个目录里的普通文件（不看清单一眼，自己走一遍；点开头的不算） */
-  function countFiles(dir: string): number {
-    let n = 0;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isDirectory()) n += countFiles(path.join(dir, entry.name));
-      else if (entry.isFile()) n += 1;
-    }
-    return n;
-  }
-
-  /** 测试这边的独立数法：整棵树全部走一遍会访问多少个条目（readdir 读到的名字都算，含点开头的） */
-  function countAllEntries(dir: string): number {
-    let n = 0;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      n += 1;
-      if (entry.isDirectory()) n += countAllEntries(path.join(dir, entry.name));
-    }
-    return n;
-  }
-
-  /**
-   * 清单里每个目录行的数字都要对得上：不带 + 的是精确值（== 实际文件数），带 + 的是下界
-   * （≤ 实际文件数）。缩进行的路径挂在它上面最近的一层目录上。
-   */
-  function expectDirectoryCounts(root: string, lines: string[]): number {
-    let parent = '';
-    let checked = 0;
-    for (const line of lines) {
-      const top = /^([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
-      const child = /^  ([^\s（]+)\/（(\d+)(\+?)）$/.exec(line);
-      const m = top ?? child;
-      if (!m) continue;
-      const rel = top ? m[1]! : `${parent}/${m[1]!}`;
-      if (top) parent = m[1]!;
-      const shown = Number(m[2]);
-      const actual = countFiles(path.join(root, rel));
-      if (m[3] === '+') expect(shown, `${rel} 带 +：下界`).toBeLessThanOrEqual(actual);
-      else expect(shown, `${rel} 不带 +：精确`).toBe(actual);
-      checked += 1;
-    }
-    // 自检：确实检查到了目录行（正则失效时会在这里红，不会悄悄恒绿）
-    expect(checked).toBeGreaterThan(0);
-    return checked;
-  }
-
   beforeAll(() => {
     bigRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-budget-'));
     fs.writeFileSync(path.join(bigRoot, 'SKILL.md'), 'x');
@@ -545,6 +547,146 @@ describe('skill/bundled-files 访问条目预算', () => {
     expect(visited).toBeGreaterThanOrEqual(SKILL_FILE_SCAN_MAX_ENTRIES);
     expect(visited).toBeLessThanOrEqual(SKILL_FILE_SCAN_MAX_ENTRIES - 1 + last);
     expect(last).toBe(677); // 最后读的是 s05（677 个文件）
+  });
+});
+
+describe('skill/bundled-files 访问条目预算：目录里逐个条目地用', () => {
+  // 预算做成测试可注入的小值（__setSkillFileScanBudgetForTest），不必真建两万个文件。
+  // 这里的根目录不放 SKILL.md、也不放点开头的条目（除特别说明的那条）——访问条目数就等于
+  // lstatSync 的调用次数，断言可以写成等式。
+  let root: string;
+
+  /** 建 count 个 1 字节的文件：<prefix><三位序号>.txt（放进 dir） */
+  function makeFiles(dir: string, prefix: string, count: number): void {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < count; i++) {
+      fs.writeFileSync(path.join(dir, `${prefix}${String(i).padStart(3, '0')}.txt`), 'x');
+    }
+  }
+
+  /** 这些文件在清单里的行（每个 1 字节） */
+  function fileLines(prefix: string, count: number): string[] {
+    return Array.from({ length: count }, (_, i) => `${prefix}${String(i).padStart(3, '0')}.txt（1）`);
+  }
+
+  /** 跑一次清单，顺带数文件系统调用：stat 是 lstatSync 的调用次数，reads 是 readdirSync 的调用次数 */
+  function scan(): { lines: string[]; stat: number; reads: number } {
+    const lstatSpy = vi.spyOn(fs, 'lstatSync');
+    const readdirSpy = vi.spyOn(fs, 'readdirSync');
+    const lines = listBundledFiles(root).split('\n');
+    return { lines, stat: lstatSpy.mock.calls.length, reads: readdirSpy.mock.calls.length };
+  }
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-budget-small-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    // 用完必须恢复，否则影响同一进程里的后续用例。注入口不存在（导入进来是 undefined）时用例正文
+    // 已经红在同一个 TypeError 上——钩子里不再抛一次，否则外层删 skillDir 的钩子会被跳过、临时目录留在盘上
+    if (typeof __setSkillFileScanBudgetForTest === 'function') __setSkillFileScanBudgetForTest(undefined);
+  });
+
+  it('平铺的大目录：预算用完后余下的条目不再 stat——访问条目数恰好钳在预算上，目录行是（N+）且 N ≤ 实际文件数', () => {
+    __setSkillFileScanBudgetForTest(30);
+    makeFiles(path.join(root, 'flat'), 'f', 100); // 100 个文件、没有子目录：直接子项 > 12，不会被展开
+    const { lines, stat, reads } = scan();
+    // 根的 1 个条目（flat）+ flat 里轮到的 29 个 = 30：一个不多、一个不少
+    expect(stat).toBe(30);
+    expect(stat).toBeLessThanOrEqual(30 + SKILL_DIR_EXPAND_CHILDREN);
+    expect(reads).toBe(2); // 根与 flat 各读一次；余下 71 个条目没有再碰
+    expect(lines).toEqual([TITLE, 'flat/（29+）']);
+    // 下界 29 ≤ 实际文件数 100
+    expect(countFiles(path.join(root, 'flat'))).toBe(100);
+  });
+
+  it('根目录自己平铺：顶层条目处理到预算用完，没处理的计入末行的 N（N = 没列出的 + 没处理的）', () => {
+    __setSkillFileScanBudgetForTest(100);
+    makeFiles(root, 'f', 200);
+    const { lines, stat } = scan();
+    // 处理到第 100 个条目就停（200 个条目没有逐个 stat）
+    expect(stat).toBe(100);
+    expect(lines).toHaveLength(80);
+    // 行数上限照旧：标题 + 78 个条目
+    expect(lines.slice(1, 79)).toEqual(fileLines('f', 78));
+    // 没列出 22 个（处理了但排不下）+ 没处理 100 个
+    expect(lines[79]).toBe('（另有 122 项未列出，用 readResource 列目录）');
+  });
+
+  it('根目录的条目没处理完时，清单没到 80 行也有末行说明（此时 N 只是没处理的）', () => {
+    __setSkillFileScanBudgetForTest(40);
+    makeFiles(root, 'f', 100);
+    const { lines, stat } = scan();
+    expect(stat).toBe(40);
+    expect(lines).toEqual([TITLE, ...fileLines('f', 40), '（另有 60 项未列出，用 readResource 列目录）']);
+  });
+
+  it('直接子项 ≤ 12 的目录照常处理完、不受预算影响（超出预算的余量不超过 12），计数精确', () => {
+    __setSkillFileScanBudgetForTest(4);
+    makeFiles(path.join(root, 'small'), 'f', 12);
+    const { lines, stat } = scan();
+    // 根的 1 个条目 + small 的 12 个 = 13 = 预算 4 + 9
+    expect(stat).toBe(13);
+    expect(stat).toBeLessThanOrEqual(4 + SKILL_DIR_EXPAND_CHILDREN);
+    expect(lines).toEqual([TITLE, 'small/（12）', ...fileLines('f', 12).map((line) => `  ${line}`)]);
+  });
+
+  it('预算恰好在大目录的最后一个条目上用完：不算截断（计数精确、不带 +）', () => {
+    __setSkillFileScanBudgetForTest(14);
+    makeFiles(path.join(root, 'flat'), 'f', 13); // 根 1 个 + flat 13 个 = 14
+    expect(scan().lines).toEqual([TITLE, 'flat/（13）']);
+  });
+
+  it('目录里按名字升序处理：预算用完时留下的是名字靠前的条目（不取决于系统给的目录顺序）', () => {
+    __setSkillFileScanBudgetForTest(14);
+    // 15 个条目（> 12）：10 个点开头的排最前、各计一次访问；其后 a、b、c 与两个特殊名字——
+    // 按码点序 U+10000 在 U+E000 之前，按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）反之
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(root, `.h${i}`), 'x');
+    for (const name of ['a.txt', 'b.txt', 'c.txt', '\u{10000}.txt', '\uE000.txt']) {
+      fs.writeFileSync(path.join(root, name), 'x');
+    }
+    const { lines } = scan();
+    // 访问条目：10（点开头）+ a、b、c、U+10000 = 14 → U+E000.txt 没处理到
+    expect(lines).toEqual([
+      TITLE,
+      'a.txt（1）',
+      'b.txt（1）',
+      'c.txt（1）',
+      '\u{10000}.txt（1）',
+      '（另有 1 项未列出，用 readResource 列目录）',
+    ]);
+  });
+
+  it('条目没处理完的目录不展开子项（子项清单不完整），只给带 + 的计数', () => {
+    __setSkillFileScanBudgetForTest(6);
+    makeFiles(path.join(root, 'assets'), 'f', 20);
+    makeFiles(root, 'x', 3);
+    // 根 4 个条目 → 4；assets 读 20 个名字、只处理得到 2 个 → 6
+    const { lines, stat } = scan();
+    expect(stat).toBe(6);
+    expect(lines).toEqual([TITLE, 'assets/（2+）', ...fileLines('x', 3)]);
+  });
+
+  it('根目录的条目没处理完、又一个都列不出来（处理到的那几个都是点开头的）：清单只有标题与末行说明', () => {
+    __setSkillFileScanBudgetForTest(5);
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(root, `.h${i}`), 'x'); // 排最前、各计一次访问
+    makeFiles(root, 'f', 3);
+    // 13 个条目：处理了 5 个点开头的就到预算 → 3 个文件没处理到。
+    // 点开头的条目计访问、但不 stat——所以 stat 是 0 次（这条用例里访问条目数 ≠ stat 次数）
+    const { lines, stat } = scan();
+    expect(stat).toBe(0);
+    expect(lines).toEqual([TITLE, '（另有 3 项未列出，用 readResource 列目录）']);
+  });
+
+  it('下界向祖先传播：第三层的平铺目录被截断，第二层、第一层的计数都带 +', () => {
+    __setSkillFileScanBudgetForTest(10);
+    makeFiles(path.join(root, 'top', 'mid', 'flat'), 'f', 40);
+    // 根 1 → top 1 → mid 1 → flat 读 40 个名字、处理 7 个 → 10
+    const { lines, stat } = scan();
+    expect(stat).toBe(10);
+    expect(lines).toEqual([TITLE, 'top/（7+）', '  mid/（7+）']);
+    expect(expectDirectoryCounts(root, lines)).toBe(2);
   });
 });
 
