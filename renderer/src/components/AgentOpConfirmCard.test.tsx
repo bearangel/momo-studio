@@ -7,8 +7,8 @@
 //     after-only（主进程构建侧恒省略 before）无箭头无删除线
 //   - 成员目标的卡不再出现「确认后自动重启该成员」（2026-12-02 起改配置不停机）；
 //     updateProfile 只带 model 时主进程把目标标成 member（2026-12-15 成员级模型配置）
-//   - installSkill（2026-12-22 技能包安装通道）：目标也是 skill，标题「… 请求安装技能」+ 来源行——
-//     按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分
+//   - installSkill（2026-12-22 技能包安装通道）：目标也是 skill，标题「请求安装技能」（不带主语——
+//     agentName 是来源地址）+ 来源行——按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分
 //   - Tier A：遮罩消费 ui/Dialog 的 OVERLAY_CLASS（关系锁）；点遮罩 / Esc 均不消散
 //   - a11y：aria-modal + 挂载后焦点移入卡内（不做 focus trap）
 //   - 双按钮 → store.reply → replyAgentOpConfirm；TTL 到点 interval 清扫
@@ -144,10 +144,11 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
 
   // 技能包安装通道（spec 2026-12-22 §6.4）：installSkill 的目标也是 skill，但它是「装一个现成的包」
   // 而不是「改一个已装的技能」——标题与目标行按 op 区分。载荷照主进程 buildConfirmPayload('installSkill')
-  // 的产出形状（构建侧由 resource-ops 测试锁）：照 updateSkill 的既有做法，agentName 一栏放的是这次
-  // 操作的对象——这里是来源（url 原文或 zipPath 绝对路径），target.name 是同一个值；adds 一行一个将
-  // 安装的技能；fieldChanges 列 source（与可选的 category）
-  it('installSkill → 标题「… 请求安装技能」、来源行给出地址、「+ 技能 <slug>」行、风险说明在场', () => {
+  // 的产出形状（构建侧由 resource-ops / resource-ops-bridge 测试锁）：照 updateSkill 的既有做法，agentName
+  // 一栏放的是这次操作的对象——这里是来源（url 原文或 zipPath 绝对路径），拼进标题不成话，所以标题
+  // 不带主语、来源放在目标行（2026-12-23 裁定）；fieldChanges 只在给了分类时列 category（来源不再
+  // 在这里重复出现）
+  it('installSkill 给了分类 → 标题恰为「请求安装技能」（不拼地址）、来源行、「+ 技能 <slug>」行、字段变更区只有中文标签的「分类」一行、风险说明在场', () => {
     const SOURCE = 'https://github.com/octo/office-skills';
     render(<AgentOpConfirmCard />);
     push(
@@ -157,27 +158,53 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
           target: { kind: 'skill', name: SOURCE },
           adds: [{ field: 'skills', ref: 'ppt-master' }],
           removes: [],
-          fieldChanges: [
-            { field: 'source', after: SOURCE },
-            { field: 'category', after: '办公' },
-          ],
+          fieldChanges: [{ field: 'category', after: '办公' }],
         },
         riskNote: '将安装第三方技能（含指令与脚本）到本机；将覆盖已装技能：deck-builder',
       }),
     );
-    expect(screen.getByRole('alertdialog', { name: `${SOURCE} 请求安装技能` })).toBeInTheDocument();
+    // 标题不带主语——agentName 是来源地址 / 路径，拼上去成「<地址> 请求安装技能」
+    expect(screen.getByRole('alertdialog', { name: '请求安装技能' })).toBeInTheDocument();
+    expect(screen.getByText('请求安装技能')).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog', { name: `${SOURCE} 请求安装技能` })).not.toBeInTheDocument();
     // 目标行是来源——不是 updateSkill 那句「目标：技能「…」」（改动前 target.kind === 'skill' 一律走它）
     expect(screen.getByText(`来源：${SOURCE}`)).toBeInTheDocument();
     expect(screen.queryByText(`目标：技能「${SOURCE}」`)).not.toBeInTheDocument();
+    // 来源只在来源行里出现：地址不单独占一行（字段变更区不再列 source）
+    expect(screen.queryByText(SOURCE)).not.toBeInTheDocument();
     // 「+ 技能 <slug>」行走既有渲染：加号 success 色、字段标签「技能」、将安装的 slug
     expect(screen.getByText('变更内容')).toBeInTheDocument();
     expect(screen.getByText('+')).toHaveClass('text-status-success');
     expect(screen.getByText('技能')).toBeInTheDocument();
     expect(screen.getByText('ppt-master')).toBeInTheDocument();
+    // 字段变更区：标签是中文「分类」而不是键名 category，且只有这一行
+    const rows = screen.getByText('字段变更').parentElement!.querySelectorAll('.grid');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('分类');
+    expect(rows[0]).toHaveTextContent('办公');
+    expect(screen.queryByText('category')).not.toBeInTheDocument();
+    expect(screen.queryByText('source')).not.toBeInTheDocument();
     // 风险说明在场（恒确认的理由：安装第三方技能 = 把它的指令与脚本写到本机）
     expect(
       screen.getByText('将安装第三方技能（含指令与脚本）到本机；将覆盖已装技能：deck-builder'),
     ).toBeInTheDocument();
+  });
+
+  // 分类是可选的（不要求 agent 为分类打断安装）——没给分类时主进程不列 fieldChanges，卡上没有字段变更区
+  it('installSkill 没给分类 → 没有「字段变更」区（来源只在来源行出现）', () => {
+    const SOURCE = 'https://github.com/octo/office-skills';
+    render(<AgentOpConfirmCard />);
+    push(
+      payload({
+        requester: { agentName: SOURCE, op: 'installSkill', toolName: 'install_skill' },
+        diff: { target: { kind: 'skill', name: SOURCE }, adds: [{ field: 'skills', ref: 'ppt-master' }], removes: [] },
+        riskNote: '将安装第三方技能（含指令与脚本）到本机',
+      }),
+    );
+    expect(screen.getByRole('alertdialog', { name: '请求安装技能' })).toBeInTheDocument();
+    expect(screen.getByText(`来源：${SOURCE}`)).toBeInTheDocument();
+    expect(screen.queryByText('字段变更')).not.toBeInTheDocument();
+    expect(screen.queryByText(SOURCE)).not.toBeInTheDocument();
   });
 
   it('目标行 workspaceName 缺席 → 回退「当前工作空间」', () => {

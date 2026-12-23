@@ -2380,7 +2380,8 @@ describe('installSkill', () => {
           diff: {
             target: { kind: 'skill', name: zipFile, workspaceName: '测试空间' },
             adds: [{ field: 'skills', ref: 'agree-skill' }],
-            fieldChanges: [{ field: 'source', after: zipFile }, { field: 'category', after: '演示' }],
+            // 字段变更只列有才列的分类——来源在 target（卡上的来源行），不再重复（2026-12-23 裁定）
+            fieldChanges: [{ field: 'category', after: '演示' }],
           },
           riskNote: '将安装第三方技能（含指令与脚本）到本机',
         });

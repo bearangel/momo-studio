@@ -728,14 +728,15 @@ describe('installSkill 的卡前阶段', () => {
     expect(fresh.diff.target).toEqual({ kind: 'skill', name: SOURCE });
     expect(fresh.diff.adds).toEqual([{ field: 'skills', ref: 'a' }, { field: 'skills', ref: 'b' }]);
     expect(fresh.diff.removes).toEqual([]);
-    expect(fresh.diff.fieldChanges).toEqual([{ field: 'source', after: SOURCE }, { field: 'category', after: '数据库' }]);
+    // 字段变更只列有才列的分类（2026-12-23 裁定）：来源已在 target——卡上的来源行——不再在这里重复
+    expect(fresh.diff.fieldChanges).toEqual([{ field: 'category', after: '数据库' }]);
     expect(fresh.riskNote).toBe('将安装第三方技能（含指令与脚本）到本机');
 
     const over = buildConfirmPayload('installSkill', { url: SOURCE }, 'ws-1', {
       ...base, plans: [plan('a'), plan('b')], overwrite: ['a', 'b'], unchanged: [],
     })!;
-    // 没给分类就不列分类行
-    expect(over.diff.fieldChanges).toEqual([{ field: 'source', after: SOURCE }]);
+    // 没给分类就没有字段变更：键整个不出现（照 updateProfile / updateMcp 分支的写法），也不拿来源凑一行
+    expect(over.diff).not.toHaveProperty('fieldChanges');
     expect(over.riskNote).toBe('将安装第三方技能（含指令与脚本）到本机；将覆盖已装技能：a、b');
 
     const same = buildConfirmPayload('installSkill', { zipPath: '/x/skills.zip' }, 'ws-1', {

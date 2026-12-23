@@ -336,6 +336,9 @@ export function buildConfirmPayload(
     if (!prep) return null;
     // 分类只是展示（diff 是展示面）：归一与校验在 prepareInstallSkill 已经做过
     const category = optStr(args['category'])?.trim();
+    // 字段变更只列有才列的分类（2026-12-23 裁定）：来源已在 target——卡上的来源行——不再在这里
+    // 重复占一行；没有可列的就不带 fieldChanges 键（照 updateProfile / updateMcp 分支的写法）
+    const fieldChanges = category ? [{ field: 'category', after: category }] : [];
     const risks = ['将安装第三方技能（含指令与脚本）到本机'];
     if (prep.overwrite.length > 0) risks.push(`将覆盖已装技能：${prep.overwrite.join('、')}`);
     // 全部与已装内容相同才说「将跳过」；有新有旧时只报覆盖清单
@@ -349,10 +352,7 @@ export function buildConfirmPayload(
         // 卡片按既有渲染显示为「+ 技能 <slug>」——载荷形状与渲染层都不改
         adds: prep.plans.map((p) => ({ field: 'skills' as const, ref: p.slug })),
         removes: [],
-        fieldChanges: [
-          { field: 'source', after: prep.source },
-          ...(category ? [{ field: 'category', after: category }] : []),
-        ],
+        ...(fieldChanges.length > 0 && { fieldChanges }),
       },
       riskNote: risks.join('；'),
     };

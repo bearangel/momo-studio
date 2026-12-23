@@ -6,8 +6,8 @@
 // -translate-x/y-1/2 居中——见 CenterPromptLayer.tsx 头注）。
 // 遮罩消费 ui/Dialog 导出的 OVERLAY_CLASS（单一真相源——关系锁见测试）；点击
 // 遮罩/Esc 均不消散——裁决必须显式（拒绝/允许/10 分钟超时主进程侧拒绝）。
-// installSkill（技能包安装通道 2026-12-22 §6.4）→ 「… 请求安装技能」+ 来源行：目标也是 skill，
-// 按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分（变体清单见测试头注）。
+// installSkill（技能包安装通道 2026-12-22 §6.4）→ 「请求安装技能」（不带主语：agentName 是来源地址）+
+// 来源行：目标也是 skill，按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分（变体清单见测试头注）。
 // 定值清单（P1 预览合同，.omo/previews/agent-op-confirm-card.html）：
 // 卡宽 440 / 圆角 8 卡 · 6 diff框按钮 / 内边距 16 卡 · 10 12 diff框 /
 // 字号 14 标题 · 13 正文按钮 · 12 辅助 · 11 大写标签 / 徽标 surface-active 底 +
@@ -35,12 +35,16 @@ const PROFILE_FIELD_LABELS: Record<string, string> = {
   model: '模型',
   skillMd: '技能内容',
   transport: '传输方式',
+  // installSkill 给了分类时列的唯一一行（来源已在目标行，不再进字段变更区）
+  category: '分类',
 };
 
 function cardTitle(p: AgentOpConfirmPayload): string {
   const who = p.requester.agentName;
   if (p.requester.op === 'updateProfile') return `${who} 请求编辑智能体档案`;
-  if (p.requester.op === 'installSkill') return `${who} 请求安装技能`;
+  // installSkill 不带主语：主进程照 updateSkill 的做法把操作对象放进 agentName——这里是来源地址或
+  // zip 路径，拼上去成「<地址> 请求安装技能」；来源由目标行（targetLine）给出
+  if (p.requester.op === 'installSkill') return '请求安装技能';
   if (p.diff.target.kind === 'skill') return `${who} 请求更新技能`;
   if (p.diff.target.kind === 'mcp') return `${who} 请求更新 MCP`;
   return `${who} 请求变更智能体能力`;
