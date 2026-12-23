@@ -905,3 +905,20 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - **真机顺带实得**：网络层失败的人话两条（界面「连接被重置」、agent「网络请求失败」，都不透 `fetch failed`）——本轮到 GitHub 的七次真实下载失败两次；C10 真机复现——下载进行中点停止、下载结束后确认卡照样弹出（停止后 25 秒），拒绝零写入、另有一条吞掉的 `Channel closed` warn；R34 真机复现（`@` 没挂载的技能，`readResource` 报「Skill 不存在」、bash 绝对路径可用）；仓库默认分支的技能根与 Release v8.0.0 资产内容不同（13,219 vs 12,963 个文件）。
 - **待负责人**：Windows 实机（反斜杠长路径在来源行的折行、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 是否自己选对 `install_skill` / `create_skill`；`pip install` 在 macOS 默认写域下会弹写授权卡（设计 §10；本机只有 Python 3.9.6，E4 只证到「命令到达脚本」）；主进程对代理零处理；「断流 30 秒」的真机验证；D1 / D3 是否立项、C10 是否提前。
 - 缺陷只报告、不修；是否沉淀 e2e 由控制者转达后决定。
+
+### 终审修复波（2026-12-23，整分支终审之后）
+
+整分支终审（`757fa79a..3bc74660`）结论 With fixes——0 Critical / 4 Important / 11 Minor（报告 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/final-review-report.md`）。一个修复者、按 A → B → C+D → E → F 分阶段提交（裁定 R41–R45：A 的第二个放大器数 adm-zip 将补建的缺失祖先目录数而不是路径分隔符数；B 用归档摘要不重扫；C 的 `activeIndex` 守卫留给实现者判断〔没加，记为已知边界〕；C / D 按 UI 缺陷修复免前置预览；A–F 全做、E 九项不裁剪）。修复报告与证据：`.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/final-fix-report.md`、`final-fix-evidence/<阶段>/`（gitignored）。FIX_BASE `3bc74660`。
+
+| 阶段 | 提交 | 范围 |
+|---|---|---|
+| A 解析前的上界（终审 I1 / R41） | `7cce76eb` | 叶子模块 `skill-archive-base.ts` 加只读中央目录的预检（条目 30,000 / 缺失祖先目录 20,000）；`archive-install.ts` 一处接线、识别拆两遍（每包技能 200 / 将落盘 1GB）；`archive-install.test.ts` +34（含 13 种形态的对照锁） |
+| B 暂存绑定（I2 / R42） | `ec096bfd` | `InstallPrep.archiveSha256` + 执行阶段比对；界面 Git 导入同形；`resource-ops.test.ts` +4、`git-import.test.ts` +2 |
+| C+D 技能菜单重拉（I4 / D1）、确认卡两处（I3 / D2） | `c49d63d2` | `im/MentionInput.tsx`、`AgentOpConfirmCard.tsx`（纯 renderer）与两个贴源测试 |
+| E1–E8 便宜就修 | `2aa1aada` | zipPath trim、上传广播兜底与条件收窄、`EACCES` 不报不存在、文案走常量、告警带 pathname、前缀表登记、在途闸文案、注释改准 |
+| E9 只补测试 | `20716bb9` | 在途闸释放两连发、两处定时器计数、五处锚定、E3 环境守卫、marketplace `dir`、2.5.0 夹具、内置各册 `loadFull`、换入「恢复也失败」 |
+| F 文档 | （本提交） | 设计稿（§6.1 / §6.4 / §10 括注、附录 C 的 C22–C28）、AGENTS.md 两条、消费面矩阵（行 42–47）、本节 |
+
+与计划的出入：终审任务书 A1 的「哨兵驱动 zip64」与「条目数 + 路径分隔符数」都没有采纳（前者会被「EOCD 不写哨兵、记录里写大数」的归档绕过；后者会把官方包拒掉——R41）；对照锁的公式用 `getEntryCount() - getEntries().length`（`getEntries()` 滤掉了补建项）；B 的界面 Git 导入一并修（R42 裁定做）。既有测试随事实改动的地方（每处的理由见修复报告对应阶段）：`resource-ops.test.ts`「op：安装阶段抛错」的触发方式（B——暂存被写坏的那种情形现在先被摘要绑定拦下）；`error-prefix-contract.test.ts` 里「全角『下载失败：』不得残留」的断言（E6——它现在有生产者；半角那条保留）；`resource-ops-bridge.test.ts` 的在途闸文案三处与两处手搓 `InstallPrep` 补字段（E7 / B）；`git-import.test.ts` 五处子串断言改首尾锚定、`builtin-resync.test.ts` 的 2.5.0 夹具改从冻结名单取（E9）；两处测试注释的「码点序」改准（E8）。A 的既有 54 条用例一条未动。
+
+全量门禁与三处真机定点复验（D1：会话内装好并挂载后 `/` 能引用；D2：192 字本地路径的来源行；I3：40 个技能的确认卡按钮可达）：（终审修复波之后重取）。
