@@ -873,9 +873,9 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 ### 全量门禁取数（2026-12-23，`a45dae28`）
 
-取数在 `a45dae28` 上——最终产品代码 `8137c6f2`，其后只有文档提交。只跑、量、记，没有改产品代码与测试。日志与逐步证据在 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/`（`gate-electron.log` / `gate-renderer.log` / `task-10-evidence/`；gitignored）。
+取数在 `a45dae28` 上——当时的产品代码 `8137c6f2`，其后只有文档提交（**本节的数字是终审修复波之前的取数**——修复波之后已重取，见文末「终审修复波之后的重取」，以那一节为准）。只跑、量、记，没有改产品代码与测试。日志与逐步证据在 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/`（`gate-electron.log` / `gate-renderer.log` / `task-10-evidence/`；gitignored）。
 
-- **构建与静态检查**：`npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`，三者退 0（12:15:31–12:16:37）。`electron/dist/main/skill/archive-install.js` 的修改时间 2026-12-23 12:15:41——取数前是 2026-12-22 23:19:44，早于 `8137c6f2`（2026-12-23 09:55 提交），所以 fork 级用例这次读到的是含最终产品代码的产物。
+- **构建与静态检查**：`npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`，三者退 0（12:15:31–12:16:37）。`electron/dist/main/skill/archive-install.js` 的修改时间 2026-12-23 12:15:41——取数前是 2026-12-22 23:19:44，早于 `8137c6f2`（2026-12-23 09:55 提交），所以 fork 级用例那一遍读到的是含当时产品代码的产物。
 - **两个 workspace 依次各跑一遍**（全量命令后面什么都不加；跑前确认机器上没有别的 vitest / `test.mjs`，负载均值 2.6 / 8 核）：
   - electron（`cd electron && node scripts/test.mjs`，12:17:45–12:20:34）：`Test Files  808 passed | 3 skipped (811)`、`Tests  9855 passed | 19 skipped (9874)`，退 0，`Duration  168.08s`。
   - renderer（`cd renderer && npx pnpm@9.0.0 vitest run`，12:20:34–12:21:31）：`Test Files  316 passed (316)`、`Tests  5294 passed (5294)`，退 0，`Duration  54.74s`。
@@ -921,4 +921,30 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 与计划的出入：终审任务书 A1 的「哨兵驱动 zip64」与「条目数 + 路径分隔符数」都没有采纳（前者会被「EOCD 不写哨兵、记录里写大数」的归档绕过；后者会把官方包拒掉——R41）；对照锁的公式用 `getEntryCount() - getEntries().length`（`getEntries()` 滤掉了补建项）；B 的界面 Git 导入一并修（R42 裁定做）。既有测试随事实改动的地方（每处的理由见修复报告对应阶段）：`resource-ops.test.ts`「op：安装阶段抛错」的触发方式（B——暂存被写坏的那种情形现在先被摘要绑定拦下）；`error-prefix-contract.test.ts` 里「全角『下载失败：』不得残留」的断言（E6——它现在有生产者；半角那条保留）；`resource-ops-bridge.test.ts` 的在途闸文案三处与两处手搓 `InstallPrep` 补字段（E7 / B）；`git-import.test.ts` 五处子串断言改首尾锚定、`builtin-resync.test.ts` 的 2.5.0 夹具改从冻结名单取（E9）；两处测试注释的「码点序」改准（E8）。A 的既有 54 条用例一条未动。
 
-全量门禁与三处真机定点复验（D1：会话内装好并挂载后 `/` 能引用；D2：192 字本地路径的来源行；I3：40 个技能的确认卡按钮可达）：（终审修复波之后重取）。
+终审修复波之后已重取全量门禁（见下节）；三处真机定点复验（D1：会话内装好并挂载后 `/` 能引用；D2：192 字本地路径的来源行；I3：40 个技能的确认卡按钮可达）：（待回填）。
+
+### 终审修复波之后的重取（2026-12-23，`27f360aa`）
+
+终审修复波动了主进程与渲染层的产品代码，上文「全量门禁取数」一节记的数字是修复波之前的取数、不再是最终代码上的数字。本遍在 `27f360aa` 上重取——**最终产品代码 `2aa1aada`**，其后只有测试提交 `20716bb9` 与文档提交 `27f360aa`（`git diff --stat 2aa1aada..HEAD -- electron/src renderer/src electron/resources` 为空）。只跑、量、记，没有改产品代码与测试。日志与逐步证据在 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/`（`fix-gate-electron.log` / `fix-gate-renderer.log` / `fix-gate-evidence/`；gitignored）。
+
+- **构建与静态检查**：`npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`，三者退 0（20:18:00–20:18:53）。取数前 `electron/dist/main/*` 停在 2026-12-23 12:15:41（上一遍取数的产物，早于修复波的 `2aa1aada`〔19:22 提交〕），重建后是 2026-12-23 20:18:05、`renderer/dist/index.html` 是 20:18:34——fork 级用例这次读到的是含修复波的产物（`skill/skill-archive-base.js` 里有 `assertArchiveEntryBudget`，`agent/resource-ops.js` 与 `skill/git-import.js` 里有 `archiveSha256`）。
+- **两个 workspace 依次各跑一遍**（全量命令后面什么都不加；跑前确认机器上没有别的 vitest / `test.mjs`，负载均值 1.3 / 8 核；负责人的 dev 实例在主检出上运行、没有碰）：
+  - electron（`cd electron && node scripts/test.mjs`，20:19:19–20:21:49）：`Test Files  808 passed | 3 skipped (811)`、`Tests  9906 passed | 19 skipped (9925)`，退 0，`Duration  149.21s`。
+  - renderer（`cd renderer && npx pnpm@9.0.0 vitest run`，20:21:58–20:22:47）：`Test Files  316 passed (316)`、`Tests  5300 passed (5300)`，退 0，`Duration  47.39s`。
+- **与两套基线逐项对比**——① 合并基 `main@757fa79a`（同机同环境：electron 805 文件通过 / 3 文件跳过〔共 808〕、9641 用例通过 / 19 跳过〔共 9660〕；renderer 316 文件 / 5292 用例）；② 上一遍取数 `a45dae28`（修复波之前：electron 808 文件 / 9855 用例通过，3 文件 / 19 用例跳过〔共 811 / 9874〕；renderer 316 文件 / 5294 用例）：
+
+  | | 基线 ① `757fa79a` | 上一遍 ② `a45dae28` | 本遍 `27f360aa` | 较 ① | 较 ② |
+  |---|---|---|---|---|---|
+  | electron 测试文件 | 808（805 通过 / 3 跳过） | 811（808 通过 / 3 跳过） | 811（808 通过 / 3 跳过） | +3（全是通过） | 0 |
+  | electron 用例 | 9660（9641 通过 / 19 跳过） | 9874（9855 通过 / 19 跳过） | 9925（9906 通过 / 19 跳过） | +265（全在通过数上） | +51（全在通过数上） |
+  | renderer 测试文件 | 316 | 316 | 316 | 0 | 0 |
+  | renderer 用例 | 5292 | 5294 | 5300 | +8 | +6 |
+
+- **净增的出处**（按日志的文件级结果行逐文件点数；三份 electron 日志与三份 renderer 日志各自求和都与汇总行相同：9925 / 9874 / 9660，5300 / 5294 / 5292）。较上一遍的 51 条都在既有文件里、没有新增文件：`tests/skill/archive-install.test.ts` 54 → 90（+36：归档安装核的上界与预检、嵌套技能根、换入「恢复也失败」的锁）、`tests/agent/resource-ops.test.ts` 123 → 129（+6：`zipPath` trim、归档摘要绑定）、`tests/skill/git-import.test.ts` 45 → 47（+2：界面 Git 导入的摘要绑定）、`tests/resource/ipc-handlers.test.ts` 61 → 63（+2：上传广播的兜底与条件收窄）、`tests/agent/resource-ops-bridge.test.ts` 39 → 40、`tests/im/context-expander.test.ts` 45 → 46、`tests/skill/loader.test.ts` 33 → 34、`tests/skill/builtin-resource-skills.test.ts` 15 → 16、`tests/util/error-prefix-contract.test.ts` 5 → 6（各 +1：「便宜就修」与「只补测试」各项的锁）；修复波还改了 `tests/agent/builtin-resync.test.ts` 与 `tests/skill/bundled-files.test.ts`（用例数不变：5、35）。renderer 较上一遍的 6 条：`AgentOpConfirmCard.test.tsx` 20 → 22（+2：来源行与卡容器的类名契约）、`im/MentionInput.test.tsx` 188 → 192（+4：打开时后台重拉、序号闸、不重复调用、过滤照旧）。与派单点名的落点逐项对上——归档安装核的上界与预检、暂存摘要绑定、`MentionInput` 的重拉、确认卡的类名契约、「便宜就修」各项的锁。较合并基的净增沿用上一节的拆法：electron 多出的 3 个文件仍是那三个新增文件（`archive-install` 90、`bundled-files` 35、`098-momo-install-skill-tool` 6，共 131 条），其余 265 − 131 = 134 条在既有文件里；renderer 的 8 条都在上述两个文件。跳过项与两套基线逐项相同（整文件跳过 3 个 12 条、部分跳过 5 个文件 7 条，共 19，都是平台条件跳过）。
+- **失败判别**：零失败，没有单跑任何文件。深路径断言 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 这次通过（本检出的 Electron 二进制路径 183 字符，断言落在截断点之前；文件 41 条全过、985ms；文件与 `sandbox/win-process-view.ts` 相对合并基零改动）。三条已知的计时偶红这次都没红：`process-registry.test.ts`（20 条，其中 1 条是既有的平台跳过；4794ms）、`shell-background.test.ts`（31 条；58824ms）、`runtime-loop-guard-bg-read.test.ts`（7 条；11339ms），三个文件整体通过。读 dist 的两个 fork 级文件（`runtime-boot-handshake-fork`、`runtime-history-toolcalls`）都实跑、没有 skip。失败类字样（`FAIL` / `Failed Tests` / `Unhandled` / `AssertionError` / `Segmentation` / `SIGKILL` / `SIGSEGV` / `ERR_DLOPEN_FAILED` / `NODE_MODULE_VERSION` / `was compiled against`）在两份日志里逐个 `grep -cF` 都是 0。
+- **改动的测试文件手工 eslint**：`git diff --name-only 757fa79a..HEAD -- electron/tests | grep -E '\.ts$'` 的 38 个文件逐个 `npx eslint --max-warnings 0 <文件>`，0 errors / 0 warnings（比上一遍多 1 个：修复波改动的 `tests/util/error-prefix-contract.test.ts`）。
+- **真实库只读核对**：跑前（20:17:36）跑后（20:24:44）都是 5 个工作空间（`momo-studio` / `sculta` / `ws2` / `暗黑破坏神` / `视频生成测试`），没有测试夹具名；`state.db` 与 `state.db-wal` 的修改时间前后都是 2026-12-23 19:12:22 / 19:57:05（较上一遍取数时变了——负责人的 dev 实例在跑；门禁全程〔含构建〕未再变）。孤儿 worker 0，跑后没有残留的 vitest / `test.mjs` 进程。
+- **导入环**（Task 1 的 `cycles.cjs`，在重建后的 `electron/dist/main` 上数；509 个模块，真静态口径 1871 条相对 require 边、编译产物口径 1885 条）：真静态口径（门禁）4 个环，39 / 8 / 3 / 2，成员与基线 `c1-before.txt`、与上一遍的 `task-10-evidence/step7-c1-after.txt` 都逐字相同（两处 `diff` 均无输出）；自检通过（排除的动态导入编译产物 18 条 = 全树 18 处）。编译产物口径（记录）4 个环，63 / 8 / 3 / 2，与上一遍的 `step7-c2-after.txt` 逐字相同（较基线 61 → 63，新成员仍是 R9 更正记的那两个）。修复波的预检住在叶子模块 `skill/skill-archive-base.ts`——dist 里的静态 `require` 只有 `node:fs` / `node:path` / `js-yaml` / `../util/bundled-runtime`，两种口径下都不在任何环里；`skill/*.js` 在 dist 里没有任何 `require("../agent/…")`，修复波没有新增指向 `agent/*` 的静态边。
+- **顺带一条文档补充（R48）**：设计稿 §10 加一条已知限制——「将落盘字节」的上限管字节、不管哈希的调用次数（技能 × 文件的乘积只被 200 × 30,000 间接封顶；复刻实测约 5.9 秒同步、峰值堆约 500MB，每次安装两遍；有上界、不 OOM；另立项候选：识别第一遍顺手累计 `Σ fileCount` 设闸），AGENTS 架构条目「识别另拆两遍」那句加半句指向它。
+
+本节的提交以 `git log` 为准（它改不了自己的哈希）。
