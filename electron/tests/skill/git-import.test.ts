@@ -23,7 +23,8 @@
 //       <tag>/<file>.zip → zip-direct（按 zip 规则、label = 文件名去 .zip）；非白名单 /
 //       非 https 抛中文错
 //   12. fetchSkillArchive（真实下载实现 + fetch 桩）：停滞 30 秒、总时长 10 分钟、
-//       慢而不断装得完、大小上限、404 / 401 文案、网络层失败（fetch failed / terminated）给人话
+//       慢而不断装得完、大小上限、404 / 401 文案、网络层失败给人话（对齐 util/network-error
+//       的单点：中段是人话、原文进告警日志、cause 保留；超时不经过这层）
 //   13. 扫描阶段撞名（插件技能 / 系统预置）→ scan 拒绝，不建会话
 //
 // 隔离策略（mock 收窄——只 mock 网络边界）：
@@ -58,6 +59,7 @@ import {
 import { MAX_SKILL_ARCHIVE_BYTES } from '../../src/main/skill/skill-archive-base';
 import { closeDb, runMigrations } from '../../src/main/storage/db';
 import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
+import { logger } from '../../src/main/logger';
 import { seedPluginSkill } from './plugin-skill-fixture';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-git-import-${Date.now()}`);
@@ -626,11 +628,11 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
   }
 
   /**
-   * 桩全局 fetch：响应头 200，响应体吐出一块后连接断开——下一次 read() 以 TypeError: terminated
-   * 拒绝。仿真真实形态（2026-12-23 本机探针：服务端在响应头与第一块发出后 destroy 套接字，
-   * Node 的 fetch 给的就是 `TypeError: terminated`，cause UND_ERR_SOCKET）；记下收到的 signal。
+   * 桩全局 fetch：响应头 200，响应体吐出一块后连接断开——下一次 read() 以给定的错误拒绝。
+   * 仿真真实形态（2026-12-23 本机探针：服务端在响应头与第一块发出后 destroy 套接字，
+   * Node 的 fetch 给的就是 `TypeError: terminated`，cause 的 code 是 UND_ERR_SOCKET）；记下收到的 signal。
    */
-  function stubFetchErroringAfterFirstChunk(): void {
+  function stubFetchErroringAfterFirstChunk(error: Error): void {
     vi.stubGlobal(
       'fetch',
       vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
@@ -640,10 +642,21 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
           pull(controller) {
             pulls += 1;
             if (pulls === 1) controller.enqueue(CHUNK);
-            else controller.error(new TypeError('terminated'));
+            else controller.error(error);
           },
         });
         return Promise.resolve(new Response(stream));
+      }),
+    );
+  }
+
+  /** 桩全局 fetch：以给定的错误拒绝——fetch 自己抛错的形态由调用方给（真实的失败形状挂在 cause 链上）；记下收到的 signal */
+  function stubFetchRejecting(error: Error): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        lastSignal = init?.signal;
+        return Promise.reject(error);
       }),
     );
   }
@@ -752,28 +765,134 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     expect(lastSignal?.aborted).toBe(true);
   });
 
-  // ─── 网络层失败给人话 ────────────────────────────────────────────────────────
-  // fetch 自己拒绝（域名解析不了 / 连接被拒 / TLS 失败 / 代理不可达——Node 的 fetch 一律
-  // TypeError: fetch failed）与响应体传到一半连接断开（TypeError: terminated）此前把英文原样冒给
-  // 用户。两条都只包一层中文，原始 message 留在中段；超时与「响应到手就不读」的退出不经过这层
-  //（文案与次序各有锁）。
-  it('fetch 以 TypeError: fetch failed 拒绝 → 文案以「下载失败：」开头，带原始 message 与排查提示', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new TypeError('fetch failed');
-      }),
-    );
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(
-      /^下载失败：fetch failed——请检查网络或代理后重试$/,
-    );
+  // ─── 网络层失败给人话（R37：对齐 util/network-error 的单点）──────────────────
+  // 中段永远是 describeNetworkError(err) 的人话——认得出给短句，认不出是它的回落「网络请求失败」。
+  // Node 的 fetch 对域名解析不了 / 连接被拒 / TLS 失败 / 代理不可达一律同一句 fetch failed，区分原因的
+  // 信息全在 cause 链上，所以它不透出；原始错误只进两处：告警日志（带 host、展开后的原文，不打 URL
+  // 全文）与 cause。超时（自家 abort）与「响应到手就不读」的退出不经过这层——文案与次序各有锁。
+  const DOWNLOAD_FAILED_LOG = '仓库压缩包下载失败';
+  /** 带查询串的地址：核对「URL 全文不进日志」——token 只可能随完整地址泄漏 */
+  const TOKEN_URL = `${ARCHIVE_URL}?token=SECRET-TOKEN-XYZ`;
+
+  /** 「仓库压缩包下载失败」告警：条数 + 交给 electron-log 的 meta（host 与 error 两个字段） */
+  const downloadWarns = (calls: unknown[][]): Array<{ host: string; error: string }> =>
+    calls
+      .filter((call) => call[0] === DOWNLOAD_FAILED_LOG)
+      .map((call) => call[1] as { host: string; error: string });
+
+  it('fetch 以 TypeError: fetch failed（cause: ENOTFOUND）拒绝 → 中段是人话「无法解析域名」；cause 保留；原文进告警日志（带 host，不带 URL 全文）', async () => {
+    const original = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('getaddrinfo ENOTFOUND codeload.github.com'), { code: 'ENOTFOUND' }),
+    });
+    stubFetchRejecting(original);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = (await settle(fetchSkillArchive(TOKEN_URL))) as Error;
+      expect(err).toMatchObject({ message: '下载失败：无法解析域名——请检查网络或代理后重试' });
+      expect(err.message).not.toContain('fetch failed');
+      // 诊断链保留：调用方仍拿得到原始错误（同一个对象）
+      expect(err.cause).toBe(original);
+      // 原文进日志：恰好一条、带 host。交给 electron-log 的 error 是**展开后的文本**——它的渲染只打
+      // Error 的 name / message / stack，不带 cause（2026-12-23 用真实 electron-log 探针核过），
+      // 底层原因要在这里就摊开
+      const warns = downloadWarns(warnSpy.mock.calls);
+      expect(warns).toHaveLength(1);
+      // 不打 URL 全文：整条 meta 里没有查询串的 token（排在 host 断言之前——地址一旦被写进任何字段，
+      // 红在这一条上）
+      expect(JSON.stringify(warns[0])).not.toContain('SECRET-TOKEN-XYZ');
+      expect(warns[0]!.host).toBe('codeload.github.com');
+      expect(typeof warns[0]!.error).toBe('string');
+      expect(warns[0]!.error).toContain('TypeError: fetch failed');
+      expect(warns[0]!.error).toContain('[cause]: Error: getaddrinfo ENOTFOUND codeload.github.com');
+      expect(warns[0]!.error).toContain("code: 'ENOTFOUND'");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
-  it('响应体传到一半连接断开（terminated）→ 同样包成人话', async () => {
-    stubFetchErroringAfterFirstChunk();
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(
-      /^下载失败：terminated——请检查网络或代理后重试$/,
-    );
+  it('响应体传到一半连接断开（terminated，cause: UND_ERR_SOCKET）→ 中段是 describeNetworkError 的回落「网络请求失败」；cause 保留；原文进告警日志', async () => {
+    const original = new TypeError('terminated', {
+      cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+    });
+    stubFetchErroringAfterFirstChunk(original);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = (await settle(fetchSkillArchive(ARCHIVE_URL))) as Error;
+      expect(err).toMatchObject({ message: '下载失败：网络请求失败——请检查网络或代理后重试' });
+      expect(err.cause).toBe(original);
+      const warns = downloadWarns(warnSpy.mock.calls);
+      expect(warns).toHaveLength(1);
+      expect(warns[0]!.error).toContain('terminated');
+      expect(warns[0]!.error).toContain("code: 'UND_ERR_SOCKET'");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('未知形态的错误（没有 cause 的普通 Error）→ 中段回落「网络请求失败」而不是原始 message；cause 保留；原文只在告警日志里', async () => {
+    const original = new Error('boom');
+    stubFetchRejecting(original);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = (await settle(fetchSkillArchive(ARCHIVE_URL))) as Error;
+      expect(err).toMatchObject({ message: '下载失败：网络请求失败——请检查网络或代理后重试' });
+      // 包出来的是普通的 Error（不是第二种类外的错误），message 里没有原始 message
+      expect(err.name).toBe('Error');
+      expect(err.message).not.toContain('boom');
+      expect(err.cause).toBe(original);
+      const warns = downloadWarns(warnSpy.mock.calls);
+      expect(warns).toHaveLength(1);
+      expect(warns[0]!.error).toContain('boom');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('错误文本里自带查询串 token（个别错误形态会把请求地址带进 message）→ 进日志前脱敏', async () => {
+    stubFetchRejecting(new Error('request to https://codeload.github.com/x.zip?token=SECRET-TOKEN-XYZ failed'));
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      await settle(fetchSkillArchive(ARCHIVE_URL));
+      const warns = downloadWarns(warnSpy.mock.calls);
+      expect(warns).toHaveLength(1);
+      // redactSecrets 的口径：整个 `token=<值>` 换成 ***
+      expect(warns[0]!.error).toContain('request to https://codeload.github.com/x.zip?*** failed');
+      expect(warns[0]!.error).not.toContain('SECRET-TOKEN-XYZ');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('地址本身不合法（取不到 host）→ 报错路径上不再抛第二个错：照常包成「下载失败：…」，日志的 host 留空', async () => {
+    const original = new TypeError('fetch failed');
+    stubFetchRejecting(original);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const err = (await settle(fetchSkillArchive('not a url'))) as Error;
+      expect(err).toMatchObject({ message: '下载失败：网络请求失败——请检查网络或代理后重试' });
+      expect(err.cause).toBe(original);
+      const warns = downloadWarns(warnSpy.mock.calls);
+      expect(warns).toHaveLength(1);
+      expect(warns[0]!.host).toBe('');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('超时（自家 abort 让 fetch / read 拒绝的那一份是竞速里的输家）不经过网络层包装：文案原样，也不记「仓库压缩包下载失败」告警', async () => {
+    vi.useFakeTimers();
+    stubFetch({ chunk: CHUNK });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      const settled = settle(fetchSkillArchive(ARCHIVE_URL));
+      await vi.advanceTimersByTimeAsync(FETCH_STALL_MS + 2);
+      expect(await peek(settled)).toMatchObject({ message: '下载停滞超过 30 秒，网络不稳定，请稍后重试' });
+      // 输掉的那一份随 abort 拒绝、走完它的 catch 之后，再数告警
+      await vi.advanceTimersByTimeAsync(0);
+      expect(downloadWarns(warnSpy.mock.calls)).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 

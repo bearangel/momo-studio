@@ -14,12 +14,16 @@
 //
 // 导入纪律：本模块对 agent/runtime-registry 没有任何依赖——落盘后的池内重配置由安装核的
 // reconfigureAfterSkillWrite 调用期动态 import 发起（静态边会让 skill/ 模块进运行时注册表的
-// 静态闭包而成环，设计 §4）。
+// 静态闭包而成环，设计 §4）。网络层失败的人话与脱敏取自 util/ 的两个叶子模块（network-error
+// 只再依赖 error-prefix；redact 无依赖）——仓库内的静态导入闭包里没有回边，不给 skill/ 引入环。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { inspect } from 'node:util';
 import { logger } from '../logger';
 import { resolveTmpDir } from '../paths';
+import { describeNetworkError } from '../util/network-error';
+import { redactSecrets } from '../util/redact';
 import { getSkillsDir, type UploadedSkill } from './zip-uploader';
 import { normalizeOptionalSkillCategory } from './category-rules';
 import {
@@ -117,15 +121,29 @@ export const FETCH_STALL_MS = 30_000;
 export const FETCH_TOTAL_MS = 10 * 60_000;
 
 /**
+ * 告警日志的消息文字：调用方（与测试）按它筛「网络层下载失败」这一类告警
+ */
+const DOWNLOAD_FAILED_LOG = '仓库压缩包下载失败';
+
+/**
  * 网络层失败的人话包装——只挂在两处网络边界上（fetch 调用、流读取），即各自与 timedOut 竞速的那一份。
- * fetch 自己拒绝（Node 的 fetch 一律 TypeError: fetch failed：域名解析不了、连接被拒、TLS 失败、
- * 代理不可达）与响应体传到一半连接断开（TypeError: terminated）都是英文，原样冒给用户看不懂也不知
- * 所措：前面加「下载失败：」、后面接排查提示，原始 message 留在中段（截图 / 日志里仍认得出是哪一类）。
+ * 照 marketplace/installer 的 downloadFile（M2.5 A2）：UI 只收人话，原文只进主进程日志。三件事：
+ *   - 中段永远是 describeNetworkError（util/network-error——同一件事的单点）的人话：认得出给短句
+ *     （无法解析域名 / 连接被拒绝 / 证书校验失败…），认不出是它的回落「网络请求失败」。Node 的 fetch
+ *     对域名解析不了 / 连接被拒 / TLS 失败 / 代理不可达一律同一句 TypeError: fetch failed，区分原因的
+ *     信息全在 cause 链上——原始 message 既不对用户透出，单看也没有诊断价值；
+ *   - 原文进日志：带 host，不打 URL 全文（可能带 token 形态的查询串——同 scanGitRepoSkills 的做法）。
+ *     meta 里不放原始 Error 对象：electron-log 渲染它只打 name / message / stack，不带 cause——底层
+ *     原因恰恰在 cause 链上，所以先展开（inspect）再记，并经 redactSecrets 脱敏；
+ *   - 诊断链保留：新错误挂 { cause: err }，调用方仍拿得到原始错误。
  * 超时（经 timedOut 落定）与「响应到手就不读」的退出不经过这里——文案与次序不变。
  */
-function rethrowAsNetworkFailure(err: unknown): never {
-  const original = err instanceof Error ? err.message : String(err);
-  throw new Error(`下载失败：${original}——请检查网络或代理后重试`);
+function rethrowAsNetworkFailure(err: unknown, host: string): never {
+  logger.warn(DOWNLOAD_FAILED_LOG, {
+    host,
+    error: redactSecrets(inspect(err, { depth: 4 }), { includeQueryToken: true }),
+  });
+  throw new Error(`下载失败：${describeNetworkError(err)}——请检查网络或代理后重试`, { cause: err });
 }
 
 /**
@@ -134,8 +152,8 @@ function rethrowAsNetworkFailure(err: unknown): never {
  *   - 总时长：另设 FETCH_TOTAL_MS 定时器。任一到点就中断连接并以对应的中文报错收口；
  *   - 大小上限：content-length 预检 + 流式累计，超过 MAX_SKILL_ARCHIVE_BYTES 即断；
  *   - 404 / 401 归一为「私有 / 不存在」中文报错；
- *   - 网络层失败（fetch 自己拒绝、响应流中途出错）包成「下载失败：<原始 message>——请检查网络或
- *     代理后重试」（rethrowAsNetworkFailure）；
+ *   - 网络层失败（fetch 自己拒绝、响应流中途出错）包成「下载失败：<人话>——请检查网络或代理后重试」，
+ *     原文进告警日志、cause 保留（rethrowAsNetworkFailure）；
  *   - 状态码不对、声明的大小超限、没有响应体——响应已到手就不读的退出，一律先断开连接再报错。
  */
 export async function fetchSkillArchive(url: string): Promise<Buffer> {
@@ -174,13 +192,26 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     );
     stallTimer.unref();
   };
+  // 日志只记 host：地址本身不合法时留空（它只进日志，不该在报错路径上再抛一个错）
+  let host = '';
+  try {
+    host = new URL(url).host;
+  } catch {
+    // 取不到就留空——原始错误仍进日志
+  }
+  // 网络层失败 → 人话（rethrowAsNetworkFailure）。超时到点后我们自己 abort 让 fetch / read 拒绝的
+  // 那一份是竞速里的输家（人话已经先落定）：原样抛回，不包装、不记告警——这层只管真正的网络层失败
+  const onNetworkFailure = (err: unknown): never => {
+    if (controller.signal.aborted) throw err;
+    return rethrowAsNetworkFailure(err, host);
+  };
   try {
     armStall();
     totalTimer = setTimeout(() => timeOut('下载超过 10 分钟，请检查网络'), FETCH_TOTAL_MS);
     totalTimer.unref();
     const res = await Promise.race([
-      // 人话包装只挂在 fetch 这一份上：超时经 timedOut 落定，不经过它
-      fetch(url, { signal: controller.signal }).catch(rethrowAsNetworkFailure),
+      // 包装只挂在 fetch 这一份上：超时经 timedOut 落定，不经过它
+      fetch(url, { signal: controller.signal }).catch(onNetworkFailure),
       timedOut,
     ]);
     if (res.status === 404 || res.status === 401) failWithoutReading('仓库不存在或为私有，当前仅支持公开仓库');
@@ -193,7 +224,7 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     let total = 0;
     const reader = res.body.getReader();
     for (;;) {
-      const { done, value } = await Promise.race([reader.read().catch(rethrowAsNetworkFailure), timedOut]);
+      const { done, value } = await Promise.race([reader.read().catch(onNetworkFailure), timedOut]);
       if (done) break;
       total += value.byteLength;
       if (total > MAX_SKILL_ARCHIVE_BYTES) failWithoutReading('仓库压缩包超过大小上限（100MB）');
