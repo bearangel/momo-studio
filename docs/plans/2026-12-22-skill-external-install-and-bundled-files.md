@@ -700,8 +700,8 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 隔离实例 + mock 模型 + 构建产物直启；三处文案改动在本任务里截图（P2 事后验收）。素材：官方技能包 `ppt-master-skill-v8.0.0.zip`（20,622,558 字节，Release 资产）。
 
-- [ ] **Step 1：准备**——按 `momo-acceptance` 起隔离实例；官方技能包放在工作空间外的一个目录。本机复现时已下载一份：`/private/var/folders/g0/0vb8n78d4v18wstl_tk1gsw40000gn/T/opencode/ppt-master-probe/skill.zip`（20,622,558 字节；校验 `ls -l` 的字节数）；不在了就从 Release 重新下载（本机约 4 分钟）。
-- [ ] **Step 2：执行设计稿 §9 的七项**，逐项留证据（截图 / 日志行 / `sqlite3` 查询）：
+- [x] **Step 1：准备**——按 `momo-acceptance` 起隔离实例；官方技能包放在工作空间外的一个目录。本机复现时已下载一份：`/private/var/folders/g0/0vb8n78d4v18wstl_tk1gsw40000gn/T/opencode/ppt-master-probe/skill.zip`（20,622,558 字节；校验 `ls -l` 的字节数）；不在了就从 Release 重新下载（本机约 4 分钟）。
+- [x] **Step 2：执行设计稿 §9 的七项**，逐项留证据（截图 / 日志行 / `sqlite3` 查询）：
   1. 界面「上传 zip」装官方技能包成功；资源库出现该技能；安装期间界面可操作；上传弹窗说明行截图。
   2. 界面「从 Git 仓库导入」填 `https://github.com/hugohe3/ppt-master`，扫描并导入成功（本机网络约 4 分钟）；扫描中的按钮文字截图；中途断网 30 秒内报「下载停滞」。
   3. agent 经 `install_skill({ url })` 安装：先下载扫描 → 确认卡（标题「请求安装技能」、来源行、「+ 技能 ppt-master」）→ 同意 → 装好 → 挂载的第二张确认卡；卡片截图。
@@ -709,8 +709,8 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
   5. 挂载后新回合：`loadSkill("ppt-master")` 的返回以 `[技能目录]` 开头、含 `scripts/` 与 `requirements.txt`；`readResource(path="scripts/")` 返回清单；对 `.wav` 文件返回二进制提示与绝对路径；agent 用 bash 运行 `<技能目录>/scripts/` 下的脚本，命令到达脚本。
   6. `@ppt-master 帮我做个 PPT`：注入上下文以 `[技能目录]` 开头。
   7. 回归：扁平 / 单目录包裹 / 多目录批量的 zip 仍按原规则安装；小文本技能的 `readResource` 返回不变；内置五册指南的 `loadSkill` 正文完整；`@` 一个内置技能带 `[技能目录]` 行。
-- [ ] **Step 3：产出报告** `.omo/qa-reports/2026-12-22-skill-external-install-and-bundled-files/report.md`；缺陷进修复环；矩阵 W5 回填真机证据。
-- [ ] **Step 4：待负责人项写进报告与 AGENTS.md**——Windows 实机（路径形态、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 是否自己选对 `install_skill` / `create_skill`。
+- [x] **Step 3：产出报告** `.omo/qa-reports/2026-12-22-skill-external-install-and-bundled-files/report.md`；缺陷进修复环；矩阵 W5 回填真机证据。
+- [x] **Step 4：待负责人项写进报告与 AGENTS.md**——Windows 实机（路径形态、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 是否自己选对 `install_skill` / `create_skill`。
 
 ---
 
@@ -743,7 +743,8 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 | 7 `@技能` 带目录 | `89f7368e..f7df4ea2` | `f7df4ea2`（feat） | 0 | 0 |
 | 8 分流指南与文案 | `f7df4ea2..8137c6f2` | `a9ea4210`（feat：指南与文案 + 网络错误人话）、`c61fc155`（确认卡标题与字段区，R35 / R36）、`8137c6f2`（对齐 `describeNetworkError` 单点，R37） | 1 轮 | 1 轮 |
 | 9 文档与矩阵回填 | `8137c6f2..a45dae28` | `1343b826`（AGENTS 三个条目、设计稿状态行与附录 C、执行期核对）、`2f89f247`（评审前修订：设计稿正文 11 处就地加括注指向附录 C）、`4f2802ba`（评审前第二轮：§6.7 / §6.4 两处括注）、`463ea9ed`（评审前第三轮：§6.4 暂存清扫补半句）、`a45dae28`（评审后的 Minor 清理 ①–⑦） | 3 轮 | 1 轮（Minor ①–⑦，控制者自核） |
-| 10 全量门禁 | `a45dae28..`（到本行所在的收尾提交为止） | `c6795267`（AGENTS 的门禁数字与陷阱表、计划的「全量门禁取数」一节与 Task 9 行、Task 4 的 note 加注）、其后的收尾提交（控制者裁定 R9 更正：设计稿附录 C 的度量口径与 AGENTS「关键裁定」改成实测事实、计划勾上 Task 10 与补本行；它的哈希进不了它自己改的这张表，以 `git log` 为准） | 0 | 1 轮（R9 更正收尾） |
+| 10 全量门禁 | `a45dae28..eaa83c96` | `c6795267`（AGENTS 的门禁数字与陷阱表、计划的「全量门禁取数」一节与 Task 9 行、Task 4 的 note 加注）、`eaa83c96`（其后的收尾提交——控制者裁定 R9 更正：设计稿附录 C 的度量口径与 AGENTS「关键裁定」改成实测事实、计划勾上 Task 10 与补本行；哈希由 Task 11 回填时按 `git log` 补入） | 0 | 1 轮（R9 更正收尾） |
+| 11 隔离真机验收 | `eaa83c96..`（到本行所在的回填提交为止） | 回填提交（AGENTS 条目的验收结论、设计稿状态行、计划的 Task 11 复选框 / 本表与文末「隔离真机验收」一节；矩阵 W5 的回填 gitignored、不进提交）——它的哈希进不了它自己改的这张表，以 `git log` 为准 | — | — |
 
 ### 与计划的出入
 
@@ -894,3 +895,13 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - **导入环**（Task 1 的 `cycles.cjs`，在重建后的 `electron/dist/main` 上数；509 个模块，真静态口径 1871 条相对 require 边、编译产物口径 1885 条）：
   - 真静态口径（门禁）：4 个环，39 / 8 / 3 / 2，成员与基线 `task-1-evidence/c1-before.txt` 逐字相同（`diff` 无输出）；自检通过（排除的动态导入编译产物 18 条 = 全树 18 处）；被点名的 `skill/` 模块不在任何环里。
   - 编译产物口径（记录，不是门禁）：4 个环，**63** / 8 / 3 / 2——比 AGENTS.md 此前记录的 61 多**两个**成员，不是派单预期的 62：`skill/archive-install.js`（R9 已裁定）与 **`skill/git-import.js`**。后者钉在 Task 4 的 `d7767c61`：它给 `agent/resource-ops.ts` 加了静态 import `../skill/git-import`（`archiveLabelOf` / `fetchSkillArchive` 等），而 `skill/git-import.ts` 自 Task 1（`66696c33`，R1）起静态依赖 `./archive-install`、安装核对 `agent/runtime-registry` 只有调用期动态 import——`agent/resource-ops.js` → `skill/git-import.js` → `skill/archive-install.js` ⇢ `agent/runtime-registry.js` → … → `agent/resource-ops.js` 只在把 `import()` 编译产物算作边时成环。归因是实测的：按 README 的 `git archive` 原样构建，`d6e4633c`（Task 4 首个提交）是 62、`d7767c61` 是 63，两点的真静态口径都是 39 / 8 / 3 / 2；同一方法在 `a45dae28` 上重现 509 / 1871 / 63，与 worktree 的构建一致。**静态依赖纪律没有破**（`skill/` 下只有安装核对 `agent/runtime-registry` 有一处调用期动态 import、没有任何静态依赖；真静态口径的四个环在基线、Task 1 收尾〔`c1-after.txt`〕、`d6e4633c`、`d7767c61` 与 HEAD 五个点上成员都与基线逐字相同）；编译产物口径下 R9「唯一新成员」与上文 Task 4 的 note 写下的说法都不再成立——R9 写于 Task 1 收尾（当时确是 62），Task 4 的 note 出自实现者只数静态边的工具（已就地加注）；**控制者已裁定 R9 更正**：编译产物口径按实测写成 61 → 63、新成员两个，门禁口径不变（真静态口径成员逐字不变）。动态导入编译产物 19 → 18：基线里 `git-import.ts` / `zip-uploader.ts` 各一处调用期 `import('../agent/runtime-registry')`，R1 并成 `archive-install.ts` 的一处。设计稿附录 C「约束的度量口径」与 AGENTS.md「关键裁定」里的同一句已在裁定后改成实测事实（Task 10 的收尾提交）。
+
+### 隔离真机验收（2026-12-23，Task 11）
+
+只验收、不修缺陷、不改产品代码、不重新构建（构建产物是 Task 10 重建的 2026-12-23 12:15 那一份，其后只有文档提交）。隔离实例 + mock 模型 + 构建产物直启（`momo-acceptance`），在 `eaa83c96` 上执行，2026-12-23 12:51–14:02。报告 `.omo/qa-reports/2026-12-23-skill-external-install-and-bundled-files/report.md`（27 个测试点、证据 299 个文件；gitignored）——计划 Step 3 原写的目录日期是 12-22，实际按验收日落 12-23。
+
+- **结论：pass 25 / 总 27（fail 1 · blocked 0 · n-a 1）**。设计 §9 七项里三条安装路径（界面上传 / Git 导入 / agent 的 `url` 与 `zipPath`）在真机上全部装得上官方技能包；agent 侧「先下载扫描再弹卡」成立（两次实测下载期间 36–49 秒无卡），确认卡的标题 / 来源行 / 「+ 技能」/ 风险说明（含「内容与已装版本相同，将跳过」的变体）与 R35 / R36 两处裁定逐项对上；拒绝（已装与未装两种形态）与三种错误路径都是不弹卡 / 零写入 / 暂存即删；挂载后 `loadSkill` 头部与清单、`readResource` 列目录与拦二进制、脚本经绝对路径到达、`@技能` 注入、内置五册逐字完整、三种 zip 结构回归全部成立。
+- **唯一的 fail 是 main 既有、不是本分支引入**（D1，P2）：`im/MentionInput.tsx:634-648` 的「技能」菜单清单只在挂载或切工作空间时拉一次，会话里经 `install_skill` 装好并挂载的新技能在同一个会话里 `@` 不到、切视图回来才有——落在「会话内安装 → 挂载 → 引用」这条新主路径上，建议另行立项。本分支自己的两条是 P3：D2 安装确认卡的来源行对长本地路径溢出卡边 21.6 px（没有 `break-all`；不盖按钮）、D3 安装一开始主进程约半秒的同步占用（`scanSkillArchive` 同步解完全部条目 388–460 ms，只有写盘阶段分批让出——设计 §10「解压仍在主进程（分批让出）」与实测有出入）。n-a 是「中途断流 30 秒」（真机没法不碰主机网络配置地模拟，引单测锁）。
+- **真机顺带实得**：网络层失败的人话两条（界面「连接被重置」、agent「网络请求失败」，都不透 `fetch failed`）——本轮到 GitHub 的七次真实下载失败两次；C10 真机复现——下载进行中点停止、下载结束后确认卡照样弹出（停止后 25 秒），拒绝零写入、另有一条吞掉的 `Channel closed` warn；R34 真机复现（`@` 没挂载的技能，`readResource` 报「Skill 不存在」、bash 绝对路径可用）；仓库默认分支的技能根与 Release v8.0.0 资产内容不同（13,219 vs 12,963 个文件）。
+- **待负责人**：Windows 实机（反斜杠长路径在来源行的折行、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 是否自己选对 `install_skill` / `create_skill`；`pip install` 在 macOS 默认写域下会弹写授权卡（设计 §10；本机只有 Python 3.9.6，E4 只证到「命令到达脚本」）；主进程对代理零处理；「断流 30 秒」的真机验证；D1 / D3 是否立项、C10 是否提前。
+- 缺陷只报告、不修；是否沉淀 e2e 由控制者转达后决定。
