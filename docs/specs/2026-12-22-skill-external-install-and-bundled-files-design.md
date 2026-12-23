@@ -204,7 +204,7 @@ install_skill({ url?: string, zipPath?: string, category?: string })
 - `confirmTierForOp('installSkill')` → `'required'`。
 - **卡前阶段是确认桥的新概念，只对 `installSkill` 生效**（`agent/resource-ops-bridge.ts`）：桥在 `confirmTierForOp` 判档之后、建卡之前，先调本 op 的卡前钩子（阶段一）；钩子抛错 → 原样回给子进程、不弹卡；成功 → 用钩子的结果建卡。其余 op 的流程逐字不变。后台派发链在**下载之前**就按既有 fail-closed 拒掉（没有确认人在场，不做任何下载）。
 - `buildConfirmPayload` 多一个可选入参（卡前钩子的结果）：`target = { kind: 'skill', name: <url 或 zipPath> }`；`diff.adds` = 扫描到的技能（卡片按既有渲染显示为「+ 技能 <slug>」——**载荷形状与渲染层都不改**）；`fieldChanges` 列 `source` 与 `category`；`riskNote`：「将安装第三方技能（含指令与脚本）到本机」，若有与已装同名的技能再接「；将覆盖已装技能：a、b」，若全部与已装内容相同则写「内容与已装版本相同，将跳过」。（实施期修订：`fieldChanges` 只列有才出现的 `category`、不再列 `source`——见附录 C 的 C17）
-- **暂存的生命周期**：临时归档在同意（安装完）、拒绝、确认超时、子进程退出四处删除；子进程退出复用确认通道既有的按子进程键清理（`childKeyFor` 单源）；下一次卡前阶段顺手清掉残留的 `skill-install-*`（照 Git 导入对 `git-import-*` 的做法）。
+- **暂存的生命周期**：临时归档在同意（安装完）、拒绝、确认超时、子进程退出四处删除；子进程退出复用确认通道既有的按子进程键清理（`childKeyFor` 单源）；下一次卡前阶段顺手清掉残留的 `skill-install-*`（照 Git 导入对 `git-import-*` 的做法）。（实施期修订：见附录 C 的 C10——「子进程退出」时的删除只盖住**已登记**的确认〔经确认通道既有的按子进程键清理〕；子进程在卡前下载 / 扫描途中退出时确认还没登记，卡稍后仍会弹出、同意会照装而结果无人接收，接受为已知限制，详见 §10）
 - **同一子进程同时只允许一个在途的卡前阶段**：已有在途请求时第二个直接回错「已有一个安装请求在等待确认」。
 - `OP_TOOL_NAMES.installSkill = 'install_skill'`。
 - 确认卡（`AgentOpConfirmCard`）：`installSkill` 的标题是「<agent> 请求安装技能」，目标行是「来源：<url 或路径>」（现在 `target.kind === 'skill'` 一律显示「请求更新技能」）。（实施期修订：标题改为不带主语的「请求安装技能」，来源只由目标行给出——见附录 C 的 C17）
@@ -253,7 +253,7 @@ install_skill({ url?: string, zipPath?: string, category?: string })
 
 ### 6.7 `@技能` 引用同样带目录
 
-用户在消息里 `@` 一个技能时，主进程把 SKILL.md 正文展开进消息上下文（`im/context-expander.ts`），同样没有路径。`ExpandedSkillItem`（`agent/runtime-config.ts:288`）加**可选**字段 `dir?: string`，`resolveSkillMarkdown` 一并返回，`agent/turn-context.ts:15` 渲染技能项时在正文前拼同一个头部生成函数。这是消息上下文契约上的一个可选字段（按边界规则：可选、可空，旧载荷不受影响）。
+用户在消息里 `@` 一个技能时，主进程把 SKILL.md 正文展开进消息上下文（`im/context-expander.ts`），同样没有路径。`ExpandedSkillItem`（`agent/runtime-config.ts:288`）加**可选**字段 `dir?: string`，`resolveSkillMarkdown` 一并返回，`agent/turn-context.ts:15` 渲染技能项时在正文前拼同一个头部生成函数。这是消息上下文契约上的一个可选字段（按边界规则：可选、可空，旧载荷不受影响）。（实施期修订：见附录 C 的 C12——「拼同一个头部生成函数」处：头部**不带文件清单**（`withFileList: false`，渲染路径保持纯函数）；已知限制：`@` 菜单列的是工作空间全部已装技能、不看智能体挂没挂，`@` 一个没挂到当前智能体的技能时，头部第一行指引（`readResource`）会失败、bash 绝对路径那行仍成立，详见 §10；「可选、可空」处：类型是 `dir?: string`，消费点只在 `dir` 是非空字符串时才拼头部；另，「不落库」对 `dir` 不成立——带 `respond` / `receipt` 的 steer 事件把整个 `payload.context` 落 `message_events`，`dir` 随之落进本地库（既有通道，同一行早已落技能正文与文件内容；回 renderer 前整体剥离））
 
 ### 6.8 指南与文案
 
