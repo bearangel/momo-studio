@@ -8,6 +8,9 @@
 //     frontmatter 字段不是字符串、目录条目冒充 SKILL.md、解压后总量上限（在读任何条目数据之前判、
 //     恰好到上限不抛）、非法归档、载荷损坏、元数据 / .git / `..` 条目、
 //     非法 slug（空 / 含 .. / 含分隔符 / 目录名为 .）
+//   - 解析前的归档预检（终审修复波，I1 / R41）：只读中央目录数条目数与 adm-zip 将补建的缺失祖先目录数，
+//     条目数 / 目录数 / 每包技能数 / 将落盘字节（嵌套技能根的放大）四项上界各一条拒绝点与一条边界、
+//     zip64 记录、中央目录损坏、预检次序（源码读取型）、与 adm-zip 实际补建数的对照锁
 //   - validateSkillPlans：撞插件技能 / 撞系统预置 / 包内重名 → 抛中文错误；合法不抛
 //   - installSkillArchive：落盘形状与 topLevel、幂等跳过（mtime 不变）、覆盖全量替换、
 //     换入「挪开 → 换入 → 再删」（换入失败恢复旧版本、挪开失败旧版本原样、挪开目录最终删除、
@@ -65,11 +68,17 @@ import * as base from '../../src/main/skill/skill-archive-base';
 import * as zipUploader from '../../src/main/skill/zip-uploader';
 import {
   MAX_SKILL_ARCHIVE_BYTES,
+  MAX_SKILL_ARCHIVE_ENTRIES,
+  MAX_SKILL_ARCHIVE_MISSING_DIRS,
   MAX_SKILL_UNPACKED_BYTES,
+  MAX_SKILLS_PER_ARCHIVE,
+  assertArchiveEntryBudget,
+  countArchiveEntries,
   listBuiltinSkillSlugs,
 } from '../../src/main/skill/skill-archive-base';
 import {
   SkillInstallPartialError,
+  __setArchiveLimitsForTest,
   __setUnpackedLimitForTest,
   installSkillArchive,
   scanSkillArchive,
@@ -85,6 +94,8 @@ import { logger } from '../../src/main/logger';
 
 let tmpRoot: string;
 let skillsDir: string;
+/** src/main/skill 的路径——归档预检的次序锁（源码读取型）用；模块纪律那组有自己的同名局部量 */
+const SKILL_SRC_DIR = path.resolve(__dirname, '../../src/main/skill');
 
 beforeEach(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-archive-install-'));
@@ -559,6 +570,462 @@ describe('scanSkillArchive', () => {
     ).toThrow('非法 slug：.foo（不能以点开头）');
     // 判定在写盘之前：目标目录不会被建出来
     expect(fs.existsSync(skillsDir)).toBe(false);
+  });
+});
+
+/** ───────────────────────── 归档预检（解析前的上界）用的夹具 ─────────────────────────
+ * 照终审的实验脚本 final-review-evidence/exp3.cjs、exp5.cjs 的拼法手工拼 zip：不经 adm-zip 的
+ * 对象模型与压缩，几万个条目也在毫秒级。全部 STORED、0 字节——这些归档都在解析之前被拒，
+ * 条目数据永远不被读；要被真正识别的 zip64 小归档另用 wrapInZip64 包 adm-zip 现造的包。 */
+
+const SIG_LOCAL = 0x04034b50;
+const SIG_CEN = 0x02014b50;
+const SIG_EOCD = 0x06054b50;
+const SIG_ZIP64_RECORD = 0x06064b50;
+const SIG_ZIP64_LOCATOR = 0x07064b50;
+
+interface RawZip {
+  buf: Buffer;
+  /** EOCD（22 字节）的偏移 */
+  eocdOffset: number;
+  /** zip64 EOCD 记录（56 字节）的偏移；非 zip64 归档为 -1 */
+  zip64RecordOffset: number;
+}
+
+/**
+ * 手工拼一个合法 zip（全部 STORED、0 字节条目，名字用 UTF-8 写入）。条目数 > 0xffff 或
+ * opts.zip64 为真时带 zip64 EOCD 记录 + 定位符，EOCD 的条目数 / 目录大小 / 目录偏移写哨兵。
+ * 返回各段偏移，供「弄坏某个字段」的用例按位置改写。
+ */
+function buildRawZip(names: string[], opts: { zip64?: boolean } = {}): RawZip {
+  const need64 = opts.zip64 === true || names.length > 0xffff;
+  const nameBytes = names.reduce((n, name) => n + Buffer.byteLength(name), 0);
+  const buf = Buffer.alloc(names.length * 30 + nameBytes + names.length * 46 + nameBytes + (need64 ? 56 + 20 : 0) + 22);
+  const localOffsets: number[] = [];
+  let o = 0;
+  for (const name of names) {
+    const nb = Buffer.from(name, 'utf8');
+    localOffsets.push(o);
+    buf.writeUInt32LE(SIG_LOCAL, o);
+    buf.writeUInt16LE(20, o + 4);
+    buf.writeUInt16LE(0, o + 6);
+    buf.writeUInt16LE(0, o + 8);
+    buf.writeUInt16LE(0, o + 10);
+    buf.writeUInt16LE(0, o + 12);
+    buf.writeUInt16LE(nb.length, o + 26);
+    nb.copy(buf, o + 30);
+    o += 30 + nb.length;
+  }
+  const cenStart = o;
+  names.forEach((name, i) => {
+    const nb = Buffer.from(name, 'utf8');
+    buf.writeUInt32LE(SIG_CEN, o);
+    buf.writeUInt16LE(20, o + 4);
+    buf.writeUInt16LE(20, o + 6);
+    buf.writeUInt16LE(nb.length, o + 28);
+    buf.writeUInt32LE(localOffsets[i]!, o + 42);
+    nb.copy(buf, o + 46);
+    o += 46 + nb.length;
+  });
+  const cenSize = o - cenStart;
+  let zip64RecordOffset = -1;
+  if (need64) {
+    zip64RecordOffset = o;
+    buf.writeUInt32LE(SIG_ZIP64_RECORD, o);
+    buf.writeBigUInt64LE(44n, o + 4);
+    buf.writeUInt16LE(45, o + 12);
+    buf.writeUInt16LE(45, o + 14);
+    buf.writeBigUInt64LE(BigInt(names.length), o + 24);
+    buf.writeBigUInt64LE(BigInt(names.length), o + 32);
+    buf.writeBigUInt64LE(BigInt(cenSize), o + 40);
+    buf.writeBigUInt64LE(BigInt(cenStart), o + 48);
+    o += 56;
+    buf.writeUInt32LE(SIG_ZIP64_LOCATOR, o);
+    buf.writeBigUInt64LE(BigInt(zip64RecordOffset), o + 8);
+    buf.writeUInt32LE(1, o + 16);
+    o += 20;
+  }
+  const eocdOffset = o;
+  buf.writeUInt32LE(SIG_EOCD, o);
+  buf.writeUInt16LE(need64 ? 0xffff : names.length, o + 8);
+  buf.writeUInt16LE(need64 ? 0xffff : names.length, o + 10);
+  buf.writeUInt32LE(need64 ? 0xffffffff : cenSize, o + 12);
+  buf.writeUInt32LE(need64 ? 0xffffffff : cenStart, o + 16);
+  expect(o + 22).toBe(buf.length);
+  return { buf, eocdOffset, zip64RecordOffset };
+}
+
+/**
+ * 给 adm-zip 现造的包（EOCD 恒在末尾 22 字节、无注释）外面加一层 zip64：记录 + 定位符插在 EOCD 之前。
+ * recordEntries 是 zip64 记录里写的条目数；sentinel 为真时把 EOCD 的条目数 / 目录大小 / 目录偏移改成哨兵
+ * （标准 zip64 形态），为假时 EOCD 保持原值（adm-zip 不看哨兵，看的是 EOCD 前 20 字节有没有定位符）。
+ */
+function wrapInZip64(zip: Buffer, recordEntries: number, opts: { sentinel: boolean }): RawZip {
+  const srcEocd = zip.length - 22;
+  expect(zip.readUInt32LE(srcEocd)).toBe(SIG_EOCD);
+  expect(zip.readUInt16LE(srcEocd + 20)).toBe(0);
+  const cenSize = zip.readUInt32LE(srcEocd + 12);
+  const cenStart = zip.readUInt32LE(srcEocd + 16);
+  const out = Buffer.alloc(zip.length + 56 + 20);
+  zip.copy(out, 0, 0, srcEocd);
+  let o = srcEocd;
+  const zip64RecordOffset = o;
+  out.writeUInt32LE(SIG_ZIP64_RECORD, o);
+  out.writeBigUInt64LE(44n, o + 4);
+  out.writeUInt16LE(45, o + 12);
+  out.writeUInt16LE(45, o + 14);
+  out.writeBigUInt64LE(BigInt(recordEntries), o + 24);
+  out.writeBigUInt64LE(BigInt(recordEntries), o + 32);
+  out.writeBigUInt64LE(BigInt(cenSize), o + 40);
+  out.writeBigUInt64LE(BigInt(cenStart), o + 48);
+  o += 56;
+  out.writeUInt32LE(SIG_ZIP64_LOCATOR, o);
+  out.writeBigUInt64LE(BigInt(zip64RecordOffset), o + 8);
+  out.writeUInt32LE(1, o + 16);
+  o += 20;
+  zip.copy(out, o, srcEocd);
+  if (opts.sentinel) {
+    out.writeUInt16LE(0xffff, o + 8);
+    out.writeUInt16LE(0xffff, o + 10);
+    out.writeUInt32LE(0xffffffff, o + 12);
+    out.writeUInt32LE(0xffffffff, o + 16);
+  }
+  return { buf: out, eocdOffset: o, zip64RecordOffset };
+}
+
+/** adm-zip 解析一个归档实际建了多少 ZipEntry 对象：真条目数 + 它补建的缺失祖先目录数 */
+function admZipObjectCounts(buf: Buffer): { entries: number; missingDirs: number } {
+  const zip = new AdmZip(buf);
+  // getEntries() 触发加载，返回的是滤掉补建项的真条目；getEntryCount() 加载后 = entryList.length（含补建项）
+  const real = zip.getEntries().length;
+  return { entries: real, missingDirs: zip.getEntryCount() - real };
+}
+
+describe('归档预检：解析之前的条目与目录上界（终审 I1，R41）', () => {
+  /** 把三个新上限换成用例里的小值，用完在 finally 里恢复 */
+  function withLimits<T>(limits: { entries?: number; missingDirs?: number; skills?: number }, run: () => T): T {
+    __setArchiveLimitsForTest(limits);
+    try {
+      return run();
+    } finally {
+      __setArchiveLimitsForTest(undefined);
+    }
+  }
+
+  it('条目数超过上限 → 抛人话、带数字；不解析（载荷弄坏也读不到）、零写入', async () => {
+    // 6 个条目、上限 5。没有这道闸时 6 个条目的包照常解析并识别出一个技能——闸在解析之前
+    const zip = new AdmZip();
+    zip.addFile('many/SKILL.md', Buffer.from(SKILL_MD('Many', '六个条目')));
+    for (let i = 0; i < 5; i++) zip.addFile(`many/f${i}.txt`, Buffer.from(`f${i}`));
+    const buf = zip.toBuffer();
+    expect(admZipObjectCounts(buf).entries).toBe(6); // 夹具自检
+    // 把第一个条目（many/f0.txt，按名字排序在最前）载荷的第一个字节弄坏：真去读数据 adm-zip 会报错；
+    // 拿到的是上限错误 = 判定发生在读任何条目数据之前
+    const payloadOffset = 30 + buf.readUInt16LE(26);
+    buf.writeUInt8(buf.readUInt8(payloadOffset) ^ 0xff, payloadOffset);
+    expect(() => new AdmZip(buf).getEntries()[0]!.getData()).toThrow();
+    await withLimits({ entries: 5 }, async () => {
+      const msg = '压缩包内条目过多（共 6 项，上限 5）——技能包用不了这么多文件，请检查是否把 node_modules 之类的目录打了进去';
+      expect(() => scanSkillArchive(buf, 'many.zip', 'zip')).toThrow(msg);
+      await expect(installSkillArchive(buf, 'many.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+    });
+    expect(fs.existsSync(skillsDir)).toBe(false);
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('条目数恰好等于上限 → 不抛（超过才抛）', () => {
+    const zip = new AdmZip();
+    zip.addFile('edge/SKILL.md', Buffer.from(SKILL_MD('Edge', '五个条目')));
+    for (let i = 0; i < 4; i++) zip.addFile(`edge/f${i}.txt`, Buffer.from(`f${i}`));
+    const buf = zip.toBuffer();
+    expect(admZipObjectCounts(buf).entries).toBe(5);
+    withLimits({ entries: 5 }, () => {
+      expect(scanSkillArchive(buf, 'edge.zip', 'zip').map((p) => [p.slug, p.fileCount])).toEqual([['edge', 5]]);
+    });
+  });
+
+  it('缺失的祖先目录数超过上限 → 抛人话（说明怎么重新打包）、不解析、零写入', async () => {
+    // 不带目录条目：a/、a/b/、a/b/d/ 三个祖先目录 adm-zip 都要补建；上限 2
+    const buf = makeArchive({ 'a/SKILL.md': SKILL_MD('A', '不带目录条目'), 'a/b/c.txt': 'c', 'a/b/d/e.txt': 'e' });
+    expect(admZipObjectCounts(buf).missingDirs).toBe(3); // 夹具自检
+    // 载荷弄坏 + 对照：判定发生在读任何条目数据之前
+    const payloadOffset = 30 + buf.readUInt16LE(26);
+    buf.writeUInt8(buf.readUInt8(payloadOffset) ^ 0xff, payloadOffset);
+    expect(() => new AdmZip(buf).getEntries()[0]!.getData()).toThrow();
+    await withLimits({ missingDirs: 2 }, async () => {
+      const msg =
+        '压缩包内目录过多（超过 2 个，上限 2）——压缩包没有为这些目录写目录条目，解析时要逐个补建；请用带目录条目的方式重新打包（例如 zip -r、macOS 访达的「压缩」、git archive），或减少包内的目录数';
+      expect(() => scanSkillArchive(buf, 'a.zip', 'zip')).toThrow(msg);
+      await expect(installSkillArchive(buf, 'a.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+    });
+    expect(fs.existsSync(skillsDir)).toBe(false);
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('缺失的祖先目录数恰好等于上限 → 不抛；带目录条目的包不因目录数被拒', () => {
+    const two = makeArchive({ 'a/SKILL.md': SKILL_MD('A', 'd'), 'a/b/c.txt': 'c' });
+    expect(admZipObjectCounts(two).missingDirs).toBe(2);
+    withLimits({ missingDirs: 2 }, () => {
+      expect(scanSkillArchive(two, 'a.zip', 'zip').map((p) => p.slug)).toEqual(['a']);
+    });
+    // 同样的目录结构、带上目录条目：补建数 0——上限调成 0 也放行（不误伤带目录条目的合法包）
+    const zip = new AdmZip();
+    for (const dir of ['a/', 'a/b/', 'a/b/d/']) zip.addFile(dir, Buffer.alloc(0));
+    zip.addFile('a/SKILL.md', Buffer.from(SKILL_MD('A', '带目录条目')));
+    zip.addFile('a/b/c.txt', Buffer.from('c'));
+    zip.addFile('a/b/d/e.txt', Buffer.from('e'));
+    const withDirs = zip.toBuffer();
+    expect(admZipObjectCounts(withDirs).missingDirs).toBe(0);
+    withLimits({ missingDirs: 0 }, () => {
+      expect(scanSkillArchive(withDirs, 'a.zip', 'zip').map((p) => [p.slug, p.fileCount])).toEqual([['a', 3]]);
+    });
+  });
+
+  it('默认上限、真实规模：30,001 个条目的归档在解析之前被拒（不建对象）', async () => {
+    const { buf } = buildRawZip(Array.from({ length: MAX_SKILL_ARCHIVE_ENTRIES + 1 }, (_, i) => `f${i}`));
+    const msg = `压缩包内条目过多（共 ${MAX_SKILL_ARCHIVE_ENTRIES + 1} 项，上限 ${MAX_SKILL_ARCHIVE_ENTRIES}）`;
+    expect(() => scanSkillArchive(buf, 'huge.zip', 'zip')).toThrow(msg);
+    await expect(installSkillArchive(buf, 'huge.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+    expect(fs.existsSync(skillsDir)).toBe(false);
+  });
+
+  it('默认上限、真实规模：20,001 个不带目录条目的目录在解析之前被拒', async () => {
+    // 每个目录一个文件：条目数 20,001（没超条目上限）、缺失祖先目录 20,001（超目录上限）
+    const { buf } = buildRawZip(Array.from({ length: MAX_SKILL_ARCHIVE_MISSING_DIRS + 1 }, (_, i) => `d${i}/f.txt`));
+    const msg = `压缩包内目录过多（超过 ${MAX_SKILL_ARCHIVE_MISSING_DIRS} 个，上限 ${MAX_SKILL_ARCHIVE_MISSING_DIRS}）`;
+    expect(() => scanSkillArchive(buf, 'wide.zip', 'zip')).toThrow(msg);
+    await expect(installSkillArchive(buf, 'wide.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+    expect(fs.existsSync(skillsDir)).toBe(false);
+  });
+
+  it('默认上限：恰好 30,000 个条目 / 恰好 20,000 个缺失目录的归档过预检（超过才抛）', () => {
+    expect(MAX_SKILL_ARCHIVE_ENTRIES).toBe(30_000);
+    expect(MAX_SKILL_ARCHIVE_MISSING_DIRS).toBe(20_000);
+    const flat = buildRawZip(Array.from({ length: MAX_SKILL_ARCHIVE_ENTRIES }, (_, i) => `f${i}`));
+    expect(countArchiveEntries(flat.buf)).toEqual({ entries: MAX_SKILL_ARCHIVE_ENTRIES, missingDirs: 0 });
+    expect(() => assertArchiveEntryBudget(flat.buf, { maxEntries: MAX_SKILL_ARCHIVE_ENTRIES, maxMissingDirs: MAX_SKILL_ARCHIVE_MISSING_DIRS })).not.toThrow();
+    const wide = buildRawZip(Array.from({ length: MAX_SKILL_ARCHIVE_MISSING_DIRS }, (_, i) => `d${i}/f.txt`));
+    expect(countArchiveEntries(wide.buf)).toEqual({ entries: MAX_SKILL_ARCHIVE_MISSING_DIRS, missingDirs: MAX_SKILL_ARCHIVE_MISSING_DIRS });
+    expect(() => assertArchiveEntryBudget(wide.buf, { maxEntries: MAX_SKILL_ARCHIVE_ENTRIES, maxMissingDirs: MAX_SKILL_ARCHIVE_MISSING_DIRS })).not.toThrow();
+  });
+
+  it('zip64：EOCD 哨兵 + 定位符 + 记录 → 读的是记录里的真实条目数', () => {
+    const { buf, eocdOffset, zip64RecordOffset } = buildRawZip(Array.from({ length: 70_000 }, (_, i) => `f${i}`));
+    expect(zip64RecordOffset).toBeGreaterThanOrEqual(0);
+    expect(buf.readUInt16LE(eocdOffset + 8)).toBe(0xffff); // 夹具自检：EOCD 写的是哨兵
+    expect(admZipObjectCounts(buf).entries).toBe(70_000); // 夹具自检：adm-zip 读 zip64 记录、不被 0xffff 截断
+    expect(countArchiveEntries(buf)).toEqual({ entries: 70_000, missingDirs: 0 });
+    expect(() => scanSkillArchive(buf, 'z64.zip', 'zip')).toThrow(
+      `压缩包内条目过多（共 70000 项，上限 ${MAX_SKILL_ARCHIVE_ENTRIES}）`,
+    );
+  });
+
+  it('zip64：小归档带 zip64 记录 → 预检放行、照常识别；计数与 adm-zip 一致', () => {
+    const { buf } = wrapInZip64(makeArchive({ 'z/SKILL.md': SKILL_MD('Z', 'zip64 小包'), 'z/a/b.txt': 'b' }), 2, { sentinel: true });
+    expect(admZipObjectCounts(buf)).toEqual({ entries: 2, missingDirs: 2 });
+    expect(countArchiveEntries(buf)).toEqual({ entries: 2, missingDirs: 2 });
+    expect(scanSkillArchive(buf, 'z.zip', 'zip').map((p) => p.slug)).toEqual(['z']);
+  });
+
+  it('zip64：EOCD 没写哨兵但定位符在 → 仍以记录为准（adm-zip 看的是定位符，不看哨兵）', () => {
+    // EOCD 说 2 个条目、记录说 70,000：adm-zip 用记录里的数去分配——预检也必须读记录，否则这道闸就被绕过
+    const { buf, eocdOffset } = wrapInZip64(makeArchive({ 'z/SKILL.md': SKILL_MD('Z', 'd'), 'z/a.txt': 'a' }), 70_000, { sentinel: false });
+    expect(buf.readUInt16LE(eocdOffset + 8)).toBe(2); // 夹具自检：EOCD 不是哨兵
+    expect(() => new AdmZip(buf).getEntries()).toThrow(/too large/); // 对照：adm-zip 用的是记录里的 70,000
+    // 预检在走中央目录之前就按记录里的条目数拒了；数到头的 countArchiveEntries 则如实报目录损坏（放不下 7 万项）
+    expect(() => scanSkillArchive(buf, 'z.zip', 'zip')).toThrow('压缩包内条目过多（共 70000 项');
+    expect(() => countArchiveEntries(buf)).toThrow('不是有效的压缩包：中央目录损坏');
+  });
+
+  it('zip64：定位符在、记录读不出（声明的记录长度不足）→ 抛「不是有效的压缩包：zip64 目录无法读取」', () => {
+    const { buf, zip64RecordOffset } = wrapInZip64(makeArchive({ 'z/SKILL.md': SKILL_MD('Z', 'd') }), 1, { sentinel: true });
+    buf.writeBigUInt64LE(0n, zip64RecordOffset + 4); // 记录声称自己只有 12 字节——adm-zip 对这种归档同样走不下去
+    expect(() => new AdmZip(buf).getEntries()).toThrow(); // 对照：adm-zip 自己也报无效
+    expect(() => scanSkillArchive(buf, 'z.zip', 'zip')).toThrow('不是有效的压缩包：zip64 目录无法读取');
+  });
+
+  it('中央目录损坏（签名不对 / 长度越界 / 偏移越界）→ 抛「不是有效的压缩包：中央目录损坏」', () => {
+    const good = makeArchive({ 'c/SKILL.md': SKILL_MD('C', 'd'), 'c/a.txt': 'a' });
+    expect(countArchiveEntries(good)).toEqual({ entries: 2, missingDirs: 1 });
+    // 最后一条中央目录项的起点：adm-zip 写中央目录时按名字不分大小写排序（c/a.txt 在前），按签名找、不按名字猜
+    const lastCen = good.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(lastCen).toBeGreaterThan(0);
+
+    const badSig = Buffer.from(good);
+    badSig.writeUInt32LE(0, lastCen); // 最后一条的签名抹掉
+    expect(() => countArchiveEntries(badSig)).toThrow('不是有效的压缩包：中央目录损坏');
+    expect(() => scanSkillArchive(badSig, 'c.zip', 'zip')).toThrow('不是有效的压缩包：中央目录损坏');
+
+    const badLen = Buffer.from(good);
+    badLen.writeUInt16LE(0xffff, lastCen + 32); // 注释长度越界
+    expect(() => countArchiveEntries(badLen)).toThrow('不是有效的压缩包：中央目录损坏');
+
+    const badOffset = Buffer.from(good);
+    badOffset.writeUInt32LE(good.length - 10, badOffset.length - 22 + 16); // 目录偏移指向末尾（放不下两条）
+    expect(() => countArchiveEntries(badOffset)).toThrow('不是有效的压缩包：中央目录损坏');
+
+    const badCount = Buffer.from(good);
+    badCount.writeUInt16LE(5, badCount.length - 22 + 8); // 条目数多报（目录里只有两条的位置）
+    expect(() => countArchiveEntries(badCount)).toThrow('不是有效的压缩包：中央目录损坏');
+  });
+
+  it('EOCD 找不到 → countArchiveEntries 返回 null（让 adm-zip 随后自己报「不是有效的压缩包」）', () => {
+    expect(countArchiveEntries(Buffer.from('<html>'))).toBeNull();
+    expect(countArchiveEntries(Buffer.alloc(10))).toBeNull();
+    expect(() => scanSkillArchive(Buffer.from('<html>'), 'x', 'zip')).toThrow(/^不是有效的压缩包：.+$/);
+  });
+
+  it('stopAfterMissingDirs：缺失目录数一超过阈值就提前返回（下界 = 阈值 + 1），不把整棵树走完', () => {
+    // 单条目、三万层深：不设阈值时数出准确值；设了阈值就在第 101 个缺失目录处停
+    const { buf } = buildRawZip(['a/'.repeat(30_000) + 'f']);
+    expect(countArchiveEntries(buf)).toEqual({ entries: 1, missingDirs: 30_000 });
+    expect(countArchiveEntries(buf, 100)).toEqual({ entries: 1, missingDirs: 101 });
+  });
+
+  it('预检排在归档体积检查之后、解析之前（scanArchive 内的次序；解析只有一处调用，盖住三个入口与两次扫描）', () => {
+    const source = fs.readFileSync(path.join(SKILL_SRC_DIR, 'archive-install.ts'), 'utf8');
+    const start = source.indexOf('function scanArchive(');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = source.slice(start, source.indexOf('\n}\n', start));
+    const sizeCheck = body.indexOf('MAX_SKILL_ARCHIVE_BYTES');
+    const precheck = body.indexOf('assertArchiveEntryBudget(');
+    const parse = body.indexOf('parseArchive(');
+    // 解析自检：三处都在 scanArchive 的函数体里
+    expect(sizeCheck).toBeGreaterThanOrEqual(0);
+    expect(parse).toBeGreaterThanOrEqual(0);
+    expect(precheck).toBeGreaterThan(sizeCheck);
+    expect(parse).toBeGreaterThan(precheck);
+    expect(body.split('parseArchive(').length - 1).toBe(1);
+    // 预检不建 adm-zip 对象：叶子模块不 import adm-zip（叶子约束锁另有一条按 import 清单钉）
+    const baseSource = fs.readFileSync(path.join(SKILL_SRC_DIR, 'skill-archive-base.ts'), 'utf8');
+    expect(baseSource).not.toContain("from 'adm-zip'");
+  });
+});
+
+describe('归档预检：countArchiveEntries 与 adm-zip 实际补建的目录数对照（makeTemporaryFolders 判定的复刻）', () => {
+  /** 对照矩阵：名字形态 → 条目名清单（手工拼 STORED、0 字节；名字原样进中央目录，不经 adm-zip 归一化） */
+  const rawCases: Array<[string, string[]]> = [
+    ['不带目录条目', ['a/SKILL.md', 'a/b/c.txt', 'a/b/d/e.txt', 'x/y/z/w/f.txt']],
+    ['带目录条目', ['a/', 'a/SKILL.md', 'a/b/', 'a/b/c.txt', 'a/b/d/', 'a/b/d/e.txt', 'x/', 'x/y/', 'x/y/z/', 'x/y/z/w/', 'x/y/z/w/f.txt']],
+    ['部分目录条目', ['a/SKILL.md', 'a/b/', 'a/b/c.txt', 'a/b/d/e.txt']],
+    ['重复名（adm-zip 的 entryTable 按名字去重）', ['a/b', 'a/b', 'a/c', 'a/c']],
+    ['反斜杠目录名（isDirectory 认、makeTemporaryFolders 只按 / 切）', ['a\\b\\', 'a/b/c']],
+    ['根级斜杠', ['/foo', '/', '//bar']],
+    ['空名与无目录的名字', ['', 'f', 'g.txt']],
+    ['嵌套深度 50', Array.from({ length: 50 }, (_, i) => 'd/'.repeat(i + 1) + 'f')],
+    ['同前缀交错', ['a/b/c', 'a/d', 'a/b/e', 'a/b/', 'a/', 'a/b/c/d']],
+    ['中文目录名', ['技能/目录/SKILL.md', '技能/目录/文件.txt', '技能/另一个/文件.txt']],
+    ['以点开头的段', ['.hidden/SKILL.md', '.hidden/.git/config', 'x/.DS_Store']],
+  ];
+  const zip64 = wrapInZip64(makeArchive({ 'z/SKILL.md': SKILL_MD('Z', 'd'), 'z/a/b.txt': 'b' }), 2, { sentinel: true });
+
+  const buffers: Array<[string, Buffer]> = [
+    ...rawCases.map(([label, names]): [string, Buffer] => [label, buildRawZip(names).buf]),
+    ['adm-zip 现造（makeArchive）', makeArchive({ 'm/SKILL.md': SKILL_MD('M', 'd'), 'm/x/y.txt': 'y' })],
+    ['zip64 小归档', zip64.buf],
+  ];
+
+  it.each(buffers)('%s：预检计数 = adm-zip 真条目数与补建数', (_label, buf) => {
+    expect(countArchiveEntries(buf)).toEqual(admZipObjectCounts(buf));
+  });
+
+  it('对照矩阵自检：既有要补建目录的形态、也有补建数为 0 的形态（否则上面的对照是空转）', () => {
+    const missings = buffers.map(([, buf]) => admZipObjectCounts(buf).missingDirs);
+    expect(Math.max(...missings)).toBeGreaterThanOrEqual(50);
+    expect(Math.min(...missings)).toBe(0);
+  });
+});
+
+describe('嵌套技能根的上界：将落盘字节与每包技能数（终审 I1）', () => {
+  function withLimits<T>(limits: { entries?: number; missingDirs?: number; skills?: number }, run: () => T): T {
+    __setArchiveLimitsForTest(limits);
+    try {
+      return run();
+    } finally {
+      __setArchiveLimitsForTest(undefined);
+    }
+  }
+
+  /** N 层嵌套的技能根（d/d/…/SKILL.md）+ 最底层一个 fill 字节的文件 */
+  function nestedArchive(depth: number, fillBytes: number): Buffer {
+    const entries: Record<string, string> = {};
+    for (let i = 1; i <= depth; i++) entries[`${'d/'.repeat(i)}SKILL.md`] = SKILL_MD(`L${i}`, '嵌套');
+    entries[`${'d/'.repeat(depth)}big.bin`] = 'x'.repeat(fillBytes);
+    return makeArchive(entries);
+  }
+
+  it('技能根相互嵌套：将落盘字节超过上限 → 抛人话点名嵌套、零写入；判定在逐层哈希之前', async () => {
+    const mdLen = Buffer.byteLength(SKILL_MD('L1', '嵌套'));
+    const fill = 500;
+    // 3 层嵌套：声明合计 = 3 × mdLen + fill（三道解压闸都放行）；将落盘 = (3 + 2 + 1) × mdLen + 3 × fill
+    const writeBytes = 6 * mdLen + 3 * fill;
+    expect(writeBytes).toBeGreaterThan(3 * mdLen + fill); // 夹具自检：放大确实存在
+    __setUnpackedLimitForTest(writeBytes - 1);
+    try {
+      const buf = nestedArchive(3, fill);
+      const createHash = vi.spyOn(crypto, 'createHash');
+      try {
+        const msg = `压缩包解压后将写入的数据超过上限（${writeBytes - 1} 字节）：包内的技能根相互嵌套，外层技能的文件集包含内层、每个技能都会各写一遍——请检查 SKILL.md 的位置，不要把技能嵌在技能里`;
+        expect(() => scanSkillArchive(buf, 'nest.zip', 'zip')).toThrow(msg);
+        await expect(installSkillArchive(buf, 'nest.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+        // 判定在算内容 hash 之前：一个 hash 都没算
+        expect(createHash).not.toHaveBeenCalled();
+      } finally {
+        createHash.mockRestore();
+      }
+      expect(fs.existsSync(skillsDir)).toBe(false);
+      expect(mockReconfigureAll).not.toHaveBeenCalled();
+    } finally {
+      __setUnpackedLimitForTest(undefined);
+    }
+  });
+
+  it('将落盘字节恰好等于上限 → 不抛；各技能的 bytes 仍按各自的文件集统计', () => {
+    const mdLen = Buffer.byteLength(SKILL_MD('L1', '嵌套'));
+    const fill = 500;
+    __setUnpackedLimitForTest(6 * mdLen + 3 * fill);
+    try {
+      const plans = scanSkillArchive(nestedArchive(3, fill), 'nest.zip', 'zip');
+      expect(plans.map((p) => [p.slug, p.bytes])).toEqual([
+        ['d', 3 * mdLen + fill],
+        ['d', 2 * mdLen + fill],
+        ['d', mdLen + fill],
+      ]);
+      expect(plans.reduce((sum, p) => sum + p.bytes, 0)).toBe(6 * mdLen + 3 * fill);
+    } finally {
+      __setUnpackedLimitForTest(undefined);
+    }
+  });
+
+  it('每包技能数超过上限 → 抛人话、带数字、零写入', async () => {
+    const buf = makeArchive({
+      'a/SKILL.md': SKILL_MD('A', 'a'),
+      'b/SKILL.md': SKILL_MD('B', 'b'),
+      'c/SKILL.md': SKILL_MD('C', 'c'),
+    });
+    await withLimits({ skills: 2 }, async () => {
+      const msg = '压缩包内技能过多（共 3 个，上限 2）——请把技能拆到多个压缩包里分别安装';
+      expect(() => scanSkillArchive(buf, 'pkg.zip', 'zip')).toThrow(msg);
+      await expect(installSkillArchive(buf, 'pkg.zip', 'zip', { skillsDir })).rejects.toThrow(msg);
+    });
+    expect(fs.existsSync(skillsDir)).toBe(false);
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+
+  it('每包技能数恰好等于上限 → 不抛', () => {
+    const buf = makeArchive({ 'a/SKILL.md': SKILL_MD('A', 'a'), 'b/SKILL.md': SKILL_MD('B', 'b') });
+    withLimits({ skills: 2 }, () => {
+      expect(scanSkillArchive(buf, 'pkg.zip', 'zip').map((p) => p.slug)).toEqual(['a', 'b']);
+    });
+  });
+
+  it(`默认上限 MAX_SKILLS_PER_ARCHIVE = 200：201 个技能被拒、200 个放行`, () => {
+    expect(MAX_SKILLS_PER_ARCHIVE).toBe(200);
+    const atLimit: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) atLimit[`s${i}/SKILL.md`] = SKILL_MD(`S${i}`, 'd');
+    expect(scanSkillArchive(makeArchive(atLimit), 'pkg.zip', 'zip')).toHaveLength(200);
+    const over = { ...atLimit, 's200/SKILL.md': SKILL_MD('S200', 'd') };
+    expect(() => scanSkillArchive(makeArchive(over), 'pkg.zip', 'zip')).toThrow('压缩包内技能过多（共 201 个，上限 200）');
   });
 });
 

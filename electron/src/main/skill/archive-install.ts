@@ -4,7 +4,8 @@
 // 「从 Git 仓库导入」、agent 的 install_skill）共用的识别与落盘逻辑，只在这里写一遍：
 //
 //   - scanSkillArchive：纯解析不写盘。任意深度找 SKILL.md、定技能根与 slug、算逐技能内容 hash，
-//     产出 SkillPlan（确认卡与「已装且内容相同」的判断都读它）。
+//     产出 SkillPlan（确认卡与「已装且内容相同」的判断都读它）。解析之前先过归档字节之外的上界
+//     （条目数 / 缺失祖先目录数 / 每包技能数 / 将落盘字节，2026-12-23 终审修复波）。
 //   - validateSkillPlans：撞名拦截（插件已提供的技能 / 系统预置技能 / 包内重名），抛中文错误。
 //   - installSkillArchive：校验阶段整包全有或全无、零写入 → 写入阶段逐技能落盘，单条 I/O
 //     失败不中断（旧版本原样保留、落 failures）。换入是「挪开 → 换入 → 再删」：旧目录先改名
@@ -24,7 +25,11 @@ import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import {
   MAX_SKILL_ARCHIVE_BYTES,
+  MAX_SKILL_ARCHIVE_ENTRIES,
+  MAX_SKILL_ARCHIVE_MISSING_DIRS,
   MAX_SKILL_UNPACKED_BYTES,
+  MAX_SKILLS_PER_ARCHIVE,
+  assertArchiveEntryBudget,
   isIgnoredEntry,
   listBuiltinSkillSlugs,
   nameToSlug,
@@ -109,6 +114,33 @@ export function __setUnpackedLimitForTest(bytes: number | undefined): void {
   unpackedLimitBytes = bytes ?? MAX_SKILL_UNPACKED_BYTES;
 }
 
+/**
+ * 归档字节之外的三项上界（终审修复波，整分支终审 I1）——缺省是叶子模块里的常量，这里留一份可调的副本：
+ *   - entries：中央目录的条目数；
+ *   - missingDirs：adm-zip 解析时要补建的缺失祖先目录数；
+ *   - skills：每个归档能装的技能数。
+ * 前两项在解析之前由 assertArchiveEntryBudget 判；将落盘字节数复用 unpackedLimitBytes（见 scanArchive）。
+ */
+interface ArchiveLimits {
+  entries: number;
+  missingDirs: number;
+  skills: number;
+}
+let archiveLimits: ArchiveLimits = {
+  entries: MAX_SKILL_ARCHIVE_ENTRIES,
+  missingDirs: MAX_SKILL_ARCHIVE_MISSING_DIRS,
+  skills: MAX_SKILLS_PER_ARCHIVE,
+};
+
+/** 【仅测试】注入解析前的三项上界（只写给出的那几项）；传 undefined 全部恢复缺省。用完必须恢复。 */
+export function __setArchiveLimitsForTest(limits: Partial<ArchiveLimits> | undefined): void {
+  archiveLimits = {
+    entries: limits?.entries ?? MAX_SKILL_ARCHIVE_ENTRIES,
+    missingDirs: limits?.missingDirs ?? MAX_SKILL_ARCHIVE_MISSING_DIRS,
+    skills: limits?.skills ?? MAX_SKILLS_PER_ARCHIVE,
+  };
+}
+
 /** 上限的人话写法：1024 的整数次幂用 KB / MB / GB，其余写字节 */
 function formatLimit(bytes: number): string {
   if (bytes % 1024 ** 3 === 0) return `${bytes / 1024 ** 3}GB`;
@@ -145,8 +177,9 @@ function frontText(value: string | undefined): string {
  * 形式、没有用标签（去 .zip）。一个技能根里嵌着更深的 SKILL.md 时，外层仍是一个技能（文件集
  * 含内层）、内层另算一个。
  *
- * 抛错（都是中文人话）：压缩包超过大小上限 / 不是有效的压缩包 / 压缩包不可信（条目声明大小为 0 却带数据）/
- * 解压后超过上限 / 无法解压条目 / 未发现 SKILL.md / 非法 slug。
+ * 抛错（都是中文人话）：压缩包超过大小上限 / 压缩包内条目过多 / 压缩包内目录过多 / 不是有效的压缩包 /
+ * 压缩包不可信（条目声明大小为 0 却带数据）/ 解压后超过上限 / 压缩包内技能过多 /
+ * 解压后将写入的数据超过上限（技能根相互嵌套）/ 无法解压条目 / 未发现 SKILL.md / 非法 slug。
  */
 export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): SkillPlan[] {
   return scanArchive(buffer, label, origin).map((skill) => {
@@ -160,6 +193,9 @@ function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): Scan
   if (buffer.byteLength > MAX_SKILL_ARCHIVE_BYTES) {
     throw new Error('压缩包超过大小上限（100MB）');
   }
+  // 解析前的上界：只读中央目录数条目数与 adm-zip 将补建的缺失祖先目录数——adm-zip 解析的代价只看这两个数
+  // （每个约 9KB 的对象），与归档体积无关，三道解压闸管不到；放在 scanArchive 这一处盖住三个入口与两次扫描
+  assertArchiveEntryBudget(buffer, { maxEntries: archiveLimits.entries, maxMissingDirs: archiveLimits.missingDirs });
   const entries = parseArchive(buffer).filter((entry) => !isSkippedEntry(entry));
 
   // 解压后总量上限，三道，都不让超限的数据进内存：
@@ -193,7 +229,17 @@ function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): Scan
     throw new Error('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）');
   }
 
-  const skills = skillMdFiles.map((skillMd): ScannedSkill => {
+  if (skillMdFiles.length > archiveLimits.skills) {
+    throw new Error(
+      `压缩包内技能过多（共 ${skillMdFiles.length} 个，上限 ${archiveLimits.skills}）——请把技能拆到多个压缩包里分别安装`,
+    );
+  }
+
+  // 识别拆两遍（终审修复波，I1）。第一遍定技能根、收文件集，累计「将落盘字节」= 各技能文件集之和：
+  // 技能根相互嵌套时外层的文件集含内层，每一层都会各哈希一遍、同意后各写一遍——三道解压闸管的是归档
+  // 字节，管不到这个倍数（终审实测：244KB 的归档同步卡 5.6 秒、同意后写 9.6GB）。先判上限，再逐个算 hash。
+  let writeBytes = 0;
+  const rooted = skillMdFiles.map((skillMd): Omit<ScannedSkill, 'hash'> => {
     const dirPrefix = skillMd.rel === SKILL_MD ? '' : skillMd.rel.slice(0, skillMd.rel.length - SKILL_MD.length);
     const front = frontmatterOf(skillMd.data.toString('utf-8'));
     // parseFrontmatter 只做类型断言、不校验：YAML 里把 name / description 写成数字或列表的当没有
@@ -213,17 +259,25 @@ function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): Scan
       if (dirPrefix !== '' && !file.rel.startsWith(dirPrefix)) continue;
       skillFiles.push({ rel: dirPrefix === '' ? file.rel : file.rel.slice(dirPrefix.length), data: file.data });
     }
+    const bytes = skillFiles.reduce((sum, file) => sum + file.data.length, 0);
+    writeBytes += bytes;
     return {
       slug,
       name: frontName || slug,
       description: frontText(front.description),
       dirPrefix,
       fileCount: skillFiles.length,
-      bytes: skillFiles.reduce((sum, file) => sum + file.data.length, 0),
-      hash: hashSkillFiles(skillFiles),
+      bytes,
       files: skillFiles,
     };
   });
+  if (writeBytes > unpackedLimitBytes) {
+    throw new Error(
+      `压缩包解压后将写入的数据超过上限（${formatLimit(unpackedLimitBytes)}）：包内的技能根相互嵌套，外层技能的文件集包含内层、每个技能都会各写一遍——请检查 SKILL.md 的位置，不要把技能嵌在技能里`,
+    );
+  }
+  // 第二遍才逐个算内容 hash
+  const skills: ScannedSkill[] = rooted.map((skill) => ({ ...skill, hash: hashSkillFiles(skill.files) }));
   // 处理次序确定：外层技能排在它内层的技能之前
   skills.sort((a, b) => (a.dirPrefix < b.dirPrefix ? -1 : 1));
   return skills;
