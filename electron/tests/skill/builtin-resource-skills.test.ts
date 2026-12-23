@@ -5,6 +5,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { SkillRegistry } from '../../src/main/skill/registry';
+import { listBuiltinSkillSlugs, resolveBuiltinSkillsDir } from '../../src/main/skill/skill-archive-base';
 
 const SKILLS_ROOT = path.join(__dirname, '../../resources/skills');
 const SLUGS = ['create-agent', 'create-skill', 'create-mcp', 'build-team'] as const;
@@ -107,6 +108,36 @@ describe('builtin 资源创建技能', () => {
       const md = fs.readFileSync(path.join(SKILLS_ROOT, slug, 'SKILL.md'), 'utf-8');
       const mentioned = TOOL_NAMES.filter((t) => new RegExp(`\\b${t}\\b`).test(md));
       expect(mentioned.length, `${slug} 至少引用一个真实工具名`).toBeGreaterThan(0);
+    }
+  });
+
+  // 终审修复波 E9（Task 9 note / 台账 L274）：内置各册的 loadFull 没有逐册锁——此前唯一走 loadFull 的
+  // 用例是 toContain、不锁头部。registry.ts 的 loadFull 对内置与自定义是同一条路径（buildSkillHeader +
+  // 正文），这里按内置目录的实际清册逐册断言头部在场（新加一册自动被锁）。
+  it('内置每一册的 loadFull 开头都是技能目录头部：目录行是该册的真实绝对路径 + 一句说明 + 两行指引，其后以正文收尾', () => {
+    const root = resolveBuiltinSkillsDir();
+    const slugs = listBuiltinSkillSlugs();
+    // 清册自检：已知的五册都在里面（防清册读空后循环体空转、断言全绿）
+    expect(slugs).toEqual(expect.arrayContaining(['create-agent', 'create-skill', 'create-mcp', 'build-team', 'manage-agent']));
+    expect(slugs.length).toBe(5);
+    const registry = new SkillRegistry();
+    for (const slug of slugs) registry.register(path.join(root, slug));
+    for (const slug of slugs) {
+      const dir = path.join(root, slug);
+      const full = registry.loadFull(slug);
+      const lines = full.split('\n');
+      expect(lines[0], slug).toBe(`[技能目录] ${dir}`);
+      expect(path.isAbsolute(dir), slug).toBe(true);
+      expect(lines[1], slug).toBe('技能自带的文件都在这个目录下；SKILL.md 里的相对路径（scripts/…、references/…、templates/…）都相对它。');
+      expect(lines[2], slug).toBe(`- 读文本文件：readResource(skill="${slug}", path="references/xxx.md")；path 是目录时返回该目录的清单。`);
+      expect(lines[3], slug).toBe(
+        `- 运行脚本、复制模板或其它二进制文件：用 bash 写绝对路径，如 python3 "${dir}/scripts/xxx.py"。当前目录是工作空间；不要往技能目录里写，产物写到工作空间。`,
+      );
+      // 以 SKILL.md 的正文（frontmatter 之后、首尾空白去掉）收尾——头部在前、正文原样在后
+      const md = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf-8');
+      const body = md.replace(/^---\r?\n[\s\S]*?\r?\n---/, '').trim();
+      expect(body.length, slug).toBeGreaterThan(0);
+      expect(full.endsWith(body), slug).toBe(true);
     }
   });
 });

@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/090_momo_remove_acceptance_tools';
 import { getAgentDefinition, saveAgentDefinition, addMember } from '../../src/main/agent/crud';
 import {
   syncBuiltinPresetVersions,
@@ -37,9 +38,10 @@ const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
  * 种子：模拟存量——v2.0.0 Momo 行 + 用户已配模型 + thinkingJson 覆盖 + 一个成员行。
  * defaultTools/defaultSkills/systemPrompt 刻意停在旧态（077 只回填 tools 且新库
  * no-op，真实存量行的 skills 与 prompt 正是靠本钩子补齐）。
- * at = '2.5.0' 时改成上一次版本的真实形态：工具面是当时的 63 项全集（迁移 090 落的
- * 那一份 = 当前 YAML 去掉 install_skill），技能面与提示词已在场——与当前 YAML 只差
- * 2.6.0 这一跳。用户配置的几个字段两种形态相同。
+ * at = '2.5.0' 时改成上一次版本的真实形态：工具面是迁移 090 落下的那一份冻结名单（当时的 63 项全集，
+ * MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS——不是「当前 YAML 去掉 install_skill」：那样以后 YAML 再加工具，
+ * 新工具会被一并带进「旧版本」夹具，这条锁就不再只差 2.6.0 这一跳），技能面与提示词已在场——
+ * 与当前 YAML 只差 2.6.0 这一跳。用户配置的几个字段两种形态相同。
  */
 async function seedLegacyMomoRow(at: '2.0.0' | '2.5.0' = '2.0.0'): Promise<void> {
   const { def: parsed } = readBuiltinManifestBySlug('general-assistant');
@@ -59,7 +61,7 @@ async function seedLegacyMomoRow(at: '2.0.0' | '2.5.0' = '2.0.0'): Promise<void>
   };
   if (at === '2.5.0') {
     legacy.version = '2.5.0';
-    legacy.defaultTools = parsed.defaultTools.filter((t) => t.ref !== 'install_skill');
+    legacy.defaultTools = MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS.map((ref) => ({ kind: 'builtin' as const, ref }));
     legacy.defaultSkills = parsed.defaultSkills;
     legacy.systemPrompt = parsed.systemPrompt;
   }
@@ -113,8 +115,10 @@ describe('syncBuiltinPresetVersions', () => {
   it('2.5.0 存量行再同步后拿到 install_skill（迁移之外的到达路径），用户配置原值保留', async () => {
     await seedLegacyMomoRow('2.5.0');
     const before = getAgentDefinition('builtin-general-assistant')!;
-    // 前置：上一次版本的已启用行确实没有 install_skill——否则这条锁是同义反复
+    // 前置：上一次版本的已启用行确实没有 install_skill——否则这条锁是同义反复；
+    // 工具面恰是 090 的冻结名单（终审修复波 E9 / 台账 L147：夹具不再由当前 YAML 派生）
     expect(before.version).toBe('2.5.0');
+    expect(before.defaultTools.map((t) => t.ref)).toEqual([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS]);
     expect(before.defaultTools.map((t) => t.ref)).not.toContain('install_skill');
 
     syncBuiltinPresetVersions();

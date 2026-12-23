@@ -725,6 +725,9 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     await vi.advanceTimersByTimeAsync(2);
     expect(await peek(settled)).toMatchObject({ message: '下载停滞超过 30 秒，网络不稳定，请稍后重试' });
     expect(lastSignal?.aborted).toBe(true);
+    // 收尾清理（终审修复波 E9 / 台账 L132）：停滞定时器已到点、总时长定时器还挂着——finally 里必须清掉，
+    // 不留一个吊着主进程的定时器（去掉 finally 里的 clearTimeout 这个变异此前会存活）
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('下载总时长超过 10 分钟 → 拒绝「下载超过 10 分钟」（期间一直有数据、从不停滞）', async () => {
@@ -736,6 +739,8 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     await vi.advanceTimersByTimeAsync(2);
     expect(await peek(settled)).toMatchObject({ message: '下载超过 10 分钟，请检查网络' });
     expect(lastSignal?.aborted).toBe(true);
+    // 同上：总时长定时器已到点、最后一拍停滞定时器还挂着——收尾清掉
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('慢而不断的网络装得完：每 20 秒一块、共 2 分钟 → 不判停滞，完整返回', async () => {
@@ -782,6 +787,9 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(/^仓库压缩包超过大小上限（100MB）$/);
   });
 
+  /** 把一句话锚定成「恰好是它」的正则（终审修复波 E9 / 台账 L237：子串断言查不出多出来的前后缀——这几条退出紧挨着被包装的 reader.read()，将来重构时最可能被二次包裹） */
+  const exact = (message: string): RegExp => new RegExp(`^${message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+
   it('响应已到手就不读的退出（404 / 401、其它非 2xx、无响应体、content-length 超限）→ 报错前先断开连接', async () => {
     // 响应体没人读，连接不该吊着：这几条都在响应头阶段退出、不经过竞速，直接 abort 再抛
     const cases: ReadonlyArray<[number, string | null, string]> = [
@@ -792,18 +800,18 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     ];
     for (const [status, body, message] of cases) {
       stubStatus(status, body);
-      await expect(fetchSkillArchive(ARCHIVE_URL), `HTTP ${status}`).rejects.toThrow(message);
+      await expect(fetchSkillArchive(ARCHIVE_URL), `HTTP ${status}`).rejects.toThrow(exact(message));
       expect(lastSignal?.aborted, `HTTP ${status}`).toBe(true);
     }
     stubFetch({ chunk: CHUNK, headers: { 'content-length': String(MAX_SKILL_ARCHIVE_BYTES + 1) } });
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(exact('仓库压缩包超过大小上限（100MB）'));
     expect(lastSignal?.aborted, 'content-length 超限').toBe(true);
   });
 
   it('响应体累计超过 100MB（响应头没报长度）→ 流式上限拒绝，并中断连接', async () => {
     const big = Buffer.alloc(51 * 1024 * 1024); // 两块 = 102MB，超过上限
     stubFetch({ chunk: big, count: 2 });
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(exact('仓库压缩包超过大小上限（100MB）'));
     expect(lastSignal?.aborted).toBe(true);
   });
 

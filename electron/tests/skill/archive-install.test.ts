@@ -1301,6 +1301,83 @@ describe('installSkillArchive', () => {
     expect(mockReconfigureAll).not.toHaveBeenCalled();
   });
 
+  // 终审修复波 E9（M4）：换入「恢复也失败」这一步没有锁。旧版本留在挪开的目录里（点开头，listInstalled 不列），
+  // 错误信息带路径、另留一条告警；它只保得住一小时——下一次任何安装的按龄清扫在它 mtime 满 1 小时后回收
+  it('换入失败且恢复原名也失败（第二个 rename 与恢复的 rename 都抛错）：旧版本仍在挪开的目录里、内容未变；错误信息带它的路径、另留一条告警；一小时后按龄清扫回收', async () => {
+    const dir = path.join(skillsDir, 'swap-restore-fail');
+    await installSkillArchive(
+      makeArchive({
+        'swap-restore-fail/SKILL.md': SKILL_MD('SRF', '旧版'),
+        'swap-restore-fail/scripts/old.py': 'old',
+      }),
+      'v1.zip',
+      'zip',
+      { skillsDir },
+    );
+    const oldHash = fs.readFileSync(path.join(dir, '.sha256'), 'utf-8');
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    mockReconfigureAll.mockClear();
+    vi.mocked(logger.warn).mockClear();
+
+    // 目标位置的两个 rename 都失败：换入（临时目录 → 目标）EPERM、恢复（挪开目录 → 目标）EACCES
+    const realRename = fs.renameSync;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((...args: Parameters<typeof fs.renameSync>) => {
+      if (path.basename(String(args[1])) === 'swap-restore-fail') {
+        throw path.basename(String(args[0])).startsWith('.tmp-')
+          ? Object.assign(new Error("EPERM: operation not permitted, rename '…/.tmp-x' -> '…/swap-restore-fail'"), { code: 'EPERM' })
+          : Object.assign(new Error("EACCES: permission denied, rename '…/.swap-restore-fail.old-x' -> '…/swap-restore-fail'"), { code: 'EACCES' });
+      }
+      return Reflect.apply(realRename, undefined, args);
+    });
+    let outcome: Awaited<ReturnType<typeof installSkillArchive>>;
+    try {
+      outcome = await installSkillArchive(
+        makeArchive({ 'swap-restore-fail/SKILL.md': SKILL_MD('SRF', '新版') }),
+        'v2.zip',
+        'zip',
+        { skillsDir },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(outcome.imported).toEqual([]);
+    expect(outcome.failures.map((f) => f.slug)).toEqual(['swap-restore-fail']);
+    // 旧版本仍在挪开的目录里：内容与安装标记都是旧的；目标位置空了（它没能回来）
+    const leftovers = fs.readdirSync(skillsDir).filter((name) => name.includes('.old-'));
+    expect(leftovers).toHaveLength(1);
+    const asideDir = path.join(skillsDir, leftovers[0]!);
+    expect(leftovers[0]).toMatch(/^\.swap-restore-fail\.old-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(fs.readFileSync(path.join(asideDir, 'SKILL.md'), 'utf-8')).toContain('旧版');
+    expect(fs.readFileSync(path.join(asideDir, 'scripts', 'old.py'), 'utf-8')).toBe('old');
+    expect(fs.readFileSync(path.join(asideDir, '.sha256'), 'utf-8')).toBe(oldHash);
+    expect(fs.existsSync(dir)).toBe(false);
+    // 错误信息带它的路径；另有一条告警也说清去向
+    expect(outcome.failures[0]!.reason).toBe(
+      `换入新版本失败，旧版本未能恢复原名、留在 ${asideDir}：EPERM: operation not permitted, rename '…/.tmp-x' -> '…/swap-restore-fail'`,
+    );
+    const restoreWarns = vi.mocked(logger.warn).mock.calls.filter((c) => String(c[0]).includes('旧版本恢复原名也失败'));
+    expect(restoreWarns).toHaveLength(1);
+    expect(JSON.stringify(restoreWarns[0])).toContain(asideDir);
+    // 临时目录已清理；技能目录下只剩挪开的那个；没有技能落盘 → 不发起重配置
+    expect(tmpLeftovers()).toEqual([]);
+    expect(fs.readdirSync(skillsDir).sort()).toEqual([leftovers[0]!]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+    // 点开头：listInstalled 不把它当成已装技能
+    expect(zipUploader.listInstalled().filter((s) => s.source === 'custom').map((s) => s.slug)).not.toContain(
+      'swap-restore-fail',
+    );
+    // 「旧版本仍在」只保得住一小时：拨到两小时前，再装一个别的技能 → 按龄清扫回收
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(asideDir, twoHoursAgo, twoHoursAgo);
+    await installSkillArchive(makeArchive({ 'next-one/SKILL.md': SKILL_MD('Next One', 'd') }), 'n.zip', 'zip', {
+      skillsDir,
+    });
+    await vi.waitFor(() => expect(fs.existsSync(asideDir)).toBe(false));
+    expect(fs.readdirSync(skillsDir).sort()).toEqual(['next-one']);
+  });
+
   it('挪开失败（第一个 rename 抛错）：旧版本原样、临时目录已清理、落 failures', async () => {
     const dir = path.join(skillsDir, 'move-fail');
     await installSkillArchive(

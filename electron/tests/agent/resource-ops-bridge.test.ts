@@ -570,6 +570,28 @@ describe('installSkill 的卡前阶段', () => {
     expect(installPrepCountForTest()).toBe(stashBase);
   });
 
+  // 终审修复波 E9（台账 L160）：在途闸的释放缺一条直接断言——钩子抛错之后同一子进程的下一个请求能进。
+  // 上一条只证了「抛错不弹卡」；在途标记若没在 finally 里解除，下一个请求会被直接回「已有一个安装请求在进行」
+  it('在途闸在钩子抛错后解除：同一子进程两连发——第一个的钩子抛错，第二个照常进入卡前阶段、照常弹卡', async () => {
+    const failing = vi.fn(async (): Promise<InstallPrep> => {
+      throw new Error('zip 文件不存在：/nope.zip');
+    });
+    await request('r-relay-1', failing);
+    expect(sentFor('r-relay-1')['error']).toBe('zip 文件不存在：/nope.zip');
+
+    const confirm = pendingConfirm();
+    const ok = vi.fn(async () => makePrep());
+    const done = request('r-relay-2', ok);
+    await confirm.entered;
+    // 第二个请求没有被在途闸挡下：钩子被调、卡弹出来了、没有任何回错
+    expect(ok).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.map((c) => (c[0] as Record<string, unknown>)['id'])).not.toContain('r-relay-2');
+    expect(confirmMock.requestAgentOpConfirm).toHaveBeenCalledTimes(1);
+    confirm.settle({ allowed: true, reason: '' });
+    await done;
+    expect(executor).toHaveBeenCalledTimes(1);
+  });
+
   it('卡前结果不成形（钩子替身回了 undefined / 半截对象）→ 按「确认载荷构建失败」fail-closed：不弹卡、不执行、不暂存', async () => {
     for (const bad of [undefined, {}, { source: 'x' }]) {
       send.mockClear();

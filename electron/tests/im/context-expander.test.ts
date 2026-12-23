@@ -25,6 +25,7 @@ import { resolveFileIoSettings } from '../../src/main/files/file-io/file-io-sett
 import type { ContentIo } from '../../src/main/files/file-io/types';
 import { setDefaultContentIo } from '../../src/main/files/workspace-fs';
 import type { MessageContext } from '../../../renderer/src/ipc/types';
+import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 
 let tmpRoot: string;
 let wsId: string | null;
@@ -466,6 +467,58 @@ describe('expandMessageContext skills 的 dir（@技能引用带技能目录）'
     });
   });
 
+  // 终审修复波 E9（台账 L219）：marketplace 来源的 dir 零覆盖——本组其余用例都经 skillRoots 注入，完全跳过
+  // cache_path 分支（读码是对的，但没有锁）。这里不注入 skillRoots，走生产路径：custom 根 → builtin 根 →
+  // skill_definitions.cache_path；库落在临时用户数据目录里（真实迁移链，不碰真实库）
+  it('marketplace 来源（skill_definitions.cache_path）：dir = cache_path；记账行在而目录里没有 SKILL.md → 定位不到、降级占位、不带 dir', async () => {
+    const prevUserData = process.env.AP_USER_DATA_DIR;
+    const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ctx-dir-mkt-'));
+    process.env.AP_USER_DATA_DIR = userData;
+    // 迁移链打近百行 info：只在这一段静音（不断言）
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    try {
+      runMigrations();
+    } finally {
+      infoSpy.mockRestore();
+    }
+    try {
+      const cacheDir = path.join(userData, 'cache', 'skills', 'mkt-skill', '1.2.3');
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cacheDir, 'SKILL.md'),
+        '---\nname: 市场技能\ndescription: 装在 cache_path 下\n---\n\n市场技能正文。',
+      );
+      // 记账行在、cache_path 指向的目录里却没有 SKILL.md（装到一半 / 被手工删了文件）
+      const ghostDir = path.join(userData, 'cache', 'skills', 'ghost-skill', '1.0.0');
+      fs.mkdirSync(ghostDir, { recursive: true });
+      const insert = getDb().prepare(
+        `INSERT INTO skill_definitions (id, name, slug, version, description, allowed_tools, cache_path, tags)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insert.run('id-mkt', 'mkt-skill', 'mkt-skill', '1.2.3', '', '[]', cacheDir, '[]');
+      insert.run('id-ghost', 'ghost-skill', 'ghost-skill', '1.0.0', '', '[]', ghostDir, '[]');
+      // 不注入 skillRoots：定位走生产路径（custom 根 = <userData>/skills、builtin 根 = 仓库 resources/skills、
+      // marketplace 表）——这两个 slug 在前两处都不存在，只能从表里找到
+      setExpanderDeps({ workspaceDir: () => null });
+      const r = await expandMessageContext('ws-dir', {
+        skills: [
+          { slug: 'mkt-skill', name: '随便填的展示名' },
+          { slug: 'ghost-skill', name: '记账在、文件不在' },
+        ],
+        files: [],
+      });
+      expect(r.skills[0]).toEqual({ slug: 'mkt-skill', name: '市场技能', body: '市场技能正文。', dir: cacheDir });
+      expect(r.skills[1]).toEqual({ slug: 'ghost-skill', name: '记账在、文件不在', body: '[skill 已不可用]' });
+      expect(r.skills[1]).not.toHaveProperty('dir');
+      expect(warnSpy).toHaveBeenCalledWith('context-expander：skill 不可用，降级占位', { slug: 'ghost-skill' });
+    } finally {
+      closeDb();
+      if (prevUserData === undefined) delete process.env.AP_USER_DATA_DIR;
+      else process.env.AP_USER_DATA_DIR = prevUserData;
+      fs.rmSync(userData, { recursive: true, force: true });
+    }
+  });
+
   it('SKILL.md 定位得到但读不了（位置上是个目录）→ 降级占位、不带 dir（不抛错）', async () => {
     const r = await expandMessageContext('ws-dir', {
       skills: [{ slug: 'dirmd', name: '读不了' }],
@@ -479,10 +532,22 @@ describe('expandMessageContext skills 的 dir（@技能引用带技能目录）'
     });
   });
 
-  it.skipIf(cannotMakeUnreadable)('SKILL.md 无读权限 → 同样降级占位、不带 dir（不抛错）', async () => {
+  it.skipIf(cannotMakeUnreadable)('SKILL.md 无读权限 → 同样降级占位、不带 dir（不抛错）', async (ctx) => {
     const locked = path.join(rootA, 'deck', 'SKILL.md');
     fs.chmodSync(locked, 0o000);
     try {
+      // 守卫（终审修复波 E9 / 台账 L221）：非 Windows、非 root 但权限位不生效的环境（个别 CI 文件系统 /
+      // 安全软件）——chmod 之后再探一次可读性，还读得了就 skip，不硬红
+      let stillReadable = true;
+      try {
+        fs.accessSync(locked, fs.constants.R_OK);
+      } catch {
+        stillReadable = false;
+      }
+      if (stillReadable) {
+        ctx.skip();
+        return;
+      }
       const r = await expandMessageContext('ws-dir', {
         skills: [{ slug: 'deck', name: '幻灯片' }],
         files: [],
