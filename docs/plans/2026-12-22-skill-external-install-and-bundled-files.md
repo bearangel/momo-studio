@@ -679,20 +679,20 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 ### Task 10：全量门禁
 
-- [ ] **Step 1：构建与静态检查**
+- [x] **Step 1：构建与静态检查**
 
   Run: `npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
   Expected: 三者退 0（新 worktree 先 `cd electron && npx electron-rebuild -f -o better-sqlite3,keytar`，再构建）
 
-- [ ] **Step 2：两个 workspace 依次各跑一遍**
+- [x] **Step 2：两个 workspace 依次各跑一遍**
 
   Run: `cd electron && node scripts/test.mjs`；跑完再 `cd renderer && npx pnpm@9.0.0 vitest run`
   Expected: 零失败。记录文件数 / 用例数并与基线（electron 808 / 9660，renderer 316 / 5292）对比；深路径 worktree 里 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 是已知对路径长度脆弱的断言，单跑三次确认后记为非回归；三条已知计时偶红（`process-registry › kill by port`、`shell-background › 握手窗口内启动进程退出…`、`runtime-loop-guard-bg-read › 带等待的读取连续 4 次…`）出现时单跑判别。
 
-- [ ] **Step 3：改动的测试文件手工 eslint**——0 errors / 0 warnings
-- [ ] **Step 4：真实库只读核对**——`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT count(*) FROM workspaces"` 前后一致（跑前 5 个）、测试夹具名不在里面。
-- [ ] **Step 5：导入环核对**——`electron/dist/main` 的静态导入环仍是 4 个既有环，成员不变。
-- [ ] **Step 6：把数字写进本计划文末与 AGENTS.md 条目**，提交 `docs: 全量门禁取数`
+- [x] **Step 3：改动的测试文件手工 eslint**——0 errors / 0 warnings
+- [x] **Step 4：真实库只读核对**——`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT count(*) FROM workspaces"` 前后一致（跑前 5 个）、测试夹具名不在里面。
+- [x] **Step 5：导入环核对**——`electron/dist/main` 的静态导入环仍是 4 个既有环，成员不变。
+- [x] **Step 6：把数字写进本计划文末与 AGENTS.md 条目**，提交 `docs: 全量门禁取数`
 
 ---
 
@@ -743,6 +743,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 | 7 `@技能` 带目录 | `89f7368e..f7df4ea2` | `f7df4ea2`（feat） | 0 | 0 |
 | 8 分流指南与文案 | `f7df4ea2..8137c6f2` | `a9ea4210`（feat：指南与文案 + 网络错误人话）、`c61fc155`（确认卡标题与字段区，R35 / R36）、`8137c6f2`（对齐 `describeNetworkError` 单点，R37） | 1 轮 | 1 轮 |
 | 9 文档与矩阵回填 | `8137c6f2..a45dae28` | `1343b826`（AGENTS 三个条目、设计稿状态行与附录 C、执行期核对）、`2f89f247`（评审前修订：设计稿正文 11 处就地加括注指向附录 C）、`4f2802ba`（评审前第二轮：§6.7 / §6.4 两处括注）、`463ea9ed`（评审前第三轮：§6.4 暂存清扫补半句）、`a45dae28`（评审后的 Minor 清理 ①–⑦） | 3 轮 | 1 轮（Minor ①–⑦，控制者自核） |
+| 10 全量门禁 | `a45dae28..`（到本行所在的收尾提交为止） | `c6795267`（AGENTS 的门禁数字与陷阱表、计划的「全量门禁取数」一节与 Task 9 行、Task 4 的 note 加注）、其后的收尾提交（控制者裁定 R9 更正：设计稿附录 C 的度量口径与 AGENTS「关键裁定」改成实测事实、计划勾上 Task 10 与补本行；它的哈希进不了它自己改的这张表，以 `git log` 为准） | 0 | 1 轮（R9 更正收尾） |
 
 ### 与计划的出入
 
@@ -892,4 +893,4 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - **真实库只读核对**：跑前（12:17:34）跑后（12:22:52）都是 5 个工作空间（`momo-studio` / `sculta` / `ws2` / `暗黑破坏神` / `视频生成测试`），没有测试夹具名；`state.db` 与 `state.db-wal` 的修改时间前后都是 2026-12-22 21:24:01。孤儿 worker 0。
 - **导入环**（Task 1 的 `cycles.cjs`，在重建后的 `electron/dist/main` 上数；509 个模块，真静态口径 1871 条相对 require 边、编译产物口径 1885 条）：
   - 真静态口径（门禁）：4 个环，39 / 8 / 3 / 2，成员与基线 `task-1-evidence/c1-before.txt` 逐字相同（`diff` 无输出）；自检通过（排除的动态导入编译产物 18 条 = 全树 18 处）；被点名的 `skill/` 模块不在任何环里。
-  - 编译产物口径（记录，不是门禁）：4 个环，**63** / 8 / 3 / 2——比 AGENTS.md 此前记录的 61 多**两个**成员，不是派单预期的 62：`skill/archive-install.js`（R9 已裁定）与 **`skill/git-import.js`**。后者钉在 Task 4 的 `d7767c61`：它给 `agent/resource-ops.ts` 加了静态 import `../skill/git-import`（`archiveLabelOf` / `fetchSkillArchive` 等），而 `skill/git-import.ts` 自 Task 1（`66696c33`，R1）起静态依赖 `./archive-install`、安装核对 `agent/runtime-registry` 只有调用期动态 import——`agent/resource-ops.js` → `skill/git-import.js` → `skill/archive-install.js` ⇢ `agent/runtime-registry.js` → … → `agent/resource-ops.js` 只在把 `import()` 编译产物算作边时成环。归因是实测的：按 README 的 `git archive` 原样构建，`d6e4633c`（Task 4 首个提交）是 62、`d7767c61` 是 63，两点的真静态口径都是 39 / 8 / 3 / 2；同一方法在 `a45dae28` 上重现 509 / 1871 / 63，与 worktree 的构建一致。**静态依赖纪律没有破**（`skill/` 下只有安装核对 `agent/runtime-registry` 有一处调用期动态 import、没有任何静态依赖；真静态口径的四个环在基线、Task 1 收尾〔`c1-after.txt`〕、`d6e4633c`、`d7767c61` 与 HEAD 五个点上成员都与基线逐字相同）；编译产物口径下 R9「唯一新成员」与上文 Task 4 的 note 都已不准——R9 写于 Task 1 收尾（当时确是 62），Task 4 的 note 出自实现者只数静态边的工具（已就地加注）。动态导入编译产物 19 → 18：基线里 `git-import.ts` / `zip-uploader.ts` 各一处调用期 `import('../agent/runtime-registry')`，R1 并成 `archive-install.ts` 的一处。设计稿附录 C「约束的度量口径」里「大环 61 → 62，唯一新成员是 `skill/archive-install.js`……实测数字在 Task 10 回填」一句不在本任务的文件清单里、没有改——以本节为准。
+  - 编译产物口径（记录，不是门禁）：4 个环，**63** / 8 / 3 / 2——比 AGENTS.md 此前记录的 61 多**两个**成员，不是派单预期的 62：`skill/archive-install.js`（R9 已裁定）与 **`skill/git-import.js`**。后者钉在 Task 4 的 `d7767c61`：它给 `agent/resource-ops.ts` 加了静态 import `../skill/git-import`（`archiveLabelOf` / `fetchSkillArchive` 等），而 `skill/git-import.ts` 自 Task 1（`66696c33`，R1）起静态依赖 `./archive-install`、安装核对 `agent/runtime-registry` 只有调用期动态 import——`agent/resource-ops.js` → `skill/git-import.js` → `skill/archive-install.js` ⇢ `agent/runtime-registry.js` → … → `agent/resource-ops.js` 只在把 `import()` 编译产物算作边时成环。归因是实测的：按 README 的 `git archive` 原样构建，`d6e4633c`（Task 4 首个提交）是 62、`d7767c61` 是 63，两点的真静态口径都是 39 / 8 / 3 / 2；同一方法在 `a45dae28` 上重现 509 / 1871 / 63，与 worktree 的构建一致。**静态依赖纪律没有破**（`skill/` 下只有安装核对 `agent/runtime-registry` 有一处调用期动态 import、没有任何静态依赖；真静态口径的四个环在基线、Task 1 收尾〔`c1-after.txt`〕、`d6e4633c`、`d7767c61` 与 HEAD 五个点上成员都与基线逐字相同）；编译产物口径下 R9「唯一新成员」与上文 Task 4 的 note 写下的说法都不再成立——R9 写于 Task 1 收尾（当时确是 62），Task 4 的 note 出自实现者只数静态边的工具（已就地加注）；**控制者已裁定 R9 更正**：编译产物口径按实测写成 61 → 63、新成员两个，门禁口径不变（真静态口径成员逐字不变）。动态导入编译产物 19 → 18：基线里 `git-import.ts` / `zip-uploader.ts` 各一处调用期 `import('../agent/runtime-registry')`，R1 并成 `archive-install.ts` 的一处。设计稿附录 C「约束的度量口径」与 AGENTS.md「关键裁定」里的同一句已在裁定后改成实测事实（Task 10 的收尾提交）。

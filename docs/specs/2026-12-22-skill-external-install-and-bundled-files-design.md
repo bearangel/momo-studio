@@ -419,7 +419,12 @@ install_skill({ url?: string, zipPath?: string, category?: string })
 
 ### 约束的度量口径（§4「主进程导入环」；R9）
 
-「不得新增导入环」按**真静态口径**判——排除调用期 `import()` 的编译产物：4 个环（39 / 8 / 3 / 2 个模块），成员与基线逐字相同，本分支新增的模块不在任何环里。按编译产物口径（数 `require(`）大环 61 → 62，唯一新成员是 `skill/archive-install.js`——成因与它旁边的既有成员 `skill/zip-uploader.js` 相同：调用期动态 import 被 tsc 编成 `Promise.resolve().then(() => __importStar(require(...)))`。约束要管的是静态依赖纪律——安装核对 `agent/runtime-registry` 只有调用期动态 import，有源码读取锁（`tests/skill/archive-install.test.ts`「导入纪律」）。全量门禁重建 `electron/dist` 后的实测数字在 Task 10 回填。
+「不得新增导入环」按**真静态口径**判——排除调用期 `import()` 的编译产物：4 个环（39 / 8 / 3 / 2 个模块），成员与基线逐字相同，本分支新增的模块不在任何环里。按编译产物口径（数 `require(`）大环 61 → **63**，新成员两个，成因相同——调用期动态 import 被 tsc 编成 `Promise.resolve().then(() => __importStar(require(...)))`，被大环成员静态依赖的模块经它回到大环（下面带 ⇢ 的一段是编译产物，真静态口径下不成环）：
+
+- `skill/archive-install.js`：既有成员 `skill/zip-uploader.js`（自 Task 1 起静态依赖安装核）→ `skill/archive-install.js` ⇢ `agent/runtime-registry.js`（安装核对只有调用期动态 import）。
+- `skill/git-import.js`：自 Task 4 的 `d7767c61` 起，大环里的 `agent/resource-ops.js` 静态 import 它（`archiveLabelOf` / `fetchSkillArchive` 等），它自 Task 1 起静态依赖安装核——`agent/resource-ops.js` → `skill/git-import.js` → `skill/archive-install.js` ⇢ `agent/runtime-registry.js` → … → `agent/resource-ops.js`。
+
+R9 原记的「61 → 62，唯一新成员」写于 Task 1 收尾，只数到了前者；后者是 Task 4 的 `d7767c61` 带进来的，Task 4 当时的工具只数静态边、没有看见。约束要管的是静态依赖纪律——`skill/` 下没有任何模块静态依赖 `agent/runtime-registry`（安装核对它只有调用期动态 import），有源码读取锁（`tests/skill/archive-install.test.ts`「导入纪律」）。以上数字是全量门禁在重建后的 `electron/dist` 上的实测（2026-12-23，`a45dae28`；归因按 `git archive` 原样构建逐点数出——`d6e4633c` 是 62、`d7767c61` 是 63，两点的真静态口径成员都与基线逐字相同）。
 
 ### 勘误
 
