@@ -6,6 +6,8 @@
 // -translate-x/y-1/2 居中——见 CenterPromptLayer.tsx 头注）。
 // 遮罩消费 ui/Dialog 导出的 OVERLAY_CLASS（单一真相源——关系锁见测试）；点击
 // 遮罩/Esc 均不消散——裁决必须显式（拒绝/允许/10 分钟超时主进程侧拒绝）。
+// installSkill（技能包安装通道 2026-12-22 §6.4）→ 「… 请求安装技能」+ 来源行：目标也是 skill，
+// 按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分（变体清单见测试头注）。
 // 定值清单（P1 预览合同，.omo/previews/agent-op-confirm-card.html）：
 // 卡宽 440 / 圆角 8 卡 · 6 diff框按钮 / 内边距 16 卡 · 10 12 diff框 /
 // 字号 14 标题 · 13 正文按钮 · 12 辅助 · 11 大写标签 / 徽标 surface-active 底 +
@@ -38,6 +40,7 @@ const PROFILE_FIELD_LABELS: Record<string, string> = {
 function cardTitle(p: AgentOpConfirmPayload): string {
   const who = p.requester.agentName;
   if (p.requester.op === 'updateProfile') return `${who} 请求编辑智能体档案`;
+  if (p.requester.op === 'installSkill') return `${who} 请求安装技能`;
   if (p.diff.target.kind === 'skill') return `${who} 请求更新技能`;
   if (p.diff.target.kind === 'mcp') return `${who} 请求更新 MCP`;
   return `${who} 请求变更智能体能力`;
@@ -52,6 +55,9 @@ function targetLine(p: AgentOpConfirmPayload): string {
     return `目标：成员「${t.name}」 @ ${ws}${scopeSuffix}`;
   }
   if (t.kind === 'definition') return `目标：定义「${t.name}」（definition 级，全部工作空间生效）`;
+  // installSkill 的目标虽然也是 skill，但它是「装一个现成的包」：name 是来源（仓库地址或 zip 路径），
+  // 不是技能 slug——按 op 与 updateSkill 的「目标：技能「…」」区分（技能包安装通道设计 §6.4）
+  if (t.kind === 'skill' && p.requester.op === 'installSkill') return `来源：${t.name}`;
   if (t.kind === 'skill') return `目标：技能「${t.name}」`;
   return `目标：MCP「${t.name}」`;
 }

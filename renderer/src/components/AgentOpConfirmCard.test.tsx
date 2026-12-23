@@ -7,6 +7,8 @@
 //     after-only（主进程构建侧恒省略 before）无箭头无删除线
 //   - 成员目标的卡不再出现「确认后自动重启该成员」（2026-12-02 起改配置不停机）；
 //     updateProfile 只带 model 时主进程把目标标成 member（2026-12-15 成员级模型配置）
+//   - installSkill（2026-12-22 技能包安装通道）：目标也是 skill，标题「… 请求安装技能」+ 来源行——
+//     按 op 与 updateSkill 的「请求更新技能 / 目标：技能「…」」区分
 //   - Tier A：遮罩消费 ui/Dialog 的 OVERLAY_CLASS（关系锁）；点遮罩 / Esc 均不消散
 //   - a11y：aria-modal + 挂载后焦点移入卡内（不做 focus trap）
 //   - 双按钮 → store.reply → replyAgentOpConfirm；TTL 到点 interval 清扫
@@ -138,6 +140,44 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
       }),
     );
     expect(screen.getByRole('alertdialog', { name: 'search-mcp 请求更新 MCP' })).toBeInTheDocument();
+  });
+
+  // 技能包安装通道（spec 2026-12-22 §6.4）：installSkill 的目标也是 skill，但它是「装一个现成的包」
+  // 而不是「改一个已装的技能」——标题与目标行按 op 区分。载荷照主进程 buildConfirmPayload('installSkill')
+  // 的产出形状（构建侧由 resource-ops 测试锁）：照 updateSkill 的既有做法，agentName 一栏放的是这次
+  // 操作的对象——这里是来源（url 原文或 zipPath 绝对路径），target.name 是同一个值；adds 一行一个将
+  // 安装的技能；fieldChanges 列 source（与可选的 category）
+  it('installSkill → 标题「… 请求安装技能」、来源行给出地址、「+ 技能 <slug>」行、风险说明在场', () => {
+    const SOURCE = 'https://github.com/octo/office-skills';
+    render(<AgentOpConfirmCard />);
+    push(
+      payload({
+        requester: { agentName: SOURCE, op: 'installSkill', toolName: 'install_skill' },
+        diff: {
+          target: { kind: 'skill', name: SOURCE },
+          adds: [{ field: 'skills', ref: 'ppt-master' }],
+          removes: [],
+          fieldChanges: [
+            { field: 'source', after: SOURCE },
+            { field: 'category', after: '办公' },
+          ],
+        },
+        riskNote: '将安装第三方技能（含指令与脚本）到本机；将覆盖已装技能：deck-builder',
+      }),
+    );
+    expect(screen.getByRole('alertdialog', { name: `${SOURCE} 请求安装技能` })).toBeInTheDocument();
+    // 目标行是来源——不是 updateSkill 那句「目标：技能「…」」（改动前 target.kind === 'skill' 一律走它）
+    expect(screen.getByText(`来源：${SOURCE}`)).toBeInTheDocument();
+    expect(screen.queryByText(`目标：技能「${SOURCE}」`)).not.toBeInTheDocument();
+    // 「+ 技能 <slug>」行走既有渲染：加号 success 色、字段标签「技能」、将安装的 slug
+    expect(screen.getByText('变更内容')).toBeInTheDocument();
+    expect(screen.getByText('+')).toHaveClass('text-status-success');
+    expect(screen.getByText('技能')).toBeInTheDocument();
+    expect(screen.getByText('ppt-master')).toBeInTheDocument();
+    // 风险说明在场（恒确认的理由：安装第三方技能 = 把它的指令与脚本写到本机）
+    expect(
+      screen.getByText('将安装第三方技能（含指令与脚本）到本机；将覆盖已装技能：deck-builder'),
+    ).toBeInTheDocument();
   });
 
   it('目标行 workspaceName 缺席 → 回退「当前工作空间」', () => {

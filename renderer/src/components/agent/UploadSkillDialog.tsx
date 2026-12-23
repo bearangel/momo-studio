@@ -163,10 +163,11 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
             aria-label="选择文件"
             disabled={lockAll}
           />
+          {/* 说明行（技能包安装通道设计 §6.8）：归档里任意深度的 SKILL.md 都认——技能根 = SKILL.md 所在目录；
+              「如」与路径示例之间的空格由 {' '} 给出（换行处的空白会被 JSX 吃掉） */}
           <p className="text-xs text-tertiary mt-1">
-            支持三种 zip 结构：扁平（
-            <code>SKILL.md</code> 在根目录）、单子目录包裹（
-            <code>{'<slug>/SKILL.md'}</code>）、多子目录批量（多个 <code>{'<slug>/'}</code>）。
+            以 SKILL.md 所在目录为技能根，放在仓库的任意子目录都可以（如{' '}
+            <code>{'仓库/skills/<名字>/SKILL.md'}</code>）；一个包里有多个 SKILL.md 时批量安装。
           </p>
         </div>
 

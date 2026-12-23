@@ -8,7 +8,8 @@ import { SkillRegistry } from '../../src/main/skill/registry';
 
 const SKILLS_ROOT = path.join(__dirname, '../../resources/skills');
 const SLUGS = ['create-agent', 'create-skill', 'create-mcp', 'build-team'] as const;
-const TOOL_NAMES = ['resource_list', 'create_agent', 'add_agent_member', 'create_skill', 'create_mcp', 'create_team', 'list_models'];
+// 八工具（2026-12-22 + install_skill，技能包安装通道）：create-skill 指南的分流句指过去的工具
+const TOOL_NAMES = ['resource_list', 'create_agent', 'add_agent_member', 'create_skill', 'install_skill', 'create_mcp', 'create_team', 'list_models'];
 
 describe('builtin 资源创建技能', () => {
   it.each(SLUGS)('%s：SKILL.md 在位且 frontmatter 完整', (slug) => {
@@ -92,7 +93,16 @@ describe('builtin 资源创建技能', () => {
     expect(md).toContain('回显');
   });
 
-  it('全部工具名引用都在七工具集内（防拼错工具名）', () => {
+  // 技能包安装通道（spec 2026-12-22 §6.8）：create-skill 只管起草。用户给的是仓库地址或 zip 包
+  //（别人做好的技能）时，模型也可能先翻开这一册——分流句在「适用场景」把它引到 install_skill，
+  // 硬规则兜底。指南回退成没有这两句的旧文案时本用例红。
+  it('create-skill 分流纪律在场：给仓库地址或 zip 包时用 install_skill；NEVER 用 create_skill 安装现成的技能包', () => {
+    const md = fs.readFileSync(path.join(SKILLS_ROOT, 'create-skill/SKILL.md'), 'utf-8');
+    expect(md).toContain('用户给的是仓库地址或 zip 包（别人做好的技能）→ 用 `install_skill` 安装，不走本技能的起草流程。');
+    expect(md).toContain('NEVER: 用 create_skill 安装现成的技能包（仓库地址 / zip 走 install_skill）');
+  });
+
+  it('全部工具名引用都在八工具集内（防拼错工具名）', () => {
     for (const slug of SLUGS) {
       const md = fs.readFileSync(path.join(SKILLS_ROOT, slug, 'SKILL.md'), 'utf-8');
       const mentioned = TOOL_NAMES.filter((t) => new RegExp(`\\b${t}\\b`).test(md));

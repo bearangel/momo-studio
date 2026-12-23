@@ -23,7 +23,7 @@
 //       <tag>/<file>.zip → zip-direct（按 zip 规则、label = 文件名去 .zip）；非白名单 /
 //       非 https 抛中文错
 //   12. fetchSkillArchive（真实下载实现 + fetch 桩）：停滞 30 秒、总时长 10 分钟、
-//       慢而不断装得完、大小上限、404 / 401 文案
+//       慢而不断装得完、大小上限、404 / 401 文案、网络层失败（fetch failed / terminated）给人话
 //   13. 扫描阶段撞名（插件技能 / 系统预置）→ scan 拒绝，不建会话
 //
 // 隔离策略（mock 收窄——只 mock 网络边界）：
@@ -625,6 +625,29 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     );
   }
 
+  /**
+   * 桩全局 fetch：响应头 200，响应体吐出一块后连接断开——下一次 read() 以 TypeError: terminated
+   * 拒绝。仿真真实形态（2026-12-23 本机探针：服务端在响应头与第一块发出后 destroy 套接字，
+   * Node 的 fetch 给的就是 `TypeError: terminated`，cause UND_ERR_SOCKET）；记下收到的 signal。
+   */
+  function stubFetchErroringAfterFirstChunk(): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        lastSignal = init?.signal;
+        let pulls = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulls += 1;
+            if (pulls === 1) controller.enqueue(CHUNK);
+            else controller.error(new TypeError('terminated'));
+          },
+        });
+        return Promise.resolve(new Response(stream));
+      }),
+    );
+  }
+
   /** 把下载的结局收成值：resolve → 归档字节，reject → Error 本身 */
   function settle(promise: Promise<Buffer>): Promise<Buffer | Error> {
     return promise.then(
@@ -688,18 +711,20 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     expect(fs.readdirSync(path.join(tmpRoot, 'tmp')).filter((f) => f.startsWith('git-import-'))).toEqual([]);
   });
 
+  // 自家文案锚定首尾（2026-12-23 起网络层失败会包一层「下载失败：…——请检查网络或代理后重试」）：
+  // 子串匹配查不出多出来的前后缀——响应到手后的这几条退出不经过那层包装
   it('404 / 401 → 「仓库不存在或为私有」；其它非 2xx → 带 HTTP 状态', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('Not Found', { status: 404 })));
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库不存在或为私有，当前仅支持公开仓库');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(/^仓库不存在或为私有，当前仅支持公开仓库$/);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('Unauthorized', { status: 401 })));
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库不存在或为私有，当前仅支持公开仓库');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(/^仓库不存在或为私有，当前仅支持公开仓库$/);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('oops', { status: 503 })));
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包下载失败：HTTP 503');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(/^仓库压缩包下载失败：HTTP 503$/);
   });
 
   it('content-length 超过 100MB → 不读响应体，拒绝「超过大小上限」', async () => {
     stubFetch({ chunk: CHUNK, headers: { 'content-length': String(MAX_SKILL_ARCHIVE_BYTES + 1) } });
-    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(/^仓库压缩包超过大小上限（100MB）$/);
   });
 
   it('响应已到手就不读的退出（404 / 401、其它非 2xx、无响应体、content-length 超限）→ 报错前先断开连接', async () => {
@@ -725,6 +750,30 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
     stubFetch({ chunk: big, count: 2 });
     await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow('仓库压缩包超过大小上限（100MB）');
     expect(lastSignal?.aborted).toBe(true);
+  });
+
+  // ─── 网络层失败给人话 ────────────────────────────────────────────────────────
+  // fetch 自己拒绝（域名解析不了 / 连接被拒 / TLS 失败 / 代理不可达——Node 的 fetch 一律
+  // TypeError: fetch failed）与响应体传到一半连接断开（TypeError: terminated）此前把英文原样冒给
+  // 用户。两条都只包一层中文，原始 message 留在中段；超时与「响应到手就不读」的退出不经过这层
+  //（文案与次序各有锁）。
+  it('fetch 以 TypeError: fetch failed 拒绝 → 文案以「下载失败：」开头，带原始 message 与排查提示', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('fetch failed');
+      }),
+    );
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(
+      /^下载失败：fetch failed——请检查网络或代理后重试$/,
+    );
+  });
+
+  it('响应体传到一半连接断开（terminated）→ 同样包成人话', async () => {
+    stubFetchErroringAfterFirstChunk();
+    await expect(fetchSkillArchive(ARCHIVE_URL)).rejects.toThrow(
+      /^下载失败：terminated——请检查网络或代理后重试$/,
+    );
   });
 });
 

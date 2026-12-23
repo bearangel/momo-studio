@@ -11,7 +11,7 @@
 //   - 点击「上传」→ 读 ArrayBuffer → ipc.resource.uploadSkill(buffer, filename)
 //   - 成功（1 个 skill）→ 显示 "已安装：slug（desc）" + onSuccess() + onClose()
 //   - 成功（N 个 skill）→ 显示 "已安装 N 个 skill：a, b, c"
-//   - 失败（缺 SKILL.md / 路径过深 / 解压失败）→ 红字错误，弹窗保持打开
+//   - 失败（归档里没有 SKILL.md / 解压失败）→ 红字错误，弹窗保持打开
 //   - 上传中 → 按钮 disabled（防双击）
 //   - 分类（可选，技能库界面优化 2026-12-04 C13）：挂载拉已装列表出候选；上传第
 //     三参 = trim 后的分类，留空传 undefined；上传锁定期分类字段随操作锁一并禁用
@@ -180,18 +180,21 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     expect(onSuccess).not.toHaveBeenCalled();
   });
 
-  it('失败（SKILL.md 路径过深）→ 红字错误展示具体原因', async () => {
-    uploadSkill.mockRejectedValueOnce(
-      new Error('SKILL.md 路径过深：a/b/SKILL.md（要求 SKILL.md 或 <slug>/SKILL.md）'),
-    );
+  // 2026-12-22 起归档里任意深度的 SKILL.md 都认（以 SKILL.md 所在目录为技能根）——「路径过深」不再是
+  // 失败形态。本条锁「具体原因原样展示」：桩用主进程现行的原文（归档安装核 scanArchive）
+  it('失败（归档里没有 SKILL.md）→ 红字错误展示具体原因', async () => {
+    uploadSkill.mockRejectedValueOnce(new Error('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）'));
     render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
-    pickZip(new File([new Uint8Array([0])], 'deep.zip', { type: 'application/zip' }));
+    pickZip(new File([new Uint8Array([0])], 'no-skill-md.zip', { type: 'application/zip' }));
 
     fireEvent.click(screen.getByRole('button', { name: '上传' }));
 
     await waitFor(() => {
-      expect(screen.getByText(/路径过深/)).toBeInTheDocument();
+      expect(screen.getByText('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）')).toBeInTheDocument();
     });
+    expect(screen.getByText('未发现 SKILL.md（要求压缩包内含 SKILL.md 文件）')).toHaveClass(
+      'text-status-error',
+    );
   });
 
   it('上传中 → 按钮 disabled（防双击），uploadSkill 仅被调一次', async () => {
@@ -409,17 +412,24 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
   });
 
   // ── R-F5 / R-F2（2026-12-05 验收反馈）：zip 说明删两句、分类只留占位一句 ──
-  it('删去 frontmatter 与 __MACOSX 两句（R-F5）；zip 结构整句保留；分类字段只留占位提示（R-F2）', () => {
+  // zip 说明行 2026-12-22 换成任意深度文案（技能包安装通道设计 §6.8）：旧的「三种 zip 结构」整句
+  // 已被取代，不得回潮
+  it('删去 frontmatter 与 __MACOSX 两句（R-F5）；zip 说明行整句 = 任意深度文案（2026-12-22）；分类字段只留占位提示（R-F2）', () => {
     render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
     expect(screen.queryByText(/YAML frontmatter/)).toBeNull();
     expect(screen.queryByText(/__MACOSX/)).toBeNull();
-    // zip 结构锁一整句（<p> 的整段 textContent）：只锁首个片段的话，删掉后半句
-    // 「单子目录包裹…多子目录批量」不会红。期望文本以渲染后的 DOM 为准（折行空白：
-    // 「、」后无空格；「多个」与 <code> 之间有一个半角空格——写在同一行保留下来）。
-    const zipNote = screen.getByText(/支持三种 zip 结构/);
+    // 说明行锁一整句（<p> 的整段 textContent）：只锁首个片段的话，删掉后半句
+    // 「一个包里有多个 SKILL.md 时批量安装」不会红。期望文本以渲染后的 DOM 为准（「如」与
+    // <code> 之间有一个半角空格——写在同一行保留下来）。
+    const zipNote = screen.getByText(/以 SKILL.md 所在目录为技能根/);
+    // 仍是文件选择下方那一段说明（一个 <p>），没有另起提示行
+    expect(zipNote.tagName).toBe('P');
     expect(zipNote).toHaveTextContent(
-      '支持三种 zip 结构：扁平（SKILL.md 在根目录）、单子目录包裹（<slug>/SKILL.md）、多子目录批量（多个 <slug>/）。',
+      '以 SKILL.md 所在目录为技能根，放在仓库的任意子目录都可以（如 仓库/skills/<名字>/SKILL.md）；一个包里有多个 SKILL.md 时批量安装。',
     );
+    // 路径示例照旧放在 <code> 里
+    expect(zipNote.querySelector('code')?.textContent).toBe('仓库/skills/<名字>/SKILL.md');
+    expect(screen.queryByText(/支持三种 zip 结构/)).toBeNull();
     expect(screen.getByLabelText('分类（可选）')).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
     expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();
   });

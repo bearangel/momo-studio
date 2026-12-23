@@ -111,9 +111,10 @@ export class ResourceTools implements ToolModule {
         },
       },
       {
+        // 末句分流（技能包安装通道设计 §6.8）：现成的包指路 install_skill，本工具只管起草
         name: 'create_skill',
         description:
-          '安装技能（SKILL.md 全文入参，frontmatter 须含 name/description；slug 显式必填，小写字母数字连字符）。可选 references 附属文件；可选 category：技能归属的分类名（如“数据库”“superpowers”）。问清归属：这个技能属于哪个分类；留空 = 不改动这个 slug 此前的分类（从没归类过时为「未分类」）。同名已装会拒绝。返回的 category 是生效分类，建完报告分类时以它为准。格式见 create-skill 技能。',
+          '安装技能（SKILL.md 全文入参，frontmatter 须含 name/description；slug 显式必填，小写字母数字连字符）。可选 references 附属文件；可选 category：技能归属的分类名（如“数据库”“superpowers”）。问清归属：这个技能属于哪个分类；留空 = 不改动这个 slug 此前的分类（从没归类过时为「未分类」）。同名已装会拒绝。返回的 category 是生效分类，建完报告分类时以它为准。格式见 create-skill 技能。安装现成的技能包（仓库地址 / zip）用 install_skill。',
         inputSchema: {
           type: 'object',
           properties: {

@@ -3,7 +3,8 @@
 // （列表+同名覆盖警示）→ 确认导入 → 结果。阶段机照 McpJsonPasteDialog。
 //   - input：前端 URL 预校验（https + github/gitlab host，与 electron 端
 //     buildArchiveUrl 白名单同口径）→ 非法「扫描」disabled + 提示；扫描进行中
-//     按钮转「扫描中…」（整仓 zip 下载耗时可观）
+//     按钮转「扫描中…（大仓库可能需要几分钟）」（整仓 zip 下载耗时可观；耗时提示放在按钮
+//     文字里，不另起一行）
 //   - review：list({type:'skill'}) 查 slug 交集 →「将覆盖 N 个同名技能」（覆盖
 //     语义须显式确认）；importId 自 scan 返回单点透传给 import（electron 端
 //     Map 一次性消费）
@@ -144,7 +145,7 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
                 disabled={!REPO_URL_RE.test(url.trim()) || scanning}
                 onClick={() => void handleScan()}
               >
-                {scanning ? '扫描中…' : '扫描'}
+                {scanning ? '扫描中…（大仓库可能需要几分钟）' : '扫描'}
               </Button>
             </div>
           </>

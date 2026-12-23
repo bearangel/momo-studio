@@ -110,6 +110,16 @@ describe('资源管理工具面（spec 2026-11-12 §5）', () => {
     expect(categoryProp?.description).not.toContain('留空则为未分类');
   });
 
+  // 技能包安装通道（spec 2026-12-22 §6.8）：create_skill 只管起草，现成的包指路 install_skill
+  // ——与 install_skill 说明末句「自己起草的新技能用 create_skill」互为反向指引
+  it('create_skill description 分流：安装现成的技能包（仓库地址 / zip）指路 install_skill', () => {
+    const tools = new ResourceTools(fakeOp(null));
+    const def = tools.getDefs().find((d) => d.name === 'create_skill')!;
+    expect(def.description).toContain('安装现成的技能包（仓库地址 / zip）用 install_skill。');
+    // 指过去的工具得真实存在——指错名字的指路等于没指
+    expect(tools.handles('install_skill')).toBe(true);
+  });
+
   it('catalog：分类「资源管理」、defaultOn 全 false、riskNote 就位（buildCatalog fail-fast 兜底）', () => {
     const cat = new ResourceTools(vi.fn(async () => ({}))).getCatalog();
     const upd = cat.find((c) => c.name === 'update_agent_capabilities')!;

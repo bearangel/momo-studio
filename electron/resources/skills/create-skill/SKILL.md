@@ -7,6 +7,8 @@ description: 用户要求新建技能 / 做一个 skill / 把某套方法论沉�
 
 用户说「帮我做个技能」「把这套流程沉淀成 skill」「做一个写周报的方法论技能」。
 
+用户给的是仓库地址或 zip 包（别人做好的技能）→ 用 `install_skill` 安装，不走本技能的起草流程。
+
 ## 工作流
 
 1. **问清边界**：这个技能教什么、什么时候触发、不该管什么
@@ -38,4 +40,5 @@ description: <一句话定位 + 触发短语：用户说 XX 时使用>
 ## 硬规则
 
 - NEVER: 递归自举（不创建「创建技能」类的技能）；description 缺触发场景；未经复述直接安装
+- NEVER: 用 create_skill 安装现成的技能包（仓库地址 / zip 走 install_skill）
 - ALWAYS: slug 显式传入；正文 ≤3KB 超出拆 references；建完报告 slug、触发场景与分类

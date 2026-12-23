@@ -2,7 +2,7 @@
 //
 // Git 仓库 skill 两阶段导入弹窗测试（spec §5 / P2.6 Task 3）：
 //   - input：URL 前端校验（https + github/gitlab host），非法 → 「扫描」disabled + 提示；
-//     扫描进行中按钮转「扫描中…」并 disabled（下载耗时可观）
+//     扫描进行中按钮转「扫描中…（大仓库可能需要几分钟）」并 disabled（下载耗时可观）
 //   - review：skills 列表（名称+描述+slug）+ 同名覆盖警示（list 查 slug 交集）
 //   - scan reject（未发现 / 私有 / 网络）→ 红字 role=alert，回 input 可改
 //   - 确认导入 → importGitRepoSkills(importId) 入参正确；全成功 → installNotice
@@ -97,13 +97,16 @@ describe('GitImportDialog', () => {
     expect(scanBtn().disabled).toBe(false);
   });
 
-  it('扫描中按钮转「扫描中…」并 disabled（下载耗时可观）', async () => {
+  it('扫描中按钮转「扫描中…（大仓库可能需要几分钟）」并 disabled（下载耗时可观）', async () => {
     // 挂起 promise：点击后停留在扫描态
     resourceScan.mockReturnValueOnce(new Promise(() => {}));
     render(<GitImportDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
     fireEvent.change(screen.getByLabelText('仓库地址'), { target: { value: REPO_URL } });
     fireEvent.click(screen.getByRole('button', { name: '扫描' }));
-    const scanning = await screen.findByRole('button', { name: '扫描中…' });
+    // 按钮文字整串锁：耗时提示放在按钮文字里，不另起一行（另起一行属于新增区块，
+    // 渲染层会升成 P1——Task 8 派单裁定）
+    const scanning = await screen.findByRole('button', { name: /^扫描中…/ });
+    expect(scanning.textContent).toBe('扫描中…（大仓库可能需要几分钟）');
     expect((scanning as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole('button', { name: '扫描' })).toBeNull();
   });

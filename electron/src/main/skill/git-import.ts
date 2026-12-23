@@ -117,11 +117,25 @@ export const FETCH_STALL_MS = 30_000;
 export const FETCH_TOTAL_MS = 10 * 60_000;
 
 /**
+ * 网络层失败的人话包装——只挂在两处网络边界上（fetch 调用、流读取），即各自与 timedOut 竞速的那一份。
+ * fetch 自己拒绝（Node 的 fetch 一律 TypeError: fetch failed：域名解析不了、连接被拒、TLS 失败、
+ * 代理不可达）与响应体传到一半连接断开（TypeError: terminated）都是英文，原样冒给用户看不懂也不知
+ * 所措：前面加「下载失败：」、后面接排查提示，原始 message 留在中段（截图 / 日志里仍认得出是哪一类）。
+ * 超时（经 timedOut 落定）与「响应到手就不读」的退出不经过这里——文案与次序不变。
+ */
+function rethrowAsNetworkFailure(err: unknown): never {
+  const original = err instanceof Error ? err.message : String(err);
+  throw new Error(`下载失败：${original}——请检查网络或代理后重试`);
+}
+
+/**
  * 默认下载实现（原 defaultFetchZip；界面 Git 导入与 agent 的 install_skill 共用）：
  *   - 停滞判定：每收到一块数据重置 FETCH_STALL_MS 定时器（响应头到达也算收到了数据）；
  *   - 总时长：另设 FETCH_TOTAL_MS 定时器。任一到点就中断连接并以对应的中文报错收口；
  *   - 大小上限：content-length 预检 + 流式累计，超过 MAX_SKILL_ARCHIVE_BYTES 即断；
  *   - 404 / 401 归一为「私有 / 不存在」中文报错；
+ *   - 网络层失败（fetch 自己拒绝、响应流中途出错）包成「下载失败：<原始 message>——请检查网络或
+ *     代理后重试」（rethrowAsNetworkFailure）；
  *   - 状态码不对、声明的大小超限、没有响应体——响应已到手就不读的退出，一律先断开连接再报错。
  */
 export async function fetchSkillArchive(url: string): Promise<Buffer> {
@@ -164,7 +178,11 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     armStall();
     totalTimer = setTimeout(() => timeOut('下载超过 10 分钟，请检查网络'), FETCH_TOTAL_MS);
     totalTimer.unref();
-    const res = await Promise.race([fetch(url, { signal: controller.signal }), timedOut]);
+    const res = await Promise.race([
+      // 人话包装只挂在 fetch 这一份上：超时经 timedOut 落定，不经过它
+      fetch(url, { signal: controller.signal }).catch(rethrowAsNetworkFailure),
+      timedOut,
+    ]);
     if (res.status === 404 || res.status === 401) failWithoutReading('仓库不存在或为私有，当前仅支持公开仓库');
     if (!res.ok) failWithoutReading(`仓库压缩包下载失败：HTTP ${res.status}`);
     const lenHeader = Number(res.headers.get('content-length') ?? 0);
@@ -175,7 +193,7 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     let total = 0;
     const reader = res.body.getReader();
     for (;;) {
-      const { done, value } = await Promise.race([reader.read(), timedOut]);
+      const { done, value } = await Promise.race([reader.read().catch(rethrowAsNetworkFailure), timedOut]);
       if (done) break;
       total += value.byteLength;
       if (total > MAX_SKILL_ARCHIVE_BYTES) failWithoutReading('仓库压缩包超过大小上限（100MB）');
