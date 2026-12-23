@@ -475,13 +475,13 @@ describe('installSkill 的卡前阶段', () => {
   const plan = (slug: string): SkillPlan => ({
     slug, name: slug, description: '', dirPrefix: `skills/${slug}/`, fileCount: 1, bytes: 1, hash: `h-${slug}`,
   });
-  /** 卡前钩子的结果：archivePath 指向 tmpRoot 下一个真实文件（暂存删除的断言面） */
+  /** 卡前钩子的结果：archivePath 指向 tmpRoot 下一个真实文件（暂存删除的断言面）；executor 是替身，摘要不参与比对 */
   let prepSeq = 0;
   const makePrep = (over: Partial<InstallPrep> = {}): InstallPrep => {
     const archivePath = path.join(tmpRoot, `skill-install-fake-${++prepSeq}.zip`);
     fs.writeFileSync(archivePath, 'zip');
     return {
-      source: SOURCE, label: 'skills', origin: 'repo', archivePath,
+      source: SOURCE, label: 'skills', origin: 'repo', archivePath, archiveSha256: '0'.repeat(64),
       plans: [plan('ppt-master')], overwrite: [], unchanged: [], ...over,
     };
   };
@@ -717,7 +717,14 @@ describe('installSkill 的卡前阶段', () => {
   });
 
   it('确认载荷：diff.adds 逐个列出技能、target 是来源、riskNote 按覆盖 / 跳过拼接；没有 prep → null', () => {
-    const base = { source: SOURCE, label: 'skills', origin: 'repo' as const, archivePath: '/tmp/skill-install-x.zip' };
+    // 手搓的 prep 只进载荷构建（不走到 opInstallSkill）；archiveSha256 是执行阶段比对用的，这里给个占位值
+    const base = {
+      source: SOURCE,
+      label: 'skills',
+      origin: 'repo' as const,
+      archivePath: '/tmp/skill-install-x.zip',
+      archiveSha256: '0'.repeat(64),
+    };
     // 没有卡前结果（不经卡前阶段就建卡）→ null，桥按「确认载荷构建失败」fail-closed
     expect(buildConfirmPayload('installSkill', { url: SOURCE }, 'ws-1')).toBeNull();
 

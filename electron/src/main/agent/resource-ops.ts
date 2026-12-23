@@ -1434,6 +1434,11 @@ export interface InstallPrep {
   origin: ArchiveOrigin;
   /** 暂存的归档：<tmpDir>/skill-install-<随机 id>.zip */
   archivePath: string;
+  /**
+   * 卡前扫描的那份归档字节的 SHA-256（终审修复波，I2）：执行阶段读完暂存重算比对，确认卡承诺的就是
+   * 落盘的那一份。只在有 prep（即有确认卡）时比对；字段缺失按不等处理（桥的形状闸不查它）
+   */
+  archiveSha256: string;
   /** 扫描到的技能 */
   plans: SkillPlan[];
   /** 已装且内容不同的 slug——确认卡说「将覆盖」 */
@@ -1598,6 +1603,8 @@ export async function prepareInstallSkill(
   const tmpDir = deps.tmpDir ?? resolveTmpDir();
   sweepStaleInstallArchives(tmpDir);
   const buffer = await getArchive();
+  // 归档摘要先于一切：下面扫描与暂存的都是这一份字节
+  const archiveSha256 = sha256Hex(buffer);
   const archivePath = path.join(tmpDir, `${INSTALL_ARCHIVE_PREFIX}${randomUUID()}.zip`);
   try {
     // 识别 + 撞名校验（插件已提供 / 系统预置 / 包内重名）都在安装核；不过就抛
@@ -1607,11 +1614,16 @@ export async function prepareInstallSkill(
     // 异步写：归档最大 100MB，同步写会占住主进程（与上面读 zipPath 的异步读同一口径）
     await fs.promises.writeFile(archivePath, buffer);
     const { overwrite, unchanged } = classifyAgainstInstalled(plans);
-    return { source, label, origin, archivePath, plans, overwrite, unchanged };
+    return { source, label, origin, archivePath, archiveSha256, plans, overwrite, unchanged };
   } catch (err) {
     removeFileQuietly(archivePath);
     throw err;
   }
+}
+
+/** 归档字节的 SHA-256（十六进制）——卡前算一次存进 prep，执行阶段读完暂存重算比对 */
+function sha256Hex(buffer: Buffer): string {
+  return createHash('sha256').update(buffer).digest('hex');
 }
 
 /**
@@ -1645,6 +1657,10 @@ function readInstalledHash(dir: string): string | undefined {
  *  - 有暂存而暂存文件读不到 → fail-closed，报「安装暂存已失效，请重新发起安装」。确认卡列出的
  *    是当时扫描到的那一份，重新下载的内容可能不同——不兜底重取；agent 重新发起会得到新的下载
  *    与新的确认卡（修复环 R25，2026-12-22 评审）。
+ *  - 有暂存而读回的归档与卡前扫描的不是同一份字节（SHA-256 不等）→ 同一句 fail-closed（终审修复波，
+ *    I2）：卡与同意之间暂存被换成另一份合法归档时，装上的会是未经确认的内容。只在有 prep 时比对
+ *    （没有 prep 的直调路径没有「被确认过的那一份」）；字段缺失按不等处理。不重扫比对——那是第三遍
+ *    同步扫描，证明的命题还更弱（要保证两遍的 label / origin / 剥顶层规则一致才可比）。
  * 安装成功、安装抛错、暂存失效——暂存路径下的东西都不留。
  */
 export async function opInstallSkill(
@@ -1663,6 +1679,10 @@ export async function opInstallSkill(
         throw new Error('安装暂存已失效，请重新发起安装');
       }
       throw new Error(`读取安装暂存失败：${archive.archivePath}（${errorMessage(err)}）`);
+    }
+    if (prep !== undefined && sha256Hex(buffer) !== prep.archiveSha256) {
+      logger.warn('安装暂存与卡前扫描的不是同一份归档，已拒绝安装', { archivePath: prep.archivePath });
+      throw new Error('安装暂存已失效，请重新发起安装');
     }
     const outcome = await installSkillArchive(buffer, archive.label, archive.origin, {
       category: a['category'] as string | undefined,

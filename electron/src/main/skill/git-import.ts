@@ -242,8 +242,10 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
  * scan→import 会话表：importId → tmp zip 路径 + 归档安装核要的标签与来源（一次性，取出即删——D5）。
  * label / origin 取自 scan 时的地址解析，import 阶段原样交给安装核——保证根级无 name 条目
  * scan/import 两阶段 slug 一致（Minor ①），以及直链按 scan 时定下的规则识别。
+ * archiveSha256 是 scan 时那份归档字节的摘要（终审修复波，I2 的同类）：预览清单列的是扫描到的那一份，
+ * import 读回暂存后比对——卡 / 预览与导入之间暂存被换成另一份合法归档时不能照装。
  */
-const IMPORT_SESSIONS = new Map<string, { tmpPath: string; label: string; origin: ArchiveOrigin }>();
+const IMPORT_SESSIONS = new Map<string, { tmpPath: string; label: string; origin: ArchiveOrigin; archiveSha256: string }>();
 
 export async function scanGitRepoSkills(
   repoUrl: string,
@@ -258,6 +260,8 @@ export async function scanGitRepoSkills(
     }
   }
   const buffer = await (deps.fetchZip ?? fetchSkillArchive)(source.url);
+  // 归档摘要先于一切：下面扫描与暂存的都是这一份字节
+  const archiveSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
   // 识别 + 撞名校验都在建会话之前：不过就抛——不落 tmp、不建会话、不进预览
   const origin = archiveOriginOf(source);
   const label = archiveLabelOf(source);
@@ -267,7 +271,7 @@ export async function scanGitRepoSkills(
   const importId = crypto.randomUUID();
   const tmpPath = path.join(tmpDir, `git-import-${importId}.zip`);
   fs.writeFileSync(tmpPath, buffer);
-  IMPORT_SESSIONS.set(importId, { tmpPath, label, origin });
+  IMPORT_SESSIONS.set(importId, { tmpPath, label, origin, archiveSha256 });
   // 日志不打 URL 全文（可能带 token 形态查询串），只打 host + 数量
   logger.info('Git 仓库 skill 扫描完成', { host: new URL(repoUrl).host, count: skills.length });
   return { importId, skills };
@@ -280,6 +284,9 @@ export async function scanGitRepoSkills(
  * category 可选（任务 5）：留空 = 不改动已有分类。
  * 分类名校验先于 IMPORT_SESSIONS.delete——非法名时会话保持有效，用户可带
  * 正确分类重试。分类记给 imported 里的技能（含同内容跳过的），failures 里的不记。
+ *
+ * 读回的暂存与 scan 时的归档摘要不等（扫描之后被换成另一份合法归档）→ 同一句「导入会话已失效」
+ * （终审修复波）：预览清单列的是扫描到的那一份，被换过的那份没人看过。
  */
 export async function importGitRepoSkills(
   importId: string,
@@ -290,10 +297,15 @@ export async function importGitRepoSkills(
   const session = IMPORT_SESSIONS.get(importId);
   if (!session) throw new Error('导入会话已失效，请重新扫描');
   IMPORT_SESSIONS.delete(importId);
-  const { tmpPath, label, origin } = session;
+  const { tmpPath, label, origin, archiveSha256 } = session;
   const skillsDir = deps.skillsDir ?? getSkillsDir();
   try {
-    const outcome = await installSkillArchive(fs.readFileSync(tmpPath), label, origin, {
+    const buffer = fs.readFileSync(tmpPath);
+    if (crypto.createHash('sha256').update(buffer).digest('hex') !== archiveSha256) {
+      logger.warn('导入暂存与扫描时的不是同一份归档，已拒绝导入', { tmpPath });
+      throw new Error('导入会话已失效，请重新扫描');
+    }
+    const outcome = await installSkillArchive(buffer, label, origin, {
       skillsDir,
       category: normalizedCategory,
     });

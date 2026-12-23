@@ -290,6 +290,48 @@ describe('importGitRepoSkills — 落盘 + 幂等/覆盖 + 一次性会话', () 
     await expect(importGitRepoSkills(scan.importId, { skillsDir })).rejects.toThrow(/失效/);
   });
 
+  // 终审修复波（I2 的同类，R42）：与 agent 的 install_skill 同一形态——扫描时落 tmp、导入时读回。
+  // 扫描时存归档的 SHA-256，导入读回后比对：预览清单列的是扫描到的那一份，暂存被换成另一份合法归档时
+  // 不能照装。既有的「会话已失效」文案不变。
+  it('扫描之后暂存被换成另一份合法归档（技能同名、内容不同）→ 导入报「导入会话已失效，请重新扫描」：零写入、tmp 文件已删、留一条告警', async () => {
+    const scan = await scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () => makeArchive(SUPERPOWERS_LIKE), tmpDir: tmpRoot,
+    });
+    const staged = path.join(tmpRoot, `git-import-${scan.importId}.zip`);
+    expect(fs.existsSync(staged)).toBe(true);
+    fs.writeFileSync(staged, makeArchive({
+      'superpowers-main/skills/brainstorming/SKILL.md': SKILL_MD('Brainstorming', '确认之前被换进来的另一版'),
+    }));
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await expect(importGitRepoSkills(scan.importId, { skillsDir })).rejects.toThrow('导入会话已失效，请重新扫描');
+      // 零写入：两个技能都没落盘；tmp 下的暂存已删；会话已消费（再导一次仍报失效）
+      expect(fs.existsSync(path.join(skillsDir, 'brainstorming'))).toBe(false);
+      expect(fs.existsSync(path.join(skillsDir, 'tdd'))).toBe(false);
+      expect(fs.existsSync(staged)).toBe(false);
+      expect(fs.readdirSync(tmpRoot).filter((f) => f.startsWith('git-import-'))).toEqual([]);
+      const swappedWarns = warn.mock.calls.filter((c) => String(c[0]).includes('不是同一份归档'));
+      expect(swappedWarns).toHaveLength(1);
+      expect(JSON.stringify(swappedWarns[0])).toContain(staged);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('扫描时的暂存原样 → 导入按它落盘（摘要一致，无告警）', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const scan = await scanGitRepoSkills('https://github.com/obra/superpowers', {
+        fetchZip: async () => makeArchive(SUPERPOWERS_LIKE), tmpDir: tmpRoot,
+      });
+      const imp = await importGitRepoSkills(scan.importId, { skillsDir });
+      expect(imp.imported.map((s) => s.slug).sort()).toEqual(['brainstorming', 'tdd']);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes('不是同一份归档'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('根级 SKILL.md 无 frontmatter.name → scan/import 均以仓库名兜底 slug（对称，P2.6 Task 1 Minor ①）', async () => {
     // 根级无 name：scan 阶段 slug 兜底链落到仓库名（URL 第二段，.git 后缀已剥）；
     // import 阶段须从会话取同一仓库名重导出 collectSkillRoots——否则 slug 兜底为空串

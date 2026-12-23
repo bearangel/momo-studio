@@ -8,8 +8,10 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import AdmZip from 'adm-zip';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { logger } from '../../src/main/logger';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { addMember } from '../../src/main/agent/crud';
 import {
@@ -2252,15 +2254,126 @@ describe('installSkill', () => {
     expect(installArchives()).toEqual([]);
   });
 
+  // 终审修复波（I2 / R42）：确认卡承诺的内容与实际落盘的内容用归档摘要绑定。卡前对归档字节算一次
+  // SHA-256 存进 prep，执行阶段读完暂存重算比对——卡与同意之间暂存若被换成另一份合法归档，装上的就是
+  // 未经确认的内容。重扫比对是第三遍同步扫描、证明的命题还更弱，不采纳。
+  /** 盯住主进程的告警（本文件其余用例走真实 logger；这里只收「不是同一份归档」那一类，并静音） */
+  function spySwapWarn(): ReturnType<typeof vi.spyOn> {
+    return vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  }
+
+  it('卡前的 prep.archiveSha256 = 暂存归档字节的 SHA-256；同一份暂存 → 照常安装、无告警', async () => {
+    const warn = spySwapWarn();
+    try {
+      const { fetchZip } = fetchReturning(repoArchive('bound-skill'));
+      const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+      expect(prep.archiveSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(prep.archiveSha256).toBe(
+        crypto.createHash('sha256').update(fs.readFileSync(prep.archivePath)).digest('hex'),
+      );
+      const result = (await executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, {
+        background: false,
+        installPrep: prep,
+      })) as InstallSkillResult;
+      expect(result.imported.map((s) => [s.slug, s.outcome])).toEqual([['bound-skill', 'installed']]);
+      expect(fs.readFileSync(path.join(getSkillsDir(), 'bound-skill', 'SKILL.md'), 'utf-8')).toContain('v1');
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes('不是同一份归档'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('op：有 prep 而暂存在卡后被换成另一份合法归档（技能同名、内容不同）→ 报「安装暂存已失效」：不装、零写入、暂存已删、不重新下载、留一条告警', async () => {
+    const warn = spySwapWarn();
+    try {
+      const { fetchZip, calls } = fetchReturning(repoArchive('swapped-skill', '用户确认的是这一版'));
+      const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+      expect(calls()).toBe(1);
+      // 换成另一份合法归档：同一个技能、内容不同——不拦的话装上的是没人确认过的那一版
+      fs.writeFileSync(prep.archivePath, repoArchive('swapped-skill', '确认之后被换进来的另一版'));
+      expect(crypto.createHash('sha256').update(fs.readFileSync(prep.archivePath)).digest('hex')).not.toBe(
+        prep.archiveSha256,
+      );
+      await expect(
+        executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, { background: false, installPrep: prep }),
+      ).rejects.toThrow('安装暂存已失效，请重新发起安装');
+      // 零写入、不重新下载、暂存不留
+      expect(fs.existsSync(path.join(getSkillsDir(), 'swapped-skill'))).toBe(false);
+      expect(calls()).toBe(1);
+      expect(fs.existsSync(prep.archivePath)).toBe(false);
+      expect(installArchives()).toEqual([]);
+      // 告警说清是哪一份暂存
+      const swappedWarns = warn.mock.calls.filter((c) => String(c[0]).includes('不是同一份归档'));
+      expect(swappedWarns).toHaveLength(1);
+      expect(JSON.stringify(swappedWarns[0])).toContain(prep.archivePath);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('op：已装的旧版本不被「换进来的暂存」动到（摘要不等 → 旧版本内容与安装标记原样）', async () => {
+    const warn = spySwapWarn();
+    try {
+      const file = writeZipFile(path.join(tmpRoot, 'keep.zip'), 'keep-skill', '旧版本');
+      await executeResourceOp('installSkill', { zipPath: file }, wsId); // 先装好旧版本
+      const skillDir = path.join(getSkillsDir(), 'keep-skill');
+      const oldMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'));
+      const oldMark = fs.readFileSync(path.join(skillDir, '.sha256'), 'utf-8');
+      const prep = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
+      fs.writeFileSync(prep.archivePath, zipArchive('keep-skill', '换进来的新版'));
+      await expect(
+        executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, { background: false, installPrep: prep }),
+      ).rejects.toThrow('安装暂存已失效，请重新发起安装');
+      expect(fs.readFileSync(path.join(skillDir, 'SKILL.md'))).toEqual(oldMd);
+      expect(fs.readFileSync(path.join(skillDir, '.sha256'), 'utf-8')).toBe(oldMark);
+      expect(fs.readdirSync(getSkillsDir()).sort()).toEqual(['keep-skill']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('op：手搓的旧形状 prep（没有 archiveSha256）→ 按不等处理：拒绝、零写入、暂存已删', async () => {
+    const warn = spySwapWarn();
+    try {
+      const { fetchZip } = fetchReturning(repoArchive('old-shape'));
+      const prep = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+      // 旧形状：没有 archiveSha256 字段（桥的形状闸不查它，缺字段的 prep 到得了这里）
+      const { archiveSha256: _dropped, ...oldShape } = prep;
+      expect(oldShape).not.toHaveProperty('archiveSha256');
+      await expect(
+        executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, {
+          background: false,
+          installPrep: oldShape as unknown as InstallPrep,
+        }),
+      ).rejects.toThrow('安装暂存已失效，请重新发起安装');
+      expect(fs.existsSync(path.join(getSkillsDir(), 'old-shape'))).toBe(false);
+      expect(fs.existsSync(prep.archivePath)).toBe(false);
+      // 对照：带字段的同一份归档照常装（证明上面被拒是因为缺字段，不是因为这份归档有问题）
+      const again = await prepareInstallSkill({ url: REPO_URL }, wsId, { fetchZip, tmpDir });
+      const result = (await executeResourceOp('installSkill', { url: REPO_URL }, wsId, undefined, {
+        background: false,
+        installPrep: again,
+      })) as InstallSkillResult;
+      expect(result.imported.map((s) => s.slug)).toEqual(['old-shape']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // 安装阶段抛错 → 错误回给调用方，暂存归档照样删除。触发方式：执行时给的分类名非法（卡前校验的是
+  // 卡前那份参数；安装核落盘前会再归一一次）。此前这条用「暂存被写成别的字节」触发——终审修复波起
+  // 那种情形先被归档摘要绑定拦下（见上），报的是「安装暂存已失效」，不再是安装核的解析错误
   it('op：安装阶段抛错 → 错误回给调用方，暂存归档照样删除', async () => {
-    const file = writeZipFile(path.join(tmpRoot, 'corrupt.zip'), 'corrupt-skill');
+    const file = writeZipFile(path.join(tmpRoot, 'install-error.zip'), 'install-error-skill');
     const prep = await prepareInstallSkill({ zipPath: file }, wsId, { tmpDir });
-    fs.writeFileSync(prep.archivePath, '确认之后被写坏的归档');
     await expect(
-      executeResourceOp('installSkill', { zipPath: file }, wsId, undefined, { background: false, installPrep: prep }),
-    ).rejects.toThrow('不是有效的压缩包');
+      executeResourceOp('installSkill', { zipPath: file, category: '坏\n名' }, wsId, undefined, {
+        background: false,
+        installPrep: prep,
+      }),
+    ).rejects.toThrow('分类名不能含换行');
     expect(fs.existsSync(prep.archivePath)).toBe(false);
-    expect(fs.existsSync(path.join(getSkillsDir(), 'corrupt-skill'))).toBe(false);
+    expect(fs.existsSync(path.join(getSkillsDir(), 'install-error-skill'))).toBe(false);
   });
 
   it('暂存表：stash → drop 删表项与临时文件（重复 drop / 未知键不报错）；同键重复 stash 不漏掉旧文件', async () => {
