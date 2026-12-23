@@ -12,6 +12,9 @@
 // 卡宽 440 / 圆角 8 卡 · 6 diff框按钮 / 内边距 16 卡 · 10 12 diff框 /
 // 字号 14 标题 · 13 正文按钮 · 12 辅助 · 11 大写标签 / 徽标 surface-active 底 +
 // accent-600（暗色 accent-300）/ riskNote warning-tint 底 + warning 字 + 35% 边框。
+// 2026-12-23 终审修复波两处（缺陷修复，不属预览合同；放得下时逐像素不变）：卡容器
+// max-h-[calc(100vh-2rem)] + overflow-y-auto——多技能包高过视口时整卡可滚、按钮够得着；
+// 来源行 min-w-0 + break-all——长本地路径在卡内折行、不出卡边。
 import { useEffect, useRef } from 'react';
 import { Check, Monitor, ShieldCheck, TriangleAlert, User } from 'lucide-react';
 import { useAgentOpConfirmStore } from '../stores/agent-op-confirm.store';
@@ -125,7 +128,7 @@ export function AgentOpConfirmCard() {
         aria-label={cardTitle(pending)}
         tabIndex={-1}
         data-testid="agent-op-confirm-card"
-        className="pointer-events-auto absolute left-0 top-0 z-50 w-[440px] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-subtle bg-canvas p-4 shadow-2xl outline-none"
+        className="pointer-events-auto absolute left-0 top-0 z-50 w-[440px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-2rem)] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-lg border border-subtle bg-canvas p-4 shadow-2xl outline-none"
       >
         <div className="mb-0.5 flex items-center gap-2">
           <User
@@ -141,7 +144,8 @@ export function AgentOpConfirmCard() {
         </div>
         <div className="mt-1.5 mb-3 flex items-center gap-1.5 text-xs text-secondary">
           <Monitor size={13} strokeWidth={1.75} className="flex-none" aria-hidden />
-          <span>{targetLine(pending)}</span>
+          {/* 来源可能是很长的本地路径：flex 项要 min-w-0 才收缩得到内容最小宽度以下，break-all 才生效 */}
+          <span className="min-w-0 break-all">{targetLine(pending)}</span>
         </div>
         {hasDeltaRows && (
           <div className="mb-2.5 rounded-md border border-subtle bg-surface-1 px-3 py-2.5">

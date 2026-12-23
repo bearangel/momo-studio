@@ -2868,6 +2868,104 @@ describe('MentionInput / 菜单技能组 — 停用插件行过滤（矩阵 C4�
   });
 });
 
+// === 技能清单打开时后台重拉（终审修复波，2026-12-23——I4 / 验收缺陷 D1 / R38 / R43）===
+// 此前清单只在挂载或切工作空间时拉一次（main 既有）：会话里经 install_skill 装好并挂载的新技能，
+// 同一个会话里 / 不到，切视图回来才有。按研发红线 ③「选择类界面打开时无条件后台刷新、先渲染缓存、
+// 结果到了再对齐」：菜单打开（menuType === 'command'——/ 菜单与「技能」按钮限定菜单共用这个类型，
+// SCOPE_MENU_TYPE.skill）时后台重拉一次；取数带序号闸，旧响应不覆写新响应。
+describe('MentionInput / 菜单技能组 — 打开时后台重拉（终审 I4 / 验收缺陷 D1）', () => {
+  /** 等挂载那一次拉取落定（清单进状态），再开始用例的动作 */
+  async function settleMountFetch(): Promise<void> {
+    await waitFor(() => expect(mockApi.resource.list).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+
+  it('复现 D1：挂载时清单是 [甲]，打开 / 菜单时后台重拉、拿到 [甲, 乙] → 菜单里出现乙', async () => {
+    mockApi.resource.list.mockReset();
+    mockApi.resource.list.mockResolvedValueOnce([makeSkillResource({ slug: 'jia', name: '技能甲' })]);
+    mockApi.resource.list.mockResolvedValueOnce([
+      makeSkillResource({ slug: 'jia', name: '技能甲' }),
+      makeSkillResource({ slug: 'yi', name: '技能乙', source: 'custom' }),
+    ]);
+    render(<MentionInput />);
+    await settleMountFetch();
+    typeInEditor(editor(), '/');
+    // 打开菜单 → 再拉一次（带当前 ws），结果到了菜单对齐——同一个会话里刚装好并挂载的技能乙出现
+    expect(await screen.findByText('技能乙')).toBeInTheDocument();
+    expect(screen.getByText('技能甲')).toBeInTheDocument();
+    expect(mockApi.resource.list).toHaveBeenCalledTimes(2);
+    expect(mockApi.resource.list).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'skill', workspaceId: 'ws-1' }),
+    );
+  });
+
+  it('菜单开着继续键入不重复调用（menuType 同值不重触发）；关掉再开才再拉', async () => {
+    mockApi.resource.list.mockClear();
+    render(<MentionInput />);
+    await settleMountFetch();
+    const el = editor();
+    typeInEditor(el, '/');
+    await screen.findByText('命令');
+    await waitFor(() => expect(mockApi.resource.list).toHaveBeenCalledTimes(2));
+    typeInEditor(el, '/com');
+    typeInEditor(el, '/comp');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText('/compact')).toBeInTheDocument();
+    expect(mockApi.resource.list).toHaveBeenCalledTimes(2);
+    // Esc 关菜单，再输入 / 打开 → 又拉一次
+    fireEvent.keyDown(el, { key: 'Escape' });
+    expect(screen.queryByText('命令')).not.toBeInTheDocument();
+    typeInEditor(el, '/');
+    await screen.findByText('命令');
+    await waitFor(() => expect(mockApi.resource.list).toHaveBeenCalledTimes(3));
+  });
+
+  it('第一次的响应晚于第二次回来时不覆写（序号闸）：挂载那次迟迟不回，打开菜单那次先到', async () => {
+    let resolveFirst: (items: ResourceItem[]) => void = () => {};
+    mockApi.resource.list.mockReset();
+    mockApi.resource.list.mockImplementationOnce(
+      () =>
+        new Promise<ResourceItem[]>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    mockApi.resource.list.mockResolvedValueOnce([makeSkillResource({ slug: 'fresh', name: '新清单里的技能' })]);
+    render(<MentionInput />);
+    typeInEditor(editor(), '/');
+    expect(await screen.findByText('新清单里的技能')).toBeInTheDocument();
+    // 挂载那一次（第一次）的响应这时才回来，带的是旧清单——不许覆写第二次的结果
+    await act(async () => {
+      resolveFirst([makeSkillResource({ slug: 'stale', name: '旧清单里的技能' })]);
+    });
+    expect(screen.getByText('新清单里的技能')).toBeInTheDocument();
+    expect(screen.queryByText('旧清单里的技能')).not.toBeInTheDocument();
+  });
+
+  it('重拉结果照旧过滤：未安装的与已停用插件的技能不进菜单', async () => {
+    mockApi.resource.list.mockReset();
+    mockApi.resource.list.mockResolvedValueOnce([makeSkillResource({ slug: 'jia', name: '技能甲' })]);
+    mockApi.resource.list.mockResolvedValueOnce([
+      makeSkillResource({ slug: 'jia', name: '技能甲' }),
+      makeSkillResource({ slug: 'off', name: '停用插件的技能', source: 'plugin', pluginDisabled: true } as Partial<ResourceItem> & { slug: string }),
+      makeSkillResource({ slug: 'nope', name: '没安装的技能', installed: false }),
+    ]);
+    render(<MentionInput />);
+    await settleMountFetch();
+    typeInEditor(editor(), '/');
+    await waitFor(() => expect(mockApi.resource.list).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText('技能甲')).toBeInTheDocument();
+    expect(screen.queryByText('停用插件的技能')).not.toBeInTheDocument();
+    expect(screen.queryByText('没安装的技能')).not.toBeInTheDocument();
+  });
+});
+
 // === 文件夹选中与目录钻入（spec 2026-12-13 §4.5.1 + R1/R4 + Task 9 预览定值）===
 // 契约：
 //   - 点击目录行主体 / Enter / Tab → 直接选中并插入 folder pill，菜单关闭

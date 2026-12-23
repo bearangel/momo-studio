@@ -207,6 +207,55 @@ describe('AgentOpConfirmCard 显隐与标题族', () => {
     expect(screen.queryByText(SOURCE)).not.toBeInTheDocument();
   });
 
+  // 终审修复波（2026-12-23）——I3 与验收缺陷 D2 / R39 / R44。jsdom 量不了布局，这里锁类名契约；
+  // 修复效果由真机截图验收（40 个技能的载荷 + 192 字的本地路径）。
+  //   - D2：来源行的 span 在 flex 行里、没有 min-w-0 就收缩不到内容的最小宽度以下，break-all 加了也不生效
+  //     （两个字必须一起有）——长本地路径折成 4 行、超出卡边 21.6px。
+  //   - I3：卡片容器没有 max-h / 滚动，多技能包（一个仓 20–100 个技能）的卡高过视口，「允许 / 拒绝」
+  //     够不着（层不滚动、遮罩不消散）。整卡可滚：放得下时逐像素不变（max-h 只封顶、不出滚动条）。
+  const LONG_LOCAL_PATH =
+    '/Users/someone-with-a-long-name/Downloads/a-very-long-directory-name/another-long-one/and-more/skill-packages/ppt-master-skill-v8.0.0.zip';
+
+  it('来源行的 span 同时有 min-w-0 与 break-all（长本地路径在卡内折行，不出卡边）', () => {
+    render(<AgentOpConfirmCard />);
+    push(
+      payload({
+        requester: { agentName: LONG_LOCAL_PATH, op: 'installSkill', toolName: 'install_skill' },
+        diff: { target: { kind: 'skill', name: LONG_LOCAL_PATH }, adds: [{ field: 'skills', ref: 'ppt-master' }], removes: [] },
+        riskNote: '将安装第三方技能（含指令与脚本）到本机',
+      }),
+    );
+    const source = screen.getByText(`来源：${LONG_LOCAL_PATH}`);
+    expect(source.tagName).toBe('SPAN');
+    expect(source).toHaveClass('min-w-0');
+    expect(source).toHaveClass('break-all');
+    // 它所在的行是 flex（图标 + 文字）——min-w-0 正是为 flex 项的收缩而加
+    expect(source.parentElement).toHaveClass('flex');
+    expect(source.parentElement).toHaveClass('items-center');
+  });
+
+  it('卡片容器同时有 max-h-[calc(100vh-2rem)] 与 overflow-y-auto（多技能包高过视口时整卡可滚，按钮滚得到）', () => {
+    const adds = Array.from({ length: 40 }, (_, i) => ({ field: 'skills' as const, ref: `skill-${String(i).padStart(2, '0')}` }));
+    render(<AgentOpConfirmCard />);
+    push(
+      payload({
+        requester: { agentName: 'https://github.com/octo/skill-pack', op: 'installSkill', toolName: 'install_skill' },
+        diff: { target: { kind: 'skill', name: 'https://github.com/octo/skill-pack' }, adds, removes: [] },
+        riskNote: '将安装第三方技能（含指令与脚本）到本机',
+      }),
+    );
+    const card = screen.getByRole('alertdialog');
+    expect(card).toHaveClass('max-h-[calc(100vh-2rem)]');
+    expect(card).toHaveClass('overflow-y-auto');
+    // 载荷自检：40 行都在卡里，按钮是卡的直接子孙（滚动容器 = 卡自己，按钮跟着滚得到）
+    expect(screen.getAllByText('+')).toHaveLength(40);
+    expect(card).toContainElement(screen.getByRole('button', { name: '允许' }));
+    expect(card).toContainElement(screen.getByRole('button', { name: '拒绝' }));
+    // 既有的定值不动：卡宽 440、视口宽上限（预览合同）
+    expect(card).toHaveClass('w-[440px]');
+    expect(card).toHaveClass('max-w-[calc(100vw-2rem)]');
+  });
+
   it('目标行 workspaceName 缺席 → 回退「当前工作空间」', () => {
     render(<AgentOpConfirmCard />);
     push(payload({ diff: { ...payload().diff, target: { kind: 'member', name: '翻译官' } } }));

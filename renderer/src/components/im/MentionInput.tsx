@@ -47,7 +47,7 @@
 //   - 发送失败提示（插件总闸 spec 2026-12-05-plugin-master-switch-agents R10）：发送失败时把
 //     主进程返回的原因逐字显示在输入框正上方（如队长所属插件停用被拒）；下一次发送时清掉、
 //     切换会话时也清掉。只读提示按 store 的只读原因换文案（成员全部不可用 vs 全部移出）
-import { Fragment, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import {
   Bot,
   EyeOff,
@@ -629,23 +629,42 @@ export function MentionInput() {
     if (workspace) void loadTasks(workspace.id);
   }, [workspace, loadTasks]);
 
-  // / 菜单数据接线：命令组 + 技能组并行拉取缓存（不走 store——store 的
-  // typeFilter 是资源库页面的 tab 全局态，此处需要固定 { type: 'skill' } 视图）
-  useEffect(() => {
-    void ipc.session.listCommands().then(setCommands).catch(() => {});
-    // 技能组按活动 ws 拉取并滤停用插件行（矩阵 C4：/ 引用入口=全熄语义——
-    // 停用插件的 skill 不进菜单；无 ws 语境退化为不标注不过滤）
+  // 技能组清单的取数（带序号闸：旧响应不覆写新响应）。按活动 ws 拉取并滤停用插件行（矩阵 C4：
+  // / 引用入口 = 全熄语义——停用插件的 skill 不进菜单；无 ws 语境退化为不标注不过滤）。
+  // 挂载 / 切工作空间照旧拉一次（下面第一个 effect）；选择类菜单打开时（menuType === 'command'——
+  // / 菜单与「技能」按钮限定菜单共用这个类型）再后台重拉一次、先渲染缓存、结果到了再对齐（研发
+  // 红线 ③「打开时无条件后台刷新」，SessionLauncher 的先例）——此前只在挂载时拉一次，会话里经
+  // install_skill 装好并挂载的新技能同一个会话里 / 不到（验收缺陷 D1；终审修复波 2026-12-23）。
+  // 只替换 skillItems 这一个列表状态，不碰编辑器 DOM、焦点、光标与输入法组字状态。
+  const skillListSeqRef = useRef(0);
+  const loadSkillItems = useCallback((wsId: string | undefined): void => {
+    const seq = ++skillListSeqRef.current;
     void ipc.resource
-      .list({ type: 'skill', workspaceId: workspace?.id })
-      .then((items) =>
+      .list({ type: 'skill', workspaceId: wsId })
+      .then((items) => {
+        if (skillListSeqRef.current !== seq) return;
         setSkillItems(
           items
             .filter((i) => i.installed && !i.pluginDisabled)
             .map((i) => ({ slug: i.slug, name: i.name })),
-        ),
-      )
+        );
+      })
       .catch(() => {});
-  }, [workspace?.id]);
+  }, []);
+
+  // / 菜单数据接线：命令组 + 技能组并行拉取缓存（不走 store——store 的
+  // typeFilter 是资源库页面的 tab 全局态，此处需要固定 { type: 'skill' } 视图）
+  useEffect(() => {
+    void ipc.session.listCommands().then(setCommands).catch(() => {});
+    loadSkillItems(workspace?.id);
+  }, [workspace?.id, loadSkillItems]);
+
+  // 选择类菜单打开时无条件后台重拉（研发红线 ③）。detectTrigger 每次输入都 setMenuType('command')，
+  // 同值时 React 不重渲染——菜单开着继续键入不会重复触发；关掉再开才触发下一次
+  useEffect(() => {
+    if (menuType !== 'command') return;
+    loadSkillItems(workspace?.id);
+  }, [menuType, workspace?.id, loadSkillItems]);
 
   // 生效过滤词（2026-11-05 双路定案）：手动路径消费编辑器 query（键入即过滤）；
   // 按钮限定菜单消费菜单内搜索框的 scopeQuery
