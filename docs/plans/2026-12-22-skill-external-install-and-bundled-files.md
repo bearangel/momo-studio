@@ -116,16 +116,16 @@ export function reconfigureAfterSkillWrite(slugs: string[]): void; // T6：调�
 - 写入：临时目录 `<skillsDir>/.tmp-<uuid>/` → 每写 100 个文件 `await new Promise((r) => setImmediate(r))` → 写 `.sha256` → `rmSync(目标)` 后 `renameSync(临时, 目标)`。已装且 `.sha256` 相同 → `skipped`。
 - 校验先于一切写盘：分类名（`normalizeOptionalSkillCategory`）与 `validateSkillPlans` 任一不过 → 直接抛，零写入。写入阶段的 I/O 失败逐技能落 `failures`，删临时目录、旧版本原样保留，后面的照常。
 
-- [ ] **Step 1：把四个助手搬进 `skill-archive-base.ts`（行为逐字不变）**
+- [x] **Step 1：把四个助手搬进 `skill-archive-base.ts`（行为逐字不变）**
 
   实现 `skill-archive-base.ts`（五个搬来的函数 + `listBuiltinSkillSlugs` + 两个常量）；`zip-uploader.ts` 删掉原实现，改为 `export { isIgnoredEntry, nameToSlug, parseFrontmatter, resolveBuiltinSkillsDir } from './skill-archive-base'`，自身内部使用也从 base import。
 
-- [ ] **Step 2：跑既有测试确认搬运零回归**
+- [x] **Step 2：跑既有测试确认搬运零回归**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/skill/locate.test.ts tests/skill/form-create.test.ts`
   Expected: 全绿（用例数不变）
 
-- [ ] **Step 3：写失败测试 `tests/skill/archive-install.test.ts`**
+- [x] **Step 3：写失败测试 `tests/skill/archive-install.test.ts`**
 
   隔离照 `tests/skill/upload-zip.test.ts` 头部（`AP_USER_DATA_DIR` 临时目录 + `runMigrations()` + `closeDb()`；`vi.mock('../../src/main/agent/runtime-registry', …)` 同款替身拿到 `mockReconfigureAll`；分类 repo 的 `mockUpsertCategory` 包装同款）。夹具照 `tests/skill/git-import.test.ts` 的 `makeArchive(entries: Record<string, string>): Buffer` 与 `SKILL_MD(name, desc)`。
 
@@ -171,26 +171,26 @@ export function reconfigureAfterSkillWrite(slugs: string[]): void; // T6：调�
   });
   ```
 
-- [ ] **Step 4：跑测试确认失败**
+- [x] **Step 4：跑测试确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/archive-install.test.ts`
   Expected: FAIL（`scanSkillArchive` 等未定义）
 
-- [ ] **Step 5：实现 `archive-install.ts`（按上方规则；`reconfigureAfterSkillWrite` 的实现照 `git-import.ts:32-49`；`zip-uploader.ts` 与 `git-import.ts` 里原两份同名助手留给 Task 2 删）**
+- [x] **Step 5：实现 `archive-install.ts`（按上方规则；`reconfigureAfterSkillWrite` 的实现照 `git-import.ts:32-49`；`zip-uploader.ts` 与 `git-import.ts` 里原两份同名助手留给 Task 2 删）**
 
-- [ ] **Step 6：跑测试确认通过**
+- [x] **Step 6：跑测试确认通过**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/archive-install.test.ts`
   Expected: PASS
 
-- [ ] **Step 7：变异自证（留证进报告）**
+- [x] **Step 7：变异自证（留证进报告）**
 
   - 变异 A：把 `origin` 判断改成「恒剥顶层」→ 恰好「zip 来源：my-skill 不剥顶层」红；还原后改成「恒不剥」→ 恰好「ppt-master 剥顶层」红。
   - 变异 B：把校验挪到第一个技能写盘之后 → 恰好「校验失败 → 零写入」与「非法分类名 → 零写入」红。
   - 变异 C：去掉覆盖前的 `rmSync(目标)` → 恰好「旧版本多出的文件消失」红。
   - 变异 D：去掉每 100 个文件的让出 → 恰好「setTimeout(0) 回调至少触发 10 次」红。
 
-- [ ] **Step 8：手工 eslint + 提交**
+- [x] **Step 8：手工 eslint + 提交**
 
   Run: `cd electron && npx eslint src/main/skill/skill-archive-base.ts src/main/skill/archive-install.ts src/main/skill/zip-uploader.ts tests/skill/archive-install.test.ts`
   Expected: 0 errors / 0 warnings
@@ -236,7 +236,7 @@ export function fetchSkillArchive(url: string): Promise<Buffer>;        // 原 d
 - `importGitRepoSkills`：读 tmp → `installSkillArchive(buffer, session.label, session.origin, { skillsDir, category })` → 映射成 `{ imported: UploadedSkill[], failures }`。
 - `fetchSkillArchive`：每收到一块数据重置一个 `FETCH_STALL_MS` 定时器，另设一个 `FETCH_TOTAL_MS` 定时器，任一到点 abort——停滞报「下载停滞超过 30 秒，网络不稳定，请稍后重试」，总时长报「下载超过 10 分钟，请检查网络」；大小上限与 404/401 文案不变。
 
-- [ ] **Step 1：改写 `tests/skill/upload-zip.test.ts`（先红）**
+- [x] **Step 1：改写 `tests/skill/upload-zip.test.ts`（先红）**
 
   - 全部 `uploadSkillZip(...)` 改 `await`，`expect(() => …).toThrow` 改 `await expect(…).rejects.toThrow`。
   - `:294`「SKILL.md 路径过深（a/b/SKILL.md）抛错」换成正锁「三层 `a/b/SKILL.md` → slug b，文件取自 b/ 之下」。
@@ -248,7 +248,7 @@ export function fetchSkillArchive(url: string): Promise<Buffer>;        // 原 d
     - 「写入失败 + 记分类失败 → 调用方拿到的仍是原始异常，且有一条告警日志」「全部成功但记分类失败 → 上传照常成功返回」
   - 新增：「写入阶段部分失败 → 抛 SkillInstallPartialError，message 同时列出已装与失败，`imported` / `failures` 字段可读」。
 
-- [ ] **Step 2：增补 `tests/skill/git-import.test.ts`（先红）**
+- [x] **Step 2：增补 `tests/skill/git-import.test.ts`（先红）**
 
   ```ts
   describe('resolveSkillSourceUrl', () => {
@@ -266,25 +266,25 @@ export function fetchSkillArchive(url: string): Promise<Buffer>;        // 原 d
   it('扫描阶段撞系统预置名 → scan 拒绝，不建会话（随后 import 抛「导入会话已失效」）', async () => { /* … */ });
   ```
 
-- [ ] **Step 3：增补 `tests/resource/ipc-handlers.test.ts`（先红）**
+- [x] **Step 3：增补 `tests/resource/ipc-handlers.test.ts`（先红）**
 
   按该文件既有的 handler 捕获方式：`uploadSkillZip` 替身以 `SkillInstallPartialError` 拒绝 → `resource:uploadSkill` 的 handler 以同一 message 拒绝，且 `broadcastResourceChanged` 被调一次（该文件若尚未 mock `resource/changed-emit`，补一个 `vi.mock`）；替身正常 resolve → 返回原样透传、不广播。
 
-- [ ] **Step 4：跑三个文件确认新用例失败**
+- [x] **Step 4：跑三个文件确认新用例失败**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/resource/ipc-handlers.test.ts`
   Expected: FAIL（新用例红；`upload-zip` 的旧用例因 `uploadSkillZip` 仍是同步而红）
 
-- [ ] **Step 5：实现**——`uploadSkillZip` 委托安装核（`label = filename.replace(/\.zip$/i, '')`，`origin = 'zip'`）；`git-import.ts` 按上方接口改；两处本地重配置助手删掉、统一调 `reconfigureAfterSkillWrite`；handler 加 `await`，捕获 `SkillInstallPartialError` 时先 `broadcastResourceChanged()` 再抛。
+- [x] **Step 5：实现**——`uploadSkillZip` 委托安装核（`label = filename.replace(/\.zip$/i, '')`，`origin = 'zip'`）；`git-import.ts` 按上方接口改；两处本地重配置助手删掉、统一调 `reconfigureAfterSkillWrite`；handler 加 `await`，捕获 `SkillInstallPartialError` 时先 `broadcastResourceChanged()` 再抛。
 
-- [ ] **Step 6：跑三个文件确认通过**
+- [x] **Step 6：跑三个文件确认通过**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/upload-zip.test.ts tests/skill/git-import.test.ts tests/resource/ipc-handlers.test.ts`
   Expected: PASS
 
-- [ ] **Step 7：变异自证**——把停滞判定改成「总超时 60 秒」→「下载停滞」用例红而「总时长」用例不红；把直链识别去掉 → 两条直链用例红。
+- [x] **Step 7：变异自证**——把停滞判定改成「总超时 60 秒」→「下载停滞」用例红而「总时长」用例不红；把直链识别去掉 → 两条直链用例红。
 
-- [ ] **Step 8：eslint + 提交**
+- [x] **Step 8：eslint + 提交**
 
   ```bash
   git add electron/src/main/skill/zip-uploader.ts electron/src/main/skill/git-import.ts electron/src/main/resource/ipc.handlers.ts electron/tests/skill/upload-zip.test.ts electron/tests/skill/git-import.test.ts electron/tests/resource/ipc-handlers.test.ts
@@ -314,7 +314,7 @@ TOOL_TO_OP['install_skill'] = 'installSkill';
 CATALOG_META['install_skill'] = { displayName: '安装技能包', category: '资源创建', categoryEmoji: '🧱', defaultOn: false };
 ```
 
-- [ ] **Step 1：写 `tests/storage/098-momo-install-skill-tool.test.ts`（先红）**
+- [x] **Step 1：写 `tests/storage/098-momo-install-skill-tool.test.ts`（先红）**
 
   ```ts
   it('用例 A：097 终态库上的 63 项全集升级为 64 项（顺序即冻结名单顺序，install_skill 紧跟 create_skill）', () => { /* … toHaveLength(64) */ });
@@ -327,18 +327,18 @@ CATALOG_META['install_skill'] = { displayName: '安装技能包', category: '资
 
   `tests/agent/tools/resource-tools.test.ts` 增补：`install_skill` 映射到 `installSkill`；`handles('install_skill')` 为真；目录条目显示名「安装技能包」且 `defaultOn: false`；`getDefs` 里 `install_skill` 的 schema 三个属性都是可选字符串。
 
-- [ ] **Step 2：跑相关测试确认失败**
+- [x] **Step 2：跑相关测试确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/storage/098-momo-install-skill-tool.test.ts tests/storage/migration-090-momo-remove-acceptance-tools.test.ts tests/storage/087-momo-acceptance-tools.test.ts tests/agent/tools-catalog.test.ts tests/agent/builtin.test.ts tests/agent/builtin-resync.test.ts tests/agent/tools/resource-tools.test.ts`
   Expected: FAIL（新文件全红；`tools-catalog` 因 `install_skill` 已进全集而红）
 
-- [ ] **Step 3：实现声明、目录元数据、迁移、注册、YAML；把旧测试的「与全集一致 / 末位哨兵 / YAML 版本」改指 098 与 `2.6.0`**
+- [x] **Step 3：实现声明、目录元数据、迁移、注册、YAML；把旧测试的「与全集一致 / 末位哨兵 / YAML 版本」改指 098 与 `2.6.0`**
 
-- [ ] **Step 4：跑同上七个文件确认通过**
+- [x] **Step 4：跑同上七个文件确认通过**
 
   Expected: PASS
 
-- [ ] **Step 5：eslint + 提交**
+- [x] **Step 5：eslint + 提交**
 
   ```bash
   git add electron/src/main/agent/tools/resource-tools.ts electron/resources/agents/general-assistant.yaml electron/src/main/storage/migrations/098_momo_install_skill_tool.ts electron/src/main/storage/migrations/index.ts electron/tests/storage/098-momo-install-skill-tool.test.ts electron/tests/storage/migration-090-momo-remove-acceptance-tools.test.ts electron/tests/storage/087-momo-acceptance-tools.test.ts electron/tests/agent/tools-catalog.test.ts electron/tests/agent/builtin.test.ts electron/tests/agent/builtin-resync.test.ts electron/tests/agent/tools/resource-tools.test.ts
@@ -392,7 +392,7 @@ export type PreConfirm = (args: Record<string, unknown>, workspaceId: string) =>
 - 确认载荷：`target = { kind: 'skill', name: source }`；`diff.adds = plans.map((p) => ({ field: 'skills', ref: p.slug }))`；`fieldChanges` 列 `source` 与 `category`；`riskNote` = 「将安装第三方技能（含指令与脚本）到本机」+（`overwrite` 非空：「；将覆盖已装技能：a、b」）+（全部 `unchanged`：「内容与已装版本相同，将跳过」）。
 - 等待预算：`confirmWaitBudgetMs('installSkill')` = `INSTALL_OP_WAIT_MS`；其余 op 不变。
 
-- [ ] **Step 1：写失败测试——`tests/agent/resource-ops.test.ts` 新增 `describe('installSkill')`**
+- [x] **Step 1：写失败测试——`tests/agent/resource-ops.test.ts` 新增 `describe('installSkill')`**
 
   隔离照该文件头部；`deps.fetchZip` 注入归档字节。
 
@@ -409,7 +409,7 @@ export type PreConfirm = (args: Record<string, unknown>, workspaceId: string) =>
   it('op：内容未变 → imported 的 outcome 为 skipped', async () => { /* … */ });
   ```
 
-- [ ] **Step 2：写失败测试——`tests/agent/resource-ops-bridge.test.ts` 增补**
+- [x] **Step 2：写失败测试——`tests/agent/resource-ops-bridge.test.ts` 增补**
 
   注入 `preConfirm` 替身（返回完整的 `InstallPrep`，`archivePath` 指向一个真实临时文件）与 executor 替身；确认通道替身沿用该文件既有做法。
 
@@ -425,21 +425,21 @@ export type PreConfirm = (args: Record<string, unknown>, workspaceId: string) =>
   it('确认载荷：diff.adds 逐个列出技能、riskNote 含覆盖清单', async () => { /* buildConfirmPayload('installSkill', args, ws, prep) */ });
   ```
 
-- [ ] **Step 3：跑两个文件确认失败**
+- [x] **Step 3：跑两个文件确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/agent/resource-ops.test.ts tests/agent/resource-ops-bridge.test.ts`
   Expected: FAIL
 
-- [ ] **Step 4：实现**（按上方三个阶段；既有桥测试不改即绿）
+- [x] **Step 4：实现**（按上方三个阶段；既有桥测试不改即绿）
 
-- [ ] **Step 5：跑两个文件确认通过**
+- [x] **Step 5：跑两个文件确认通过**
 
   Run: 同 Step 3
   Expected: PASS
 
-- [ ] **Step 6：变异自证**——把暂存删除从「拒绝也删」改成「只在同意后删」→「拒绝 → 暂存文件已删」红；把后台链检查挪到 `preConfirm` 之后 →「下载之前就拒」红。
+- [x] **Step 6：变异自证**——把暂存删除从「拒绝也删」改成「只在同意后删」→「拒绝 → 暂存文件已删」红；把后台链检查挪到 `preConfirm` 之后 →「下载之前就拒」红。
 
-- [ ] **Step 7：eslint + 提交**
+- [x] **Step 7：eslint + 提交**
 
   ```bash
   git add electron/src/main/agent/resource-ops.ts electron/src/main/agent/resource-ops-bridge.ts electron/tests/agent/resource-ops.test.ts electron/tests/agent/resource-ops-bridge.test.ts
@@ -478,7 +478,7 @@ export function buildSkillHeader(dir: string, slug: string, opts?: { withFileLis
 
 清单规则：一层条目全列，目录在前、名字升序；文件 `名字（字节数）`，目录 `名字/（递归文件数）`；一层的目录若直接子项 ≤ `SKILL_DIR_EXPAND_CHILDREN` 个，子项缩进两格列出；点开头的条目与 `.sha256` 不列；总行数（含缩进行）上限 `SKILL_FILE_LIST_MAX_LINES`，超出注明「（另有 N 项未列出，用 readResource 列目录）」。目录不存在或读不了 → 只有目录行，不抛。
 
-- [ ] **Step 1：写失败测试 `tests/skill/bundled-files.test.ts`**
+- [x] **Step 1：写失败测试 `tests/skill/bundled-files.test.ts`**
 
   ```ts
   it('无附带文件 → 只有目录行与两行指引', () => { /* … */ });
@@ -492,19 +492,19 @@ export function buildSkillHeader(dir: string, slug: string, opts?: { withFileLis
 
   `tests/skill/registry.test.ts` 增：「`loadFull` 以 `[技能目录] <cachePath>` 开头、含清单行、原正文完整跟在头部之后」。
 
-- [ ] **Step 2：跑确认失败**
+- [x] **Step 2：跑确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/bundled-files.test.ts tests/skill/registry.test.ts`
   Expected: FAIL
 
-- [ ] **Step 3：实现**；`builtin-tools.ts` 里 `loadSkill` 的说明补一句「返回内容开头给出技能目录的绝对路径与附带文件清单」。
+- [x] **Step 3：实现**；`builtin-tools.ts` 里 `loadSkill` 的说明补一句「返回内容开头给出技能目录的绝对路径与附带文件清单」。
 
-- [ ] **Step 4：跑确认通过**
+- [x] **Step 4：跑确认通过**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/bundled-files.test.ts tests/skill/registry.test.ts tests/skill/builtin-resource-skills.test.ts`
   Expected: PASS（`builtin-resource-skills` 里经 `loadFull` 读内置五册指南的断言仍绿）
 
-- [ ] **Step 5：提交**
+- [x] **Step 5：提交**
 
   ```bash
   git add electron/src/main/skill/bundled-files.ts electron/src/main/skill/registry.ts electron/src/main/agent/builtin-tools.ts electron/tests/skill/bundled-files.test.ts electron/tests/skill/registry.test.ts
@@ -536,7 +536,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - 小文本文件的返回不变（纯内容）。越界防御不变（realpath 必须在技能目录内）。
 - `readResource` 的说明改为：「读取技能自带的资源文件。path 是相对技能目录的路径；path 是目录时返回该目录的一层清单。二进制文件只返回大小与绝对路径。」
 
-- [ ] **Step 1：写失败测试 `tests/skill/loader.test.ts` 增补**
+- [x] **Step 1：写失败测试 `tests/skill/loader.test.ts` 增补**
 
   ```ts
   describe('readSkillResource', () => {
@@ -552,21 +552,21 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
   `tests/skill/registry.test.ts` 增：「`loadResource` 列目录」「`loadResource` 对二进制返回提示」各一条。
 
-- [ ] **Step 2：跑确认失败**
+- [x] **Step 2：跑确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/loader.test.ts tests/skill/registry.test.ts`
   Expected: FAIL
 
-- [ ] **Step 3：实现**
+- [x] **Step 3：实现**
 
-- [ ] **Step 4：跑确认通过**
+- [x] **Step 4：跑确认通过**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/loader.test.ts tests/skill/registry.test.ts tests/skill/content.test.ts`
   Expected: PASS
 
-- [ ] **Step 5：变异自证**——去掉字符边界回退 →「截断点不在多字节字符中间」红；把嗅探窗口改成 0 字节 →「二进制」红。
+- [x] **Step 5：变异自证**——去掉字符边界回退 →「截断点不在多字节字符中间」红；把嗅探窗口改成 0 字节 →「二进制」红。
 
-- [ ] **Step 6：提交**
+- [x] **Step 6：提交**
 
   ```bash
   git add electron/src/main/skill/loader.ts electron/src/main/skill/registry.ts electron/src/main/skill/skill-archive-base.ts electron/src/main/skill/content.ts electron/src/main/agent/builtin-tools.ts electron/tests/skill/loader.test.ts electron/tests/skill/registry.test.ts
@@ -586,7 +586,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - Produces: `ExpandedSkillItem` 加可选字段 `dir?: string`（技能目录绝对路径；占位项不带）。`ExpandedContext` 对象在插话重放队列（`runtime-entry.ts` 约 1700–1725 行的 `pendingSteers[].context`）里整体透传，`dir` 随对象走——读码确认即可，不改 `runtime-entry.ts`。
 - `turn-context.ts`：技能项有 `dir` 时，`<skill name="…">` 内为 `buildSkillHeader(dir, slug, { withFileList: false }) + body`；没有 `dir` 时逐字不变。
 
-- [ ] **Step 1：写失败测试**
+- [x] **Step 1：写失败测试**
 
   `tests/im/context-expander.test.ts`：
   ```ts
@@ -598,19 +598,19 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
   it('无 dir 的技能项逐字不变（既有断言不动即绿）', () => { /* … */ });
   ```
 
-- [ ] **Step 2：跑确认失败**
+- [x] **Step 2：跑确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/im/context-expander.test.ts tests/agent/turn-context.test.ts`
   Expected: FAIL
 
-- [ ] **Step 3：实现**（`resolveSkillMarkdown` 一并返回 `dir`；`locateSkillMd` 已有文件路径，取上一级目录即可，不重复定位）
+- [x] **Step 3：实现**（`resolveSkillMarkdown` 一并返回 `dir`；`locateSkillMd` 已有文件路径，取上一级目录即可，不重复定位）
 
-- [ ] **Step 4：跑确认通过**
+- [x] **Step 4：跑确认通过**
 
   Run: `cd electron && node scripts/test.mjs tests/im/context-expander.test.ts tests/agent/turn-context.test.ts tests/agent/runtime-turn-context.test.ts`
   Expected: PASS
 
-- [ ] **Step 5：提交**
+- [x] **Step 5：提交**
 
   ```bash
   git add electron/src/main/agent/runtime-config.ts electron/src/main/im/context-expander.ts electron/src/main/agent/turn-context.ts electron/tests/im/context-expander.test.ts electron/tests/agent/turn-context.test.ts
@@ -634,19 +634,19 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - Git 导入扫描中的按钮文字：「扫描中…（大仓库可能需要几分钟）」（按钮 disabled 照旧）。
 - 确认卡：`requester.op === 'installSkill'` → 标题「<agent> 请求安装技能」；目标行「来源：<target.name>」。
 
-- [ ] **Step 1：写失败测试**
+- [x] **Step 1：写失败测试**
   - `tests/skill/builtin-resource-skills.test.ts`：「全部工具名引用都在八工具集内」（允许集加 `install_skill`）；新增「create-skill 分流纪律在场：给仓库地址或 zip 包时用 install_skill；NEVER 用 create_skill 安装现成的技能包」。
   - `UploadSkillDialog.test.tsx`：`:412-421` 的逐字断言换成 `screen.getByText(/以 SKILL.md 所在目录为技能根/)`；`:183` 的失败用例改用「zip 内未找到 SKILL.md」这条仍然存在的错误。
   - `GitImportDialog.test.tsx:100-109`：按钮按 `/^扫描中…/` 查找，并断言文字含「大仓库可能需要几分钟」。
   - `AgentOpConfirmCard.test.tsx`：新增「installSkill：标题『… 请求安装技能』、来源行、『+ 技能 <slug>』行、风险说明在场」。
-- [ ] **Step 2：跑确认失败**
+- [x] **Step 2：跑确认失败**
 
   Run: `cd electron && node scripts/test.mjs tests/skill/builtin-resource-skills.test.ts`；`cd renderer && npx pnpm@9.0.0 vitest run src/components/agent/UploadSkillDialog.test.tsx src/components/resource-library/GitImportDialog.test.tsx src/components/AgentOpConfirmCard.test.tsx`
   Expected: FAIL
-- [ ] **Step 3：实现五处改动**
-- [ ] **Step 4：跑确认通过**——命令同 Step 2
+- [x] **Step 3：实现五处改动**
+- [x] **Step 4：跑确认通过**——命令同 Step 2
   Expected: PASS
-- [ ] **Step 5：双 workspace 类型检查 + eslint + 提交**
+- [x] **Step 5：双 workspace 类型检查 + eslint + 提交**
 
   Run: `npx pnpm@9.0.0 typecheck`
   Expected: 退 0
@@ -666,9 +666,9 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - Modify: `.omo/feature-matrices/2026-12-22-skill-external-install-and-bundled-files.md`（W5 每格回填测试名）
 - Modify: 本计划文末「执行期核对」（实际执行顺序、与计划的出入、延后项）
 
-- [ ] **Step 1：回填矩阵 W5**（每格写测试文件与用例名；Task 11 的真机验收格在验收后补）
-- [ ] **Step 2：写 AGENTS.md 三个条目**——一句话取舍：「**一个归档安装核配三个薄入口；agent 安装先下载扫描再弹卡；`loadSkill` 开头给技能目录，`readResource` 能列目录**」。
-- [ ] **Step 3：提交**
+- [x] **Step 1：回填矩阵 W5**（每格写测试文件与用例名；Task 11 的真机验收格在验收后补）
+- [x] **Step 2：写 AGENTS.md 三个条目**——一句话取舍：「**一个归档安装核配三个薄入口；agent 安装先下载扫描再弹卡；`loadSkill` 开头给技能目录，`readResource` 能列目录**」。
+- [x] **Step 3：提交**
 
   ```bash
   git add AGENTS.md docs/specs/2026-12-22-skill-external-install-and-bundled-files-design.md docs/plans/2026-12-22-skill-external-install-and-bundled-files.md
@@ -722,4 +722,147 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 ## 执行期核对
 
-（执行时回填：实际执行顺序、各任务提交范围、与计划的出入、延后项。）
+回填时间：2026-12-23（Task 9）。逐任务的过程记录（执行台账 `progress.md`、控制者给各任务的派单、评审结论、实现者报告与证据）都在 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/`（gitignored），下文把派单与任务书统称「派单」；这里只记结果：实际执行顺序、各任务提交范围、与计划的出入、延后项、已知的环境事件。设计文字层面的出入不在这里——记在设计稿附录 C。
+
+### 实际执行顺序
+
+1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9（本任务）→ 10 → 11。执行方式是子代理驱动、实现者不并行派发（负责人 2026-12-22 选定），所以「执行说明」里「Task 5、6、7 可与 Task 2–4 并行」的安排没有用上。每个任务提交之后逐个做独立评审（规格符合 + 质量两问，带具名风险核查），评审发现的缺口进修复环；修复环之后都是 review clean。
+
+### 各任务的提交范围
+
+基线 `main@757fa79a`；首个提交 `6933d05f`（设计稿 + 计划）。Task 9 开始时 HEAD = `8137c6f2`，其上是 21 个代码提交。
+
+| 任务 | 提交范围 | 提交 | 评审前的修复轮 | 评审后的修复环 |
+|---|---|---|---|---|
+| 1 归档安装核 | `6933d05f..c52c0bc3` | `66696c33`（首版）、`d8faa0bf`（换入次序与按龄清扫）、`c52c0bc3`（评审修复 R13–R16） | 1 轮（R10 / R12） | 1 轮（R13 / R14 / R15 / R16） |
+| 2 界面两个入口 | `c52c0bc3..471e4e42` | `e81497f8`（主体）、`471e4e42`（评审前修复 R19） | 1 轮 | 0 |
+| 3 工具目录与迁移 098 | `471e4e42..9809d06c` | `787c6be4`（声明 + 迁移 + YAML + 清单锁，27 个文件）、`9809d06c`（再同步交付路径的锁，R24） | 1 轮（补锁） | 0 |
+| 4 op 与确认桥 | `9809d06c..75aa1360` | `d6e4633c`（共享夹具）、`d7767c61`（op 与桥本体）、`a916f0a9`（补锁与隔离）、`18cd6d09`（注释）、`75aa1360`（评审修复 R25 / R27） | 0 | 1 轮（R25、R27①、R27②） |
+| 5 `loadSkill` 带目录与清单 | `75aa1360..560e5723` | `829d9174`（feat）、`fa1b1074`（访问条目预算）、`560e5723`（预算在目录内也生效） | 0 | 1 轮（R28 + R31，含一次同条发现的补修） |
+| 6 `readResource` | `560e5723..89f7368e` | `d6049a3f`（feat）、`89f7368e`（评审前补修 R32 与读不了的目录） | 1 轮 | 0 |
+| 7 `@技能` 带目录 | `89f7368e..f7df4ea2` | `f7df4ea2`（feat） | 0 | 0 |
+| 8 分流指南与文案 | `f7df4ea2..8137c6f2` | `a9ea4210`（feat：指南与文案 + 网络错误人话）、`c61fc155`（确认卡标题与字段区，R35 / R36）、`8137c6f2`（对齐 `describeNetworkError` 单点，R37） | 1 轮 | 1 轮 |
+
+### 与计划的出入
+
+**预检阶段的冲突与裁定（派发 Task 1 之前）**
+
+- R1：Task 1 一并删掉 `zip-uploader.ts` 与 `git-import.ts` 里的两份本地重配置助手、把两处调用点改调 `reconfigureAfterSkillWrite`——计划把它们留给 Task 2，留在 Task 1 的提交点上同一逻辑会有三份。
+- R2：「五个搬来的函数」按四个执行（计划笔误）。
+- R3：Task 2 在 `importGitRepoSkills` 里保留「分类归一先于删除导入会话」的既有次序——既有锁的行为契约，计划文字漏写。
+- R4：Task 2 另外导出 `archiveLabelOf(source)`——label 派生规则只写一份，Task 4 复用（设计稿附录 C 的 C21）。
+- R5：Task 2 与 Task 3 改写的既有锁也做变异自证（各至少两种形态）。
+- R6：迁移 098 逐字抄 090 的名单加一项——迁移是不可变历史，每个迁移冻结自己的名单。
+- R7：不显式指定子代理模型（harness 的工具规则优先于技能条文）。
+- R8：基线测试里那条对检出路径长度脆弱的断言预期红——实际基线全绿（本 worktree 的 Electron 二进制路径 183 字符，断言落在截断点之前）。
+
+**各任务的出入**（裁定编号是台账的编号）
+
+- Task 1：换入次序与残留清扫按 R10 / R12 改（计划写的是 `rmSync(目标)` → `renameSync` 与「见 `.tmp-*` 就删」）；评审修复 R13–R16（解压上限三道闸、归档体积上限在核内强制、点开头的 slug、frontmatter 非对象）；四处超出任务书字面的加固保留（R11）。`tests/skill/archive-install.test.ts` 54 条。
+- Task 2：「先广播」带 `imported.length > 0` 条件（R17——设计稿 §6.2 为准，派单字面不够准）；`..` 父目录的既有锁改判（R18）；评审前补上 `resource-ops.test.ts` 里漏掉的一个 `await`（`uploadSkillZip` 改异步后靠时序通过）、让提前退出的下载先断开连接再报错（R19）。
+- Task 3：提交里的测试文件 23 个，比计划 Step 5 的 11 个多 16 个（R21——074 / 077 / 078 / 080 / 083 / 085 的「与全集一致」、`builtin-shanhai` 的版本锁、九个文件里的末位哨兵 `toBe(97)`，098 一注册就必然红；每处 1–3 行机械移交，计划与预检漏枚举了这批锁）；清掉 5 个旧测试里的 6 行死导入（R22）；`TOOLS_JSON` 保持模块私有等三处按实现者的处理（R23）；评审前补「2.5.0 存量行经版本再同步拿到 `install_skill`」的锁（R24——存量用户拿到新工具靠的就是这条交付路径，派单只写了改版本锁）。
+- Task 4：在途闸盖住整个请求且排在后台链检查之前、`overwrite` 是裁定的超集（目录在而无 `.sha256` 也算）、桥里加卡前结果的形状闸——三处自主添加，评审判对并保留；「暂存在场但暂存文件不在」首版按计划做了「重新取归档 + 清单闸」，评审后改为 fail-closed（R25）；默认下载分支补用例、暂存改异步写（R27）。
+- Task 5：上限按「清单段整段 ≤ 80 行、省略说明在 80 行之内」、截断按一层条目整项（两处取舍评审判有价值）；递归文件数的遍历加访问条目预算（R28、R31——计划的「只扫一遍」只锁了清单行有界、遍历无界）；遍历改按清单顺序（R29）；`（N+）` 不加图例（R30）；任务书文件清单之外动了 `types.ts` 一行注释与 `tests/agent/tools/file-tools.test.ts` 一条锁。
+- Task 6：`bundled-files.ts` 新导出 `listDirLines`（派单授权——`loader.ts` 里不再写一份遍历）；列目录照列 `SKILL.md`、符号链接不列不跟（R33）；空目录返回「（空目录）」、文件不存在报人话（R32）；读不了的目录不报成「（空目录）」（实现者顺手补的防御）；`tests/agent/tools/file-tools.test.ts` 加一条工具说明的逐字锁（任务书文件清单之外）。
+- Task 7：`dir` 的判据是「非空字符串」（设计稿写「可选、可空」，类型按派单写成 `dir?: string`）；头部不带文件清单（`withFileList: false`）；已知限制 R34（`@` 没挂的技能时 `readResource` 指引失败）。
+- Task 8：扫描按钮文案按任务书（设计 §6.3 是更长的另一句）；确认卡标题不带主语、字段变更区不列 `source`（R35 / R36——Task 4 的载荷锁跟着改了一条）；下载网络层失败对齐 `describeNetworkError` 单点（R37 及其更正：认不出一律「网络请求失败」，不回落原始 message）；`tests/agent/tools/resource-tools.test.ts` 为 `create_skill` 说明补了锁（任务书文件清单之外）；「zip 内未找到 SKILL.md」这条用例落地为「失败（归档里没有 SKILL.md）」、桩用主进程现行原文。
+- Task 9：按任务书的三个 Step 执行（回填矩阵 W5、写 AGENTS.md 的三个条目、提交；设计稿的状态行 / 附录 C / §10 与本节随同写完）——三个复选框都勾上；Task 1–8 的复选框按控制者的指令回填为已勾（别的计划的惯例是不回填，这里从指令）。
+
+### 延后项（给整分支评审分诊）
+
+按任务分组，条目文字取自台账。`deferred` 是评审或控制者记下、本轮没动的 Minor；`note` 是记录在案的事实或范围外的观察。标「已了结」的是后续任务已经处理掉的。
+
+**Task 1**
+
+- deferred：`./` 前缀条目在根级被拒（报「非法 slug：.」，人话不静默；部分打包工具会产出这种形态——可在剥顶层前归一掉前导 `./`）。
+- deferred：`.git` 段判定只按 `/` 切（`a\.git\config` 不命中；与既有 `git-import.ts` 同口径，非回归）。
+- deferred：「长安装」用例的目录查找 `.find(startsWith('.tmp-'))` 同时匹配 `.tmp-stale` 与进行中的目录，靠 readdir 创建序才取对。
+- deferred：`listBuiltinSkillSlugs` 用例是同义反复（expected 用与实现相同的过滤算出），只有 `toContain('create-skill')` 一条有鉴别力。
+- deferred：识别阶段把整包同步解压进内存后才到第一个让出点（可只对落在技能根下的条目 `getData()`，仓库根的文档 / 图片不必读）。
+- deferred：`archive-install.ts:161` 文案硬编码「100MB」，没走同文件已有的 `formatLimit`。
+- deferred：`archive-install.test.ts:426` 的载荷起点落在载荷第 5 字节而非第 1 字节（此例无害）。
+- deferred（给整分支评审记一笔）：0 声明拒绝的阈值 `compressedSize > 2` 是裁定给的形状；主流打包器的空 DEFLATE 流是 `03 00`，若某打包器给空文件写出更长的空流，整包会被拒（失败关闭、人话报错），实际遇到与否未验。
+- note：实际解压量累计在读完一个条目之后才判，超限时峰值最多比 1GB 多一个条目（STORED ≤ 归档体积 ≤ 100MB）——裁定形状如此，不是缺陷。
+- note（已了结）：旧路径里直接取 `parseFrontmatter(...).name` 的几处同样的空文档英文 TypeError——Task 2 委托安装核后收口。
+
+**Task 2**
+
+- note（给整分支评审）：全仓是否启用 `@typescript-eslint/no-floating-promises`——`uploadSkillZip` 改成异步后出现过一处靠时序通过的漏 `await`（已补）；是全仓决定，不在本分支范围。
+- note：停滞定时器从发请求前就开始算（R20，已进设计稿附录 C）。
+- deferred（→ Task 8 文案批次候选）：`fetchSkillArchive` 的 404 / 大小上限文案对 Release 资产也说「仓库压缩包…」，给人看略别扭。
+- note（范围外的既有问题）：系统临时目录里有 576 个 `momo-skill-create-*` 残留目录，来自 `tests/skill/form-create.test.ts` 不清理临时目录（最早 12-12，都早于本次会话）。
+- deferred：`ipc.handlers.ts:322` 的广播没有兜底——`broadcastResourceChanged()` 若抛（对正在销毁的窗口 `send`），抛出的会是它而不是 `SkillInstallPartialError`，而这条消息是用户得知「部分失败」的唯一渠道。
+- deferred：同处「已有技能落盘」的条件偏宽——`imported` 含幂等跳过项，全是跳过 + 一条写失败时也会广播一次（后果只是多一次列表刷新）。
+- deferred：`git-import.ts:96` label 原样取自 URL 路径——Release 资产名含空格 / 中文时是百分号编码，根级 `SKILL.md` 无 `name` 时它会成为 slug 并报「非法 slug：my%20skill」；可 `decodeURIComponent` 一次。
+- deferred（已了结）：`fetchSkillArchive` 网络层失败仍是英文——Task 8 的 R37 处理（`8137c6f2`）。
+- deferred：「abort 后清理 / `unref`」没有锁——去掉 `finally` 里的 `clearTimeout` 或两处 `unref()` 的变异会存活。
+- deferred（已了结）：`seedPluginSkill` 在 `git-import.test.ts` 与 `upload-zip.test.ts` 逐字重复——Task 4 抽成共享夹具 `tests/skill/plugin-skill-fixture.ts`（`d6e4633c`）。
+- deferred（既有未动）：`git-import.ts:205-208` 扫描时的残留清理会删掉 tmpDir 下所有 `git-import-*`，包括另一个尚未导入的会话的归档。
+
+**Task 3**
+
+- deferred（既有）：触碰的兄弟迁移测试（074 / 077 / 078 / 080 / 083 / 085 / 087 / 090 / builtin / builtin-resync / builtin-shanhai）每条用例重跑 `runMigrations()` 而不静音 logger（`13-green-committed.log` 有 69,646 行「Applying migration」噪音）；建议套 098 测试已示范的 `vi.mock('…/logger')`。
+- deferred：`builtin-resync` 的 2.5.0 夹具由「当前 YAML 去掉 `install_skill`」派生，不是冻结的——以后 YAML 再加工具会一并带进去；改成从 090 冻结名单取。
+- deferred：触碰文件里的陈旧注释（`builtin-resync.test.ts` 头部「v2.3.0，72 工具 + 5 技能」、某条 `it` 下的「六资源创建工具到达」）。
+
+**Task 4**
+
+- deferred：卡后状态漂移（已记进设计稿 §10）。
+- deferred（复审重申）：有 prep 且暂存读得到时不与 `prep.plans`（slug / hash）比对——卡与同意之间暂存文件若被换成另一份合法归档，会装上未经确认的内容；confined 写域下 agent 写不到 `<userData>/tmp`，full-disk 下它本就能直接写技能目录——纵深不对称，非绕过。
+- deferred：url 判「给了」用 trim、交给解析的却是原文——`url: ' https://…'` 会以「需为 https」被拒而不是归一后通过。
+- deferred：在途闸释放缺一条直接断言（钩子抛错之后同一子进程的下一个请求能进）。
+- deferred：`'no-child-key'` 字面量三处、`ctx?.childKey ?? 'no-child-key'` 在包装层与 `dispatchResourceOp` 各算一次；`assignmentId` 含冒号时键理论上可撞（后果仅是别人的暂存被提前删）。
+- deferred：`resource-ops.ts` +405 行（installSkill 一节约 340 行自成一节）、`resource-ops.test.ts` +633 行；后续若再长，三阶段适合搬成独立模块。
+- deferred（既有未动）：界面 Git 导入的暂存仍是同步写 / 同步读（`skill/git-import.ts` 的 `fs.writeFileSync(tmpPath, buffer)` / `fs.readFileSync(tmpPath)`）——与 R27② 同理。
+- note：导入环两种口径（AGENTS.md 记的 61 / 62 与实现者的 39）下本任务前后都是零变化。
+
+**Task 5**
+
+- deferred：「码点序」实为 UTF-16 码元序（`compareEntries` 用 `<` / `>`），只在增补平面名字对上 BMP 的 U+E000–U+FFFF 时不同。
+- deferred：读不了的子目录显示成 `（0）`，与空目录分不出（`scanDir` 把所有 `readdirSync` 错误当空目录）。
+- deferred：深度 ≥ 2 的子项建了、排了、又丢（`scanDir` 可加「只计数」模式）。
+- deferred（既有同类杂音）：`registry.test.ts` / `file-tools.test.ts` 新增用例各打一行真实 logger 的 `Skill 已注册`。
+- deferred：新测试文件的 RED 是文件级（「Cannot find module」），21 条用例没有一条在实现前因正确原因红过；最终代码上的 28 个变异补上了这一环。
+- deferred：ppt-master 用例真建 12,799 个文件，单条 1.58 秒（Windows CI 上可能数秒）；「只扫一遍」那把锁可以拆到小得多的树上。
+- deferred：三处注释过期或说反——`bundled-files.test.ts:383`、`:644` 的「按码点序 U+10000 在 U+E000 之前」说反了；`bundled-files.ts:17` 仍写「N 是没有列出的一层条目数」；`:38`「最坏情况几十毫秒」只对条目数这一维成立。
+- deferred（修复前就有、读码推断未实测）：`scanDir` 递归深度无上限，`RangeError`（栈溢出）不在两处 try/catch 范围内——可达性受路径长度限制，只有 Windows 长路径下才可能碰到。
+- note（设计内残留）：预算管不到 `readdirSync` 单次调用的成本——50 万个名字约 325ms + 可能的一次排序 5–212ms；超出 R28 / R31 的裁定范围。
+
+**Task 6**
+
+- deferred：祖先目录不可检索（EACCES）时被报成「文件不存在」——`loader.ts` 的内层 catch 吞掉父目录 `realpath` 的一切错误而不只 ENOENT（吞错结构是既有的，本任务把文案换成了肯定的「不存在」）；修法：`code` 不是 ENOENT / ENOTDIR 就原样重抛。
+- deferred：「（另有 N 项）」在预算截断本层时可能多算（未处理条目里的符号链接也计入；只在单层 ≥ 20,000 条目时可达）。
+- deferred：`readResourceFile` 对 3 字节文件或二进制文件也照样分配并读满 256KB + 1（嗅探在读之后）。
+- deferred（既有同类杂音）：`registry.test.ts` 新增两条与 `file-tools.test.ts` 新增一条各多打一行真实 logger 的 `Skill 已注册`。
+- deferred：「（空目录）」用全角括号，仓库里 `list_files` 对空目录返回半角 `(空目录)`——两个工具两种写法。
+- deferred（Windows 未验）：`wantsDir` 只认 `/`；`statSync(..., { throwIfNoEntry: false })` 在 Node 24 / macOS 上把 ENOTDIR 也映射成 `undefined`，Windows 上未知。
+- note：`electron/tests/agent/tools/file-tools.test.ts` 加了一条工具说明的逐字锁（不在任务书文件清单里，有益无害）。
+
+**Task 7**
+
+- deferred（→ Task 9 文档，已记进设计稿附录 C 的 C12）：「不落库」这条约束表述与事实不符——带 `respond` / `receipt` 的 steer 事件把整个 `payload.context` 落 `message_events`，本分支之后里面多一个含系统用户名的绝对路径；`runtime-config.ts:351` 的注释「（不落库、不回 renderer）」对 `context` 本来就只对了一半。**注释本身没有改**（Task 9 只改文档）——订正注释是一处代码改动，留给整分支评审定。
+- deferred（既有覆盖缺口）：marketplace 来源的 `dir` 没有用例覆盖（测试经 `skillRoots` 注入后完全跳过 `cache_path` 分支；读码是对的）。
+- deferred：E1 没有断言 warn 的总次数（成功展开路径将来若多出一条 warn 不会被发现）。
+- deferred：E3 在「非 Windows、非 root 但权限位不生效」的环境会硬红而不是跳过（守卫只认 `win32` 与 `getuid()===0`，`chmod 000` 之后没有再探一次）。
+- deferred（既有杂音）：每次运行都有的 Vite CJS 横幅、`context-expander.test.ts` 既有用例的 24 个 stderr 块。
+- deferred：`turn-context.ts:95-96` 的注释「四行——目录行 + 两行指引」漏了中间那行。
+- note：`dir` 会随 steer 事件的 `payload.context` 落进本地库（既有行为，回 renderer 前被剥离）；实现者补了 2 个变异——原先「无 dir 的技能项逐字不变」这条对照用例没被任何变异证明过有牙。
+
+**Task 8**
+
+- deferred（→ 验收截图时看一眼，跟进补 `break-all`）：确认卡来源行没有 `break-all`、父容器是 flex 且没有 `min-w-0`——Windows 的反斜杠路径没有断行机会，zipPath 场景在 440px 卡上可能横向溢出（URL 有 `/` 可断，风险小）。
+- deferred：锚定不彻底——`git-import.test.ts:744`「响应体累计超过 100MB」仍是子串断言；「响应已到手就不读的退出」一组的四处期望同理。
+- deferred（既有）：`builtin-resource-skills.test.ts:106-112`「全部工具名引用都在八工具集内」只断言「至少提到一个真实工具名」，查不出拼错；`UploadSkillDialog.test.tsx:177` 既有用例「失败（zip 缺 SKILL.md）」的桩仍是旧文案。建议另立小项。
+- deferred：告警只带 host，主进程日志单看认不出是哪个仓库（`installer.ts` 用 slug）；`host` 加 pathname（不含查询串与 hash）同样满足裁定，由整分支评审定。
+- deferred（既有同源盲区）：`marketplace/installer.ts:404` 把原始 Error 对象交给 electron-log、落盘不带 cause。
+- deferred：`util/network-error.ts` 的映射表不认 `UND_ERR_SOCKET` / `UND_ERR_*`——真实最常见的「传到一半断开」拿到的是兜底「网络请求失败」；要扩展应在单点做。
+- deferred：用户可见前缀「下载失败：」（全角）不在 `electron/src/main/util/error-prefix.ts` 的 `ELECTRON_ERROR_PREFIXES` 里，而 `renderer/src/lib/error-prefix.ts` 的注释写明这一形态「零生产者、已退役」——今天没有叠前缀的实际后果，但两处注释自此不准。
+- note（已记进设计稿附录 C）：扫描文案与设计 §6.3 不同（C19）；`fieldChanges` 不再列 `source`、标题不带主语（C17）；create-skill 的分流句只在正文（C20）。
+- note（给整分支评审）：`ENOTFOUND` / `ECONNREFUSED` 的真实 cause 形状本机没能复现，用例里的形状是照 `network-error.ts` 文件头注释手写的（本机核实到的是 `ECONNRESET` 与 `bad port` 两种）。
+
+### 已知的环境事件
+
+- Task 2：首次派发的实现者被 5 小时用量上限中断——零进展（工作区干净、无提交、无报告），上限重置后原样重派；重派的实现者又被网络故障（连不上模型服务）中断一次——这次留下未提交的六个文件改动与两份全绿日志（4 个文件 187 条、24 个相关文件 500 条），变异自证 / eslint / tsc / 提交 / 报告未做；续接同一会话收尾（顺带补上中断前漏掉的两个定时器 `unref()`）。
+- Task 7：实现者被 5 小时用量上限中断一次——代码已提交 `f7df4ea2`（工作区干净），报告与证据未写；续接同一会话补报告与证据（覆盖测试与变异自证重跑留日志）。
+- Task 8：修复轮（R37）的实现者被网络故障（ECONNRESET）中断一次——修复已提交 `8137c6f2`（工作区干净），修复报告与证据未写；续接同一会话补齐（含更正后的 R37）。
+- 三处都是续接或重派后完成，无遗留。相关测试里出现过的计时偶红（`runtime-loop-guard-bg-read › 带等待的读取连续 4 次不触发循环检测`，Task 5 / Task 6 的相关套件各 1 次）单跑 3 次全过、涉事文件零改动，按 AGENTS.md 的判别未改。
