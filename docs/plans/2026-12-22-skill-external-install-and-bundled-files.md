@@ -742,6 +742,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 | 6 `readResource` | `560e5723..89f7368e` | `d6049a3f`（feat）、`89f7368e`（评审前补修 R32 与读不了的目录） | 1 轮 | 0 |
 | 7 `@技能` 带目录 | `89f7368e..f7df4ea2` | `f7df4ea2`（feat） | 0 | 0 |
 | 8 分流指南与文案 | `f7df4ea2..8137c6f2` | `a9ea4210`（feat：指南与文案 + 网络错误人话）、`c61fc155`（确认卡标题与字段区，R35 / R36）、`8137c6f2`（对齐 `describeNetworkError` 单点，R37） | 1 轮 | 1 轮 |
+| 9 文档与矩阵回填 | `8137c6f2..a45dae28` | `1343b826`（AGENTS 三个条目、设计稿状态行与附录 C、执行期核对）、`2f89f247`（评审前修订：设计稿正文 11 处就地加括注指向附录 C）、`4f2802ba`（评审前第二轮：§6.7 / §6.4 两处括注）、`463ea9ed`（评审前第三轮：§6.4 暂存清扫补半句）、`a45dae28`（评审后的 Minor 清理 ①–⑦） | 3 轮 | 1 轮（Minor ①–⑦，控制者自核） |
 
 ### 与计划的出入
 
@@ -814,7 +815,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - deferred：`'no-child-key'` 字面量三处、`ctx?.childKey ?? 'no-child-key'` 在包装层与 `dispatchResourceOp` 各算一次；`assignmentId` 含冒号时键理论上可撞（后果仅是别人的暂存被提前删）。
 - deferred：`resource-ops.ts` +405 行（installSkill 一节约 340 行自成一节）、`resource-ops.test.ts` +633 行；后续若再长，三阶段适合搬成独立模块。
 - deferred（既有未动）：界面 Git 导入的暂存仍是同步写 / 同步读（`skill/git-import.ts` 的 `fs.writeFileSync(tmpPath, buffer)` / `fs.readFileSync(tmpPath)`）——与 R27② 同理。
-- note：导入环两种口径（AGENTS.md 记的 61 / 62 与实现者的 39）下本任务前后都是零变化。
+- note：导入环两种口径（AGENTS.md 记的 61 / 62 与实现者的 39）下本任务前后都是零变化。**Task 10 实测订正**：只在真静态口径下成立——实现者的工具只数静态边；编译产物口径下本任务不是零变化：`d7767c61` 的 `agent/resource-ops.ts → ../skill/git-import` 这条静态边让 `skill/git-import.js` 进了大环（62 → 63），见下文「全量门禁取数」。
 
 **Task 5**
 
@@ -867,3 +868,28 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - Task 7：实现者被 5 小时用量上限中断一次——代码已提交 `f7df4ea2`（工作区干净），报告与证据未写；续接同一会话补报告与证据（覆盖测试与变异自证重跑留日志）。
 - Task 8：修复轮（R37）的实现者被网络故障（ECONNRESET）中断一次——修复已提交 `8137c6f2`（工作区干净），修复报告与证据未写；续接同一会话补齐（含更正后的 R37）。
 - 三处都是续接或重派后完成，无遗留。相关测试里出现过的计时偶红（`runtime-loop-guard-bg-read › 带等待的读取连续 4 次不触发循环检测`，Task 5 / Task 6 的相关套件各 1 次）单跑 3 次全过、涉事文件零改动，按 AGENTS.md 的判别未改。
+
+### 全量门禁取数（2026-12-23，`a45dae28`）
+
+取数在 `a45dae28` 上——最终产品代码 `8137c6f2`，其后只有文档提交。只跑、量、记，没有改产品代码与测试。日志与逐步证据在 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/`（`gate-electron.log` / `gate-renderer.log` / `task-10-evidence/`；gitignored）。
+
+- **构建与静态检查**：`npx pnpm@9.0.0 build && npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`，三者退 0（12:15:31–12:16:37）。`electron/dist/main/skill/archive-install.js` 的修改时间 2026-12-23 12:15:41——取数前是 2026-12-22 23:19:44，早于 `8137c6f2`（2026-12-23 09:55 提交），所以 fork 级用例这次读到的是含最终产品代码的产物。
+- **两个 workspace 依次各跑一遍**（全量命令后面什么都不加；跑前确认机器上没有别的 vitest / `test.mjs`，负载均值 2.6 / 8 核）：
+  - electron（`cd electron && node scripts/test.mjs`，12:17:45–12:20:34）：`Test Files  808 passed | 3 skipped (811)`、`Tests  9855 passed | 19 skipped (9874)`，退 0，`Duration  168.08s`。
+  - renderer（`cd renderer && npx pnpm@9.0.0 vitest run`，12:20:34–12:21:31）：`Test Files  316 passed (316)`、`Tests  5294 passed (5294)`，退 0，`Duration  54.74s`。
+- **与基线逐项对比**（`main@757fa79a`，同机同环境：electron 805 文件通过 / 3 文件跳过〔共 808〕、9641 用例通过 / 19 跳过〔共 9660〕；renderer 316 文件 / 5292 用例）：
+
+  | | 基线 `757fa79a` | 本分支 | 净增 |
+  |---|---|---|---|
+  | electron 测试文件 | 808（805 通过 / 3 跳过） | 811（808 通过 / 3 跳过） | +3（全是通过） |
+  | electron 用例 | 9660（9641 通过 / 19 跳过） | 9874（9855 通过 / 19 跳过） | +214（全在通过数上） |
+  | renderer 测试文件 | 316 | 316 | 0 |
+  | renderer 用例 | 5292 | 5294 | +2 |
+
+  electron 多出的 3 个文件都是新增：`tests/skill/archive-install.test.ts`（54 条）、`tests/skill/bundled-files.test.ts`（35 条）、`tests/storage/098-momo-install-skill-tool.test.ts`（6 条）；其余净增的 119 条在 33 个改动的既有文件里。renderer 的 2 条都在 `AgentOpConfirmCard.test.tsx`（18 → 20）。跳过项与基线逐项相同：整文件跳过 3 个（`tests/sandbox/win-process-view.win32.test.ts` 9 条、`tests/sandbox/bwrap-integration.test.ts` 2 条、`tests/hub/peer-e2e-deepseek.test.ts` 1 条），部分跳过 5 个文件 7 条（`process-registry` 1、`runtime-sandbox-probe-wiring` 1、`sandbox/probe` 2、`toolchain-grant` 1、`sandboxed-spawn` 2），都是平台条件跳过。
+- **失败判别**：零失败，没有单跑任何文件。深路径断言 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 这次通过（本检出的 Electron 二进制路径 183 字符，断言落在截断点之前；文件 41 条全过、1152ms）。三条已知的计时偶红这次都没红：`process-registry.test.ts`（20 条，其中 1 条是既有的平台跳过；4950ms）、`shell-background.test.ts`（31 条；58923ms）、`runtime-loop-guard-bg-read.test.ts`（7 条；11354ms），三个文件整体通过。
+- **改动的测试文件手工 eslint**：`git diff --name-only 757fa79a..HEAD -- electron/tests` 的 37 个 `.ts`（33 个改动 + 4 个新增，含夹具 `tests/skill/plugin-skill-fixture.ts`）逐个 `npx eslint --max-warnings 0 <文件>`，0 errors / 0 warnings。
+- **真实库只读核对**：跑前（12:17:34）跑后（12:22:52）都是 5 个工作空间（`momo-studio` / `sculta` / `ws2` / `暗黑破坏神` / `视频生成测试`），没有测试夹具名；`state.db` 与 `state.db-wal` 的修改时间前后都是 2026-12-22 21:24:01。孤儿 worker 0。
+- **导入环**（Task 1 的 `cycles.cjs`，在重建后的 `electron/dist/main` 上数；509 个模块，真静态口径 1871 条相对 require 边、编译产物口径 1885 条）：
+  - 真静态口径（门禁）：4 个环，39 / 8 / 3 / 2，成员与基线 `task-1-evidence/c1-before.txt` 逐字相同（`diff` 无输出）；自检通过（排除的动态导入编译产物 18 条 = 全树 18 处）；被点名的 `skill/` 模块不在任何环里。
+  - 编译产物口径（记录，不是门禁）：4 个环，**63** / 8 / 3 / 2——比 AGENTS.md 此前记录的 61 多**两个**成员，不是派单预期的 62：`skill/archive-install.js`（R9 已裁定）与 **`skill/git-import.js`**。后者钉在 Task 4 的 `d7767c61`：它给 `agent/resource-ops.ts` 加了静态 import `../skill/git-import`（`archiveLabelOf` / `fetchSkillArchive` 等），而 `skill/git-import.ts` 自 Task 1（`66696c33`，R1）起静态依赖 `./archive-install`、安装核对 `agent/runtime-registry` 只有调用期动态 import——`agent/resource-ops.js` → `skill/git-import.js` → `skill/archive-install.js` ⇢ `agent/runtime-registry.js` → … → `agent/resource-ops.js` 只在把 `import()` 编译产物算作边时成环。归因是实测的：按 README 的 `git archive` 原样构建，`d6e4633c`（Task 4 首个提交）是 62、`d7767c61` 是 63，两点的真静态口径都是 39 / 8 / 3 / 2；同一方法在 `a45dae28` 上重现 509 / 1871 / 63，与 worktree 的构建一致。**静态依赖纪律没有破**（`skill/` 下只有安装核对 `agent/runtime-registry` 有一处调用期动态 import、没有任何静态依赖；真静态口径的四个环在基线、Task 1 收尾〔`c1-after.txt`〕、`d6e4633c`、`d7767c61` 与 HEAD 五个点上成员都与基线逐字相同）；编译产物口径下 R9「唯一新成员」与上文 Task 4 的 note 都已不准——R9 写于 Task 1 收尾（当时确是 62），Task 4 的 note 出自实现者只数静态边的工具（已就地加注）。动态导入编译产物 19 → 18：基线里 `git-import.ts` / `zip-uploader.ts` 各一处调用期 `import('../agent/runtime-registry')`，R1 并成 `archive-install.ts` 的一处。设计稿附录 C「约束的度量口径」里「大环 61 → 62，唯一新成员是 `skill/archive-install.js`……实测数字在 Task 10 回填」一句不在本任务的文件清单里、没有改——以本节为准。
