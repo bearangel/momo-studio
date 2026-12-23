@@ -309,9 +309,11 @@ export function registerResourceHandlers(): void {
   // 留空 = 不改动已有分类，非空由 uploadSkillZip 内统一校验。
   // uploadSkillZip 自 2026-12-22 起是异步的（归档安装核分批让出事件循环）——必须 await。
   // 写入阶段部分失败时（技能包安装通道设计 §6.2）：返回形状装不下 failures，uploadSkillZip
-  // 抛的是一条同时列出「已装」与「失败」的错误；已有技能落盘就先广播一次 resource:changed
-  // 让列表把它们刷出来，再把这条消息原样交给人。一个都没装成时盘上什么都没变，不广播；
-  // 正常路径照旧不广播（renderer 拿到返回后经 onSuccess 主动重拉——见文件头「广播口径」）。
+  // 抛的是一条同时列出「已装」与「失败」的错误；真有技能落盘（不是幂等跳过）就先广播一次
+  // resource:changed 让列表把它们刷出来，再把这条消息原样交给人。广播自己抛错（对正在销毁的
+  // 窗口 send）只告警——抛出来的必须是 SkillInstallPartialError，它是用户得知「部分失败」的唯一
+  // 渠道。一个都没落成时盘上什么都没变，不广播；正常路径照旧不广播（renderer 拿到返回后经
+  // onSuccess 主动重拉——见文件头「广播口径」）。
   ipcMain.handle(
     'resource:uploadSkill',
     async (_evt, data: Uint8Array | Buffer, filename: string, category?: string) => {
@@ -319,7 +321,15 @@ export function registerResourceHandlers(): void {
       try {
         return await uploadSkillZip(buffer, filename, category);
       } catch (err) {
-        if (err instanceof SkillInstallPartialError && err.imported.length > 0) broadcastResourceChanged();
+        if (err instanceof SkillInstallPartialError && err.imported.some((s) => s.outcome !== 'skipped')) {
+          try {
+            broadcastResourceChanged();
+          } catch (broadcastErr) {
+            logger.warn('resource:changed 广播失败（技能已落盘，列表可能要手动刷新）', {
+              error: broadcastErr instanceof Error ? broadcastErr.message : String(broadcastErr),
+            });
+          }
+        }
         throw err;
       }
     },

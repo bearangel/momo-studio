@@ -192,7 +192,8 @@ export async function handleResourceOpMessage(
   if (installInFlight.has(childKey)) {
     childSend({
       type: 'resource-op', id: peek.id,
-      error: '已有一个安装请求在等待确认，请等它结束后再试',
+      // 在途的请求可能还在卡前下载 / 扫描（未弹卡），也可能在等确认或在执行——说「在进行」
+      error: '已有一个安装请求在进行，请等它结束后再试',
     });
     return true;
   }

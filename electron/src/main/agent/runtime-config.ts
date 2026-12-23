@@ -348,7 +348,11 @@ export interface ExpandedSessionItem {
   missing: boolean;
 }
 
-/** task-config / steer 线协议的上下文载荷（不落库、不回 renderer） */
+/**
+ * task-config / steer 线协议的上下文载荷（不回 renderer）。落不落库分两路：随 task-config 下发的不落；
+ * 随 steer 事件走的——带 respond 的用户插话与带 receipt 的回执注入——会把整个 context 落
+ * message_events（stream-relay 的落库闸门），所以这里面的技能正文 / 文件内容 / 技能目录路径是会进库的
+ */
 export interface ExpandedContext {
   skills: ExpandedSkillItem[];
   files: ExpandedFileItem[];

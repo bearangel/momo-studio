@@ -89,7 +89,8 @@ export function renderTurnBody(body: string, context?: ExpandedContext): string 
 
 /**
  * <skill> 标签内的内容（spec 2026-12-22 §6.7）：技能项带技能目录时，正文前拼与 loadSkill
- * 同一个头部（buildSkillHeader，四行——目录行 + 两行指引，不带文件清单）——SKILL.md 里的
+ * 同一个头部（buildSkillHeader，四行——目录行 + 一句「技能自带的文件都在这个目录下」的说明 +
+ * 两行指引，不带文件清单）——SKILL.md 里的
  * 相对路径都相对技能目录，不告诉模型目录在哪它找不到脚本与资源。
  * dir 不在场时逐字不变：旧载荷、不可用占位项（context-expander 不给它 dir）。dir 是线协议
  * 上 context 里的可选字段、消费点不校验元素形状——只有非空字符串才算在场，undefined /

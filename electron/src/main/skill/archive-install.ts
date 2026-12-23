@@ -191,7 +191,7 @@ export function scanSkillArchive(buffer: Buffer, label: string, origin: ArchiveO
 function scanArchive(buffer: Buffer, label: string, origin: ArchiveOrigin): ScannedSkill[] {
   // 归档体积上限：先于解析——超限的字节连看都不看。三个入口不必各自再判一遍（下载侧的流式上限照旧保留）
   if (buffer.byteLength > MAX_SKILL_ARCHIVE_BYTES) {
-    throw new Error('压缩包超过大小上限（100MB）');
+    throw new Error(`压缩包超过大小上限（${formatLimit(MAX_SKILL_ARCHIVE_BYTES)}）`);
   }
   // 解析前的上界：只读中央目录数条目数与 adm-zip 将补建的缺失祖先目录数——adm-zip 解析的代价只看这两个数
   // （每个约 9KB 的对象），与归档体积无关，三道解压闸管不到；放在 scanArchive 这一处盖住三个入口与两次扫描

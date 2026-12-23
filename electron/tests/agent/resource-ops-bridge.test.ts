@@ -650,7 +650,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(installPrepCountForTest()).toBe(stashBase);
   });
 
-  it('同一子进程已有在途请求 → 第二个直接回错「已有一个安装请求在等待确认」；别的子进程不受影响；落定后解除', async () => {
+  it('同一子进程已有在途请求 → 第二个直接回错「已有一个安装请求在进行」；别的子进程不受影响；落定后解除', async () => {
     const first = makePrep();
     let release!: (prep: InstallPrep) => void;
     let markStarted!: () => void;
@@ -664,7 +664,7 @@ describe('installSkill 的卡前阶段', () => {
     await started; // 第一个请求的卡前阶段挂起中（下载 / 扫描还没完）
 
     await request('r-2', preConfirm);
-    expect(sentFor('r-2')['error']).toContain('已有一个安装请求在等待确认');
+    expect(sentFor('r-2')['error']).toContain('已有一个安装请求在进行');
     expect(preConfirm).toHaveBeenCalledTimes(1);
     expect(executor).not.toHaveBeenCalled();
 
@@ -673,7 +673,7 @@ describe('installSkill 的卡前阶段', () => {
     expect(installPrepCountForTest()).toBe(stashBase + 1);
     // 等裁决期间也算在途（同一子进程串行，设计 §8）：再来一个照旧回错
     await request('r-2b', preConfirm);
-    expect(sentFor('r-2b')['error']).toContain('已有一个安装请求在等待确认');
+    expect(sentFor('r-2b')['error']).toContain('已有一个安装请求在进行');
     expect(confirmMock.requestAgentOpConfirm).toHaveBeenCalledTimes(1);
     // 别的子进程各算各的：它的卡照常弹
     const other = makePrep();

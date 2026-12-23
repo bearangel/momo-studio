@@ -2039,6 +2039,33 @@ describe('installSkill', () => {
       if (!redirected) ctx.skip();
       await expect(prepareInstallSkill({ zipPath: '~nobody/x.zip' }, wsId, { tmpDir })).rejects.toThrow('zip 文件不存在');
     });
+
+    // 终审修复波 E1（台账 L159 / M1）：判「给了」用 trim、交出去的却是原文——模型给的参数带首尾空白是常态，
+    // ' ~/Downloads/x.zip ' 此前报「zip 文件不存在」
+    it('首尾空白不参与：zipPath 按 trim 后的串解析（绝对路径与 ~ 写法），卡上的来源行也是 trim 后的', async (ctx) => {
+      if (!redirected) ctx.skip();
+      const zipFile = writeZipFile(path.join(fakeHome, 'downloads', 'padded-skill.zip'), 'padded-skill');
+      const home = await prepareInstallSkill({ zipPath: '  ~/downloads/padded-skill.zip \t' }, wsId, { tmpDir });
+      expect(home.source).toBe(zipFile);
+      expect(home.plans.map((p) => p.slug)).toEqual(['padded-skill']);
+      fs.rmSync(home.archivePath, { force: true });
+      // 纯空白仍视同没给（与 undefined / null 同义），不当成路径
+      await expect(prepareInstallSkill({ zipPath: '   ' }, wsId, { tmpDir })).rejects.toThrow(/须提供其中一个/);
+    });
+  });
+
+  it('首尾空白不参与：绝对路径与 url 都按 trim 后的串解析；url 的来源行是 trim 后的地址', async () => {
+    const file = writeZipFile(path.join(tmpRoot, 'padded.zip'), 'padded-skill');
+    const { fetchZip, received } = fetchReturning(repoArchive('padded-skill'));
+    const zip = await prepareInstallSkill({ zipPath: `  ${file}  ` }, wsId, { tmpDir });
+    expect(zip.source).toBe(file);
+    expect(zip.plans.map((p) => p.slug)).toEqual(['padded-skill']);
+    fs.rmSync(zip.archivePath, { force: true });
+    // url 此前靠 new URL 的解析器兜着（WHATWG 剥首尾空白）；现在显式 trim，下载地址与来源行都不带空白
+    const url = await prepareInstallSkill({ url: '  https://github.com/obra/skills \n' }, wsId, { fetchZip, tmpDir });
+    expect(received).toEqual(['https://codeload.github.com/obra/skills/zip/HEAD']);
+    expect(url.source).toBe('https://github.com/obra/skills');
+    fs.rmSync(url.archivePath, { force: true });
   });
 
   it('prepare：下载 → 扫描 → 校验 → 归档落 tmp；返回 plans / overwrite / unchanged', async () => {

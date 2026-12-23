@@ -181,6 +181,7 @@ import { deleteRegistered, registerMcpDefinition } from '../../src/main/mcp/host
 import { deleteCustomSkill, uploadSkillZip } from '../../src/main/skill/zip-uploader';
 // SkillInstallPartialError 用真实类：handler 以 instanceof 认它，替身拒绝时必须是同一个类
 import { SkillInstallPartialError } from '../../src/main/skill/archive-install';
+import { logger } from '../../src/main/logger';
 import { setSkillCategory } from '../../src/main/skill/category';
 import { locateSkillDir, resolveSkillDirCandidate } from '../../src/main/skill/locate';
 import { importGitRepoSkills } from '../../src/main/skill/git-import';
@@ -1277,6 +1278,48 @@ describe('registerResourceHandlers', () => {
       // 「同一 message」要按对象断言：rejects.toThrow(字符串) 是子串匹配，handler 把消息改写成
       // 「上传失败：<原消息>」也照样过
       const caught = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'lone.zip').then(
+        () => null,
+        (err: Error) => err,
+      );
+      expect(caught).toBe(partial);
+      expect(broadcastResourceChangedMock).not.toHaveBeenCalled();
+    });
+
+    // 终审修复波 E2（台账 L128 / M6）：广播没有兜底——broadcastResourceChanged 对正在销毁的窗口 send 会抛，
+    // 抛出的会是它而不是 SkillInstallPartialError，而这条消息是用户得知「部分失败」的唯一渠道
+    it('广播自己抛错（窗口正在销毁）→ 仍以同一个错误对象拒绝；广播的异常只留一条告警', async () => {
+      const partial = new SkillInstallPartialError({
+        imported: [installed('a-ok')],
+        failures: [{ slug: 'c-bad', reason: '磁盘满' }],
+      });
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockRejectedValueOnce(partial);
+      broadcastResourceChangedMock.mockImplementationOnce(() => {
+        throw new Error('Object has been destroyed');
+      });
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      try {
+        const caught = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'batch.zip').then(
+          () => null,
+          (err: Error) => err,
+        );
+        expect(caught).toBe(partial);
+        // 断言要在还原之前做：mockRestore 会清空 mock.calls
+        const broadcastWarns = warn.mock.calls.filter((c) => String(c[0]).includes('resource:changed'));
+        expect(broadcastWarns).toHaveLength(1);
+        expect(JSON.stringify(broadcastWarns[0])).toContain('Object has been destroyed');
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    // 同处条件偏宽（L129）：imported 含幂等跳过项——全是跳过 + 一条写失败时盘上什么都没变，不广播
+    it('全是幂等跳过 + 一条写失败 → imported 非空但没有技能落盘：不广播，仍以同一 message 拒绝', async () => {
+      const partial = new SkillInstallPartialError({
+        imported: [{ ...installed('same'), outcome: 'skipped' }],
+        failures: [{ slug: 'w-bad', reason: 'EACCES: permission denied' }],
+      });
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockRejectedValueOnce(partial);
+      const caught = await getHandler('resource:uploadSkill')({}, ZIP_BYTES, 'batch.zip').then(
         () => null,
         (err: Error) => err,
       );

@@ -882,6 +882,17 @@ describe('归档预检：解析之前的条目与目录上界（终审 I1，R41�
     expect(countArchiveEntries(buf, 100)).toEqual({ entries: 1, missingDirs: 101 });
   });
 
+  // 终审修复波 E4（台账 L105 / M8）：归档体积上限的文案此前硬编码「100MB」，没走同文件已有的
+  // formatLimit——常量一改文案就过期。输出逐字不变（既有字面断言照旧），锁的是「走常量」这件事
+  it('归档体积上限的文案走 formatLimit(MAX_SKILL_ARCHIVE_BYTES)，不硬编码「100MB」', () => {
+    const expected = `压缩包超过大小上限（${MAX_SKILL_ARCHIVE_BYTES / 1024 / 1024}MB）`;
+    expect(expected).toBe('压缩包超过大小上限（100MB）'); // 解析自检：今天算出来就是这句
+    expect(() => scanSkillArchive(Buffer.alloc(MAX_SKILL_ARCHIVE_BYTES + 1), 'x.zip', 'zip')).toThrow(expected);
+    const source = fs.readFileSync(path.join(SKILL_SRC_DIR, 'archive-install.ts'), 'utf8');
+    expect(source).not.toContain('压缩包超过大小上限（100MB）');
+    expect(source).toContain('压缩包超过大小上限（${formatLimit(MAX_SKILL_ARCHIVE_BYTES)}）');
+  });
+
   it('预检排在归档体积检查之后、解析之前（scanArchive 内的次序；解析只有一处调用，盖住三个入口与两次扫描）', () => {
     const source = fs.readFileSync(path.join(SKILL_SRC_DIR, 'archive-install.ts'), 'utf8');
     const start = source.indexOf('function scanArchive(');

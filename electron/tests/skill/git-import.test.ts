@@ -816,11 +816,11 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
   /** 带查询串的地址：核对「URL 全文不进日志」——token 只可能随完整地址泄漏 */
   const TOKEN_URL = `${ARCHIVE_URL}?token=SECRET-TOKEN-XYZ`;
 
-  /** 「仓库压缩包下载失败」告警：条数 + 交给 electron-log 的 meta（host 与 error 两个字段） */
-  const downloadWarns = (calls: unknown[][]): Array<{ host: string; error: string }> =>
+  /** 「仓库压缩包下载失败」告警：条数 + 交给 electron-log 的 meta（host / pathname / error 三个字段） */
+  const downloadWarns = (calls: unknown[][]): Array<{ host: string; pathname?: string; error: string }> =>
     calls
       .filter((call) => call[0] === DOWNLOAD_FAILED_LOG)
-      .map((call) => call[1] as { host: string; error: string });
+      .map((call) => call[1] as { host: string; pathname?: string; error: string });
 
   it('fetch 以 TypeError: fetch failed（cause: ENOTFOUND）拒绝 → 中段是人话「无法解析域名」；cause 保留；原文进告警日志（带 host，不带 URL 全文）', async () => {
     const original = new TypeError('fetch failed', {
@@ -843,6 +843,9 @@ describe('fetchSkillArchive — 停滞判定 / 总时长 / 大小上限（真实
       // 红在这一条上）
       expect(JSON.stringify(warns[0])).not.toContain('SECRET-TOKEN-XYZ');
       expect(warns[0]!.host).toBe('codeload.github.com');
+      // 终审修复波 E5（台账 L246 / M9）：告警只带 host 认不出是哪个仓库——另带 pathname（与 host 同处现算，
+      // 不含查询串与 hash）
+      expect(warns[0]!.pathname).toBe(new URL(ARCHIVE_URL).pathname);
       expect(typeof warns[0]!.error).toBe('string');
       expect(warns[0]!.error).toContain('TypeError: fetch failed');
       expect(warns[0]!.error).toContain('[cause]: Error: getaddrinfo ENOTFOUND codeload.github.com');

@@ -11,6 +11,7 @@ import {
   ELECTRON_ERROR_PREFIXES,
   DOWNLOAD_RESOURCE_FAILURE_PREFIX,
   DOWNLOAD_HTTP_FALLBACK_PREFIX,
+  SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX,
 } from '../../src/main/util/error-prefix';
 import { KNOWN_ERROR_PREFIXES } from '../../../renderer/src/lib/error-prefix';
 
@@ -37,8 +38,20 @@ describe('错误文案前缀双侧契约（electron ⊆ renderer）', () => {
   it('非 2xx 下载兜底前缀两侧字面量一致（M3.0 T2：旧「下载失败:」直出形态退役）', () => {
     expect(DOWNLOAD_HTTP_FALLBACK_PREFIX).toBe('下载失败，');
     expect(KNOWN_ERROR_PREFIXES as readonly string[]).toContain(DOWNLOAD_HTTP_FALLBACK_PREFIX);
-    // 旧冒号形态零生产者，两侧集合不得残留（防同文案两种标点双前缀复发）
+    // 半角冒号的旧形态零生产者，两侧集合不得残留（防同文案两种标点双前缀复发）
     expect(KNOWN_ERROR_PREFIXES as readonly string[]).not.toContain('下载失败:');
-    expect(KNOWN_ERROR_PREFIXES as readonly string[]).not.toContain('下载失败：');
+    expect(ELECTRON_ERROR_PREFIXES as readonly string[]).not.toContain('下载失败:');
+  });
+
+  // 终审修复波 E6（台账 L249 / M8）：全角冒号的「下载失败：」自 2026-12-22 起有生产者——技能归档下载的
+  // 网络层失败（git-import 的 rethrowAsNetworkFailure：`下载失败：<人话>——请检查网络或代理后重试`）。
+  // 此前两侧注释写它「零生产者、已退役」，与事实不符；登记之后契约的包含关系才成立
+  it('技能归档下载的网络层失败前缀两侧字面量一致（全角冒号，有生产者）', () => {
+    expect(SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX).toBe('下载失败：');
+    expect(ELECTRON_ERROR_PREFIXES as readonly string[]).toContain(SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX);
+    expect(KNOWN_ERROR_PREFIXES as readonly string[]).toContain(SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX);
+    // 两个「下载失败」前缀标点不同、互不为前缀：兜底的「下载失败，」不会被网络层失败那条误命中，反之亦然
+    expect(SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX.startsWith(DOWNLOAD_HTTP_FALLBACK_PREFIX)).toBe(false);
+    expect(DOWNLOAD_HTTP_FALLBACK_PREFIX.startsWith(SKILL_ARCHIVE_DOWNLOAD_FAILURE_PREFIX)).toBe(false);
   });
 });

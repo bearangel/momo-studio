@@ -380,7 +380,8 @@ describe('skill/bundled-files listBundledFiles（清单）', () => {
 
   it('遍历按清单顺序：排好（目录在前、名字升序）再逐个往下降——预算在哪个目录上用完才是可预期的', () => {
     // 两个名字让「系统给的目录顺序」与清单顺序必然不同：增补平面的 U+10000 与 U+E000——
-    // 按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）U+E000 在前，按码点序 U+10000 在前
+    // 按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）U+E000 在前（EE < F0）；按清单的 UTF-16 码元序
+    //（compareEntries 用 `<` / `>`）U+10000 在前（首码元 0xD800 < 0xE000）——这与码点序（U+E000 < U+10000）相反
     write('\u{10000}/a.txt', 'x');
     write('\uE000/b.txt', 'x');
     write('zzz/c.txt', 'x');
@@ -641,7 +642,8 @@ describe('skill/bundled-files 访问条目预算：目录里逐个条目地用',
   it('目录里按名字升序处理：预算用完时留下的是名字靠前的条目（不取决于系统给的目录顺序）', () => {
     __setSkillFileScanBudgetForTest(14);
     // 15 个条目（> 12）：10 个点开头的排最前、各计一次访问；其后 a、b、c 与两个特殊名字——
-    // 按码点序 U+10000 在 U+E000 之前，按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）反之
+    // 按清单的 UTF-16 码元序（compareEntries 用 `<` / `>`）U+10000 在 U+E000 之前（首码元 0xD800 <
+    // 0xE000；与码点序相反），按 UTF-8 字节序（POSIX 上 readdirSync 的返回顺序）反之
     for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(root, `.h${i}`), 'x');
     for (const name of ['a.txt', 'b.txt', 'c.txt', '\u{10000}.txt', '\uE000.txt']) {
       fs.writeFileSync(path.join(root, name), 'x');

@@ -1520,7 +1520,9 @@ function parseInstallSource(a: Record<string, unknown>): InstallSource {
     );
   }
   const key = isGiven.url ? 'url' : 'zipPath';
-  return { kind: key, value: a[key] as string };
+  // 判「给了」用的是 trim 后的串，交出去的也必须是它——模型给的参数带首尾空白是常态，
+  // ' ~/Downloads/x.zip ' 此前被当成相对路径（不以 ~ 开头）去工作空间目录下找、报「zip 文件不存在」
+  return { kind: key, value: (a[key] as string).trim() };
 }
 
 /**

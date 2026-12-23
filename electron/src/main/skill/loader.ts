@@ -89,6 +89,12 @@ export const SKILL_DIR_LIST_MAX = 200;
 /** 二进制嗅探窗口（字节）：文件开头这么多字节里出现 NUL 字节即按二进制处理 */
 const SKILL_BINARY_SNIFF_BYTES = 8 * 1024;
 
+/** fs 的「不存在」类错误：ENOENT（路径不存在）与 ENOTDIR（路径中的一段是文件）——只有它们才报成「不存在」 */
+function isNotExistError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 /**
  * 读取 skill 目录下的附加资源文件（相对于 skill cachePath）——readResource 的 Layer 3
  * （设计 2026-12-22 §6.6）。三种返回形态：
@@ -119,8 +125,10 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
   } catch {
     try {
       realAnchor = realpathSync(path.dirname(fullPath));
-    } catch {
-      // 目标与它的父目录都解析不出：按路径形态报「不存在」
+    } catch (err) {
+      // 父目录也解析不出：只有「不存在」才按路径形态报「不存在」——权限等其它 I/O 错误（祖先目录
+      // 不可检索的 EACCES 等）原样重抛，不能被报成「文件不存在」
+      if (!isNotExistError(err)) throw err;
       throw new Error(wantsDir ? `目录不存在：${resourcePath}` : `文件不存在：${resourcePath}`);
     }
   }

@@ -387,6 +387,40 @@ describe('skill/loader readSkillResource（readResource 的 Layer 3）', () => {
     },
   );
 
+  // 终审修复波 E3（台账 L202 / M7）：回退到父目录那一步的 catch 此前吞掉一切错误——祖先目录不可检索
+  // （EACCES）也被报成「文件不存在」。只有 ENOENT / ENOTDIR 才是「不存在」，其余原样重抛
+  it.skipIf(process.platform === 'win32' || isRoot)(
+    '祖先目录不可检索（chmod 000）→ 原样抛 fs 的 EACCES，不报「文件不存在」',
+    (ctx) => {
+      const dir = path.join(skillDir, 'locked-dir');
+      write('locked-dir/sub/f.md', 'secret');
+      fs.chmodSync(dir, 0o000);
+      try {
+        // 守卫：非 Windows、非 root 但权限位不生效的环境（个别 CI 文件系统 / 安全软件）——chmod 之后
+        // 再探一次可检索性，还能穿过去就 skip，不硬红
+        let traversable = true;
+        try {
+          fs.statSync(path.join(dir, 'sub', 'f.md'));
+        } catch {
+          traversable = false;
+        }
+        if (traversable) {
+          ctx.skip();
+          return;
+        }
+        // 目录形态与文件形态都一样：回退到父目录（realpath）拿 EACCES → 原样重抛
+        for (const rel of ['locked-dir/sub/f.md', 'locked-dir/sub/']) {
+          const message = thrownMessage(() => read(rel));
+          expect(message, rel).toMatch(/^EACCES/);
+          expect(message, rel).not.toContain('不存在');
+          expect(message, rel).not.toContain('secret');
+        }
+      } finally {
+        fs.chmodSync(dir, 0o700);
+      }
+    },
+  );
+
   it('二进制（前 8KB 含 NUL）→ 返回大小与绝对路径，不含文件内容', () => {
     // PNG 签名 + IHDR 块头（长度字段里就有 NUL）
     const png = Buffer.concat([

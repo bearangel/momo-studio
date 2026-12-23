@@ -132,15 +132,17 @@ const DOWNLOAD_FAILED_LOG = '仓库压缩包下载失败';
  *     （无法解析域名 / 连接被拒绝 / 证书校验失败…），认不出是它的回落「网络请求失败」。Node 的 fetch
  *     对域名解析不了 / 连接被拒 / TLS 失败 / 代理不可达一律同一句 TypeError: fetch failed，区分原因的
  *     信息全在 cause 链上——原始 message 既不对用户透出，单看也没有诊断价值；
- *   - 原文进日志：带 host，不打 URL 全文（可能带 token 形态的查询串——同 scanGitRepoSkills 的做法）。
- *     meta 里不放原始 Error 对象：electron-log 渲染它只打 name / message / stack，不带 cause——底层
- *     原因恰恰在 cause 链上，所以先展开（inspect）再记，并经 redactSecrets 脱敏；
+ *   - 原文进日志：带 host 与 pathname（不含查询串与 hash——可能带 token 形态的查询串，同 scanGitRepoSkills
+ *     的做法）。只带 host 单看日志认不出是哪个仓库。meta 里不放原始 Error 对象：electron-log 渲染它
+ *     只打 name / message / stack，不带 cause——底层原因恰恰在 cause 链上，所以先展开（inspect）再记，
+ *     并经 redactSecrets 脱敏；
  *   - 诊断链保留：新错误挂 { cause: err }，调用方仍拿得到原始错误。
  * 超时（经 timedOut 落定）与「响应到手就不读」的退出不经过这里——文案与次序不变。
  */
-function rethrowAsNetworkFailure(err: unknown, host: string): never {
+function rethrowAsNetworkFailure(err: unknown, host: string, pathname: string): never {
   logger.warn(DOWNLOAD_FAILED_LOG, {
     host,
+    pathname,
     error: redactSecrets(inspect(err, { depth: 4 }), { includeQueryToken: true }),
   });
   throw new Error(`下载失败：${describeNetworkError(err)}——请检查网络或代理后重试`, { cause: err });
@@ -192,10 +194,14 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
     );
     stallTimer.unref();
   };
-  // 日志只记 host：地址本身不合法时留空（它只进日志，不该在报错路径上再抛一个错）
+  // 日志记 host 与 pathname（不含查询串与 hash——同 scanGitRepoSkills 不打 URL 全文的做法）：
+  // 地址本身不合法时都留空（它们只进日志，不该在报错路径上再抛一个错）
   let host = '';
+  let pathname = '';
   try {
-    host = new URL(url).host;
+    const parsed = new URL(url);
+    host = parsed.host;
+    pathname = parsed.pathname;
   } catch {
     // 取不到就留空——原始错误仍进日志
   }
@@ -203,7 +209,7 @@ export async function fetchSkillArchive(url: string): Promise<Buffer> {
   // 那一份是竞速里的输家（人话已经先落定）：原样抛回，不包装、不记告警——这层只管真正的网络层失败
   const onNetworkFailure = (err: unknown): never => {
     if (controller.signal.aborted) throw err;
-    return rethrowAsNetworkFailure(err, host);
+    return rethrowAsNetworkFailure(err, host, pathname);
   };
   try {
     armStall();
