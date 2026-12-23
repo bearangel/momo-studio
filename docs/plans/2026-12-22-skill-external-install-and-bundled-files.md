@@ -730,7 +730,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 ### 各任务的提交范围
 
-基线 `main@757fa79a`；首个提交 `6933d05f`（设计稿 + 计划）。Task 9 开始时 HEAD = `8137c6f2`，其上是 21 个代码提交。
+基线 `main@757fa79a`；首个提交 `6933d05f`（设计稿 + 计划）。Task 9 开始时 HEAD = `8137c6f2`，其上是 21 个提交（feat 9 / fix 8 / test 3 / docs 1——`18cd6d09` 只改一行注释）。
 
 | 任务 | 提交范围 | 提交 | 评审前的修复轮 | 评审后的修复环 |
 |---|---|---|---|---|
@@ -758,7 +758,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 **各任务的出入**（裁定编号是台账的编号）
 
-- Task 1：换入次序与残留清扫按 R10 / R12 改（计划写的是 `rmSync(目标)` → `renameSync` 与「见 `.tmp-*` 就删」）；评审修复 R13–R16（解压上限三道闸、归档体积上限在核内强制、点开头的 slug、frontmatter 非对象）；四处超出任务书字面的加固保留（R11）。`tests/skill/archive-install.test.ts` 54 条。
+- Task 1：换入次序与残留清扫按 R10 / R12 改（换入次序——计划写的是 `rmSync(目标)` → `renameSync`；清扫——计划没写落盘残留的清扫，首版实现 `66696c33` 也没有，R12 定为按龄：「见着就删」只是 R12 的对照说法，不是计划的原文）；评审修复 R13–R16（解压上限三道闸、归档体积上限在核内强制、点开头的 slug、frontmatter 非对象）；四处超出任务书字面的加固保留（R11）。`tests/skill/archive-install.test.ts` 54 条。
 - Task 2：「先广播」带 `imported.length > 0` 条件（R17——设计稿 §6.2 为准，派单字面不够准）；`..` 父目录的既有锁改判（R18）；评审前补上 `resource-ops.test.ts` 里漏掉的一个 `await`（`uploadSkillZip` 改异步后靠时序通过）、让提前退出的下载先断开连接再报错（R19）。
 - Task 3：提交里的测试文件 23 个，比计划 Step 5 的 11 个多 16 个（R21——074 / 077 / 078 / 080 / 083 / 085 的「与全集一致」、`builtin-shanhai` 的版本锁、九个文件里的末位哨兵 `toBe(97)`，098 一注册就必然红；每处 1–3 行机械移交，计划与预检漏枚举了这批锁）；清掉 5 个旧测试里的 6 行死导入（R22）；`TOOLS_JSON` 保持模块私有等三处按实现者的处理（R23）；评审前补「2.5.0 存量行经版本再同步拿到 `install_skill`」的锁（R24——存量用户拿到新工具靠的就是这条交付路径，派单只写了改版本锁）。
 - Task 4：在途闸盖住整个请求且排在后台链检查之前、`overwrite` 是裁定的超集（目录在而无 `.sha256` 也算）、桥里加卡前结果的形状闸——三处自主添加，评审判对并保留；「暂存在场但暂存文件不在」首版按计划做了「重新取归档 + 清单闸」，评审后改为 fail-closed（R25）；默认下载分支补用例、暂存改异步写（R27）。
@@ -827,6 +827,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 - deferred：三处注释过期或说反——`bundled-files.test.ts:383`、`:644` 的「按码点序 U+10000 在 U+E000 之前」说反了；`bundled-files.ts:17` 仍写「N 是没有列出的一层条目数」；`:38`「最坏情况几十毫秒」只对条目数这一维成立。
 - deferred（修复前就有、读码推断未实测）：`scanDir` 递归深度无上限，`RangeError`（栈溢出）不在两处 try/catch 范围内——可达性受路径长度限制，只有 Windows 长路径下才可能碰到。
 - note（设计内残留）：预算管不到 `readdirSync` 单次调用的成本——50 万个名字约 325ms + 可能的一次排序 5–212ms；超出 R28 / R31 的裁定范围。
+- note（首版预算轮 `fa1b1074` 时记的，「访问条目」的口径随后被 1b 改掉）：「访问条目」把按名字跳过的点开头条目也计入（它们没有被 `lstat`）——预算含义自洽、注释写清；大树夹具落点恰好等于 20,000，用例 2 断言的是不等式；测试文件 1.8 → 2.5 秒（建树与删除为主，hook 有 30 秒预算），单次扫描 53–91ms。**口径已被 1b（`560e5723`）改成「轮到处理的才算」**——没轮到就遇上预算用完的条目不再计访问（否则平铺大目录读回瞬间预算就用完、计数只能停在 0）；大树夹具的落点与「访问 20,000 个条目」的数字在这一改之后没变。
 
 **Task 6**
 
