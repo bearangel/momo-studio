@@ -155,6 +155,8 @@ export function appendCompactedSkillRefs(summary: string, sessionId: string, cov
 `session_compactions` 只存单行、旧行不删，扫 DB 行即可重建（不依赖旧摘要里是否保留了上一次的清单——prior 合并时 LLM
 把旧清单抄进新摘要无害，本轮再追加一次兜底）。上限避免长会话无限增长（12 条约 300 字）。
 
+**预算规则（终审修复波加注）**：摘要总长仍守 `COMPACTION_SUMMARY_MAX_LEN`（4,000 字符）：追加清单后若超出，截的是 LLM 摘要正文的尾部，清单块整块保留；返回的 `finalSummary` 即 upsert / 回传 / ack 同一份。
+
 ## 6. 不变量与边界
 
 - **不变量 1**：`context_json.skills` 为空 / 缺省 / 解析失败的行，重放后的 user 内容与改前**逐字相同**（无回归面）。
@@ -179,7 +181,7 @@ export function appendCompactedSkillRefs(summary: string, sessionId: string, cov
 - `electron/tests/compaction/service.test.ts`（或新 `skill-refs.test.ts`）：`collectCompactedSkillRefs`（owner 行、
   steer 事件、去重、按最近取 12 且正序输出、覆盖时间边界）；`appendCompactedSkillRefs`（空 → 原样；非空 → 追加文案逐字）；
   `handleCompactionRequestMsg` 与 `session-service` `/compact` 两处接线（fixture 断言 upsert 的 summary 与回传 summary 同文、都含清单）。
-- 复现夹具（gitignored，`repro.cjs`）：对真实库副本重跑 `rebuildSessionContext` → 第 1 条 user 消息含技能正文（改前 0 条）。
+- 复现夹具（gitignored，`repro.cjs`）：对真实库副本重跑 `rebuildSessionContext` → 第 1 条 user 消息含技能正文（改前 0 条）；本次未随修复波产出（由控制者收尾时复跑并回填结果）；行为由上述单测覆盖。
 
 ## 8. 受影响文件与消费面
 
@@ -210,4 +212,4 @@ export function appendCompactedSkillRefs(summary: string, sessionId: string, cov
 - C2 清单是「被摘要覆盖的历史里 @ 过的」累计去重（上限 12 条最近优先），不判断是否仍生效；同一技能只列 slug 不列调用次数。
 - `loadSkill` 工具结果的旧轮 2000 字截断不变（由 A 的 `@` 重放与 C2 的清单部分弥补，改 `TOOL_RESULT_MAX_LEN` 不在本次范围）。
 - 非 owner 行（回执行 / 交接行）与 system 行不走技能重放（它们的 `context_json` 不是 MessageContext）。
-- 中文文案面向模型，与既有摘要头 `[此前对话压缩摘要]` 同风格；不进 UI 聊天文本（只在压缩摘要里）。
+- 中文文案面向模型，与既有摘要头 `[此前对话压缩摘要]` 同风格；不进对话气泡正文（只在压缩摘要里；`/compact` 确认卡的摘要折叠区可展开看到）。

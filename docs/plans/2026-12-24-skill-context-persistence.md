@@ -304,4 +304,13 @@ describe('expandSkillsForHistory（历史重放：按引用重新展开）', () 
 
 ### 提交范围
 
-- `74a2947c..1b2ff232` 为任务 1–5 的产品 / 测试代码提交（5 个 `feat:`）；其后 `test:` / `docs:` 提交为 Task 6 的收尾（测试 mock 清理、文档回填）。
+- `74a2947c^..1b2ff232` 为任务 1–5 的产品 / 测试代码提交（5 个 `feat:`）；其后 `test:` / `docs:` 提交为 Task 6 的收尾（测试 mock 清理、文档回填）。
+
+### 终审修复波（2026-12-24）
+
+- **预算感知截断**（Important 1，真实缺陷）：`appendCompactedSkillRefs(summary, sessionId, coveredUntil)` 先构造清单块；无引用原样返回 summary；有引用按 `baseBudget = Math.max(0, COMPACTION_SUMMARY_MAX_LEN - '\n\n'.length - block.length)` 截 LLM 摘要正文尾部，返回 `${base}\n\n${block}`——结果长度 ≤ 4,000 且清单块整块保留（不再被 `upsertSessionCompaction` 的 `summary.slice(0, COMPACTION_SUMMARY_MAX_LEN)` 截掉或截半，守住「现场摘要与落库摘要同文」）；`upsertSessionCompaction` 的 slice 不动（对 append 产物成为 no-op）。
+- **新增回归锁**（`electron/tests/compaction/skill-refs.test.ts`，文件 8 → 12 条，新增 4 条）：① `4000 字摘要 + 技能引用 → 结果 ≤ 4000、截摘要正文尾部、清单块整块保留`；② `真往返：追加后的 finalSummary 落库后与 getSessionCompaction 逐字相等（含完整块）`（真实 SQLite + `upsertSessionCompaction` / `getSessionCompaction`）；③ `无引用 + 4000 字摘要 → 逐字返回原摘要（不截断）`；④ `limit 非有限值（NaN / Infinity）→ 回落默认 12 条`。
+- **`limit=NaN` 守卫**（顺手）：`collectCompactedSkillRefs` 先过 `Number.isFinite(limit)`，否则回落默认 12（不让 `Math.max(0, Math.floor(NaN))` → `slice(0, NaN)` 静默清空）。
+- **T3 正则收紧**（顺手）：`electron/tests/compaction/prompt.test.ts` 的 `expect(system).toMatch(/<skill name="…">|技能/)` 改为 `expect(system).toContain('<skill name="…">')`（精确断言 C1 规则里的技能块形态，不再被「技能」二字兜底）。
+- **文档订正**（仅措辞）：① 提交范围 `74a2947c..1b2ff232` → `74a2947c^..1b2ff232`（AGENTS.md + 本计划 + 矩阵两处统一）；② 「不进 UI 聊天文本」→「不进对话气泡正文（只在压缩摘要里；`/compact` 确认卡的摘要折叠区可展开看到）」（AGENTS.md 与本设计 §9）；③ 门禁取数措辞「在 `73bc233d` + 文档改动的工作区上取数」→「在 `73bc233d` 上取数（其后只有文档提交）」（AGENTS.md）；④ 矩阵 W4 第 8 项对 builtin 场景的措辞对齐 W5 实际句子「同一路径已验证（单源）；独立 builtin 场景标『待验证（单源读码 + 真机可补）』」；设计 §5.2 加预算规则注、§7 复现夹具加未产出注；矩阵 W5 为本波回归锁补证据行。
+- **本波验证口径**：只跑聚焦测试（`skill-refs.test.ts` / `service.test.ts` / `ipc-bridge.test.ts` / `session-command.test.ts` / `prompt.test.ts`，5 文件 / 67 用例全过）+ `npx pnpm@9.0.0 typecheck` + 改动测试文件 `npx eslint`（0 error / 0 warning）；**未重跑全量门禁**（上述门禁数字仍是 `73bc233d` 的取数；下次全量应见 `skill-refs.test.ts` 由 8 → 12 条、electron 总计 +4 用例）。
