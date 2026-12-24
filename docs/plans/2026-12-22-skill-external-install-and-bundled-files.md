@@ -921,7 +921,7 @@ export function readSkillResource(cachePath: string, resourcePath: string): stri
 
 与计划的出入：终审任务书 A1 的「哨兵驱动 zip64」与「条目数 + 路径分隔符数」都没有采纳（前者会被「EOCD 不写哨兵、记录里写大数」的归档绕过；后者会把官方包拒掉——R41）；对照锁的公式用 `getEntryCount() - getEntries().length`（`getEntries()` 滤掉了补建项）；B 的界面 Git 导入一并修（R42 裁定做）。既有测试随事实改动的地方（每处的理由见修复报告对应阶段）：`resource-ops.test.ts`「op：安装阶段抛错」的触发方式（B——暂存被写坏的那种情形现在先被摘要绑定拦下）；`error-prefix-contract.test.ts` 里「全角『下载失败：』不得残留」的断言（E6——它现在有生产者；半角那条保留）；`resource-ops-bridge.test.ts` 的在途闸文案三处与两处手搓 `InstallPrep` 补字段（E7 / B）；`git-import.test.ts` 五处子串断言改首尾锚定、`builtin-resync.test.ts` 的 2.5.0 夹具改从冻结名单取（E9）；两处测试注释的「码点序」改准（E8）。A 的既有 54 条用例一条未动。
 
-终审修复波之后已重取全量门禁（见下节）；三处真机定点复验（D1：会话内装好并挂载后 `/` 能引用；D2：192 字本地路径的来源行；I3：40 个技能的确认卡按钮可达）：（待回填）。
+终审修复波之后已重取全量门禁（见下节）；三处真机定点复验已于 2026-12-24 做完（`momo-acceptance` 定点复验——隔离实例 + mock 模型 + 构建产物直启，复用首轮隔离 profile 的拷贝；报告 `.omo/qa-reports/2026-12-23-skill-external-install-and-bundled-files-fix-recheck/report.md`〔gitignored〕）：**pass 18 / 总 19（fail 0 · blocked 0 · n-a 1〔F3：隔离 profile 里没有插件，引单测锁〕），缺陷 0**——预检挡敌意归档且不崩（条目数超限 / 嵌套技能根 / 缺失祖先目录数超限三类，主进程 pid 与 renderer 不变、RSS 最高 349MB）、暂存摘要绑定两处（agent 安装与界面 Git 导入，逐字文案 + 零写入 + 一条 warn）、40 技能确认卡可滚且按钮可达、小载荷卡布局盒子与首轮 125 逐像素相同、192 字路径来源行不出卡边、技能菜单打开时重拉（打开 +1、键入 +0、关掉再开 +1），以及回归冒烟（界面上传 1.49 秒、agent 经 Release 直链、官方包四项计数 13,119 / 0 / 1 / 37,388,330 字节）全部成立；细目见 `AGENTS.md` 本分支条目与简报 `.superpowers/sdd/2026-12-22-skill-external-install-and-bundled-files/fix-recheck-report.md`（gitignored）。
 
 ### 终审修复波之后的重取（2026-12-23，`27f360aa`）
 
