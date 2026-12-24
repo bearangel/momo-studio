@@ -13,6 +13,9 @@
 //   3. 别越权、别留后门——自启动位置逐条 (deny file-write*)，两种写域都渲染、没有
 //      授权出口；其后 (deny appleevent-send)，不向沙箱外的应用发 Apple Events。
 //   4. 别伤沙箱外——(deny signal) 之后只放行 self / children / same-sandbox。
+//   5. 别替沙箱外出面启动——系统的应用启动服务默认拒（allowOpenExternal === false 时
+//      OPEN_EXTERNAL_DENY_SERVICES 逐条 (deny mach-lookup (global-name "…"))）；用户同意
+//      （设置开关或申请卡）后放行。这是第一条可由用户同意放开的核心（2026-12-24 设计 §5.2）。
 //
 // 四条顺序约束（Seatbelt 后匹配优先——次序即正确性）：
 //   1. (allow default) 恒居首，之后的规则才压得住它；
@@ -22,12 +25,14 @@
 //      re-allow——早于任何一条 allow 都会被后匹配的 allow 压掉；
 //   4. 网络关时 (deny network*) 追加且恒为最后一条；网络开时不写任何 network 规则
 //      （靠默认放行）。(deny appleevent-send) 固定在信号段之后、network 规则之前。
+//      核心 5 的三条 mach-lookup deny 位置同样固定：在 (deny appleevent-send) 之后、
+//      network 规则之前（mach-lookup 与文件、网络操作正交，次序不影响结果，固定为可读与快照稳定）。
 //（以上四条与 AGENTS.md「架构关键点」② 的四条一一对应，改一处同步另一处。）
 //
 // 已知边界（设计 §12，本轮不收敛）：mach-lookup 全放行——macOS 关键服务（securityd /
 // keychaind 等）经 Mach 端口而非文件系统访问 Keychain，上面的 file-* 规则只管文件系统
 // 路径、挡不住服务侧路径；收敛到服务白名单需逐服务真机验证 deny 影响面，另行立项。
-import { FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_REALLOW } from './policy';
+import { FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_REALLOW, OPEN_EXTERNAL_DENY_SERVICES } from './policy';
 import type { ShellSandboxPolicy } from './types';
 
 /** Seatbelt 字符串字面量转义（反斜杠 + 双引号） */
@@ -81,6 +86,10 @@ export function renderSeatbeltProfile(policy: ShellSandboxPolicy): string {
     '(allow signal (target self) (target children) (target same-sandbox))',
     // 不向沙箱外的应用发 Apple Events（收事件的应用在沙箱外，四条核心会被绕过）
     '(deny appleevent-send)',
+    // 核心 5：别替沙箱外出面启动——未允许时拒掉应用启动相关的系统服务（2026-12-24 设计 §5.2，
+    // 清单见 policy.ts 的 OPEN_EXTERNAL_DENY_SERVICES）。用户同意（设置开关或申请卡）后不渲染。
+    // 位置固定在 Apple Events 拒绝之后、network 规则之前。
+    ...(policy.allowOpenExternal ? [] : OPEN_EXTERNAL_DENY_SERVICES.map((s) => `(deny mach-lookup (global-name ${escapeSeatbeltString(s)}))`)),
   ];
   // 网络开关语义 = 全网络（bind / inbound / outbound 一致）——拆开来只管 outbound 时
   // agent 起不了 dev server（listen EPERM，macOS 主机实测）。网络开时不写规则，靠

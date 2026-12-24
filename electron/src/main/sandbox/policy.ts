@@ -22,6 +22,20 @@ export const FULL_DISK_WRITE_DENY_LINUX = [
 /** 核心目录中的用户工具链例外（Intel homebrew / 手装工具惯常位置）——平台渲染层后置 re-allow */
 export const FULL_DISK_WRITE_REALLOW = '/usr/local';
 
+/**
+ * 打开外部应用拒绝服务清单（2026-12-24 设计 §5.2，Task 1 探针定稿）：数组顺序即 macos.ts 的
+ * 渲染顺序（单测逐条锁）。沙箱内的 `open` 只是请系统在沙箱外启动应用（LaunchServices 代办）——
+ * `allowOpenExternal === false` 时 macos.ts 对每条各渲染一条 `(deny mach-lookup (global-name "…"))`，
+ * 挡住 launchd 拉起沙箱外的应用；用户同意（设置开关或申请卡）后不渲染。探针实测最小充分集是
+ * 前两条（quarantine-resolver + lsd.mapdb），第三条 lsd.modifydb 按「只增不减」保留、三条都渲染。
+ * Linux 的 buildBwrapArgs 不消费该清单（与 macOS 不对齐，设计 §10 第 5 条）。
+ */
+export const OPEN_EXTERNAL_DENY_SERVICES: readonly string[] = [
+  'com.apple.coreservices.quarantine-resolver',
+  'com.apple.lsd.mapdb',
+  'com.apple.lsd.modifydb',
+];
+
 function realpath(p: string): string {
   try { return fs.realpathSync(p); } catch { return path.resolve(p); }
 }
@@ -185,6 +199,7 @@ export function buildPolicy(
   networkEnabled: boolean,
   extraWriteDirs: string[] = [],
   writeScope: SandboxWritePolicy = 'confined',
+  allowOpenExternal: boolean = false,
 ): ShellSandboxPolicy {
   const home = realpath(os.homedir());
   return {
@@ -203,6 +218,8 @@ export function buildPolicy(
     //（spec §9：安装动作会创建它），全局过滤会让 grant 后写入仍 EPERM
     extraWriteDirs: [...new Set(extraWriteDirs)],
     writeScope,
+    // 打开外部应用开关（2026-12-24 设计 §5.2）：缺省 false（默认拒，安全方向）
+    allowOpenExternal,
     // 自启动位置：与上面 sensitiveDirs 相反，刻意不做磁盘存在性过滤——目录
     // 不存在时也要挡住「创建它」这个动作（2026-12-19 设计 §5.3）
     protectedWritePaths: autostartProtectedPaths(home),

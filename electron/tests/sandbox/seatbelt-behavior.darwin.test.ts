@@ -558,4 +558,89 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
     );
     expect(r.stdout).toContain('shm-ok');
   });
+
+  // ───────── 核心 5：别替沙箱外出面启动（2026-12-24 设计 §5.2）─────────
+  // 沙箱内的 `open` 只是请系统在沙箱外启动应用（LaunchServices 代办）：未允许时拒掉
+  // OPEN_EXTERNAL_DENY_SERVICES 里的三个 mach 服务，探针应用不应被拉起；允许时同一探针
+  // 必须被拉起——那是探针有效性的证明。探针生成在临时 HOME 之下（与其余行为锁同一个
+  // home 重定向、同一道 beforeEach skip 守卫），bundle id 每次运行唯一，LSUIElement=true、
+  // 无窗口无 Dock，脚本只往临时目录里的标记文件写一行就 exit 0（秒级退出、无残留进程）。
+  describe('打开外部应用（2026-12-24 设计 §5.2）', () => {
+    let probeApp = '';
+    const marker = (): string => path.join(home, 'open-probe-marker.txt');
+
+    beforeAll(() => {
+      if (!homeRedirected) return;
+      probeApp = path.join(home, 'OpenProbe.app');
+      const contents = path.join(probeApp, 'Contents');
+      const macos = path.join(contents, 'MacOS');
+      fs.mkdirSync(macos, { recursive: true });
+      const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      fs.writeFileSync(path.join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleIdentifier</key><string>com.momo.openprobe.${suffix}</string>
+  <key>CFBundleName</key><string>OpenProbe</string>
+  <key>CFBundleExecutable</key><string>probe</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+`);
+      const executable = path.join(macos, 'probe');
+      fs.writeFileSync(executable, `#!/bin/sh\nprintf 'launched\\n' >> ${JSON.stringify(marker())}\nexit 0\n`);
+      fs.chmodSync(executable, 0o755);
+    });
+
+    afterAll(() => {
+      if (probeApp) fs.rmSync(probeApp, { recursive: true, force: true });
+      fs.rmSync(marker(), { force: true });
+    });
+
+    beforeEach(() => {
+      fs.rmSync(marker(), { force: true });
+    });
+
+    afterEach(() => {
+      fs.rmSync(marker(), { force: true });
+    });
+
+    /** 渲染 profile 并交给真实 sandbox-exec 跑 `open -g -j <探针应用>`（network 开，与默认配置同形） */
+    function runOpenProbe(allowOpenExternal: boolean): { status: number | null; stdout: string; stderr: string } {
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-open-probe-run-'));
+      scratchDirs.push(scratch);
+      const ws = path.join(scratch, 'ws');
+      fs.mkdirSync(ws);
+      const profile = path.join(scratch, 'profile.sb');
+      fs.writeFileSync(profile, renderSeatbeltProfile(buildPolicy(ws, true, [], 'confined', allowOpenExternal)));
+      const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH ?? '/usr/bin:/bin' };
+      if (process.env.TMPDIR !== undefined) env.TMPDIR = process.env.TMPDIR;
+      const r = spawnSync('/usr/bin/sandbox-exec', ['-f', profile, '/usr/bin/open', '-g', '-j', probeApp], {
+        cwd: ws, env, encoding: 'utf8', timeout: 15_000,
+      });
+      if (r.error) throw r.error;
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    }
+
+    it('未允许：沙箱内 `open` 探针应用不被拉起（`open` 退出码非 0、标记文件不出现）', async () => {
+      const r = runOpenProbe(false);
+      expect(r.status).not.toBe(0);
+      // 允许态在 2 秒内标记就会写入：等满 10 秒确认标记始终不出现
+      await new Promise((resolve) => setTimeout(resolve, 10_000));
+      expect(fs.existsSync(marker())).toBe(false);
+    }, 30_000);
+
+    it('允许：同一探针应用被拉起（标记文件出现）——证明探针有效', async () => {
+      const r = runOpenProbe(true);
+      expect(r.status).toBe(0);
+      await vi.waitFor(() => {
+        expect(fs.existsSync(marker())).toBe(true);
+      }, { timeout: 10_000, interval: 100 });
+      expect(fs.readFileSync(marker(), 'utf-8')).toContain('launched');
+    }, 30_000);
+  });
 });

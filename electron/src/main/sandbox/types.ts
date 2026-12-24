@@ -30,6 +30,10 @@ export interface ShellSandboxPolicy {
   /** 写域（spec 2026-11-05 §5.3）：confined=现行（workspace+tmp+extraWriteDirs）；
    * full-disk=全盘可写除 OS 核心目录（清单见 policy.ts，sensitiveDirs 读遮蔽两态共用） */
   writeScope: SandboxWritePolicy;
+  /** 是否允许沙箱内命令请系统在沙箱外打开外部应用（2026-12-24 设计 §5.2「别替沙箱外出面启动」）：
+   * false（默认，拒）= darwin 渲染 OPEN_EXTERNAL_DENY_SERVICES 三个 mach-lookup 拒绝规则；
+   * true = 用户已同意（设置开关或申请卡），不渲染这三条。Linux 的 buildBwrapArgs 不消费该字段。 */
+  allowOpenExternal: boolean;
 }
 
 /** resolveShellSpawn 产物：wrapped=OS 隔离 / plain=直跑（带原因 tag）/ blocked=strict 拒绝 */

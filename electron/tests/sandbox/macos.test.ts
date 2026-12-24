@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
+import { OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
 import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
 /** 自启动位置夹具：一个目录 + 一个文件，覆盖清单（policy.ts 的 autostartProtectedPaths）里的两种形态 */
@@ -23,7 +24,7 @@ function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   return {
     workspaceDir: tmp, homeDir: '/Users/dev', tmpDir: '/private/var/folders/xx/T',
     sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined',
-    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS, ...over,
+    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS, allowOpenExternal: false, ...over,
   };
 }
 
@@ -119,6 +120,7 @@ describe('renderSeatbeltProfile', () => {
       extraWriteDirs: [],
       writeScope: 'confined',
       protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+      allowOpenExternal: false,
     };
     expect(renderSeatbeltProfile(p)).toMatchInlineSnapshot(`
       "(version 1)
@@ -135,6 +137,9 @@ describe('renderSeatbeltProfile', () => {
       (deny signal)
       (allow signal (target self) (target children) (target same-sandbox))
       (deny appleevent-send)
+      (deny mach-lookup (global-name "com.apple.coreservices.quarantine-resolver"))
+      (deny mach-lookup (global-name "com.apple.lsd.mapdb"))
+      (deny mach-lookup (global-name "com.apple.lsd.modifydb"))
       (deny network*)
       "
     `);
@@ -211,12 +216,111 @@ describe('renderSeatbeltProfile', () => {
   });
 });
 
+
+// === 2026-12-24 设计 §5.2：沙箱「打开外部应用」开关 ===
+describe('打开外部应用（2026-12-24 设计 §5.2）', () => {
+  /** 允许态完整快照用的固定策略 */
+  const allowedSnapshot: ShellSandboxPolicy = {
+    workspaceDir: '/Users/dev/snapshot-ws',
+    homeDir: '/Users/dev',
+    tmpDir: '/private/var/folders/xx/T',
+    sensitiveDirs: ['/Users/dev/.ssh'],
+    networkEnabled: false,
+    extraWriteDirs: [],
+    writeScope: 'confined',
+    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    allowOpenExternal: true,
+  };
+
+  /** 三条拒绝服务规则行（顺序与 OPEN_EXTERNAL_DENY_SERVICES 一致） */
+  const orderedDenyLines = OPEN_EXTERNAL_DENY_SERVICES.map((s) => `(deny mach-lookup (global-name "${s}"))`);
+
+  it('未允许：每个拒绝服务恰一条 (deny mach-lookup (global-name "…"))，位于 (deny appleevent-send) 之后、network 规则之前（两种写域各一）', () => {
+    for (const writeScope of ['confined', 'full-disk'] as const) {
+      for (const networkEnabled of [true, false]) {
+        const p = renderSeatbeltProfile(mkPolicy({ writeScope, networkEnabled, allowOpenExternal: false }));
+        const lines = p.split('\n');
+        const tag = `writeScope=${writeScope} networkEnabled=${networkEnabled}`;
+        // 两条锚点都先钉住在（缺失时 indexOf 得 -1、`-1 < X` 恒真）
+        const appleEventAt = p.indexOf('(deny appleevent-send)');
+        expect(appleEventAt, `${tag}：缺 (deny appleevent-send)`).toBeGreaterThan(-1);
+        const denyLines = lines.filter((l) => l.includes('(deny mach-lookup '));
+        // 恰三条、顺序与清单一致（每服务恰好一条）
+        expect(denyLines, tag).toEqual(orderedDenyLines);
+        for (const [i, line] of orderedDenyLines.entries()) {
+          expect(lines.filter((l) => l === line), `${tag}：${line} 应恰出现一条`).toHaveLength(1);
+          const at = p.indexOf(line);
+          expect(at, `${tag}：${line} 缺失`).toBeGreaterThan(appleEventAt);
+          if (!networkEnabled) {
+            const networkAt = p.indexOf('(deny network*)');
+            expect(networkAt, `${tag}：缺 (deny network*)`).toBeGreaterThan(-1);
+            expect(at, `${tag}：${line} 应位于 network 规则之前`).toBeLessThan(networkAt);
+          }
+          // 顺序：第 i 条规则在第 i-1 条之后（清单顺序即渲染顺序）
+          const prev = orderedDenyLines[i - 1];
+          if (i > 0 && prev !== undefined) {
+            expect(at, `${tag}：第 ${i} 条应在第 ${i - 1} 条之后`).toBeGreaterThan(p.indexOf(prev));
+          }
+        }
+      }
+    }
+  });
+
+  it('允许：profile 里不出现任何拒绝服务名（两种写域各一）', () => {
+    for (const writeScope of ['confined', 'full-disk'] as const) {
+      for (const networkEnabled of [true, false]) {
+        const p = renderSeatbeltProfile(mkPolicy({ writeScope, networkEnabled, allowOpenExternal: true }));
+        const tag = `writeScope=${writeScope} networkEnabled=${networkEnabled}`;
+        for (const svc of OPEN_EXTERNAL_DENY_SERVICES) {
+          expect(p, `${tag}：允允许态仍出现 ${svc}`).not.toContain(svc);
+        }
+        expect(p, `${tag}：允许态出现 mach-lookup 规则`).not.toContain('mach-lookup');
+      }
+    }
+  });
+
+  it('network 规则仍是最后一条（未允许时）', () => {
+    for (const writeScope of ['confined', 'full-disk'] as const) {
+      const p = renderSeatbeltProfile(mkPolicy({ writeScope, networkEnabled: false, allowOpenExternal: false }));
+      const lines = p.split('\n').filter((l) => l !== '');
+      expect(lines[lines.length - 1], writeScope).toBe('(deny network*)');
+      // network 开时没有 network 规则（既有语义不变），最后一条是 mach-lookup deny
+      const on = renderSeatbeltProfile(mkPolicy({ writeScope, networkEnabled: true, allowOpenExternal: false }));
+      expect(on).not.toContain('network');
+      const onLines = on.split('\n').filter((l) => l !== '');
+      expect(onLines[onLines.length - 1], writeScope).toBe(orderedDenyLines[orderedDenyLines.length - 1]);
+    }
+  });
+
+  it('完整快照（打开外部应用已允许）', () => {
+    expect(renderSeatbeltProfile(allowedSnapshot)).toMatchInlineSnapshot(`
+      "(version 1)
+      (allow default)
+      (deny file-read* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/"))
+      (allow file-write* (subpath "/Users/dev/snapshot-ws") (subpath "/private/var/folders/xx/T") (subpath "/private/tmp"))
+      (allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
+      (allow file-write* (regex #"^/dev/ttys[0-9]+"))
+      (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
+      (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-write* (literal "/Users/dev"))
+      (deny file-write* (literal "/Users/dev/Library"))
+      (deny signal)
+      (allow signal (target self) (target children) (target same-sandbox))
+      (deny appleevent-send)
+      (deny network*)
+      "
+    `);
+  });
+});
+
 describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', () => {
   const fd: ShellSandboxPolicy = {
     workspaceDir: '/Users/dev/snapshot-ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
     protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    allowOpenExternal: false,
   };
 
   it('快照：allow default 已放开全盘写 → 系统目录 deny 逐条 → 凭据写 deny → /usr/local re-allow（后匹配优先——次序即正确性）', () => {
@@ -240,6 +344,9 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
       (deny signal)
       (allow signal (target self) (target children) (target same-sandbox))
       (deny appleevent-send)
+      (deny mach-lookup (global-name "com.apple.coreservices.quarantine-resolver"))
+      (deny mach-lookup (global-name "com.apple.lsd.mapdb"))
+      (deny mach-lookup (global-name "com.apple.lsd.modifydb"))
       (deny network*)
       "
     `);
@@ -276,6 +383,7 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
     protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    allowOpenExternal: false,
   };
 
   it('sensitiveDirs 逐条生成 file-write* deny（读写双遮蔽）', () => {

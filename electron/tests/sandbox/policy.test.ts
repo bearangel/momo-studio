@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildPolicy, sensitiveCandidates, autostartProtectedPaths, autostartProtectedAncestorDirs, isProtectedWritePath, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW } from '../../src/main/sandbox/policy';
+import { buildPolicy, sensitiveCandidates, autostartProtectedPaths, autostartProtectedAncestorDirs, isProtectedWritePath, FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_DENY_LINUX, FULL_DISK_WRITE_REALLOW, OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
 import { splitProtectedPaths } from '../../src/main/agent/tools/sandbox-write-hint';
 
 describe('buildPolicy', () => {
@@ -292,5 +292,29 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
       expect(isProtectedWritePath(p, home), `${p} @ ${JSON.stringify(home)}`).toBe(expected);
       expect(splitProtectedPaths([p], autostartProtectedPaths(home)).protectedHit, `${p} @ ${JSON.stringify(home)}`).toBe(expected);
     }
+  });
+});
+
+// === 2026-12-24 设计 §5.2：沙箱「打开外部应用」开关 ===
+describe('打开外部应用（2026-12-24 设计 §5.2）', () => {
+  let tmp: string;
+  beforeEach(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'policy-open-')); });
+  afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  it('OPEN_EXTERNAL_DENY_SERVICES 形态锁：恰为设计稿附录 A 定稿的那几个，顺序一致', () => {
+    // 探针实测最小充分集是前两条，第三条按「只增不减」保留；顺序即 macos.ts 的渲染顺序
+    expect([...OPEN_EXTERNAL_DENY_SERVICES]).toEqual([
+      'com.apple.coreservices.quarantine-resolver',
+      'com.apple.lsd.mapdb',
+      'com.apple.lsd.modifydb',
+    ]);
+  });
+
+  it('buildPolicy 缺省 allowOpenExternal=false；第 5 参为 true 时透传', () => {
+    expect(buildPolicy(tmp, false).allowOpenExternal).toBe(false);
+    expect(buildPolicy(tmp, true, [], 'full-disk').allowOpenExternal).toBe(false);
+    expect(buildPolicy(tmp, false, [], 'confined', true).allowOpenExternal).toBe(true);
+    expect(buildPolicy(tmp, false, [], 'full-disk', true).allowOpenExternal).toBe(true);
+    expect(buildPolicy(tmp, false, [], 'confined', false).allowOpenExternal).toBe(false);
   });
 });
