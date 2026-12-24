@@ -9,6 +9,7 @@ import os from 'node:os';
 import { resolveSandboxedSpawn } from '../../../sandbox';
 import { mergePathEntries, resolveLoginShellPath } from '../../../sandbox/path-resolve';
 import { decideWriteBlock, PROTECTED_WRITE_HINT } from '../sandbox-write-hint';
+import { openHintFor } from '../sandbox-open-hint';
 
 export interface SandboxedExecRequest {
   /** 完整 argv（argv[0]=可执行文件绝对路径） */
@@ -135,10 +136,17 @@ export async function execSandboxed(req: SandboxedExecRequest): Promise<Sandboxe
       const hintTail = decision.protectedOnly
         ? `${stderrText.length > 0 && !stderrText.endsWith('\n') ? '\n' : ''}${PROTECTED_WRITE_HINT}`
         : '';
+      // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：本通道没有申请入口，附只指向
+      // 设置的变体（openHintFor 的 run_js）；与自启动位置提示同款落在 stderr 尾部，结果形状不变
+      const openHint = openHintFor(plan.tag, stderrText, stdoutText, 'run_js');
+      let stderrOut = `${stderrText}${hintTail}`;
+      if (openHint !== null) {
+        stderrOut = `${stderrOut}${stderrOut.length > 0 && !stderrOut.endsWith('\n') ? '\n' : ''}${openHint}`;
+      }
       resolve({
         exitCode: code,
         stdout: stdoutText,
-        stderr: `${stderrText}${hintTail}`,
+        stderr: stderrOut,
         timedOut, aborted, truncated,
         spawnTag: plan.tag,
       });

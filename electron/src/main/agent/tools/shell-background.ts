@@ -40,6 +40,7 @@ import {
   WRITE_BLOCKED_HINT,
   PROTECTED_WRITE_HINT,
 } from './sandbox-write-hint';
+import { openHintFor } from './sandbox-open-hint';
 import {
   bgReadLimitReached,
   bgStatusLabel,
@@ -511,6 +512,10 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     } else if (decision.protectedOnly) {
       parts.push(PROTECTED_WRITE_HINT);
     }
+    // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：与 bashOnce 的 close 守卫体
+    // 同一换法——未允许 + 命中系统拒绝签名时追加在结果末尾（判定单点见 sandbox-open-hint）
+    const openHint = openHintFor(plan.tag, stderr, stdout, 'bash');
+    if (openHint !== null) parts.push(openHint);
     removeLogDir();
     return {
       text: parts.join('\n\n'),
@@ -674,6 +679,20 @@ export async function readBackground(
     }
   }
 
+  // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：命令结束后的读取命中系统
+  // 拒绝签名时追加在末尾（与自启动位置提示同一追加位置）。读取会反复看到同一段累计输出
+  // 窗口，openHintDelivered 让同一条命令只附一次；未获允许 / 非 seatbelt tag 由 openHintFor 判。
+  let openHint: string | null = null;
+  if (cmd.status === 'ended' && !cmd.openHintDelivered) {
+    openHint = openHintFor(
+      cmd.sandboxTag,
+      cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
+      cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
+      'bash',
+    );
+    if (openHint !== null) cmd.openHintDelivered = true;
+  }
+
   let text = assembleBgReadText(bgId, cmd, hasNewOutput, outChunk, errChunk);
   // 读日志出错的说明（评审修复 2026-12-08）：错误码原样给模型——不再当作「没有
   // 新输出」无声空等（这条命令的后续输出读不到了，去查权限而不是接着轮询）
@@ -693,6 +712,7 @@ export async function readBackground(
   }
   // 自启动位置的固定提示恒在末尾（设计 §5.3「结果末尾附一句固定提示」；整分支评审 M1）
   if (gateOutcome !== null) text = `${text}\n\n${gateOutcome.text}`;
+  if (openHint !== null) text = `${text}\n\n${openHint}`;
   return text;
 }
 

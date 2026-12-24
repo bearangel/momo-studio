@@ -39,6 +39,7 @@ import {
   WRITE_BLOCKED_HINT,
   PROTECTED_WRITE_HINT,
 } from './sandbox-write-hint';
+import { openHintFor } from './sandbox-open-hint';
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import { createMemoryTail } from './background-output';
 import { registerBgCommand, BG_READ_WAIT_MAX_MS, BG_DETECT_WINDOW_CHARS, type BgCommand } from './background-tasks';
@@ -181,7 +182,7 @@ const SHELL_DESC_BASE_POSIX_PROCESS =
  * ④ 不能用 osascript 让其它应用替自己干活——§8.1 第 5 条（Apple Events 被拒，§5.6）。
  */
 const SHELL_DESC_DARWIN_FACTS =
-  'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。';
+  'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。让系统打开应用、文件或网页（open、code 等）需要用户同意：先用 request_open_external 申请；命令结果 sandbox 一行带 /open 即为已同意；未同意时 open 会失败，code 等命令行可能没有任何报错。';
 
 /** posix 白名单提示：posix 清单含 PATH/HOME/USER/TERM…（大小写敏感，见 shell-background.ts 的 POSIX_ALLOWED_ENV） */
 const SHELL_DESC_ENV_HINT_POSIX =
@@ -621,6 +622,10 @@ export class ShellTools implements ToolModule {
           } else if (decision.protectedOnly) {
             parts.push(PROTECTED_WRITE_HINT);
           }
+          // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：未允许 + 命中系统拒绝签名
+          // 时追加在结果末尾（自启动位置提示之后）；判定单点见 sandbox-open-hint 的 openHintFor
+          const openHint = openHintFor(plan.tag, stderr, stdout, 'bash');
+          if (openHint !== null) parts.push(openHint);
           const text = parts.join('\n\n');
           // 永远 resolve——退出码非 0 不抛错，让 LLM 看到 stderr 自我纠正。
           resolve({ text, blocked: decision.blocked, dirs: decision.dirs });

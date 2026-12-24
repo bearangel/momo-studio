@@ -13,6 +13,7 @@ import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import { execSandboxed } from '../../../src/main/agent/tools/shared/sandboxed-exec';
 import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { OPEN_EXTERNAL_HINT_RUN_JS } from '../../../src/main/agent/tools/sandbox-open-hint';
 
 // 登录 shell PATH 探测替身（进程边界 mock，momo-test-rules）：探测结果钉为
 // 确定目录，mergePathEntries 保留真实实现（与 shell-tools.test.ts 同形）。
@@ -180,5 +181,52 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
     expect(r.spawnTag).toContain('unsandboxed');
     expect(r.stderr).toContain('Operation not permitted');
     expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+  });
+});
+
+// ═══ 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）═══
+// run_js 通道在 stderr 尾部附只指向设置的变体（OPEN_EXTERNAL_HINT_RUN_JS）——结果形状不变。
+// 本通道没有会话上下文，是否已允许只看全局 openExternalPolicy === 'always'（tag 带 /open）。
+describe('execSandboxed × 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）', () => {
+  const itSeatbelt = process.platform === 'darwin' ? it : it.skip;
+  beforeEach(() => {
+    __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' });
+    __setSandboxStateForTest({ platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec', available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0 });
+  });
+  const run = (script: string): ReturnType<typeof execSandboxed> =>
+    execSandboxed({ argv: [NODE, '-e', script], cwd: tmpWs, timeoutMs: 10_000, maxOutputBytes: 64 * 1024, env: ENV });
+  const HIT_SCRIPT =
+    "console.error('The application Foo.app cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 \"kLSNoExecutableErr: The executable is missing\"'); process.exit(1)";
+
+  itSeatbelt('run_js：未允许且 stderr 命中 → stderr 尾部逐字附 OPEN_EXTERNAL_HINT_RUN_JS', async () => {
+    const r = await run(HIT_SCRIPT);
+    expect(r.spawnTag).toContain('seatbelt/net-off');
+    expect(r.spawnTag).not.toContain('/open');
+    expect(r.stderr).toContain('kLSNoExecutableErr');
+    expect(r.stderr.endsWith(OPEN_EXTERNAL_HINT_RUN_JS)).toBe(true);
+    expect(r.stderr.indexOf('kLSNoExecutableErr')).toBeLessThan(r.stderr.indexOf(OPEN_EXTERNAL_HINT_RUN_JS));
+  });
+
+  itSeatbelt('run_js：已允许（全局 always，tag 带 /open）且 stderr 命中 → 不追加', async () => {
+    __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always' });
+    const r = await run(HIT_SCRIPT);
+    expect(r.spawnTag).toContain('seatbelt/net-off/open');
+    expect(r.stderr).toContain('kLSNoExecutableErr');
+    expect(r.stderr).not.toContain(OPEN_EXTERNAL_HINT_RUN_JS);
+  });
+
+  itSeatbelt('run_js：未允许且不命中 → 不追加（负控制）', async () => {
+    const r = await run("console.error('something else'); process.exit(1)");
+    expect(r.stderr).toContain('something else');
+    expect(r.stderr).not.toContain(OPEN_EXTERNAL_HINT_RUN_JS);
+  });
+
+  it('run_js：非沙箱 tag（permissive 降级直跑）下同形输出不追加（负控制）', async () => {
+    __setSandboxSettingsForTest({ mode: 'permissive', networkPolicy: 'deny', writePolicy: 'confined' });
+    __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测钉 plain', windowsShell: null, executionPolicy: null, probedAt: 0 });
+    const r = await run(HIT_SCRIPT);
+    expect(r.spawnTag).toContain('unsandboxed');
+    expect(r.stderr).toContain('kLSNoExecutableErr');
+    expect(r.stderr).not.toContain(OPEN_EXTERNAL_HINT_RUN_JS);
   });
 });

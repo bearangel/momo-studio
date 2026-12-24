@@ -89,8 +89,23 @@ describe('shellToolDescription', () => {
   });
 
   it('darwin：在 linux 文本的基础上多一段 macOS 事实，位置在进程生命周期段之后', () => {
-    const darwinFacts = 'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。';
+    const darwinFacts = 'macOS 沙箱内 ps、sudo、top 等 setuid 程序与 launchctl 不可用：查自己启动的进程用 process_list，也可以用 pgrep 或 lsof。可以给自己启动的子进程发信号（如 kill $!）；给沙箱外的进程发信号会被拒。自启动位置（LaunchAgents 与 shell 启动文件）不可写，需要改动请交给用户。不能用 osascript 让其它应用替你干活。让系统打开应用、文件或网页（open、code 等）需要用户同意：先用 request_open_external 申请；命令结果 sandbox 一行带 /open 即为已同意；未同意时 open 会失败，code 等命令行可能没有任何报错。';
     expect(shellToolDescription('darwin', null)).toBe(shellToolDescription('linux', null).replace('支持 && 串联；', `${darwinFacts}支持 && 串联；`));
+  });
+
+  it('darwin 描述含「打开外部应用需要用户同意」申请指引那一句；linux 与 win32 描述不含（逐字不变）', () => {
+    const sentence = '让系统打开应用、文件或网页（open、code 等）需要用户同意：先用 request_open_external 申请；命令结果 sandbox 一行带 /open 即为已同意；未同意时 open 会失败，code 等命令行可能没有任何报错。';
+    const darwin = shellToolDescription('darwin', null);
+    expect(darwin.endsWith(sentence)).toBe(false); // 段落后面还跟着「支持 && 串联…」与 env 白名单提示
+    expect(darwin).toContain(sentence);
+    const linux = shellToolDescription('linux', null);
+    expect(linux).not.toContain(sentence);
+    expect(linux).not.toContain('request_open_external');
+    for (const s of ['powershell.exe', 'pwsh.exe', null] as const) {
+      const d = shellToolDescription('win32', s);
+      expect(d).not.toContain(sentence);
+      expect(d).not.toContain('request_open_external');
+    }
   });
 
   it('posix 不再有三处与事实不符的说法', () => {

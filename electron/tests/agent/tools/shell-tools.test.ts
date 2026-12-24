@@ -26,6 +26,7 @@ import {
   __setNetQueryForTest,
 } from '../../../src/main/agent/tools/shell-tools';
 import { WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { OPEN_EXTERNAL_HINT } from '../../../src/main/agent/tools/sandbox-open-hint';
 import {
   findBgCommand,
   takeBgCommands,
@@ -494,6 +495,57 @@ describe('bash HOME 写拦截提示层（spec §7）', () => {
     expect(result).toContain(`${AUTOSTART_FILE}: Operation not permitted`);
     expect(result).not.toContain(PROTECTED_WRITE_HINT);
     expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
+  });
+});
+
+// 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）：前台收尾追加点的正反对照。
+// 命中判定与文案逐字锁见 sandbox-open-hint.test.ts；这里锁 bashOnce 的结果组装接线。
+describe('bash 打开外部应用提示（2026-12-24 设计 §5.7）', () => {
+  const OPEN_DENIED_CMD =
+    'echo \'The application Foo.app cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 "kLSNoExecutableErr: The executable is missing"\' >&2; exit 1';
+
+  function useDarwinSeatbelt(): void {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+  }
+
+  itDarwin('前台：未允许且 stderr 命中签名 → 结果末尾逐字追加 OPEN_EXTERNAL_HINT', async () => {
+    useDarwinSeatbelt();
+    const result = await new ShellTools().execute('bash', { command: OPEN_DENIED_CMD }, ctx);
+    expect(result).toContain('sandbox: seatbelt/net-on');
+    expect(result).toContain('kLSNoExecutableErr');
+    expect(result.endsWith(OPEN_EXTERNAL_HINT)).toBe(true);
+  });
+
+  itDarwin('前台：已允许（tag 带 /open）且 stderr 含同样字样 → 不追加', async () => {
+    useDarwinSeatbelt();
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true }));
+    try {
+      const result = await new ShellTools().execute('bash', { command: OPEN_DENIED_CMD }, ctx);
+      expect(result).toContain('sandbox: seatbelt/net-on/open');
+      expect(result).toContain('kLSNoExecutableErr');
+      expect(result).not.toContain(OPEN_EXTERNAL_HINT);
+    } finally {
+      __setNetQueryForTest(null);
+    }
+  });
+
+  itDarwin('前台：未允许且输出不命中签名 → 不追加（负控制）', async () => {
+    useDarwinSeatbelt();
+    const result = await new ShellTools().execute('bash', { command: 'echo ok; exit 0' }, ctx);
+    expect(result).toContain('sandbox: seatbelt/net-on');
+    expect(result).not.toContain(OPEN_EXTERNAL_HINT);
+  });
+
+  it('非沙箱 tag（permissive 降级 unsandboxed）→ 同签名不追加（负控制）', async () => {
+    // beforeEach 已注入 permissive + 不可用 → plain 直跑 unsandboxed:原因
+    const result = await new ShellTools().execute('bash', { command: OPEN_DENIED_CMD }, ctx);
+    expect(result).toContain('sandbox: unsandboxed:bwrap 未安装');
+    expect(result).toContain('kLSNoExecutableErr');
+    expect(result).not.toContain(OPEN_EXTERNAL_HINT);
   });
 });
 

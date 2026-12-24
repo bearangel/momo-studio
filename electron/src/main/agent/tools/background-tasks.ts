@@ -57,6 +57,8 @@ export interface BgCommand {
   lastRead: BgReadProgress | null;
   /** 结束时的写拦截检测是否已做过 */
   endedChecked: boolean;
+  /** 打开外部应用未获同意的固定提示是否已附过（同一条命令只附一次） */
+  openHintDelivered: boolean;
   /** 日志目录（explicit 模式；auto 模式 null） */
   logDir: string | null;
 }
@@ -131,6 +133,7 @@ export function registerBgCommand(input: {
     emptyWaitStreak: 0,
     lastRead: null,
     endedChecked: false,
+    openHintDelivered: false,
     logDir: input.logDir ?? null,
   };
   const list = table.get(input.streamSessionId);

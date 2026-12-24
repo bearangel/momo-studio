@@ -16,8 +16,9 @@ import { EventEmitter } from 'node:events';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
-import { ShellTools, __setBashWriteWaitForTest } from '../../../src/main/agent/tools/shell-tools';
+import { ShellTools, __setBashWriteWaitForTest, __setNetQueryForTest } from '../../../src/main/agent/tools/shell-tools';
 import { WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { OPEN_EXTERNAL_HINT } from '../../../src/main/agent/tools/sandbox-open-hint';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import {
@@ -881,6 +882,102 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     expect(r).not.toContain(WRITE_BLOCKED_HINT);
     expect(reportCount()).toBe(0);
   }, 20_000);
+});
+
+// ═══ 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）═══
+// 两处追加点：显式后台握手形态 A 收尾、后台命令结束后的读取（同一条命令只附一次）。
+// 命中判定与文案逐字锁见 sandbox-open-hint.test.ts；前台接线见 shell-tools.test.ts。
+describe('后台 bash 打开外部应用提示（2026-12-24 设计 §5.7）', () => {
+  function exec(args: Record<string, unknown>): Promise<string> {
+    return new ShellTools().execute('bash', args, ctx);
+  }
+  function read(bgId: string, waitMs?: number): Promise<string> {
+    return new ShellTools().execute('bash', waitMs === undefined ? { bgId } : { bgId, waitMs }, ctx);
+  }
+
+  const OPEN_DENIED_ERR =
+    'echo \'The application Foo.app cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 "kLSNoExecutableErr: The executable is missing"\' >&2; exit 1';
+
+  beforeEach(() => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+  });
+
+  afterEach(() => {
+    __setNetQueryForTest(null);
+  });
+
+  itDarwin('显式后台握手形态 A：未允许且命中 → 结果末尾逐字追加 OPEN_EXTERNAL_HINT', async () => {
+    const r = await exec({ command: OPEN_DENIED_ERR, run_in_background: true });
+    expect(r).toContain('sandbox: seatbelt/net-on');
+    expect(r).toContain('kLSNoExecutableErr');
+    expect(r.endsWith(OPEN_EXTERNAL_HINT)).toBe(true);
+    expect(listBgCommands(ctx.streamSessionId)).toHaveLength(0); // 形态 A 不登记后台命令
+  });
+
+  itDarwin('显式后台握手形态 A：已允许（tag 带 /open）且命中 → 不追加', async () => {
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true }));
+    const r = await exec({ command: OPEN_DENIED_ERR, run_in_background: true });
+    expect(r).toContain('sandbox: seatbelt/net-on/open');
+    expect(r).toContain('kLSNoExecutableErr');
+    expect(r).not.toContain(OPEN_EXTERNAL_HINT);
+  });
+
+  itDarwin('显式后台握手形态 A：未允许且不命中 → 不追加（负控制）', async () => {
+    const r = await exec({ command: 'echo ok; exit 0', run_in_background: true });
+    expect(r).toContain('sandbox: seatbelt/net-on');
+    expect(r).not.toContain(OPEN_EXTERNAL_HINT);
+  });
+
+  itDarwin('后台命令结束后的读取：未允许且命中 → 原输出照常、末尾追加 OPEN_EXTERNAL_HINT，同一条命令只附一次', async () => {
+    const first = await exec({ command: `sleep 1.5; ${OPEN_DENIED_ERR}`, timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain(`后台命令 ${bgId}：已结束（exit_code: 1`);
+    expect(r).toContain('kLSNoExecutableErr');
+    expect(r.endsWith(OPEN_EXTERNAL_HINT)).toBe(true);
+    expect(r.indexOf('kLSNoExecutableErr')).toBeLessThan(r.indexOf(OPEN_EXTERNAL_HINT));
+    // 同一条命令的后续读取不再附（累计输出窗口里签名还在，靠标记只附一次）
+    const second = await read(bgId);
+    expect(second).toContain('已结束');
+    expect(second).not.toContain(OPEN_EXTERNAL_HINT);
+  }, 20_000);
+
+  itDarwin('后台命令结束后的读取：已允许（tag 带 /open）且命中 → 不追加', async () => {
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true }));
+    const first = await exec({ command: `sleep 1.5; ${OPEN_DENIED_ERR}`, timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    expect(first).toContain('sandbox: seatbelt/net-on/open');
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain('kLSNoExecutableErr');
+    expect(r).not.toContain(OPEN_EXTERNAL_HINT);
+  }, 20_000);
+
+  itDarwin('后台命令结束后的读取：未允许且不命中 → 不追加（负控制）', async () => {
+    const first = await exec({ command: 'sleep 1.5; echo ok', timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain('已结束');
+    expect(r).not.toContain(OPEN_EXTERNAL_HINT);
+  }, 20_000);
+});
+
+// 非 seatbelt tag 恒不追加（文件级 beforeEach 的 permissive + 不可用夹具 → plain 直跑 unsandboxed）
+itPosix('非沙箱 tag：打开外部应用签名不追加 OPEN_EXTERNAL_HINT（负控制）', async () => {
+  const r = await new ShellTools().execute(
+    'bash',
+    { command: "echo 'kLSNoExecutableErr: The executable is missing' >&2; exit 1" },
+    ctx,
+  );
+  expect(r).toContain('sandbox: unsandboxed');
+  expect(r).toContain('kLSNoExecutableErr');
+  expect(r).not.toContain(OPEN_EXTERNAL_HINT);
 });
 
 // ═══ 读取门控的入口条件（2026-12-21 控制者裁定配套的负控制）═══
