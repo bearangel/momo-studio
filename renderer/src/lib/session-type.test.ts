@@ -3,7 +3,7 @@
 // 会话类型判定（spec 2026-10-22 §3.1）判定顺序回归锁：
 // kind 优先 → sessionType 次之 → 成员数兜底（旧库防御）。
 import { describe, it, expect } from 'vitest';
-import { deriveSessionType } from './session-type';
+import { deriveSessionType, isRunPanelAvailable } from './session-type';
 import type { SessionMemberInfo, SessionSummary } from '../ipc/types';
 
 /** 按个数生成成员（判定只读 length，字段取合法最小值） */
@@ -69,5 +69,33 @@ describe('deriveSessionType（spec §3.1 判定顺序）', () => {
       members: [],
     };
     expect(deriveSessionType(s)).toBe('collab');
+  });
+});
+
+describe('isRunPanelAvailable（运行面板可得性：协作会话 + 协作型任务执行会话）', () => {
+  it('协作会话（chat collab）→ 可得；快速会话 → 不可得', () => {
+    expect(isRunPanelAvailable(mk({ sessionType: 'collab', members: members(2) }))).toBe(true);
+    expect(isRunPanelAvailable(mk({ sessionType: 'quick', members: members(1) }))).toBe(false);
+    // sessionType 说 quick 的普通会话不看成员数（维持 deriveSessionType 的判定）
+    expect(isRunPanelAvailable(mk({ sessionType: 'quick', members: members(2) }))).toBe(false);
+  });
+
+  it('团队 / 多成员任务执行会话（kind=task_execution、team 快照多成员）→ 可得', () => {
+    expect(
+      isRunPanelAvailable(mk({ kind: 'task_execution', sessionType: null, members: members(4) })),
+    ).toBe(true);
+    // session_type 已写 collab 的进站团队外派会话也可得
+    expect(
+      isRunPanelAvailable(mk({ kind: 'task_execution', sessionType: 'collab', members: members(1) })),
+    ).toBe(true);
+  });
+
+  it('单智能体任务执行会话 / 无成员的跟踪会话 → 不可得', () => {
+    expect(
+      isRunPanelAvailable(mk({ kind: 'task_execution', sessionType: null, members: members(1) })),
+    ).toBe(false);
+    expect(
+      isRunPanelAvailable(mk({ kind: 'task_execution', sessionType: null, members: members(0) })),
+    ).toBe(false);
   });
 });

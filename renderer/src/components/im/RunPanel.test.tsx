@@ -211,7 +211,7 @@ describe('RunPanel 挂载门控', () => {
     expect(screen.queryByTestId('run-panel-collapsed')).toBeNull();
   });
 
-  it('任务执行会话 / 未选会话 → 不渲染', () => {
+  it('单智能体任务执行会话 / 未选会话 → 不渲染', () => {
     sessionState.activeSessionId = 'ses-task';
     sessionState.sessions = [
       { id: 'ses-task', title: '执行会话', kind: 'task_execution', sessionType: null, members: [{}] },
@@ -222,6 +222,22 @@ describe('RunPanel 挂载门控', () => {
     sessionState.activeSessionId = null;
     rerender(<RunPanel />);
     expect(container.querySelector('[data-testid="run-panel"]')).toBeNull();
+  });
+
+  it('团队任务执行会话（kind=task_execution、多成员，session_type=NULL）→ 渲染面板（2026-12-24 负责人反馈）', () => {
+    sessionState.activeSessionId = 'ses-task-team';
+    sessionState.sessions = [
+      {
+        id: 'ses-task-team',
+        title: '任务 #T-077: 团队任务测试',
+        kind: 'task_execution',
+        sessionType: null,
+        members: [{}, {}, {}, {}],
+      },
+    ];
+    sessionState.messagesBySession = new Map([['ses-task-team', [anchorMsg('an-1', 1, ['T-a'], 'open')]]]);
+    render(<RunPanel />);
+    expect(screen.getByTestId('run-panel')).toBeInTheDocument();
   });
 });
 

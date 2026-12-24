@@ -323,7 +323,7 @@ describe('MiddlePanel 空会话对象胶囊与团队徽标去重（spec 2026-12-
     expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
   });
 
-  it('task_execution 挂团会话不渲染对象胶囊，保留独立团队徽标', () => {
+  it('task_execution 挂团会话由不可切换的对象胶囊承载团队标签（点击开成员浮层），无重复团队徽标', () => {
     seedImWorkspace();
     useSessionStore.setState({
       sessions: [{
@@ -338,9 +338,15 @@ describe('MiddlePanel 空会话对象胶囊与团队徽标去重（spec 2026-12-
     });
     render(ui());
 
-    expect(screen.queryByTestId('session-target-capsule')).not.toBeInTheDocument();
-    const badge = screen.getByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）');
-    expect(badge).toHaveTextContent('山海小队');
+    // 2026-12-24 起：任务执行会话也走对象胶囊（任务执行会话恒只读态、不可切换）
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(capsule).toHaveTextContent('山海小队');
+    // 仅出现一枚团队标签（原来的独立静态团队徽标已并入胶囊，不重复渲染）
+    expect(screen.getAllByText('山海小队')).toHaveLength(1);
+    expect(screen.getAllByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）')).toHaveLength(1);
+    fireEvent.click(capsule);
+    expect(screen.getByTestId('members-backdrop')).toBeInTheDocument();
   });
 
   it('已关联任务（taskId 非空）的空 chat 会话渲染只读胶囊，禁止切目标（Minor #1）', () => {
@@ -517,7 +523,7 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
 // ── 会话头部模型芯片（spec 2026-12-15-member-session-model-override §9.3）─────────
 // 只在 kind === 'chat' 且非只读的会话渲染；位置在对象胶囊右侧。芯片本体（三态、浮层、同步弹窗）
 // 由 SessionModelChip.test.tsx 覆盖，这里锁「在哪儿渲染、什么情况下不渲染」。
-describe('MiddlePanel 会话头部模型芯片（spec 2026-12-15 §9.3：只在普通会话渲染）', () => {
+describe('MiddlePanel 会话头部模型芯片（spec 2026-12-15 §9.3；2026-12-24 起本地任务执行会话同样渲染）', () => {
   function seedModelSession(extra: Partial<SessionSummary> = {}): void {
     seedImWorkspace();
     useSessionStore.setState({
@@ -569,11 +575,48 @@ describe('MiddlePanel 会话头部模型芯片（spec 2026-12-15 §9.3：只在�
     expect(chip.compareDocumentPosition(screen.getByTestId('right-dock-stub')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('任务执行会话（kind=task_execution）→ 不渲染芯片', () => {
+  it('委派跟踪的只读任务执行会话（readOnly）→ 不渲染芯片（远端面板）', () => {
     seedModelSession({ kind: 'task_execution', delegationRole: 'out', readOnly: true, taskId: 'T-1' });
     render(ui());
     expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
     expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
+
+  it('本地任务执行会话（挂团、非只读）→ 渲染芯片；标题旁团队标签由可点开的对象胶囊承载（点击开成员浮层）', () => {
+    seedModelSession({
+      kind: 'task_execution',
+      sessionType: null,
+      teamId: 'team-sea',
+      teamName: '山海小队',
+      taskId: 'T-077',
+      delegationRole: null,
+      readOnly: false,
+    });
+    render(ui());
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('glm-4.7');
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveTextContent('山海小队');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    // 不再有独立的静态团队徽标重复渲染
+    expect(screen.getAllByText('山海小队')).toHaveLength(1);
+    // 点击胶囊 → 打开成员浮层
+    fireEvent.click(capsule);
+    expect(screen.getByTestId('members-backdrop')).toBeInTheDocument();
+  });
+
+  it('本地单智能体任务执行会话（无团、非只读）→ 渲染芯片与对象胶囊（主智能体名）', () => {
+    seedModelSession({
+      kind: 'task_execution',
+      sessionType: null,
+      taskId: 'T-078',
+      delegationRole: null,
+      readOnly: false,
+    });
+    render(ui());
+    expect(screen.getByTestId('session-model-chip')).toBeInTheDocument();
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveTextContent('通用助手');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
   });
 
   it('只读会话（委派跟踪，readOnly=true）→ 不渲染芯片', () => {

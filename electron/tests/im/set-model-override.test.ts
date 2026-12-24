@@ -5,8 +5,8 @@
 //   - session:setModelOverride（服务函数 setSessionModelOverride，单事务）：切换落行、恢复默认删行、
 //     「选了与该成员配置相同的模型 = 清除临时行」；每次变更落系统行（文案走 §9.7 的纯函数）
 //     并随落库推送；返回更新后的会话成员清单；不触发任何重配置
-//   - 校验：会话不存在 / 任务执行会话 / 只读（委派跟踪）会话 / 非会话成员 / 空 instanceIds /
-//     供应商不存在 → 报错且零写入、无系统行
+//   - 校验：会话不存在 / 只读（委派跟踪）会话 / 非会话成员 / 空 instanceIds /
+//     供应商不存在 → 报错且零写入、无系统行（2026-12-24 起本地任务执行会话不再被拒，见专门用例）
 //   - 空会话换对象（updateEmptySessionTarget）：被换出成员的临时行清掉，换入成员没有，
 //     留下来的成员保留自己的；只清本会话的
 //   - 删供应商（deleteProvider）：只有会话临时模型引用 → 自动清除后放行，受影响会话各落一条
@@ -358,6 +358,35 @@ describe('setModelOverride 切换', () => {
     expect(reconfigureSpies.reconfigureMemberRuntime).not.toHaveBeenCalled();
     expect(reconfigureSpies.reconfigureScopeRuntime).not.toHaveBeenCalled();
   });
+
+  // 2026-12-24 负责人反馈：任务委派生成的执行会话（kind=task_execution）也要能临时切模型
+  it('本地任务执行会话：允许切换与清除——落临时行 / 系统行，解析链生效，不触发重配置', () => {
+    insertMessage({ sessionId: execSid, sender: 'owner', eventType: 'm.room.message', body: '任务简报' });
+
+    const members = setSessionModelOverride({ sessionId: execSid, instanceIds: [M_MOMO], model: GPT });
+    expect(tempRowsOf(execSid)).toEqual([
+      { instance_id: M_MOMO, model_provider_id: PROV_GPT, model_name: 'gpt-5.2' },
+    ]);
+    expect(members.map((m) => m.instanceId)).toEqual([M_MOMO]);
+    expect(members[0]).toMatchObject({
+      sessionModel: { providerId: PROV_GPT, modelName: 'gpt-5.2' },
+      configuredModel: { providerId: PROV_GLM, modelName: 'glm-4.7' },
+    });
+    expect(systemBodies(execSid)).toEqual(['本会话模型：glm-4.7 → gpt-5.2（Momo）']);
+    expect(pushed).toEqual([
+      ['session:message', expect.objectContaining({ sessionId: execSid, sender: 'system', body: '本会话模型：glm-4.7 → gpt-5.2（Momo）' })],
+    ]);
+    expect(resolveTurnModel(execSid, M_MOMO)).toMatchObject({ source: 'session', modelName: 'gpt-5.2' });
+    expect(Object.values(reconfigureSpies).every((spy) => spy.mock.calls.length === 0)).toBe(true);
+
+    setSessionModelOverride({ sessionId: execSid, instanceIds: [M_MOMO], model: null });
+    expect(tempRowsOf(execSid)).toEqual([]);
+    expect(resolveTurnModel(execSid, M_MOMO)).toMatchObject({ source: 'definition', modelName: 'glm-4.7' });
+    expect(systemBodies(execSid)).toEqual([
+      '本会话模型：glm-4.7 → gpt-5.2（Momo）',
+      '本会话模型已恢复默认（Momo）',
+    ]);
+  });
 });
 
 describe('选了与配置相同的模型等于清除', () => {
@@ -461,7 +490,6 @@ describe('恢复默认（model: null）', () => {
 
 describe('setModelOverride 校验（报错且零写入、无系统行）', () => {
   const cases: Array<[string, () => unknown, RegExp]> = [
-    ['任务执行会话', () => setSessionModelOverride({ sessionId: execSid, instanceIds: [M_MOMO], model: GPT }), /任务执行会话/],
     ['只读（委派跟踪）会话', () => setSessionModelOverride({ sessionId: roSid, instanceIds: [M_MOMO], model: GPT }), /只读会话/],
     ['只读会话的清除同样拒绝', () => setSessionModelOverride({ sessionId: roSid, instanceIds: [M_MOMO], model: null }), /只读会话/],
     ['非会话成员', () => setSessionModelOverride({ sessionId: sid, instanceIds: [M_OUTSIDER], model: GPT }), /成员不在本会话中/],

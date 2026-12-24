@@ -1,7 +1,7 @@
 // renderer/src/components/layout/RightDock.test.tsx
 //
 // 右侧 Dock 契约（UX rev2 ④，预览方案 1）：浏览器 + 运行共用一条右侧
-// Dock——Tab 条（运行 tab 仅协作会话出现；有进行中周期显示活跃点）、
+// Dock——Tab 条（运行 tab 只在协作会话与协作型任务执行会话出现——多成员/团队执行会话；有进行中周期显示活跃点）、
 // 会话切换自动选 tab（协作 + open 周期 → 运行；否则浏览器）、用户手动
 // 切 tab 的会话级 touched 记忆、focusChain 联动切运行 tab、expandHint
 // 联动切浏览器 tab、collapsed 细条、宽度域接线。
@@ -128,20 +128,24 @@ function anchorMsg(id: string, cycleNo: number, status: 'open' | 'closed'): ImMe
 }
 
 function setScene(
-  session: 'collab' | 'quick',
+  session: 'collab' | 'quick' | 'task_team' | 'task_single',
   messages: ImMessage[] = [],
   sessionId = `ses-${session}`,
 ): void {
   Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
   sessionState.activeSessionId = sessionId;
+  const kind = session === 'collab' || session === 'quick' ? 'chat' : 'task_execution';
+  const sessionType =
+    session === 'collab' ? 'collab' : session === 'quick' ? 'quick' : null; // 团队任务执行会话 DB 里 session_type 就是 NULL
+  const memberCount = session === 'task_single' ? 1 : session === 'quick' ? 1 : session === 'task_team' ? 4 : 2;
   sessionState.sessions = [
     {
       id: sessionId,
       workspaceId: 'ws-1',
       title: '会话',
-      kind: 'chat',
-      sessionType: session,
-      members: session === 'collab' ? [{}, {}] : [{}],
+      kind,
+      sessionType,
+      members: Array.from({ length: memberCount }, () => ({})),
     },
   ];
   sessionState.messagesBySession = new Map([[sessionId, messages]]);
@@ -188,6 +192,28 @@ describe('RightDock Tab 条与会话门控', () => {
     // 切到快速会话（遗留 activeTab='run'）
     setScene('quick', [], 'ses-quick');
     view.rerender(<RightDock workspaceId="ws-1" />);
+    expect(screen.queryByTestId('dock-tab-run')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mock-browser')).toBeInTheDocument();
+  });
+
+  it('团队任务执行会话（kind=task_execution、多成员、session_type=NULL）→ 有运行 tab；open 周期自动切运行并渲染运行内容', () => {
+    setScene('task_team', [anchorMsg('an-1', 1, 'open')]);
+    render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('dock-tab-run')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('mock-run-panel')).toHaveAttribute('data-session', 'ses-task_team');
+    expect(screen.getByTestId('dock-tab-run-live')).toBeInTheDocument();
+  });
+
+  it('团队任务执行会话无 open 周期 → 运行 tab 在、默认浏览器 tab', () => {
+    setScene('task_team', []);
+    render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('dock-tab-run')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-browser')).toBeInTheDocument();
+  });
+
+  it('单智能体任务执行会话（kind=task_execution、单成员）→ 无运行 tab', () => {
+    setScene('task_single', []);
+    render(<RightDock workspaceId="ws-1" />);
     expect(screen.queryByTestId('dock-tab-run')).not.toBeInTheDocument();
     expect(screen.getByTestId('mock-browser')).toBeInTheDocument();
   });
