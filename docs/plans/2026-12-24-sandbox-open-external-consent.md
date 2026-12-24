@@ -579,7 +579,7 @@ Expected: 模块不存在。
 
 - [ ] **Step 3: 实现**
 
-preload 与类型两端同提交（契约：通道名与主进程逐字一致）。store 照 `agent-op-confirm.store.ts` 的乐观消卡纪律改成队列。组件照 `AgentOpConfirmCard.tsx` 的壳（遮罩、`role="alertdialog"`、焦点移入、每秒 `dismissExpired`），布局定值照 `preview-values.md` 逐项落实；挂在 `App.tsx` 的 `CenterPromptLayer` 里、`AgentOpConfirmCard` 之后，订阅照既有 `useEffect` 写法。
+preload 与类型两端同提交（契约：通道名与主进程逐字一致）。store 照 `agent-op-confirm.store.ts` 的乐观消卡纪律改成队列。组件照 `AgentOpConfirmCard.tsx` 的壳（遮罩、`role="alertdialog"`、焦点移入、每秒 `dismissExpired`），布局定值照 `preview-values.md` 逐项落实；图标取设计稿附录 C 的第 3 条（标题行 `ExternalLink` 16px、来源行 `MessageSquare` 13px）；挂在 `App.tsx` 的 `CenterPromptLayer` 里、`AgentOpConfirmCard` 之后，订阅照既有 `useEffect` 写法。
 
 - [ ] **Step 4: 类型检查、跑测试并提交**
 
@@ -613,7 +613,7 @@ git commit -m "feat: 「申请打开外部应用」卡片——三按钮、先�
 - 「渲染『打开外部应用』一组：两项单选、说明行、位于『文件写入范围』之后『已允许写入的位置』之前」
 - 「选『需要时询问』→ 直接保存 `sandboxOpenExternalPolicy: 'request'`」
 - 「选『始终允许』→ 先出二次确认；取消不保存，允许才保存 `'always'`」
-- 「非 macOS：两项置灰，说明行为『仅 macOS 生效』」
+- 「非 macOS：两项单选禁用，说明行为『仅 macOS 生效』」
 - 「『已允许的会话』：列出标题与撤销按钮；空态为『暂无』；撤销调用 `revokeOpenGrant({ sessionId })` 并从列表移除」
 
 - [ ] **Step 2: 跑测试确认失败**
