@@ -56,6 +56,7 @@ vi.mock('../../src/main/compaction/service', () => ({
   generateCompaction: vi.fn(async () => ({ summary: 'x' })),
   upsertSessionCompaction: vi.fn(),
   getSessionCompaction: vi.fn(() => null),
+  appendCompactedSkillRefs: (s: string) => s,
 }));
 vi.mock('../../src/main/task/conflict-detector', () => ({ detectConflict: vi.fn() }));
 vi.mock('../../src/main/task/activation', () => ({ activateMentionedTasks: vi.fn() }));
