@@ -124,6 +124,8 @@
   - **可切换态（空会话）**：满足全部条件 `activeSession.kind === 'chat'` ∧ `!activeSession.readOnly` ∧ `当前会话消息列表已加载且 length === 0`（以已加载消息数和 `lastMessageAt === null` 双重判定，防拉取中误闪）→ 胶囊可点击，末尾带 `ChevronDown (12px)`，点击展开**单选版发起器**（宽 340px、高上限 420px，含搜索框 + `推荐 / 团队 / 智能体` 分段 + 当前命中项打勾，**无多选勾选框、无自定义标题**），点击任意单 Agent、团队或常用组合，调 `session:updateTarget` 原地替换当前会话的目标并关闭浮层。
   - **只读态（已有消息的会话）**：去掉 `ChevronDown`，保留轻量只读展示（单人显示 `emoji + 名称`；挂团会话保留现有团队徽标，多人无团显示人数/主 Agent 简标，点击可打开右侧成员浮层），不再允许切换目标。
 
+> **[2026-12-24 修订]** 任务执行会话（`kind === 'task_execution'`）自本日起同样渲染对象胶囊（原 `SessionTargetCapsule` 对非 chat 早退已去掉；`MiddlePanel` 原为非 chat 会话保留的独立静态团队徽标已删除，团队标签统一由胶囊承载）——任务执行会话恒为只读态（`canSwitch` 仍要求 `kind === 'chat'`），挂团任务执行会话展示团队胶囊，单智能体任务执行会话展示主智能体胶囊，点击调 `onOpenMembers` 打开成员浮层；无成员无团队（如只读委派跟踪会话）仍返回 null。详见 `docs/specs/2026-12-24-task-execution-session-ui-design.md`。
+
 ### 3.4 全产品就近入口
 
 1. **会话右键菜单（`SessionContextMenu`）**：在「重命名」下方、分隔线之前新增第 4 项 **`用相同成员新开会话`**。
