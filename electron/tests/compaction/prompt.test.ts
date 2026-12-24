@@ -2,8 +2,8 @@
 //
 // 验证结构化摘要模板（spec §4.1，2026-12-10 起拆 system + user）：
 //   - 恒返回 [system, user] 两条消息（内网网关要求首条必须是 system）
-//   - system：五节模板 + terse 规则 + 保留精确标识符规则 + 勿提及摘要过程规则
-//     +（有 prior 时）滚动合并三句
+//   - system：五节模板 + terse 规则 + 保留精确标识符规则 + 保留技能与流程约束规则
+//     + 勿提及摘要过程规则 +（有 prior 时）滚动合并三句
 //   - user：<conversation> 包裹 +（有 prior 时）<prior-summary> 包裹
 //
 // 保真度要点：
@@ -77,6 +77,15 @@ describe('buildCompactionMessages - 无 prior 模式（spec §4.1）', () => {
     const { system } = parts({ conversation: '...' });
     // spec §4.1: 勿提及摘要过程本身
     expect(system).toMatch(/勿提及|不要提及|不要描述/);
+  });
+
+  it('含「保留已加载技能与仍生效的流程约束」规则（C1）', () => {
+    const { system } = parts({ conversation: '...' });
+    // spec §5.1 C1: 已加载的技能块与仍需生效的流程规范 / 检查清单必须保留名称与关键约束、步骤
+    expect(system).toContain('loadSkill');
+    expect(system).toContain('流程规范');
+    expect(system).toMatch(/<skill name="…">|技能/);
+    expect(system).toContain('检查清单');
   });
 
   it('五节顺序固定：目标 → 重要细节 → 工作状态 → 下一步 → 相关文件', () => {
