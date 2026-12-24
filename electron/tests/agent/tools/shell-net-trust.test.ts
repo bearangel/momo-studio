@@ -25,14 +25,23 @@ import os from 'node:os';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 
-const { effectiveMock, spawnMock } = vi.hoisted(() => ({
+const { effectiveMock, spawnMock, resolveShellSpawnMock } = vi.hoisted(() => ({
   effectiveMock: vi.fn(),
   spawnMock: vi.fn(),
+  resolveShellSpawnMock: vi.fn(),
 }));
 
 vi.mock('../../../src/main/agent/tools/net-trust-bridge', () => ({
   requestEffectiveNetwork: effectiveMock,
 }));
+
+// 捕获 resolveShellSpawn 收到的 opts（接线锁：桥应答 / 桥故障如何驱动 spawn 决策）；
+// 其余导出走真实实现，沙箱状态与设置仍由下方测试钩子注入。
+vi.mock('../../../src/main/sandbox', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/main/sandbox')>();
+  resolveShellSpawnMock.mockImplementation(actual.resolveShellSpawn);
+  return { ...actual, resolveShellSpawn: resolveShellSpawnMock };
+});
 
 // 登录 shell PATH 探测替身（2026-11-04 工具链增补）：返回空串使合并为 no-op，
 // 关键是不经 spawnMock——本文件的 spawn 调用计数与 results[0] 断言专属 bash 通道。
@@ -56,9 +65,20 @@ const IS_DARWIN = process.platform === 'darwin';
 /** 当前平台 wrapped 分支名（结果 sandbox tag 前缀） */
 const WRAPPED = IS_DARWIN ? 'seatbelt' : 'bwrap';
 
-/** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined） */
-function settings(mode: 'strict' | 'permissive', networkPolicy: 'deny' | 'allow') {
-  return { mode, networkPolicy, writePolicy: 'confined' as const };
+/** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined）；
+ * 2026-12-24 起含 openExternalPolicy（默认 request） */
+function settings(
+  mode: 'strict' | 'permissive',
+  networkPolicy: 'deny' | 'allow',
+  openExternalPolicy: 'request' | 'always' = 'request',
+) {
+  return { mode, networkPolicy, writePolicy: 'confined' as const, openExternalPolicy };
+}
+
+/** 取最近一次 resolveShellSpawn 收到的 opts */
+function lastResolveOpts(): unknown {
+  const call = resolveShellSpawnMock.mock.calls[resolveShellSpawnMock.mock.calls.length - 1];
+  return call?.[2];
 }
 
 /** 构造 fake 子进程：capture spawn 后由测试驱动 close（带 stderr 网络 failure 签名） */
@@ -102,6 +122,7 @@ let ctx: ToolContext;
 beforeEach(() => {
   effectiveMock.mockReset();
   spawnMock.mockReset();
+  resolveShellSpawnMock.mockClear();
   lastProfile = null;
   spawnMock.mockImplementation((_shell: string, args: string[]) => {
     // seatbelt spawn 形态 ['-f', profilePath, ...]：spawn 时点读 profile 留证
@@ -187,6 +208,8 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     expectNet('off');
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off`);
     expect(result).toContain('Could not resolve host');
+    // 桥故障时 openExternal 显式给 false（网络与写域仍由设置推导）
+    expect(lastResolveOpts()).toEqual({ openExternal: false });
   });
 
   it('effective 桥故障但设置 allow → 回退推导 net-on（回退读设置非硬编码）', async () => {
@@ -195,6 +218,7 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     const result = await runBashToCompletion();
     expectNet('on');
     expect(result).toContain(`sandbox: ${WRAPPED}/net-on`);
+    expect(lastResolveOpts()).toEqual({ openExternal: false });
   });
 
   it('写域过桥：桥答 writePolicy=full-disk → spawn tag 带 /fdw（bash 通道接线锁）', async () => {
@@ -202,6 +226,41 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     const result = await runBashToCompletion();
     expectNet('off');
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off/fdw`);
+  });
+
+  it('桥查询失败 → resolveShellSpawn 收到 openExternal: false（全局 always 也不放行：宁可打不开）', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow', 'always'));
+    effectiveMock.mockRejectedValue(new Error('IPC 无响应'));
+    const result = await runBashToCompletion();
+    expect(lastResolveOpts()).toEqual({ openExternal: false });
+    expectNet('on');
+    expect(result).not.toContain('/open');
+  });
+
+  it('桥查询成功 → 透传应答里的 openExternal=true', async () => {
+    effectiveMock.mockResolvedValue({
+      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: true,
+    });
+    const result = await runBashToCompletion();
+    expect(lastResolveOpts()).toEqual({
+      networkEnabled: false, extraDirs: [], writeScope: 'confined', openExternal: true,
+    });
+    expectNet('off');
+    // darwin seatbelt 允许时 tag 末尾追加 /open；linux bwrap 不追加
+    expect(result).toContain(`sandbox: ${WRAPPED}/net-off${IS_DARWIN ? '/open' : ''}`);
+  });
+
+  it('桥查询成功 → 透传应答里的 openExternal=false（设置 always 也不由子进程擅自推导为允许）', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow', 'always'));
+    effectiveMock.mockResolvedValue({
+      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false,
+    });
+    const result = await runBashToCompletion();
+    expect(lastResolveOpts()).toEqual({
+      networkEnabled: false, extraDirs: [], writeScope: 'confined', openExternal: false,
+    });
+    expect(result).toContain(`sandbox: ${WRAPPED}/net-off`);
+    expect(result).not.toContain('/open');
   });
 
   it('payload 形状锁：effective 桥返回 {netOn, extraDirs} 两键（v2.5 toolchainOn 字段防复活）', async () => {

@@ -16,9 +16,15 @@
 // 本模块保留 effective 单 op 的子进程桥对端（线协议名与 op 名不变——线协议
 // 铁律：只删字段需两端同 commit，本仓库单仓双端同发）：ShellTools 在 runtime
 // 子进程执行，策略读取必须代理回主进程（子进程不可见 DB 单例）。
+//
+// 2026-12-24 打开外部应用同意（设计 §5.1/§5.3）：effective 载荷新增 openExternal。
+// 有效态单一判定点：允许 = 全局 openExternalPolicy === 'always'，或该命令所属的
+// 聊天会话有会话授权（isSessionOpenGranted；子链流经 resolveStreamOwner 解析到同一
+// 聊天会话，所以「本会话允许」覆盖它派发的子 agent）。
 import { getSandboxSettings } from './settings';
 import type { SandboxWritePolicy } from './types';
 import { getGrantedDirs } from './write-grant';
+import { isSessionOpenGranted } from './open-grant';
 import { resolveStreamOwner } from '../storage/messages/repo';
 
 export type { NetworkPolicy } from './settings';
@@ -34,7 +40,15 @@ interface NetTrustOpMsg {
 }
 
 export type NetTrustOpResult =
-  | { ok: true; payload: { netOn: boolean; extraDirs: string[]; writePolicy: SandboxWritePolicy } }
+  | {
+      ok: true;
+      payload: {
+        netOn: boolean;
+        extraDirs: string[];
+        writePolicy: SandboxWritePolicy;
+        openExternal: boolean;
+      };
+    }
   | { ok: false; error: string };
 
 function parseNetTrustOpMsg(msg: unknown): NetTrustOpMsg | null {
@@ -79,8 +93,11 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // hard-gate §4.1 的三层合成回退两层——会话 ∪ 工作空间。授权卡按实际
     // 被拦目录授权，预置机制无存在必要）。字段形状不变。
     const extraDirs = getGrantedDirs(sessionId, parsed.workspaceId ?? null);
+    // 打开外部应用有效态（2026-12-24 设计 §5.1 单点判定）：全局 always ∪ 会话授权。
+    // 会话解析失败（streamSessionId 查不到消息行）时 sessionId 为 null → 只看全局。
+    const openExternal = settings.openExternalPolicy === 'always' || isSessionOpenGranted(sessionId);
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
-    return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy } };
+    return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal } };
   } catch (err) {
     return { ok: false, error: `网络策略读取失败: ${err instanceof Error ? err.message : String(err)}` };
   }

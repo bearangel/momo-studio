@@ -40,6 +40,10 @@ export interface EffectiveNetworkDecision {
   /** 写域（spec 2026-11-05 §5.5）：旧主进程应答缺键/脏值按 'confined' 兜底——
    *  混跑安全方向铁律：缺字段绝不放大写域 */
   writePolicy: SandboxWritePolicy;
+  /** 打开外部应用有效态（2026-12-24 设计 §5.3）：请求侧无此字段，由 requestEffectiveNetwork
+   *  按 payload.openExternal === true 规范化后恒填布尔；旧主进程应答缺键/脏值 → false
+   *  （宁可打不开，不可默认放行）。类型上可选避免既有测试夹具逐个补字段；消费方一律 === true 判定。 */
+  openExternal?: boolean;
 }
 
 interface PendingEntry {
@@ -104,6 +108,9 @@ export function requestEffectiveNetwork(
           ? p.extraDirs.filter((d): d is string => typeof d === 'string')
           : [],
         writePolicy: p.writePolicy === 'full-disk' ? 'full-disk' : 'confined',
+        // 打开外部应用（2026-12-24 设计 §5.3）：两端混跑安全——旧主进程应答缺键 → false；
+        // 只有严格布尔 true 才算允许（脏值如字符串 'true' 一律按关）
+        openExternal: p.openExternal === true,
       };
     });
 }

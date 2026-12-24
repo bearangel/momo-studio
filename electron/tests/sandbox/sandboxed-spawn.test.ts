@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveSandboxedSpawn } from '../../src/main/sandbox';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
+import { OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
 
 const ARGV = [process.execPath, '/tmp/momo-boot-fake.js', '/ws'];
 
@@ -119,5 +120,49 @@ describe('resolveSandboxedSpawn 写域接线（2026-11-05 spec §5.5：主进程
     expect(profile).toContain('(deny file-write* (subpath "/System"))');
     expect(profile).not.toContain('(deny file-write* (subpath "/"))');
     try { fs.unlinkSync(plan.args[1]!); } catch { /* 清理容错 */ }
+  });
+});
+
+// 2026-12-24 打开外部应用同意设计 §5.3：run_js 通道没有会话上下文，只跟随全局 always。
+describe('resolveSandboxedSpawn 打开外部应用（2026-12-24 §5.3：只跟随全局 always）', () => {
+  it.skipIf(process.platform !== 'darwin')('全局 always → profile 不含拒绝服务、tag 以 /open 结尾；否则反之', () => {
+    __setSandboxStateForTest(probeState('seatbelt', null));
+    // 默认 request：未允许 → 三条拒绝服务在 profile 里，tag 不带 /open
+    const off = resolveSandboxedSpawn('/ws', ARGV);
+    if (off.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(off.tag).toBe('seatbelt/net-off');
+    const offProfile = fs.readFileSync(off.args[1]!, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(offProfile).toContain(service);
+    try { fs.unlinkSync(off.args[1]!); } catch { /* 清理容错 */ }
+
+    // 全局 always → 允许：无拒绝服务，tag 末尾 /open
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always',
+    });
+    const on = resolveSandboxedSpawn('/ws', ARGV);
+    if (on.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(on.tag).toBe('seatbelt/net-off/open');
+    const onProfile = fs.readFileSync(on.args[1]!, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(onProfile).not.toContain(service);
+    try { fs.unlinkSync(on.args[1]!); } catch { /* 清理容错 */ }
+
+    // full-disk + always：/fdw 与 /open 次序固定
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'deny', writePolicy: 'full-disk', openExternalPolicy: 'always',
+    });
+    const onFdw = resolveSandboxedSpawn('/ws', ARGV);
+    if (onFdw.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(onFdw.tag).toBe('seatbelt/net-off/fdw/open');
+    try { fs.unlinkSync(onFdw.args[1]!); } catch { /* 清理容错 */ }
+  });
+
+  it.skipIf(process.platform !== 'linux')('linux / bwrap：全局 always 也不追加 /open', () => {
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always',
+    });
+    __setSandboxStateForTest(probeState('bwrap', null));
+    const plan = resolveSandboxedSpawn('/ws', ARGV);
+    if (plan.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(plan.tag).toBe('bwrap/net-off');
   });
 });

@@ -66,16 +66,18 @@ describe('sandbox/settings（testOverride）', () => {
       mode: 'permissive',
       networkPolicy: 'deny',
       writePolicy: 'confined',
+      openExternalPolicy: 'request',
     });
     expect(readRawGlobal().sandboxNetworkPolicy).toBeUndefined();
   });
 
-  it('override 置 null 后走 DB，缺省 strict / allow / confined（双态时代新默认 + 写域安全缺省）', () => {
+  it('override 置 null 后走 DB，缺省 strict / allow / confined / request（双态时代新默认 + 写域与打开外部应用安全缺省）', () => {
     __setSandboxSettingsForTest(null);
     expect(getSandboxSettings()).toEqual({
       mode: 'strict',
       networkPolicy: 'allow',
       writePolicy: 'confined',
+      openExternalPolicy: 'request',
     });
   });
 });
@@ -95,6 +97,7 @@ describe('sandbox/settings kv 懒迁移（修订 B：双态收敛）', () => {
       mode: 'strict',
       networkPolicy: 'allow',
       writePolicy: 'confined',
+      openExternalPolicy: 'request',
     });
     const raw = readRawGlobal();
     expect(raw.sandboxNetworkPolicy).toBe('allow'); // 新键已写
@@ -158,22 +161,23 @@ describe('sandbox/settings 既有行为保持（v2.4 基线）', () => {
   });
 });
 
-describe('sandbox/settings 形状锁（v2.5 工具链机制移除 + 2026-11-05 写域三键化）', () => {
+describe('sandbox/settings 形状锁（v2.5 工具链机制移除 + 2026-11-05 写域三键化 + 2026-12-24 打开外部应用）', () => {
   // 抗复活锁：v2.5 移除后 SandboxSettings 不再出现 toolchain* 字段（保留防回潮）；
-  // 2026-11-05 全盘可写（spec §5.1）起合法形状扩为三键 mode/networkPolicy/writePolicy。
+  // 2026-11-05 全盘可写（spec §5.1）起合法形状扩为三键 mode/networkPolicy/writePolicy；
+  // 2026-12-24 打开外部应用同意（设计 §5.1）新增 openExternalPolicy 为第四键。
   // 测试同时覆盖 testOverride 与 DB 两条读路径，确保双源同形。
-  it('testOverride 注入的 SandboxSettings 恰含 mode/networkPolicy/writePolicy 三键', () => {
+  it('testOverride 注入的 SandboxSettings 恰含 mode/networkPolicy/writePolicy/openExternalPolicy 四键', () => {
     __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'full-disk' });
     const s = getSandboxSettings();
-    expect(Object.keys(s).sort()).toEqual(['mode', 'networkPolicy', 'writePolicy']);
+    expect(Object.keys(s).sort()).toEqual(['mode', 'networkPolicy', 'openExternalPolicy', 'writePolicy']);
     expect(s).not.toHaveProperty('toolchainPolicy');
     expect(s).not.toHaveProperty('toolchainDirs');
   });
 
-  it('DB 通路读出的 SandboxSettings 恰含 mode/networkPolicy/writePolicy 三键', () => {
+  it('DB 通路读出的 SandboxSettings 恰含 mode/networkPolicy/writePolicy/openExternalPolicy 四键', () => {
     __setSandboxSettingsForTest(null);
     const s = getSandboxSettings();
-    expect(Object.keys(s).sort()).toEqual(['mode', 'networkPolicy', 'writePolicy']);
+    expect(Object.keys(s).sort()).toEqual(['mode', 'networkPolicy', 'openExternalPolicy', 'writePolicy']);
     expect(s).not.toHaveProperty('toolchainPolicy');
     expect(s).not.toHaveProperty('toolchainDirs');
   });
@@ -211,5 +215,42 @@ describe('sandbox/settings writePolicy（2026-11-05 全盘可写 spec §5.1）',
     } finally {
       __setSandboxSettingsForTest(null);
     }
+  });
+});
+
+describe('sandbox/settings openExternalPolicy（2026-12-24 打开外部应用同意设计 §5.1）', () => {
+  it('缺失键 → request 并写回 global_settings', () => {
+    __setSandboxSettingsForTest(null);
+    expect(getSandboxSettings().openExternalPolicy).toBe('request');
+    expect(readRawGlobal().sandboxOpenExternalPolicy).toBe('request'); // 迁移已落库
+    expect(getGlobalSettings().sandboxOpenExternalPolicy).toBe('request'); // crud 透传可读
+  });
+
+  it('脏值（ask / true）→ request 并写回', () => {
+    for (const dirty of ['ask', true] as const) {
+      writeRawGlobal({ sandboxOpenExternalPolicy: dirty });
+      __setSandboxSettingsForTest(null);
+      expect(getSandboxSettings().openExternalPolicy).toBe('request');
+      expect(readRawGlobal().sandboxOpenExternalPolicy).toBe('request');
+    }
+  });
+
+  it('合法值 always 透传、不写回', () => {
+    writeRawGlobal({
+      sandboxNetworkPolicy: 'allow',
+      sandboxWritePolicy: 'confined',
+      sandboxOpenExternalPolicy: 'always',
+    });
+    __setSandboxSettingsForTest(null);
+    const before = JSON.stringify(readRawGlobal());
+    expect(getSandboxSettings().openExternalPolicy).toBe('always');
+    expect(JSON.stringify(readRawGlobal())).toBe(before); // 未触发任何迁移写回
+    expect(getGlobalSettings().sandboxOpenExternalPolicy).toBe('always');
+  });
+
+  it('设置面板写入路径：updateGlobalSettings({ sandboxOpenExternalPolicy }) 后读回生效', () => {
+    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    expect(getGlobalSettings().sandboxOpenExternalPolicy).toBe('always');
+    expect(getSandboxSettings().openExternalPolicy).toBe('always');
   });
 });

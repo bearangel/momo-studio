@@ -7,6 +7,7 @@
 import { getDb } from '../storage/db';
 import { getSessionSettings } from '../storage/sessions/repo';
 import type { FileIoMode } from '../files/file-io/types';
+import type { SandboxOpenExternalPolicy } from '../sandbox/types';
 
 /** 默认模型引用：指向某供应商模型列表中的一个模型 */
 export interface DefaultModelRef {
@@ -61,6 +62,13 @@ export interface GlobalSettings {
    * updateGlobalSettings 读改写合并烤进 JSON，污染迁移判定（sandboxNetworkPolicy 先例）。
    */
   sandboxWritePolicy?: 'confined' | 'full-disk';
+  /**
+   * 打开外部应用策略（2026-12-24 打开外部应用同意设计 §5.1）：request=需要时询问
+   * （默认）/ always=始终允许。读侧只在 kv 有行时透传（缺省 undefined），迁移收敛在
+   * sandbox/settings.ts——此处给默认值会被 updateGlobalSettings 读改写合并烤进 JSON，
+   * 污染迁移判定（sandboxNetworkPolicy / sandboxWritePolicy 先例）。
+   */
+  sandboxOpenExternalPolicy?: SandboxOpenExternalPolicy;
   /** v2.5：变更账本 workspace 级 blob 配额（MB，按 1024² 换算）；默认 200。 */
   journalQuotaMb?: number;
   /**
@@ -141,6 +149,7 @@ export function getGlobalSettings(): GlobalSettings {
     sandboxToolchainPolicy: parsed.sandboxToolchainPolicy,
     sandboxToolchainDirs: parsed.sandboxToolchainDirs,
     sandboxWritePolicy: parsed.sandboxWritePolicy,
+    sandboxOpenExternalPolicy: parsed.sandboxOpenExternalPolicy,
     journalQuotaMb: parsed.journalQuotaMb ?? DEFAULT_JOURNAL_QUOTA_MB,
     cycleHardTimeoutMin: parsed.cycleHardTimeoutMin ?? DEFAULT_CYCLE_HARD_TIMEOUT_MIN,
     fileIo: parsed.fileIo,

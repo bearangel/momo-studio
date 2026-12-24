@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveShellSpawn, sandboxInstallHint } from '../../src/main/sandbox';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
+import { OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
 
 /** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined） */
 function settings(mode: 'strict' | 'permissive', networkPolicy: 'deny' | 'allow') {
@@ -25,6 +26,8 @@ const linuxAvail = { platform: 'linux' as NodeJS.Platform, sandboxTool: 'bwrap' 
 const linuxMissing = { ...linuxAvail, sandboxTool: null, toolVersion: null, available: false, unavailableReason: 'bwrap 未安装' };
 const winState = { platform: 'win32' as NodeJS.Platform, sandboxTool: null, toolVersion: null, available: false,
   unavailableReason: null, windowsShell: 'pwsh.exe', executionPolicy: 'Restricted', probedAt: 0 };
+const darwinSeatbelt = { platform: 'darwin' as NodeJS.Platform, sandboxTool: 'seatbelt' as const, toolVersion: null,
+  available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0 };
 
 beforeEach(() => { __setSandboxSettingsForTest(null); __setSandboxStateForTest(null); });
 
@@ -148,7 +151,7 @@ describe('resolveShellSpawn 平台分支（既有基线）', () => {
         '$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\nWrite-Output hi',
       ]);
       expect(plan.tag).toBe('win-powershell');
-    } finally { desc && Object.defineProperty(process, 'platform', desc); }
+    } finally { if (desc) Object.defineProperty(process, 'platform', desc); }
   });
 
   it('win32（platform mock）：无论双态/opts 如何，winpolicy 均不消费网络布尔（Windows 核实结论锁）', () => {
@@ -165,7 +168,7 @@ describe('resolveShellSpawn 平台分支（既有基线）', () => {
         if (plan.kind !== 'plain') return;
         expect(plan.tag).toBe('win-powershell'); // tag 恒定——无 net-off 概念，信任门永不触发
       }
-    } finally { desc && Object.defineProperty(process, 'platform', desc); }
+    } finally { if (desc) Object.defineProperty(process, 'platform', desc); }
   });
 
   it('darwin（platform mock）+ seatbelt 可用 → wrapped + profile 文件已写 + 登记 cleanupFiles', () => {
@@ -187,7 +190,7 @@ describe('resolveShellSpawn 平台分支（既有基线）', () => {
       expect(fs.existsSync(profile)).toBe(true);
       expect(plan.cleanupFiles).toEqual([profile]);
       fs.rmSync(profile, { force: true });
-    } finally { desc && Object.defineProperty(process, 'platform', desc); }
+    } finally { if (desc) Object.defineProperty(process, 'platform', desc); }
   });
 
   it('extraDirs 动态授权进 profile（授权后下一次调用立即生效，spec §6.2）', () => {
@@ -204,7 +207,7 @@ describe('resolveShellSpawn 平台分支（既有基线）', () => {
       const profile = fs.readFileSync(plan.args[1] as string, 'utf-8');
       expect(profile).toContain('(allow file-write* (subpath "/tmp/granted-dir"))');
       fs.rmSync(plan.args[1] as string, { force: true });
-    } finally { desc && Object.defineProperty(process, 'platform', desc); }
+    } finally { if (desc) Object.defineProperty(process, 'platform', desc); }
   });
 });
 
@@ -235,7 +238,7 @@ describe('sandboxInstallHint（blocked 文案按平台分支，主机验收 P0 �
       expect(plan.reason).toContain('沙箱未探测');
       expect(plan.reason).toContain('内置');
       expect(plan.reason).not.toContain('apt install');
-    } finally { desc && Object.defineProperty(process, 'platform', desc); }
+    } finally { if (desc) Object.defineProperty(process, 'platform', desc); }
   });
 });
 
@@ -266,5 +269,78 @@ describe('resolveShellSpawn 写域接线（2026-11-05 spec §5.5：opts.writeSco
     const plan = resolveShellSpawn(tmp, 'x');
     if (plan.kind !== 'wrapped') throw new Error('应 wrapped');
     expect(plan.tag).toBe('bwrap/net-on');
+  });
+});
+
+describe('resolveShellSpawn 打开外部应用接线（2026-12-24 §5.3：opts.openExternal 过桥优先 / settings 推导回退）', () => {
+  beforeEach(() => { setPlatform('darwin'); });
+  afterEach(restorePlatform);
+
+  it('接线锁：opts.openExternal=true → tag 以 /open 结尾、profile 不含拒绝服务', () => {
+    __setSandboxStateForTest(darwinSeatbelt);
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    const plan = resolveShellSpawn(tmp, 'x', { openExternal: true });
+    if (plan.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(plan.tag).toBe('seatbelt/net-on/open');
+    expect(plan.tag.endsWith('/open')).toBe(true);
+    const profile = fs.readFileSync(plan.args[1] as string, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(profile).not.toContain(service);
+    fs.rmSync(plan.args[1] as string, { force: true });
+    // full-disk + 允许：两段后缀按 /fdw/open 次序
+    const fdwPlan = resolveShellSpawn(tmp, 'x', { openExternal: true, writeScope: 'full-disk' });
+    if (fdwPlan.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(fdwPlan.tag).toBe('seatbelt/net-on/fdw/open');
+    fs.rmSync(fdwPlan.args[1] as string, { force: true });
+  });
+
+  it('opts.openExternal=false → tag 逐字不变（confined 与 full-disk 各一）', () => {
+    __setSandboxStateForTest(darwinSeatbelt);
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    const confined = resolveShellSpawn(tmp, 'x', { openExternal: false });
+    if (confined.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(confined.tag).toBe('seatbelt/net-on');
+    const confinedProfile = fs.readFileSync(confined.args[1] as string, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(confinedProfile).toContain(service);
+    fs.rmSync(confined.args[1] as string, { force: true });
+    const fullDisk = resolveShellSpawn(tmp, 'x', { openExternal: false, writeScope: 'full-disk' });
+    if (fullDisk.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(fullDisk.tag).toBe('seatbelt/net-on/fdw');
+    fs.rmSync(fullDisk.args[1] as string, { force: true });
+  });
+
+  it('未传 opts → 按全局设置推导（always → /open 且无拒绝服务；request → 不追加且含拒绝服务）', () => {
+    __setSandboxStateForTest(darwinSeatbelt);
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'always',
+    });
+    const on = resolveShellSpawn(tmp, 'x');
+    if (on.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(on.tag).toBe('seatbelt/net-on/open');
+    const onProfile = fs.readFileSync(on.args[1] as string, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(onProfile).not.toContain(service);
+    fs.rmSync(on.args[1] as string, { force: true });
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'request',
+    });
+    const off = resolveShellSpawn(tmp, 'x');
+    if (off.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(off.tag).toBe('seatbelt/net-on');
+    const offProfile = fs.readFileSync(off.args[1] as string, 'utf-8');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(offProfile).toContain(service);
+    fs.rmSync(off.args[1] as string, { force: true });
+  });
+
+  it('linux / bwrap：即使允许也不追加 /open', () => {
+    setPlatform('linux');
+    __setSandboxStateForTest(linuxAvail);
+    __setSandboxSettingsForTest({
+      mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'always',
+    });
+    const fromSettings = resolveShellSpawn(tmp, 'x');
+    if (fromSettings.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(fromSettings.tag).toBe('bwrap/net-on');
+    const fromOpts = resolveShellSpawn(tmp, 'x', { openExternal: true });
+    if (fromOpts.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(fromOpts.tag).toBe('bwrap/net-on');
   });
 });

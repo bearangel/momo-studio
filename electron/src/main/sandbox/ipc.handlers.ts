@@ -24,11 +24,17 @@ import {
 import { broadcastWriteGrantDenied } from '../agent/runtime-registry';
 import { setToolGateHandler, setHumanAnswerDelivery } from '../task/lifecycle-runs';
 import { deliverHumanAnswer } from '../task/human-answer-inject';
-import type { SandboxMode, SandboxWritePolicy } from './types';
+import type { SandboxMode, SandboxOpenExternalPolicy, SandboxWritePolicy } from './types';
 
 export interface SandboxInfo {
   state: SandboxProbeState | null;
-  settings: { mode: SandboxMode; networkPolicy: NetworkPolicy; writePolicy: SandboxWritePolicy };
+  settings: {
+    mode: SandboxMode;
+    networkPolicy: NetworkPolicy;
+    writePolicy: SandboxWritePolicy;
+    /** 打开外部应用策略（2026-12-24 设计 §5.1）：request=需要时询问 / always=始终允许 */
+    openExternalPolicy: SandboxOpenExternalPolicy;
+  };
   installCommand: string | null;
   bwrapPromptDismissed: boolean;
   winPolicyPromptDismissed: boolean;

@@ -8,6 +8,9 @@ export type SandboxMode = 'strict' | 'permissive';
 /** 沙箱写域（2026-11-05 全盘可写 spec §5.3）：confined=workspace+tmp+动态授权（现行，默认安全方向）；full-disk=除 OS 核心目录外全盘可写 */
 export type SandboxWritePolicy = 'confined' | 'full-disk';
 
+/** 打开外部应用策略（2026-12-24 设计 §5.1）：request=需要时询问（默认）；always=始终允许 */
+export type SandboxOpenExternalPolicy = 'request' | 'always';
+
 /** platform 无关沙箱策略（buildPolicy 产出；所有路径均为 realpath 解析后的绝对路径） */
 export interface ShellSandboxPolicy {
   workspaceDir: string;

@@ -34,7 +34,12 @@ export function sandboxInstallHint(platform: NodeJS.Platform): string {
 export function resolveShellSpawn(
   workspaceDir: string,
   command: string,
-  opts?: { networkEnabled?: boolean; extraDirs?: string[]; writeScope?: SandboxWritePolicy },
+  opts?: {
+    networkEnabled?: boolean;
+    extraDirs?: string[];
+    writeScope?: SandboxWritePolicy;
+    openExternal?: boolean;
+  },
 ): SpawnPlan {
   const settings = getSandboxSettings();
   // v2.4.x 网络态（2026-09-13 修订 B 双态化）：有效网络态 netOn =
@@ -47,10 +52,14 @@ export function resolveShellSpawn(
   // opts.writeScope 显式传入（与 networkEnabled 同构）；未传（既有调用方/单测）
   // 按 settings 双态推导回退
   const writeScope = opts?.writeScope ?? settings.writePolicy;
+  // 打开外部应用（2026-12-24 设计 §5.3）：子进程调用方（shell-background）经
+  // net-trust 桥拿到有效态（全局 always ∪ 会话授权）后以 opts.openExternal 显式传入；
+  // 未传（既有调用方/单测）按全局设置推导（只认 always；会话授权无上下文、不在本模块）。
+  const allowOpenExternal = opts?.openExternal ?? (settings.openExternalPolicy === 'always');
   // 写授权目录（2026-10-04 修订：v2.5 预置清单随工具链机制移除，仅剩动态
   // 授权层 extraDirs——主进程两层合成回传，卡授权后下一次 spawn 立即生效）。
   const extraWriteDirs = opts?.extraDirs ?? [];
-  const policy = buildPolicy(workspaceDir, networkEnabled, extraWriteDirs, writeScope);
+  const policy = buildPolicy(workspaceDir, networkEnabled, extraWriteDirs, writeScope, allowOpenExternal);
 
   if (process.platform === 'win32') {
     const shell = getSandboxState()?.windowsShell ?? 'powershell.exe';
@@ -75,18 +84,21 @@ export function resolveShellSpawn(
     return {
       kind: 'wrapped', shell: 'bwrap',
       args: [...buildBwrapArgs(policy), '/bin/bash', '-c', command],
+      // Linux 不消费打开外部应用（与 macOS 不对齐，设计 §5.2/§5.9）：tag 不追加 /open
       tag: `bwrap/${netTag}${fdwTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [],
     };
   }
   if (process.platform === 'darwin' && state?.sandboxTool === 'seatbelt') {
     const profilePath = path.join(os.tmpdir(), `momo-sb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sb`);
     fs.writeFileSync(profilePath, renderSeatbeltProfile(policy), 'utf-8');
+    // 允许时 tag 末尾追加 /open（2026-12-24 设计 §5.7）：Task 5 按后缀判是否已同意
+    const openTag = allowOpenExternal ? '/open' : '';
     return {
       kind: 'wrapped', shell: 'sandbox-exec',
       // -f 从文件读 profile（-p 会把参数整串当 SBPL 源码解析——传路径即
       // 「unbound variable」exit 65，macOS 主机实测；probe 冒烟的 -p 是内联字符串，语义不同）
       args: ['-f', profilePath, '/bin/bash', '-c', command],
-      tag: `seatbelt/${netTag}${fdwTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [profilePath],
+      tag: `seatbelt/${netTag}${fdwTag}${openTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [profilePath],
     };
   }
 
@@ -111,7 +123,10 @@ export function resolveShellSpawn(
 export function resolveSandboxedSpawn(workspaceDir: string, argv: string[]): SpawnPlan {
   if (argv.length === 0) throw new Error('resolveSandboxedSpawn: argv 不能为空');
   const settings = getSandboxSettings();
-  const policy = buildPolicy(workspaceDir, false, [], settings.writePolicy);
+  // 打开外部应用（2026-12-24 设计 §5.3）：run_js 通道没有会话上下文，只跟随全局
+  // always（会话授权不在本通道生效）
+  const allowOpenExternal = settings.openExternalPolicy === 'always';
+  const policy = buildPolicy(workspaceDir, false, [], settings.writePolicy, allowOpenExternal);
   if (process.platform === 'win32') {
     // Windows 无 OS 沙箱（与 resolveShellSpawn win32 分支同基线）：直跑 + tag 标注
     return { kind: 'plain', shell: argv[0]!, args: argv.slice(1), tag: 'win-plain/net-off' };
@@ -123,16 +138,18 @@ export function resolveSandboxedSpawn(workspaceDir: string, argv: string[]): Spa
     return {
       kind: 'wrapped', shell: 'bwrap',
       args: [...buildBwrapArgs(policy), ...argv],
+      // Linux 不消费打开外部应用：tag 不追加 /open
       tag: `bwrap/net-off${fdwTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [],
     };
   }
   if (process.platform === 'darwin' && state?.sandboxTool === 'seatbelt') {
     const profilePath = path.join(os.tmpdir(), `momo-sbx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sb`);
     fs.writeFileSync(profilePath, renderSeatbeltProfile(policy), 'utf-8');
+    const openTag = allowOpenExternal ? '/open' : '';
     return {
       kind: 'wrapped', shell: 'sandbox-exec',
       args: ['-f', profilePath, ...argv],
-      tag: `seatbelt/net-off${fdwTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [profilePath],
+      tag: `seatbelt/net-off${fdwTag}${openTag}`, envAdditions: cacheEnvAdditions(policy.tmpDir), cleanupFiles: [profilePath],
     };
   }
   const reason = state?.unavailableReason ?? '沙箱未探测';
@@ -145,4 +162,4 @@ export function resolveSandboxedSpawn(workspaceDir: string, argv: string[]): Spa
 export { __setSandboxStateForTest, getSandboxState, reprobeSandbox } from './probe';
 export type { SandboxProbeState, CmdRunner } from './probe';
 export { __setSandboxSettingsForTest, getSandboxSettings } from './settings';
-export type { SpawnPlan, ShellSandboxPolicy, SandboxMode } from './types';
+export type { SpawnPlan, ShellSandboxPolicy, SandboxMode, SandboxOpenExternalPolicy } from './types';

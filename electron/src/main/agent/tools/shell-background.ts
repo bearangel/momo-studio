@@ -175,13 +175,20 @@ export async function prepareShellSpawn(
   const plan = resolveShellSpawn(
     ctx.workspaceDir,
     command,
-    net === null ? undefined : {
+    net === null ? {
+      // 桥故障（非 fork 环境 / 超时）：开放外部应用一律关（宁可打不开，不可默认放行，
+      // 2026-12-24 设计 §5.3）——显式给 false 压过 settings 的 always 推导；网络与写域
+      // 不传，照旧由 resolveShellSpawn 读设置推导。
+      openExternal: false,
+    } : {
       networkEnabled: net.netOn,
       // 动态授权目录（extraDirs，两层合成）——授权卡放行后下一次 spawn 立即生效
       extraDirs: net.extraDirs,
       // 写域过桥（spec 2026-11-05 §5.5）：与 networkEnabled 同构——子进程不可见
       // settings DB，有效写域经桥显式传入
       writeScope: net.writePolicy,
+      // 打开外部应用过桥（2026-12-24 设计 §5.3）：主进程有效态单点判定后显式传入
+      openExternal: net.openExternal === true,
     },
   );
   if (plan.kind === 'blocked') throw new Error(plan.reason);

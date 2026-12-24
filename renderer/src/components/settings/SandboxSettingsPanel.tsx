@@ -52,6 +52,8 @@ export function SandboxSettingsPanel() {
         mode: patch.sandboxMode ?? info.settings.mode,
         networkPolicy: patch.sandboxNetworkPolicy ?? info.settings.networkPolicy,
         writePolicy: patch.sandboxWritePolicy ?? info.settings.writePolicy,
+        // 打开外部应用（Task 4 只补必填字段透传；设置项读写由 Task 9 落）
+        openExternalPolicy: info.settings.openExternalPolicy,
       },
     });
     // IPC 拒绝不冒泡 unhandled rejection（乐观 UI 弱一致，下次拉取自然校正）

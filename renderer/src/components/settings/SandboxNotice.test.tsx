@@ -53,7 +53,7 @@ function makeInfo(overrides?: Partial<SandboxInfo>): SandboxInfo {
       executionPolicy: null,
       probedAt: 1757500000000,
     },
-    settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' },
+    settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'request' },
     installCommand: 'sudo apt install bubblewrap',
     bwrapPromptDismissed: false,
     winPolicyPromptDismissed: false,
@@ -445,7 +445,7 @@ describe('SandboxNotice：netOff 拦截卡', () => {
   });
 
   it('policy=allow + netBlockedSeen → 不渲染（全放行下无引导诉求）', async () => {
-    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined' } }));
+    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'request' } }));
     act(() => {
       useStreamStore.setState({ netBlockedSeen: true });
     });

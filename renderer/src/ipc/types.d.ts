@@ -1344,6 +1344,11 @@ export interface GlobalSettings {
   /** 沙箱写域（2026-11-05 全盘可写 spec §5.1）：confined=workspace+tmp+动态授权（默认安全缺省）；full-disk=除 OS 核心目录外全盘可写 */
   sandboxWritePolicy?: 'confined' | 'full-disk';
   /**
+   * 打开外部应用策略（2026-12-24 打开外部应用同意设计 §5.1）：request=需要时询问（默认）/
+   * always=始终允许。缺省语义在 electron 端 sandbox/settings 解析——此处不设默认值。
+   */
+  sandboxOpenExternalPolicy?: SandboxOpenExternalPolicy;
+  /**
    * v2.5：沙箱工具链目录写入策略。**2026-10-04 随工具链机制整体移除**（硬门控
    * 授权卡取代）：本字段不再被生产消费；存量 JSON 键留存不读不写（回滚安全）。
    */
@@ -2579,6 +2584,9 @@ export type NetworkPolicy = 'deny' | 'allow';
 /** 沙箱写域，与 electron 端 sandbox/types.ts 的 SandboxWritePolicy 对齐（2026-11-05 全盘可写） */
 export type SandboxWritePolicy = 'confined' | 'full-disk';
 
+/** 打开外部应用策略，与 electron 端 sandbox/types.ts 的 SandboxOpenExternalPolicy 对齐（2026-12-24） */
+export type SandboxOpenExternalPolicy = 'request' | 'always';
+
 /** 文件访问模式（与 electron 端 file-io/types.ts 对齐，spec 2026-11-11 §5） */
 export type FileIoMode = 'direct' | 'proxy' | 'auto';
 
@@ -2616,6 +2624,7 @@ export interface SandboxInfo {
     mode: SandboxMode;
     networkPolicy: NetworkPolicy;
     writePolicy: SandboxWritePolicy;
+    openExternalPolicy: SandboxOpenExternalPolicy;
   };
   /** 手动安装指引命令（包管理器探测失败为 null） */
   installCommand: string | null;

@@ -55,6 +55,7 @@ import {
   type SandboxProbeState,
 } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-sandbox-ipc-test-${Date.now()}`);
@@ -126,6 +127,7 @@ describe('sandbox:getState', () => {
       mode: 'strict',
       networkPolicy: 'allow',
       writePolicy: 'confined',
+      openExternalPolicy: 'request',
     });
     expect(info.state).toBeNull();
     expect(info.installCommand).toBe('sudo apt install bubblewrap');
@@ -162,6 +164,16 @@ describe('sandbox:getState', () => {
     const info = (await ipcHandlers.get('sandbox:getState')!()) as SandboxInfo;
 
     expect(info.state).toEqual(st);
+  });
+
+  it('settings 含 openExternalPolicy（默认 request；写入 always 后返回 always）', async () => {
+    const handler = ipcHandlers.get('sandbox:getState')!;
+    const dflt = (await handler()) as SandboxInfo;
+    expect(dflt.settings.openExternalPolicy).toBe('request');
+
+    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    const info = (await handler()) as SandboxInfo;
+    expect(info.settings.openExternalPolicy).toBe('always');
   });
 });
 
@@ -362,7 +374,6 @@ describe('installBwrapViaPkexec', () => {
     // 不真跑 120s——读源码 ipc.handlers.ts 锁定 120_000 超时常量，且断言 defaultRunner（2s）未被引用。
     // 这是 review Finding 的根因防护：probe.ts defaultRunner 是 2s（bwrap --version 毫秒级探测），
     // 装包（polkit 密码弹窗 + 包下载）秒~分钟级，复用必然 SIGKILL。
-    const fs = require('node:fs') as typeof import('node:fs');
     const src = fs.readFileSync(
       path.join(__dirname, '../../src/main/sandbox/ipc.handlers.ts'),
       'utf-8',

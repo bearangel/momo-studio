@@ -3,7 +3,8 @@
 // 2026-10-03 extraDirs）。v2.5 工具链授权机制（policy 开关 + 预置清单）已整体
 // 移除：toolchainOn 字段已从契约下线；2026-11-05 全盘可写（spec §5.5）起
 // payload = { netOn, extraDirs, writePolicy } 三字段——writePolicy 随 settings
-// 下行，子进程桥规范化兜底 confined（新旧混跑安全）。
+// 下行，子进程桥规范化兜底 confined（新旧混跑安全）。2026-12-24 打开外部应用
+// 同意（设计 §5.1/§5.3）起 payload 新增 openExternal = 全局 always ∪ 会话授权。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,11 +30,17 @@ import {
   grantWriteDirs,
   __clearWriteGrantsForTest,
 } from '../../src/main/sandbox/write-grant';
+import { grantSessionOpen } from '../../src/main/sandbox/open-grant';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
-/** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined） */
-function settings(mode: 'strict' | 'permissive', networkPolicy: 'deny' | 'allow') {
-  return { mode, networkPolicy, writePolicy: 'confined' as const };
+/** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined）；
+ * 2026-12-24 起含 openExternalPolicy（默认 request） */
+function settings(
+  mode: 'strict' | 'permissive',
+  networkPolicy: 'deny' | 'allow',
+  openExternalPolicy: 'request' | 'always' = 'request',
+) {
+  return { mode, networkPolicy, writePolicy: 'confined' as const, openExternalPolicy };
 }
 
 const SSN = 'ssn-trust-1';
@@ -58,13 +65,13 @@ describe('handleNetTrustOp（effective 单 op 路由，修订 B 双态 + v2.5 �
   it('policy=allow → { ok:true, payload:{ netOn:true, extraDirs:[] } }', async () => {
     __setSandboxSettingsForTest(settings('strict', 'allow'));
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'r1', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined' } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false } });
   });
 
   it('policy=deny → { ok:true, payload:{ netOn:false, extraDirs:[] } }', async () => {
     __setSandboxSettingsForTest(settings('strict', 'deny'));
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'r2', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: false, extraDirs: [], writePolicy: 'confined' } });
+    expect(r).toEqual({ ok: true, payload: { netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false } });
   });
 
   it('载荷非对象 → ok:false（中文错误，不裸抛）', async () => {
@@ -112,7 +119,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
       type: 'net-trust-op', requestId: 'e1', op: 'effective',
       streamSessionId: SSN, workspaceId: 'ws-a',
     });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: ['/tmp/ws-grant'], writePolicy: 'confined' } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: ['/tmp/ws-grant'], writePolicy: 'confined', openExternal: false } });
   });
 
   it('streamSessionId 经 messages 映射命中 → session 层参与合成', async () => {
@@ -153,7 +160,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
   it('旧载荷（无 workspaceId）→ extraDirs 恒空数组不抛错（兼容铁律）', async () => {
     grantWriteDirs('workspace', 'ws-a', ['/tmp/ws-grant']);
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'e3', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined' } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false } });
   });
 
   it('session ∪ workspace 两层并集去重（同一路径双源 → 单条）', async () => {
@@ -179,14 +186,14 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
     }
   });
 
-  it('payload 形状锁：恰好 {netOn, extraDirs, writePolicy} 三键——抗复活锁（toolchainOn 不应再现；writePolicy 2026-11-05 起为合法第三键）', async () => {
+  it('payload 形状锁：恰好 {netOn, extraDirs, writePolicy, openExternal} 四键——抗复活锁（toolchainOn 不应再现；writePolicy 2026-11-05 起为合法第三键；openExternal 2026-12-24 起为合法第四键）', async () => {
     const r = await handleNetTrustOp({
       type: 'net-trust-op', requestId: 'shape-lock', op: 'effective',
       streamSessionId: SSN, workspaceId: 'ws-a',
     });
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'netOn', 'writePolicy']);
+      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'netOn', 'openExternal', 'writePolicy']);
       expect(r.payload).not.toHaveProperty('toolchainOn');
     }
   });
@@ -196,7 +203,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
     const r = await handleNetTrustOp({
       type: 'net-trust-op', requestId: 'fdw-down', op: 'effective', streamSessionId: SSN, workspaceId: 'ws-a',
     });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'full-disk' } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'full-disk', openExternal: false } });
   });
 });
 // === 2026-10-15 会话验收 P1-3 回归锁：子链流（parent 非 NULL 行）的 session 层
@@ -219,5 +226,70 @@ describe('effective extraDirs 子链流合成（P1-3，2026-10-15）', () => {
     if (r.ok) {
       expect(r.payload.extraDirs).toContain('/tmp/sub-grant');
     }
+  });
+});
+
+// === 2026-12-24 打开外部应用同意（设计 §5.1/§5.3）：有效态 = 全局 always ∪ 会话授权 ===
+describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
+  it('全局 always → openExternal: true', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow', 'always'));
+    const r = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'open-always', op: 'effective', streamSessionId: SSN,
+    });
+    expect(r).toEqual({
+      ok: true,
+      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true },
+    });
+  });
+
+  it('会话已授权 → true；未授权且全局 request → false', async () => {
+    grantSessionOpen('s-open');
+    getDb()
+      .prepare(
+        'INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('m-open', 's-open', 'agent-x', 'message', '', 'ss-open', Date.now(), Date.now());
+    const granted = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'open-session-yes', op: 'effective', streamSessionId: 'ss-open',
+    });
+    expect(granted.ok).toBe(true);
+    if (granted.ok) expect(granted.payload.openExternal).toBe(true);
+
+    getDb()
+      .prepare(
+        'INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('m-no', 's-no', 'agent-x', 'message', '', 'ss-no', Date.now(), Date.now());
+    const notGranted = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'open-session-no', op: 'effective', streamSessionId: 'ss-no',
+    });
+    expect(notGranted.ok).toBe(true);
+    if (notGranted.ok) expect(notGranted.payload.openExternal).toBe(false);
+  });
+
+  it('子链流 id 解析到同一聊天会话 → 该会话的授权生效', async () => {
+    grantSessionOpen('s-chain');
+    getDb()
+      .prepare(
+        `INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, parent_stream_session_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('m-chain', 's-chain', 'agent-coder-Ab12Cd', 'message', '', 'ss-chain-child', 'ss-chain-parent', Date.now(), Date.now());
+    const r = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'open-chain', op: 'effective', streamSessionId: 'ss-chain-child',
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.payload.openExternal).toBe(true);
+  });
+
+  it('会话解析失败（流 id 查不到消息行）→ false（空输入专项）', async () => {
+    grantSessionOpen('s-someone');
+    const r = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'open-unresolved', op: 'effective', streamSessionId: 'ss-no-such-row',
+    });
+    expect(r).toEqual({
+      ok: true,
+      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false },
+    });
   });
 });

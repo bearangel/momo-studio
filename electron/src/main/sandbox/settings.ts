@@ -15,8 +15,13 @@
 // 2026-11-05（全盘可写 spec §5.1）：新增 writePolicy 写域维度。读时懒迁移
 // 同 networkPolicy 手法：缺失（新装/老库）/脏值 → 收敛 'confined'（安全缺省）
 // 并写回新键；合法值透传不写。写失败不阻断读取。
+//
+// 2026-12-24（打开外部应用同意设计 §5.1）：新增 openExternalPolicy 维度。读时懒迁移
+// 同 writePolicy 手法：缺失（新装/老库）/脏值 → 收敛 'request'（安全缺省）并写回新键；
+// 合法值透传不写。写失败不阻断读取。会话级授权（open-grant.ts）在 network-trust.ts
+// 与全局 'always' 合成有效态，不在本模块。
 import { getGlobalSettings, updateGlobalSettings } from '../settings/crud';
-import type { SandboxMode, SandboxWritePolicy } from './types';
+import type { SandboxMode, SandboxOpenExternalPolicy, SandboxWritePolicy } from './types';
 
 /** 网络出站双态策略（修订 B）：deny 一律禁网 / allow 全放行（默认） */
 export type NetworkPolicy = 'deny' | 'allow';
@@ -25,12 +30,22 @@ export interface SandboxSettings {
   mode: SandboxMode;
   networkPolicy: NetworkPolicy;
   writePolicy: SandboxWritePolicy;
+  openExternalPolicy: SandboxOpenExternalPolicy;
 }
+
+/** 测试钩子合并用的安全缺省（与 DB 缺省一致） */
+const DEFAULT_TEST_SETTINGS: SandboxSettings = {
+  mode: 'strict',
+  networkPolicy: 'allow',
+  writePolicy: 'confined',
+  openExternalPolicy: 'request',
+};
 
 let testOverride: SandboxSettings | null = null;
 
-export function __setSandboxSettingsForTest(s: SandboxSettings | null): void {
-  testOverride = s;
+/** 测试钩子（2026-12-24 起放宽为 Partial：缺省补安全缺省再与入参合并——既有夹具不必逐个补字段） */
+export function __setSandboxSettingsForTest(s: Partial<SandboxSettings> | null): void {
+  testOverride = s === null ? null : { ...DEFAULT_TEST_SETTINGS, ...s };
 }
 
 export function getSandboxSettings(): SandboxSettings {
@@ -50,11 +65,24 @@ export function getSandboxSettings(): SandboxSettings {
       // 迁移写失败（DB 异常等）：按推导值继续返回
     }
   }
+  // 打开外部应用策略懒迁移（2026-12-24 设计 §5.1，writePolicy 先例）：缺失 /
+  // 脏值一律收敛 'request' 并写回（安全缺省落盘）；合法值透传不写。写失败不阻断读取。
+  let openExternalPolicy: SandboxOpenExternalPolicy;
+  if (g.sandboxOpenExternalPolicy === 'request' || g.sandboxOpenExternalPolicy === 'always') {
+    openExternalPolicy = g.sandboxOpenExternalPolicy;
+  } else {
+    openExternalPolicy = 'request';
+    try {
+      updateGlobalSettings({ sandboxOpenExternalPolicy: 'request' });
+    } catch {
+      // 迁移写失败（DB 异常等）：按推导值继续返回
+    }
+  }
   if (g.sandboxNetworkPolicy === 'deny') {
-    return { mode, networkPolicy: 'deny', writePolicy };
+    return { mode, networkPolicy: 'deny', writePolicy, openExternalPolicy };
   }
   if (g.sandboxNetworkPolicy === 'allow') {
-    return { mode, networkPolicy: 'allow', writePolicy };
+    return { mode, networkPolicy: 'allow', writePolicy, openExternalPolicy };
   }
   // 懒迁移（修订 B）：遗留 'ask'（三态时代值）/ 非法脏值 / 旧布尔键（true 与
   // false 均同向——旧语义 false→ask，而 ask 已并入 allow，故布尔两值殊途同归）/
@@ -65,5 +93,5 @@ export function getSandboxSettings(): SandboxSettings {
   } catch {
     // 迁移写失败（DB 异常等）：按推导值继续返回
   }
-  return { mode, networkPolicy: 'allow', writePolicy };
+  return { mode, networkPolicy: 'allow', writePolicy, openExternalPolicy };
 }

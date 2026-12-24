@@ -54,7 +54,7 @@ function makeInfo(overrides?: Partial<SandboxInfo>): SandboxInfo {
       executionPolicy: null,
       probedAt: 1757500000000,
     },
-    settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined' },
+    settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'request' },
     installCommand: null,
     bwrapPromptDismissed: false,
     winPolicyPromptDismissed: false,
@@ -210,7 +210,7 @@ describe('SandboxSettingsPanel', () => {
   });
 
   it('网络双态：deny 态点「永久允许（默认）」→ updateGlobal({ sandboxNetworkPolicy: allow }) + 乐观选中', async () => {
-    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' } }));
+    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'request' } }));
     render(<SandboxSettingsPanel />);
     await waitFor(() => expect(screen.getByText('已启用 · 0.8.0')).toBeInTheDocument());
 
@@ -237,7 +237,7 @@ describe('SandboxSettingsPanel', () => {
   });
 
   it('网络三态：deny 态挂载 → 「拒绝」初始选中', async () => {
-    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' } }));
+    getStateMock.mockResolvedValue(makeInfo({ settings: { mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'request' } }));
     render(<SandboxSettingsPanel />);
     await waitFor(() => {
       expect(screen.getByRole('radio', { name: '禁止联网' })).toBeChecked();
@@ -257,7 +257,7 @@ describe('SandboxSettingsPanel', () => {
         executionPolicy: null,
         probedAt: 1757500001000,
       },
-      settings: { mode: 'permissive', networkPolicy: 'allow', writePolicy: 'confined' },
+      settings: { mode: 'permissive', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'request' },
     });
     reprobeMock.mockResolvedValue(refreshed);
     render(<SandboxSettingsPanel />);
@@ -377,7 +377,7 @@ describe('SandboxSettingsPanel 写域开关（2026-11-05 全盘可写 spec §5.7
 
   it('full-disk 已开 → 选中态渲染；切回 confined 直接落值（关闭无需确认）', async () => {
     getStateMock.mockResolvedValue(makeInfo({
-      settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'full-disk' },
+      settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'full-disk', openExternalPolicy: 'request' },
     }));
     render(<SandboxSettingsPanel />);
     expect(await screen.findByLabelText('整台电脑')).toBeChecked();
