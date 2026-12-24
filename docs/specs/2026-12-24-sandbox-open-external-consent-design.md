@@ -404,6 +404,15 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 ];
 ```
 
+| 签名 | 实测来源 |
+|---|---|
+| `kLSNoExecutableErr` | 本次「关」：应用路径 / `-W` / `-n` / `--args` / `-a <路径>` stderr |
+| `cannot be opened for an unexpected reason` | 本次「关」：同上（含 `-a <路径>` 把路径插在中间的形态） |
+| `could not be launched because it is corrupt` | **E7 上午探针原文；本次未复现**（按起始清单保留） |
+| `kLSExecutableIncorrectFormat` | 本次「关」：文件 / 网址 / URL scheme stderr |
+| `No application knows how to open URL` | 本次「关」：文件 / 网址 / URL scheme stderr |
+| `LSCopyApplicationURLsForBundleIdentifier() failed` | 本次「关」：`-b` stderr |
+
 - 实测依据：`kLSNoExecutableErr`（应用路径/`-W`/`-n`/`--args`/`-a <路径>` 形态）、`kLSExecutableIncorrectFormat` 与 `No application knows how to open URL`（文件/网址/URL scheme 形态）、`LSCopyApplicationURLsForBundleIdentifier() failed`（`-b` 形态）均在「关」stderr 中逐字出现；`cannot be opened for an unexpected reason` 是起始句去掉主语后的片段——`open -a <路径>` 的报错把路径插在 `The application` 与 `cannot` 之间，原句匹配不到。起始清单的 `kLSNoExecutableErr` 保留；`The application cannot be opened for an unexpected reason` 由上述片段覆盖；`could not be launched because it is corrupt` 本次各形态未复现，按起始清单与上午 E7 原文保留（系统真实文案，不删）。
 - 错误模板（`UserInfo` 里的 `_LSLine`/`_LSFunction`/`_LSFile` 是内部字段，不进签名）：
   - 应用形态（exit 1）：`The application [<路径> ]cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 "kLSNoExecutableErr: The executable is missing" …`
@@ -428,7 +437,7 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 | JXA `osascript -l JavaScript wsprobe.js` 调 NSWorkspace | 标记未增，osascript **SIGSEGV** | 标记新增，exit 0 | 挡住（异常崩溃，未拉起） |
 | `osascript -e 'tell application id "<探针 bundle id>" to activate'` | 标记未增，exit 1（-1728） | 标记新增，exit 1（拉起后报 -600） | 挡住（开对照以标记新增证明） |
 | `osascript -e 'open location "<探针 scheme>://…"'` | 标记未增，exit 1（-10661） | 标记新增，exit 0 | 挡住 |
-| Python `webbrowser.open_new_tab('https://example.com')` | stdout `ret= False`，exit 0 | stdout `ret= True`，exit 0（开对照打开标签页） | 挡住 |
+| Python `webbrowser.open_new_tab('https://example.com')`（函数名 `open_new_tab`） | stdout `ret= False`，exit 0 | stdout `ret= True`，exit 0（开对照打开标签页） | 挡住 |
 | Node `open` 包 | — | — | 本机工作区与全局均未安装，未测 |
 | `launchctl list` | exit 1，stdout `0` | exit 1，stdout `0`（主机同一命令 exit 0、517 行） | 关/开一致：既有 seatbelt 对 launchd 操作的拒绝，非新通路 |
 | `shortcuts list` / `shortcuts run <不存在名>` | list exit 0（3 行）；run exit 1（找不到快捷指令） | 同左 | 关/开一致；非目标（§10.3），未执行任何用户已有快捷指令 |
@@ -465,7 +474,7 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 | `iconv -f UTF-8 -t UTF-8 in.txt \| wc -c` | 0 | 0 | `which git node python3 \| wc -l` | 0 | 0 |
 
 - 脚注：`pnpm install --offline` 与 `swift build` 在假 HOME + `confined` 写域下的**默认形态**关/开两边都 exit 1（假 HOME 不可写 / clang module cache 在允许写域外 / SwiftPM 嵌套 `sandbox-exec` 被拒），与本三条 deny 无关；表里是缓存指进 `ws`（pnpm 另加 `--ignore-workspace`，避免向上认到真实 worktree workspace）后两边都 exit 0 的形态。
-- Electron 两种最小脚本关/开都 exit 0 且 `ready`；`WS/electron/main.js` 在「关」下多一条 `child-process-gone type=GPU reason=crashed`（Chromium GPU helper 被外层 seatbelt 拒后崩溃，见副作用），但不影响应用启动与退出。
+- Electron 两种最小脚本关/开都 exit 0；带标记的 `WS/electron/main.js` 两边都写出 `ready`（字面版 `WS/main.js` 不写标记）。两次运行都还打印了 Chromium 的 `sandbox initialization failed: Operation not permitted` / `Failed to initialize sandbox.`，并尝试写真实 `~/Library/Application Support/Electron/GPUPersistentCache` 被拒（与报告脚注同一事实）；`WS/electron/main.js` 在「关」下多一条 `child-process-gone type=GPU reason=crashed`（Chromium GPU helper 被外层 seatbelt 拒后崩溃，见副作用），但不影响应用启动与退出。
 
 **未挡住的路径、未测项及其去向**
 
