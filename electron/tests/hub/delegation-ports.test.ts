@@ -53,6 +53,7 @@ import { insertSession, addSessionMember, listSessionMembers } from '../../src/m
 import { setPluginEnabled } from '../../src/main/plugin/registry';
 import { AV, disablePluginIn, seedPluginAgentDef } from '../agent/availability-fixture';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
+import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
 import {
   applyRunPolicyProduct,
   resolveAgentInstanceByNameProduct,
@@ -465,6 +466,20 @@ describe('applyRunPolicyProduct 权限档位接线', () => {
     applyRunPolicyProduct(sessionId, 'readonly');
 
     expect(getGrantedDirs(sessionId, null)).toEqual([]);
+  });
+
+  it('readonly：同时清掉该会话的打开外部应用授权（挂接在 clearSessionGrants）', async () => {
+    const { sessionId } = await seedSession();
+    grantSessionOpen(sessionId);
+    expect(isSessionOpenGranted(sessionId)).toBe(true); // 前置自证：打开授权已落 kv
+
+    applyRunPolicyProduct(sessionId, 'readonly');
+
+    expect(isSessionOpenGranted(sessionId)).toBe(false);
+    const row = getDb()
+      .prepare('SELECT COUNT(*) AS c FROM kv_store WHERE key = ?')
+      .get(`sandbox_open_grant_session_${sessionId}`) as { c: number };
+    expect(row.c).toBe(0);
   });
 
   it('sandbox：预授予镜像工作空间目录写授权（realpath 归一形态，会话级键）', async () => {

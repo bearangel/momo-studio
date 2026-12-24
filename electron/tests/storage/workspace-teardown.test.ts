@@ -54,6 +54,7 @@ import { installConcurrentWriter } from './concurrent-writer-fixture';
 import { insertTask } from '../../src/main/storage/tasks/repo';
 import { deleteWorkspace } from '../../src/main/workspace/crud';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
+import { grantSessionOpen, isSessionOpenGranted, listSessionOpenGrants } from '../../src/main/sandbox/open-grant';
 import { logger } from '../../src/main/logger';
 
 /** 记忆索引的删除命令（记忆仓库私有助手发出的那条语句；带分词值） */
@@ -451,10 +452,17 @@ describe('storage/workspace-teardown', () => {
     const db = getDb();
     // 对照空间先种、全局记忆先种：拆完之后全库逐表行数应当正好回到这时
     const control = seedOwnedWorkspace(db, 'bravo');
+    // 对照空间的会话留一条打开外部应用授权（先于 baseline 种，拆完必须还在）
+    grantSessionOpen(control.sessions[0]);
     const globalMemory = insertMemory({ scope: 'global', kind: 'rule', content: '全局规则 zzzglobal', source: 'user' });
     const baseline = tableCounts(db);
     // 被删的空间多带一条中文会话记忆（行号是该空间五条记忆里最大的，拆完再插五条会被复用）
     const target = seedOwnedWorkspace(db, 'alpha', { cjkSessionMemory: true });
+    // 被删空间的两个会话各授一条打开外部应用授权（拆除后必须全部消失）
+    for (const sid of target.sessions) grantSessionOpen(sid);
+    expect(listSessionOpenGrants().map((g) => g.sessionId).sort()).toEqual(
+      [...target.sessions, control.sessions[0]].sort(),
+    );
     // 夹具自检：中文词是 jieba 切出的单个 token、索引里按词命中
     expect(tokenizeForIndex(CJK_MEMORY.content).split(' ')).toContain(CJK_MEMORY.word);
     expect(target.cjkMemory).not.toBeNull();
@@ -523,6 +531,13 @@ describe('storage/workspace-teardown', () => {
     expect(matchWord(db, 'zzzglobal')).toEqual([{ rowid: globalMemory.rowid }]);
     expect(indexDrift(db)).toBe(0);
 
+    // 打开外部应用授权键：该空间各会话的全部消失，对照空间的保留
+    for (const sid of target.sessions) {
+      expect(isSessionOpenGranted(sid), sid).toBe(false);
+    }
+    expect(isSessionOpenGranted(control.sessions[0])).toBe(true);
+    expect(listSessionOpenGrants().map((g) => g.sessionId)).toEqual([control.sessions[0]]);
+
     // 别的空间不受影响：全库逐表行数回到只种对照空间时的样子（多删一行、少删一行都红）
     expect(tableCounts(db)).toEqual(baseline);
     // 对照空间逐表的键控行数：只有跨空间的那条依赖边随被删任务走了
@@ -589,6 +604,9 @@ describe('storage/workspace-teardown', () => {
     // 真实 write-grant（不 mock）：会话级、工作空间级各授权一个目录，都是 kv_store 里的行
     grantWriteDirs('session', s1, ['/tmp/golf-session']);
     grantWriteDirs('workspace', ws.workspaceId, ['/tmp/golf-workspace']);
+    // 会话的打开外部应用授权键也在同一个事务里清、随事务一起回滚
+    grantSessionOpen(s1);
+    expect(isSessionOpenGranted(s1)).toBe(true);
     const grantedBefore = getGrantedDirs(s1, ws.workspaceId);
     expect(grantedBefore).toHaveLength(2);
     const kvRowsBefore = tableCounts(db).kv_store;
@@ -611,8 +629,9 @@ describe('storage/workspace-teardown', () => {
     };
     const injections: Array<{ name: string; match: (sql: string, kvDeletesSoFar: number) => boolean }> = [
       { name: '第 10 步 DELETE FROM workspaces', match: (sql) => /^\s*DELETE\s+FROM\s+workspaces\b/i.test(sql) },
-      // 事务里 kv_store 的 DELETE 依次是：每个会话一句授权键 + 工作空间一句授权键
-      { name: '工作空间授权键的删除语句', match: (_sql, kvDeletes) => kvDeletes === ws.sessions.length + 1 },
+      // 事务里 kv_store 的 DELETE 依次是：每个会话两句授权键（写授权 + 打开外部应用授权）
+      // + 工作空间一句写授权键
+      { name: '工作空间授权键的删除语句', match: (_sql, kvDeletes) => kvDeletes === ws.sessions.length * 2 + 1 },
     ];
     for (const { name, match } of injections) {
       injectFailure(match);
@@ -623,6 +642,7 @@ describe('storage/workspace-teardown', () => {
       expect(getGrantedDirs(s1, ws.workspaceId), name).toEqual(grantedBefore);
       expect(getGrantedDirs(s1, null), name).toHaveLength(1);
       expect(getGrantedDirs(null, ws.workspaceId), name).toHaveLength(1);
+      expect(isSessionOpenGranted(s1), name).toBe(true);
       expect(tableCounts(db).kv_store, name).toBe(kvRowsBefore);
       // 工作空间与它的归属行都还在，没有事务悬着
       expect(countWorkspace(), name).toEqual({ n: 1 });
@@ -635,6 +655,7 @@ describe('storage/workspace-teardown', () => {
     expect(countWorkspace()).toEqual({ n: 0 });
     expect(getGrantedDirs(s1, null)).toEqual([]);
     expect(getGrantedDirs(null, ws.workspaceId)).toEqual([]);
+    expect(isSessionOpenGranted(s1)).toBe(false);
   });
 
   it('purgeSessionRows：会话族清空，调用方随后删会话行不报错；中文记忆的旧词不再命中、行号复用也不命中', () => {

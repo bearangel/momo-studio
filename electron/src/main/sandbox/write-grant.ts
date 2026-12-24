@@ -7,6 +7,7 @@
 import os from 'node:os';
 import { getDb } from '../storage/db';
 import { expandToolchainDirs } from './toolchain-grant';
+import { clearSessionOpenGrant } from './open-grant';
 
 type Scope = 'session' | 'workspace';
 
@@ -72,6 +73,11 @@ export function listWorkspaceGrants(): Array<{ workspaceId: string; dirs: string
 
 export function clearSessionGrants(sessionId: string): void {
   getDb().prepare('DELETE FROM kv_store WHERE key = ?').run(kvKey('session', sessionId));
+  // 会话级「打开外部应用」授权一并清理。三处调用点因此全部覆盖：
+  // 会话删除（storage/sessions/repo.ts 的 deleteSession）、工作空间拆除
+  // （storage/workspace-teardown.ts 的第 0 步，事务内）、只读委派档位
+  // （hub/delegation-ports.ts 的 applyRunPolicyProduct('readonly')）。
+  clearSessionOpenGrant(sessionId);
 }
 
 export function clearWorkspaceGrants(workspaceId: string): void {

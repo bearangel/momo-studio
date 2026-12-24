@@ -34,6 +34,7 @@ import {
   listSessionMembers,
 } from '../../src/main/storage/sessions/repo';
 import { resolveMaxToolCalls, updateGlobalSettings, getGlobalSettings } from '../../src/main/settings/crud';
+import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-session-repo-${Date.now()}`);
 
@@ -235,16 +236,23 @@ describe('sessions repo', () => {
     expect(resolveMaxToolCalls(s.id)).toBe(3);
   });
 
-  it('deleteSession 级联删除 session_members 行', () => {
+  it('deleteSession 级联删除 session_members 行；打开外部应用授权键随会话消失', () => {
     const s = insertSession({ workspaceId: 'ws1', title: 'a' });
     addSessionMember(s.id, 'inst1');
     expect(listSessionMembers(s.id).length).toBe(1);
+    grantSessionOpen(s.id);
+    expect(isSessionOpenGranted(s.id)).toBe(true); // 前置自证：打开授权已落 kv
     deleteSession(s.id);
     expect(getSession(s.id)).toBeNull();
     const rows = getDb()
       .prepare('SELECT * FROM session_members WHERE session_id = ?')
       .all(s.id);
     expect(rows.length).toBe(0);
+    expect(isSessionOpenGranted(s.id)).toBe(false);
+    const grantRows = getDb()
+      .prepare('SELECT * FROM kv_store WHERE key = ?')
+      .all(`sandbox_open_grant_session_${s.id}`);
+    expect(grantRows.length).toBe(0);
   });
 
   it('addSessionMember isLeader：缺省 false、显式 true 写读回（v25 快照记 leader）', () => {
