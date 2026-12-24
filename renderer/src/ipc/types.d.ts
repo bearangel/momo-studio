@@ -2672,8 +2672,8 @@ export interface SandboxApiSurface {
   onOpenExternalCard(callback: (payload: OpenExternalCardPayload) => void): () => void;
   /**
    * 打开外部应用申请撤回推送（2026-12-24 设计 §5.4 结算纪律，终审修复波 I1）：
-   * 主进程在任一结算路径（答复 / 超时 / 无窗口 / 运行时退出 / 被取代等）结算后
-   * 广播 open-external:settled，界面据此把卡片从队列撤下。返回退订函数。
+   * 主进程在任一在途申请的结算路径（答复 / 超时 / 运行时退出 / 被取代等）结算后
+   * 广播 open-external:settled，界面据此把卡片从队列撤下（未入在途表的路径不广播）。返回退订函数。
    */
   onOpenExternalSettled(callback: (payload: OpenExternalSettledPayload) => void): () => void;
   /**

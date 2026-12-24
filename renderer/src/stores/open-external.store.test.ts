@@ -125,7 +125,7 @@ describe('open-external.store（2026-12-24 设计 §5.5）', () => {
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-3' }));
     expect(useOpenExternalStore.getState().settledSeq).toBe(0);
 
-    // 死卡不在队首（被取代 / 运行时退出 / 他窗已裁决）：从队列中间移除，不推进结算信号
+    // 死卡不在队首（被取代 / 运行时退出 / 他窗已裁决）：从队列中间移除，并推进结算信号
     useOpenExternalStore.getState().withdraw('req-2');
     expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-1', 'req-3']);
     expect(useOpenExternalStore.getState().settledSeq).toBe(1);
