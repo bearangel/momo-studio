@@ -286,3 +286,22 @@ describe('expandSkillsForHistory（历史重放：按引用重新展开）', () 
 ## 执行期修订
 
 （执行中偏离处记在这里。）
+
+### Task 2 修订
+
+- 用例 17 的 resume 半边断言用的是 `旧快照正文`（resume 的 steer 重放走的是 payload 快照，不是当前文件内容）；session 半边（按引用重新展开）才断言 `技能正文内容`。
+- 用例 31（窗口边界）按 `limitTurns: 1` 的整行裁剪断言——窗口外的 @ 技能行整行出局、只剩 1 条 user 消息（不是「行还在但裸正文」）；这与 `rebuildSessionContext` 窗口裁剪的既有语义一致。
+- 设计 §4.2「缓存（实现注）」的 per-rebuild slug 缓存未实现、已接受（同一技能在窗口内多行引用时重复读文件，成本可忽略；行为不变）。
+
+### Task 4 修订
+
+- 同毫秒并列的技能引用顺序未约定（`created_at` 相同的多条按 SQL 返回序；测试按集合断言，不钉死并列次序）。
+- 新增用例在独立文件 `electron/tests/compaction/skill-refs.test.ts`（8 条，未加进 `service.test.ts`）。
+
+### Task 5 修订
+
+- `electron/tests/im/commands-registry.test.ts` 的同款 `compaction/service` mock 工厂也补了 `appendCompactedSkillRefs: (s: string) => s`（本任务顺手，Controller ruling；该文件不在计划列出的两处 mock 同步清单里）。
+
+### 提交范围
+
+- `74a2947c..1b2ff232` 为任务 1–5 的产品 / 测试代码提交（5 个 `feat:`）；其后 `test:` / `docs:` 提交为 Task 6 的收尾（测试 mock 清理、文档回填）。
