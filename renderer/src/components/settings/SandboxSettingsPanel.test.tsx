@@ -23,6 +23,8 @@ const reprobeMock = vi.fn();
 const updateGlobalMock = vi.fn();
 const listWriteGrantsMock = vi.fn();
 const revokeWriteMock = vi.fn();
+const listOpenGrantsMock = vi.fn();
+const revokeOpenGrantMock = vi.fn();
 
 // 桩 window.api（sandbox + settings 两个命名空间）
 const mockApi = {
@@ -33,6 +35,8 @@ const mockApi = {
     dismissPrompt: vi.fn(),
     listWriteGrants: listWriteGrantsMock,
     revokeWrite: revokeWriteMock,
+    listOpenGrants: listOpenGrantsMock,
+    revokeOpenGrant: revokeOpenGrantMock,
   },
   settings: {
     getGlobal: vi.fn(),
@@ -63,6 +67,23 @@ function makeInfo(overrides?: Partial<SandboxInfo>): SandboxInfo {
   };
 }
 
+// macOS 探测态夹具（「打开外部应用」仅在 macOS 可用）
+function makeMacInfo(overrides?: Partial<SandboxInfo>): SandboxInfo {
+  return makeInfo({
+    state: {
+      platform: 'darwin',
+      sandboxTool: 'seatbelt',
+      toolVersion: '2600.0',
+      available: true,
+      unavailableReason: null,
+      windowsShell: null,
+      executionPolicy: null,
+      probedAt: 1757500000000,
+    },
+    ...overrides,
+  });
+}
+
 describe('SandboxSettingsPanel', () => {
   beforeEach(() => {
     getStateMock.mockReset();
@@ -70,6 +91,10 @@ describe('SandboxSettingsPanel', () => {
     updateGlobalMock.mockReset();
     listWriteGrantsMock.mockReset();
     listWriteGrantsMock.mockResolvedValue([]);
+    listOpenGrantsMock.mockReset();
+    listOpenGrantsMock.mockResolvedValue([]);
+    revokeOpenGrantMock.mockReset();
+    revokeOpenGrantMock.mockResolvedValue(undefined);
     // 保存路径 fire-and-forget：默认挂起，验证乐观更新不等保存返回
     updateGlobalMock.mockReturnValue(new Promise(() => {}));
   });
@@ -307,6 +332,8 @@ describe('SandboxSettingsPanel：已授权目录', () => {
     listWriteGrantsMock.mockReset();
     revokeWriteMock.mockReset();
     revokeWriteMock.mockResolvedValue(undefined);
+    listOpenGrantsMock.mockReset();
+    listOpenGrantsMock.mockResolvedValue([]);
   });
 
   it('列出工作空间持久授权 + 删除经确认弹窗后才调 revokeWrite（红色危险按钮）', async () => {
@@ -346,6 +373,11 @@ describe('SandboxSettingsPanel：已授权目录', () => {
 });
 
 describe('SandboxSettingsPanel 写域开关（2026-11-05 全盘可写 spec §5.7）', () => {
+  beforeEach(() => {
+    listOpenGrantsMock.mockReset();
+    listOpenGrantsMock.mockResolvedValue([]);
+  });
+
   it('渲染写域区块：confined 默认选中', async () => {
     getStateMock.mockResolvedValue(makeInfo());
     render(<SandboxSettingsPanel />);
@@ -397,5 +429,208 @@ describe('SandboxSettingsPanel 写域开关（2026-11-05 全盘可写 spec §5.7
     render(<SandboxSettingsPanel />);
     expect(await screen.findByLabelText('整台电脑')).toBeDisabled();
     expect(screen.getByText(/Windows 上暂不生效/)).toBeInTheDocument();
+  });
+});
+
+// —— 打开外部应用 + 已允许的会话（2026-12-24 打开外部应用同意设计 §5.6）——
+describe('SandboxSettingsPanel：打开外部应用与已允许的会话（2026-12-24）', () => {
+  beforeEach(() => {
+    getStateMock.mockReset();
+    updateGlobalMock.mockReset();
+    updateGlobalMock.mockReturnValue(new Promise(() => {}));
+    listWriteGrantsMock.mockReset();
+    listWriteGrantsMock.mockResolvedValue([]);
+    listOpenGrantsMock.mockReset();
+    listOpenGrantsMock.mockResolvedValue([]);
+    revokeOpenGrantMock.mockReset();
+    revokeOpenGrantMock.mockResolvedValue(undefined);
+  });
+
+  it('渲染「打开外部应用」一组：两项单选、说明行、位于「文件写入范围」之后「已允许写入的位置」之前', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+
+    // 组位置：文件写入范围 → 打开外部应用 → 已允许的会话 → 已允许写入的位置
+    const legends = screen.getAllByRole('group').map((g) => g.querySelector('legend')?.textContent);
+    const writeIdx = legends.indexOf('文件写入范围');
+    const openIdx = legends.indexOf('打开外部应用');
+    const grantsIdx = legends.indexOf('已允许的会话');
+    const writeGrantsIdx = legends.indexOf('已允许写入的位置');
+    expect(writeIdx).toBeGreaterThanOrEqual(0);
+    expect(openIdx).toBe(writeIdx + 1);
+    expect(grantsIdx).toBe(openIdx + 1);
+    expect(writeGrantsIdx).toBe(grantsIdx + 1);
+
+    // 两项单选：文案逐字、name、aria-label、默认选中「需要时询问（默认）」
+    const askRadio = screen.getByRole('radio', { name: '需要时询问（默认）' });
+    const alwaysRadio = screen.getByRole('radio', { name: '始终允许' });
+    expect(askRadio).toHaveAttribute('name', 'sandbox-open-external-policy');
+    expect(alwaysRadio).toHaveAttribute('name', 'sandbox-open-external-policy');
+    expect(askRadio).toBeChecked();
+    expect(alwaysRadio).not.toBeChecked();
+    expect(
+      screen.getByText('需要时询问（默认）——agent 想打开应用、文件或网页时，先弹卡片征求你的同意'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('始终允许——不再询问；这等于允许 agent 在沙箱外运行程序'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('只作用于 Agent 执行的命令。更改立即对所有会话生效。')).toBeInTheDocument();
+  });
+
+  it('选「需要时询问」→ 直接保存 sandboxOpenExternalPolicy: request（不弹确认）', async () => {
+    getStateMock.mockResolvedValue(
+      makeMacInfo({
+        settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'always' },
+      }),
+    );
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+    expect(screen.getByRole('radio', { name: '始终允许' })).toBeChecked();
+
+    fireEvent.click(screen.getByRole('radio', { name: '需要时询问（默认）' }));
+
+    await waitFor(() => {
+      expect(updateGlobalMock).toHaveBeenCalledWith({ sandboxOpenExternalPolicy: 'request' });
+    });
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '始终允许' })).not.toBeChecked();
+    expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
+  });
+
+  it('选「始终允许」→ 先出二次确认；取消不保存，允许才保存 always', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+
+    fireEvent.click(screen.getByRole('radio', { name: '始终允许' }));
+
+    // 二次确认框出现（标题 + 两行正文），确认前单选仍停在原选项、未保存
+    expect(screen.getByText('始终允许打开外部应用？')).toBeInTheDocument();
+    // 正文两句以 \n 分行（ConfirmDialog 的 whitespace-pre-line 渲染为两行）
+    expect(screen.getByText(/开启后，agent 无需再询问/).textContent).toBe(
+      '开启后，agent 无需再询问，就可以让系统打开应用、文件和网页——这等于允许它在沙箱外运行程序。\n你随时可以在这里改回「需要时询问」。',
+    );
+    expect(updateGlobalMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '始终允许' })).not.toBeChecked();
+
+    // 取消：不保存、弹窗关闭、单选仍停在原选项
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByText('始终允许打开外部应用？')).toBeNull();
+    expect(updateGlobalMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeChecked();
+
+    // 再次选择并确认「允许」：保存 always 并乐观选中
+    fireEvent.click(screen.getByRole('radio', { name: '始终允许' }));
+    fireEvent.click(await screen.findByRole('button', { name: '允许' }));
+    await waitFor(() => {
+      expect(updateGlobalMock).toHaveBeenCalledWith({ sandboxOpenExternalPolicy: 'always' });
+    });
+    expect(screen.queryByText('始终允许打开外部应用？')).toBeNull();
+    expect(screen.getByRole('radio', { name: '始终允许' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).not.toBeChecked();
+  });
+
+  it('非 macOS：两项单选禁用、说明行为「仅 macOS 生效」、「已允许的会话」组不渲染', async () => {
+    getStateMock.mockResolvedValue(makeInfo());
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 0.8.0');
+
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: '始终允许' })).toBeDisabled();
+    expect(screen.getByText('仅 macOS 生效')).toBeInTheDocument();
+    expect(screen.queryByText('只作用于 Agent 执行的命令。更改立即对所有会话生效。')).toBeNull();
+    expect(screen.queryByRole('group', { name: '已允许的会话' })).toBeNull();
+  });
+
+  it('探测未完成（state 为 null）→ 按非 macOS 处理：两项单选禁用', async () => {
+    getStateMock.mockResolvedValue(makeInfo({ state: null }));
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('尚未检测');
+
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: '始终允许' })).toBeDisabled();
+    expect(screen.getByText('仅 macOS 生效')).toBeInTheDocument();
+  });
+
+  it('「已允许的会话」：列出标题（无标题回落 sessionId）与撤销按钮；撤销调用 revokeOpenGrant 并移除', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listOpenGrantsMock.mockResolvedValue([
+      { sessionId: 's-1', title: '重构登录页的表单校验', grantedAt: '2026-12-24T10:00:00.000Z' },
+      { sessionId: 's-2', title: null, grantedAt: null },
+    ]);
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('重构登录页的表单校验');
+
+    const group = screen.getByRole('group', { name: '已允许的会话' });
+    expect(group).toHaveTextContent(
+      '这里列出你点过「本会话允许」的会话；撤销后，该会话的 Agent 再要打开时会重新询问。',
+    );
+    expect(screen.getByText('s-2')).toBeInTheDocument();
+    expect(screen.getByText('s-2')).toHaveAttribute('title', 's-2');
+    expect(screen.getByText('重构登录页的表单校验')).toHaveAttribute('title', '重构登录页的表单校验');
+    const revokeButtons = screen.getAllByRole('button', { name: '撤销' });
+    expect(revokeButtons).toHaveLength(2);
+
+    // 撤销无二次确认：点击即调 revokeOpenGrant 并乐观移除该条
+    const firstRevoke = revokeButtons[0];
+    if (!firstRevoke) throw new Error('缺少撤销按钮');
+    fireEvent.click(firstRevoke);
+    await waitFor(() => {
+      expect(revokeOpenGrantMock).toHaveBeenCalledWith({ sessionId: 's-1' });
+    });
+    expect(screen.queryByText('重构登录页的表单校验')).toBeNull();
+    expect(screen.getByText('s-2')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
+  });
+
+  it('「已允许的会话」空态为「暂无」', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listOpenGrantsMock.mockResolvedValue([]);
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+
+    const group = screen.getByRole('group', { name: '已允许的会话' });
+    expect(group).toHaveTextContent('暂无');
+    expect(screen.queryByRole('button', { name: '撤销' })).toBeNull();
+  });
+
+  it('窗口重获焦点时重拉 getState 与 listOpenGrants 并更新界面；卸载后移除监听', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listOpenGrantsMock.mockResolvedValue([]);
+    const { unmount } = render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+    expect(getStateMock).toHaveBeenCalledTimes(1);
+    expect(listOpenGrantsMock).toHaveBeenCalledTimes(1);
+
+    // 别处（例如卡片结算）改了值：模拟窗口重新获得焦点后拉回最新状态
+    getStateMock.mockResolvedValue(
+      makeMacInfo({
+        settings: { mode: 'strict', networkPolicy: 'allow', writePolicy: 'confined', openExternalPolicy: 'always' },
+      }),
+    );
+    listOpenGrantsMock.mockResolvedValue([
+      { sessionId: 's-9', title: '整理下载文件夹里的截图', grantedAt: '2026-12-24T11:00:00.000Z' },
+    ]);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => {
+      expect(getStateMock).toHaveBeenCalledTimes(2);
+      expect(listOpenGrantsMock).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: '始终允许' })).toBeChecked();
+      expect(screen.getByText('整理下载文件夹里的截图')).toBeInTheDocument();
+    });
+
+    unmount();
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(getStateMock).toHaveBeenCalledTimes(2);
+    expect(listOpenGrantsMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -7,10 +7,19 @@
 // 2026-10-03 §8：新增「已授权目录」小节（工作空间持久授权列表 + 逐条撤销）。
 // 2026-10-04：v2.5 工具链区块（目录写入双态 + 预置清单 textarea）随机制整体
 // 移除——硬门控授权卡按实际被拦目录授权，预置机制无存在必要。
+// 2026-12-24（打开外部应用同意设计 §5.6）：新增「打开外部应用」组（单选 + 选「始终允许」
+// 先二次确认；仅 macOS 可用）与独立成组的「已允许的会话」（列表 + 逐条撤销）。
+// 窗口重获焦点时重拉 getState 与 listOpenGrants，反映卡片结算后的最新值。
 // 全语义 token；lucide ShieldCheck 图标由 SettingsNav 持有。
 import { useEffect, useState } from 'react';
 import { ipc } from '../../ipc/client';
-import type { SandboxInfo, SandboxMode, NetworkPolicy, SandboxWritePolicy } from '../../ipc/types';
+import type {
+  SandboxInfo,
+  SandboxMode,
+  NetworkPolicy,
+  SandboxWritePolicy,
+  SandboxOpenExternalPolicy,
+} from '../../ipc/types';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 
@@ -24,6 +33,12 @@ interface WorkspaceGrantEntry {
   dirs: string[];
 }
 
+interface OpenGrantEntry {
+  sessionId: string;
+  title: string | null;
+  grantedAt: string | null;
+}
+
 export function SandboxSettingsPanel() {
   const [info, setInfo] = useState<SandboxInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -33,10 +48,23 @@ export function SandboxSettingsPanel() {
   const [pendingRevoke, setPendingRevoke] = useState<{ entry: WorkspaceGrantEntry; dir: string } | null>(null);
   // 全盘可写待确认（2026-11-05 spec §5.7）：开启是放大写域的危险操作——先弹确认
   const [confirmFullDisk, setConfirmFullDisk] = useState(false);
+  // 已允许打开外部应用的会话（2026-12-24 设计 §5.6）：点过卡片「本会话允许」的会话
+  const [openGrants, setOpenGrants] = useState<OpenGrantEntry[]>([]);
+  // 始终允许外部应用待确认（2026-12-24 设计 §5.6）：等于允许在沙箱外运行程序——先弹确认
+  const [confirmOpenExternal, setConfirmOpenExternal] = useState(false);
 
   useEffect(() => {
     void ipc.sandbox.getState().then(setInfo);
     void ipc.sandbox.listWriteGrants().then(setGrants).catch(() => {});
+    void ipc.sandbox.listOpenGrants().then(setOpenGrants).catch(() => {});
+    // 2026-12-24 裁定（设计 §5.6 / §11 遗留）：卡片结算会改全局策略与会话授权——
+    // 窗口重新获得焦点时重拉最新值，使已打开的设置页反映变化
+    const onFocus = (): void => {
+      void ipc.sandbox.getState().then(setInfo);
+      void ipc.sandbox.listOpenGrants().then(setOpenGrants).catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
 
   // 乐观更新：本地先改 UI，保存 fire-and-forget（与全局设置单一真相源弱一致）
@@ -44,6 +72,7 @@ export function SandboxSettingsPanel() {
     sandboxMode?: SandboxMode;
     sandboxNetworkPolicy?: NetworkPolicy;
     sandboxWritePolicy?: SandboxWritePolicy;
+    sandboxOpenExternalPolicy?: SandboxOpenExternalPolicy;
   }): void => {
     if (!info) return;
     setInfo({
@@ -52,8 +81,7 @@ export function SandboxSettingsPanel() {
         mode: patch.sandboxMode ?? info.settings.mode,
         networkPolicy: patch.sandboxNetworkPolicy ?? info.settings.networkPolicy,
         writePolicy: patch.sandboxWritePolicy ?? info.settings.writePolicy,
-        // 打开外部应用（Task 4 只补必填字段透传；设置项读写由 Task 9 落）
-        openExternalPolicy: info.settings.openExternalPolicy,
+        openExternalPolicy: patch.sandboxOpenExternalPolicy ?? info.settings.openExternalPolicy,
       },
     });
     // IPC 拒绝不冒泡 unhandled rejection（乐观 UI 弱一致，下次拉取自然校正）
@@ -70,6 +98,13 @@ export function SandboxSettingsPanel() {
     void ipc.sandbox.revokeWrite({ scope: 'workspace', key: entry.workspaceId, dir }).catch(() => {});
   };
 
+  // 撤销会话的打开外部应用授权（2026-12-24 设计 §5.6）：本地乐观移除 + revokeOpenGrant；
+  // 失败静默（下次挂载 / 窗口获焦重拉校正）
+  const revokeOpenGrant = (sessionId: string): void => {
+    setOpenGrants((prev) => prev.filter((g) => g.sessionId !== sessionId));
+    void ipc.sandbox.revokeOpenGrant({ sessionId }).catch(() => {});
+  };
+
   const reprobe = async (): Promise<void> => {
     setBusy(true);
     try {
@@ -83,6 +118,7 @@ export function SandboxSettingsPanel() {
 
   const st = info.state;
   const isWin = st?.platform === 'win32';
+  const isMac = st?.platform === 'darwin';
   const statusText =
     st === null
       ? '尚未检测'
@@ -173,6 +209,60 @@ export function SandboxSettingsPanel() {
       </fieldset>
 
       <fieldset className="flex flex-col gap-2">
+        <legend className="text-sm font-medium text-primary">打开外部应用</legend>
+        <label className="flex items-start gap-2 text-sm text-secondary">
+          <input
+            type="radio"
+            name="sandbox-open-external-policy"
+            checked={info.settings.openExternalPolicy === 'request'}
+            onChange={() => save({ sandboxOpenExternalPolicy: 'request' })}
+            className="mt-1"
+            aria-label="需要时询问（默认）"
+            disabled={!isMac}
+          />
+          <span>需要时询问（默认）——agent 想打开应用、文件或网页时，先弹卡片征求你的同意</span>
+        </label>
+        <label className="flex items-start gap-2 text-sm text-secondary">
+          <input
+            type="radio"
+            name="sandbox-open-external-policy"
+            checked={info.settings.openExternalPolicy === 'always'}
+            onChange={() => setConfirmOpenExternal(true)}
+            className="mt-1"
+            aria-label="始终允许"
+            disabled={!isMac}
+          />
+          <span>始终允许——不再询问；这等于允许 agent 在沙箱外运行程序</span>
+        </label>
+        <p className="text-xs text-tertiary">
+          {isMac ? '只作用于 Agent 执行的命令。更改立即对所有会话生效。' : '仅 macOS 生效'}
+        </p>
+      </fieldset>
+
+      {isMac && (
+        <fieldset className="flex flex-col gap-2">
+          <legend className="text-sm font-medium text-primary">已允许的会话</legend>
+          {openGrants.length === 0 ? (
+            <p className="text-xs text-tertiary">暂无</p>
+          ) : (
+            openGrants.map((g) => (
+              <div key={g.sessionId} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-sm text-primary" title={g.title ?? g.sessionId}>
+                  {g.title ?? g.sessionId}
+                </span>
+                <Button variant="danger" size="sm" onClick={() => revokeOpenGrant(g.sessionId)}>
+                  撤销
+                </Button>
+              </div>
+            ))
+          )}
+          <p className="text-xs text-tertiary">
+            这里列出你点过「本会话允许」的会话；撤销后，该会话的 Agent 再要打开时会重新询问。
+          </p>
+        </fieldset>
+      )}
+
+      <fieldset className="flex flex-col gap-2">
         <legend className="text-sm font-medium text-primary">已允许写入的位置</legend>
         {grants.length === 0 ? (
           <p className="text-xs text-tertiary">暂无额外允许的位置</p>
@@ -212,6 +302,16 @@ export function SandboxSettingsPanel() {
           confirmLabel="允许"
           onConfirm={() => save({ sandboxWritePolicy: 'full-disk' })}
           onClose={() => setConfirmFullDisk(false)}
+        />
+      )}
+
+      {confirmOpenExternal && (
+        <ConfirmDialog
+          title="始终允许打开外部应用？"
+          message={'开启后，agent 无需再询问，就可以让系统打开应用、文件和网页——这等于允许它在沙箱外运行程序。\n你随时可以在这里改回「需要时询问」。'}
+          confirmLabel="允许"
+          onConfirm={() => save({ sandboxOpenExternalPolicy: 'always' })}
+          onClose={() => setConfirmOpenExternal(false)}
         />
       )}
 

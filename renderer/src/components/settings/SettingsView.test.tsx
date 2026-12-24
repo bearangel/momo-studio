@@ -67,6 +67,8 @@ const mockApi = {
     dismissPrompt: vi.fn(),
     listWriteGrants: vi.fn().mockResolvedValue([]),
     revokeWrite: vi.fn(),
+    listOpenGrants: vi.fn().mockResolvedValue([]),
+    revokeOpenGrant: vi.fn(),
   },
   memory: {
     list: vi.fn().mockResolvedValue([]),

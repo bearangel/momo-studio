@@ -325,6 +325,10 @@ const api: ApiSurface = {
     },
     replyOpenExternal: (requestId, choice) =>
       invoke('open-external:reply', { requestId, choice }),
+    // 设置页「已允许的会话」（2026-12-24 设计 §5.6）：列表与逐条撤销——镜像
+    // sandbox/ipc.handlers.ts 的 sandbox:listOpenGrants / sandbox:revokeOpenGrant
+    listOpenGrants: () => invoke('sandbox:listOpenGrants'),
+    revokeOpenGrant: (arg: { sessionId: string }) => invoke('sandbox:revokeOpenGrant', arg),
   },
   // 文件访问通道（spec 2026-11-11 §5.6 设置面板数据面）——设置读写走
   // settings:updateGlobal 的 fileIo 补丁，此处仅状态聚合与重探测

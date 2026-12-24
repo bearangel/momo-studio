@@ -2678,6 +2678,13 @@ export interface SandboxApiSurface {
     requestId: string,
     choice: OpenExternalChoice,
   ): Promise<{ skipped: boolean }>;
+  /**
+   * 设置页「已允许的会话」列表（2026-12-24 设计 §5.6；镜像 sandbox/ipc.handlers.ts）：
+   * 带会话标题，会话已不存在时 title 为 null；grantedAt 缺失为 null。
+   */
+  listOpenGrants(): Promise<Array<{ sessionId: string; title: string | null; grantedAt: string | null }>>;
+  /** 撤销某会话的「打开外部应用」授权（参数形状校验照 revokeWrite；镜像 sandbox/ipc.handlers.ts） */
+  revokeOpenGrant(arg: { sessionId: string }): Promise<void>;
 }
 
 /**
