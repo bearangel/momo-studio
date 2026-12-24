@@ -16,6 +16,8 @@ import {
 import { getSandboxSettings, type NetworkPolicy } from './settings';
 import { detectPackageManager } from './windows';
 import { grantWriteDirs, revokeWriteDir, listWorkspaceGrants } from './write-grant';
+import { clearSessionOpenGrant, listSessionOpenGrants } from './open-grant';
+import { getSession } from '../storage/sessions/repo';
 import {
   clearPendingOnDeny,
   clearPendingOnGrant,
@@ -187,6 +189,23 @@ export function registerSandboxIpc(): void {
     if (typeof a.dir !== 'string') throw new Error('dir 缺失');
     revokeWriteDir(a.scope, a.key, a.dir);
     logger.info('写授权已撤销', { scope: a.scope, key: a.key });
+  });
+
+  /** 设置页「已允许的会话」列表（2026-12-24 打开外部应用设计 §5.6）：带会话标题，会话已不存在为 null */
+  ipcMain.handle('sandbox:listOpenGrants', () =>
+    listSessionOpenGrants().map((g) => ({
+      sessionId: g.sessionId,
+      title: getSession(g.sessionId)?.title ?? null,
+      grantedAt: g.grantedAt,
+    })),
+  );
+
+  /** 撤销某会话的「打开外部应用」授权（设计 §5.6；载荷形状校验照 revokeWrite） */
+  ipcMain.handle('sandbox:revokeOpenGrant', (_e, arg: unknown) => {
+    const a = (arg ?? {}) as { sessionId?: unknown };
+    if (typeof a.sessionId !== 'string' || a.sessionId === '') throw new Error('sessionId 缺失');
+    clearSessionOpenGrant(a.sessionId);
+    logger.info('打开外部应用会话授权已撤销', { sessionId: a.sessionId });
   });
   logger.info('Sandbox IPC handlers 已注册');
 }

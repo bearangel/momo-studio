@@ -29,6 +29,8 @@ import { insertToolCall } from '../audit/insert';
 import { handlePluginBridgeMsg } from '../plugin/hook-bridge-main';
 import { getPluginBus } from '../plugin/bus-instance';
 import { handleResourceOpMessage, childKeyFor } from './resource-ops-bridge';
+import { handleOpenExternalRequest } from '../sandbox/open-external';
+import { OPEN_EXTERNAL_REQUEST_TYPE } from '../sandbox/open-external-protocol';
 import { handleFileIoRequestMsg } from '../files/file-io/main-bridge';
 import { detectClientInstalled, resolveEffectiveMode, resolveFileIoSettings } from '../files/file-io/file-io-settings';
 import { getGlobalSettings } from '../settings/crud';
@@ -571,6 +573,21 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
       ) {
         return;
       }
+    }
+    // 打开外部应用申请（2026-12-24 设计 §5.4 / §7）：workspaceId 取 spawn 闭包、
+    // 不信任消息体（资源桥同纪律）；childKey 与资源桥同源（childKeyFor 单点派生）；
+    // 回写复用 sendMcpResponse 的通道关闭防御。异步处理内等待用户答复，不阻塞消息循环。
+    if (m.type === OPEN_EXTERNAL_REQUEST_TYPE && typeof m.requestId === 'string') {
+      void handleOpenExternalRequest(
+        m,
+        {
+          workspaceId: runtimeConfig.workspaceId,
+          agentName: runtimeConfig.botName ?? runtimeConfig.agentUserId,
+          childKey: childKeyFor(assignmentId, child),
+        },
+        (mm) => sendMcpResponse(mm as McpBridgeResponse),
+      );
+      return;
     }
     // 文件 IO 桥（spec 2026-11-11 §5.4）：子进程 proxy 模式读写经主进程 FileIoService。
     // 回写带通道关闭防御（与 sendMcpResponse 同款）——应答无法送达时子进程侧

@@ -49,6 +49,7 @@ import { dispatchRegistry } from './dispatch-registry';
 import { spawnForAgent, type SpawnedRuntime } from './runtime-spawner';
 import { childKeyFor } from './resource-ops-bridge';
 import { resolvePendingByChildExit } from './agent-op-confirm';
+import { resolvePendingOpenByChildExit } from '../sandbox/open-external';
 // 注册时复核的可用性判定（2026-12-05 插件总闸覆盖插件智能体）——叶子模块，
 // 只依赖 plugin/registry 与 storage/db
 import { AgentUnavailableError, memberUnavailableReason } from './definition-availability';
@@ -223,6 +224,8 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
           // 确认通道 child 退出出口（spec §7.2）：该 child 在途确认按拒绝收敛。
           // 键与 runtime-spawner 请求侧同源（childKeyFor 单点派生）
           resolvePendingByChildExit(childKeyFor(agentId, spawned.child));
+          // 打开外部应用申请的在途卡随请求方运行时退出按拒绝收敛（childKey 与请求侧同源）
+          resolvePendingOpenByChildExit(childKeyFor(agentId, spawned.child));
           const poolNow = agentWarmPools.get(key);
           if (poolNow) poolNow.evict(agentId, spawned.child);
           const runnerNow = agentRunners.get(key);

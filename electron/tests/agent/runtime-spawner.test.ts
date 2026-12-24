@@ -10,8 +10,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runMigrations, closeDb } from '../../src/main/storage/db';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { spawnForAgent, stopRuntime } from '../../src/main/agent/runtime-spawner';
+import { childKeyFor } from '../../src/main/agent/resource-ops-bridge';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { __resetOpenPendingForTest, resolvePendingOpenByChildExit } from '../../src/main/sandbox/open-external';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 
 // fork mock 捕获槽：message handler 与 child.send——确认门接线用例直接驱动
@@ -160,5 +163,86 @@ describe('runtime-spawner', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'resource-op', id: 'q2', error: expect.stringContaining('拒绝了本次变更'),
     }));
+  });
+
+  it('open-external:request 消息进入处理：workspaceId 取 spawn 闭包、不取消息体；childKey 与资源桥同源', async () => {
+    // 播卡需要可用窗口：注入假 BrowserWindow，卡载荷里的 canSession / sessionTitle 用来判定归属口径
+    const windows: Array<{ isDestroyed: () => boolean; webContents: { send: ReturnType<typeof vi.fn> } }> = [];
+    const win = { isDestroyed: () => false, webContents: { send: vi.fn() } };
+    windows.push(win);
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => windows } });
+    try {
+      const db = getDb();
+      db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
+        .run('ws-gate', '闭包工作空间', '/tmp/none', 'u-test');
+      db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
+        .run('ws-other', '另一工作空间', '/tmp/none', 'u-test');
+      db.prepare(
+        'INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
+      ).run('s-gate', 'ws-gate', '闭包会话', 'chat', Date.now(), Date.now());
+      db.prepare(
+        'INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
+      ).run('s-other', 'ws-other', '别的会话', 'chat', Date.now(), Date.now());
+      const insertMsg = db.prepare(
+        `INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertMsg.run('m-gate', 's-gate', 'agent-x', 'message', '', 'ss-gate', 'ws-gate', Date.now(), Date.now());
+      insertMsg.run('m-other', 's-other', 'agent-x', 'message', '', 'ss-other', 'ws-other', Date.now(), Date.now());
+
+      const runtime = await spawnForAgent({
+        assignmentId: 'inst-open',
+        runtimeConfig: {
+          instanceId: 'inst-open', workspaceId: 'ws-gate', workspaceDir: '/tmp',
+          agentAssignmentId: 'inst-open', agentUserId: 'agent-open-1', botName: '小开',
+          systemPrompt: '', modelName: 'gpt-4', llmApiKey: 'key',
+        } as never,
+        onChunk: vi.fn(),
+        onExit: vi.fn(),
+      });
+      const handler = captured.handler!;
+      const send = captured.send!;
+      send.mockClear();
+      win.webContents.send.mockClear();
+
+      // 1) 消息体伪造 workspaceId=ws-forged：仍按 spawn 闭包 ws-gate 解析到 s-gate 的会话
+      handler({
+        type: 'open-external:request', requestId: 'req-open-gate',
+        streamSessionId: 'ss-gate', target: '用 VS Code 打开项目', reason: '改代码',
+        workspaceId: 'ws-forged',
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(win.webContents.send).toHaveBeenCalledTimes(1);
+      expect(win.webContents.send.mock.calls[0]![0]).toBe('open-external:card');
+      expect(win.webContents.send.mock.calls[0]![1]).toMatchObject({
+        requestId: 'req-open-gate', agentName: '小开', sessionTitle: '闭包会话',
+        target: '用 VS Code 打开项目', reason: '改代码', canSession: true,
+      });
+
+      // 2) 流属于别的空间：消息体谎称 workspaceId=ws-other，仍按闭包 ws-gate 判定 → 归属不匹配、canSession=false
+      handler({
+        type: 'open-external:request', requestId: 'req-open-other',
+        streamSessionId: 'ss-other', target: '打开别的空间', workspaceId: 'ws-other',
+      });
+      await new Promise((r) => setImmediate(r));
+      expect(win.webContents.send).toHaveBeenCalledTimes(2);
+      expect(win.webContents.send.mock.calls[1]![1]).toMatchObject({
+        requestId: 'req-open-other', canSession: false, sessionTitle: null,
+      });
+
+      // 3) childKey 与资源桥同源：用 childKeyFor(assignmentId, child) 清理 → 两张在途申请均回 runtime-exit
+      resolvePendingOpenByChildExit(childKeyFor('inst-open', runtime.child));
+      expect(send).toHaveBeenCalledWith({
+        type: 'open-external:result', requestId: 'req-open-gate',
+        outcome: expect.objectContaining({ ok: false, reason: 'runtime-exit' }),
+      });
+      expect(send).toHaveBeenCalledWith({
+        type: 'open-external:result', requestId: 'req-open-other',
+        outcome: expect.objectContaining({ ok: false, reason: 'runtime-exit' }),
+      });
+    } finally {
+      __resetOpenPendingForTest();
+      __setElectronApisForTest(null);
+    }
   });
 });

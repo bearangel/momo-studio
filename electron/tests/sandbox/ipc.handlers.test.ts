@@ -55,6 +55,7 @@ import {
   type SandboxProbeState,
 } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
+import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
@@ -307,6 +308,47 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
 
   it('SandboxInfo 不再含 toolchainPromptDismissed（事件驱动卡）', () => {
     expect('toolchainPromptDismissed' in buildInfo()).toBe(false);
+  });
+});
+
+describe('sandbox:listOpenGrants / revokeOpenGrant（2026-12-24 打开外部应用设计 §5.6）', () => {
+  it('注册两通道；列表带会话标题；撤销后列表消失', () => {
+    expect(ipcHandlers.has('sandbox:listOpenGrants')).toBe(true);
+    expect(ipcHandlers.has('sandbox:revokeOpenGrant')).toBe(true);
+
+    getDb()
+      .prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
+      .run('ws-open', '打开授权测试', '/tmp/none', 'u-test');
+    getDb()
+      .prepare(
+        'INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)',
+      )
+      .run('s-open', 'ws-open', '打开授权会话', 'chat', Date.now(), Date.now());
+    grantSessionOpen('s-open');
+    grantSessionOpen('s-ghost'); // 会话行不存在：标题回落 null
+
+    const list = ipcHandlers.get('sandbox:listOpenGrants') as () => Array<{
+      sessionId: string;
+      title: string | null;
+      grantedAt: string | null;
+    }>;
+    const rows = list();
+    const openRow = rows.find((r) => r.sessionId === 's-open');
+    expect(openRow).toMatchObject({ sessionId: 's-open', title: '打开授权会话' });
+    expect(typeof openRow!.grantedAt).toBe('string');
+    expect(rows.find((r) => r.sessionId === 's-ghost')).toMatchObject({ sessionId: 's-ghost', title: null });
+
+    const revoke = ipcHandlers.get('sandbox:revokeOpenGrant') as (e: unknown, a: unknown) => void;
+    revoke(null, { sessionId: 's-open' });
+    expect(isSessionOpenGranted('s-open')).toBe(false);
+    expect(list().some((r) => r.sessionId === 's-open')).toBe(false);
+    expect(list().some((r) => r.sessionId === 's-ghost')).toBe(true);
+
+    // 非法载荷抛中文错误、不误删
+    expect(() => revoke(null, { sessionId: '' })).toThrow();
+    expect(() => revoke(null, {})).toThrow();
+    expect(() => revoke(null, null)).toThrow();
+    expect(isSessionOpenGranted('s-ghost')).toBe(true);
   });
 });
 
