@@ -21,6 +21,8 @@ import { subscribeTaskRunChangedRefresh } from './stores/task.store';
 import { useWriteGrantStore } from './stores/write-grant.store';
 import { useAgentOpConfirmStore } from './stores/agent-op-confirm.store';
 import { AgentOpConfirmCard } from './components/AgentOpConfirmCard';
+import { useOpenExternalStore } from './stores/open-external.store';
+import { OpenExternalRequestCard } from './components/OpenExternalRequestCard';
 import { MainShell } from './routes/MainShell';
 import { OnboardingWizard } from './routes/OnboardingWizard';
 import { WorkspaceGate } from './routes/WorkspaceGate';
@@ -93,6 +95,16 @@ export function App() {
     () =>
       ipc.agent.onAgentOpConfirmRequest((payload) =>
         useAgentOpConfirmStore.getState().receive(payload),
+      ),
+    [],
+  );
+
+  // 打开外部应用申请（2026-12-24 设计 §5.5）：主进程广播 → 队列 store（先进先出）；
+  // 卡本体挂 CenterPromptLayer（Tier A 阻断形态），三选一答复先到先得
+  useEffect(
+    () =>
+      ipc.sandbox.onOpenExternalCard((payload) =>
+        useOpenExternalStore.getState().receive(payload),
       ),
     [],
   );
@@ -209,6 +221,7 @@ export function App() {
         <BrowserWaitReleasePrompt />
         <BrowserCloseConfirmCard />
         <AgentOpConfirmCard />
+        <OpenExternalRequestCard />
       </CenterPromptLayer>
       {/* Toast 全局唯一挂载点（M3.4 D1）：showToast 写模块级单例 store，多处挂载
           会重复渲染同一条——故在 App 壳挂载一次，各视图（资源库/看板/会话…）只调

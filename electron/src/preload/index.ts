@@ -104,6 +104,7 @@ import type {
   RetryDispatchResult,
   SessionModelRef,
   SetMemberModelInput,
+  OpenExternalCardPayload,
 } from '../../../renderer/src/ipc/types';
 
 function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -313,6 +314,17 @@ const api: ApiSurface = {
         ipcRenderer.off('sandbox:writeBlocked', handler);
       };
     },
+    // 打开外部应用申请卡（2026-12-24 设计 §5.5）：推送订阅 + 三选一答复 invoke——通道名与主进程
+    // sandbox/open-external-protocol.ts 逐字对齐；答复先到先得，skipped=true 静默忽略
+    onOpenExternalCard: (callback) => {
+      const handler = (_e: IpcRendererEvent, payload: OpenExternalCardPayload): void => callback(payload);
+      ipcRenderer.on('open-external:card', handler);
+      return () => {
+        ipcRenderer.off('open-external:card', handler);
+      };
+    },
+    replyOpenExternal: (requestId, choice) =>
+      invoke('open-external:reply', { requestId, choice }),
   },
   // 文件访问通道（spec 2026-11-11 §5.6 设置面板数据面）——设置读写走
   // settings:updateGlobal 的 fileIo 补丁，此处仅状态聚合与重探测

@@ -2665,7 +2665,43 @@ export interface SandboxApiSurface {
   listWriteGrants(): Promise<Array<{ workspaceId: string; dirs: string[] }>>;
   /** 写拦截信号推送（主进程 stream-relay 检测命中即推；renderer 直弹授权卡） */
   onWriteBlocked(cb: (e: WriteBlockedEvent) => void): () => void;
+  /**
+   * 打开外部应用申请卡推送（2026-12-24 设计 §5.5）：主进程对全部窗口广播
+   * open-external:card（先在途表登记再推送）。返回退订函数。
+   */
+  onOpenExternalCard(callback: (payload: OpenExternalCardPayload) => void): () => void;
+  /**
+   * 打开外部应用申请裁决（先到先得）：{ skipped: true } = 该 requestId 已结算
+   * （其他窗口先到 / 已超时 / 运行时退出），调用方静默忽略即可。
+   */
+  replyOpenExternal(
+    requestId: string,
+    choice: OpenExternalChoice,
+  ): Promise<{ skipped: boolean }>;
 }
+
+/**
+ * open-external:card 推送载荷（沙箱「打开外部应用」同意，2026-12-24 设计 §5.5）——
+ * 主进程 sandbox/open-external-protocol.ts 的 OpenExternalCardPayload 镜像（跨进程
+ * 独立定义，仅结构对齐；通道名与主进程逐字一致）。
+ */
+export interface OpenExternalCardPayload {
+  requestId: string;
+  agentName: string;
+  /** 会话标题（解析不到为 null——来源行只显示 agent 名） */
+  sessionTitle: string | null;
+  /** 一句话说明要打开什么（卡上「想打开」） */
+  target: string;
+  /** 为什么（卡上「理由」；未提供则省略） */
+  reason?: string;
+  /** 会话归属解析成功才为 true；false 时「本会话允许」禁用 */
+  canSession: boolean;
+  /** 处置截止（epoch ms）——到期未裁决主进程侧超时拒绝，卡面同步清扫 */
+  expiresAt: number;
+}
+
+/** 卡片三按钮的取值：拒绝 / 本会话允许 / 永久允许（OpenExternalChoice 镜像） */
+export type OpenExternalChoice = 'deny' | 'session' | 'always';
 
 /**
  * sandbox:writeBlocked 事件载荷（spec 2026-10-03 §5.3）——主进程 write-blocked-emit

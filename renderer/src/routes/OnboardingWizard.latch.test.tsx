@@ -96,6 +96,8 @@ const mockApi = {
     installBwrap: vi.fn(),
     dismissPrompt: vi.fn(),
     onWriteBlocked: vi.fn(() => () => {}),
+    // 打开外部应用申请卡（2026-12-24 设计 §5.5）：App 顶层订阅 open-external:card（推送面 no-op 桩）
+    onOpenExternalCard: vi.fn(() => () => {}),
   },
   // 扩权确认（spec 2026-11-12 §7）：App 顶层订阅 agent-op-confirm:request（推送面 no-op 桩）
   agent: {
