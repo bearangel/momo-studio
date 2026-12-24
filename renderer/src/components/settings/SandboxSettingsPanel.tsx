@@ -9,10 +9,13 @@
 // 移除——硬门控授权卡按实际被拦目录授权，预置机制无存在必要。
 // 2026-12-24（打开外部应用同意设计 §5.6）：新增「打开外部应用」组（单选 + 选「始终允许」
 // 先二次确认；仅 macOS 可用）与独立成组的「已允许的会话」（列表 + 逐条撤销）。
-// 窗口重获焦点时重拉 getState 与 listOpenGrants，反映卡片结算后的最新值。
+// 卡片结算后自动重拉 getState / listOpenGrants：订阅 open-external.store 的结算信号
+// （settledSeq，终审修复波 I2——卡片与设置页同窗、全窗口遮罩，结算时窗口焦点不变，
+// 不能只靠 focus 事件）；保留窗口重获焦点时的重拉。
 // 全语义 token；lucide ShieldCheck 图标由 SettingsNav 持有。
 import { useEffect, useState } from 'react';
 import { ipc } from '../../ipc/client';
+import { useOpenExternalStore } from '../../stores/open-external.store';
 import type {
   SandboxInfo,
   SandboxMode,
@@ -52,20 +55,23 @@ export function SandboxSettingsPanel() {
   const [openGrants, setOpenGrants] = useState<OpenGrantEntry[]>([]);
   // 始终允许外部应用待确认（2026-12-24 设计 §5.6）：等于允许在沙箱外运行程序——先弹确认
   const [confirmOpenExternal, setConfirmOpenExternal] = useState(false);
+  // 结算信号（终审修复波 I2）：卡片结算（本窗答复成功 / 收到主进程撤回）递增 → 重拉
+  const settledSeq = useOpenExternalStore((s) => s.settledSeq);
 
   useEffect(() => {
-    void ipc.sandbox.getState().then(setInfo);
+    void ipc.sandbox.getState().then(setInfo).catch(() => {});
     void ipc.sandbox.listWriteGrants().then(setGrants).catch(() => {});
     void ipc.sandbox.listOpenGrants().then(setOpenGrants).catch(() => {});
-    // 2026-12-24 裁定（设计 §5.6 / §11 遗留）：卡片结算会改全局策略与会话授权——
-    // 窗口重新获得焦点时重拉最新值，使已打开的设置页反映变化
+    // 2026-12-24 设计 §5.6：卡片结算会改全局策略与会话授权——订阅结算信号
+    // （settledSeq 进依赖，卡片结算后自动重拉，不依赖窗口焦点；终审修复波 I2），
+    // 另保留窗口重新获得焦点时的重拉
     const onFocus = (): void => {
-      void ipc.sandbox.getState().then(setInfo);
+      void ipc.sandbox.getState().then(setInfo).catch(() => {});
       void ipc.sandbox.listOpenGrants().then(setOpenGrants).catch(() => {});
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, []);
+  }, [settledSeq]);
 
   // 乐观更新：本地先改 UI，保存 fire-and-forget（与全局设置单一真相源弱一致）
   const save = (patch: {

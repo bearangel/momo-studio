@@ -24,7 +24,7 @@
 import { getSandboxSettings } from './settings';
 import type { SandboxWritePolicy } from './types';
 import { getGrantedDirs } from './write-grant';
-import { isSessionOpenGranted } from './open-grant';
+import { isOpenExternalAllowed } from './open-state';
 import { resolveStreamOwner } from '../storage/messages/repo';
 
 export type { NetworkPolicy } from './settings';
@@ -93,9 +93,10 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // hard-gate §4.1 的三层合成回退两层——会话 ∪ 工作空间。授权卡按实际
     // 被拦目录授权，预置机制无存在必要）。字段形状不变。
     const extraDirs = getGrantedDirs(sessionId, parsed.workspaceId ?? null);
-    // 打开外部应用有效态（2026-12-24 设计 §5.1 单点判定）：全局 always ∪ 会话授权。
+    // 打开外部应用有效态（2026-12-24 设计 §5.1 单点判定）：全局 always ∪ 会话授权
+    // （sandbox/open-state.ts 的 isOpenExternalAllowed——与 open-external.ts 共用）。
     // 会话解析失败（streamSessionId 查不到消息行）时 sessionId 为 null → 只看全局。
-    const openExternal = settings.openExternalPolicy === 'always' || isSessionOpenGranted(sessionId);
+    const openExternal = isOpenExternalAllowed(sessionId);
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
     return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal } };
   } catch (err) {

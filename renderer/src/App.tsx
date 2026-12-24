@@ -100,14 +100,21 @@ export function App() {
   );
 
   // 打开外部应用申请（2026-12-24 设计 §5.5）：主进程广播 → 队列 store（先进先出）；
-  // 卡本体挂 CenterPromptLayer（Tier A 阻断形态），三选一答复先到先得
-  useEffect(
-    () =>
-      ipc.sandbox.onOpenExternalCard((payload) =>
-        useOpenExternalStore.getState().receive(payload),
-      ),
-    [],
-  );
+  // 卡本体挂 CenterPromptLayer（Tier A 阻断形态），三选一答复先到先得。
+  // 结算撤回（终审修复波 I1）：主进程任一结算路径都广播 open-external:settled，
+  // 界面据此把死卡从队列任意位置撤下（被取代 / 超时 / 运行时退出 / 他窗已裁决）。
+  useEffect(() => {
+    const offCard = ipc.sandbox.onOpenExternalCard((payload) =>
+      useOpenExternalStore.getState().receive(payload),
+    );
+    const offSettled = ipc.sandbox.onOpenExternalSettled((payload) =>
+      useOpenExternalStore.getState().withdraw(payload.requestId),
+    );
+    return () => {
+      offCard();
+      offSettled();
+    };
+  }, []);
 
   // 活跃会话上报（归属制 spec §5.4）：main 的自动展开判定（expandHint 只对活跃
   // 会话生效）输入；null = 非会话视图（安全缺省）。含启动后首次。

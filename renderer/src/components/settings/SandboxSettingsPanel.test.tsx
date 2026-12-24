@@ -13,9 +13,10 @@
 //     （编辑不自动保存；trim + 去空行归一化回显）；「恢复默认」写回 DEFAULT 五项；
 //     空输入边界；reprobe 刷新同步 + dirty 保护
 // mock 形态照抄 ConversationSettings.test.tsx（window.api 桩 + ipc Proxy 透传）。
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { SandboxSettingsPanel } from './SandboxSettingsPanel';
+import { useOpenExternalStore } from '../../stores/open-external.store';
 import type { SandboxInfo } from '../../ipc/types';
 
 const getStateMock = vi.fn();
@@ -435,6 +436,7 @@ describe('SandboxSettingsPanel 写域开关（2026-11-05 全盘可写 spec §5.7
 // —— 打开外部应用 + 已允许的会话（2026-12-24 打开外部应用同意设计 §5.6）——
 describe('SandboxSettingsPanel：打开外部应用与已允许的会话（2026-12-24）', () => {
   beforeEach(() => {
+    useOpenExternalStore.getState().__resetForTest();
     getStateMock.mockReset();
     updateGlobalMock.mockReset();
     updateGlobalMock.mockReturnValue(new Promise(() => {}));
@@ -632,5 +634,58 @@ describe('SandboxSettingsPanel：打开外部应用与已允许的会话（2026-
     });
     expect(getStateMock).toHaveBeenCalledTimes(2);
     expect(listOpenGrantsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('卡片结算（store 结算信号变化）→ 已挂载的设置页自动重拉 getState 与 listOpenGrants，选项与列表更新（不依赖窗口焦点；I2）', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listOpenGrantsMock.mockResolvedValue([]);
+    const { unmount } = render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+    expect(getStateMock).toHaveBeenCalledTimes(1);
+    expect(listOpenGrantsMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('radio', { name: '需要时询问（默认）' })).toBeChecked();
+
+    // 卡片在设置页打开着时结算（例如点了「永久允许」/「本会话允许」）：窗口全程有焦点，
+    // 主进程结算后广播撤回 → store 的结算信号递增。
+    getStateMock.mockResolvedValue(
+      makeMacInfo({
+        settings: {
+          mode: 'strict',
+          networkPolicy: 'allow',
+          writePolicy: 'confined',
+          openExternalPolicy: 'always',
+        },
+      }),
+    );
+    listOpenGrantsMock.mockResolvedValue([
+      { sessionId: 's-live', title: '设置页开着时点过本会话允许的会话', grantedAt: '2026-12-24T12:00:00.000Z' },
+    ]);
+    act(() => {
+      useOpenExternalStore.getState().receive({
+        requestId: 'req-settled',
+        agentName: '通用助手',
+        sessionTitle: '设置页开着时结算',
+        target: '用 VS Code 打开 /tmp/proj',
+        canSession: true,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+    });
+    act(() => {
+      useOpenExternalStore.getState().withdraw('req-settled');
+    });
+
+    await waitFor(() => {
+      expect(getStateMock).toHaveBeenCalledTimes(2);
+      expect(listOpenGrantsMock).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: '始终允许' })).toBeChecked();
+      expect(screen.getByText('设置页开着时点过本会话允许的会话')).toBeInTheDocument();
+    });
+    unmount();
+  });
+
+  afterEach(() => {
+    useOpenExternalStore.getState().__resetForTest();
   });
 });

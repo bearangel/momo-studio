@@ -14,6 +14,8 @@ export const OPEN_EXTERNAL_RESULT_TYPE = 'open-external:result';
 
 /** 主进程 → 界面：推送申请卡 */
 export const OPEN_EXTERNAL_CARD_CHANNEL = 'open-external:card';
+/** 主进程 → 界面：申请已结算（撤回卡片；终审修复波 I1——全部结算路径统一广播） */
+export const OPEN_EXTERNAL_SETTLED_CHANNEL = 'open-external:settled';
 /** 界面 → 主进程：提交卡片裁决（ipc invoke 通道） */
 export const OPEN_EXTERNAL_REPLY_INVOKE = 'open-external:reply';
 
@@ -27,22 +29,35 @@ export const OPEN_REASON_MAX = 300;
 /** 卡片三个按钮的取值：拒绝 / 本会话允许 / 永久允许 */
 export type OpenExternalChoice = 'deny' | 'session' | 'always';
 
+/**
+ * 合法的失败原因集合（M5 单点真相源——零依赖叶子，子进程桥与主进程共用；
+ * 与 OpenExternalOutcome 的失败分支一一对应）。
+ */
+export const OPEN_EXTERNAL_FAILURE_REASONS = [
+  'denied',
+  'timeout',
+  'no-window',
+  'runtime-exit',
+  'superseded',
+  'readonly',
+  'session-gone',
+  'bad-request',
+] as const;
+
+export type OpenExternalFailureReason = (typeof OPEN_EXTERNAL_FAILURE_REASONS)[number];
+
+/** 判定一个值是否为合法的失败原因（子进程桥消费主进程应答时用） */
+export function isOpenExternalFailureReason(value: unknown): value is OpenExternalFailureReason {
+  return (
+    typeof value === 'string' &&
+    (OPEN_EXTERNAL_FAILURE_REASONS as readonly string[]).includes(value)
+  );
+}
+
 export type OpenExternalOutcome =
   | { ok: true; kind: 'allowed'; scope: 'session' | 'always'; already: boolean }
   | { ok: true; kind: 'not-applicable' }
-  | {
-      ok: false;
-      reason:
-        | 'denied'
-        | 'timeout'
-        | 'no-window'
-        | 'runtime-exit'
-        | 'superseded'
-        | 'readonly'
-        | 'session-gone'
-        | 'bad-request';
-      message: string;
-    };
+  | { ok: false; reason: OpenExternalFailureReason; message: string };
 
 /** 主进程推送给界面的申请卡载荷（设计 §5.5） */
 export interface OpenExternalCardPayload {
@@ -53,6 +68,11 @@ export interface OpenExternalCardPayload {
   reason?: string;
   canSession: boolean;
   expiresAt: number;
+}
+
+/** 主进程推送给界面的结算撤回载荷（终审修复波 I1）：结算后把卡片从界面队列撤下 */
+export interface OpenExternalSettledPayload {
+  requestId: string;
 }
 
 /**

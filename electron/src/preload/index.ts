@@ -105,6 +105,7 @@ import type {
   SessionModelRef,
   SetMemberModelInput,
   OpenExternalCardPayload,
+  OpenExternalSettledPayload,
 } from '../../../renderer/src/ipc/types';
 
 function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -321,6 +322,15 @@ const api: ApiSurface = {
       ipcRenderer.on('open-external:card', handler);
       return () => {
         ipcRenderer.off('open-external:card', handler);
+      };
+    },
+    // 结算撤回推送（终审修复波 I1）：主进程任一结算路径都广播 open-external:settled，
+    // 载荷 { requestId }——界面据此把死卡从队列撤下（被取代 / 超时 / 运行时退出 / 他窗已裁决）
+    onOpenExternalSettled: (callback) => {
+      const handler = (_e: IpcRendererEvent, payload: OpenExternalSettledPayload): void => callback(payload);
+      ipcRenderer.on('open-external:settled', handler);
+      return () => {
+        ipcRenderer.off('open-external:settled', handler);
       };
     },
     replyOpenExternal: (requestId, choice) =>

@@ -586,7 +586,12 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
           childKey: childKeyFor(assignmentId, child),
         },
         (mm) => sendMcpResponse(mm as McpBridgeResponse),
-      );
+      ).catch((err) => {
+        logger.warn('打开外部应用申请处理失败', {
+          requestId: m.requestId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
       return;
     }
     // 文件 IO 桥（spec 2026-11-11 §5.4）：子进程 proxy 模式读写经主进程 FileIoService。

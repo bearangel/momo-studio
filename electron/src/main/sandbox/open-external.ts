@@ -13,6 +13,7 @@ import { loadElectronApis } from '../electron-access';
 import { getSandboxSettings } from './settings';
 import { updateGlobalSettings } from '../settings/crud';
 import { grantSessionOpen, isSessionOpenGranted } from './open-grant';
+import { isOpenExternalAllowed } from './open-state';
 import { isReadonlySession } from './write-blocked-emit';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
@@ -21,12 +22,15 @@ import {
   OPEN_EXTERNAL_REPLY_INVOKE,
   OPEN_EXTERNAL_REQUEST_TYPE,
   OPEN_EXTERNAL_RESULT_TYPE,
+  OPEN_EXTERNAL_SETTLED_CHANNEL,
   OPEN_EXTERNAL_WAIT_MS,
   normalizeOpenReason,
   normalizeOpenTarget,
   type OpenExternalCardPayload,
   type OpenExternalChoice,
+  type OpenExternalFailureReason,
   type OpenExternalOutcome,
+  type OpenExternalSettledPayload,
 } from './open-external-protocol';
 
 export interface OpenExternalRequestContext {
@@ -46,7 +50,9 @@ interface PendingEntry {
 
 const pending = new Map<string, PendingEntry>();
 
-type FailureReason = Extract<OpenExternalOutcome, { ok: false }>['reason'];
+// 失败原因清单单点住在协议叶子（M5）；这里只提供主进程侧的中文文案表
+// （Record 的穷举性由类型保证：协议叶子新增原因而这里漏文案会直接编译不过）
+type FailureReason = OpenExternalFailureReason;
 
 const FAILURE_MESSAGES: Record<FailureReason, string> = {
   denied: '用户拒绝了这次申请。',
@@ -75,7 +81,11 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** 向全部窗口广播（送达数只含未销毁的窗口；全部已毁视同无人在场） */
+/**
+ * 向全部窗口广播（送达数只含未销毁且 send 成功的窗口；全部已毁视同无人在场）。
+ * 逐窗口 try/catch（M2）：一个窗口的 webContents 抛错只警告、不阻塞其它窗口收到，
+ * 也不让调用方（结算 / 弹卡）因单个坏窗口中断。
+ */
 function broadcast(channel: string, payload: unknown): number {
   const { BrowserWindow } = loadElectronApis();
   if (!BrowserWindow) return 0;
@@ -83,10 +93,24 @@ function broadcast(channel: string, payload: unknown): number {
   for (const w of BrowserWindow.getAllWindows()) {
     // 析构竞态守卫：send 打在已毁窗口上会抛「Object has been destroyed」
     if (w.isDestroyed()) continue;
-    w.webContents.send(channel, payload);
-    live++;
+    try {
+      w.webContents.send(channel, payload);
+      live++;
+    } catch (err) {
+      logger.warn('向窗口发送打开外部应用消息失败', {
+        channel,
+        error: errorText(err),
+      });
+    }
   }
   return live;
+}
+
+/** 是否还有未销毁的窗口（没有可用窗口时不弹卡、也不取代旧申请） */
+function hasLiveWindow(): boolean {
+  const { BrowserWindow } = loadElectronApis();
+  if (!BrowserWindow) return false;
+  return BrowserWindow.getAllWindows().some((w) => !w.isDestroyed());
 }
 
 /** 回写结果给请求方（通道关闭等异常只警告，不影响主进程与其它在途申请） */
@@ -142,7 +166,20 @@ function safeSessionGranted(sessionId: string): boolean {
   }
 }
 
-/** 先到先得结算：清定时器、移出在途表、记日志、回写结果。已结算 / 不存在的 id 静默 no-op */
+function safeOpenExternalAllowed(sessionId: string | null): boolean {
+  try {
+    return isOpenExternalAllowed(sessionId);
+  } catch (err) {
+    logger.warn('打开外部应用申请读取有效态失败', { sessionId, error: errorText(err) });
+    return false;
+  }
+}
+
+/**
+ * 先到先得结算：清定时器、移出在途表、记日志、向界面广播撤回、回写结果。
+ * 已结算 / 不存在的 id 静默 no-op（不广播撤回——未入在途表的路径没有卡可撤）。
+ * 撤回统一在这里广播（I1）：正常答复 / 超时 / 运行时退出 / 被取代都走这一处。
+ */
 function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenExternalChoice): void {
   const e = pending.get(requestId);
   if (!e) return;
@@ -157,6 +194,8 @@ function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenEx
         : outcome.kind
       : outcome.reason,
   });
+  const settledPayload: OpenExternalSettledPayload = { requestId };
+  broadcast(OPEN_EXTERNAL_SETTLED_CHANNEL, settledPayload);
   deliverResult(e.send, requestId, outcome);
 }
 
@@ -179,6 +218,10 @@ function outcomeForChoice(e: PendingEntry, choice: OpenExternalChoice): OpenExte
   // 落地前复核：会话已不存在 → 不写授权键（否则留下永不清除的孤儿键）
   if (safeGetSession(e.sessionId) === null) {
     return failure('session-gone');
+  }
+  // 落地前复核（M3）：挂卡期间会话已在别处获授权 → 回 already、不重写 updated_at
+  if (safeOpenExternalAllowed(e.sessionId)) {
+    return allowed('session', true);
   }
   grantSessionOpen(e.sessionId);
   return allowed('session', false);
@@ -272,19 +315,25 @@ export async function handleOpenExternalRequest(
     canSession,
     expiresAt: Date.now() + OPEN_EXTERNAL_WAIT_MS,
   };
-  const live = broadcast(OPEN_EXTERNAL_CARD_CHANNEL, payload);
-  if (live === 0) {
+  // 没有可用窗口 → 拒绝（不弹卡、不取代旧申请）
+  if (!hasLiveWindow()) {
     deliverResult(send, requestId, failure('no-window'));
     return true;
   }
   // 取代规则（OE-R5）：同一 runtime（childKey）且同一聊天会话的新申请 → 旧在途按拒绝结算；
-  // 跨会话或跨运行时的申请不取代（可同时在途）。
+  // 跨会话或跨运行时的申请不取代（可同时在途）。先结算旧卡并广播撤回，再广播新卡
+  // （终审修复波 I1：顺序反过来时新卡会先到、再被旧卡的撤回消息短暂遮住）。
   if (sessionId !== null) {
     for (const [id, e] of [...pending]) {
       if (e.childKey === ctx.childKey && e.sessionId === sessionId) {
         settle(id, failure('superseded'));
       }
     }
+  }
+  const live = broadcast(OPEN_EXTERNAL_CARD_CHANNEL, payload);
+  if (live === 0) {
+    deliverResult(send, requestId, failure('no-window'));
+    return true;
   }
   const timer = setTimeout(() => settle(requestId, failure('timeout')), OPEN_EXTERNAL_WAIT_MS);
   timer.unref?.();

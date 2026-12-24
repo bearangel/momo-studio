@@ -37,11 +37,14 @@ import {
 } from '../../src/main/sandbox/open-external';
 import {
   OPEN_EXTERNAL_CARD_CHANNEL,
+  OPEN_EXTERNAL_FAILURE_REASONS,
   OPEN_EXTERNAL_REPLY_INVOKE,
   OPEN_EXTERNAL_RESULT_TYPE,
+  OPEN_EXTERNAL_SETTLED_CHANNEL,
   OPEN_EXTERNAL_WAIT_MS,
   OPEN_TARGET_MAX,
   OPEN_REASON_MAX,
+  isOpenExternalFailureReason,
   normalizeOpenTarget,
   normalizeOpenReason,
   type OpenExternalCardPayload,
@@ -52,6 +55,7 @@ import {
   isSessionOpenGranted,
   listSessionOpenGrants,
 } from '../../src/main/sandbox/open-grant';
+import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
 import { getSandboxSettings } from '../../src/main/sandbox/settings';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { markSessionReadonly } from '../../src/main/sandbox/write-blocked-emit';
@@ -136,6 +140,13 @@ function lastResult(send: ReturnType<typeof vi.fn>): { requestId: string; outcom
   return calls[calls.length - 1]![0] as { requestId: string; outcome: OpenExternalOutcome };
 }
 
+/** 某窗口收到的 open-external:settled 撤回载荷列表 */
+function settledPayloads(w: { webContents: { send: ReturnType<typeof vi.fn> } }): unknown[] {
+  return w.webContents.send.mock.calls
+    .filter((c) => c[0] === OPEN_EXTERNAL_SETTLED_CHANNEL)
+    .map((c) => c[1]);
+}
+
 describe('open-external-protocol 归属与规范化边界（控制者裁定）', () => {
   it('normalizeOpenTarget：非字符串 / 空白 / 超长（码点）→ null；前后空白 trim；200 码点通过、201 拒绝', () => {
     expect(normalizeOpenTarget('  打开项目  ')).toBe('打开项目');
@@ -159,6 +170,41 @@ describe('open-external-protocol 归属与规范化边界（控制者裁定）',
     expect(normalizeOpenReason('r'.repeat(OPEN_REASON_MAX))).toBe('r'.repeat(OPEN_REASON_MAX));
     expect(normalizeOpenReason('r'.repeat(OPEN_REASON_MAX + 1))).toBeNull();
     expect(normalizeOpenReason('😀'.repeat(OPEN_REASON_MAX + 1))).toBeNull();
+  });
+
+  it('FAILURE_REASONS 单点（M5）：协议叶子列全八种失败原因，判定函数只认它们', () => {
+    expect([...OPEN_EXTERNAL_FAILURE_REASONS]).toEqual([
+      'denied',
+      'timeout',
+      'no-window',
+      'runtime-exit',
+      'superseded',
+      'readonly',
+      'session-gone',
+      'bad-request',
+    ]);
+    for (const reason of OPEN_EXTERNAL_FAILURE_REASONS) {
+      expect(isOpenExternalFailureReason(reason)).toBe(true);
+    }
+    expect(isOpenExternalFailureReason('mystery')).toBe(false);
+    expect(isOpenExternalFailureReason('')).toBe(false);
+    expect(isOpenExternalFailureReason(42)).toBe(false);
+    expect(isOpenExternalFailureReason(null)).toBe(false);
+    expect(isOpenExternalFailureReason(undefined)).toBe(false);
+  });
+});
+
+describe('isOpenExternalAllowed 有效态单点（M3）', () => {
+  it('全局 always → true（含 null 会话）；request 下只看该会话的授权键', () => {
+    expect(isOpenExternalAllowed(null)).toBe(false);
+    expect(isOpenExternalAllowed('sess-1')).toBe(false);
+    grantSessionOpen('sess-1');
+    expect(isOpenExternalAllowed('sess-1')).toBe(true);
+    expect(isOpenExternalAllowed('sess-2')).toBe(false);
+    expect(isOpenExternalAllowed(null)).toBe(false);
+    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    expect(isOpenExternalAllowed(null)).toBe(true);
+    expect(isOpenExternalAllowed('sess-2')).toBe(true);
   });
 });
 
@@ -251,6 +297,12 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     });
     expect(isSessionOpenGranted('sess-1')).toBe(true);
     expect(listSessionOpenGrants().map((g) => g.sessionId)).toContain('sess-1');
+    // 结算即撤回（I1）：卡片结算后向全部窗口广播 open-external:settled，载荷 { requestId }
+    expect(w.webContents.send).toHaveBeenCalledTimes(2);
+    expect(w.webContents.send.mock.calls[1]).toEqual([
+      OPEN_EXTERNAL_SETTLED_CHANNEL,
+      { requestId: 'req-1' },
+    ]);
   });
 
   it('没给 reason 时卡片载荷不带 reason 键', async () => {
@@ -273,9 +325,9 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect(kvCountLike('sandbox_open_grant_session_')).toBe(0);
   });
 
-  it('点「拒绝」→ 什么都不写', async () => {
+  it('点「拒绝」→ 什么都不写，且结算后广播撤回（I1）', async () => {
     seedChat('ss-1', 'sess-1');
-    addWindow();
+    const w = addWindow();
     const send = vi.fn();
     await handleOpenExternalRequest(commitRequest(), CTX, send);
     await expect(__resolveOpenForTest('req-1', 'deny')).resolves.toEqual({ skipped: false });
@@ -285,6 +337,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect(isSessionOpenGranted('sess-1')).toBe(false);
     expect(kvCountLike('sandbox_open_grant_session_')).toBe(0);
     expect(getSandboxSettings().openExternalPolicy).toBe('request');
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
   });
 
   it('会话解析失败：canSession=false；此时答复 session 按 bad-request 处理、不写', async () => {
@@ -305,7 +358,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
 
   it('先到先得：第二次答复 skipped，授权键未重复写（Review Focus 3）', async () => {
     seedChat('ss-1', 'sess-1');
-    addWindow();
+    const w = addWindow();
     const send = vi.fn();
     await handleOpenExternalRequest(commitRequest(), CTX, send);
     await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
@@ -318,13 +371,15 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
       (c) => (c[0] as { type?: unknown } | undefined)?.type === OPEN_EXTERNAL_RESULT_TYPE,
     );
     expect(results).toHaveLength(1);
+    // 只有一次撤回广播（skipped 的迟到答复不重复广播）
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
   });
 
-  it('超时（假定时器推进 10 分钟）→ timeout、零写入', async () => {
+  it('超时（假定时器推进 10 分钟）→ timeout、零写入、广播撤回（I1）', async () => {
     vi.useFakeTimers();
     try {
       seedChat('ss-1', 'sess-1');
-      addWindow();
+      const w = addWindow();
       const send = vi.fn();
       await handleOpenExternalRequest(commitRequest(), CTX, send);
       vi.advanceTimersByTime(OPEN_EXTERNAL_WAIT_MS + 1);
@@ -334,6 +389,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
       expect(isSessionOpenGranted('sess-1')).toBe(false);
       expect(kvCountLike('sandbox_open_grant_session_')).toBe(0);
       expect(getSandboxSettings().openExternalPolicy).toBe('request');
+      expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
     } finally {
       vi.useRealTimers();
     }
@@ -343,7 +399,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     vi.useFakeTimers();
     try {
       seedChat('ss-1', 'sess-1');
-      addWindow();
+      const w = addWindow();
       const send = vi.fn();
       await handleOpenExternalRequest(commitRequest(), CTX, send);
       vi.advanceTimersByTime(OPEN_EXTERNAL_WAIT_MS + 1);
@@ -357,6 +413,8 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
         (c) => (c[0] as { type?: unknown } | undefined)?.type === OPEN_EXTERNAL_RESULT_TYPE,
       );
       expect(results).toHaveLength(1);
+      // 迟到答复不再广播撤回（只有超时那一次）
+      expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
     } finally {
       vi.useRealTimers();
     }
@@ -372,10 +430,10 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect(isSessionOpenGranted('sess-1')).toBe(false);
   });
 
-  it('请求方运行时退出 → 在途申请回 runtime-exit（其它 childKey 不受影响）', async () => {
+  it('请求方运行时退出 → 在途申请回 runtime-exit、广播撤回（其它 childKey 不受影响）', async () => {
     seedChat('ss-1', 'sess-a');
     seedChat('ss-2', 'sess-b');
-    addWindow();
+    const w = addWindow();
     const sendA = vi.fn();
     const sendB = vi.fn();
     await handleOpenExternalRequest(commitRequest({ requestId: 'req-a', streamSessionId: 'ss-1' }), { ...CTX, childKey: 'c-a' }, sendA);
@@ -384,13 +442,15 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     const outcomeA = lastResult(sendA).outcome;
     expect(outcomeA).toMatchObject({ ok: false, reason: 'runtime-exit' });
     if (!outcomeA.ok) expect(outcomeA.message.length).toBeGreaterThan(0);
-    // 另一个 childKey 仍在途，可正常结算
+    // 只撤回退出的那个申请；另一个 childKey 仍在途，可正常结算
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-a' }]);
     expect(sendB).not.toHaveBeenCalled();
     await expect(__resolveOpenForTest('req-b', 'session')).resolves.toEqual({ skipped: false });
     expect(lastResult(sendB).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: false });
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-a' }, { requestId: 'req-b' }]);
   });
 
-  it('同运行时同会话的新申请 → 旧申请回 superseded', async () => {
+  it('同运行时同会话的新申请 → 旧申请回 superseded；先撤回旧卡再广播新卡（I1）', async () => {
     seedChat('ss-1', 'sess-1');
     const w = addWindow();
     const send = vi.fn();
@@ -402,10 +462,17 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
       requestId: 'req-old',
       outcome: expect.objectContaining({ ok: false, reason: 'superseded' }),
     });
+    // 顺序：旧卡 → 旧卡撤回 → 新卡（新卡先到会被撤回消息短暂遮住，不能反过来）
+    const calls = w.webContents.send.mock.calls.map((c) => [c[0], c[1]]);
+    expect(calls).toEqual([
+      [OPEN_EXTERNAL_CARD_CHANNEL, expect.objectContaining({ requestId: 'req-old' })],
+      [OPEN_EXTERNAL_SETTLED_CHANNEL, { requestId: 'req-old' }],
+      [OPEN_EXTERNAL_CARD_CHANNEL, expect.objectContaining({ requestId: 'req-new' })],
+    ]);
     // 新申请在途：旧 id 再答复 skipped，新 id 正常结算
     await expect(__resolveOpenForTest('req-old', 'session')).resolves.toEqual({ skipped: true });
     await expect(__resolveOpenForTest('req-new', 'session')).resolves.toEqual({ skipped: false });
-    expect(w.webContents.send).toHaveBeenCalledTimes(2);
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-old' }, { requestId: 'req-new' }]);
     expect(isSessionOpenGranted('sess-1')).toBe(true);
   });
 
@@ -479,6 +546,64 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect(isSessionOpenGranted('sess-2')).toBe(false);
     expect(isSessionOpenGranted('sess-3')).toBe(false);
     expect(kvCountLike('sandbox_open_grant_session_')).toBe(0);
+  });
+
+  it('落地前复核：挂卡期间会话已获授权 → 点「本会话允许」回 allowed/session/already=true，不重写 updated_at（M3）', async () => {
+    seedChat('ss-1', 'sess-1');
+    const w = addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    // 挂卡期间会话已在别处获得授权（例如另一运行时的卡片先一步点了「本会话允许」）
+    grantSessionOpen('sess-1');
+    getDb()
+      .prepare("UPDATE kv_store SET updated_at = '2000-01-01 00:00:00' WHERE key = ?")
+      .run('sandbox_open_grant_session_sess-1');
+    const before = getDb()
+      .prepare('SELECT value, updated_at FROM kv_store WHERE key = ?')
+      .get('sandbox_open_grant_session_sess-1');
+    expect(before).toEqual({ value: '1', updated_at: '2000-01-01 00:00:00' });
+
+    await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: true });
+    const after = getDb()
+      .prepare('SELECT value, updated_at FROM kv_store WHERE key = ?')
+      .get('sandbox_open_grant_session_sess-1');
+    // 幂等：已授权不再 upsert，updated_at 保持原值（不再刷新授权时间）
+    expect(after).toEqual(before);
+    expect(kvCountLike('sandbox_open_grant_session_')).toBe(1);
+    expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
+  });
+
+  it('broadcast 逐窗口防御（M2）：某窗口 send 抛错不阻塞其它窗口收到卡片；全部抛错按无窗口（不登记在途）', async () => {
+    seedChat('ss-1', 'sess-1');
+    const broken = { isDestroyed: () => false, webContents: { send: vi.fn() } };
+    broken.webContents.send.mockImplementation(() => {
+      throw new Error('Object has been destroyed');
+    });
+    const healthy = addWindow();
+    windows.unshift(broken);
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    // 坏窗口抛错被吞、健康窗口照常收到卡片；live 计数只算成功送达的窗口（1 > 0 正常登记）
+    expect(healthy.webContents.send).toHaveBeenCalledWith(
+      OPEN_EXTERNAL_CARD_CHANNEL,
+      expect.objectContaining({ requestId: 'req-1' }),
+    );
+    expect(send).not.toHaveBeenCalled();
+    await expect(__resolveOpenForTest('req-1', 'deny')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'denied' });
+
+    // 全部窗口 send 都抛错 → live 为 0，按无窗口结算、不登记在途
+    windows.length = 0;
+    const broken2 = { isDestroyed: () => false, webContents: { send: vi.fn() } };
+    broken2.webContents.send.mockImplementation(() => {
+      throw new Error('Object has been destroyed');
+    });
+    windows.push(broken2);
+    const send2 = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-2' }), CTX, send2);
+    expect(lastResult(send2).outcome).toMatchObject({ ok: false, reason: 'no-window' });
+    await expect(__resolveOpenForTest('req-2', 'session')).resolves.toEqual({ skipped: true });
   });
 
   it('载荷形状非法（缺 target、target 超长、reason 超长、非字符串）→ bad-request，不弹卡', async () => {

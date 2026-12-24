@@ -2671,6 +2671,12 @@ export interface SandboxApiSurface {
    */
   onOpenExternalCard(callback: (payload: OpenExternalCardPayload) => void): () => void;
   /**
+   * 打开外部应用申请撤回推送（2026-12-24 设计 §5.4 结算纪律，终审修复波 I1）：
+   * 主进程在任一结算路径（答复 / 超时 / 无窗口 / 运行时退出 / 被取代等）结算后
+   * 广播 open-external:settled，界面据此把卡片从队列撤下。返回退订函数。
+   */
+  onOpenExternalSettled(callback: (payload: OpenExternalSettledPayload) => void): () => void;
+  /**
    * 打开外部应用申请裁决（先到先得）：{ skipped: true } = 该 requestId 已结算
    * （其他窗口先到 / 已超时 / 运行时退出），调用方静默忽略即可。
    */
@@ -2705,6 +2711,15 @@ export interface OpenExternalCardPayload {
   canSession: boolean;
   /** 处置截止（epoch ms）——到期未裁决主进程侧超时拒绝，卡面同步清扫 */
   expiresAt: number;
+}
+
+/**
+ * open-external:settled 撤回载荷（终审修复波 I1）——主进程
+ * sandbox/open-external-protocol.ts 的 OpenExternalSettledPayload 镜像（跨进程
+ * 独立定义，仅结构对齐；通道名与主进程逐字一致）。
+ */
+export interface OpenExternalSettledPayload {
+  requestId: string;
 }
 
 /** 卡片三按钮的取值：拒绝 / 本会话允许 / 永久允许（OpenExternalChoice 镜像） */

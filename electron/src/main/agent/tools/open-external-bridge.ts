@@ -21,6 +21,7 @@ import {
   OPEN_EXTERNAL_REQUEST_TYPE,
   OPEN_EXTERNAL_RESULT_TYPE,
   OPEN_EXTERNAL_WAIT_MS,
+  isOpenExternalFailureReason,
   type OpenExternalOutcome,
 } from '../../sandbox/open-external-protocol';
 
@@ -36,17 +37,7 @@ const BAD_RESULT_MESSAGE = '打开外部应用申请应答格式非法（outcome
 /** 子进程侧等待预算：主进程 10 分钟等待上限 + 30 秒余量（设计 §5.4） */
 const BRIDGE_TIMEOUT_MS = OPEN_EXTERNAL_WAIT_MS + 30_000;
 
-/** 合法的失败原因集合（与协议叶子的 OpenExternalOutcome 失败分支一一对应） */
-const FAILURE_REASONS: ReadonlySet<string> = new Set([
-  'denied',
-  'timeout',
-  'no-window',
-  'runtime-exit',
-  'superseded',
-  'readonly',
-  'session-gone',
-  'bad-request',
-]);
+// 失败原因清单单点住在协议叶子（M5）：isOpenExternalFailureReason 与主进程共用
 
 interface PendingEntry {
   readonly resolve: (outcome: OpenExternalOutcome) => void;
@@ -79,11 +70,7 @@ function isOpenExternalOutcome(value: unknown): value is OpenExternalOutcome {
     return false;
   }
   if (o['ok'] === false) {
-    return (
-      typeof o['reason'] === 'string' &&
-      FAILURE_REASONS.has(o['reason']) &&
-      typeof o['message'] === 'string'
-    );
+    return isOpenExternalFailureReason(o['reason']) && typeof o['message'] === 'string';
   }
   return false;
 }

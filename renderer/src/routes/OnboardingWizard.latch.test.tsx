@@ -98,6 +98,8 @@ const mockApi = {
     onWriteBlocked: vi.fn(() => () => {}),
     // 打开外部应用申请卡（2026-12-24 设计 §5.5）：App 顶层订阅 open-external:card（推送面 no-op 桩）
     onOpenExternalCard: vi.fn(() => () => {}),
+    // 结算撤回（终审修复波 I1）：App 顶层订阅 open-external:settled（推送面 no-op 桩）
+    onOpenExternalSettled: vi.fn(() => () => {}),
   },
   // 扩权确认（spec 2026-11-12 §7）：App 顶层订阅 agent-op-confirm:request（推送面 no-op 桩）
   agent: {

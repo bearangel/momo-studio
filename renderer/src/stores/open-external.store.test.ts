@@ -80,22 +80,29 @@ describe('open-external.store（2026-12-24 设计 §5.5）', () => {
     expect(useOpenExternalStore.getState().queue).toEqual([]);
   });
 
-  it('回执 reject → 放回队首；若队首已是别的申请则不放回', async () => {
+  it('回执 reject → 放回：队列空放回队首；队首已变则排在当前队首之后（不覆盖新卡，仍可重答；M4）', async () => {
     // 队列空（只有这一张被乐观出队）→ 放回队首供重试
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-1' }));
     replyMock.mockRejectedValueOnce(new Error('通道不可用'));
     await useOpenExternalStore.getState().reply('session');
     expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-1']);
 
-    // 队列里已有下一张 → 队首是别的申请 → 不放回（防覆盖新申请）
+    // 队列里已有下一张 → 原申请插在当前队首之后（不丢弃、不覆盖新卡）
     useOpenExternalStore.getState().__resetForTest();
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-1' }));
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-2' }));
     replyMock.mockRejectedValueOnce(new Error('通道不可用'));
     await useOpenExternalStore.getState().reply('session');
-    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-2']);
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-2', 'req-1']);
+    // 仍可重答：先答完队首 req-2，req-1 回到队首后可再次答复并成功
+    await useOpenExternalStore.getState().reply('deny');
+    expect(replyMock).toHaveBeenLastCalledWith('req-2', 'deny');
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-1']);
+    await useOpenExternalStore.getState().reply('session');
+    expect(replyMock).toHaveBeenLastCalledWith('req-1', 'session');
+    expect(useOpenExternalStore.getState().queue).toEqual([]);
 
-    // 出队在途期间新申请到达并落到队首 → 同样不放回
+    // 出队在途期间新申请到达并落到队首 → 原申请排在它之后
     useOpenExternalStore.getState().__resetForTest();
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-1' }));
     let rejectReply!: (err: Error) => void;
@@ -109,7 +116,49 @@ describe('open-external.store（2026-12-24 设计 §5.5）', () => {
     useOpenExternalStore.getState().receive(payload({ requestId: 'req-new' }));
     rejectReply(new Error('通道不可用'));
     await replyPromise;
-    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-new']);
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-new', 'req-1']);
+  });
+
+  it('withdraw（I1）：移除任意位置的申请；死卡不在队首也能删掉；不存在的 id no-op 不推进结算信号', () => {
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-1' }));
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-2' }));
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-3' }));
+    expect(useOpenExternalStore.getState().settledSeq).toBe(0);
+
+    // 死卡不在队首（被取代 / 运行时退出 / 他窗已裁决）：从队列中间移除，不推进结算信号
+    useOpenExternalStore.getState().withdraw('req-2');
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-1', 'req-3']);
+    expect(useOpenExternalStore.getState().settledSeq).toBe(1);
+
+    // 队首被撤回：下一张顶上
+    useOpenExternalStore.getState().withdraw('req-1');
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-3']);
+    expect(useOpenExternalStore.getState().settledSeq).toBe(2);
+
+    // 不存在的 id（含对同一张重复撤回）：no-op，队列不变、结算信号不推进
+    useOpenExternalStore.getState().withdraw('req-1');
+    useOpenExternalStore.getState().withdraw('ghost');
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-3']);
+    expect(useOpenExternalStore.getState().settledSeq).toBe(2);
+  });
+
+  it('reply 成功结算推进结算信号 settledSeq（含 skipped=true）；reject 不推进（I2）', async () => {
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-1' }));
+    await useOpenExternalStore.getState().reply('deny');
+    expect(useOpenExternalStore.getState().settledSeq).toBe(1);
+
+    // skipped=true 意味着主进程侧已结算（他窗先到 / 已超时）：同样算结算
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-2' }));
+    replyMock.mockResolvedValueOnce({ skipped: true });
+    await useOpenExternalStore.getState().reply('always');
+    expect(useOpenExternalStore.getState().settledSeq).toBe(2);
+
+    // reject：没有结算，原申请放回，结算信号不动
+    useOpenExternalStore.getState().receive(payload({ requestId: 'req-3' }));
+    replyMock.mockRejectedValueOnce(new Error('通道不可用'));
+    await useOpenExternalStore.getState().reply('session');
+    expect(useOpenExternalStore.getState().settledSeq).toBe(2);
+    expect(useOpenExternalStore.getState().queue.map((p) => p.requestId)).toEqual(['req-3']);
   });
 
   it('dismissExpired 清掉已过期的；全未过期时不动', () => {

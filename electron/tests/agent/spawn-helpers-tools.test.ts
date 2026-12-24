@@ -30,13 +30,15 @@ import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
+import { REQUEST_OPEN_EXTERNAL_TOOL_NAME } from '../../src/main/sandbox/open-external-protocol';
 import type { AgentDefinition } from '../../src/main/agent/types';
 import { logger } from '../../src/main/logger';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-spawn-tools-test-${Date.now()}-${process.pid}`);
 
 // 打开外部应用申请工具仅在 darwin 恒注入启动白名单（2026-12-24 设计 §5.4 / OE-R10）
-const PLATFORM_INJECTED_TOOLS = process.platform === 'darwin' ? ['request_open_external'] : [];
+const PLATFORM_INJECTED_TOOLS =
+  process.platform === 'darwin' ? [REQUEST_OPEN_EXTERNAL_TOOL_NAME] : [];
 
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
