@@ -373,6 +373,106 @@
 - 两次探针有副作用，已清理：第一次把 Terminal 拉起来并留下了两个没人处理的对话框（约 10:50 前后可能出现在屏幕上），随后结束进程，没有执行任何东西；三个探针应用被系统登记过又删除。
 - 第一次试「只拒 `launchservicesd`」时失败，说明 E6 的结论；第二次据此找到三个必需的服务。
 
+### Task 1 探针结论（2026-12-24）
+
+环境与做法：macOS 26.5.2（25F84）、arm64。用 worktree `electron/dist/main/sandbox/{policy,macos}.js` 的 `buildPolicy(task1-probe/ws, true, [], 'confined')` + `renderSeatbeltProfile(policy)` 渲染 profile（渲染与运行都把 `HOME` 指到 `task1-probe/home`）；「关」= 仓库 profile 末尾追加待测 `(deny mach-lookup (global-name "…"))` 行，「开」= 仓库 profile 原样。探针应用由脚本生成（`LSUIElement=true`、无窗口无 Dock；脚本可执行与编译可执行两种；bundle id / URL scheme / 文档扩展名每次运行随机），被拉起后只往 `task1-probe/marker-*` 追加一行。完整逐条命令与原始输出见 `.superpowers/sdd/2026-12-24-sandbox-open-external-consent/task-1-report.md` 与 `task1-probe/`（gitignored）。
+
+**定稿的两个清单**
+
+`OPEN_EXTERNAL_DENY_SERVICES`（数组顺序即 `macos.ts` 的渲染顺序）：
+
+```ts
+export const OPEN_EXTERNAL_DENY_SERVICES: readonly string[] = [
+  'com.apple.coreservices.quarantine-resolver',
+  'com.apple.lsd.mapdb',
+  'com.apple.lsd.modifydb',
+];
+```
+
+- 必要性（8 组合实测，每组合等 8 秒看标记）：`Q`、`M`、`D` 单拒以及 `Q+D`、`M+D` 都挡不住（标记新增、exit 0）；**最小充分集是 `Q+M`**（标记无新增、exit 1）。`Q+M` 下再跑 12 条旁路路径（open 各形态 / NSWorkspace / LSOpenCFURLRef / osascript）也全部被挡。`D`（`com.apple.lsd.modifydb`）本次未发现必要性，按「只增不减」保留三条。
+
+`OPEN_DENIED_SIGNATURES`（字符串数组，每条不含路径与 pid）：
+
+```ts
+export const OPEN_DENIED_SIGNATURES: readonly string[] = [
+  'kLSNoExecutableErr',
+  'cannot be opened for an unexpected reason',
+  'could not be launched because it is corrupt',
+  'kLSExecutableIncorrectFormat',
+  'No application knows how to open URL',
+  'LSCopyApplicationURLsForBundleIdentifier() failed',
+];
+```
+
+- 实测依据：`kLSNoExecutableErr`（应用路径/`-W`/`-n`/`--args`/`-a <路径>` 形态）、`kLSExecutableIncorrectFormat` 与 `No application knows how to open URL`（文件/网址/URL scheme 形态）、`LSCopyApplicationURLsForBundleIdentifier() failed`（`-b` 形态）均在「关」stderr 中逐字出现；`cannot be opened for an unexpected reason` 是起始句去掉主语后的片段——`open -a <路径>` 的报错把路径插在 `The application` 与 `cannot` 之间，原句匹配不到。起始清单的 `kLSNoExecutableErr` 保留；`The application cannot be opened for an unexpected reason` 由上述片段覆盖；`could not be launched because it is corrupt` 本次各形态未复现，按起始清单与上午 E7 原文保留（系统真实文案，不删）。
+- 错误模板（`UserInfo` 里的 `_LSLine`/`_LSFunction`/`_LSFile` 是内部字段，不进签名）：
+  - 应用形态（exit 1）：`The application [<路径> ]cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 "kLSNoExecutableErr: The executable is missing" …`
+  - 文件/网址形态（exit 1）：`No application knows how to open URL <url> (Error Domain=NSOSStatusErrorDomain Code=-10661 "kLSExecutableIncorrectFormat: No compatible executable was found" …).`
+  - bundle id 形态（exit 1）：`LSCopyApplicationURLsForBundleIdentifier() failed while trying to determine the application with bundle identifier <bundle-id>.`
+  - `NSWorkspace` 探针在「关」下返回 `NSCocoaErrorDomain code=259`（launch 两个接口）/ `code=256`（openURL）；`LSOpenCFURLRef status=-10661`；`osascript` 的 `tell application id` 报 `-1728`、`open location` 报 `-10661`。
+
+**旁路矩阵**（「关」= Q+M+D；每项都有「开」对照证明探针有效；标记项等 8 秒）：
+
+| 项 | 「关」 | 「开」对照 | 结论 |
+|---|---|---|---|
+| `open -g -j Probe.app`（路径；另测 `-W`、`-n`、`--args`） | 标记未增，exit 1 | 标记新增，exit 0 | 挡住 |
+| `open -g -j -b <脚本/编译探针 bundle id>` | 标记未增，exit 1 | 标记新增，exit 0 | 挡住 |
+| `open -g -j -a ProbeBin.app` / 直接 `open ProbeBin.app`（编译 .app） | 标记未增，exit 1 | 标记新增，exit 0 | 挡住 |
+| `open` 文件（默认处理程序 → 探针 .app；另测 `-a ProbeBin.app <文件>`） | 标记未增，exit 1 | 标记新增（`openURLs file://…`），exit 0 | 挡住 |
+| `open -g -j https://example.com` | exit 1 | exit 0（开对照后台打开了 example.com 标签页） | 挡住 |
+| `open -g -j <探针 URL scheme>://matrix` | 标记未增，exit 1 | 标记新增（`openURLs`），exit 0 | 挡住 |
+| `NSWorkspace launchApplicationAtURL:options:configuration:error:`（nsprobe app） | 标记未增，exit 1（code=259） | 标记新增，exit 0 | 挡住 |
+| `NSWorkspace openApplicationAtURL:configuration:completionHandler:`（nsprobe app2） | 标记未增，exit 1（code=259） | 标记新增，exit 0 | 挡住 |
+| `NSWorkspace openURL:configuration:completionHandler:` / `openURL:`（nsprobe url / url1） | 标记未增，exit 1（code=256 / `NO`） | 标记新增，exit 0 | 挡住 |
+| `LSOpenCFURLRef`（lsprobe） | 标记未增，exit 1（-10661） | 标记新增，exit 0 | 挡住 |
+| JXA `osascript -l JavaScript wsprobe.js` 调 NSWorkspace | 标记未增，osascript **SIGSEGV** | 标记新增，exit 0 | 挡住（异常崩溃，未拉起） |
+| `osascript -e 'tell application id "<探针 bundle id>" to activate'` | 标记未增，exit 1（-1728） | 标记新增，exit 1（拉起后报 -600） | 挡住（开对照以标记新增证明） |
+| `osascript -e 'open location "<探针 scheme>://…"'` | 标记未增，exit 1（-10661） | 标记新增，exit 0 | 挡住 |
+| Python `webbrowser.open_new_tab('https://example.com')` | stdout `ret= False`，exit 0 | stdout `ret= True`，exit 0（开对照打开标签页） | 挡住 |
+| Node `open` 包 | — | — | 本机工作区与全局均未安装，未测 |
+| `launchctl list` | exit 1，stdout `0` | exit 1，stdout `0`（主机同一命令 exit 0、517 行） | 关/开一致：既有 seatbelt 对 launchd 操作的拒绝，非新通路 |
+| `shortcuts list` / `shortcuts run <不存在名>` | list exit 0（3 行）；run exit 1（找不到快捷指令） | 同左 | 关/开一致；非目标（§10.3），未执行任何用户已有快捷指令 |
+| 辅助：沙箱内直接执行探针脚本 | 标记未增，stderr `Operation not permitted` | 同左 | `confined` 写域生效（与三条 deny 无关） |
+
+**误伤清单**（44 条，关/开各跑一次，退出码全部一致）：
+
+| 命令 | 关 | 开 | 命令 | 关 | 开 |
+|---|---|---|---|---|---|
+| `git --version` | 0 | 0 | `node -v` | 0 | 0 |
+| `python3 -V` | 0 | 0 | `sqlite3 -version` | 0 | 0 |
+| `curl … https://example.com`（200） | 0 | 0 | `mdls -name kMDItemFSName in.txt` | 0 | 0 |
+| `xcrun --find clang` | 0 | 0 | `plutil -lint probe.plist` | 0 | 0 |
+| `sips -g pixelWidth pixel.png` | 0 | 0 | `textutil -convert txt -stdout in.html` | 0 | 0 |
+| `xcodebuild -version`（主机仅 CLT，两边同样 exit 1） | 1 | 1 | `swift --version` | 0 | 0 |
+| `osascript -e 'return 1+1'` | 0 | 0 | `python3` import ssl/sqlite3 | 0 | 0 |
+| `clang --version` | 0 | 0 | `clang -o hello hello.c && ./hello` | 0 | 0 |
+| `tsc main.ts --outDir out` | 0 | 0 | `vite build --outDir out` | 0 | 0 |
+| git 全套（init/add/commit/status/log/show/blame/diff/branch/tag/stash/push/fetch/merge/gc/clone，31 步） | 0 | 0 | `pnpm install --offline --ignore-workspace`（store/cache 指进 ws） | 0 | 0 |
+| `swift build --disable-sandbox`（CLANG_MODULE_CACHE_PATH 指进 ws） | 0 | 0 | 沙箱内 Electron 最小脚本（`WS/electron/main.js`；另测字面版 `WS/main.js`） | 0 | 0 |
+| `make --version` | 0 | 0 | `zip` + `unzip` | 0 | 0 |
+| `tar -czf` + `-tzf` | 0 | 0 | `shasum -a 256 in.txt` | 0 | 0 |
+| `find/sort/head` + `grep` + `sed` + `awk` | 0 | 0 | `ls -ld` + `stat -f` | 0 | 0 |
+| `du -sh .` | 0 | 0 | `file pixel.png` | 0 | 0 |
+| `uname -a` | 0 | 0 | `sw_vers -productVersion` | 0 | 0 |
+| `defaults read -g \| wc -l`（70 行） | 0 | 0 | `codesign -dv /usr/bin/true` | 0 | 0 |
+| `otool -L hello` | 0 | 0 | `lipo -info hello` | 0 | 0 |
+| `xattr -l in.txt` | 0 | 0 | `rsync --version` | 0 | 0 |
+| `perl -v` | 0 | 0 | `ruby -v` | 0 | 0 |
+| `ssh -V` | 0 | 0 | `ditto zipdir ditto-out` | 0 | 0 |
+| `iconv -f UTF-8 -t UTF-8 in.txt \| wc -c` | 0 | 0 | `which git node python3 \| wc -l` | 0 | 0 |
+
+- 脚注：`pnpm install --offline` 与 `swift build` 在假 HOME + `confined` 写域下的**默认形态**关/开两边都 exit 1（假 HOME 不可写 / clang module cache 在允许写域外 / SwiftPM 嵌套 `sandbox-exec` 被拒），与本三条 deny 无关；表里是缓存指进 `ws`（pnpm 另加 `--ignore-workspace`，避免向上认到真实 worktree workspace）后两边都 exit 0 的形态。
+- Electron 两种最小脚本关/开都 exit 0 且 `ready`；`WS/electron/main.js` 在「关」下多一条 `child-process-gone type=GPU reason=crashed`（Chromium GPU helper 被外层 seatbelt 拒后崩溃，见副作用），但不影响应用启动与退出。
+
+**未挡住的路径、未测项及其去向**
+
+- `shortcuts run`：预期不受管（快捷指令在沙箱外执行），本次只测 `list` 与不存在名 `run`，未执行任何用户已有快捷指令；去向：保持非目标与 §10.3 已知限制，文案不声称覆盖（OE-R15）。
+- Docker：既有裁定（§10.4），本次未重测；去向：保持已知限制。
+- `automator`：设计 §8.1 列了、任务书 Step 3 逐项清单未列；运行 Automator 工作流可能拉起 Automator.app 或触发自动化 TCC，超出本次「会拉起界面的探针只用自生成探针应用」的边界，**未测、不宣称挡住**；去向：记入未测项/已知限制，如需覆盖另立探针。
+- Node 的 `open` 包：本机工作区与全局均未安装，**未测**（其 macOS 实现通常调 `/usr/bin/open`，但未实测）。
+- JXA `osascript` 在「关」下 SIGSEGV：路径被挡住（未拉起），但进程异常崩溃；去向：记为已知系统行为/后续留意，不构成绕过。
+- 副作用（详见报告）：开对照在后台留下 2 个 `https://example.com` 标签页；两个探针应用曾被 LaunchServices 登记，收尾已 `lsregister -u` 注销（剩余 0 条）；沙箱内 Electron 的 GPU helper 崩溃留下 23 个系统诊断报告（`~/Library/Logs/DiagnosticReports` 14 个 + `Retired` 9 个，未删）；未执行 sudo、未碰钥匙串、未改系统设置、未写真实用户数据。
+
 ## 附录 B 评审与修订
 
 ### B.1 独立评审（2026-12-24）
