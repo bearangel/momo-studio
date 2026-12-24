@@ -238,7 +238,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
   - 设备节点用的是 `--dev /dev` 的最小集，用不了 `/dev/dri` 下的 GPU。
   - full-disk 下没有自启动位置保护。
   - `buildBwrapArgs` 忽略 `protectedWritePaths`（2026-12-22 整分支评审 M3，读码推断、无 Linux 实机）：默认写域下一旦用户授权过 `~/.config` 或 `~`，bwrap 把它整目录 RW bind 进来，bash 就能写 `~/.config/fish/*`——而文件写侧在同一台机器上是受保护的，两侧不一致。
-  - **第 4 条（2026-12-24 加注）**：`buildBwrapArgs` 不消费 `allowOpenExternal`——Linux 没有对应机制（`xdg-open` 没有对应机制），也无实机验证（设计 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` §5.2 / §5.9 / §10；上面的清单原文写「三处」，自本条起为四处）。
+  - **第 4 条（2026-12-24 加注）**：`buildBwrapArgs` 不消费 `allowOpenExternal`——Linux 无对应机制（`xdg-open` 亦然），也无实机验证（设计 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` §5.2 / §5.9 / §10；上面的清单原文写「三处」，自本条起为四处）。
 
 **Windows**：无 OS 沙箱，不涉及。
 
@@ -251,7 +251,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
 现状有四处与事实不符，都要改：
 
 1. 「仅可写 workspace 与 /tmp」写死了。改成不带参数、同时陈述两种写域的文案，并说明命令结果里 `sandbox:` 一行带 `/fdw` 即为整台电脑可写。不给描述函数加写域参数，原因见附录 A 的 R1。
-2. 「沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）」。2026-12-18 实测沙箱内 `open -b <不存在的 bundle id>` 得到的回复与无沙箱时一字不差，LaunchServices 是可达的。没有真的启动应用，所以设计时「能否启动」未证实（2026-12-21 隔离真机验收证实：沙箱内 `open -a` **能**启动应用，由 LaunchServices 在沙箱外拉起——见 §12）。本轮只删掉这句不实的断言，保留「需要网页内容用浏览器工具」的指引。是否拦截 `open` 待负责人定，另行立项。
+2. 「沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）」。2026-12-18 实测沙箱内 `open -b <不存在的 bundle id>` 得到的回复与无沙箱时一字不差，LaunchServices 是可达的。没有真的启动应用，所以设计时「能否启动」未证实（2026-12-21 隔离真机验收证实：沙箱内 `open -a` **能**启动应用，由 LaunchServices 在沙箱外拉起——见 §12）。本轮只删掉这句不实的断言，保留「需要网页内容用浏览器工具」的指引。是否拦截 `open` 待负责人定，另行立项。已由 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` 裁定并实施（默认关、设置开关与申请卡整体放行）。
 3. 「沙箱内 ps 与 kill 系统调用被拦截……bash 里 kill 必失败」。改后的事实：
    - macOS：`ps`、`sudo`、`launchctl` 不可用；可以给自己起的子进程发信号；给沙箱外进程发信号会被拒。
    - Linux：`ps` 与 `kill` 都可用。现行描述对 Linux 本来就不对。
@@ -471,7 +471,7 @@ Builder Check 提出三个问题与一处更正。
 - **自启动清单没有盖住的位置（待负责人定）**：清单里没有 `~/.config/autostart`（XDG 自启动）、`~/.config/systemd/user`（Linux 用户级单元）、`~/.config/fish/functions` 与 `~/.config/fish/completions`（fish 按需自动加载）、`~/.xprofile` / `~/.xinitrc`；修复环的两条修订（B3）只改判定方式，清单没盖住的位置照样写得起。清单是负责人批准的 §5.3 的表，补条目等于扩限制——不由实施方自行加。
 - **清单之外的 PATH 目录（2026-12-22 整分支评审补进待定清单，放下不判 4）**：`/usr/local/bin`（full-disk 下是显式 re-allow 的）、`~/.cargo/bin`、`~/.local/bin`——写进去的木马在用户下一次开 shell 时就在沙箱外执行，与自启动文件是同一个威胁模型，只是不在负责人批准的那张表上；是否纳入**待负责人定**。
 - **`(allow default)` 本轮新开的三项能力（§12 已逐项标「待负责人知悉」）**：`iokit-open` 全类放行、`sysctl-write` 放行、`mach-priv-task-port` 放行——没有记录在案的裁定，请负责人逐项表态（接受，或要求收窄——例如把 `iokit-open` 收成按类的白名单；收窄等于回到逐项放行，需要逐类真机验证）。
-- 设计与计划里已记的留后续项（不是缺口）：Linux 三处与 macOS 不对齐（§7）——设备节点用的是 `--dev /dev` 的最小集、full-disk 下没有自启动位置保护、`buildBwrapArgs` 忽略 `protectedWritePaths`，须在 Linux 实机或 CI 上验证后才做；`open` 与 LaunchServices（§8.1 第 2 条）——验收证实沙箱内 `open -a` 能启动应用、应用由 LaunchServices 在沙箱外拉起（B12 第 10 条），`open x.command` 同理可一步到位（未实测），是沙箱外执行的一条现成通路，是否拦截**待负责人定**（另行立项）；钥匙串经 securityd 可查（`mach-lookup` 全放行，§12）——既有已知边界，另行立项。
+- 设计与计划里已记的留后续项（不是缺口）：Linux 三处与 macOS 不对齐（§7）——设备节点用的是 `--dev /dev` 的最小集、full-disk 下没有自启动位置保护、`buildBwrapArgs` 忽略 `protectedWritePaths`，须在 Linux 实机或 CI 上验证后才做；`open` 与 LaunchServices（§8.1 第 2 条）——验收证实沙箱内 `open -a` 能启动应用、应用由 LaunchServices 在沙箱外拉起（B12 第 10 条），`open x.command` 同理可一步到位（未实测），是沙箱外执行的一条现成通路，是否拦截**待负责人定**（另行立项）。已由 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` 裁定并实施（默认关、设置开关与申请卡整体放行）；钥匙串经 securityd 可查（`mach-lookup` 全放行，§12）——既有已知边界，另行立项。
 - 隔离真机验收（计划 Task 7，2026-12-21）之后仍待负责人或没有证据的：锚点 6「被拒时弹不弹系统授权框」的一次肉眼确认（T14，按日志旁证没有弹）；真实模型会不会照新描述选对做法（mock 下不可验）；Linux 与 Windows；main 上的并排对照（锚点 5 的一致性依据是「相关文件零改动 + 运行时行为与既有实现吻合」）；验收查出的两条既有缺陷 D1 / D2 是否立项（B12 第 12、13 条）；存量场景是在隔离实例的新建工作空间上验的，负责人真实的「视频生成测试」工作空间没有重跑。
 
 **B14 整分支评审修复波（2026-12-22；评审报告 `final-review-report.md`、裁定 `final-review-rulings.md`、实现者报告 `fix-wave-report.md`，都在 `.superpowers/sdd/2026-12-20-sandbox-default-allow-core-deny/`〔gitignored〕）。**

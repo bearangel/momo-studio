@@ -34,8 +34,8 @@
 
 - 任务 1–9 逐个通过独立评审（均 0 Critical / 0 Important，Minor 处置见执行台账）。
 - **Task 1 探针**（2026-12-24，macOS 26.5.2 / arm64，真实 seatbelt + 仓库渲染 profile）：结论写回设计附录 A（`354db4ef`、`2ee53de9`、`a5204c82`）——三条拒绝服务定稿、旁路矩阵 21 项挡住、误伤 44 条一致、签名六条定稿、`automator` 补测不是绕过路径；未测项（Node `open` 包本机未装）如实记录。
-- **定向测试与 typecheck**（各任务报告，见执行台账；改动与新增测试文件手工 eslint 0 errors / 0 warnings）：Task 2 三个测试文件 75 用例通过、`tests/sandbox` 除已知非回归（深路径 `win-process-view` 断言）外通过、electron typecheck 退 0；Task 3 四个定向文件 68 用例、`tests/sandbox tests/hub tests/storage` 143 文件通过（唯一失败为同一已知非回归）；Task 4 定向 29 文件、renderer 全量 316 文件 / 5300 用例、两个 workspace typecheck 退 0；Task 5 五个文件 124 用例、electron typecheck 退 0；Task 6 三个文件 55 用例 + 隔离锁 6/6 + 两个 workspace typecheck 退 0；Task 7 八个文件 79 用例 + 白名单相关 6 文件（59 通过 / 1 平台跳过）+ 两个 workspace typecheck 退 0；Task 8 目标两文件 17 用例、renderer 全量 318 文件 / 5317 用例、两个 workspace typecheck 退 0；Task 9 目标文件 30/30、renderer 全量 318 文件 / 5325 用例、两个 workspace typecheck 退 0。
-- **全量门禁数字与隔离真机验收结论见下（Task 11 / 12 回填）。**（占位：待回填）
+- **定向测试与 typecheck**（各任务报告，见执行台账；改动与新增测试文件手工 eslint 0 errors / 0 warnings）：Task 2 三个测试文件 75 用例通过、`tests/sandbox` 除已知非回归（深路径 `win-process-view` 断言）外通过、electron typecheck 退 0；Task 3 四个定向文件 68 用例、`tests/sandbox tests/hub tests/storage` 143 文件通过（唯一失败为同一已知非回归）；Task 4 定向 29 文件（1 失败为同一已知非回归深路径 `win-process-view` 断言，2 文件平台跳过）、renderer 全量 316 文件 / 5300 用例、两个 workspace typecheck 退 0；Task 5 五个文件 124 用例、electron typecheck 退 0；Task 6 三个文件 55 用例 + 隔离锁 6/6 + 两个 workspace typecheck 退 0；Task 7 八个文件 79 用例 + 白名单相关 6 文件（59 通过 / 1 平台跳过）+ 两个 workspace typecheck 退 0；Task 8 目标两文件 17 用例、renderer 全量 318 文件 / 5317 用例、两个 workspace typecheck 退 0；Task 9 目标文件 30/30、renderer 全量 318 文件 / 5325 用例、两个 workspace typecheck 退 0。
+- **全量门禁数字与隔离真机验收结论待 Task 11 / 12 执行后在本文补入。**（占位：待回填）
 
 ### 已知限制与待负责人
 
