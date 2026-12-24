@@ -339,7 +339,7 @@
 
 超时、无窗口、运行时退出、只读委派、三处清理以单测为准（10 分钟与跨节点不便真机复现）。
 
-**验收结论（2026-12-24 隔离真机验收，`momo-acceptance`，报告 `.omo/qa-reports/2026-12-24-sandbox-open-external-consent/report.md`）**：A1–A13 共 13 项，pass 12 / fail 1（A12 的已允许分支）/ blocked 0 / n-a 0。A12：未允许半通过（`code .` 静默失败、`sandbox` 行无 `/open`）；已允许半命令退出 0 且 tag 带 `/open`，但 VS Code 未实际打开窗口/文件夹（新实例起约 0.5 秒即退，宿主同款命令正常；沙箱允许下 `open` 探针应用与 TextEdit 正常、允许态 profile 无三条 deny）——记为缺陷 D1（P2，待负责人定级；倾向既有 macOS/VS Code 启动路径而非本分支规则，VS Code 未运行时是否成功未验）。其余各项逐项实测通过：默认关与提示（A1）、卡片与明暗定值（A2）、本会话允许与另开会话被拦（A3）、子 agent 申请与同会话覆盖（A4）、两会话先进先出排队与「后面还有 1 项申请」（A5）、拒绝（A6）、永久允许与重启保持（A7）、设置二次确认与选回重新询问（A8）、已允许的会话撤销（A9）、工具页签 / `/` / `@` / 目录无申请工具（A10）、内置 general-assistant 零配置可申请（A11）、存量库懒迁移为「需要时询问」且无会话授权（A13）。界面实测值与附录 C / `preview-values.md` 逐项一致。
+**验收结论（2026-12-24 隔离真机验收，`momo-acceptance`，报告 `.omo/qa-reports/2026-12-24-sandbox-open-external-consent/report.md`）**：A1–A13 共 13 项，pass 12 / fail 1（A12 的已允许分支）/ blocked 0 / n-a 0。A12：未允许半通过（`code .` 静默失败、`sandbox` 行无 `/open`）；已允许半命令退出 0 且 tag 带 `/open`，但 VS Code 未实际打开窗口/文件夹（新实例起约 0.5 秒即退，宿主同款命令正常；沙箱允许下 `open` 探针应用与 TextEdit 正常、允许态 profile 无三条 deny）——记为缺陷 D1（P2，待负责人定级；倾向既有 macOS/VS Code 启动路径而非本分支规则，VS Code 未运行时是否成功未验）。其余各项逐项实测通过：默认关与提示（A1）、卡片与明暗定值（A2）、本会话允许与另开会话被拦（A3）、子 agent 申请与同会话覆盖（A4）、两会话先进先出排队与「后面还有 1 项申请」（A5）、拒绝（A6）、永久允许与重启保持（A7）、设置二次确认与选回重新询问（A8）、已允许的会话撤销（A9）、工具页签 / `/` / `@` / 目录无申请工具（A10）、内置 general-assistant 零配置可申请（A11）、存量库懒迁移为「需要时询问」且无会话授权（A13）。界面实测值与附录 C / `preview-values.md` 逐项一致。**D1 重测（2026-12-24）**：A12 已允许半的 D1 专项复测归因 macOS 平台限制（沙箱内 `open --args` 不转发参数；空 `(allow default)` seatbelt 亦复现），非本分支规则/实现；允许态下 `open -g -a "Visual Studio Code" <文件夹>` 可正常打开目标目录（未运行/运行中均成功）。D1 不再计为本分支缺陷，建议记为已知限制（详见 §10 第 16 条与重测报告 `.omo/qa-reports/2026-12-24-sandbox-open-external-consent-d1-retest/report.md`，gitignored）；A12 原 fail 判定保留历史记录。
 
 ## 10. 已知限制
 
@@ -358,7 +358,7 @@
 13. **设置页在卡片结算后的刷新**（已定）：卡片结算后主进程广播撤回事件、设置页自动重拉（不依赖窗口焦点）；非 macOS 时「已允许的会话」整组不显示。
 14. **在途申请是主进程的内存态**：应用退出时没答复的卡片随之消失，对应的 agent 回合也在退出流程里被停掉。
 15. **agent 定义里不该手写这个工具名**：它不在工具目录全集里，定义、预置或 YAML 的工具清单里写了 `request_open_external` 会被当成未知引用过滤并打一条 warn。它不需要声明，恒可用。
-16. **A12 缺陷 D1（待负责人定级）**：已允许状态下 `code .` 退出 0、`sandbox` 行带 `/open`，但 VS Code 未实际开窗（新实例起约 0.5 秒即退、只留空日志目录；跑前 VS Code 已在运行，走「交接给已有实例开窗」路径）；允许态 profile 已无三条 deny，沙箱允许下 `open` 探针应用与 TextEdit 正常。倾向既有 macOS / VS Code 启动路径而非本分支规则；VS Code 完全退出时是否成功未验。详见验收报告 §4 D1（`.omo/qa-reports/2026-12-24-sandbox-open-external-consent/report.md`，gitignored），待负责人定级与复验。
+16. **A12 的 `code .` 限制（原 D1；2026-12-24 重测归因 macOS 平台限制，非本分支缺陷）**：允许态下 `code .` 退出 0、`sandbox` 行带 `/open`，但 VS Code 未打开请求的目录——VS Code 运行中时新实例约 0.5 秒即退（无新窗口），VS Code 完全退出时能拉起但恢复上次会话窗口（不打开请求目录）；允许态 profile 无三条 deny，`open` 探针 / TextEdit 正常。**根因**：任何 seatbelt（连 `(allow default)` 空 profile）内 `/usr/bin/open --args ...` 都不把参数转发给被启动应用（探针 app：宿主 `argc=2`、沙箱内 `argc=0`），而 VS Code 的 `code` 依赖 `open --args --folder-uri`；`open` 外发本身有效。**替代路径**：允许态沙箱内 `open -g -a "Visual Studio Code" <文件夹>`（文档参数，不经 `--args`）在 VS Code 未运行 / 运行中均成功。详见重测报告 `.omo/qa-reports/2026-12-24-sandbox-open-external-consent-d1-retest/report.md`（gitignored）；原验收报告 §4 D1 保留历史记录。
 
 ## 11. 留给实现者的
 
