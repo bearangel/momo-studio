@@ -299,7 +299,7 @@ git commit -m "feat: 打开外部应用的全局设置键与有效态——经�
 
 **Files:**
 - Create: `electron/src/main/agent/tools/sandbox-open-hint.ts`（叶子模块，零依赖）
-- Modify: `electron/src/main/agent/tools/shell-tools.ts`、`shell-background.ts`、`shared/sandboxed-exec.ts`
+- Modify: `electron/src/main/agent/tools/shell-tools.ts`、`shell-background.ts`、`shared/sandboxed-exec.ts`、`background-tasks.ts`（`BgCommand` 加 `openHintDelivered`）
 - Test: `tests/agent/tools/sandbox-open-hint.test.ts`（新）、`shell-tools.test.ts`、`shell-background.test.ts`、`sandboxed-exec.test.ts`、`shell-tool-description.test.ts`
 
 **Interfaces:**
@@ -567,10 +567,10 @@ git commit -m "feat: request_open_external 申请工具与子进程桥——独�
 - 「渲染队首：标题、来源行、想打开、理由、范围说明、请求短码逐字正确」
 - 「没有理由时不渲染理由行」
 - 「三个按钮：拒绝 → `reply('deny')`，本会话允许 → `reply('session')`，永久允许 → `reply('always')`」
-- 「`canSession=false` → 本会话允许禁用并带说明」（Review Focus 4）
+- 「`canSession=false` → 本会话允许禁用，按钮下方常驻一行说明『无法确定这条命令属于哪个会话』」（Review Focus 4）
 - 「队列里还有别的申请 → 脚注出现『后面还有 N 项申请』；没有则不出现」
 - 「遮罩类名是 `OVERLAY_CLASS`；挂载后焦点在卡内；无申请时什么都不渲染」
-- 「长路径与长标题不撑破卡片（类名契约：`break-all` 与 `min-w-0` 同时在）」
+- 「长路径与长标题不撑破卡片（类名契约：`break-words` 与 `min-w-0` 同时在）」
 
 - [ ] **Step 2: 跑测试确认失败**
 
