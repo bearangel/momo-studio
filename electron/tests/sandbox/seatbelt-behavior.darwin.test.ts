@@ -628,6 +628,7 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
 
     it('未允许：沙箱内 `open` 探针应用不被拉起（`open` 退出码非 0、标记文件不出现）', async () => {
       const r = runOpenProbe(false);
+      expect(typeof r.status).toBe('number');
       expect(r.status).not.toBe(0);
       // 允许态在 2 秒内标记就会写入：等满 10 秒确认标记始终不出现
       await new Promise((resolve) => setTimeout(resolve, 10_000));

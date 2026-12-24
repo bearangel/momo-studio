@@ -4,7 +4,7 @@
 // 放行——没点名的操作按构造可用，不再有兼容性长尾。快照锁字符串
 //（tests/sandbox/macos.test.ts），真实 sandbox-exec 的行为锁与主机验收负责真机迭代。
 //
-// 规则顺序固定。四条核心（设计 §3）各对应一段：
+// 规则顺序固定。设计 §3 的四条核心加 2026-12-24 的核心 5（设计 §5.2），各对应一段：
 //   1. 别毁数据——写域两态二选一。confined：先 (deny file-write* "/")，再放行
 //      workspace / tmp / /private/tmp、/dev/null 与 /dev/ptmx、伪终端节点 /dev/ttys*、
 //      动态授权目录逐条；full-disk：不写全盘行（(allow default) 已放开），只保留七个
@@ -29,7 +29,8 @@
 //      network 规则之前（mach-lookup 与文件、网络操作正交，次序不影响结果，固定为可读与快照稳定）。
 //（以上四条与 AGENTS.md「架构关键点」② 的四条一一对应，改一处同步另一处。）
 //
-// 已知边界（设计 §12，本轮不收敛）：mach-lookup 全放行——macOS 关键服务（securityd /
+// 已知边界（设计 §12，本轮不收敛）：除核心 5 的三条外，其余 mach-lookup 服务仍全放行
+//（设计 §10 第 10 条）——macOS 关键服务（securityd /
 // keychaind 等）经 Mach 端口而非文件系统访问 Keychain，上面的 file-* 规则只管文件系统
 // 路径、挡不住服务侧路径；收敛到服务白名单需逐服务真机验证 deny 影响面，另行立项。
 import { FULL_DISK_WRITE_DENY_DARWIN, FULL_DISK_WRITE_REALLOW, OPEN_EXTERNAL_DENY_SERVICES } from './policy';
