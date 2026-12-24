@@ -6,6 +6,42 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 技能包安装通道与自带文件可达性（alpha.101 打包；大技能包装得上、装上之后 agent 找得到自带文件）
+
+`2.1.0-alpha.101`。本日打包覆盖 12-22 / 23 实施的这一批特性（技能包安装通道与自带文件可达性）；账本就是本节。整分支终审的修复波之后重取了全量门禁并做了真机定点复验；待负责人定的几项见下文「已知限制与待负责人」。
+
+依据 spec `docs/specs/2026-12-22-skill-external-install-and-bundled-files-design.md`（附录 B 为实现者评审、附录 C 为实施期修订 C1–C28）与计划 `docs/plans/2026-12-22-skill-external-install-and-bundled-files.md`（11 个任务；执行期核对见文末）。分支 `feat/skill-external-install`（2026-12-22 / 23 实施，最终产品代码 `2aa1aada`）。背景：客户让 agent 装 `hugohe3/ppt-master`（20.6MB、约 1.3 万个文件）失败两次——界面上传只认两层以内的 `SKILL.md`、Git 导入 60 秒总超时在 253 秒的下载下必超时、agent 不知道技能目录在哪（索引行只有名字 / 描述 / slug，`read_file` / `list_files` 又够不到工作空间外）。要点与反目标见 `AGENTS.md`「架构关键点」的「归档安装核与技能自带文件可达性」。
+
+### 改动
+
+- **归档安装核**（`skill/archive-install.ts`；`skill-archive-base.ts` 是零业务依赖的叶子）配三个薄入口：任意深度识别（技能根 = `SKILL.md` 所在目录，`ppt-master/skills/ppt-master/SKILL.md` 的 slug 是 `ppt-master`）、整包校验先于写盘（撞插件 / 撞系统预置 / 包内重名按大小写折叠一次报齐）、分批落盘（每 100 个文件让出一次事件循环）、原子替换「挪开 → 换入 → 再删、任一步失败恢复旧版本」；hash 改为逐技能内容 hash。
+- **归档体积之外的上界**（终审修复波）：解析之前只读中央目录预检——条目数 ≤ 30,000、adm-zip 将补建的缺失祖先目录 ≤ 20,000（adm-zip 0.6.0 解析的代价 ≈（条目数 + 补建目录数）× 约 9KB、与归档体积无关：终审实测 3MB 的归档就能让主进程 OOM，且发生在确认卡之前）；每包技能数 ≤ 200、将落盘字节 ≤ 1GB（嵌套技能根会成倍放大）。官方 Release 包：中央目录 13,119 项、缺失目录 0，离四个上限都远。三道解压上限（声明为 0 却带数据直接拒、声明合计、实际累计，1GB）与归档 100MB 上限在核内强制。
+- **界面两个入口**：「上传 zip」2026-12-22 起是异步的（任意深度；部分失败抛 `SkillInstallPartialError`；有技能真落盘才先广播一次资源变更）；「从 Git 导入」的下载改为「停滞 30 秒 + 总 10 分钟」（原 60 秒总超时），支持 GitHub Release 与 archive 直链，网络层失败的人话对齐 `util/network-error.ts` 的 `describeNetworkError`（原始 message 只进日志、`cause` 保留）。
+- **agent 工具 `install_skill`**（`agent/resource-ops.ts` + `agent/resource-ops-bridge.ts`；迁移 098 把它加进内置智能体的默认工具，定义版本 2.6.0、工具全集 63 → 64）：`url` 与 `zipPath` 二选一；恒确认——卡前只读技能目录、只写 `<userData>/tmp`，下载 + 扫描 + 撞名校验之后才弹卡（注定失败的请求不弹卡）；确认卡逐个列出将安装的技能；暂存与卡前扫描用归档摘要绑定，暂存失效或摘要不一致一律 fail-closed、不重新取归档（界面 Git 导入同形）；在途闸盖住整个请求、同一个 `finally` 兜住全部出口。
+- **技能自带文件可达**：`loadSkill` 返回开头带技能目录与附带文件清单（头部四行 + 两层清单，访问条目预算 20,000）；`readResource` 支持列目录（≤ 200 项）、拦二进制（前 8KB 含 NUL）、大文本截到 256KB（UTF-8 字符边界）；`@技能` 引用注入带技能目录（消息上下文契约上的可选字段 `dir`）；create-skill 指南与 `create_skill` 的说明加分流句。
+- **终审修复波的两处渲染层**：`/` 菜单与「技能」按钮的限定菜单打开时后台重拉技能清单（此前只在挂载时拉一次，会话里经 `install_skill` 装好并挂载的技能 `@` 不到）；安装确认卡来源行 `min-w-0 break-all`、卡容器放不下时整卡可滚（多技能包的卡此前会把「允许 / 拒绝」顶出视口）。
+
+### 防线
+
+- **安装核**（`tests/skill/archive-install.test.ts`，90 条）：路径防御、三道解压上限、四项上界各一个拒绝点与「恰好等于上限不抛」；源码读取型锁「体积检查 → 预检 → 解析」且叶子不 import adm-zip；对照锁「预检的补建数 = `zip.getEntryCount() − zip.getEntries().length`」；换入逐步失败时旧版本原样；长安装进行到一半时另一个安装开始不误删。
+- **`install_skill`**（`tests/agent/resource-ops.test.ts`、`resource-ops-bridge.test.ts`、`tests/storage/098-momo-install-skill-tool.test.ts`、`tests/agent/builtin-resync.test.ts`）：卡前失败不弹卡、暂存被换后同意被拒（零写入、暂存已删）、旧形状的暂存项被拒、在途闸释放、版本 2.5.0 → 2.6.0 的再同步把工具带进存量安装。
+- **下载**（`tests/skill/git-import.test.ts`）：停滞 / 总时长两条超时「先让人话落定再 abort」的次序锁、定时器清理锁、网络层失败的人话（不透 `fetch failed`、`cause` 保留、token 形态的查询串不进日志）、界面 Git 导入的摘要绑定。
+- **清单与读取**（`tests/skill/bundled-files.test.ts`、`tests/skill/loader.test.ts`）：预算逐个条目地用、`（N+）` 的下界语义、截断退到 UTF-8 字符边界、越界目录不列、祖先目录不可检索不报「不存在」。
+- **渲染层**（`renderer/src/components/im/MentionInput.test.tsx`、`renderer/src/components/AgentOpConfirmCard.test.tsx`）：打开菜单重拉 / 键入不重复 / 旧响应不覆写；两处类名契约（jsdom 量不了布局，真机截图佐证）。
+
+### 验证
+
+- 任务 1–9 逐个通过独立评审；整分支终审（2026-12-23）With fixes（0 Critical / 4 Important / 11 Minor）→ 一轮修复波 → 定点复审全部发现已解决。
+- **全量门禁**（终审修复波之后，2026-12-23 在 `27f360aa` 上取数；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 811 文件 / 9925 用例〔808 文件 / 9906 用例通过，3 文件 / 19 用例为平台条件跳过；零失败；较 alpha.100 净增 3 个测试文件、265 用例〕；renderer 316 文件 / 5300 用例全绿〔净增 8〕；导入环按真静态口径 4 个环、成员与基线逐字相同（编译产物口径 61 → 63，新成员 `skill/archive-install.js` 与 `skill/git-import.js`，都是调用期动态 import 的编译产物）。
+- **隔离真机验收**（2026-12-23，`momo-acceptance`，隔离实例 + mock 模型、构建产物直启）：pass 25 / 总 27——三条安装路径在真机上全部装得上官方技能包（Release 包 12,963 个文件、仓库归档 13,219 个），「先下载扫描再弹卡」、拒绝零写入、挂载后 `loadSkill` 头部 / `readResource` / 脚本经绝对路径到达全部成立；fail 是 `@` 菜单不刷新（main 既有、已随修复波修掉）。报告 `.omo/qa-reports/2026-12-23-skill-external-install-and-bundled-files/report.md`（gitignored）。
+- **终审修复波后的定点复验**（2026-12-24）：pass 18 / 总 19（n-a 1）——敌意归档挡在确认卡之前且应用不崩（30,305 项的包 12ms 回人话、主进程 pid 与 renderer 不变）、暂存被换后同意被拒、40 个技能的确认卡按钮可达、192 字路径的来源行不出卡边、技能菜单打开时重拉。报告 `.omo/qa-reports/2026-12-23-skill-external-install-and-bundled-files-fix-recheck/report.md`（gitignored）。
+
+### 已知限制与待负责人
+
+- **已知限制**（设计 §10 有全表）：子进程在卡前下载期间退出时确认卡稍后仍会弹出；`@` 一个没挂到当前智能体的技能时头部第一行 `readResource` 指引失败（bash 绝对路径那行仍成立）；识别 / 校验阶段同步占主进程（官方包约 0.4–0.5 秒；构造出来的「200 层嵌套 + 29,800 个文件」最坏约 5.9 秒，有上界、不 OOM）；归档里的符号链接条目静默落成普通文件；换入「恢复也失败」时旧版本只保得住一小时；可执行位不保留（main 既有）。
+- **另行立项候选**：hub 跨节点快照对技能目录的嵌入加上限；其它解析归档的入口（插件安装器、MCP bundle 导入）加同样的预检；保留可执行位与告知符号链接；哈希调用次数闸；`broadcastResourceChanged` 自身的已毁窗口守卫；确认卡「头部与按钮固定、正文滚动」（需预览）。
+- **待负责人**：Windows 实机（反斜杠长路径的折行、PowerShell 下跑技能脚本、无 OS 沙箱时的装依赖）；真实模型下 agent 会不会自己选对 `install_skill` / `create_skill`；`pip install` 在 macOS 默认写域下会弹写授权卡；主进程的下载不走系统代理（`fetch` 不带 dispatcher）；「连上后 30 秒断流」的真机验证。
+
 ## [未发布] — 沙箱默认放行、只拒核心（alpha.100 打包；macOS seatbelt profile 倒成默认放行，Docker 默认可用）
 
 `2.1.0-alpha.100`。本日打包覆盖 12-21 之后合入的这一批特性（沙箱默认放行、只拒核心）；账本就是本节。整分支评审的修复波之后没有重做隔离真机验收，待负责人定的几项见下文「门禁与悬置」里的「仍待负责人」。
