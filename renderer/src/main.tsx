@@ -8,6 +8,11 @@ import { useSessionStore } from './stores/session.store';
 import { useStreamStore } from './stores/stream.store';
 import './styles/globals.css';
 import '@fontsource-variable/inter';
+import { installRendererErrorForwarding } from './lib/renderer-error-forwarding';
+
+// 渲染层未捕获错误 / 未处理 Promise 拒绝 → console.error → 主进程
+// renderer-diagnostics 的 console-message 监听 → main.log（DevTools 关了也在）。
+installRendererErrorForwarding();
 
 // 性能测量驱动钩（spec 2026-12-12 会话切回渲染性能 §3.4）：CDP 测量脚本经
 // Runtime.evaluate 直取三个 store 引用，驱动视图切换 / 会话切换与测量前置态，

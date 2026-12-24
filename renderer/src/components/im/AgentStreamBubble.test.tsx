@@ -29,7 +29,7 @@ import { useRunPanelStore } from '../../stores/run-panel.store';
 import { __resetSegmentFoldForTest } from '../../lib/segment-fold';
 import { __resetLazySegmentForTest } from './LazySegment';
 import { __resetLazyMarkdownForTest } from './LazyMarkdownBody';
-import { AgentStreamBubble } from './AgentStreamBubble';
+import { AgentStreamBubble, __resetStreamInvariantDiagForTest } from './AgentStreamBubble';
 
 const journalListMock = vi.fn().mockResolvedValue([]);
 
@@ -1393,5 +1393,58 @@ describe('AgentStreamBubble — B 段级懒水合 + A3 接线', () => {
     expect(screen.getByTestId('lazy-md-plain').textContent).toBe('**旧段**');
     // 未触发任何命中前，活跃段与降级段并存——两路径互不串台
     expect(container.querySelectorAll('strong')).toHaveLength(1);
+  });
+});
+
+describe('AgentStreamBubble — 流状态不变量告警（诊断）', () => {
+  afterEach(() => {
+    __resetStreamInvariantDiagForTest();
+    vi.restoreAllMocks();
+  });
+
+  it('有工具调用但 segments 为空 → console.error 一条诊断（同一消息只报一次）', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    __resetStreamInvariantDiagForTest();
+    const bad = makeStream({
+      messageId: 'm-bad',
+      status: 'failed',
+      error: 'ENOTFOUND',
+      toolCalls: [{ callId: 'c1', toolName: 'bash', args: {}, result: 'ok', success: true }],
+      segments: [],
+    });
+    const msg = makeMessage({ id: 'm-bad' });
+    const { rerender } = render(<AgentStreamBubble stream={bad} message={msg} />);
+    rerender(<AgentStreamBubble stream={{ ...bad }} message={msg} />);
+
+    const hits = spy.mock.calls.filter((c) => String(c[0]).includes('[diag] 流状态不变量违例'));
+    expect(hits).toHaveLength(1);
+    expect(String(hits[0]![0])).toContain('有工具/思考内容但 segments 为空');
+    expect(hits[0]![1]).toMatchObject({
+      messageId: 'm-bad',
+      status: 'failed',
+      isStreaming: false,
+      toolCalls: 1,
+      hasError: true,
+    });
+  });
+
+  it('正常流（有 toolCalls 且有 segments）与纯错误空流不告警', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    __resetStreamInvariantDiagForTest();
+    const tc = { callId: 'c1', toolName: 'bash', args: {}, result: 'ok', success: true };
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ thinking: '想', toolCalls: [tc] })}
+        message={makeMessage()}
+      />,
+    );
+    // 零内容失败气泡（启动失败等：无工具无思考、segments 空）是合法形态
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'failed', error: 'x' })}
+        message={makeMessage({ id: 'm-empty' })}
+      />,
+    );
+    expect(spy.mock.calls.filter((c) => String(c[0]).includes('[diag]'))).toHaveLength(0);
   });
 });

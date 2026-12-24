@@ -3,6 +3,7 @@ import { app, BrowserWindow, shell, screen } from 'electron';
 import path from 'node:path';
 import { logger } from './logger';
 import { loadWindowState, saveWindowState, clampToDisplays } from './window-state';
+import { attachRendererDiagnostics } from './renderer-diagnostics';
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL; // e.g. http://localhost:5173
 
@@ -37,6 +38,9 @@ export function createMainWindow(): BrowserWindow {
       nodeIntegration: false,
     },
   });
+
+  // 渲染层诊断转发（error/warning console 与渲染进程崩溃 / 无响应落 main.log）
+  attachRendererDiagnostics(win.webContents);
 
   // 首启（无持久化状态）→ 最大化；有状态 → 恢复上次的 maximized
   if (!state) win.maximize();

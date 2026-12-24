@@ -74,6 +74,41 @@ import {
 } from '../../lib/sub-agent-entry';
 import { sessionDerivations, familyToolCountsCached } from '../../lib/session-derivations';
 
+/**
+ * 流状态不变量告警（2026-12-24 排查「休眠恢复后气泡内容整块消失」时补的诊断面）：
+ * aggregateEvents 里每个 tool_call_start 同时产 toolCalls 与 tool segment、每段
+ * thinking_delta 都产 thinking segment——「有工具调用 / 思考内容但 segments 为空」
+ * 在当前聚合器里不可达。真出现即说明内存态残缺：打一条 error（主进程
+ * renderer-diagnostics 的 console-message 监听会把它落 main.log）；同一
+ * messageId 只报一次，不改渲染行为。
+ */
+const reportedEmptySegmentStreams = new Set<string>();
+
+/** 测试复位（生产零调用） */
+export function __resetStreamInvariantDiagForTest(): void {
+  reportedEmptySegmentStreams.clear();
+}
+
+function reportEmptySegmentInvariant(
+  stream: AggregatedStream,
+  isStreaming: boolean,
+  messageId: string,
+): void {
+  if (stream.segments.length > 0) return;
+  if (stream.toolCalls.length === 0 && stream.thinking.length === 0) return;
+  if (reportedEmptySegmentStreams.has(messageId)) return;
+  reportedEmptySegmentStreams.add(messageId);
+  console.error('[diag] 流状态不变量违例：有工具/思考内容但 segments 为空', {
+    messageId,
+    status: stream.status,
+    isStreaming,
+    toolCalls: stream.toolCalls.length,
+    thinkingChars: stream.thinking.length,
+    todos: stream.todos.length,
+    hasError: stream.error !== undefined,
+  });
+}
+
 interface Props {
   stream: StreamState;
   /** 关联的 ImMessage：A 子系统补充会话上下文（roomId/sender 从 message 取） */
@@ -216,6 +251,8 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
 
   // v2.1：渲染前分段分组（连续只读工具合并为 context-group / todowrite 去冗余）
   const renderSegments = useMemo(() => groupToolSegments(stream.segments), [stream.segments]);
+  // 诊断：有工具/思考内容但 segments 为空是不可能态（见文件上部注释）
+  reportEmptySegmentInvariant(stream, isStreaming, message.id);
 
   // ── A2 巨型回复折叠（spec 2026-12-13 §2.4）──
   // 终态 + 渲染段数超 FOLD_THRESHOLD → 只挂尾部 FOLD_TAIL 段 + 折叠条；流中恒
