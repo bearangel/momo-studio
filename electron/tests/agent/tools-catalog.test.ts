@@ -14,7 +14,13 @@ import {
   selectableToolCatalog,
   toolCatalogPayload,
 } from '../../src/main/agent/tools/catalog';
-import { unconditionalModules } from '../../src/main/agent/tools/index';
+import {
+  buildToolRegistry,
+  platformModules,
+  unconditionalModules,
+} from '../../src/main/agent/tools/index';
+import { REQUEST_OPEN_EXTERNAL_TOOL_NAME } from '../../src/main/sandbox/open-external-protocol';
+import type { ToolContext } from '../../src/main/agent/tools/types';
 
 describe('tools/catalog 派生常量', () => {
   it('ALL_BUILTIN_TOOLS 覆盖全部模块工具（含任务/记忆/浏览器/会话/进程；git 域 2026-11-20 下线）', () => {
@@ -32,6 +38,28 @@ describe('tools/catalog 派生常量', () => {
     expect(ALL_BUILTIN_TOOLS).not.toContain('accept_task');
     expect(ALL_BUILTIN_TOOLS).not.toContain('reject_task');
     expect(ALL_BUILTIN_TOOLS).toHaveLength(64);
+  });
+
+  // 打开外部应用申请工具（2026-12-24 设计 §5.4，评审修订 R1）：独立登记，不进目录全集
+  it('request_open_external 不在 ALL_BUILTIN_TOOLS 与 selectableToolCatalog；注册表 = 无条件模块 + 平台模块（平台模块目录条目为空）', () => {
+    expect(ALL_BUILTIN_TOOLS).toHaveLength(64);
+    expect(ALL_BUILTIN_TOOLS).not.toContain(REQUEST_OPEN_EXTERNAL_TOOL_NAME);
+    expect(selectableToolCatalog().map((e) => e.name)).not.toContain(
+      REQUEST_OPEN_EXTERNAL_TOOL_NAME,
+    );
+    const platform = platformModules();
+    expect(platform.flatMap((m) => m.getCatalog())).toEqual([]);
+    const registry = buildToolRegistry({} as unknown as ToolContext);
+    const expected = [...unconditionalModules(), ...platform];
+    expect(registry.map((m) => m.constructor.name)).toEqual(expected.map((m) => m.constructor.name));
+    if (process.platform === 'darwin') {
+      expect(platform).toHaveLength(1);
+      expect(registry.flatMap((m) => m.getDefs()).map((d) => d.name)).toContain(
+        REQUEST_OPEN_EXTERNAL_TOOL_NAME,
+      );
+    } else {
+      expect(platform).toEqual([]);
+    }
   });
 
   it('SAFE_MINIMUM_TOOLS = Tier 1 共 18 个（只读 14 + 文件写 4，不含 rm/bash）', () => {

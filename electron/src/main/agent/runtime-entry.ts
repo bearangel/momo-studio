@@ -184,6 +184,10 @@ import { initBrowserTools } from './tools/browser-tools';
 // （grants 随 agent-runner 任务生命周期 + 信任卡推送需 webContents），子进程
 // shell-tools 经此桥往返 effective / wait 两 op
 import { handleNetTrustOpResult } from './tools/net-trust-bridge';
+// 打开外部应用申请子进程侧桥（2026-12-24 设计 §5.4）：主进程 open-external:result 应答
+// 经 createTaskMessageListener 分发到 handleOpenExternalResult；类型常量用协议叶子
+import { handleOpenExternalResult } from './tools/open-external-bridge';
+import { OPEN_EXTERNAL_RESULT_TYPE } from '../sandbox/open-external-protocol';
 import { handleProcessOpResult } from './tools/process-bridge';
 import { handleTaskOpResult } from './tools/task-ipc-bridge';
 // 写授权硬门控拒绝广播（spec 2026-10-03 hard-gate §4.4）：主进程经
@@ -670,6 +674,8 @@ export function createTaskMessageListener(
       handleBrowserOpResult(msg);
     } else if (m.type === 'net-trust-op:result') {
       handleNetTrustOpResult(msg);
+    } else if (m.type === OPEN_EXTERNAL_RESULT_TYPE) {
+      handleOpenExternalResult(msg);
     } else if (m.type === 'write-grant-denied') {
       notifyWriteGrantDenied(msg);
     } else if (m.type === 'process-op:result') {

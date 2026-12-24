@@ -33,6 +33,9 @@ import { ALL_BUILTIN_TOOLS } from './tools/catalog';
 // 协作机制工具名单（恒注入名单单点：spawn-helpers 恒注入、runtime-entry 启动剔除、
 // 能力合并层剔除共用一份——唯一真相源在工具目录的叶子模块）
 import { MECHANISM_TOOL_NAMES } from './tools/catalog-entry';
+// 打开外部应用申请工具名（2026-12-24 设计 §5.4 / OE-R10）：恒注入启动白名单——
+// 从协议叶子 import（不 import tools/index，避免与工具模块成环）
+import { REQUEST_OPEN_EXTERNAL_TOOL_NAME } from '../sandbox/open-external-protocol';
 import { resolveSkillsDir } from '../paths';
 import { resolveBuiltinSkillsDir } from '../skill/zip-uploader';
 import {
@@ -587,7 +590,13 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     subAgents,
     // v1.6 修复：allowedTools 来自三层合并后的 merged.tools（非 undefined）
     // spec 2026-11-03 §6.3：再滤失效 ref（未知名永远匹配不上白名单，过滤即显式化）
-    allowedTools: filteredTools.kept,
+    // 打开外部应用申请工具（2026-12-24 设计 §5.4 / OE-R10）：不在工具目录全集里，
+    // 注入排在失效引用过滤之后（否则每次 spawn 都被当未知引用丢掉并打 warn）；
+    // 仅 darwin 恒注入，对所有角色恒授权
+    allowedTools: [
+      ...filteredTools.kept,
+      ...(process.platform === 'darwin' ? [REQUEST_OPEN_EXTERNAL_TOOL_NAME] : []),
+    ],
     // agent 级工具门控：三层合并终态（def 级基线 ∪ 成员 removed − 成员 added，
     // capability-merger 第 4 输出——builtin 只读对象经成员 deltas 管理的唯一通道）
     deniedTools: merged.deniedTools,

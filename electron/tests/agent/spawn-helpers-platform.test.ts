@@ -23,12 +23,14 @@
 //   - getDb() 单例 + foreign_keys = ON
 //   - closeDb() 在 afterEach 复位单例
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
+import { logger } from '../../src/main/logger';
+import { REQUEST_OPEN_EXTERNAL_TOOL_NAME } from '../../src/main/sandbox/open-external-protocol';
 import type { AgentDefinition } from '../../src/main/agent/types';
 
 const tmpRoot = path.join(
@@ -185,6 +187,57 @@ describe('buildSpawnOpts platform 透传 (P3 Task 1)', () => {
 
     for (const t of ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication']) {
       expect(opts.allowedTools, `缺机制工具 ${t}`).toContain(t);
+    }
+  });
+});
+
+// 打开外部应用申请工具恒注入启动白名单（2026-12-24 设计 §5.4 / OE-R10）：
+// 注入排在失效引用过滤之后——它不在工具目录全集里，不能因为「未知引用」被丢掉或打 warn。
+describe('buildSpawnOpts 平台工具恒注入（request_open_external）', () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+
+  afterEach(() => {
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+  });
+
+  async function buildWithPlatform(platform: NodeJS.Platform) {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    const db = getDb();
+    seedProvider(db, 'pid-ant', 'https://api.custom-ant.com/v1', 'anthropic');
+    seedWorkspaceAndDef(db, 'ws1', 'def1', 'pid-ant');
+    const opts = await buildSpawnOpts({
+      instanceId: 'inst1',
+      agentUserId: 'agent-t-ab12cd',
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp',
+      def: makeDef('def1', 'pid-ant'), // defaultTools: [] —— merged.tools 为空
+      role: 'standalone',
+      llmApiKey: 'k',
+    });
+    return opts;
+  }
+
+  it('darwin：merged.tools 为空仍含 request_open_external，且不因它打「引用了不存在或已下线的工具」warn', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const opts = await buildWithPlatform('darwin');
+      expect(opts.allowedTools).toContain(REQUEST_OPEN_EXTERNAL_TOOL_NAME);
+      const offlineWarns = warnSpy.mock.calls.filter((c) =>
+        String(c[0]).includes('不存在或已下线'),
+      );
+      expect(offlineWarns).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('非 darwin：allowedTools 不含 request_open_external', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const opts = await buildWithPlatform('linux');
+      expect(opts.allowedTools).not.toContain(REQUEST_OPEN_EXTERNAL_TOOL_NAME);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

@@ -18,6 +18,8 @@
 //   + SessionTools（跨会话引用：list_sessions / read_session）
 //   + ResourceTools（资源创建六工具：resource_list / create_agent / add_agent_member /
 //     create_skill / create_mcp / create_team——经 resource-ops 桥主进程执行）
+//   + OpenExternalTools（platformModules——仅 darwin：request_open_external 申请工具，
+//     2026-12-24 设计 §5.4；独立登记不进工具目录全集，getCatalog 恒空）
 // 通用前置处理（权限 / 审计）仍在 runtime-entry 入口处，不在本注册中心做。
 
 import type { LLMToolDef } from '../llm-provider';
@@ -36,6 +38,7 @@ import { BrowserTools } from './browser-tools';
 import { OfficeTools } from './office-tools';
 import { SessionTools } from './session-tools';
 import { ResourceTools } from './resource-tools';
+import { OpenExternalTools } from './open-external-tools';
 
 /** 13 个无条件注册模块（buildToolRegistry 与 catalog 派生共用——单一清单防漂移） */
 export function unconditionalModules(): ToolModule[] {
@@ -56,8 +59,16 @@ export function unconditionalModules(): ToolModule[] {
   ];
 }
 
+/**
+ * 平台专属模块（2026-12-24 设计 §5.4，评审修订 R1）：独立登记，不进 unconditionalModules
+ * 与工具目录全集（buildToolCatalog 恒不读这里）；仅 darwin 装入注册表。
+ */
+export function platformModules(): ToolModule[] {
+  return process.platform === 'darwin' ? [new OpenExternalTools()] : [];
+}
+
 export function buildToolRegistry(_ctx: ToolContext): ToolModule[] {
-  return unconditionalModules();
+  return [...unconditionalModules(), ...platformModules()];
 }
 
 export function getAllToolDefs(modules: ToolModule[]): LLMToolDef[] {
