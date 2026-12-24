@@ -238,6 +238,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
   - 设备节点用的是 `--dev /dev` 的最小集，用不了 `/dev/dri` 下的 GPU。
   - full-disk 下没有自启动位置保护。
   - `buildBwrapArgs` 忽略 `protectedWritePaths`（2026-12-22 整分支评审 M3，读码推断、无 Linux 实机）：默认写域下一旦用户授权过 `~/.config` 或 `~`，bwrap 把它整目录 RW bind 进来，bash 就能写 `~/.config/fish/*`——而文件写侧在同一台机器上是受保护的，两侧不一致。
+  - **第 4 条（2026-12-24 加注）**：`buildBwrapArgs` 不消费 `allowOpenExternal`——Linux 没有对应机制（`xdg-open` 没有对应机制），也无实机验证（设计 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` §5.2 / §5.9 / §10；上面的清单原文写「三处」，自本条起为四处）。
 
 **Windows**：无 OS 沙箱，不涉及。
 
@@ -329,7 +330,7 @@ Docker 守护进程在沙箱外运行。沙箱内进程能连上它，就能让�
 改后以下面仍然敞开。逐条标来源（2026-12-22 整分支评审 I5：此前笼统写成「都是既有状态或本轮接受」，把 `(allow default)` 本轮新开的三项也混在里面——基线是默认拒绝，它们此前全部被拒；以设计与台账里有没有记录在案的裁定为准，没有的标「待负责人知悉」）：
 
 - `mach-lookup` 全放行：钥匙串可经 securityd 查询。
-- **既有、待负责人定——沙箱内 `open -a` 能启动应用**（2026-12-21 隔离真机验收，T12；T12 是在整台电脑写域下验的，默认写域下没有单独验）：`open -g -j -a TextEdit` 在沙箱内退出码 0，TextEdit 随即出现在沙箱外（由 LaunchServices 拉起，二进制在 `/System/Applications/TextEdit.app`，不在沙箱里运行）；`osascript` 的 `tell application "X"` 自动拉起同理（验收探针把 System Events 拉了起来）——拒绝 Apple Events 拦的是「发事件」，不拦「拉起应用」。也就是说沙箱内进程能让沙箱外的程序启动起来——沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试）；main 既有、改前就如此，§8.1 第 2 条原来那句「open/LaunchServices 被拒」才是不实的。是否拦截**待负责人定**，另行立项。
+- **既有、待负责人定——沙箱内 `open -a` 能启动应用**（2026-12-21 隔离真机验收，T12；T12 是在整台电脑写域下验的，默认写域下没有单独验）：`open -g -j -a TextEdit` 在沙箱内退出码 0，TextEdit 随即出现在沙箱外（由 LaunchServices 拉起，二进制在 `/System/Applications/TextEdit.app`，不在沙箱里运行）；`osascript` 的 `tell application "X"` 自动拉起同理（验收探针把 System Events 拉了起来）——拒绝 Apple Events 拦的是「发事件」，不拦「拉起应用」。也就是说沙箱内进程能让沙箱外的程序启动起来——沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试）；main 既有、改前就如此，§8.1 第 2 条原来那句「open/LaunchServices 被拒」才是不实的。是否拦截**待负责人定**，另行立项。**已由 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` 裁定并实施（默认关、设置开关与申请卡整体放行）。**
 - **本轮新开、待负责人知悉**——`iokit-open` 全类放行。摄像头、麦克风另受系统 TCC 管控，未测。
 - **负责人已接受**——Docker 可绕过四条核心（§6.3）。
 - **本轮新开、待负责人知悉**——`sysctl-write` 放行。非 root 可写的项极少。
@@ -450,7 +451,7 @@ Builder Check 提出三个问题与一处更正。
 7. win32：清单里没有 Windows 的自启动位置；`x + '/'` 的命中规则对反斜杠子路径不成立。（台账 Task 4b `note`。）
 8. Linux 侧只有代码核对：`~/.docker` 遮蔽随共享清单消失这件事没有 Linux 实机运行证据（行为锁只在 darwin）。（台账 Task 4 / Task 5 的 ⚠️ 处置。）
 9. 主进程迟到兜底不看写域（计划「延后项」，既有）：`inspectEventBatch` 用写死的 `seatbelt/x` 调 `detectWriteBlocked`，full-disk 下读遮蔽的 EPERM（如 `ls ~/.ssh`）理论上也会经这条兜底弹卡；实测 full-disk 下系统目录的 EPERM 仍返回 `dirs: []` 的授权信号。本设计只让自启动位置绕开它。隔离真机验收的 T18 是它在非写入 EPERM 上的实测形态——整台电脑写域下 `kill -0` / `ps` 被拒的输出经这条兜底弹出一张孤儿卡，见第 12 条。
-10. **沙箱内 `open -a` 能启动应用**（隔离真机验收 T12，在整台电脑写域下验的；main 既有、改前就如此）：应用由 LaunchServices 在沙箱外拉起、不在沙箱里运行；`osascript` 的 `tell application "X"` 自动拉起同理——拒绝 Apple Events 拦的是发事件、不拦拉起应用。§8.1 第 2 条的「能否启动未证实」自此有了结论。是沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试）；更彻底的一步是 `open x.command`——工作空间里备好的 `.command` 脚本，Terminal 在沙箱外打开并执行（整分支评审指出，按 LaunchServices 的既有语义推断、未实测）。是否拦截待负责人定（B13）。
+10. **沙箱内 `open -a` 能启动应用**（隔离真机验收 T12，在整台电脑写域下验的；main 既有、改前就如此）：应用由 LaunchServices 在沙箱外拉起、不在沙箱里运行；`osascript` 的 `tell application "X"` 自动拉起同理——拒绝 Apple Events 拦的是发事件、不拦拉起应用。§8.1 第 2 条的「能否启动未证实」自此有了结论。是沙箱外执行的一条现成通路（能做成什么取决于被拉起的应用与它接到的参数，验收只验了启动、没有往下试）；更彻底的一步是 `open x.command`——工作空间里备好的 `.command` 脚本，Terminal 在沙箱外打开并执行（整分支评审指出，按 LaunchServices 的既有语义推断、未实测）。是否拦截待负责人定（B13）。**已由 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` 裁定并实施（默认关、设置开关与申请卡整体放行）。**
 11. **Apple Events 拒绝的行为证据与两个探针陷阱**（T13 / T14）：`(deny appleevent-send)` 在 macOS 26.5.2 上实测有效（内核日志 `deny(1) appleevent-send`），被拒发生在 TCC 之前、按日志旁证没有系统授权框（未直接目视）；`get name` / `version` 这类属性 AppleScript 本地取答、不发事件，不能当探针（验收首轮据此出过一次假阳性）；模型看到的报错是 `-600 应用程序没有运行`，有误导性。
 12. **D1（P2，main 既有）：非写入的 `Operation not permitted` 误弹写授权卡**（T18）——写拦截检测按签名判、不分来源，`kill -0 <沙箱外 pid>` / `ps` 的 EPERM 同样命中；默认写域下回合挂起到用户处置、拒绝后真实输出被整段替换，整台电脑写域下多一张孤儿卡（第 9 条的迟到兜底）。全文见 §12；本设计不处理。
 13. **D2（P3，main 既有）：设置页「已允许写入的位置」不列授权卡放行的目录**（T10）——卡放的是会话级授权、列表只读工作空间级。全文见 §12；本设计不处理。
