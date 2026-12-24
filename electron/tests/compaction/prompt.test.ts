@@ -84,7 +84,7 @@ describe('buildCompactionMessages - 无 prior 模式（spec §4.1）', () => {
     // spec §5.1 C1: 已加载的技能块与仍需生效的流程规范 / 检查清单必须保留名称与关键约束、步骤
     expect(system).toContain('loadSkill');
     expect(system).toContain('流程规范');
-    expect(system).toMatch(/<skill name="…">|技能/);
+    expect(system).toContain('<skill name="…">');
     expect(system).toContain('检查清单');
   });
 

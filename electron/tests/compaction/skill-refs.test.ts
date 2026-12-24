@@ -7,6 +7,9 @@
 //   ④ 去重与上限：5 个 slug + limit=2 → 最近 2 条、正序返回；同 slug 两行保留最近 name
 //   ⑤ 时间边界：created_at === coveredUntil 计入，更晚的不计入
 //   ⑥ 畸形 context_json / 形状不符元素 → 静默跳过、绝不抛；name 缺失回落 slug
+//   ⑦ 摘要上限（终审修复波）：4000 字摘要 + 引用 → 预算感知截断（截摘要尾部、清单块整块保留）；
+//      真往返 upsert / get 同文；无引用 + 4000 字摘要逐字不变
+//   ⑧ limit 非有限值（NaN / Infinity）→ 回落默认 12 条
 //
 // 夹具（momo-test-rules）：
 //   - 真实 SQLite：AP_USER_DATA_DIR 临时目录 + runMigrations + closeDb（同 service.test.ts）
@@ -25,6 +28,9 @@ import { nextSeqForMessage } from '../../src/main/storage/messages/events-repo';
 import {
   collectCompactedSkillRefs,
   appendCompactedSkillRefs,
+  upsertSessionCompaction,
+  getSessionCompaction,
+  COMPACTION_SUMMARY_MAX_LEN,
 } from '../../src/main/compaction/service';
 
 // ─── 测试基建 ────────────────────────────────────────────────────────────────
@@ -81,9 +87,14 @@ function insertSteerEventAt(messageId: string, createdAt: number, payloadJson: s
     .run(randomUUID(), messageId, nextSeqForMessage(messageId), 'steer', payloadJson, createdAt);
 }
 
+/** 固定追加块（不含前导分隔符；与实现逐字一致） */
+function expectedBlock(items: string): string {
+  return `[压缩时移出上下文的技能引用] ${items}。这些技能已随被摘要的历史移出当前上下文，完整指令不在上下文中；若其中某项仍在本会话生效（如流程规范、检查清单），请再次 @ 该技能引用它，或调用 loadSkill 重新加载。`;
+}
+
 /** 固定追加文案（Interfaces 逐字全文） */
 function expectedAppend(summary: string, items: string): string {
-  return `${summary}\n\n[压缩时移出上下文的技能引用] ${items}。这些技能已随被摘要的历史移出当前上下文，完整指令不在上下文中；若其中某项仍在本会话生效（如流程规范、检查清单），请再次 @ 该技能引用它，或调用 loadSkill 重新加载。`;
+  return `${summary}\n\n${expectedBlock(items)}`;
 }
 
 // ─── ① 无引用 ────────────────────────────────────────────────────────────────
@@ -155,6 +166,17 @@ describe('去重与上限', () => {
     insertOwnerMessageAt(200, JSON.stringify({ skills: [{ slug: 'same', name: '新' }], files: [] }));
     expect(collectCompactedSkillRefs(SESSION_ID, 1000)).toEqual([{ slug: 'same', name: '新' }]);
   });
+
+  it('limit 非有限值（NaN / Infinity）→ 回落默认 12 条', () => {
+    for (let i = 1; i <= 13; i++) {
+      insertOwnerMessageAt(i * 100, JSON.stringify({ skills: [{ slug: `s${i}`, name: `技能${i}` }], files: [] }));
+    }
+    const byNaN = collectCompactedSkillRefs(SESSION_ID, 2000, Number.NaN);
+    const byInfinity = collectCompactedSkillRefs(SESSION_ID, 2000, Number.POSITIVE_INFINITY);
+    expect(byNaN).toHaveLength(12);
+    expect(byNaN.map((r) => r.slug)).toEqual(Array.from({ length: 12 }, (_, i) => `s${i + 2}`));
+    expect(byInfinity).toEqual(byNaN);
+  });
 });
 
 // ─── ⑤ 时间边界 ──────────────────────────────────────────────────────────────
@@ -209,5 +231,38 @@ describe('畸形 context_json / 元素形状防御', () => {
     expect(appendCompactedSkillRefs('基础摘要', SESSION_ID, 1000)).toBe(
       expectedAppend('基础摘要', 'no-name、num-name、empty-name'),
     );
+  });
+});
+
+// ─── ⑦ 摘要 4000 字上限：预算感知截断（终审修复波） ──────────────────────────
+
+describe('压缩摘要上限与预算感知截断', () => {
+  it('4000 字摘要 + 技能引用 → 结果 ≤ 4000、截摘要正文尾部、清单块整块保留', () => {
+    insertOwnerMessageAt(100, JSON.stringify({ skills: [{ slug: 'brainstorming', name: 'brainstorming' }], files: [] }));
+    const base = '摘'.repeat(COMPACTION_SUMMARY_MAX_LEN);
+    const block = expectedBlock('brainstorming');
+    const got = appendCompactedSkillRefs(base, SESSION_ID, 1000);
+
+    expect(got.length).toBeLessThanOrEqual(COMPACTION_SUMMARY_MAX_LEN);
+    expect(got.endsWith(block)).toBe(true);
+    expect(got).toContain('loadSkill');
+    const baseBudget = COMPACTION_SUMMARY_MAX_LEN - 2 - block.length;
+    expect(got).toBe(`${base.slice(0, baseBudget)}\n\n${block}`);
+  });
+
+  it('真往返：追加后的 finalSummary 落库后与 getSessionCompaction 逐字相等（含完整块）', () => {
+    insertOwnerMessageAt(100, JSON.stringify({ skills: [{ slug: 'brainstorming', name: 'brainstorming' }], files: [] }));
+    const base = '摘'.repeat(COMPACTION_SUMMARY_MAX_LEN);
+    const finalSummary = appendCompactedSkillRefs(base, SESSION_ID, 1000);
+    upsertSessionCompaction(SESSION_ID, finalSummary, 1000);
+    const stored = getSessionCompaction(SESSION_ID);
+    expect(stored?.summary).toBe(finalSummary);
+    expect(stored!.summary).toContain('[压缩时移出上下文的技能引用]');
+    expect(stored!.summary.endsWith(expectedBlock('brainstorming'))).toBe(true);
+  });
+
+  it('无引用 + 4000 字摘要 → 逐字返回原摘要（不截断）', () => {
+    const base = '摘'.repeat(COMPACTION_SUMMARY_MAX_LEN);
+    expect(appendCompactedSkillRefs(base, SESSION_ID, 1000)).toBe(base);
   });
 });

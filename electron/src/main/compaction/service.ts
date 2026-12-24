@@ -226,7 +226,9 @@ export function collectCompactedSkillRefs(
   }
 
   // 最近优先取前 limit 条（时间倒序），再反转回正序（最早 → 最近）
-  const maxCount = Math.max(0, Math.floor(limit));
+  // limit 非有限值（NaN / Infinity 等）→ 回落默认 12 条，避免 slice(0, NaN) 静默清空
+  const effectiveLimit = Number.isFinite(limit) ? limit : COMPACTED_SKILL_REFS_DEFAULT_LIMIT;
+  const maxCount = Math.max(0, Math.floor(effectiveLimit));
   const ordered = [...latestBySlug.values()].sort((a, b) => b.ts - a.ts);
   return ordered
     .slice(0, maxCount)
@@ -236,6 +238,11 @@ export function collectCompactedSkillRefs(
 
 /**
  * 把技能引用清单追加到摘要末尾；清单为空 → 原样返回 summary。
+ *
+ * 预算规则（spec 2026-12-24 §5.2）：摘要总长仍守 COMPACTION_SUMMARY_MAX_LEN（4,000 字符）——
+ * 摘要正文预算 = 上限 − 分隔符（`\n\n`）− 清单块长度；追加清单后若超出，截的是 LLM 摘要
+ * 正文的尾部，清单块整块保留（结果长度 ≤ 上限）。返回的 finalSummary 即 upsert / 回传 /
+ * ack 同一份（现场摘要与落库摘要同文；upsertSessionCompaction 自身的 slice 因此不会再截掉块）。
  *
  * 不读旧 summary 里是否已有块——调用方只传 generateCompaction 的新摘要，每次从 DB
  * 重算（covered_until 单调递增，清单是「本会话至此被覆盖历史里 @ 过的技能」的累计
@@ -247,5 +254,9 @@ export function appendCompactedSkillRefs(summary: string, sessionId: string, cov
   const items = refs
     .map((r) => (r.name !== '' && r.name !== r.slug ? `${r.name}（${r.slug}）` : r.slug))
     .join('、');
-  return `${summary}\n\n[压缩时移出上下文的技能引用] ${items}。这些技能已随被摘要的历史移出当前上下文，完整指令不在上下文中；若其中某项仍在本会话生效（如流程规范、检查清单），请再次 @ 该技能引用它，或调用 loadSkill 重新加载。`;
+  const block = `[压缩时移出上下文的技能引用] ${items}。这些技能已随被摘要的历史移出当前上下文，完整指令不在上下文中；若其中某项仍在本会话生效（如流程规范、检查清单），请再次 @ 该技能引用它，或调用 loadSkill 重新加载。`;
+  const sep = '\n\n';
+  const baseBudget = Math.max(0, COMPACTION_SUMMARY_MAX_LEN - sep.length - block.length);
+  const base = summary.length <= baseBudget ? summary : summary.slice(0, baseBudget);
+  return `${base}${sep}${block}`;
 }
