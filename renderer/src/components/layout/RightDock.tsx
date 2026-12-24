@@ -18,7 +18,7 @@ import { useRightDockStore, type RightDockTab } from '../../stores/right-dock.st
 import { useBrowserVisibilityStore } from '../../stores/browser-visibility.store';
 import { useDockWidth, DOCK_WIDTH_MIN, dockWidthMax } from '../../lib/use-dock-width';
 import { useNarrowViewport } from '../../lib/use-narrow-viewport';
-import { deriveSessionType } from '../../lib/session-type';
+import { isRunPanelAvailable } from '../../lib/session-type';
 import { hasOpenCycle } from '../../lib/cycle-rows';
 import { deriveLanePhase } from '../../lib/task-status';
 import { cn } from '../../lib/cn';
@@ -37,7 +37,9 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   const narrow = useNarrowViewport();
   const { width, handleDragStart, handleKeyDown } = useDockWidth(workspaceId);
 
-  const runAvailable = session !== undefined && deriveSessionType(session) === 'collab';
+  // 运行 tab 可得性单源 lib/session-type 的 isRunPanelAvailable：协作会话 + 协作型任务执行会话
+  // （2026-12-24 起团队任务执行会话也有派发链与周期，运行面板照常给出）
+  const runAvailable = session !== undefined && isRunPanelAvailable(session);
   // 运行活跃信号（tab 活跃点 + 自动切 tab 依据）：open 周期（锚点）**或** 本会话
   // 存在非终态 dispatch 链（UX rev2 bg 裁定修订——bg 派发不落锚点，但派发即
   // 应有运行反馈；会话归属口径与 RunPanel 兜底组一致：sourceSessionId 缺省
@@ -75,7 +77,7 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
     useRightDockStore.getState().autoTab(next);
   }, [activeSessionId, runLive]);
 
-  /** 运行 tab 不可得（快速/任务执行会话）时回落浏览器——遗留激活态兜底 */
+  /** 运行 tab 不可得（快速会话 / 单智能体任务执行会话）时回落浏览器——遗留激活态兜底 */
   const effectiveTab: RightDockTab = activeTab === 'run' && !runAvailable ? 'browser' : activeTab;
 
   /** 用户手动切 tab（标记 touchedSession）；浏览器 tab 的 visible 补置由下方

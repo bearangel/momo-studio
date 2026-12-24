@@ -1,7 +1,9 @@
 // renderer/src/components/im/SessionTargetCapsule.tsx
 //
 // 空会话顶栏对象胶囊快切（spec 2026-12-14 §3.3，Task 6）：
-//   - 仅在普通会话（kind === 'chat'）展示；任务执行会话返回 null；
+//   - 普通会话与任务执行会话都展示（2026-12-24 负责人反馈：任务委派生成的会话标题旁的标签要能点开
+//     成员列表）。任务执行会话恒为只读态（canSwitch 要求 kind === 'chat'），点击调 onOpenMembers；
+//     无成员无团队的会话（如委派跟踪）仍返回 null；
 //   - 可切换态：kind === 'chat' && !readOnly && lastMessageAt === null && loadedMessageCount === 0
 //     （以已加载消息数与 lastMessageAt 双重判定，防消息拉取中误闪切换态）；
 //     末尾带 ChevronDown，点击按按钮锚点展开单选版 SessionLauncher(mode="switch")，
@@ -118,11 +120,6 @@ export function SessionTargetCapsule({
     },
     [session.id, updateSessionTarget],
   );
-
-  // 任务执行会话隐藏对象胶囊（由 MiddlePanel 保留独立团队徽标与远端状态）
-  if (session.kind !== 'chat') {
-    return null;
-  }
 
   const members = session.members ?? [];
   const hasTeam = Boolean(session.teamName);

@@ -25,7 +25,7 @@ import { useStreamStore } from '../../stores/stream.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { deriveLanePhase } from '../../lib/task-status';
-import { deriveSessionType } from '../../lib/session-type';
+import { isRunPanelAvailable } from '../../lib/session-type';
 import type { CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import { isReceiptRow } from '../../lib/receipt-meta';
@@ -449,8 +449,9 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
 
 /**
  * 面板独立入口（兼容门控包装：CycleScenario 等直接挂面板内容的场景）：
- * 仅协作会话渲染——快速会话/任务执行会话不渲染（spec §8.3）；会话类型
- * 判定走 lib/session-type 单源（kind 优先 → sessionType → 成员数兜底）。
+ * 仅协作会话与协作型任务执行会话渲染——快速会话 / 单智能体任务执行会话不渲染（spec §8.3；
+ * 2026-12-24 起团队任务执行会话也可得，判定单源 lib/session-type 的 isRunPanelAvailable，
+ * 与 RightDock 运行 tab 的闸同一份）。
  * 生产装配走 layout/RightDock（运行 tab 内容 = RunPanelBody）。
  */
 export function RunPanel() {
@@ -459,6 +460,6 @@ export function RunPanel() {
     s.sessions.find((x) => x.id === s.activeSessionId),
   );
   if (activeSessionId === null || session === undefined) return null;
-  if (deriveSessionType(session) !== 'collab') return null;
+  if (!isRunPanelAvailable(session)) return null;
   return <RunPanelBody sessionId={activeSessionId} />;
 }
