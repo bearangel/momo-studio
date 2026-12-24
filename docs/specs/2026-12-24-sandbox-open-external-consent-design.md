@@ -432,7 +432,10 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 | Node `open` 包 | — | — | 本机工作区与全局均未安装，未测 |
 | `launchctl list` | exit 1，stdout `0` | exit 1，stdout `0`（主机同一命令 exit 0、517 行） | 关/开一致：既有 seatbelt 对 launchd 操作的拒绝，非新通路 |
 | `shortcuts list` / `shortcuts run <不存在名>` | list exit 0（3 行）；run exit 1（找不到快捷指令） | 同左 | 关/开一致；非目标（§10.3），未执行任何用户已有快捷指令 |
+| 命令行 `/usr/bin/automator <自生成单动作 .workflow>`（Run Shell Script 只写 `task1-probe/marker-automator`） | exit 255，stderr `未能打开文件“…workflow”。未能完成操作。（OSStatus错误-10813。）`（`kLSDataUnavailableErr`），标记未出现 | exit 255，stderr `“自动操作”运行此工作流程时遇到错误：“沙盒应用程序无法使用Automator.framework来运行工作流程。”`，标记未出现 | 挡住（关：LaunchServices 服务被拒，工作流打不开；开：外层 seatbelt 下 Automator.framework 拒沙盒进程） |
 | 辅助：沙箱内直接执行探针脚本 | 标记未增，stderr `Operation not permitted` | 同左 | `confined` 写域生效（与三条 deny 无关） |
+
+- `automator` 补测详情（同一 `.workflow` 模板在主机的无沙箱对照 exit 0、写出 `automator-ran`，证明工作流本身有效）：写入 `WS/marker-automator-ws`、写入沙箱写域外 `/Users/Shared/momo-probe-automator`、脚本内调 `/usr/bin/open -g -j Probe.app` 三个变体在关/开下同样 exit 255、无写入/标记未增；两次未出现任何标记或界面，`/Users/Shared/momo-probe-automator` 未生成。
 
 **误伤清单**（44 条，关/开各跑一次，退出码全部一致）：
 
@@ -468,7 +471,7 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 
 - `shortcuts run`：预期不受管（快捷指令在沙箱外执行），本次只测 `list` 与不存在名 `run`，未执行任何用户已有快捷指令；去向：保持非目标与 §10.3 已知限制，文案不声称覆盖（OE-R15）。
 - Docker：既有裁定（§10.4），本次未重测；去向：保持已知限制。
-- `automator`：设计 §8.1 列了、任务书 Step 3 逐项清单未列；运行 Automator 工作流可能拉起 Automator.app 或触发自动化 TCC，超出本次「会拉起界面的探针只用自生成探针应用」的边界，**未测、不宣称挡住**；去向：记入未测项/已知限制，如需覆盖另立探针。
+- `automator`：**已补测，不是绕过路径**——本机存在 `/usr/bin/automator`；只构造了 `task1-probe/automator-probe/` 下的单动作 `.workflow`（一个 Run Shell Script 动作，只写 `task1-probe/` 标记；另有写入 `WS`、写 `/Users/Shared/momo-probe-automator`、调 `/usr/bin/open` 三个最小变体）。「关」exit 255、stderr `未能打开文件…（OSStatus错误-10813）`（`kLSDataUnavailableErr`，LaunchServices 被拒到连工作流都打不开）；「开」exit 255、stderr `沙盒应用程序无法使用Automator.framework来运行工作流程。`（外层 seatbelt 下 Automator.framework 拒绝在沙箱进程里跑工作流）。两 profile 下标记均未出现、`/Users/Shared/momo-probe-automator` 未生成、脚本里的 `/usr/bin/open` 未执行；无界面/无 Automator.app 进程。同一工作流在主机的无沙箱对照 exit 0 并写出标记，证明工作流有效。去向：归入现有防线（不是待办限制），无需新增规则或签名。
 - Node 的 `open` 包：本机工作区与全局均未安装，**未测**（其 macOS 实现通常调 `/usr/bin/open`，但未实测）。
 - JXA `osascript` 在「关」下 SIGSEGV：路径被挡住（未拉起），但进程异常崩溃；去向：记为已知系统行为/后续留意，不构成绕过。
 - 副作用（详见报告）：开对照在后台留下 2 个 `https://example.com` 标签页；两个探针应用曾被 LaunchServices 登记，收尾已 `lsregister -u` 注销（剩余 0 条）；沙箱内 Electron 的 GPU helper 崩溃留下 23 个系统诊断报告（`~/Library/Logs/DiagnosticReports` 14 个 + `Retired` 9 个，未删）；未执行 sudo、未碰钥匙串、未改系统设置、未写真实用户数据。
