@@ -146,6 +146,7 @@
   6. 答复落地：拒绝 → 什么都不写；本会话允许 → 写会话授权键；永久允许 → 把全局设置写成 `'always'`。
 - **结算纪律**：
   - 先到先得。已结算的 `requestId` 再来的答复忽略（界面侧收到 `skipped`）。
+  - 已结算（含被取代、超时、运行时退出、任一窗口答复）的申请卡由主进程发撤回事件从界面队列撤下（`open-external:settled`，载荷 `{ requestId }`；先撤回旧卡、再广播新卡）。
   - 没有可用窗口 → 拒绝。
   - 请求方的运行时退出 → 该运行时全部在途申请按拒绝收敛。
   - **同一个运行时、同一个聊天会话**发来新申请时，上一张还在等的卡按拒绝结算（理由写「已被新申请取代」），不让旧的工具调用悬到超时。跨会话或跨运行时的申请不取代，进入队列（§5.5）。「运行时」的键是子进程，一个成员可以在多个会话里并发，只按运行时判会把别的会话的卡也顶掉。
@@ -186,7 +187,7 @@
   - 非 macOS：两项单选禁用（只禁用圆点、文字不变色，照同页「整台电脑」在 Windows 上的做法），说明行改为「仅 macOS 生效」。
 - **在设置里选「始终允许」要先过一次二次确认**（照「整台电脑」先例）；选回「需要时询问」不需要。
 - **「已允许的会话」**是独立的一组，与「已允许写入的位置」平级并列：列出点过「本会话允许」的会话（标题）与「撤销」按钮；空态「暂无」。说明行：「这里列出你点过「本会话允许」的会话；撤销后，该会话的 Agent 再要打开时会重新询问。」
-- 卡片上的「永久允许」写的是同一个全局键。设置页若已经打开着，需要在卡片结算后反映最新值（做法留给实现者，见 §11）。
+- 卡片上的「永久允许」写的是同一个全局键。设置页在卡片结算后自动重拉（不依赖窗口焦点）：主进程结算时广播 `open-external:settled`，界面队列撤卡并推进结算信号，已打开的设置页据此重拉 `getState` 与 `listOpenGrants`。非 macOS 时「已允许的会话」整组不显示（预览 B4 / 附录 C 取值）。
 - **界面属 P1 变更**（新增区块）：预览门禁同 5.5，和卡片出在同一张预览里。
 
 ### 5.7 给 agent 的说明、标记与提示
@@ -354,9 +355,10 @@
 10. **`mach-lookup` 的其余服务仍然全放行**（既有边界）。
 11. **卡片上的 `target` 与 `reason` 是 agent 自己写的**，没有与它随后执行的实际命令核对（整体允许下无法核对）。用户据以判断的还有固定的范围说明。
 12. **沙箱未生效时开关不构成约束**（Windows、宽松降级）。
-13. **设置页在卡片结算后的刷新**取决于实现者选的做法（§11）；最差情况是切出设置页再切回。
+13. **设置页在卡片结算后的刷新**（已定）：卡片结算后主进程广播撤回事件、设置页自动重拉（不依赖窗口焦点）；非 macOS 时「已允许的会话」整组不显示。
 14. **在途申请是主进程的内存态**：应用退出时没答复的卡片随之消失，对应的 agent 回合也在退出流程里被停掉。
 15. **agent 定义里不该手写这个工具名**：它不在工具目录全集里，定义、预置或 YAML 的工具清单里写了 `request_open_external` 会被当成未知引用过滤并打一条 warn。它不需要声明，恒可用。
+16. **A12 缺陷 D1（待负责人定级）**：已允许状态下 `code .` 退出 0、`sandbox` 行带 `/open`，但 VS Code 未实际开窗（新实例起约 0.5 秒即退、只留空日志目录；跑前 VS Code 已在运行，走「交接给已有实例开窗」路径）；允许态 profile 已无三条 deny，沙箱允许下 `open` 探针应用与 TextEdit 正常。倾向既有 macOS / VS Code 启动路径而非本分支规则；VS Code 完全退出时是否成功未验。详见验收报告 §4 D1（`.omo/qa-reports/2026-12-24-sandbox-open-external-consent/report.md`，gitignored），待负责人定级与复验。
 
 ## 11. 留给实现者的
 
@@ -504,8 +506,15 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 1. **两条落地前复核（Task 6，2026-12-24）**：答复到达、授权落地之前先重读状态再结算，避免写下与真实状态不符的授权：
    - **挂卡期间全局已变为 `'always'`**（用户在设置里点了「始终允许」）→ 无论用户点卡片上的哪个按钮（拒绝 / 本会话允许 / 永久允许），都按真实状态回 `allowed/always/already`，不写第二份状态（Review Focus 2）。
    - **选「本会话允许」时会话已不存在**（卡片挂着时会话被删）→ 不写会话授权键（否则留下永不清除的孤儿键），回 `session-gone`（Review Focus 1）。
-
-（其余内容待后续任务填写。）
+   - **选「本会话允许」时会话已获得授权**（挂卡期间别处先授权，例如另一运行时的卡片先点了「本会话允许」）→ 回 `allowed/session/already`，不重写 `updated_at`（M3，终审修复波）。
+2. **申请工具独立登记（Task 7，2026-12-24）**：`tools/index.ts` 的 `platformModules()` 独立列出 `request_open_external`（仅 darwin 有定义）——不进 `ALL_BUILTIN_TOOLS`（仍 64 项）、不进 `buildToolCatalog` / `tools:getCatalog`、不加迁移、不改内置 YAML；`buildSpawnOpts` 恒注入启动白名单并排在失效引用过滤 `dropUnknownToolRefs` 之后，直接 import 协议叶子的 `REQUEST_OPEN_EXTERNAL_TOOL_NAME`（不 import `tools/index.ts`，避免与工具模块成环）。
+3. **界面定值落码（Task 8 / 9，2026-12-24）**：卡片与设置页各项视觉取值照附录 C 的 11 条与 `preview-values.md`；非 macOS 时「已允许的会话」整组不显示（预览 B4 / 附录 C 取值）。
+4. **取代 / 撤回与「界面侧收下已结算的卡」（终审修复波 I1，2026-12-24）**：主进程新增 `open-external:settled` 撤回通道（协议叶子 `OPEN_EXTERNAL_SETTLED_CHANNEL`，载荷 `{ requestId }` / `OpenExternalSettledPayload`，preload `onOpenExternalSettled`、`types.d.ts` 同步镜像）。统一在 `settle` 出口向全部窗口广播——正常答复（拒绝 / 本会话允许 / 永久允许）、超时、运行时退出、被取代全部覆盖；未入在途表的路径（`already` / `no-window` / `not-applicable` / `bad-request`）不广播。取代时改为「先结算旧卡并广播撤回、再广播新卡」，避免新卡先到又被旧卡撤回消息短暂遮住。界面队列 `open-external.store` 新增 `withdraw(requestId)`（任意位置移除；不存在则 no-op），`App.tsx` 订阅 `onOpenExternalSettled` → `withdraw`；同一窗口仍先到先得，`skipped` 静默收敛。
+5. **设置页结算后实时重拉（终审修复波 I2，2026-12-24）**：`open-external.store` 的 `settledSeq` 在 `replyOpenExternal` 成功（含 `skipped: true`）与 `withdraw` 生效时递增；`SandboxSettingsPanel` 订阅 `settledSeq` 并放进加载 `useEffect` 的依赖，卡片结算后自动重拉 `getState` 与 `listOpenGrants`（不依赖窗口焦点——卡片与设置页同窗、全窗口遮罩，结算时 `focus` 不触发），保留既有窗口 `focus` 重拉并补齐 `getState().then(setInfo).catch(() => {})`。
+6. **有效态单点 `isOpenExternalAllowed`（终审修复波 M3，2026-12-24）**：新零业务依赖叶子 `sandbox/open-state.ts`（只 import `./settings` 与 `./open-grant`），把「全局 `'always'` ∪ 会话授权」收成单一函数，`network-trust.ts`（`effective` 桥）与 `open-external.ts`（答复落地前重读）共用；不放 `open-external.ts`（会让 `network-trust → open-external` 倒挂）也不改 `open-grant.ts`（保持只依赖 `storage/db`），不引入导入环。
+7. **`broadcast` 逐窗口防御与 fire-and-forget 兜底（终审修复波 M2，2026-12-24）**：`broadcast` 对每个窗口的 `webContents.send` 包 `try/catch`（记 warn、继续其它窗口；`live` 计数不含失败窗口，全部失败按无人在场结算）；`runtime-spawner.ts` 的 `void handleOpenExternalRequest(...)` 补 `.catch((err) => logger.warn(...))`。
+8. **失败原因清单单点（终审修复波 M5，2026-12-24）**：`OPEN_EXTERNAL_FAILURE_REASONS` 与判定函数 `isOpenExternalFailureReason` 提到协议叶子 `open-external-protocol.ts`，`agent/tools/open-external-bridge.ts` 与主进程 `open-external.ts`（`FailureReason` / `FAILURE_MESSAGES`）共用，桥不再手抄一份副本；`tests/agent/spawn-helpers-tools.test.ts` 的硬编码工具名改用 `REQUEST_OPEN_EXTERNAL_TOOL_NAME`。
+9. **失败回滚不丢原卡（终审修复波 M4，2026-12-24）**：`replyOpenExternal` reject 时把原申请放回——队列空则放回队首，队首已是别的申请则插在当前队首之后（`[queue[0], p, ...queue.slice(1)]`，不覆盖新卡、仍可重答）。
 
 ## 附录 C 预览与定值（2026-12-24）
 
