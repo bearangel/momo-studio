@@ -45,6 +45,33 @@
 - **已知限制**（设计 §10 有全表）：整体允许——一旦允许，范围内的任何命令可以打开任何应用、文件和网址（包括本地搭的 `.app`），卡片上的范围说明如实写了这一点；静默失败的命令行（`code .` 这类未允许时没有任何输出，提示只覆盖 `open` 明确报错）；快捷指令不受管（`shortcuts run` 在沙箱内可用、在沙箱外执行）；Docker 通路不受管（既有裁定）；Linux 多一条不对齐（`xdg-open` 没有对应机制，也无实机验证）；跨节点卡片只在执行节点弹出、发起方面板不呈现；无人值守时 10 分钟超时等于拒绝；服务名清单基于 macOS 26.5.2（别的系统版本上 `open` 若走别的服务就挡不住，真内核行为锁只在跑测试的那台机器上证明那一个版本）；`mach-lookup` 其余服务仍全放行（既有边界）；`open x.command` 的 Terminal 对话框上的字没有读到（E4），本设计不依赖它；卡片上的 `target` 与 `reason` 是 agent 自己写的、没有与实际命令核对；沙箱未生效时开关不构成约束（Windows、宽松降级）；在途申请是主进程内存态（应用退出时没答复的卡片随之消失）；`request_open_external` 不该手写在 agent 定义 / 预置 / YAML 的工具清单里（不在工具目录全集，写了会被当未知引用过滤并打一条 warn；它不需要声明、恒可用）；设置页在卡片结算后自动重拉（订阅 `open-external.store` 的结算信号，不依赖窗口焦点；同时保留窗口重新获得焦点时的重拉）。
 - **待负责人**：A12 缺陷 D1 定级与「VS Code 退出时复验」（已允许后 `code .` 未实际打开 VS Code 窗口；详见验收报告 D1）；Windows 实机与 Linux 无对应机制；真实模型会不会照新描述选对做法（mock 下不可验）；Node `open` 包本机未装、未测；JXA `osascript` 在「关」下 SIGSEGV（路径被挡住、异常崩溃，记为已知系统行为）；Task 1 探针的副作用（23 个 `.ips` 诊断报告留在真实家目录 `~/Library/Logs/DiagnosticReports` 未删、2 个后台打开的 example.com 标签页未关）向负责人交代。
 
+## [未发布] — 技能上下文跨回合生效（alpha.102 打包；`@技能` 后续回合仍生效、压缩摘要末尾附技能引用清单）
+
+`2.1.0-alpha.102`。本日打包覆盖 12-24 实施的这一批特性（技能上下文跨回合生效）；账本就是本节。整分支终审的修复波之后重取了全量门禁并复跑了复现夹具；待负责人项见下文「已知限制与待负责人」。
+
+依据 spec `docs/specs/2026-12-24-skill-context-persistence-design.md`（不变量 1–5 与已知限制见 §6 / §9）与计划 `docs/plans/2026-12-24-skill-context-persistence.md`（6 个任务；执行期修订与终审修复波见文末）。分支 `feat/skill-context-persistence`（2026-12-24 实施，最终产品代码 `62a38240`，HEAD `cd4d80df`）。背景：会话「动态MCP工具服务搭建」`6a212c1d` 在首条消息 `@brainstorming`——第一次运行内技能正文正常内联（模型思考逐句引用），用户回答后进入下一回合技能正文消失（设计 2026-09-16 的 D2「一次性注入」，重建用户行只放裸正文；真实库快照复跑：同回合首条用户消息 15,602 字符含 `<skill name="brainstorming">` 与 HARD-GATE，后续回合重建的 71 条模型消息里含技能正文 0 条），模型于是「直接开始研发」。调研 11 个主流 harness 后采用方案 A + C。要点见 `AGENTS.md` 的「技能上下文跨回合生效」条目。
+
+### 改动
+
+- **A 后续回合按引用重放技能**（`im/context-expander.ts` 新导出 `expandSkillsForHistory`；`agent/turn-reconstructor.ts` 的 owner 行与 steer 行两处会话重建分支）：复用现有三源定位（custom / builtin / marketplace），命中返回当前 SKILL.md 内容与技能目录，不可用降级 `[skill 已不可用]` 占位 + warn；只重放 skills（files / folders / images / sessions 维持一次性）；断点续跑 `rebuildTurn` 全量重放不变；窗口 20 单位与压缩游标照旧；既有 `expandMessageContext` 逐字不变。
+- **C1 压缩摘要提示词**（`compaction/prompt.ts` 规则块加一条）：保留已加载技能与仍生效的流程约束。
+- **C2 压缩后技能引用清单**（`compaction/service.ts` 新导出 `collectCompactedSkillRefs` / `appendCompactedSkillRefs` + `agent/runtime-spawner.ts` 压缩 IPC 与 `im/session-service.ts` `/compact` 两处接线）：扫 `messages.context_json.skills` 与 steer 事件 `payload.context.skills`（`created_at <= coveredUntil`），去重、按最近 12 条正序，追加固定 `[压缩时移出上下文的技能引用] …` 块（无引用原样返回）；**预算感知截断**（终审 Important 的修复）——总长守 `COMPACTION_SUMMARY_MAX_LEN`（4,000 字符），超限截 LLM 摘要尾部、清单块整块保留，`finalSummary` 同进落库 / 回传 / ack。
+
+### 防线
+
+- **单测**：`tests/compaction/skill-refs.test.ts`（12 条：收集 / 去重 / 上限 / 边界 / 畸形 / NaN / 预算截断 / 真 upsert-get 往返）；`tests/agent/turn-reconstructor.test.ts`（改写第 17 条 + 26–33：owner / steer 重放、只重放 skills、缺省逐字不变、缺失占位、同技能两行、窗口、压缩游标、steer 仅 files）；`tests/im/context-expander.test.ts`（4 条）；`tests/compaction/prompt.test.ts`（1 条 + 旧断言仍绿）；`tests/compaction/ipc-bridge.test.ts` / `tests/im/session-command.test.ts` 各 1 条接线锁；`tests/im/commands-registry.test.ts` mock 补齐。
+- **复现夹具**（真实库只读快照 + 修复波后 dist）：`rebuildSessionContext` 的 71 条模型消息里含技能正文由改前 0 条 → 1 条（`[0] user` 15,602 字含 `<user-context>` / `<skill name="brainstorming">` / HARD-GATE，与同回合重放同形）。
+
+### 验证
+
+- 6 个任务逐个独立评审 Approved；整分支终审（2026-12-24）With fixes（0 Critical / 1 Important / 6 Minor）→ 一轮修复波 → 范围复审「全部 ADDRESSED、无新 Critical/Important」。
+- **修复波之后的门禁**（2026-12-24 在 `3814ba45` 上取数——最终产品代码 `62a38240`，其后只有文档与打包提交；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 812 文件 / 9952 用例〔809 文件 / 9933 用例通过，3 文件 / 19 用例为平台条件跳过；零失败；较 alpha.101 净增 1 个测试文件、27 用例〕；renderer 316 文件 / 5300 用例全绿；7 个改动测试文件手工 eslint 0 errors / 0 warnings；真实库只读核对（`mode=ro`）前后均 5 个工作空间；无孤儿 worker。
+
+### 已知限制与待负责人
+
+- **已知限制**（设计 §9）：重放只在 20 单位窗口内、压缩游标之后生效，更早的靠 C2 清单提醒模型重载——**软提醒**（清单不含正文，不保证模型照做）；每回合多带技能体积的 token（brainstorming ≈ 15KB ≈ 4–5k）直到滚出窗口或被摘要；按引用 = 总是当前内容（技能改了旧行显新文、删了显 `[skill 已不可用]`，不同于调用时快照语义）；C2 清单是「被摘要覆盖历史里 @ 过的」累计去重（上限 12 条最近优先），不判断是否仍生效；清单块自身 ≥4,000 字的异常边界仍会被 slice 截（正常技能名不可达）；`loadSkill` 旧轮工具结果 2000 字截断不变；非 owner 行（回执行 / 交接行）与 system 行不重放；per-rebuild slug 缓存未实现（已接受）。
+- **待负责人**：真实模型下观察压缩后清单是否被采纳（软提醒）；Windows 实机未验（纯主进程逻辑、无平台分支，风险低）；暂存 Minor 全表见台账。
+
 ## [未发布] — 技能包安装通道与自带文件可达性（alpha.101 打包；大技能包装得上、装上之后 agent 找得到自带文件）
 
 `2.1.0-alpha.101`。本日打包覆盖 12-22 / 23 实施的这一批特性（技能包安装通道与自带文件可达性）；账本就是本节。整分支终审的修复波之后重取了全量门禁并做了真机定点复验；待负责人定的几项见下文「已知限制与待负责人」。

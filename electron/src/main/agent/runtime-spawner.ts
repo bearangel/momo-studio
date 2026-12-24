@@ -37,7 +37,7 @@ import { getGlobalSettings } from '../settings/crud';
 import { enforceAuditQuota } from '../audit/quota';
 import { getOrStartMcp, getMcpConfig, listMcpTools, callMcpTool } from '../mcp/host-manager';
 import type { McpToolInfo } from '../mcp/types';
-import { generateCompaction, upsertSessionCompaction, type CompactionResultMsg } from '../compaction/service';
+import { generateCompaction, upsertSessionCompaction, appendCompactedSkillRefs, type CompactionResultMsg } from '../compaction/service';
 import { getMessageByStreamSessionId } from '../storage/messages/repo';
 import { nextSeqForMessage, insertEvent } from '../storage/messages/events-repo';
 
@@ -231,8 +231,11 @@ export async function handleCompactionRequestMsg(
 
   try {
     const { summary } = await generateCompaction({ sessionId, conversation, instanceId });
-    upsertSessionCompaction(sessionId, summary, coveredUntil);
-    respond({ type: 'compaction:result', streamSessionId, ok: true, summary });
+    // 压缩写入点接入技能引用清单（spec 2026-12-24 §5.2）：追加后的摘要同时落库与回写，
+    // 保证 session_compactions 与子进程收到的 [历史压缩摘要] 同文
+    const finalSummary = appendCompactedSkillRefs(summary, sessionId, coveredUntil);
+    upsertSessionCompaction(sessionId, finalSummary, coveredUntil);
+    respond({ type: 'compaction:result', streamSessionId, ok: true, summary: finalSummary });
   } catch (err) {
     respond({
       type: 'compaction:result',

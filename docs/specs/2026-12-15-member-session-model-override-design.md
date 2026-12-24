@@ -34,7 +34,7 @@
 ### 非目标（明确不做）
 
 - 「模板 / 副本」式的定义隔离：资源库定义仍全局，系统提示词、名称、图标、默认能力基线在资源库修改后仍影响全部工作空间。
-- 任务执行会话（`kind === 'task_execution'`）、只读会话里的换模型入口。
+- 任务执行会话（`kind === 'task_execution'`）、只读会话里的换模型入口。**[2026-12-24 修订]** 本地任务执行会话（非只读）已开放会话临时模型（只读委派跟踪会话仍不出入口、主进程仍拒）——见 `docs/specs/2026-12-24-task-execution-session-ui-design.md` 与本文附录 D。
 - 团队管理界面的「队长」文案（`TeamDialog` / `TeamsPanel` / `SessionLauncher`）统一成「主智能体」——另行决定。
 - momo-hub 协议变更；会话临时模型不进跨节点快照（它是会话运行态，不是工作空间配置）。
 - 自动命名、记忆提取跟随会话临时模型。
@@ -238,7 +238,7 @@ const turnModel = resolveTurnModel(task.executionSessionId, this.opts.agentAssig
 
 新 IPC `session:setModelOverride`：`{ sessionId, instanceIds: string[], model: { providerId, modelName } | null }`，单事务；`model` 为 `null` = 清除这些成员的临时模型。返回更新后的会话成员清单。
 
-- 校验：会话存在、`kind === 'chat'`、不是只读会话、`instanceIds` 非空且都是该会话成员、供应商存在；清除时只要求会话与成员匹配。
+- 校验：会话存在、`kind === 'chat'`、不是只读会话、`instanceIds` 非空且都是该会话成员、供应商存在；清除时只要求会话与成员匹配。**[2026-12-24 修订]** `kind === 'chat'` 校验已去掉——本地任务执行会话可切，只读委派跟踪会话仍由 `isDelegationTrackingSession` 拒（附录 D）。
 - 一次调用覆盖三种操作：单个成员切换、「同步到全部」、恢复默认（`instanceIds` 传全部成员）。选的就是该成员当前的临时模型（无变化）→ 零写入、无系统行。
 - 不触发任何重配置：下一轮自然生效。
 - 落一条系统行到消息流（§9.7）并推送。**空会话（没有任何消息）不落提示行、不推送（R-P7）**：提示行自己也是 messages 里的一行，空会话落了它就不再是空会话，「空会话换对象」会被已有消息守卫拒掉；时间线里也还没有可标注的对话——表头的模型芯片照常显示状态。「空会话」的判据（`sessionHasMessages`）与换对象守卫共用同一个，判空与写在同一同步事务内，没有并发窗口。
@@ -310,7 +310,7 @@ configuredModel: { providerId: string; modelName: string } | null; // 成员配�
 ### 9.3 会话头部模型入口（`MiddlePanel`）
 
 - 位置：对象胶囊右侧（预览场景 ①）。
-- 只在 `kind === 'chat'` 且非只读的会话渲染。
+- 只在 `kind === 'chat'` 且非只读的会话渲染。**[2026-12-24 修订]** 本地任务执行会话同样渲染（`MiddlePanel` 与 `SessionModelChip` 两处 `kind` 闸都已去掉）；只读会话仍不渲染；没有成员时芯片自身返回 null（附录 D）。
 - 单人会话：选择即生效。多成员会话：先只切主智能体，再弹「同步到其他成员？」（§9.5）。
 
 实施期细化（组件 `renderer/src/components/im/SessionModelChip.tsx`，自身也守一道闸；渲染位置的闸在 `MiddlePanel`）：
@@ -583,3 +583,12 @@ App 级验收走 `momo-acceptance`（隔离实例）——**场景、步骤、�
 **验收缺陷修复波（2026-12-18；隔离真机验收报告 `.omo/qa-reports/2026-12-17-member-session-model-override/report.md`〔验收 12-17 晚开始、12-18 早上续做完〕的 D1 / D2 / D3，附录 C R-P14；任务书与报告在 `.superpowers/sdd/2026-12-16-member-session-model-override/acceptance-fix-brief.md` / `acceptance-fix-report.md`）**：主进程——拉起链会话感知（`buildMemberRuntimeOpts` 收 `opts.sessionId`，`RouterService.pullUpRunner` 的四个自动拉起点与 `task/resume.ts` 透传会话 id）、回合起点失败关闭（成员在、三层皆空 → 复用「临时模型不可用」的两路可见性；成员行不在维持原行为）、两处「未配置 modelProviderId」抛点改抛零依赖叶子 `ModelNotConfiguredError` + 失败气泡按类型换标题（`53ec5c18`）；D3——三个生效模型写入点（`agent:setMemberModel` / `agent:updateDefinition` 带模型字段 / `update_profile`）写后广播 `session:listChanged`，渲染层零改动（`9822ddba`）。与任务书的两处出入（都是读码 / 跑既有套件之后定的，报告里记了理由）：失败关闭对「成员行不存在」留了口子——解析链对它同样回 null，而整仓几十条既有用例锁的是「成员行不在 → 照常派发」，新增 `hasMemberRow` 探针把两种 null 分开；`update_profile` 的广播按 op 判、不细分是否带 `model`。`src/main` 静态值导入图的环边集合与 HEAD 相同（不新增直接环边；新增四条边全部指向零依赖叶子或本就在闭包里的 `logger`）。**第 1 轮（2026-12-18，控制者裁定 1 / 2）**：裁定 1——失败关闭保持「成员行在、三层皆空」的口径，无改动；裁定 2——模板兜底回写之后重配置该定义的全部在线实例，补掉上面那条窄窗口的底座残留（R-P14 ⑤，`1bb934db`；环边集合仍不变）。**第 2 轮（2026-12-18，任务评审的 Minor 1–5、8；裁定 46 / 47）**：池内重配置以钉住的底座模型到达靠临时模型拉起的池（Minor 8 / 裁定 46，R-P14 ⑥——原 §15 第 ② 条不再是已知限制）；兜底回写之后广播一次会话列表（Minor 1 / 裁定 47，R-P14 ⑦）；`updateDefinition` 广播条件的 `modelName` 子句补鉴别力（Minor 3）；「被启动成员落在候选清单里」的前提改由注册表写 `last_running = 1` 来锁（Minor 4）；代码与测试注释里的修复波日期改准（Minor 5）；K8 记入计划的延后项、§15 补一条行为变化（Minor 2）。提交见 `git log`。**修复波之后的全量门禁数字：待控制者回填。**
 
 **验收缺陷修复波之后的收尾（2026-12-18）**：全量门禁在 `59ea3fda` 上取数（最终产品代码 `c2027fae`，其后只有测试与文档提交；先构建、两个 workspace 依次各跑一遍）——build / typecheck / lint 退 0；electron `Test Files 1 failed | 792 passed | 3 skipped (796)`、`Tests 1 failed | 9324 passed | 19 skipped (9344)`（唯一失败仍是上面那条对检出路径长度脆弱的断言）；renderer `Test Files 316 passed (316)`、`Tests 5243 passed (5243)`。较修复波前净增 electron 3 文件 / 56 用例、renderer 1 文件 / 3 用例。**回归验收**（复用首轮隔离 profile，报告 `.omo/qa-reports/2026-12-18-member-session-model-override-regression/report.md`）pass 10 / 总 10：重启后未配置成员带临时模型发消息有回复（请求 `m-b`，`main.log` 有「按会话临时模型拉起运行时」）；清掉临时模型后再发 → 出错气泡逐字命中、无新增请求；重启后不指定临时模型 → 新标题的拉起失败气泡；与模型无关的配置变更到达靠临时模型拉起的池（`main.log` 有「池内重配置沿用现有底座的模型」、失败 0 次，下一轮被取消的工具由成功变被拒）；模板兜底换底座并清掉临时后用定义默认模型 `m-a` 而不是旧的 `m-b`，点「启动」后芯片不切会话从「未配置」变 `m-a`；成员编辑 / 定义编辑 / 智能体自改后芯片与成员面板不切会话就刷新（下一轮请求的模型随之变化；自改的当前回合仍是旧模型）；主流程冒烟逐轮对上（`m-a → m-c → m-a`；协作会话只切主智能体时子智能体仍是 `m-a`；工作空间 B 的同名智能体不受 A 的成员配置影响）。回归验收的唯一发现是 P3「spec 不合理」：验收清单 ⑦ 第 8 步原写「经成员编辑弹窗追加勾选技能」按字面走不到——成员编辑弹窗的能力保存对在线成员仍是「需重启才能生效」、不触发池内重配置（main 既有，记 K9，清单已改准）。
+
+## 附录 D：2026-12-24 后续修订（任务执行会话界面开放）
+
+负责人 2026-12-24 反馈团队任务执行会话里缺少模型入口等三项界面问题（隔离实例 T-077 复现，设计见 `docs/specs/2026-12-24-task-execution-session-ui-design.md`）。其中与本文相关的一项：**本地任务执行会话（`kind === 'task_execution'`、非只读）开放会话临时模型**——
+
+- §2 非目标第 2 条相应收窄为「只读会话」：本地任务执行会话的换模型入口不再是非目标；
+- §7.2 的 `kind === 'chat'` 校验去掉（`session-ops.ts` 的 `setSessionModelOverride`），只读（委派跟踪）会话仍由 `isDelegationTrackingSession` 拒；
+- §9.3 与 `SessionModelChip` 的 `kind` 闸去掉：`MiddlePanel` 渲染闸改为 `!activeSession.readOnly`，芯片只读 / 无成员仍返回 null；
+- 写库、系统行、推送、按轮下发、不触发重配置、同步到全部等其余设计一条不改；`MembersPanel` 的模型控件经同一 IPC 对本地任务执行会话随之可用。

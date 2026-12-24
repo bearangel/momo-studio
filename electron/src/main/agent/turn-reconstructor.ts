@@ -20,8 +20,8 @@
 //   - 每个工具调用 = 紧随的一条 role='tool' 消息（content=结果字符串，
 //     toolCallId=call id，按原 call 顺序）
 //   - steer drain = { role:'user', content:'[用户中途补充] <body 或 renderTurnBody(body, context)>' }
-//     （runtime-entry drain 同语义；展开按重建模式分流——resume 同回合重放展开、
-//      session 后续回合重建仅原文，spec D2 一次性注入）
+//     （runtime-entry drain 同语义；展开按重建模式分流——resume 同回合全量重放展开、
+//      session 后续回合重建只重放 skills（按引用重展开），其余引用仍一次性——spec 2026-12-24）
 //
 // 事件形态（照抄 stream-relay.routeChunkToBuffer 落库映射）：
 //   text → text_delta{delta}；tool_call → tool_call_start{callId,toolName,args}
@@ -34,7 +34,11 @@ import type { LLMMessage, LLMToolCall } from './llm-provider';
 import { repairDanglingToolCalls } from './llm-history-repair';
 import type { SteerReplayItem, ExpandedImageItem } from './runtime-config';
 import { renderTurnBody, isExpandedContext } from './turn-context';
-import { expandMessageContext, MAX_IMAGES_PER_REQUEST } from '../im/context-expander';
+import {
+  expandMessageContext,
+  expandSkillsForHistory,
+  MAX_IMAGES_PER_REQUEST,
+} from '../im/context-expander';
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
 import {
@@ -347,6 +351,21 @@ async function expandImagesOnly(
 }
 
 /**
+ * 历史重放（session 后续回合）：把技能引用按引用重新展开（当前 SKILL.md 内容，
+ * spec 2026-12-24 §4.1–§4.2）并渲染回 user 正文——files / folders / images /
+ * sessions 仍一次性不重放；空引用 / 全被防御剔除时原文返回。
+ */
+function renderSkillsReplay(
+  body: string,
+  refs: ReadonlyArray<{ slug?: unknown; name?: unknown }>,
+): string {
+  if (refs.length === 0) return body;
+  const skills = expandSkillsForHistory(refs);
+  if (skills.length === 0) return body;
+  return renderTurnBody(body, { skills, files: [], images: [], droppedImages: [] });
+}
+
+/**
  * 回合起始 user 消息的 resume 重放内容（I1，与 steer 语义对称）。
  *
  * 有 context → expandMessageContext 重放后 renderTurnBody 包装（块在前正文
@@ -420,9 +439,10 @@ interface StreamRebuildOptions {
   /**
    * 已 drain 的 steer 渲染时是否展开 context 元数据为 <user-context> 块
    * （renderTurnBody）。resume 同回合重放用 true（断点续跑的模型需要
-   * steer 的 skill/文件上下文才能继续）；session 后续回合重建用 false
-   * （一次性注入语义，spec D2——context 在本回合首次注入已生效，后续
-   * 轮次会话重建只重放原文）。缺省 false（保守：不展开）。
+   * steer 的 skill/文件上下文才能继续——全量重放快照）；session 后续回合
+   * 重建用 false：只重放 skills（按引用重展开取当前 SKILL.md），files /
+   * images / folders / sessions 仍一次性不重放（spec 2026-12-24）。缺省
+   * false（保守：不走全量展开）。
    */
   expandSteerContext?: boolean;
 }
@@ -513,9 +533,9 @@ function rebuildStreamMessages(
         if (typeof body !== 'string') break;
         // Task 6 二轮：线协议携带原文 + context 元数据（历史载荷无 context
         // 字段 → undefined，renderTurnBody 原样回退）。展开按重建模式分流：
-        // resume 同回合重放展开（expandSteerContext=true）；session 后续
-        // 回合重建仅原文（一次性注入，spec D2——每经一回合重建重放一次
-        // <user-context> 即跨回合泄漏）
+        // resume 同回合重放展开（expandSteerContext=true，全量快照）；session
+        // 后续回合重建只重放 skills（按引用重展开）；其余引用仍一次性——
+        // spec 2026-12-24
         const context = isExpandedContext(ev.payload.context) ? ev.payload.context : undefined;
         // 回执注入标记（设计 §6.8）：按状态贴标签并记同键（taskId#round#status
         // 三元组，AL-R16——同链同轮先需裁决后取消是两条不同回执，两键会让
@@ -535,7 +555,11 @@ function rebuildStreamMessages(
         if (drained || opts.undrainedSteersAsUser) {
           agg.closeRound();
           const steerBody =
-            opts.expandSteerContext === true ? renderTurnBody(body, context) : body;
+            opts.expandSteerContext === true
+              ? renderTurnBody(body, context)
+              : context && context.skills.length > 0
+                ? renderSkillsReplay(body, context.skills)
+                : body;
           // 标签分流（设计 §6.8）：用户补充 → [用户中途补充]；回执按状态贴
           // 标签（[子 agent 已返回] / [子 agent 请求裁决]）——标签映射单一
           // 来源 receiptInjectLabel（D1 收敛，与 runtime-entry drain 同一组）
@@ -688,8 +712,9 @@ export interface RebuiltSessionContext {
   timestamps: number[];
   /**
    * owner 轮 user 消息的定位元数据（Task 9 D1，spec §9 近 2 轮重发窗口输入）。
-   * 升序（时序）；无 owner 轮时缺省。rebuildSessionContext 保持同步零 IO——
-   * 读盘与附图延后到 applyRecentImageReplay（调用方持 AGENT_CONFIG.vision）。
+   * 升序（时序）；无 owner 轮时缺省。rebuildSessionContext 同步、无 DB IO；
+   * 窗口内被 @ 的 SKILL.md 会同步读（小文件、只读），图片仍延后到
+   * applyRecentImageReplay（调用方持 AGENT_CONFIG.vision）。
    */
   imageReplayTargets?: SessionImageReplayTarget[];
 }
@@ -810,8 +835,8 @@ export function rebuildSessionContext(
         const rebuilt = rebuildStreamMessages(baseSsi, {
           includeUser: false,
           undrainedSteersAsUser: true,
-          // expandSteerContext 不传（缺省 false）：后续回合重建 steer 仅原文
-          //（一次性注入，spec D2——resume 轮已展开过，此处再展开即跨回合泄漏）
+          // expandSteerContext 不传（缺省 false）：后续回合重建 steer 只重放
+          // skills（按引用重展开）；其余引用仍一次性——spec 2026-12-24
         });
         // C1：resume 断点族排除——零消息族单位（时间窗与 steer 事件正文清单保留
         // 供步骤② 的证据式去重，内容侧复用零输出族的既成剔除路径）
@@ -998,7 +1023,15 @@ export function rebuildSessionContext(
     const imageReplayTargets: SessionImageReplayTarget[] = [];
     for (const u of windowed) {
       if (u.kind === 'owner') {
-        messages.push({ role: 'user', content: u.row.body });
+        // @技能跨回合重放（spec 2026-12-24）：owner 行 context_json.skills 非空时
+        // 按引用重新展开（当前 SKILL.md）并渲染；仅 files 等其余引用仍一次性不重放。
+        // 回执行 / 交接行的 context_json 不是 MessageContext → parseContextJson 返回 null。
+        const parsed = parseContextJson(u.row.contextJson);
+        const content =
+          parsed && parsed.skills.length > 0
+            ? renderSkillsReplay(u.row.body, parsed.skills)
+            : u.row.body;
+        messages.push({ role: 'user', content });
         const prevTs = timestamps[timestamps.length - 1];
         timestamps.push(
           prevTs === undefined ? u.row.createdAt : Math.max(u.row.createdAt, prevTs),

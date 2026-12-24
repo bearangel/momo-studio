@@ -5,7 +5,8 @@
 //
 //   - 芯片显示的是**主智能体**的模型（带 isLeader 的成员，没有则取第一个）：未切换显示配置模型名；
 //     临时显示模型名 +「临时」+ ✕；成员未配置模型显示「未配置」（旧载荷缺键同）——临时指定正是它的出路
-//   - 只在 kind === 'chat' 且非只读（委派跟踪）的会话渲染（渲染位置的闸在 MiddlePanel，这里再守一道）
+//   - 只在非只读的会话渲染：普通会话与本地任务执行会话都渲染（2026-12-24 负责人反馈起开放任务执行会话；
+//     委派跟踪只读会话不出），没有成员就没有可切换的对象。渲染位置的闸在 MiddlePanel，这里再守一道
 //   - 点芯片主体开两级联动浮层（portal；锚是整块芯片，落点 = 芯片左缘、芯片底 + 4px）；✕ 与浮层里的
 //     「恢复默认」= [主智能体] + null
 //   - 浮层里选了模型 → 先以 [主智能体] 调用；还有可同步的其余成员（可用、非主智能体）再弹
@@ -74,7 +75,7 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
 
   // 主智能体：身份取会话列表行的成员；模型数据只有 store 里的清单确实属于本会话时才取它，
   // 否则（尚未重拉 / 还是上一个会话的）用列表行的
-  const leader = leaderOf(session.members);
+  const leader = leaderOf(session.members ?? []);
   const storeMember =
     leader !== null && membersSessionId === session.id
       ? storeMembers.find((m) => m.instanceId === leader.instanceId)
@@ -140,8 +141,8 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
     if (leader !== null) void applyOverride(session.id, [leader.instanceId], null);
   };
 
-  // 任务执行会话 / 只读（委派跟踪）会话不渲染；没有成员就没有可切换的对象
-  if (session.kind !== 'chat' || session.readOnly || leader === null || member === null || state === null) {
+  // 只读（委派跟踪）会话不渲染；没有成员就没有可切换的对象（普通会话与本地任务执行会话都渲染）
+  if (session.readOnly || leader === null || member === null || state === null) {
     return null;
   }
 

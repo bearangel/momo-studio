@@ -11,7 +11,8 @@
 //   - 数据刷新：切换后用 IPC 返回的清单更新 store.members；浮层打开时无条件后台重拉当前会话成员；
 //     store.members 还是上一个会话的（切会话窗口）时按会话列表行的成员显示
 //   - 失败：IPC 抛错 → toast 显示主进程原话，不弹同步窗
-//   - 任务执行会话 / 只读会话不渲染（渲染位置的闸在 MiddlePanel，这里锁组件自身的闸）
+//   - 普通会话与本地任务执行会话（有主智能体、非只读）都渲染；只读会话 / 无成员的会话不渲染
+//     （渲染位置的闸在 MiddlePanel，这里锁组件自身的闸；2026-12-24 起任务执行会话开放芯片）
 //
 // Mock 策略（momo-test-rules）：只 mock IPC 边界（window.api.session / provider）；session.store 的
 // setModelOverride、Toast、浮层都走真实实现——断言落在 IPC 调用参数与真实 store 状态上。
@@ -833,8 +834,15 @@ describe('SessionModelChip · 显示的是主智能体的模型', () => {
 });
 
 describe('SessionModelChip · 组件自身的闸（渲染位置的闸在 MiddlePanel）', () => {
-  it('任务执行会话 → null', () => {
-    seed([LEADER], { kind: 'task_execution' });
+  it('本地任务执行会话（有主智能体、非只读）→ 渲染芯片（显示主智能体的配置模型）', () => {
+    seed([LEADER], { kind: 'task_execution', sessionType: null });
+    render(<Harness />);
+    expect(screen.getByTestId('session-model-chip')).toBeInTheDocument();
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('glm-4.7');
+  });
+
+  it('任务执行会话但没有任何成员 → null（没有可切换的对象）', () => {
+    seed([], { kind: 'task_execution', sessionType: null, readOnly: true, delegationRole: 'out' });
     render(<Harness />);
     expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
   });

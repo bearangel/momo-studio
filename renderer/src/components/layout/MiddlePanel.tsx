@@ -3,7 +3,7 @@
 // P2 Task 3：im/files 的内嵌 ResizableSidebar 移除——RoomList/FileTree 由
 // ViewSidebar 统一承载，本组件只负责各视图的主区。
 import { useEffect, useState } from 'react';
-import { Folder, Plus, Users } from 'lucide-react';
+import { Folder, Plus } from 'lucide-react';
 import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useSessionStore } from '../../stores/session.store';
@@ -210,8 +210,10 @@ export function MiddlePanel() {
             <span className="min-w-0 max-w-[46%] truncate text-sm text-primary">
               {activeSession ? activeSession.title : '未选择房间'}
             </span>
-            {/* 空会话对象快切 / 有消息只读胶囊（spec 2026-12-14 §3.3）：普通会话统一由胶囊承载对象与所属团队 */}
-            {activeSession && activeSession.kind === 'chat' && (
+            {/* 空会话对象快切 / 有消息只读胶囊（spec 2026-12-14 §3.3；2026-12-24 起任务执行会话也由胶囊
+                承载对象与所属团队——恒只读态，点击打开成员浮层：委派生成的执行会话里标题旁的标签可点）。
+                只读跟踪等无成员无团队的会话由胶囊自身返回 null，不占位 */}
+            {activeSession && (
               <SessionTargetCapsule
                 session={activeSession}
                 loadedMessageCount={loadedMessageCount}
@@ -219,21 +221,11 @@ export function MiddlePanel() {
                 onOpenMembers={() => setShowMembers(true)}
               />
             )}
-            {/* 会话临时模型入口（spec 2026-12-15 §9.3）：对象胶囊右侧的带边框芯片——只在普通会话且非只读
-                （委派跟踪）时渲染；任务执行会话与只读会话不出。胶囊在空会话才能换对象，芯片任何时候可用 */}
-            {activeSession && activeSession.kind === 'chat' && !activeSession.readOnly && (
+            {/* 会话临时模型入口（spec 2026-12-15 §9.3；2026-12-24 负责人反馈起本地任务执行会话同样渲染）：
+                对象胶囊右侧的带边框芯片——普通会话与本地任务执行会话都出，只读（委派跟踪）会话不出；
+                没有成员时芯片自身返回 null。胶囊在空会话才能换对象（仅普通会话），芯片任何时候可用 */}
+            {activeSession && !activeSession.readOnly && (
               <SessionModelChip session={activeSession} />
-            )}
-            {/* 团队徽标（2026-12-01 团队作用域设计 §8）：非 chat 会话（任务执行会话）保留独立团队徽标；
-                普通会话（kind === 'chat'）已由 SessionTargetCapsule 统一呈现，避免重复渲染 */}
-            {activeSession && activeSession.kind !== 'chat' && activeSession.teamName && (
-              <span
-                title={`所属团队：${activeSession.teamName}（本会话内的 agent 可使用团队附加能力）`}
-                className="inline-flex flex-none items-center gap-1 rounded-full border border-accent-500/40 px-1.5 py-px text-[10px] font-medium text-accent-600 dark:text-accent-300"
-              >
-                <Users size={16} strokeWidth={1.75} className="shrink-0" aria-hidden />
-                {activeSession.teamName}
-              </span>
             )}
             {activeSession?.kind === 'task_execution' && !localExecution && activeSessionId && (
               <RemoteSessionStatusInline sessionId={activeSessionId} />

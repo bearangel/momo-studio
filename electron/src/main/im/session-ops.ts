@@ -747,8 +747,10 @@ function assertSessionModelOverrideInput(input: SetSessionModelOverrideInput): v
  *
  * 校验（全部通过才写）：载荷形状（sessionId 非空字符串、instanceIds 成员 id 数组、model 为
  * null 或 { providerId, modelName }——IPC 载荷不可信，人话报错而不是裸 TypeError）、会话存在、
- * kind === 'chat'、不是只读（委派跟踪）会话、instanceIds 非空且都是该会话成员；设置时供应商
+ * 不是只读（委派跟踪）会话、instanceIds 非空且都是该会话成员；设置时供应商
  * 须存在（清除时只要求会话与成员匹配——供应商已被删的残留临时行也要清得掉）。
+ * 会话 kind 不限（2026-12-24 负责人反馈起本地任务执行会话也可切会话临时模型，原先的
+ * kind === 'chat' 校验已去掉；委派跟踪的只读会话由 isDelegationTrackingSession 拒）。
  *
  * 每个被选中的成员按下面判定（不产生变更的成员跳过）：
  *   - 清除：有临时行 → 删，计入「已恢复默认」
@@ -772,7 +774,7 @@ export function setSessionModelOverride(input: SetSessionModelOverrideInput): Se
   const tx = getDb().transaction((): SessionMemberInfo[] => {
     const session = getSession(sessionId);
     if (!session) throw new Error(`会话不存在: ${sessionId}`);
-    if (session.kind !== 'chat') throw new Error('任务执行会话不支持切换模型');
+    // 2026-12-24 负责人反馈：任务执行会话也可切会话临时模型（只读委派跟踪会话仍拒，下一行）
     if (isDelegationTrackingSession(sessionId)) throw new Error('只读会话（委派跟踪）不支持切换模型');
     if (requested.length === 0) throw new Error('请至少选择一个成员');
     const members = getSessionMembersInfo(sessionId);

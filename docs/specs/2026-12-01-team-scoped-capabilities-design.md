@@ -258,6 +258,8 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 | 会话界面 | 协作会话头部显示所属团队徽标；团队被解散后该会话回落为普通协作会话（可选一次性提示） |
 | 成员面板 | 不变（在线 = `last_running`） |
 
+> **[2026-12-24 修订]** 会话头部的团队标签改为由对象胶囊 `SessionTargetCapsule` 统一承载（普通会话与任务执行会话都走胶囊，原非 chat 会话的独立静态团队徽标已删除、团队名只渲染一份）；任务执行会话里的胶囊点击打开成员浮层。见 `docs/specs/2026-12-24-task-execution-session-ui-design.md`。
+
 ## 9. 兼容、边界与失败模式
 
 - **存量数据**：`sessions.team_id = NULL`、`team_capabilities` 为空 → 行为与今天逐字节一致。

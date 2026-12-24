@@ -42,7 +42,11 @@ import {
 } from '../../src/main/agent/stream-relay';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertMessage, getMessageByStreamSessionId } from '../../src/main/storage/messages/repo';
-import { setExpanderDeps } from '../../src/main/im/context-expander';
+import {
+  setExpanderDeps,
+  expandSkillsForHistory,
+} from '../../src/main/im/context-expander';
+import { renderTurnBody } from '../../src/main/agent/turn-context';
 import { nextSeqForMessage } from '../../src/main/storage/messages/events-repo';
 import * as eventsRepo from '../../src/main/storage/messages/events-repo';
 import {
@@ -64,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setExpanderDeps({});
   __resetEventBufferForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -83,6 +88,22 @@ const AGENT_SENDER = 'agent-coder-a1b2c3';
  */
 function insertOwnerMessage(sessionId: string, body: string): void {
   insertMessage({ sessionId, sender: 'owner', eventType: 'm.room.message', body });
+}
+
+/**
+ * @技能跨回合重放夹具（spec 2026-12-24）：写真实 SKILL.md 文件（不 mock fs）——
+ * slug='s'、frontmatter name='技能名'、正文='技能正文内容'。返回技能根目录供
+ * setExpanderDeps({ skillRoots: [...] }) 注入（根目录落在每例重建的 tmpRoot 下，
+ * 由顶层 afterEach 整目录清理）。
+ */
+function seedSkillFixture(): string {
+  const skillsRoot = path.join(tmpRoot, 'skills');
+  fs.mkdirSync(path.join(skillsRoot, 's'), { recursive: true });
+  fs.writeFileSync(
+    path.join(skillsRoot, 's', 'SKILL.md'),
+    '---\nname: 技能名\n---\n技能正文内容',
+  );
+  return skillsRoot;
 }
 
 /** 经真实生产链（routeChunkToBuffer）发 start chunk：INSERT 流行 + status_change 事件 */
@@ -691,49 +712,66 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     expect(supplement!.content).not.toContain('<user-context>');
   });
 
-  // === Task 6 二轮回归锁：steer context 展开按重建模式分流 ===
-  // 缺陷复现锁（Round 2）：修复前共享核心 drained 分支无条件 renderTurnBody——
-  // rebuildSessionContext（后续回合重建）也展开 <user-context>，带 context 的
-  // steer 每经一回合重建就重放一次 skill/文件展开（spec D2「一次性注入」破坏）。
+  // === 任务 2 回归锁（spec 2026-12-24）：steer context 按重建模式分流 ===
+  // 2026-12-24 新语义：session 后续回合重建只重放 skills（按引用重展开，取当前
+  // SKILL.md 内容）；files / images / folders / sessions 仍一次性。resume（断点
+  // 续跑同回合）维持全量重放快照 context。
 
-  it('17. 同一 seed 两模式对照：session 重建 steer 仅原文；resume（rebuildTurn）同回合重放展开', async () => {
-    const ctx = { skills: [{ slug: 's', name: '技能名', body: '技能正文内容' }], files: [], images: [], droppedImages: [] };
-    insertOwnerMessage(SESSION_ID, '继续重构');
-    startStream('ss-ctx-r2');
-    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-r2', delta: '分析中' });
-    __flushEventBufferForTest();
-    __routeChunkToBufferForTest({
-      type: 'steer',
-      streamSessionId: 'ss-ctx-r2',
-      body: '补充说明 Z',
-      context: ctx,
-      respond: true,
-    });
-    __flushEventBufferForTest();
-    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-r2', delta: '收到' });
-    __flushEventBufferForTest();
+  it('17. 同一 seed 两模式对照：session 重建 steer 重放 skills、不重放 files；resume（rebuildTurn）同回合全量重放', async () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      const ctx = {
+        skills: [{ slug: 's', name: '技能名', body: '旧快照正文' }],
+        files: [{ path: 'a.ts', content: '文件内容X' }],
+        images: [],
+        droppedImages: [],
+      };
+      insertOwnerMessage(SESSION_ID, '继续重构');
+      startStream('ss-ctx-r2');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-r2', delta: '分析中' });
+      __flushEventBufferForTest();
+      __routeChunkToBufferForTest({
+        type: 'steer',
+        streamSessionId: 'ss-ctx-r2',
+        body: '补充说明 Z',
+        context: ctx,
+        respond: true,
+      });
+      __flushEventBufferForTest();
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ctx-r2', delta: '收到' });
+      __flushEventBufferForTest();
 
-    // session 模式（后续回合重建，rebuildSessionContext）：纯原文——
-    // 无 <user-context> 块、无 skill 正文（一次性注入，spec D2）
-    const sess = rebuildSessionContext(SESSION_ID);
-    const sessSupplement = sess.messages.find(
-      (m) => m.role === 'user' && m.content.includes('[用户中途补充]'),
-    );
-    expect(sessSupplement).toBeDefined();
-    expect(sessSupplement!.content).toBe('[用户中途补充] 补充说明 Z');
-    expect(sess.messages.some((m) => m.content.includes('<user-context>'))).toBe(false);
-    expect(sess.messages.some((m) => m.content.includes('技能正文内容'))).toBe(false);
+      // session 模式（后续回合重建，rebuildSessionContext）：skills 按引用重展开
+      // 取当前 SKILL.md 正文（不是旧快照）；files 不重放
+      const sess = rebuildSessionContext(SESSION_ID);
+      const sessSupplement = sess.messages.find(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]'),
+      );
+      expect(sessSupplement).toBeDefined();
+      expect(sessSupplement!.content).toContain('<user-context>');
+      expect(sessSupplement!.content).toContain('<skill name="技能名">');
+      expect(sessSupplement!.content).toContain('技能正文内容');
+      expect(sessSupplement!.content).not.toContain('旧快照正文');
+      expect(sessSupplement!.content).not.toContain('a.ts');
+      expect(sessSupplement!.content.endsWith('补充说明 Z')).toBe(true);
+      expect(sess.messages.some((m) => m.content.includes('<file '))).toBe(false);
 
-    // resume 模式（同回合重放，rebuildTurn）：展开 <user-context>（块在前正文在后）
-    const turn = await rebuildTurn('ss-ctx-r2');
-    const turnSupplement = turn.messages.find(
-      (m) => m.role === 'user' && m.content.includes('[用户中途补充]'),
-    );
-    expect(turnSupplement).toBeDefined();
-    expect(turnSupplement!.content).toContain('<user-context>');
-    expect(turnSupplement!.content).toContain('技能正文内容');
-    expect(turnSupplement!.content.endsWith('补充说明 Z')).toBe(true);
-    expect(turn.steers).toEqual([]);
+      // resume 模式（同回合重放，rebuildTurn）：全量重放快照 context（skill 正文 +
+      // files）；steer 仍收进 steers[]（此处已 drain，故为空）
+      const turn = await rebuildTurn('ss-ctx-r2');
+      const turnSupplement = turn.messages.find(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]'),
+      );
+      expect(turnSupplement).toBeDefined();
+      expect(turnSupplement!.content).toContain('<user-context>');
+      expect(turnSupplement!.content).toContain('旧快照正文');
+      expect(turnSupplement!.content).toContain('a.ts');
+      expect(turnSupplement!.content.endsWith('补充说明 Z')).toBe(true);
+      expect(turn.steers).toEqual([]);
+    } finally {
+      setExpanderDeps({});
+    }
   });
 
   // === A5（spec 2026-10-13 §5.4）：system 行经 sender→role 单点映射入 user 轮 ===
@@ -1158,6 +1196,211 @@ describe('rebuildTurn 主消息 context 重放（I1 + M3）', async () => {
       fs.rmSync(ctxDir, { recursive: true, force: true });
       fs.rmSync(skillRoot, { recursive: true, force: true });
     }
+  });
+
+  // === @技能跨回合重放（spec 2026-12-24 §4.2 / §6 不变量 1–3）：owner 行与 steer 行 ===
+  // session 后续回合重建时，owner 行 context_json.skills 按引用重新展开（当前
+  // SKILL.md 内容）并渲染回 user 正文；其余引用（files / folders / images /
+  // sessions）仍一次性不重放。窗口外 / 压缩游标之前的行在过滤阶段出局、不重放。
+
+  it('26. owner 行 context_json.skills → 会话重建按引用重放（与 live 同形）', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      insertOwnerMessageWithCtx(
+        '帮我做 X',
+        JSON.stringify({ skills: [{ slug: 's', name: '技能名' }], files: [] }),
+      );
+      const ctx = rebuildSessionContext(SESSION_ID);
+      expect(ctx.messages[0]).toEqual({
+        role: 'user',
+        content: renderTurnBody('帮我做 X', {
+          skills: expandSkillsForHistory([{ slug: 's', name: '技能名' }]),
+          files: [],
+          images: [],
+          droppedImages: [],
+        }),
+      });
+      expect(ctx.messages[0]!.content).toContain('<user-context>');
+      expect(ctx.messages[0]!.content).toContain('<skill name="技能名">');
+      expect(ctx.messages[0]!.content).toContain('技能正文内容');
+      expect(ctx.messages[0]!.content.endsWith('帮我做 X')).toBe(true);
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('27. owner 行 skills+files → 只重放 skills，files 不重放', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      insertOwnerMessageWithCtx(
+        '帮我做 X',
+        JSON.stringify({
+          skills: [{ slug: 's', name: '技能名' }],
+          files: [{ path: 'a.ts' }],
+        }),
+      );
+      const ctx = rebuildSessionContext(SESSION_ID);
+      const content = ctx.messages[0]!.content;
+      expect(content).toContain('<skill name="技能名">');
+      expect(content).toContain('技能正文内容');
+      expect(content).not.toContain('a.ts');
+      expect(content).not.toContain('<file');
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('28. owner 行仅 files（skills 为空）→ 逐字不变（不变量 1）', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      insertOwnerMessageWithCtx(
+        '帮我做 X',
+        JSON.stringify({ skills: [], files: [{ path: 'a.ts' }] }),
+      );
+      const ctx = rebuildSessionContext(SESSION_ID);
+      expect(ctx.messages[0]).toEqual({ role: 'user', content: '帮我做 X' });
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('29. owner 行引用的技能缺失 → 重放保留 [skill 已不可用] 占位（不变量 5）', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      insertOwnerMessageWithCtx(
+        '帮我做 X',
+        JSON.stringify({ skills: [{ slug: 'ghost', name: '幽灵' }], files: [] }),
+      );
+      const ctx = rebuildSessionContext(SESSION_ID);
+      expect(ctx.messages[0]!.content).toContain('<user-context>');
+      expect(ctx.messages[0]!.content).toContain('[skill 已不可用]');
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('30. 同一技能两行 owner 行 → 逐行重放、内容一致', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      const ctxJson = JSON.stringify({ skills: [{ slug: 's', name: '技能名' }], files: [] });
+      insertOwnerMessageWithCtx('第一行', ctxJson);
+      insertOwnerMessageWithCtx('第二行', ctxJson);
+      const ctx = rebuildSessionContext(SESSION_ID);
+      const users = ctx.messages.filter((m) => m.role === 'user');
+      expect(users).toHaveLength(2);
+      expect(users[0]!.content).toContain('技能正文内容');
+      expect(users[1]!.content).toContain('技能正文内容');
+      expect(users[0]!.content.endsWith('第一行')).toBe(true);
+      expect(users[1]!.content.endsWith('第二行')).toBe(true);
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('31. 窗口边界：limitTurns=1 → 窗口外更早的 @技能行整行出局、不重放（不变量 3）', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      const ctxJson = JSON.stringify({ skills: [{ slug: 's', name: '技能名' }], files: [] });
+      insertOwnerMessageWithCtx('第一行', ctxJson);
+      insertOwnerMessageWithCtx('第二行', ctxJson);
+      const ctx = rebuildSessionContext(SESSION_ID, { limitTurns: 1 });
+      expect(ctx.messages).toHaveLength(1);
+      expect(ctx.messages[0]!.content).toContain('技能正文内容');
+      expect(ctx.messages[0]!.content.endsWith('第二行')).toBe(true);
+      expect(ctx.messages[0]!.content).not.toContain('第一行');
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('32. 压缩游标：游标之前的 @技能行不重放，游标之后的照常重放；摘要头在场（不变量 3）', () => {
+    const skillsRoot = seedSkillFixture();
+    setExpanderDeps({ skillRoots: [skillsRoot] });
+    try {
+      // session_compactions 有 FK → sessions（照其它会话重建用例的前置 seed）
+      getDb()
+        .prepare(
+          `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+           VALUES ('ws-skill-replay', 'WS', '', '/tmp', 0, '@owner:s', 'x')`,
+        )
+        .run();
+      getDb()
+        .prepare(
+          `INSERT INTO sessions (id, workspace_id, title, kind, created_at, updated_at)
+           VALUES (?, 'ws-skill-replay', 't', 'chat', 1000, 1000)`,
+        )
+        .run(SESSION_ID);
+      const ctxJson = JSON.stringify({ skills: [{ slug: 's', name: '技能名' }], files: [] });
+      insertOwnerMessageWithCtx('第一行', ctxJson);
+      insertOwnerMessageWithCtx('第二行', ctxJson);
+      // 钉确定性时刻：第一行在游标前（1000），第二行在游标后（3000）
+      getDb()
+        .prepare(
+          `UPDATE messages SET created_at = CASE body WHEN '第一行' THEN 1000 ELSE 3000 END
+           WHERE session_id = ? AND sender = 'owner'`,
+        )
+        .run(SESSION_ID);
+      getDb()
+        .prepare(
+          `INSERT INTO session_compactions (session_id, summary, covered_until, updated_at)
+           VALUES (?, '旧摘要', 2000, 2000)`,
+        )
+        .run(SESSION_ID);
+
+      const ctx = rebuildSessionContext(SESSION_ID);
+      expect(ctx.messages[0]!.content).toContain('[此前对话压缩摘要]');
+      expect(ctx.messages[0]!.content).toContain('旧摘要');
+      // 第一行在游标前整行出局 → 它的技能正文不得出现（仅第二行重放一次）
+      expect(ctx.messages.some((m) => m.content.includes('第一行'))).toBe(false);
+      const replays = ctx.messages.filter((m) => m.content.includes('技能正文内容'));
+      expect(replays).toHaveLength(1);
+      expect(replays[0]!.content.endsWith('第二行')).toBe(true);
+    } finally {
+      setExpanderDeps({});
+    }
+  });
+
+  it('33. steer 带 context 但仅 files（skills 为空）→ 会话重建仍原文（不重放 files）', () => {
+    insertOwnerMessage(SESSION_ID, '继续');
+    startStream('ss-ctx-files-only');
+    __routeChunkToBufferForTest({
+      type: 'text',
+      streamSessionId: 'ss-ctx-files-only',
+      delta: '分析中',
+    });
+    __flushEventBufferForTest();
+    __routeChunkToBufferForTest({
+      type: 'steer',
+      streamSessionId: 'ss-ctx-files-only',
+      body: '补充',
+      context: {
+        skills: [],
+        files: [{ path: 'a.ts', content: 'x' }],
+        images: [],
+        droppedImages: [],
+      },
+      respond: true,
+    });
+    __flushEventBufferForTest();
+    __routeChunkToBufferForTest({
+      type: 'text',
+      streamSessionId: 'ss-ctx-files-only',
+      delta: '收到',
+    });
+    __flushEventBufferForTest();
+
+    const ctx = rebuildSessionContext(SESSION_ID);
+    const supplement = ctx.messages.find(
+      (m) => m.role === 'user' && m.content.includes('[用户中途补充]'),
+    );
+    expect(supplement).toBeDefined();
+    expect(supplement!.content).toBe('[用户中途补充] 补充');
   });
 });
 

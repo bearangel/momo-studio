@@ -6,7 +6,8 @@
 //   2. 消息拉取中（loadedMessageCount === undefined）不闪切态
 //   3. 存量有消息会话（loadedMessageCount > 0 / lastMessageAt !== null）及 readOnly 会话只读，
 //      无 ChevronDown，点击调 onOpenMembers 而不弹快切浮层
-//   4. 任务执行会话（kind === 'task_execution'）返回 null
+//   4. 任务执行会话（kind === 'task_execution'）也渲染只读胶囊（不可切换，点击调 onOpenMembers；
+//      无成员无团队的委派跟踪会话仍返回 null）——2026-12-24 负责人反馈
 //   5. 挂团 / 单成员 / 无团多人展示形态、currentTargetKey 推导、状态变化自动收起、失败不关
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
@@ -337,10 +338,56 @@ describe('SessionTargetCapsule（spec 2026-12-14 §3.3）', () => {
     expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
   });
 
-  it('任务执行会话（kind === task_execution）返回 null', () => {
+  it('团队任务执行会话（kind=task_execution、挂团）→ 渲染不可切换的团队胶囊，点击调 onOpenMembers、不弹快切浮层', () => {
+    const onOpenMembers = vi.fn();
+    render(
+      <SessionTargetCapsule
+        session={makeSession({
+          kind: 'task_execution',
+          sessionType: null,
+          teamId: 'team-1',
+          teamName: '研发攻坚队',
+        })}
+        loadedMessageCount={0}
+        onOpenMembers={onOpenMembers}
+      />,
+    );
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(capsule).toHaveTextContent('研发攻坚队');
+    expect(screen.queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+    fireEvent.click(capsule);
+    expect(onOpenMembers).toHaveBeenCalledTimes(1);
+    // 不弹快切浮层（不可切换态没有该浮层）
+    expect(screen.queryByTestId('session-launcher')).not.toBeInTheDocument();
+  });
+
+  it('单智能体任务执行会话（kind=task_execution、无团）→ 显示主智能体名，点击调 onOpenMembers', () => {
+    const onOpenMembers = vi.fn();
+    render(
+      <SessionTargetCapsule
+        session={makeSession({ kind: 'task_execution', sessionType: null })}
+        loadedMessageCount={0}
+        onOpenMembers={onOpenMembers}
+      />,
+    );
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(capsule).toHaveTextContent('通用助手');
+    fireEvent.click(capsule);
+    expect(onOpenMembers).toHaveBeenCalledTimes(1);
+  });
+
+  it('无成员无团队的委派跟踪任务执行会话（kind=task_execution）仍返回 null', () => {
     const { container } = render(
       <SessionTargetCapsule
-        session={makeSession({ kind: 'task_execution', teamId: 'team-1', teamName: '研发攻坚队' })}
+        session={makeSession({
+          kind: 'task_execution',
+          sessionType: null,
+          members: [],
+          readOnly: true,
+          delegationRole: 'out',
+        })}
         loadedMessageCount={0}
         onOpenMembers={vi.fn()}
       />,

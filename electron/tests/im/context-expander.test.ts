@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   expandMessageContext,
+  expandSkillsForHistory,
   FOLDER_FALLBACK_TIME_BUDGET_MS,
   FOLDER_FALLBACK_VISIT_CAP,
   MAX_CONTEXT_FOLDERS,
@@ -1119,5 +1120,74 @@ describe('expandMessageContext folders（文件夹引用）', () => {
     expect(r.folders).toEqual([]);
     expect(r.skills[0]!.body).toContain('技能正文。');
     expect(r.files[0]!.content).toBe('export const a = 1;');
+  });
+});
+
+// === 技能上下文跨回合持久化（spec 2026-12-24 §4.1）：历史重放用的技能引用展开 ===
+// 契约：按引用重新展开（总是当前 SKILL.md 内容）；未命中降级 [skill 已不可用]（不带 dir）
+// + 一条 warn；非法 slug 跳过；name 非字符串或空串回落 slug。同步、只读。
+describe('expandSkillsForHistory（历史重放：按引用重新展开）', () => {
+  let skillRoot: string;
+  let warnSpy: MockInstance<typeof logger.warn>;
+
+  beforeAll(() => {
+    skillRoot = path.join(tmpRoot, 'skills');
+  });
+
+  beforeEach(() => {
+    warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    setExpanderDeps({ skillRoots: [skillRoot], workspaceDir: () => null });
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+    // 还原文件级 beforeAll 注入的 deps（同文件其它 describe 依赖它）
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => path.join(tmpRoot, 'ws1'),
+    });
+  });
+
+  it('命中：name/body 来自当前 SKILL.md，dir 为技能目录', () => {
+    const out = expandSkillsForHistory([{ slug: 'demo', name: '旧名' }]);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ slug: 'demo', name: '演示技能', body: '技能正文。' });
+    expect(out[0]!.dir).toBe(path.join(skillRoot, 'demo'));
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('未命中：降级 [skill 已不可用]、不带 dir、name 回落引用展示名或 slug，并留一条 warn', () => {
+    const out = expandSkillsForHistory([{ slug: 'ghost', name: '幽灵' }, { slug: 'ghost2' }]);
+    expect(out[0]).toEqual({ slug: 'ghost', name: '幽灵', body: '[skill 已不可用]' });
+    expect(out[1]).toEqual({ slug: 'ghost2', name: 'ghost2', body: '[skill 已不可用]' });
+    expect(out[0]).not.toHaveProperty('dir');
+    expect(out[1]).not.toHaveProperty('dir');
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    expect(warnSpy).toHaveBeenCalledWith('context-expander：skill 不可用，降级占位', { slug: 'ghost' });
+    expect(warnSpy).toHaveBeenCalledWith('context-expander：skill 不可用，降级占位', { slug: 'ghost2' });
+  });
+
+  it('name 为空串 / 非字符串时回落 slug（不抛错）', () => {
+    const out = expandSkillsForHistory([
+      { slug: 'ghost', name: '' },
+      { slug: 'ghost2', name: 123 },
+    ]);
+    expect(out.map((x) => x.name)).toEqual(['ghost', 'ghost2']);
+  });
+
+  it('防御：非字符串 slug / 空串 / 含 .. 或路径分隔符 → 跳过；空数组 → []', () => {
+    expect(
+      expandSkillsForHistory([
+        { slug: '../etc' },
+        { slug: 'a/b' },
+        { slug: 'a\\b' },
+        { slug: '' },
+        { slug: 42 },
+        null as never,
+      ]),
+    ).toEqual([]);
+    expect(expandSkillsForHistory([])).toEqual([]);
+    // 非法 slug 直接跳过，不进入「不可用占位」分支（不产半截项、不留占位 warn）
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 });
