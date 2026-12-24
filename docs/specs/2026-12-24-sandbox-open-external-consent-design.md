@@ -516,6 +516,8 @@ export const OPEN_DENIED_SIGNATURES: readonly string[] = [
 8. **失败原因清单单点（终审修复波 M5，2026-12-24）**：`OPEN_EXTERNAL_FAILURE_REASONS` 与判定函数 `isOpenExternalFailureReason` 提到协议叶子 `open-external-protocol.ts`，`agent/tools/open-external-bridge.ts` 与主进程 `open-external.ts`（`FailureReason` / `FAILURE_MESSAGES`）共用，桥不再手抄一份副本；`tests/agent/spawn-helpers-tools.test.ts` 的硬编码工具名改用 `REQUEST_OPEN_EXTERNAL_TOOL_NAME`。
 9. **失败回滚不丢原卡（终审修复波 M4，2026-12-24）**：`replyOpenExternal` reject 时把原申请放回——队列空则放回队首，队首已是别的申请则插在当前队首之后（`[queue[0], p, ...queue.slice(1)]`，不覆盖新卡、仍可重答）。
 
+10. **并入 origin/main 与复审订正（2026-12-24）**：分支并入 `origin/main`（alpha.102 与任务执行会话界面开放）时只在 `CHANGELOG.md`「未发布」顶部有合并冲突（两节都保留）；`AGENTS.md` 与 `runtime-spawner.ts` 自动合并。复审四条 Minor：CHANGELOG 的旧限制句、`types.d.ts` 的撤回路径注释、store 测试注释已订正（§11 第 5 条加注已落地）；窗口存在但全部 `webContents.send` 抛错时旧卡先被取代结算、新卡又 `no-window` 的边缘次序记为已知边缘不修；store 在 IPC reject 且该请求已被主进程结算时插回队列的小尾巴记台账、可合并后另立项。合并结果上重取全量门禁：build / typecheck / lint 退 0；electron 818 文件 / 10079 用例（唯一失败 = 已知非回归 `win-process-view` 深路径断言，3 文件 / 20 用例平台跳过）、renderer 318 文件 / 5340 用例全绿；导入环仍是 4 个既有环 [63, 8, 3, 2]；隔离锁 6/6（证据 `.superpowers/sdd/2026-12-24-sandbox-open-external-consent/merge-gate/`，gitignored）。三处版本号升至 `2.1.0-alpha.103`，CHANGELOG 本特性小节标题改为「alpha.103 打包」。
+
 ## 附录 C 预览与定值（2026-12-24）
 
 静态预览：`.omo/previews/2026-12-24-open-external-consent.html`（gitignored）；定值清单：`.superpowers/sdd/2026-12-24-sandbox-open-external-consent/preview-values.md`。预览里每个界面都是明亮与暗色并排；有三处存在两种合理画法，预览并排画了候选。控制者截图逐段核对过渲染（卡片四种状态、设置页前后对照与空态、非 macOS、二次确认框）。以下是控制者的取值；负责人确认预览后 Task 8、9 才开工。
