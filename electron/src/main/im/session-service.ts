@@ -28,7 +28,11 @@ import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
 import { isSessionRunning } from '../agent/runtime-registry';
 // /compact 压缩（spec §4.5）：主进程 CompactionService 生成结构化摘要并写
 // session_compactions（covered_until 驱动历史收缩）；序列化复用 T2 纯函数
-import { generateCompaction, upsertSessionCompaction } from '../compaction/service';
+import {
+  generateCompaction,
+  upsertSessionCompaction,
+  appendCompactedSkillRefs,
+} from '../compaction/service';
 import { serializeMessages } from '../compaction/serialize';
 // messages 行 → LLMMessage 形状的映射单点（sender→role 启发式唯一 owner）
 import { messageToContext } from '../memory/context-map';
@@ -591,7 +595,11 @@ export async function handleSessionCommand(input: {
 
   // covered_until = 最后一条被覆盖消息（头部末条）的 createdAt（spec §4.5；
   // head 非空已由上方 throw 保证）
-  upsertSessionCompaction(input.sessionId, summary, head[head.length - 1]!.createdAt);
+  const coveredUntil = head[head.length - 1]!.createdAt;
+  // 压缩写入点接入技能引用清单（spec 2026-12-24 §5.2）：追加后的摘要同时落库与写进
+  // ack 行（renderer CompactNotice 展示的也是它）
+  const finalSummary = appendCompactedSkillRefs(summary, input.sessionId, coveredUntil);
+  upsertSessionCompaction(input.sessionId, finalSummary, coveredUntil);
 
   // ack 落库：eventType 文本协议见 commands.ts COMPACT_ACK_EVENT_TYPE——统计行 +
   // 空行 + 摘要正文，renderer CompactNotice 按首个空行切分（统计行常显、摘要折叠）
@@ -600,7 +608,7 @@ export async function handleSessionCommand(input: {
     sessionId: input.sessionId,
     sender: 'owner',
     eventType: COMPACT_ACK_EVENT_TYPE,
-    body: `${statsLine}\n\n${summary}`,
+    body: `${statsLine}\n\n${finalSummary}`,
     workspaceId: session.workspaceId,
   });
   touchSessionLastMessage(input.sessionId);

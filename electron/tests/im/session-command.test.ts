@@ -18,11 +18,14 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // vi.hoisted：vi.mock 工厂先于 import 执行，夹具须经 hoisted 提升后才对工厂可见。
-const { historyFixture, getSessionMembersInfoMock } = vi.hoisted(() => ({
+const { historyFixture, getSessionMembersInfoMock, appendRefsMock } = vi.hoisted(() => ({
   // 会话成员清单（session-ops 边界）：缺省无成员；接待成员用例按需注入
   getSessionMembersInfoMock: vi.fn(
     (): Array<{ instanceId: string; isLeader: boolean }> => [],
   ),
+  // 技能引用清单追加（spec 2026-12-24 §5.2）：缺省恒等，既有用例的摘要断言不变；
+  // 新增用例按需 mockReturnValueOnce 注入追加文本
+  appendRefsMock: vi.fn((s: string) => s),
   // 默认 3 条历史：[agent, owner, agent]——最后一条 user 在 index 1，
   // 头部 = [m0]（agent），覆盖游标 = m0.createdAt = 1000
   historyFixture: Array.from({ length: 3 }, (_, i) => ({
@@ -68,6 +71,7 @@ vi.mock('../../src/main/compaction/service', () => ({
   generateCompaction: vi.fn(async () => ({ summary: '测试摘要' })),
   upsertSessionCompaction: vi.fn(),
   getSessionCompaction: vi.fn(() => null),
+  appendCompactedSkillRefs: appendRefsMock,
 }));
 // 其余 session-service 依赖（冲突检测 / #T 激活 / 命名 / tasks repo / logger）按模块路径 mock 为 no-op
 vi.mock('../../src/main/task/conflict-detector', () => ({ detectConflict: vi.fn() }));
@@ -92,6 +96,8 @@ describe('handleSessionCommand(compact)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getSessionMembersInfoMock.mockReturnValue([]);
+    appendRefsMock.mockReset();
+    appendRefsMock.mockImplementation((s: string) => s);
   });
 
   it('happy path：最近一轮排除 → 头部序列化进 generateCompaction → 写 session_compactions + 确认消息落库（不路由）', async () => {
@@ -119,6 +125,19 @@ describe('handleSessionCommand(compact)', () => {
       workspaceId: 'w1',
     }));
     // IPC 返回 message = 统计行（renderer 成功路径不展示它，但保持人类可读）
+    expect(r).toEqual({ ok: true, message: '已压缩 3 条历史消息（摘要自下轮生效）' });
+  });
+
+  // 压缩写入点接入技能引用清单（spec 2026-12-24 §5.2）：追加后的摘要同时进
+  // session_compactions 落库与 ack 行正文（renderer CompactNotice 展示同文）
+  it('技能引用清单：appendCompactedSkillRefs 追加后的摘要同时写入 upsert 与 ack', async () => {
+    appendRefsMock.mockReturnValueOnce('测试摘要\n[块]');
+    const r = await handleSessionCommand({ sessionId: 's1', command: 'compact' });
+    expect(appendRefsMock).toHaveBeenCalledWith('测试摘要', 's1', 1000);
+    expect(upsertSessionCompaction).toHaveBeenCalledWith('s1', '测试摘要\n[块]', 1000);
+    expect(insertMessage).toHaveBeenCalledWith(expect.objectContaining({
+      body: '已压缩 3 条历史消息（摘要自下轮生效）\n\n测试摘要\n[块]',
+    }));
     expect(r).toEqual({ ok: true, message: '已压缩 3 条历史消息（摘要自下轮生效）' });
   });
 
@@ -178,6 +197,8 @@ describe('handleSessionCommand(compact)', () => {
 describe('handleSessionCommand 错误路径', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    appendRefsMock.mockReset();
+    appendRefsMock.mockImplementation((s: string) => s);
   });
 
   it('会话不存在 → throw（含 sessionId）', async () => {

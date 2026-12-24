@@ -16,15 +16,19 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // ─── spawner 依赖边界 mock（进程/DB 边界；compaction/service 为被测接线的对端） ──
 
-const { generateCompactionMock, upsertMock } = vi.hoisted(() => ({
+const { generateCompactionMock, upsertMock, appendRefsMock } = vi.hoisted(() => ({
   generateCompactionMock: vi.fn(),
   upsertMock: vi.fn(),
+  // 技能引用清单追加（spec 2026-12-24 §5.2）：缺省恒等，既有用例的 summary 断言不变；
+  // 新增用例按需 mockReturnValueOnce 注入追加文本
+  appendRefsMock: vi.fn((s: string) => s),
 }));
 
 vi.mock('../../src/main/compaction/service', () => ({
   generateCompaction: generateCompactionMock,
   upsertSessionCompaction: upsertMock,
   getSessionCompaction: vi.fn(() => null),
+  appendCompactedSkillRefs: appendRefsMock,
 }));
 // spawner 其余依赖按模块路径 mock，避免加载 MCP Host / DB / 内部事件桥真实实现
 vi.mock('../../src/main/agent/internal-event-bridge', () => ({ handleChildMessage: vi.fn(() => false) }));
@@ -57,6 +61,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   generateCompactionMock.mockReset();
   upsertMock.mockReset();
+  appendRefsMock.mockReset();
+  appendRefsMock.mockImplementation((s: string) => s);
   sentRequests.length = 0;
   process.send = ((msg: unknown): boolean => {
     sentRequests.push(msg as Record<string, unknown>);
@@ -124,6 +130,28 @@ describe('spawner compaction:request 分支（主→子回写）', () => {
       streamSessionId: 'ss-1',
       ok: true,
       summary: '结构化摘要',
+    });
+  });
+
+  // 压缩写入点接入技能引用清单（spec 2026-12-24 §5.2）：追加后的摘要同时进
+  // upsert（落库）与 compaction:result 回写（子进程 [历史压缩摘要] 与落库同文）
+  it('技能引用清单：appendCompactedSkillRefs 追加后的摘要同时写入 upsert 与回写', async () => {
+    generateCompactionMock.mockResolvedValue({ summary: '基础摘要' });
+    appendRefsMock.mockReturnValueOnce('基础摘要\n[块]');
+    const respond = vi.fn();
+    const handled = await handleCompactionRequestMsg(
+      { type: 'compaction:request', streamSessionId: 'ss-7', sessionId: 's-ipc-skill', conversation: '对话', coveredUntil: 888 },
+      respond,
+      'm-ipc',
+    );
+    expect(handled).toBe(true);
+    expect(appendRefsMock).toHaveBeenCalledWith('基础摘要', 's-ipc-skill', 888);
+    expect(upsertMock).toHaveBeenCalledWith('s-ipc-skill', '基础摘要\n[块]', 888);
+    expect(respond).toHaveBeenCalledWith({
+      type: 'compaction:result',
+      streamSessionId: 'ss-7',
+      ok: true,
+      summary: '基础摘要\n[块]',
     });
   });
 
