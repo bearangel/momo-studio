@@ -190,6 +190,33 @@ function resolveSkillMarkdown(slug: string): { name: string; body: string; dir: 
   }
 }
 
+/**
+ * 历史重放用：把技能引用（{slug,name}，来自 context_json.skills 或 steer payload.context.skills）
+ * 重新展开（spec 2026-12-24 §4.1）。同步、只读——按引用重放、总是当前内容（与当前轮 / 断点续跑
+ * 同一套三源定位 resolveSkillMarkdown，不另立第二套）。
+ * - slug 非字符串 / 空串 / 含 `..` 或路径分隔符 → 跳过该项（不产半截项、不记占位 warn）；
+ * - name 非字符串或空串 → 回落 slug；
+ * - 未命中（已删 / 解析失败）→ 与 expandMessageContext 同文案占位 `SKILL_UNAVAILABLE`（不带 dir）+ 一条 warn。
+ */
+export function expandSkillsForHistory(
+  skills: ReadonlyArray<{ slug?: unknown; name?: unknown }>,
+): ExpandedSkillItem[] {
+  const out: ExpandedSkillItem[] = [];
+  for (const s of skills) {
+    const slug = s?.slug;
+    if (typeof slug !== 'string' || !isValidSkillSlug(slug)) continue;
+    const name = typeof s?.name === 'string' && s.name !== '' ? s.name : slug;
+    const found = resolveSkillMarkdown(slug);
+    if (found) {
+      out.push({ slug, name: found.name, body: found.body, dir: found.dir });
+    } else {
+      logger.warn('context-expander：skill 不可用，降级占位', { slug });
+      out.push({ slug, name, body: SKILL_UNAVAILABLE });
+    }
+  }
+  return out;
+}
+
 /** workspace 目录：注入优先，生产走 getWorkspace（真值：Workspace.directoryPath）。
  *  两路都包 try/catch：注入分支模拟 getWorkspace 在 DB 不可用 / 表不存在时的行为，
  *  生产分支直接调 getWorkspace。任一路抛错都会逃逸出 expandMessageContext 违反
