@@ -2,16 +2,20 @@
 // CodeEditor 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14）：
 // 箭头仅溢出时出现 / 到端禁用 / 点击滚可视宽 80% / 滚轮转横向 / 活动 tab 自动进视野 / tab shrink-0。
 // 标签页右键菜单（设计 2026-12-25 §5.3）：右击不改激活 tab / 关闭 / 关闭所有 + 未保存确认。
+// 预览分发 / 工具栏 / 保存守卫（设计 2026-12-25 §5.4 / §5.8–§5.11）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor, cleanup } from '@testing-library/react';
 import { CodeEditor } from './CodeEditor';
 import { useEditorStore } from '../../stores/editor.store';
 import { useThemeStore } from '../../stores/theme.store';
+import { useWorkspaceStore } from '../../stores/workspace.store';
+import type { Workspace } from '../../ipc/types';
 
-// CodeEditor 以默认导入取 Editor（import Editor, { type Monaco }），mock 需同时提供 default
+// CodeEditor 以默认导入取 Editor（import Editor, { type Monaco }），mock 需同时提供 default；
+// 桩捕捉 language 供 svg 源码高亮（xml）断言
 vi.mock('@monaco-editor/react', () => ({
-  default: () => <div data-testid="monaco-stub" />,
-  Editor: () => <div data-testid="monaco-stub" />,
+  default: (p: { language?: string }) => <div data-testid="monaco-stub" data-lang={p.language} />,
+  Editor: (p: { language?: string }) => <div data-testid="monaco-stub" data-lang={p.language} />,
 }));
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -287,5 +291,214 @@ describe('CodeEditor 标签页右键菜单（设计 2026-12-25 §5.3）', () => 
     expect(useEditorStore.getState().tabs).toEqual([]);
     expect(useEditorStore.getState().activeTab).toBeNull();
     expect(screen.getByText('双击文件打开编辑器')).toBeInTheDocument();
+  });
+});
+
+// ── 预览分发 / 工具栏 / 保存守卫（设计 2026-12-25 §5.4 / §5.8–§5.11）──
+describe('CodeEditor 预览分发、工具栏与保存守卫（设计 2026-12-25 §5.4 / §5.8–§5.11）', () => {
+  const fileApi = {
+    write: vi.fn(),
+    readForEditor: vi.fn(),
+  };
+  // 与 ViewSidebar.test.tsx 同款工作空间夹具
+  const buildWorkspace = (id: string): Workspace => ({
+    id,
+    name: 'ws',
+    description: '',
+    directoryPath: '/tmp/ws',
+    gitInitialized: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ownerId: '@user:localhost',
+    iconEmoji: '📁',
+    defaultAgentInstanceId: null,
+  });
+  let origCreate: typeof URL.createObjectURL;
+  let origRevoke: typeof URL.revokeObjectURL;
+
+  beforeEach(() => {
+    fileApi.write.mockReset();
+    fileApi.write.mockResolvedValue(undefined);
+    fileApi.readForEditor.mockReset();
+    (globalThis as unknown as { window: { api: unknown } }).window.api = { file: fileApi };
+    useThemeStore.setState({ mode: 'light', resolved: 'light' });
+    useWorkspaceStore.setState({
+      workspaces: [buildWorkspace('ws-1')],
+      activeWorkspaceId: 'ws-1',
+      loading: false,
+      error: null,
+    });
+    resetEditorState();
+    // 清掉 resetEditorState 的 a.ts / b.ts，按用例自行开 tab
+    useEditorStore.getState().closeAllTabs();
+    origCreate = URL.createObjectURL;
+    origRevoke = URL.revokeObjectURL;
+  });
+
+  afterEach(() => {
+    // 先卸载（SvgPreview effect cleanup 还需要 URL.revokeObjectURL），再还原原始实现
+    cleanup();
+    if (origCreate === undefined) delete (URL as { createObjectURL?: unknown }).createObjectURL;
+    else URL.createObjectURL = origCreate;
+    if (origRevoke === undefined) delete (URL as { revokeObjectURL?: unknown }).revokeObjectURL;
+    else URL.revokeObjectURL = origRevoke;
+    if (originalScrollIntoView === undefined) {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    } else {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('markdown tab 默认预览：渲染 h1、无 Monaco、工具栏在；切「源码」→ Monaco（markdown）且 h1 消失、store view=source；切回「预览」→ h1 回来', () => {
+    useEditorStore.getState().openFile('docs/a.md', '# 标题', undefined, {
+      previewKind: 'markdown',
+      view: 'preview',
+    });
+    render(<CodeEditor />);
+
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('标题');
+    expect(screen.queryByTestId('monaco-stub')).not.toBeInTheDocument();
+    expect(screen.getByTestId('preview-toolbar')).toBeInTheDocument();
+    expect(screen.getByTestId('preview-pane')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: '源码' }));
+    expect(screen.getByTestId('monaco-stub')).toHaveAttribute('data-lang', 'markdown');
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('preview-pane')).not.toBeInTheDocument();
+    expect(screen.getByTestId('preview-toolbar')).toBeInTheDocument();
+    expect(
+      useEditorStore.getState().tabs.find((t) => t.filePath === 'docs/a.md')?.view,
+    ).toBe('source');
+
+    fireEvent.click(screen.getByRole('radio', { name: '预览' }));
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('标题');
+    expect(screen.queryByTestId('monaco-stub')).not.toBeInTheDocument();
+  });
+
+  it('html tab 预览态 dirty：dirty 提示在；⌘S 保存 → write 收到 (ws, path, content)、dirty=false、iframe reload key 0→1、提示消失', async () => {
+    const store = useEditorStore.getState();
+    store.openFile('docs/page.html', '<p>v1</p>', undefined, {
+      previewKind: 'html',
+      view: 'preview',
+    });
+    store.updateContent('docs/page.html', '<p>v2</p>');
+    const { container } = render(<CodeEditor />);
+
+    expect(screen.getByTestId('html-preview-dirty-hint')).toBeInTheDocument();
+    expect(screen.getByTestId('html-preview')).toHaveAttribute('data-reload-key', '0');
+
+    fireEvent.keyDown(container.firstElementChild!, { key: 's', metaKey: true });
+
+    await waitFor(() => {
+      expect(fileApi.write).toHaveBeenCalledWith('ws-1', 'docs/page.html', '<p>v2</p>');
+      expect(
+        useEditorStore.getState().tabs.find((t) => t.filePath === 'docs/page.html')?.dirty,
+      ).toBe(false);
+      expect(screen.getByTestId('html-preview')).toHaveAttribute('data-reload-key', '1');
+    });
+    expect(fileApi.write).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('html-preview-dirty-hint')).not.toBeInTheDocument();
+  });
+
+  it('html 源码态保存不重载 iframe（reload key 保持 0，切回预览仍为 0）', async () => {
+    useEditorStore.getState().openFile('docs/page.html', '<p>v1</p>', undefined, {
+      previewKind: 'html',
+      view: 'source',
+    });
+    const { container } = render(<CodeEditor />);
+
+    fireEvent.keyDown(container.firstElementChild!, { key: 's', metaKey: true });
+    await waitFor(() => {
+      expect(fileApi.write).toHaveBeenCalledWith('ws-1', 'docs/page.html', '<p>v1</p>');
+    });
+
+    fireEvent.click(screen.getByRole('radio', { name: '预览' }));
+    expect(screen.getByTestId('html-preview')).toHaveAttribute('data-reload-key', '0');
+  });
+
+  it('图片 tab 渲染 img、无工具栏；⌘S 不调用 file.write（保存守卫）', async () => {
+    useEditorStore.getState().openFile('assets/图.png', '', undefined, { previewKind: 'image' });
+    const { container } = render(<CodeEditor />);
+
+    const img = screen.getByRole('img');
+    expect(img).toHaveAttribute('src', 'momo-file://workspace/ws-1/assets/%E5%9B%BE.png');
+    expect(screen.queryByTestId('preview-toolbar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('monaco-stub')).not.toBeInTheDocument();
+
+    fireEvent.keyDown(container.firstElementChild!, { key: 's', metaKey: true });
+    await act(async () => {});
+    expect(fileApi.write).not.toHaveBeenCalled();
+  });
+
+  it('svg tab 预览为 blob URL img；切「源码」→ Monaco data-lang="xml"', () => {
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:svg-1');
+    const revokeObjectURL = vi.fn();
+    URL.createObjectURL = createObjectURL as unknown as typeof URL.createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL as unknown as typeof URL.revokeObjectURL;
+
+    useEditorStore.getState().openFile('assets/icon.svg', '<svg></svg>', undefined, {
+      previewKind: 'svg',
+      view: 'preview',
+    });
+    render(<CodeEditor />);
+
+    const img = screen.getByRole('img');
+    expect(img).toHaveAttribute('src', 'blob:svg-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('radio', { name: '源码' }));
+    expect(screen.getByTestId('monaco-stub')).toHaveAttribute('data-lang', 'xml');
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:svg-1');
+  });
+
+  it('pendingFileNotice 非 null 且存在 tab：仍渲染 file-preview-notice，不渲染工具栏 / 预览 / Monaco', () => {
+    const store = useEditorStore.getState();
+    store.openFile('docs/a.md', '# 标题', undefined, {
+      previewKind: 'markdown',
+      view: 'preview',
+    });
+    store.showFileNotice({ kind: 'binary', filePath: 'x.bin' });
+    render(<CodeEditor />);
+
+    expect(screen.getByTestId('file-preview-notice')).toBeInTheDocument();
+    expect(screen.queryByTestId('preview-toolbar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('preview-pane')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('monaco-stub')).not.toBeInTheDocument();
+  });
+
+  it('markdown 预览内相对链接经 onOpenFile → openFileAtPath 打开目标文件（新开预览 tab）', async () => {
+    fileApi.readForEditor.mockResolvedValue({ kind: 'text', content: '# 另一篇' });
+    useEditorStore.getState().openFile('docs/a.md', '[另一篇](./other.md)', undefined, {
+      previewKind: 'markdown',
+      view: 'preview',
+    });
+    render(<CodeEditor />);
+
+    fireEvent.click(screen.getByRole('link'));
+
+    await waitFor(() => {
+      expect(fileApi.readForEditor).toHaveBeenCalledWith('ws-1', 'docs/other.md');
+      expect(useEditorStore.getState().activeTab).toBe('docs/other.md');
+    });
+    const other = useEditorStore.getState().tabs.find((t) => t.filePath === 'docs/other.md');
+    expect(other?.previewKind).toBe('markdown');
+    expect(other?.view).toBe('preview');
+  });
+
+  it('相对链接打开失败 → alert「打开失败：<原因>」', async () => {
+    fileApi.readForEditor.mockRejectedValue(new Error('文件不存在：docs/missing.md'));
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    useEditorStore.getState().openFile('docs/a.md', '[缺失](./missing.md)', undefined, {
+      previewKind: 'markdown',
+      view: 'preview',
+    });
+    render(<CodeEditor />);
+
+    fireEvent.click(screen.getByRole('link'));
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith('打开失败：文件不存在：docs/missing.md');
+    });
   });
 });
