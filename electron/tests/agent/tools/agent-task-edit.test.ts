@@ -16,6 +16,14 @@ import {
   type TaskRow,
 } from '../../../src/main/storage/tasks/repo';
 import { createGroup } from '../../../src/main/storage/task-groups/repo';
+import { insertSession } from '../../../src/main/storage/sessions/repo';
+import { createTeam } from '../../../src/main/agent/team';
+import {
+  AV,
+  disablePluginIn,
+  seedPluginAgentDef,
+  seedMember,
+} from '../availability-fixture';
 import { agentUpdateTask } from '../../../src/main/agent/tools/agent-task-edit';
 
 const tmpRoot = path.join(
@@ -482,13 +490,10 @@ describe('agentUpdateTask：基础字段', () => {
     expect(cleared.recurrenceRule).toBeNull();
   });
 
-  it('白名单内尚未接入的键（groupId / 指派三键 / dependsOn / parentTaskId）→ 抛「该字段尚未接入」、零写入', async () => {
+  it('白名单内尚未接入的键（groupId / dependsOn / parentTaskId）→ 抛「该字段尚未接入」、零写入', async () => {
     const t = seedTask({ title: '原标题' });
     const patches: Array<Record<string, unknown>> = [
       { groupId },
-      { assigneeAgentId: 'inst1' },
-      { targetTeamId: 'team-1' },
-      { targetSessionId: 'sess-1' },
       { dependsOn: [] },
       { parentTaskId: null },
     ];
@@ -508,6 +513,311 @@ describe('agentUpdateTask：基础字段', () => {
       expect(row.targetTeamId).toBeNull();
       expect(row.targetSessionId).toBeNull();
       expect(row.parentTaskId).toBeNull();
+    }
+  });
+});
+
+describe('agentUpdateTask：指派对象', () => {
+  // 本 describe 的附加世界（外层 beforeEach 已种 ws1 / ws2 / ws1 成员 inst1 / ws1 分组）：
+  //   - ws2：定义 def2 + 成员 inst2 + 会话 ws2SessionId（跨工作空间归属测试用）
+  //   - ws1：第二个成员 inst3（建队至少 2 人）、团队 teamId、会话 ws1SessionId（候选清单用）
+  let teamId = '';
+  let ws1SessionId = '';
+  let ws2SessionId = '';
+
+  beforeEach(() => {
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO agent_definitions (id, slug, name, version, system_prompt, model_name)
+       VALUES (?, ?, ?, '1', 'p', 'm')`,
+    ).run('def2', 'def2', 'def2');
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, ?, ?, ?)`,
+    ).run('inst2', 'ws2', 'def2', '@inst2:s');
+    db.prepare(
+      `INSERT INTO agent_definitions (id, slug, name, version, system_prompt, model_name)
+       VALUES (?, ?, ?, '1', 'p', 'm')`,
+    ).run('def3', 'def3', 'def3');
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, ?, ?, ?)`,
+    ).run('inst3', 'ws1', 'def3', '@inst3:s');
+    ws2SessionId = insertSession({ workspaceId: 'ws2', title: '别的空间的会话', kind: 'chat' }).id;
+    ws1SessionId = insertSession({ workspaceId: 'ws1', title: '本空间会话', kind: 'chat' }).id;
+    teamId = createTeam('ws1', '开发队', '👥', ['inst1', 'inst3'], 'inst1').id;
+  });
+
+  /** 在 ws1 停用插件 pg，并种下它自带的智能体 X（成员 inst-pg；沿用 reception 夹具做法） */
+  function seedDisabledPluginAgent(): void {
+    disablePluginIn('ws1');
+    seedPluginAgentDef();
+    seedMember('inst-pg', 'ws1', AV.pluginDef);
+  }
+
+  it('草稿指派 agent → 三列只有 assigneeAgentId，其余清空（替换语义）', async () => {
+    const t = seedTask();
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: 'inst1' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+    expect(row.status).toBe('draft');
+    expect(res.assigneeAgentId).toBe('inst1');
+    expect(res.targetTeamId).toBeNull();
+    expect(res.targetSessionId).toBeNull();
+  });
+
+  it('已有 targetTeamId 的任务改派 agent → 团队列被清空', async () => {
+    const t = seedTask({ targetTeamId: teamId });
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: 'inst1' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+  });
+
+  it('传 assigneeAgentId: null 清空草稿的指派 → 三列全 null、仍为 draft', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1' });
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: null },
+    });
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+    expect(row.status).toBe('draft');
+  });
+
+  it('assigned 任务清空指派 → 拒「排队的任务不能取消指派；要撤回请取消任务」，零写入', async () => {
+    const t = seedTask({ status: 'assigned', assigneeAgentId: 'inst1' });
+    for (const value of [null, ''] as const) {
+      const msg = await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { assigneeAgentId: value, title: '不该落' },
+        }),
+      );
+      expect(msg).toBe('排队的任务不能取消指派；要撤回请取消任务');
+      const row = getTask(t.id)!;
+      expect(row.assigneeAgentId).toBe('inst1');
+      expect(row.status).toBe('assigned');
+      expect(row.title).toBe('原标题');
+    }
+  });
+
+  it('已开工档带指派键 → 先被分档闸拒（轮不到清空 / 指派校验）', async () => {
+    const t = seedTask({ status: 'in_progress', assigneeAgentId: 'inst1' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { assigneeAgentId: null },
+      }),
+    );
+    expect(msg).toBe(
+      '任务已开工（in_progress），只能改标题、优先级、截止时间；assigneeAgentId 改不了。' +
+        '补充要求请在会话里直接说（插话）；要换人先取消再新建',
+    );
+    expect(getTask(t.id)!.assigneeAgentId).toBe('inst1');
+  });
+
+  it('不存在的 assigneeAgentId → 拒，文案含「指派 agent 已不在工作空间」与「可指派的对象」及一个真实候选', async () => {
+    const t = seedTask();
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { assigneeAgentId: 'ghost01' },
+      }),
+    );
+    const lines = msg.split('\n');
+    expect(lines[0]).toBe('指派 agent 已不在工作空间: ghost01');
+    expect(lines).toHaveLength(2);
+    const candidates = lines[1] ?? '';
+    expect(candidates.startsWith('可指派的对象（agent / 团队 / 会话）：')).toBe(true);
+    // 一个真实候选（agent 名称（instanceId））与团队 / 会话条目，；连接
+    expect(candidates).toContain('def1（inst1）');
+    expect(candidates).toContain(`开发队（${teamId}）`);
+    expect(candidates).toContain(`本空间会话（${ws1SessionId}）`);
+    expect(candidates).toContain('；');
+    // 零写入
+    expect(getTask(t.id)!.assigneeAgentId).toBeNull();
+  });
+
+  it('别的空间的成员 id / 别的空间的 targetSessionId → 拒（候选清单不含它们）', async () => {
+    const t = seedTask();
+    const memberMsg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { assigneeAgentId: 'inst2' },
+      }),
+    );
+    const memberLines = memberMsg.split('\n');
+    expect(memberLines[0]).toBe('指派 agent 已不在工作空间: inst2');
+    const memberCandidates = memberLines[1] ?? '';
+    expect(memberCandidates.startsWith('可指派的对象（agent / 团队 / 会话）：')).toBe(true);
+    expect(memberCandidates).not.toContain('def2（inst2）');
+    expect(memberCandidates).toContain('def1（inst1）');
+
+    const sessionMsg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { targetSessionId: ws2SessionId },
+      }),
+    );
+    const sessionLines = sessionMsg.split('\n');
+    expect(sessionLines[0]).toBe(
+      `目标会话不属于本工作空间: ${ws2SessionId.slice(0, 12)}`,
+    );
+    const sessionCandidates = sessionLines[1] ?? '';
+    expect(sessionCandidates.startsWith('可指派的对象（agent / 团队 / 会话）：')).toBe(true);
+    expect(sessionCandidates).not.toContain('别的空间的会话');
+    expect(sessionCandidates).not.toContain(ws2SessionId);
+
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+  });
+
+  it('目标会话不存在 → 拒「目标会话不存在」', async () => {
+    const t = seedTask();
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { targetSessionId: 'sess-nope' },
+      }),
+    );
+    expect(msg.split('\n')[0]).toBe('目标会话不存在: sess-nope');
+    expect(msg).toContain('可指派的对象（agent / 团队 / 会话）：');
+    expect(getTask(t.id)!.targetSessionId).toBeNull();
+  });
+
+  it('停用插件所属的智能体（沿用 reception 夹具做法）→ 拒「指派的智能体「…」所属插件在本工作空间已停用」', async () => {
+    seedDisabledPluginAgent();
+    const t = seedTask();
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { assigneeAgentId: 'inst-pg' },
+      }),
+    );
+    expect(msg).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+  });
+
+  it('原样回传不变的指派对象（与现值相同）不触发可用性校验（存量已停用成员的任务可保存其它字段）', async () => {
+    seedDisabledPluginAgent();
+    const t = seedTask({
+      status: 'assigned',
+      assigneeAgentId: 'inst-pg',
+      title: '原标题',
+    });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { title: '改标题', assigneeAgentId: 'inst-pg' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('改标题');
+    expect(row.assigneeAgentId).toBe('inst-pg');
+    expect(res.title).toBe('改标题');
+    expect(res.assigneeAgentId).toBe('inst-pg');
+  });
+
+  it('空串指派键按 null 归一', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1' });
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: '' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+    expect(row.status).toBe('draft');
+
+    // 空串 targetTeamId 同样归一为 null，并按替换语义清掉其它两列
+    const t2 = seedTask({ targetTeamId: teamId });
+    await agentUpdateTask({
+      taskId: t2.id,
+      workspaceId: 'ws1',
+      patch: { targetTeamId: '' },
+    });
+    const row2 = getTask(t2.id)!;
+    expect(row2.assigneeAgentId).toBeNull();
+    expect(row2.targetTeamId).toBeNull();
+    expect(row2.targetSessionId).toBeNull();
+  });
+
+  it('三个指派键都没传 → 指派列原样不动', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1' });
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { title: '只改标题' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('只改标题');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+  });
+
+  it('草稿指派团队 / 会话 → 对应列生效、其余清空', async () => {
+    const t = seedTask();
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { targetTeamId: teamId },
+    });
+    expect(getTask(t.id)!.targetTeamId).toBe(teamId);
+    expect(getTask(t.id)!.assigneeAgentId).toBeNull();
+
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { targetSessionId: ws1SessionId },
+    });
+    const row = getTask(t.id)!;
+    expect(row.targetSessionId).toBe(ws1SessionId);
+    expect(row.targetTeamId).toBeNull();
+    expect(row.assigneeAgentId).toBeNull();
+  });
+
+  it('指派对象类型非字符串非 null → 拒「指派对象必须是字符串或 null」，零写入', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1' });
+    for (const value of [123, true, {}, ['inst1']] as unknown[]) {
+      const msg = await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { assigneeAgentId: value, title: '不该落' },
+        }),
+      );
+      expect(msg).toBe('指派对象必须是字符串或 null');
+      const row = getTask(t.id)!;
+      expect(row.assigneeAgentId).toBe('inst1');
+      expect(row.title).toBe('原标题');
     }
   });
 });

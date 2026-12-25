@@ -1,15 +1,19 @@
 // electron/src/main/agent/tools/agent-task-edit.ts
 //
 // agent 修改看板任务的主进程入口（设计 docs/specs/2026-12-24-agent-task-update-cancel-design.md
-// §5.1 / §6）。本模块是 Task 3 的落点：守卫、白名单、分档闸与六个基础字段
-// （title / description / priority / deadlineAt / scheduledAt / recurrenceRule）。
-// 白名单内其余键（groupId / 三个指派键 / dependsOn / parentTaskId）本任务占位抛
-// 「该字段尚未接入」，由 Task 4 / Task 5 替换为正式实现；入队与 schedule 回显在 Task 6。
+// §5.1 / §6）。Task 3 落守卫、白名单、分档闸与六个基础字段
+// （title / description / priority / deadlineAt / scheduledAt / recurrenceRule）；
+// Task 4 落三个指派键（替换语义、D6 清空拒绝、D11 存在与归属 + 候选清单）。
+// 白名单内其余键（groupId / dependsOn / parentTaskId）仍占位抛「该字段尚未接入」，
+// 由 Task 5 替换为正式实现；入队与 schedule 回显在 Task 6。
 //
-// 叶子纪律：不 import electron（只依赖 storage / 任务域纯逻辑叶子）。
+// 叶子纪律：不 import electron（只依赖 storage / 任务域纯逻辑叶子；候选清单复用
+// ./task-tools 的 listDelegationTargets，task-tools 不反向依赖本模块、无环）。
 import { getTask, type TaskRow } from '../../storage/tasks/repo';
 import { isTerminal, type TaskStatus } from '../../storage/tasks/state-machine';
+import { taskTargetError } from '../../task/targets';
 import { applyTaskUpdate, assertNotDispatchRow } from '../../task/update-service';
+import { listDelegationTargets, type DelegationTargetList } from './task-tools';
 
 /** agent 修改任务的入参（patch 为 LLM 原始补丁，不含 taskId / queue） */
 export interface AgentUpdateTaskInput {
@@ -72,15 +76,11 @@ const IN_PROGRESS_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'paused',
 ]);
 
-/** 本任务白名单内尚未接入正式实现的键——出现即占位抛错，Task 4 / Task 5 替换 */
-const NOT_YET_WIRED_KEYS = [
-  'groupId',
-  'assigneeAgentId',
-  'targetTeamId',
-  'targetSessionId',
-  'dependsOn',
-  'parentTaskId',
-] as const;
+/** 白名单内尚未接入正式实现的键——出现即占位抛错，Task 5 替换 */
+const NOT_YET_WIRED_KEYS = ['groupId', 'dependsOn', 'parentTaskId'] as const;
+
+/** 三个指派键（替换语义：任一出现即整组以本次传入为准） */
+const ASSIGN_KEYS = ['assigneeAgentId', 'targetTeamId', 'targetSessionId'] as const;
 
 /** 键是否出现在补丁里（按「键在不在」判，不看值——分档闸与白名单均按此口径） */
 function hasKey(patch: Record<string, unknown>, key: string): boolean {
@@ -90,6 +90,32 @@ function hasKey(patch: Record<string, unknown>, key: string): boolean {
 /** deadlineAt / scheduledAt 的取值域：null 或有限数字 */
 function isFiniteNumberOrNull(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+/**
+ * 指派对象列的归一（替换语义，设计 §5.1）：缺省 / null / 空串 → null；
+ * 非空字符串原样；其它类型拒「指派对象必须是字符串或 null」。
+ */
+function normalizeAssignTarget(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new Error('指派对象必须是字符串或 null');
+  }
+  return value === '' ? null : value;
+}
+
+/**
+ * 可指派对象的人话清单（D11 报错用）：agents 写 `名称（instanceId）`、
+ * teams 写 `名称（teamId）`、sessions 写 `title（id）`，各条 `；` 连接；
+ * 列表为空写「（无）」。
+ */
+function formatAssignTargets(targets: DelegationTargetList): string {
+  const items = [
+    ...targets.agents.map((a) => `${a.name}（${a.instanceId}）`),
+    ...targets.teams.map((t) => `${t.name}（${t.id}）`),
+    ...targets.sessions.map((s) => `${s.title}（${s.id}）`),
+  ];
+  return items.length === 0 ? '（无）' : items.join('；');
 }
 
 /**
@@ -198,7 +224,44 @@ export async function agentUpdateTask(
     // 合法性与归一由 applyTaskUpdate 单点做（值变才校验）——运行时类型校验同样在那里
     fieldPatch.recurrenceRule = patch['recurrenceRule'] as string | null;
   }
-  // 白名单内其余键本任务尚未接入：出现即占位抛错（Task 4 / Task 5 替换）
+  // 三个指派键（替换语义，设计 §5.1 / D6 / D11）：任一出现 → 三列以本次传入为准，
+  // 没传的另两个清空；三者都没传 → 不动指派列
+  if (ASSIGN_KEYS.some((k) => hasKey(patch, k))) {
+    const next = {
+      assigneeAgentId: normalizeAssignTarget(patch['assigneeAgentId']),
+      targetTeamId: normalizeAssignTarget(patch['targetTeamId']),
+      targetSessionId: normalizeAssignTarget(patch['targetSessionId']),
+    };
+    // 清空拒绝（D6）：排队中及之后的任务不能取消指派——撤回请取消任务
+    if (
+      task.status !== 'draft' &&
+      next.assigneeAgentId === null &&
+      next.targetTeamId === null &&
+      next.targetSessionId === null
+    ) {
+      throw new Error('排队的任务不能取消指派；要撤回请取消任务');
+    }
+    // 存在与归属（D11）：判据与 executor 共用 taskTargetError；拒绝时列出当前可指派对象
+    if (
+      next.assigneeAgentId !== null ||
+      next.targetTeamId !== null ||
+      next.targetSessionId !== null
+    ) {
+      const err = taskTargetError({ ...next, workspaceId: task.workspaceId });
+      if (err !== null) {
+        const candidates = formatAssignTargets(
+          listDelegationTargets(task.workspaceId, input.roomId ?? ''),
+        );
+        throw new Error(`${err}\n可指派的对象（agent / 团队 / 会话）：${candidates}`);
+      }
+    }
+    // 可用性（插件总闸）交给 applyTaskUpdate 的 assertUpdatedAssignTargetsAvailable——
+    // 三列原样进补丁，它只校验与任务行现值不同的列（原样回传不触发）
+    fieldPatch.assigneeAgentId = next.assigneeAgentId;
+    fieldPatch.targetTeamId = next.targetTeamId;
+    fieldPatch.targetSessionId = next.targetSessionId;
+  }
+  // 白名单内其余键尚未接入：出现即占位抛错（Task 5 替换）
   if (NOT_YET_WIRED_KEYS.some((k) => hasKey(patch, k))) {
     throw new Error('该字段尚未接入');
   }
