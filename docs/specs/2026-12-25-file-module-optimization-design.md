@@ -1,7 +1,7 @@
 # 文件模块优化：预览（md / html / svg / 图片）+ 标签页与右键菜单——设计
 
 - 日期：2026-12-25
-- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准），待实施
+- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准）；静态预览两轮确认完毕（2026-12-25，定值清单见 §5.14），待实施
 - 取舍一句话：**四种文件在应用内直接看——预览做成真正的 tab，内容经一个只通向工作空间目录的 `momo-file://` 协议送到界面，HTML 放在沙箱 iframe 里跑；顺带补齐文件树空白处菜单与标签页滚动、右键菜单**
 - 需求来源：负责人 2026-12-25 四条原始诉求：① 右击文件列表空白菜单添加「打开所在目录」「复制路径」；② 打开文件的 tab 支持滚动（多文件溢出后看不到）；③ tab 右键菜单加「关闭」「关闭所有」；④ 支持 md、html、svg、图片文件预览。
 - 消费面矩阵：`.omo/feature-matrices/2026-12-25-file-module-optimization.md`（`.omo` gitignored）
@@ -270,8 +270,8 @@ export type OpenFileResult =
 ### 5.11 预览工具栏（`PreviewToolbar`，新）
 
 - 渲染条件：当前激活 tab 的 `previewKind` 为 `markdown` / `html` / `svg`（`image` 无工具栏、普通文本无工具栏）。
-- 左侧：视图切换「预览 / 源码」（复用 `ui/Segmented` 或等效描边双按钮——形态以预览确认）→ `setTabView(activeTab, view)`。
-- 右侧（仅 HTML 预览态）：`IconButton`「刷新」（重载 iframe）+ dirty 时一行提示文字「有未保存的修改，预览的是磁盘上的版本」。
+- 最右（**恒贴最右**）：视图切换「预览 / 源码」（复用 `ui/Segmented` 或等效描边双按钮——形态以预览确认）→ `setTabView(activeTab, view)`。**〔2026-12-25 负责人预览反馈：「预览和源码按钮放在最右边」〕**
+- 切换左侧（仅 HTML 预览态）：`IconButton`「刷新」（重载 iframe）+ dirty 时一行提示文字「有未保存的修改，预览的是磁盘上的版本」；其余预览类型（md / svg）与非预览态工具栏左侧为空。
 - 布局：tab 栏下方一行（高、字号、间距定值进预览），底边 `border-b border-subtle`，`bg-surface-1`。
 - **保存守卫**（`CodeEditor.handleSave`）：`previewKind === 'image'` → 不动作（防把 `content=''` 写回磁盘）；其它照现状写 `tab.content` → `markSaved`；保存成功后若激活 tab 是 HTML 且处于预览态 → iframe key+1 重载（dirty 提示随之消失）。md / svg 保存不重载（预览渲染的就是 `content`）。
 
@@ -298,7 +298,19 @@ export type OpenFileResult =
   2. tab 栏溢出 before / after（箭头、细滚动条、活动 tab 进视野、到端禁用态）；
   3. tab 右键菜单（关闭 / 关闭所有）+ 未保存确认弹窗（`ConfirmDialog`）；
   4. 四种预览 after（md 文档、html 页面、svg、图片）+ 预览工具栏（预览态 / 源码态 / HTML dirty 提示 + 刷新）。
-- 预览获批后抽**定值清单**回填本设计（工具栏高度与字号、Segmented 形态、滚动箭头尺寸 / 位置 / 命中区、滚动条粗细、`md-document` 文档列宽 / 字号 / 间距、图片区留白、菜单条目高度与宽度、失败态文案排版），实现后按清单逐项对照 + 截图验收（`momo-ui-preview-rules`）。
+- 预览两轮获批（2026-12-25：首轮反馈「预览和源码按钮放在最右边」已并入）后抽定的**定值清单**（`.omo/previews/2026-12-25-file-module-optimization.html` 与 `.superpowers/sdd/2026-12-25-file-module-optimization/task-1-report.md`「定值摘要」为源；实现按此逐项对照 + 截图验收）：
+
+**右键菜单（`FileContextMenu` 外壳，`TabContextMenu` 同壳）**：容器 `min-w-[120px]`、`py-1`、`bg-surface-1`、`border border-subtle`、`rounded`（4px）、`shadow-lg`、`text-sm text-secondary`；条目 `px-3 py-1`（高 28px）、hover `bg-surface-active` + `text-primary`、无图标；分隔线 `border-t border-subtle my-1`。空白区 after 5 项共 129px：新建文件 / 新建文件夹 ‖ 打开所在目录 / 复制路径（不出现「用外部应用打开」）；tab 右键菜单 2 项（关闭 / 关闭所有）高 64px、右击不改激活 tab。
+
+**Tab 与溢出滚动**：tab 高 32px（`px-3 py-1.5`、14px、`shrink-0`）、名称 `max-w-[150px] truncate`、`X` 12px `ml-1`、dirty `●` 在名称前（`gap-2`）；活动 `bg-surface-2`、非活动 hover `bg-surface-3`、右边线 `border-r border-subtle`。滚动容器 `flex-1 min-w-0 overflow-x-auto` + 专用类（`::-webkit-scrollbar { height: 4px }`、thumb `rgb(var(--border-strong))`、圆角 2px、轨道透明、溢出时常驻可见）。左右箭头**仅溢出时出现**：宽 28px、高随行（不溢出 32px / 溢出 36px 含滚动条）、整块为命中区；`ChevronLeft` / `ChevronRight` 16px / 1.75；常态 `text-secondary`、hover `bg-surface-3` + `text-primary`、禁用 `text-disabled`；与 tab 之间 1px `border-subtle`；点击滚可视宽 80%（平滑）。行高：不溢出 33px（32 + 1 底边线）、溢出 37px（32 + 4 滚动条 + 1）。活动 tab 自动 `scrollIntoView({ block: 'nearest', inline: 'nearest' })`；`SidebarRestoreButton` 留在原位不参与滚动。
+
+**预览工具栏（`PreviewToolbar`）**：高 40px（`h-10`）、`px-3`、`bg-surface-1`、底边 `border-b border-subtle`；**整组靠右（`justify-end`）、`gap-2`（8px）**——最右端恒为「预览 / 源码」`Segmented`（沿用 `ui/Segmented`：外高 34px，按钮高 28px / `px-3` / 13px / 500 / 圆角 4px，容器圆角 6px `border-subtle` `bg-surface-2`，选中 `bg-surface-active` + `text-accent-600 dark:text-accent-300`，未选中 `text-secondary`）；Segmented 左侧仅 HTML 预览态出现，从左到右为 dirty 提示（12px / 行高 16px / `text-status-warning` / 纯文字「有未保存的修改，预览的是磁盘上的版本」）→ 刷新 `IconButton`（28×28、圆角 6px、`RotateCw` 16px / 1.75、常态 `text-secondary`、hover `bg-surface-3` + `text-primary`）→ Segmented（dirty=false 时只剩「刷新 → Segmented」）。源码态 / md / svg 预览态：工具栏只有最右端 Segmented；图片与普通文本无工具栏；`previewKind ∈ {markdown, html, svg}` 的 tab 恒显工具栏（含源码态）。
+
+**md 文档（`.md-document`）**：列宽 `max-w-[760px]` 居中、内边距 `28px 32px 44px`；正文 14px / 行高 1.75 `text-primary`；h1 24px / 600 / 行高 1.35 / 下距 14px / `letter-spacing: -0.01em`；h2 18px / 600 / 行高 1.4 / 上 22 下 10 / `pb-1.5`（6px）+ 底边 1px `border-subtle`；h3 15px / 600 / 行高 1.5 / 上 18 下 8；段落下距 12px、`strong` 600、链接 `text-accent-600 dark:text-accent-300` 下划线 `underline-offset-2`；列表上 6 下 12、`pl-[22px]`、项间 4px、`::marker` `text-tertiary`；引用上 10 下 12、左边 3px `border-strong`、`pl-3`、`text-secondary`；表格 13px / 行高 1.6、单元 `px-3 py-1.5`、边 1px `border-strong`、左/顶对齐、th `bg-surface-3` 600、外距 `8px 0 14px`（`.md-table-wrap` 横滚）；代码块复用 `.md-codeblock`（圆角 8px、`border-subtle`、`bg-surface-1`、外距 `10px 0 14px`、语言标签行 `px-3 py-1` 11px mono `text-tertiary`、`pre` `px-3 py-2.5` 12.5px / 1.6 mono `text-primary`）；行内 code 12.5px mono、`bg-surface-2` `border-subtle` 圆角 4px `px-[5px] py-px`；图片 `max-w-full` 圆角 6px 块级上距 10px。
+
+**svg / 图片 / 失败态**：主区 `flex-1 flex items-center justify-center overflow-auto p-6 bg-canvas`；媒体 `max-w-full max-h-full object-contain`（小图按原尺寸居中不放大）；图片无工具栏、svg 有（仅最右端 Segmented）；失败态对齐 `FilePreviewNotice`：居中列 `max-w-[380px] px-6`，40px 图标 `text-tertiary` 下距 12px（图片 `ImageOff`、SVG 图像图标），标题 14px / 600 / 行高 20 下距 6px，路径 12px / 16px mono `text-tertiary break-all`；文案「图片无法加载」/「SVG 无法显示」+ `filePath`。
+
+**未保存确认弹窗（`ui/ConfirmDialog` 现成件，不再改样式）**：width 400、`border-strong` `bg-surface-1` 圆角 8px `shadow-2xl`、遮罩 `bg-backdrop`；标题 14px / 600、正文 14px / 1.5 `text-secondary`、按钮「取消」（ghost）+「全部关闭」（danger）；文案固定：标题「关闭所有标签页」，正文「有 N 个文件有未保存的修改，关闭后将丢失。」。
 
 ## 6. 测试与回归锁
 
@@ -394,6 +406,8 @@ export type OpenFileResult =
 ## 附录 A：负责人裁定记录
 
 - 2026-12-25：负责人确认设计稿（「没有问题」），§9 全部 13 条裁定照准——含裁定 11（md 预览远程图片保持不加载，不改全局 CSP，要放开另行裁定）。
+- 2026-12-25 静态预览第一轮反馈：「预览和源码按钮放在最右边」——已改预览、§5.11 与计划 Task 13（工具栏顺序：最右恒为「预览 / 源码」切换，其左侧依次是刷新与 dirty 提示〔仅 HTML 预览态〕）。
+- 2026-12-25 静态预览第二轮确认（「没有问题」）：定值清单已回填 §5.14（预览文件 `.omo/previews/2026-12-25-file-module-optimization.html`，gitignored）。
 
 ## 附录 B：Builder Check（2026-12-25，独立评审 subagent `ses_d550cb4deffeeiecSAQ74xyoDv`）
 

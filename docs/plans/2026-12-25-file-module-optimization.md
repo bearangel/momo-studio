@@ -544,8 +544,8 @@ export function PreviewToolbar(props: {
 }): JSX.Element;
 ```
 - 容器类按 Task 1 清单（例：`flex h-[32px] shrink-0 items-center justify-between gap-2 border-b border-subtle bg-surface-1 px-2`，以清单为准），`data-testid="preview-toolbar"`。
-- 左：`<Segmented<'preview' | 'source'> aria-label="视图切换" options={[{ value: 'preview', label: '预览' }, { value: 'source', label: '源码' }]} value={view} onChange={onViewChange} />`（`../ui/Segmented`）。
-- 右（仅 `previewKind === 'html' && view === 'preview'`）：`dirty && <span data-testid="html-preview-dirty-hint" className="text-xs text-status-warning">有未保存的修改，预览的是磁盘上的版本</span>` + `<IconButton aria-label="刷新预览" size="sm" onClick={onReload}><RotateCw size={16} strokeWidth={1.75} aria-hidden /></IconButton>`。
+- 最右（**恒贴最右**，2026-12-25 负责人预览反馈）：`<Segmented<'preview' | 'source'> aria-label="视图切换" options={[{ value: 'preview', label: '预览' }, { value: 'source', label: '源码' }]} value={view} onChange={onViewChange} />`（`../ui/Segmented`）。
+- 切换左侧（仅 `previewKind === 'html' && view === 'preview'`）：`dirty && <span data-testid="html-preview-dirty-hint" className="text-xs text-status-warning">有未保存的修改，预览的是磁盘上的版本</span>` + `<IconButton aria-label="刷新预览" size="sm" onClick={onReload}><RotateCw size={16} strokeWidth={1.75} aria-hidden /></IconButton>`；其余预览类型的工具栏左侧为空。
 
 - [ ] **Step 1: 写失败测试**：渲染含「预览」「源码」两个 radio（`getByRole('radio', { name: '源码' })`），点击调 `onViewChange('source')`；`previewKind='html' | view='preview' | dirty` → dirty 提示在 + 点「刷新预览」调 `onReload`；`dirty=false` → 无提示但刷新按钮在；`view='source'` 或 `previewKind='markdown'` → 无刷新按钮 / 无提示。
 - [ ] **Step 2: 跑测试确认失败**：`cd renderer && npx pnpm@9.0.0 vitest run src/components/editor/PreviewToolbar.test.tsx`。
@@ -635,3 +635,7 @@ export function PreviewToolbar(props: {
 ## 执行期修订
 
 （执行中偏离处记在这里。）
+
+### Task 1 修订（2026-12-25）
+
+- 负责人预览第一轮反馈「预览和源码按钮放在最右边」：预览 HTML、设计 §5.11 / 附录 A 与本计划 Task 13 的工具栏左右顺序改为「**最右恒为预览 / 源码切换**；其左侧依次是刷新按钮与 dirty 提示（仅 HTML 预览态）；其余预览类型工具栏左侧为空」。
