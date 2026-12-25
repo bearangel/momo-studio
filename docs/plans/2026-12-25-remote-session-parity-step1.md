@@ -185,13 +185,21 @@
   export interface AggregateOptions { ext?: boolean; agentLabel?: (sender: string) => AgentLabel | null }
   /** 内部帧：线上帧 + 整帧首事件的 rowid（帧页开窗用，不上协议） */
   export type AggregatedFrame = RemoteViewFrame & { firstRowid: number };
-  export function aggregateFrames(rows: FrameEventRow[], opts?: AggregateOptions): AggregatedFrame[];
-  export function aggregateTail(rows: FrameEventRow[], opts?: AggregateOptions): TailAggregate;   // frames: AggregatedFrame[]
+  /** 既有签名不变：返回线上帧（不带 firstRowid），ext 关闭时输出与改前逐字相同 */
+  export function aggregateFrames(rows: FrameEventRow[], opts?: AggregateOptions): RemoteViewFrame[];
+  /** 新增：帧页开窗用（Task 4 的 assembleFramePage 消费；上线前剥掉 firstRowid） */
+  export function aggregateFramesDetailed(rows: FrameEventRow[], opts?: AggregateOptions): AggregatedFrame[];
+  export interface TailAggregate {
+    frames: RemoteViewFrame[];                              // 线上帧（不带 firstRowid）
+    openStarts: ReadonlyMap<string, number>;                // 既有：未终态帧 frameId → 帧首 rowid
+    firstRowids: ReadonlyMap<string, number>;               // 新增：frameId → 帧首 rowid
+  }
+  export function aggregateTail(rows: FrameEventRow[], opts?: AggregateOptions): TailAggregate;
   ```
+  执行期订正：原写法让 `aggregateFrames / aggregateTail` 直接返回带 `firstRowid` 的帧——既有二十余条用例对帧对象做精确 `toEqual`，那会迫使他们全部改写，与「既有用例一个不改」冲突。`firstRowid` 改由 `aggregateFramesDetailed` 与 `TailAggregate.firstRowids` 两条旁路给出。
 
 - [ ] **Step 1: 写失败测试**（增补到 `tests/hub/view-frames.test.ts`，新 `describe('帧增量（ext）')`）。行构造沿用文件内既有 helper，补 `source` 列（本地行 `'local'`、远端来源的 owner 行 `'hub'`）：
-  - `ext` 缺省：同样输入下 `aggregateFrames(rows)` 与改前输出逐字段相同（对既有夹具断言 `toEqual` 一份硬编码期望），没有任何 `message` / `thinking` 帧、没有新字段键（`Object.keys` 断言）。内部字段 `firstRowid` 不在此列——它在两种模式下都带（比较时剔除；线上由 Task 4 剥掉）。
-  - **`firstRowid` 恒带**：帧页开窗（Task 4）靠它判断整帧，与 `ext` 无关。
+  - `ext` 缺省：同样输入下 `aggregateFrames(rows)` 与改前输出逐字段相同（对既有夹具断言 `toEqual` 一份硬编码期望），没有任何 `message` / `thinking` 帧、没有新字段键（`Object.keys` 断言）；`aggregateTail(rows).frames` 同理，且新增的 `firstRowids` 对每个帧都给出「该帧第一个事件的 `seq`」（`aggregateFramesDetailed` 的每帧 `firstRowid` 同值）——帧页开窗（Task 4）靠它判断整帧，与 `ext` 无关。
   - `ext: true`：
     - agent 消息 `m1` 的事件序 `thinking_delta` → `text_delta` → `final{status:'done'}`：产出 `kind:'message'` 帧（`frameId === 'msg:m1'`、`messageId === 'm1'`、`status === 'done'`、无 `content`）与 `kind:'thinking'` 帧（`frameId === 'think:m1'`、`messageId === 'm1'`、`streaming === false`、无 `content`）；思考正文的任何片段不出现在任何帧里。
     - 同序去掉 `final`：`message` 帧 `status === 'streaming'`；`thinking` 帧 `streaming === false`（正文已开始——`streaming` 为真**当且仅当**最近事件是思考增量且消息未终态，设计 §6.3；执行期订正：原写 `true` 与设计稿矛盾）。
@@ -201,12 +209,12 @@
     - `agentLabel: () => ({ slug: 'architect', name: '架构师' })` → agent 帧带 `senderSlug === 'architect'`、`senderName === '架构师'`；`agentLabel` 返回 `null` → 两字段都不带。
     - sender `'owner'` + `source 'hub'` 的 `direct_body{body:'你好'}` → `kind:'user'`、`origin:'owner'`、`frameId === '<messageId>'`、`content === '你好'`；`source 'local'` → `origin:'local'`。
     - sender `'system'` 的 `direct_body` → `kind:'text'`、`system === true`、`content` 为正文。
-    - 每个输出帧的 `firstRowid` 等于该帧第一个事件的 `seq`。
+    - `aggregateFramesDetailed` 每个输出帧的 `firstRowid`、以及 `aggregateTail().firstRowids`，等于该帧第一个事件的 `seq`（含 `message` / `thinking` 帧）。
   - `eventType` 并集扩两个类型后 `cd electron && npx pnpm@9.0.0 typecheck`（在仓库根执行）仍退 0。
 
 - [ ] **Step 2: 跑测试确认失败**（新用例红；既有用例此时因 `source` 缺列可能需要补 helper——补 helper 不改断言）。
 
-- [ ] **Step 3: 实现**。`aggregate()`：`owner` 判定不变；`TextAgg` 增 `system: boolean`、`source: string`；`message` / `thinking` 累加器各一（按 `messageId`）；`ext` 为假时完全不进新逻辑。帧的 `seq` / `streaming` 规则照设计 §6.3 的两张表。`emit` 的返回帧带 `firstRowid: agg.firstRowid`。
+- [ ] **Step 3: 实现**。`aggregate()`：`owner` 判定不变；`TextAgg` 增 `system: boolean`、`source: string`；`message` / `thinking` 累加器各一（按 `messageId`）；`ext` 为假时完全不进新逻辑。帧的 `seq` / `streaming` 规则照设计 §6.3 的两张表。帧对象本身不带 `firstRowid`：`emit` 同时把 `agg.firstRowid` 记进内部映射，经 `aggregateFramesDetailed` 与 `TailAggregate.firstRowids` 两条旁路给出。
 
 - [ ] **Step 4: 跑测试确认通过**（文件内既有用例一个不改）。
 
@@ -240,7 +248,7 @@
 - [ ] **Step 3: 实现**。
   - `sessionEvents` 的 SELECT 增 `m.source AS source`，`toFrameEventRow` 透传。
   - `ext = protocolSupports(client?.hubProtoVer() ?? '', VIEW_FRAME_EXT_REQUIRED_MINOR) && client !== null`；`messages` 应答与 `tickFrames` 都按它传 `{ ext, agentLabel }`；发上线的帧剥掉 `firstRowid`。
-  - `assembleFramePage` 按设计 §7.1.2：`afterSeq` 向前升序开窗；`fromSeq` / 最新页向后降序开窗，丢掉 `firstRowid` 落在窗口首行之前的帧，不足 `limit` 帧就续读；单次读取行数有上界（沿 `FRAME_ROWS_CAP`），到上界仍不足则返回已有的整帧并 `hasMore: true`。`subscribe` 里的 `openStarts` 种子仍读尾窗，不改。
+  - `assembleFramePage` 改用 Task 3 的 `aggregateFramesDetailed`（帧带 `firstRowid`），应答前剥掉 `firstRowid`；`tickFrames` 继续用 `aggregateTail`（线上帧不带 `firstRowid`）。按设计 §7.1.2：`afterSeq` 向前升序开窗；`fromSeq` / 最新页向后降序开窗，丢掉 `firstRowid` 落在窗口首行之前的帧，不足 `limit` 帧就续读；单次读取行数有上界（沿 `FRAME_ROWS_CAP`），到上界仍不足则返回已有的整帧并 `hasMore: true`。`subscribe` 里的 `openStarts` 种子仍读尾窗，不改。
 
 - [ ] **Step 4: 跑测试确认通过**（既有用例不改；原尾窗语义若有用例固化了「翻到窗口尽头回空页」，按新事实改写该一条并在提交说明里点名）。
 
