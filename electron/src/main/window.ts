@@ -4,6 +4,7 @@ import path from 'node:path';
 import { logger } from './logger';
 import { loadWindowState, saveWindowState, clampToDisplays } from './window-state';
 import { attachRendererDiagnostics } from './renderer-diagnostics';
+import { isAllowedPreviewNavigation } from './window-preview-nav';
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL; // e.g. http://localhost:5173
 
@@ -68,6 +69,24 @@ export function createMainWindow(): BrowserWindow {
     if (isAppUrl(url)) return;
     event.preventDefault();
     void shell.openExternal(url);
+  });
+  // 子 frame 导航闸（设计 2026-12-25 §5.7 / §5.13）：预览上下文（被导航 frame
+  // 或父链含 momo-file://workspace/… 预览 frame，含页面自建嵌套 iframe）内只放行
+  // 工作空间内 .html / .htm 目标；外链 / 其它 scheme / meta refresh / 嵌套 iframe
+  // 指外网一律 preventDefault；插件面板等非预览 iframe 与主 frame 不介入。
+  win.webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) return;
+    const chain: string[] = [];
+    let f = details.frame ?? details.initiator ?? null;
+    while (f) {
+      try {
+        chain.push(f.url);
+      } catch {
+        /* frame 已销毁 */
+      }
+      f = f.parent;
+    }
+    if (!isAllowedPreviewNavigation(chain, details.url)) details.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
     // window.open（含 renderer SafeAnchor 拦截器）统一转系统浏览器，不开新 BrowserWindow
