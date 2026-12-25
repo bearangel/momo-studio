@@ -154,6 +154,19 @@ describe('MiddlePanel 0-ws 主区引导（T2 改造：嵌入表单退役为按�
   });
 });
 
+// 隔离验收 D1 回归锁：files 视图包装层是 CodeEditor 滚动容器的 flex 祖先——缺 min-w-0 时
+// 20+ 个 shrink-0 tab 的 min-content 宽（约 2501px）会沿祖先链上传，滚动容器被撑到同宽，
+// scrollWidth === clientWidth → 永不判溢出、箭头不出现、整页被推出屏幕。
+describe('MiddlePanel files 视图包装层宽度约束（验收 D1 回归锁）', () => {
+  it('files 视图包装层带 min-w-0', () => {
+    useWorkspaceStore.setState({ workspaces: [mkWs('w1')], activeWorkspaceId: 'w1' });
+    useUiStore.setState({ activeView: 'files' });
+    render(ui());
+    const wrapper = screen.getByTestId('code-editor-stub').parentElement as HTMLElement;
+    expect(wrapper).toHaveClass('flex-1', 'flex', 'min-w-0');
+  });
+});
+
 describe('MiddlePanel workgroups 视图独立于工作空间（D1 前置契约，UC8）', () => {
   it('无 workspace + workgroups 视图 → WorkgroupView 渲染（不被创建引导拦截）', () => {
     useUiStore.setState({ activeView: 'workgroups' });

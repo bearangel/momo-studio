@@ -189,6 +189,25 @@ describe('CodeEditor 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14
     expect(screen.queryByTestId('tab-scroll-right')).not.toBeInTheDocument();
   });
 
+  it('flex 祖先链带 min-w-0（宽度约束契约，隔离验收 D1 回归锁）', () => {
+    const { container } = render(<CodeEditor />);
+    const scroller = screen.getByTestId('editor-tab-scroll');
+    const tabRow = scroller.parentElement as HTMLElement;
+    const root = container.firstElementChild as HTMLElement;
+    // 滚动容器自身：flex-1 + min-w-0
+    expect(scroller).toHaveClass('min-w-0', 'flex-1');
+    // tab 行：min-w-0，不把 shrink-0 tab 的 min-content 宽传给上层
+    expect(tabRow).toHaveClass('flex', 'items-center', 'min-w-0');
+    // CodeEditor 根容器：min-w-0（与 MiddlePanel files 包装层一起把宽度钉在父容器内）
+    expect(root).toHaveClass('flex-1', 'flex', 'flex-col', 'min-w-0');
+
+    // 空态根容器同样带 min-w-0
+    act(() => {
+      useEditorStore.setState({ tabs: [], activeTab: null, pendingFileNotice: null });
+    });
+    expect(container.firstElementChild).toHaveClass('flex', 'flex-1', 'flex-col', 'min-w-0');
+  });
+
   it('tab 根元素带 shrink-0（不被挤压，类名契约）', () => {
     render(<CodeEditor />);
     const tabEls = screen.getAllByRole('tab');

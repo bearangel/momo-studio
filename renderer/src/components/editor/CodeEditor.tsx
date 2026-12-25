@@ -162,7 +162,7 @@ export function CodeEditor() {
   // 无 tab 且无不可预览占位时显示空状态（v2.2：顶部补恢复按钮行，收起时侧边栏入口不丢失）
   if (isEmptyEditor) {
     return (
-      <div className="flex flex-1 flex-col">
+      <div className="flex flex-1 flex-col min-w-0">
         <div className="flex h-[30px] shrink-0 items-center border-b border-subtle bg-surface-1 px-1.5">
           <SidebarRestoreButton />
         </div>
@@ -174,9 +174,11 @@ export function CodeEditor() {
   }
 
   return (
-    <div className="flex-1 flex flex-col" onKeyDown={handleKeyDown}>
+    // min-w-0：flex 祖先链宽度约束——缺它时 shrink-0 tab 的 min-content 宽会沿祖先上传，
+    // .editor-tab-scroll 被撑到同宽（scrollWidth === clientWidth）导致永不判溢出（验收 D1）
+    <div className="flex-1 flex flex-col min-w-0" onKeyDown={handleKeyDown}>
       {/* Tab 栏：恢复按钮不参与滚动；左右箭头仅溢出时出现；tab 装在独立横向滚动容器内 */}
-      <div className="flex items-center bg-surface-1 border-b border-subtle">
+      <div className="flex items-center min-w-0 bg-surface-1 border-b border-subtle">
         {/* 收起时恢复按钮停靠 tab 行首位（参与 flex 布局，tab 右移不遮挡，spec D3） */}
         <SidebarRestoreButton />
         {scrollState.overflow && (

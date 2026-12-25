@@ -189,9 +189,10 @@ export function MiddlePanel() {
   }
 
   // files 视图：文件树在 ViewSidebar，主区仅编辑器
+  // min-w-0：CodeEditor 滚动容器的 flex 祖先——缺它时 tab 行 min-content 宽撑破布局（验收 D1）
   if (activeView === 'files') {
     return (
-      <div className="flex-1 flex">
+      <div className="flex-1 flex min-w-0">
         <CodeEditor />
       </div>
     );
