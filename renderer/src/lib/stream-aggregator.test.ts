@@ -5,7 +5,10 @@
 // 此前硬编码 status='done'，失败流的错误状态与 error 文本被整个丢弃，
 // agent 失败时 UI 只剩一个空的"流式中"气泡，真实错误不可见。
 import { describe, it, expect } from 'vitest';
-import { aggregateEvents } from './stream-aggregator';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { aggregateEvents, THINKING_TRUNCATED_SEQ, isSyntheticMarkerSeq } from './stream-aggregator';
 import type { MessageEventRow } from '../ipc/types';
 
 function ev(seq: number, eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
@@ -648,5 +651,23 @@ describe('aggregateEvents：非终态 dispatched（派发不等待）', () => {
     const s = aggregateEvents([dispatchStart('c1'), dispatchResult('c1', 'dispatched'), final('done')]);
     expect(s.dispatches[0]!.status).toBe('dispatched');
     expect(s.segments[0]).toMatchObject({ kind: 'dispatch', status: 'dispatched' });
+  });
+});
+
+describe('合成标记阈值（镜像主进程 event-projection.ts）', () => {
+  it('THINKING_TRUNCATED_SEQ 与主进程同名常量数值相等（同步锁——两侧必须同一次提交一起改）', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(
+      path.join(here, '../../..', 'electron/src/main/storage/messages/event-projection.ts'),
+      'utf-8',
+    );
+    const m = /export const THINKING_TRUNCATED_SEQ = ([\d_]+);/.exec(src);
+    expect(m).not.toBeNull();
+    expect(THINKING_TRUNCATED_SEQ).toBe(Number(m![1]!.replace(/_/g, '')));
+  });
+
+  it('isSyntheticMarkerSeq：小于阈值为 false，大于等于阈值为 true', () => {
+    expect(isSyntheticMarkerSeq(THINKING_TRUNCATED_SEQ - 1)).toBe(false);
+    expect(isSyntheticMarkerSeq(THINKING_TRUNCATED_SEQ)).toBe(true);
   });
 });

@@ -11,6 +11,19 @@
 import type { MessageEventRow, TodoItem } from '../ipc/types';
 import { stripHiddenContext } from './text-hygiene';
 
+/**
+ * 合成标记事件的序号阈值（镜像主进程 `storage/messages/event-projection.ts` 的同名常量）：
+ * 序号达到这个阈值的事件不是数据库里落盘的真实事件，而是线协议合成的标记
+ * （生产上只有 `thinking_truncated`）；真实事件的序号由数据库计数器分配，是小整数。
+ * 两侧数值由 `stream-aggregator.test.ts` 的同步锁钉住——必须同一次提交一起改。
+ */
+export const THINKING_TRUNCATED_SEQ = 1_000_000_000;
+
+/** 判定事件序号是否为合成标记（序号 ≥ 阈值）。 */
+export function isSyntheticMarkerSeq(seq: number): boolean {
+  return seq >= THINKING_TRUNCATED_SEQ;
+}
+
 export interface AggregatedToolCall {
   callId: string;
   toolName: string;
