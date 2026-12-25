@@ -137,7 +137,7 @@ describe('migration 099 Momo 看板任务修改 / 取消工具回填（64 → 66
 
   it('用例 E：099 注册为顺延迁移（末位哨兵）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(99);
+    expect(versions).toContain(99);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

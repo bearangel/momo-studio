@@ -69,7 +69,7 @@ describe('migration 096 —— 注册与升级兼容', () => {
         .get('p-095') as { stream_idle_timeout_sec: number | null };
       expect(rowBefore096.stream_idle_timeout_sec).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
+      expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
       expect(new Set(versions).size).toBe(versions.length);
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {

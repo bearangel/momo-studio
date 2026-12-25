@@ -120,7 +120,7 @@ function countOverrides(db: DB): number {
 describe('migration 097 —— 成员模型配置列、密钥归属列与会话临时模型表', () => {
   it('097 注册在 MIGRATIONS，链升序且无重复（末位哨兵随 099 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
+    expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
     // 版本有序（runner 依赖升序执行）

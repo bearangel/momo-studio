@@ -83,7 +83,7 @@ function seedSession(db: DB, teamId: string | null): void {
 describe('迁移 094 — 团队附加能力与会话团队归属', () => {
   it('已注册（末位哨兵随迁移 099 移交）', () => {
     const all = loadMigrations().map((m) => m.version);
-    expect(all[all.length - 1]).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
+    expect(all[all.length - 1]).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     expect(migration94().sql).toContain('team_capabilities');
   });
 

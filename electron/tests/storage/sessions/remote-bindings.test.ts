@@ -6,12 +6,13 @@
 //       upsertRemoteOwner 覆盖语义与未知会话查询。
 //
 // DB 隔离沿用仓库既定模式：临时用户数据目录 + runMigrations() + closeDb()。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
+import { loadMigrations } from '../../../src/main/storage/migrations';
 import { createWorkspace } from '../../../src/main/workspace/crud';
 import { insertSession, deleteSession } from '../../../src/main/storage/sessions/repo';
 import {
@@ -64,6 +65,15 @@ function columnNames(table: string): string[] {
 }
 
 describe('迁移 100 与远端会话仓库', () => {
+  it('用例 E：100 注册为末位迁移', () => {
+    const versions = loadMigrations().map((m) => m.version);
+    expect(versions.at(-1)).toBe(100);
+    // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
+    expect(new Set(versions).size).toBe(versions.length);
+    // 版本有序（runner 依赖升序执行）
+    expect(versions).toEqual([...versions].sort((a, b) => a - b));
+  });
+
   it('迁移后两张表存在，human_requests 有 remote_session_ref 列', () => {
     expect(tableExists('session_remote_bindings')).toBe(true);
     expect(tableExists('session_remote_owners')).toBe(true);
@@ -100,20 +110,28 @@ describe('迁移 100 与远端会话仓库', () => {
 
   it('更新绑定行三值并 bump updated_at', async () => {
     const sessionId = await seedSession();
-    const created = insertRemoteBinding({
-      sessionId,
-      origin: 'direct',
-      nodeId: 'node-1',
-      groupId: 'g1',
-      workspaceName: '投标项目部',
-    });
-    updateRemoteBinding(sessionId, { remoteSessionId: 'rs-1', lastRemoteSeq: 42, gone: true });
-    const updated = getRemoteBinding(sessionId);
-    expect(updated).not.toBeNull();
-    expect(updated!.remoteSessionId).toBe('rs-1');
-    expect(updated!.lastRemoteSeq).toBe(42);
-    expect(updated!.gone).toBe(true);
-    expect(updated!.updatedAt).toBeGreaterThanOrEqual(created.createdAt);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const created = insertRemoteBinding({
+        sessionId,
+        origin: 'direct',
+        nodeId: 'node-1',
+        groupId: 'g1',
+        workspaceName: '投标项目部',
+      });
+      vi.setSystemTime(1_001_000);
+      updateRemoteBinding(sessionId, { remoteSessionId: 'rs-1', lastRemoteSeq: 42, gone: true });
+      const updated = getRemoteBinding(sessionId);
+      expect(updated).not.toBeNull();
+      expect(updated!.remoteSessionId).toBe('rs-1');
+      expect(updated!.lastRemoteSeq).toBe(42);
+      expect(updated!.gone).toBe(true);
+      expect(updated!.updatedAt).toBeGreaterThan(created.updatedAt);
+      expect(updated!.updatedAt).toBe(created.updatedAt + 1000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('remote_session_id 唯一索引：可按它命中，重复写入抛 UNIQUE 约束错误', async () => {

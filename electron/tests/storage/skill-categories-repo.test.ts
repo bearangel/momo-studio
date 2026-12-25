@@ -72,7 +72,7 @@ describe('skill_categories repo', () => {
 
   it('迁移 095 已注册进迁移链（末位哨兵随迁移 099 移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
+    expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     expect(versions.filter((v) => v === 95)).toHaveLength(1);
     // 链升序（与兄弟哨兵用例同款断言——runner 依赖升序执行）
     expect(versions).toEqual([...versions].sort((a, b) => a - b));
