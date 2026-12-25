@@ -1,0 +1,87 @@
+# 会话底部悬浮输入框设计（2026-12-25）
+
+> 状态：已批准（静态预览 `.omo/previews/2026-12-25-session-input-floating-v3.html` 经负责人确认）
+> 范围：renderer 单侧（`InputToolbar` / `MentionInput` / `MiddlePanel` / `RichComposer`）；主进程 / IPC / 数据库零改动。
+
+## 1. 背景与意图
+
+会话页底部原来是两条通栏灰底带：`InputToolbar`（五个文字选择按钮 + 成员按钮）和 `MentionInput`（`border-t bg-surface-1 p-3`，输入卡片撑满整列）。负责人希望参考 DeepSeek 的形态——**输入框与工具同在底部居中的一张悬浮卡片里，宽度用百分比适应不同屏幕**，并在评估预览后确定：
+
+1. 去掉通栏灰底与横向分隔线，画布延续到窗口底部；整张输入卡片居中悬浮。
+2. 底行工具改为**仅图标 + 悬停提示**（五个：Agent / 技能 / 文件 / 会话 / 任务），宽度用百分比（72%）不写死。
+3. **删除「成员」按钮**：会话标题旁的对象 / 团队胶囊（`SessionTargetCapsule`）已能打开成员浮层，更合理。
+4. **删除回形针（从电脑导入）按钮**：点「文件」按钮打开的菜单底部已有「从电脑导入…」入口（`pinnedImportVisible` 行），拖拽 / 粘贴导入照旧。
+
+## 2. 目标与非目标
+
+**目标**
+- 统一悬浮输入框视觉与结构：一张 `rounded-xl` 卡片内含输入区、五个仅图标工具按钮、停止按钮。
+- 所有宽度按主列百分比（72%）计算，不设 px 固定宽度 / 上下限。
+- 保持既有输入、菜单、草稿、发送失败提示、只读态、停止按钮、导入管线行为不变。
+- 成员浮层仍可从标题旁胶囊打开；「从电脑导入…」仍可从文件菜单打开。
+
+**非目标**
+- 不改 `HumanRequestPanel`（人工请求卡）布局与挂载位置（仍悬在输入列上方、不在本次范围）。
+- 不改远端会话面板（`RemoteSessionPanel` / `RemoteSteerComposer`）。
+- 不改 `MembersPanel` 本体与标题胶囊的打开逻辑。
+- 不改导入管线、`@`/`#`/`/` 菜单数据源与能力合并。
+- 不改主进程、IPC、数据库、测试夹具数据。
+
+**反目标**
+- 给悬浮框加 px 固定宽度或 `max-w-[Npx]` 上限。
+- 保留通栏灰底 / 通栏分隔线 / 独立工具条。
+- 保留成员按钮或回形针按钮。
+- 用原生 `title` 与自定义 Tooltip 双重提示（工具按钮只走现有 `Tooltip` 组件）。
+- 让工具按钮文字标签重新出现（仅图标 + 悬停名称）。
+
+## 3. 已批准的方案与取舍
+
+三个候选：A 只收窄输入卡片（工具条仍通栏，左右边不齐）；B 整条底部操作区收成一列（工具条仍在卡片外、但居中）；C 工具条并入卡片底行（最像 DeepSeek、改动最大）。负责人选择「统一悬浮框 + 仅图标」，并在第二轮要求删除成员按钮与回形针。最终落地方案 = **C 的融合形态**：一张悬浮卡片承载输入区 + 仅图标工具 + 停止；没有独立工具条；画布延续到底。
+
+## 4. 定值清单（落码与验收合同，来自已批准预览 v3）
+
+### 4.1 悬浮外层与输入列（`MentionInput` 根）
+- 根容器：`relative shrink-0 pb-4`（底部 16px 留白；透明背景、无 `border-t`、无 `bg-surface-1`、无内边距修饰的灰带）。
+- 输入列：`relative mx-auto w-[72%]`（宽度 = 主列百分比；不写死 px、无 `min-w`/`max-w` 上限）。
+- 菜单、提示行与卡片都在输入列内；`@` 菜单在原根部的 `bottom-full left-3 right-3 mb-1` 改为列内的 `bottom-full left-0 right-0 mb-2`（与卡片同宽，上方 8px）。
+
+### 4.2 悬浮卡片
+- 类名：`relative rounded-xl border bg-surface-2 shadow-lg focus-within:border-focus transition-colors`；拖拽态 `border-dashed border-focus`；暗色阴影加深（预览定值：`dark:shadow-[0_12px_24px_-6px_rgba(0,0,0,0.55),0_4px_8px_-4px_rgba(0,0,0,0.45)]`）。
+- 文本编辑面（`RichComposer`）：`px-3.5 pt-2.5`（左右 14px、上 10px；原 `px-3 pt-2`），`min-h-[2.6rem]` 不变。
+- 底行：`flex items-end gap-1 px-2.5 pb-2.5`（左右 10px、底 10px、间距 4px）。
+
+### 4.3 工具按钮
+- 五个仅图标选择按钮，定序不变：Agent / 技能 / 文件 / 会话 / 任务。
+- 每个：`h-7 w-7`（28×28）、`rounded-md`、`text-secondary`；hover `bg-surface-3 text-primary`；激活（`mentionScope === kind`）`bg-surface-active text-accent-600 dark:text-accent-300`；disabled `opacity-40 cursor-not-allowed`。图标 16px / `strokeWidth 1.75`。
+- 外层用现有 `Tooltip` 组件（`renderer/src/components/ui/Tooltip.tsx`），`content` 为：选择 Agent / 选择技能 / 引用文件 / 从电脑导入 / 引用其他会话 / 引用任务；保留 `aria-label`（Agent 等）与 `aria-pressed`；去掉原生 `title` 防双重提示。
+- 工具组容器 `inline-flex items-center gap-0.5`（2px）。
+- 删除「成员」按钮及其 props（`showMembers` / `onToggleMembers`）；`MiddlePanel` 仍通过标题胶囊的 `onOpenMembers` 渲染 `MembersPanel`。
+- 删除回形针按钮；保留 hidden `file input`（菜单「从电脑导入…」与拖拽/粘贴继续用）。
+- 停止按钮：保持既有 `IconButton`（28×28、`ml-auto`、hover 状态红、`title` 文案、显隐逻辑不变），位于底行最右。
+
+### 4.4 提示行
+- 发送失败提示行：改为 `px-1.5 pb-1.5 text-xs text-status-warning`（无 `border-t`）；内层图标+文字结构不变。仍在卡片正上方（`nextElementSibling === composerBox`）。
+- 命令提示行：`px-1.5 pb-1.5 text-xs text-secondary`（无 `border-t`），贴合悬浮形态。
+- 其余只读提示 / 命令进度 / 图片提示 / 能力提示保持原类名与内容（只读提示 `mb-2 text-xs text-tertiary inline-flex items-center gap-1` 有精确类名测试，保留）。
+- `composer-hydrating` / `composer-readonly` 占位框：`rounded-xl border border-subtle bg-surface-2`（与卡片同底色，避免透明画布上看不见）。
+
+## 5. 行为不变量
+
+- 五个工具按钮点击经 `bumpMentionTrigger(kind)` 触发（信号一次性消费、焦点不抢编辑器、零文本侵入），`mentionScope` 激活高亮不变。
+- 无选中会话（`!activeSessionId`）或会话只读（`activeSessionReadOnly`）时五个工具禁用；委派跟踪只读会话仍整体替换为只读占位（无编辑面、无卡片）。
+- `@` 菜单键盘导航、浏览器语义、空态文案、文件菜单固定「从电脑导入…」条目与 hidden input 触发不变。
+- `MiddlePanel` 不再渲染独立 `InputToolbar`；`showMembers` / `MembersPanel` / 背景遮罩仍由标题胶囊路径打开与关闭。
+- 会话切换 / 卸载清理草稿、菜单、scope、提示行等行为不变。
+
+## 6. 已知限制与接受项
+
+- 主列极窄（< ~560px）时文字占位符会自然折行；仅图标按钮仍能放下（72% ≈ 402px 时底行余量充足）。
+- 删除成员按钮后，`SessionTargetCapsule` 返回 null 的会话（无成员无团队且不可切换）不再有输入框侧的成员入口；负责人已确认接受。
+- 成员浮层仍覆盖 chat 列右侧（既有行为）。
+
+## 7. 验收
+
+- 单元测试：`InputToolbar.test.tsx`（仅图标 + Tooltip + 无成员）、`MentionInput.test.tsx`（悬浮列 / 卡片 / 无回形针 / 菜单导入入口 / 发送失败行类名 / 只读禁用 / 停止按钮）、`MiddlePanel.test.tsx`（不再挂独立工具条，胶囊开成员浮层仍通过）、`CycleScenario.test.tsx`（工具组新形态）。
+- 属性级对照已批准预览 v3 的定值清单（4.1–4.4）。
+- renderer 全量测试、typecheck、lint、build 通过；真实 App 截图与预览对照（P1 事后验收）。
+- 消费面矩阵 `.omo/feature-matrices/2026-12-25-session-floating-composer.md` W1–W5 回填。
