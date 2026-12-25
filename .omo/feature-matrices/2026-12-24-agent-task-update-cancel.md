@@ -93,7 +93,7 @@ grep -rnE "list[A-Z][a-zA-Z]*|候选|选择器|resource\.list|/ *命令|slash" e
 | 22 | `AgentCapabilityCard.tsx` | **不改代码** | — | **不改代码**：内置助手能力卡「任务」组多两行（目录派生） |
 | 23 | 能力面板（`capability-panel-model` / `capability-helpers`） | **不改代码**：「任务」类目 7 行 → 9 行，两行都不带伴随 | **不改代码、不自动启用**：存量自定义智能体由用户勾选（D8） | 同 22 |
 | 24 | preload / `types.d.ts`（界面 IPC） | **不改**：不新增界面通道（`task-op` 是子进程 ↔ 主进程的内部协议，不过 preload） | — | — |
-| 25 | `renderer/src/lib/board.ts` `isEditableStatus` | **不改**：界面编辑资格不变（Q-1 只关 agent 分档） | — | — |
+| 25 | `renderer/src/lib/board.ts` `isEditableStatus` | **不改**：界面编辑资格不变（排队中的任务 agent 可全字段改、界面仍锁定——Q-1 已定：保持宽） | — | — |
 | 26 | `EditTaskDialog.tsx` | **不改**：走共用函数，行为不变（既有测试为锁）；其补丁不带截止时间 / 分组 / 关系键，agent 入口这四类键的写路径见设计 §7 | — | — |
 | 27 | 看板列表 / 详情 / 任务 store | **不改**：刷新口径与 `create_task` 一致（已知限制，设计 §10） | — | — |
 | 28 | 回归锁 | **改 / 新增**：见设计 §11 | — | — |
@@ -121,7 +121,7 @@ grep -rnE "list[A-Z][a-zA-Z]*|候选|选择器|resource\.list|/ *命令|slash" e
 | `task/ipc.handlers.ts:183` `assertBoardGroupValid`（分组三重校验） | **不改或抽成叶子**：agent 入口的 `groupId` 校验与它同源（留给实现者，设计 §12） |
 | `task/executor.ts` `validateTarget` | 矩阵行 12（Builder Check B3）：抽成可共用函数 |
 | `hub/dispatch-submit.ts`（`pending` 行先落库后派发） | 矩阵行 13（Builder Check B1）：跨节点守卫按执行位置判，`pending` 行整体拒绝 |
-| `renderer/src/lib/board.ts` `isEditableStatus` | 矩阵行 25（Builder Check 指出「与界面不一致」）：界面不改；差异提到 Q-1 |
+| `renderer/src/lib/board.ts` `isEditableStatus` | 矩阵行 25（Builder Check 指出「与界面不一致」）：界面不改；差异按 Q-1（已定：保持宽）记录 |
 | `EditTaskDialog.tsx:186-202`（补丁字段） | 矩阵行 26（Builder Check B6）：截止时间 / 分组 / 关系键没有弹窗校验可共用，写路径见设计 §7 |
 | `CapabilityPanel.tsx` `toggleRow` | 矩阵行 21（Builder Check B4）：不挂多宿主伴随，渲染层零改动 |
 | `electron/resources/skills/create-agent/references/tool-catalog.md` | 矩阵行 19（Builder Check B9）：补两行 |
