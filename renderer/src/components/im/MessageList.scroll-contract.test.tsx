@@ -35,12 +35,17 @@ const captured = vi.hoisted(() => ({
   lastProps: null as Record<string, unknown> | null,
   /** scrollToIndex 调用记录（桥定位断言） */
   scrollToIndexCalls: [] as Array<{ index: number | 'LAST'; align?: string }>,
+  /** 实例挂载次数（key 变化重挂的观测面——前置拼接重挂断言用） */
+  mountCount: 0,
 }));
 
 vi.mock('react-virtuoso', async () => {
   const React = await vi.importActual<typeof import('react')>('react');
   const FakeVirtuoso = React.forwardRef<unknown, Record<string, unknown>>((props, ref) => {
     // hooks 先行（零参短路返回在前会违反 rules-of-hooks）
+    React.useEffect(() => {
+      captured.mountCount += 1;
+    }, []);
     React.useImperativeHandle(
       ref,
       () => ({
@@ -73,7 +78,7 @@ vi.mock('react-virtuoso', async () => {
       | ((index: number, item: unknown) => React.Key)
       | undefined;
     return (
-      <div className={props.className as string | undefined}>
+      <div className={props.className as string | undefined} data-virtuoso-scroller="">
         {Header ? <Header /> : null}
         {(data ?? []).map((row, i) => (
           <React.Fragment key={computeItemKey?.(fii + i, row) ?? i}>
@@ -199,6 +204,7 @@ function followOutput(isAtBottom: boolean): 'auto' | false {
 beforeEach(() => {
   captured.lastProps = null;
   captured.scrollToIndexCalls.length = 0;
+  captured.mountCount = 0;
   sessionState.activeSessionId = 'sess-room';
   sessionState.loading = false;
   setMessages(baseScene());
@@ -473,5 +479,87 @@ describe('流式增长贴底（M2 兜底回接——stream 订阅 + atBottom 门
     fireStreamBatch();
     await waitRAF();
     expect(captured.scrollToIndexCalls).toHaveLength(0);
+  });
+});
+
+describe('heightEstimates 合同（行高估算 → 修大型会话底部弹跳）', () => {
+  it('向 Virtuoso 传入与 flatRows 等长同序的逐行高度估算（非负有限数）', () => {
+    render(<MessageList />);
+    const est = props().heightEstimates as number[];
+    expect(Array.isArray(est)).toBe(true);
+    expect(est).toHaveLength(3);
+    for (const h of est) {
+      expect(Number.isFinite(h)).toBe(true);
+      expect(h).toBeGreaterThan(0);
+    }
+    // owner 行按气泡估算：至少包含行内边距 + 文本行（> 32）
+    expect(est[0]).toBeGreaterThan(32);
+    // agent 组末行含组级状态行，估得比同组首行高
+    expect(est[2]).toBeGreaterThan(est[1] ?? 0);
+  });
+
+  it('行集变化（追加消息）→ 估算数组随 flatRows 重算并保持等长', () => {
+    const { rerender } = render(<MessageList />);
+    const before = props().heightEstimates as number[];
+    setMessages([...baseScene(), makeMsg({ id: 'own-2', sender: 'owner', body: '追加的新消息' })]);
+    rerender(<MessageList />);
+    const after = props().heightEstimates as number[];
+    expect(after).toHaveLength(4);
+    expect(after[0]).toBe(before[0]);
+  });
+});
+
+describe('前置拼接重挂（loadOlder 翻页 / 大数据量替换）', () => {
+  /** 给元素装几何桩（jsdom 无布局——锚点捕获只读 rect.top / rect.bottom） */
+  function setRect(el: Element, top: number, height: number): void {
+    Object.defineProperty(el, 'getBoundingClientRect', {
+      configurable: true,
+      value: () =>
+        ({
+          top,
+          bottom: top + height,
+          left: 0,
+          right: 400,
+          width: 400,
+          height,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        }) as unknown as DOMRect,
+    });
+  }
+
+  it('前置拼接时重挂 Virtuoso（key 代数变化 → 新实例带全量估算，initial 落点 0 由 scrollToIndex 回锚）', () => {
+    const { rerender } = render(<MessageList />);
+    const scroller = document.querySelector('[data-virtuoso-scroller]');
+    expect(scroller).not.toBeNull();
+    setRect(scroller!, 0, 500);
+    const rowEls = [...document.querySelectorAll('[data-ml-row]')];
+    expect(rowEls).toHaveLength(3);
+    // 视口顶 = 0：u1 顶部 −20（部分滚出视口），a1 顶部 80，a2 顶部 160
+    setRect(rowEls[0]!, -20, 100);
+    setRect(rowEls[1]!, 80, 80);
+    setRect(rowEls[2]!, 160, 80);
+    expect(captured.mountCount).toBe(1);
+
+    setMessages([makeMsg({ id: 'old-0', sender: 'owner', body: '更早的一条' }), ...baseScene()]);
+    rerender(<MessageList />);
+
+    // key 代数变化 → 重挂（新实例）：initialTopMostItemIndex 走 0（Ke 短路跳过 4 帧
+    // 隐藏态），锚点定位与旧画面遮罩由 layout effect 的 rAF 循环接管
+    expect(captured.mountCount).toBe(2);
+    expect(props().initialTopMostItemIndex).toBe(0);
+    expect(props().heightEstimates).toHaveLength(4);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX - 1);
+  });
+
+  it('无可见行锚点（如 jsdom 几何全 0）→ 不重挂，保留原 firstItemIndex 前置拼接语义', () => {
+    const { rerender } = render(<MessageList />);
+    expect(captured.mountCount).toBe(1);
+    setMessages([makeMsg({ id: 'old-0', sender: 'owner', body: '更早的一条' }), ...baseScene()]);
+    rerender(<MessageList />);
+    expect(captured.mountCount).toBe(1);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX - 1);
+    expect(props().initialTopMostItemIndex).toEqual({ index: 3, align: 'end' });
   });
 });

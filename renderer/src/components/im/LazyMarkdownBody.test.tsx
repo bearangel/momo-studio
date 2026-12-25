@@ -12,6 +12,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
 import { __resetLazyObserveForTest } from '../../lib/lazy-observe';
 import { LazyMarkdownBody, __resetLazyMarkdownForTest } from './LazyMarkdownBody';
+import { TimelineEstimateScope } from './TimelineEstimateScope';
+import { estimateMarkdownHeight } from '../../lib/timeline-height-estimate';
 
 vi.mock('./CodeBlock', () => ({
   CodeBlock: (props: { code: string; lang: string; deferHighlight?: boolean }) => (
@@ -78,6 +80,20 @@ describe('LazyMarkdownBody', () => {
     expect(plain.textContent).toBe('**粗体**');
     expect(container.querySelector('strong')).toBeNull();
     expect(container.querySelector('.md-body')).toBeNull();
+  });
+
+  it('时间线宽度上下文在场 → 纯文本降级占位按折行估算器预留 markdown 高度（水合不跳高）', () => {
+    const text = '1. **阶段性汇报**：\n\n- 修改了文件 A 的接口\n- 补齐自动化用例\n\n```bash\nnpm test -- --run\n```\n\n风险点：外部依赖版本约束待确认。';
+    const { rerender } = render(
+      <TimelineEstimateScope viewportWidth={804}>
+        <LazyMarkdownBody cacheKey="m-h">{text}</LazyMarkdownBody>
+      </TimelineEstimateScope>,
+    );
+    const expected = estimateMarkdownHeight(text, 804 * 0.9 - 32 * 0.9 - 24 - 2);
+    expect(screen.getByTestId('lazy-md-plain').style.height).toBe(`${expected}px`);
+    // 无 Scope（非时间线调用点）→ 不预留（行为保持原样）
+    rerender(<LazyMarkdownBody cacheKey="m-h2">{text}</LazyMarkdownBody>);
+    expect(screen.getByTestId('lazy-md-plain').style.height).toBe('');
   });
 
   it('IO 首次命中 → 升级 MarkdownBody（markdown 结构在场、纯文本 div 消失），观察解除', () => {
