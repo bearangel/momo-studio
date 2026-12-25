@@ -138,6 +138,17 @@ export function MiddlePanel() {
     setShowMembers(false);
   }, [activeSessionId]);
 
+  // 成员浮层键盘关闭路径（2026-12-25 删除输入框「成员」按钮后）：Escape 关闭；
+  // 鼠标路径仍由透明遮罩点击关闭
+  useEffect(() => {
+    if (!showMembers) return undefined;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setShowMembers(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showMembers]);
+
   // 资源库视图（v1.7：原 marketplace 视图统一为资源库，三源合并）：浏览/搜索/安装 agent/mcp/skill，不需要 workspace 上下文
   if (activeView === 'marketplace') {
     return <ResourceLibraryView />;

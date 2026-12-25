@@ -48,7 +48,7 @@ const PILL_SELECTED_CLASS = 'ring-1 ring-accent-500';
 
 /** 编辑器基类：placeholder 用 :empty 伪元素呈现；disabled 态条件追加 opacity-50（div 无 disabled 属性） */
 const ROOT_CLASS =
-  'w-full min-h-[2.6rem] max-h-48 overflow-y-auto bg-transparent px-3.5 pt-2.5 text-sm text-primary focus:outline-none empty:before:content-[attr(data-placeholder)] empty:before:text-disabled disabled:opacity-50';
+  'w-full min-h-[3.125rem] max-h-48 overflow-y-auto bg-transparent px-3.5 pt-2.5 text-sm text-primary focus:outline-none empty:before:content-[attr(data-placeholder)] empty:before:text-disabled disabled:opacity-50';
 
 /**
  * image pill 的内联图标（lucide-react 是 React 组件，而 pill DOM 是本组件

@@ -1619,7 +1619,7 @@ export function MentionInput() {
             readOnly
               ? '会话只读'
               : activeSessionId
-                ? '输入消息，Enter 发送。也可以点上方按钮选择引用'
+                ? '有什么可以帮你的？Enter 发送，Shift+Enter 换行'
                 : '请先选择房间'
           }
           ariaLabel="消息输入框"

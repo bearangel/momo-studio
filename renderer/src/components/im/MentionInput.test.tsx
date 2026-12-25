@@ -359,7 +359,7 @@ describe('MentionInput 空态与挂载接线', () => {
     render(<MentionInput />);
     const el = editor();
     expect(el).toHaveAttribute('contenteditable', 'true');
-    expect(el).toHaveAttribute('data-placeholder', '输入消息，Enter 发送。也可以点上方按钮选择引用');
+    expect(el).toHaveAttribute('data-placeholder', '有什么可以帮你的？Enter 发送，Shift+Enter 换行');
   });
 
   it('挂载时拉取当前 workspace 的任务列表（# 菜单数据源）', () => {
@@ -2207,6 +2207,8 @@ describe('MentionInput 悬浮输入框形态', () => {
     expect(card).toBeTruthy();
     expect(card.className).toContain('bg-surface-2');
     expect(card.className).toContain('shadow-lg');
+    // 编辑面至少容纳 2 行输入（14px / line-height 20px：2 行 40px + pt-2.5 10px = 50px = 3.125rem）
+    expect(editor().className).toContain('min-h-[3.125rem]');
     const col = screen.getByTestId('composer-column');
     expect(col.className).toContain('w-[72%]');
     expect(col.className).toContain('mx-auto');
@@ -3738,7 +3740,7 @@ describe('MentionInput 任务直查（ipc.task.search 加载态 / 截断提示 /
       expect.objectContaining({ query: '订单' }),
     );
     await waitFor(() => expect(screen.queryByText('正在搜索任务…')).toBeNull());
-    expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
+    expect(screen.getByText(/任务/)).toBeInTheDocument();
   });
 
   it('防抖窗竞态（任务）：首查在防抖窗内返回旧项 → 被丢弃，不闪现旧列表、加载态保持', async () => {

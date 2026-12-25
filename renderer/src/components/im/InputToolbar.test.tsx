@@ -71,7 +71,7 @@ beforeEach(() => {
 });
 
 describe('InputToolbar', () => {
-  it('渲染五个仅图标选择按钮（定序）+ 五个 Tooltip；无成员按钮、无可见文字、无原生 title', () => {
+  it('渲染五个仅图标选择按钮（定序）；无成员按钮、无可见文字、无原生 title、初始无 Tooltip 文案污染 DOM', () => {
     render(<InputToolbar disabled={false} />);
     const buttons = screen.getAllByRole('button');
     expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(SELECTOR_LABELS);
@@ -82,7 +82,26 @@ describe('InputToolbar', () => {
       expect(b).not.toHaveAttribute('title');
     }
     expect(screen.queryByRole('button', { name: '成员' })).toBeNull();
-    expect(screen.getAllByRole('tooltip').map((t) => t.textContent)).toEqual(SELECTOR_TIPS);
+    expect(screen.queryAllByRole('tooltip')).toHaveLength(0);
+    for (const tip of SELECTOR_TIPS) expect(screen.queryByText(tip)).toBeNull();
+  });
+
+  it('悬停 / 聚焦各工具按钮显示对应 Tooltip（名称），离开 / 失焦后移除', () => {
+    render(<InputToolbar disabled={false} />);
+    SELECTOR_LABELS.forEach((label, i) => {
+      const btn = screen.getByRole('button', { name: label });
+      const wrap = btn.parentElement as HTMLElement;
+      fireEvent.mouseEnter(wrap);
+      expect(screen.getByRole('tooltip')).toHaveTextContent(SELECTOR_TIPS[i]!);
+      expect(btn).toHaveAttribute('aria-describedby', screen.getByRole('tooltip').id);
+      fireEvent.mouseLeave(wrap);
+      expect(screen.queryByRole('tooltip')).toBeNull();
+    });
+    const skill = screen.getByRole('button', { name: '技能' });
+    fireEvent.focus(skill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('选择技能');
+    fireEvent.blur(skill);
+    expect(screen.queryByRole('tooltip')).toBeNull();
   });
 
   it('创建任务按钮已下线', () => {
