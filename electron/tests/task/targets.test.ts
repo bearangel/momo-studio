@@ -109,6 +109,23 @@ describe('taskTargetError（executor 与 agent 入口共用）', () => {
     expect(msg).toBe('目标团队已解散: no-such-team');
   });
 
+  it('团队存在但属于别的空间 → 文案以「目标团队不属于本工作空间: 」开头（assigned 通过也不提前返回）', () => {
+    const foreignTeamId = 'foreign-team-1234567890';
+    getDb()
+      .prepare(
+        `INSERT INTO teams (id, workspace_id, name, leader_instance_id) VALUES (?, 'ws2', ?, 'inst2')`,
+      )
+      .run(foreignTeamId, '别的空间团队');
+    const msg = taskTargetError(base({ targetTeamId: foreignTeamId }));
+    expect(msg).not.toBeNull();
+    expect(msg!.startsWith('目标团队不属于本工作空间: ')).toBe(true);
+    expect(msg).toBe(`目标团队不属于本工作空间: ${foreignTeamId.slice(0, 12)}`);
+    // assignee 合法时仍继续校验其余目标列（不提前 return null）
+    expect(taskTargetError(base({ assigneeAgentId: 'inst1', targetTeamId: foreignTeamId }))).toBe(
+      `目标团队不属于本工作空间: ${foreignTeamId.slice(0, 12)}`,
+    );
+  });
+
   it('会话不存在 → 文案以「目标会话不存在: 」开头', () => {
     const msg = taskTargetError(base({ targetSessionId: 'no-such-session-abcdef' }));
     expect(msg).not.toBeNull();

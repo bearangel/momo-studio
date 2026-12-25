@@ -258,6 +258,14 @@ export async function agentUpdateTask(
       targetTeamId: normalizeAssignTarget(patch['targetTeamId']),
       targetSessionId: normalizeAssignTarget(patch['targetSessionId']),
     };
+    // 三选一互斥：三个指派键同时给出多个非空值 → 人话拒绝、零写入
+    // （不让 SQLite 触发器的「任务委派目标三列（agent/team/session）最多一个非空」冒到用户面前）
+    const nonNullTargetCount = ASSIGN_KEYS.filter((k) => next[k] !== null).length;
+    if (nonNullTargetCount > 1) {
+      throw new Error(
+        '指派对象只能指定一个：assigneeAgentId / targetTeamId / targetSessionId 三选一',
+      );
+    }
     // 清空拒绝（D6）：排队中及之后的任务不能取消指派——撤回请取消任务
     if (
       task.status !== 'draft' &&
@@ -352,7 +360,10 @@ export async function agentUpdateTask(
       applyTaskUpdate(input.taskId, fieldPatch);
     }
   });
-  run();
+  // 写事务先读后写（setTaskRelations 读依赖图 / 环检测）——按 AGENTS.md 口径用
+  // BEGIN IMMEDIATE 在事务开头拿写锁，避免读快照被别的进程的提交弄过期
+  // （SQLITE_BUSY_SNAPSHOT）；嵌套的 setTaskRelations 事务由 better-sqlite3 降级为 SAVEPOINT。
+  run.immediate();
   // 事务已提交：关系变化可能解锁排队中的 assigned 任务 → 通知调度器重评估
   // （与界面 task:setRelations 同款；只在提交之后调，回滚不通知）
   if (relationsTouched) {
@@ -385,6 +396,10 @@ export async function agentUpdateTask(
       await executeMove(input.taskId, { column: 'assigned', groupId: after.groupId });
       queued = true;
     }
+  } else if (task.status === 'draft' && !hasTarget && input.queue === true) {
+    // 显式 queue: true 但没有任何指派对象：不入队，note 说明缺什么（queued 保持 false）
+    note =
+      '任务未设置指派对象，无法入队；请同时指定 assigneeAgentId / targetTeamId / targetSessionId';
   }
 
   // 8. 读回并组装返回体：十一个字段取 final；规则非空时带 schedule 回显
@@ -434,9 +449,9 @@ export async function agentCancelTask(
   if (!task) {
     throw new Error(`任务 ${input.taskId} 不存在——先用 list_tasks 查真实 ID`);
   }
-  // 2. 工作空间归属（文案同 update_task）
+  // 2. 工作空间归属（取消路径文案用「不能取消」，与 update_task 的「不能修改」区分）
   if (task.workspaceId !== input.workspaceId) {
-    throw new Error('该任务不属于当前工作空间，不能修改');
+    throw new Error('该任务不属于当前工作空间，不能取消');
   }
   // 3. 行类守卫：派发链簿记行（origin=dispatch）→ 跨节点 / 待派发（D7）
   assertNotDispatchRow(input.taskId);

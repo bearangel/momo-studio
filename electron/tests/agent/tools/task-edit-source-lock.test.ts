@@ -4,8 +4,8 @@
 // 1. agent-task-edit.ts 不直写 status——状态只能经入队（executeMove → enqueueTask）或
 //    取消（cancelTask → markTaskCancelled）改变，不出现 transitionTaskStatus、
 //    也不出现 updateTask(…status 的写法（§2 反目标 / §6）；
-// 2. task-tools.ts 只动态 import agent-task-edit——静态 import 会把 task/lifecycle.ts
-//    等主进程宽依赖拉进子进程工具模块（§8 的模块环缘由）；
+// 2. task-tools.ts 只动态 import agent-task-edit——静态 import（含 re-export）会把
+//    task/lifecycle.ts 等主进程宽依赖拉进子进程工具模块（§8 的模块环缘由）；
 // 3. agent-task-edit.ts / update-service.ts / targets.ts 不 import electron——三个叶子
 //    都被子进程可达模块或导入环门禁覆盖（叶子纪律，见各文件头注释）；
 // 4. renderer/src/lib/tool-companions.ts 的 ROW_COMPANIONS 不含 update_task / cancel_task
@@ -52,21 +52,54 @@ function extractCallArgs(code: string, callee: string): string[] {
   return all;
 }
 
+/** 找出所有参数里提到 status 的 updateTask(...) 调用（锁的判定体，抽出来供正锚自证） */
+function offendingStatusWrites(code: string): string[] {
+  return extractCallArgs(code, 'updateTask')
+    .filter((args) => /\bstatus\b/.test(args))
+    .map((args) => `updateTask(${args.replace(/\s+/g, ' ').trim()})`);
+}
+
+/** 静态 re-export / import-from 指向 agent-task-edit（任意前缀路径都算） */
+const STATIC_FROM_AGENT_TASK_EDIT = /\bfrom\s+['"][^'"]*agent-task-edit['"]/;
+
+/** 静态 import / re-export / require 指向 agent-task-edit 的形态（任意前缀路径都算） */
+const STATIC_AGENT_TASK_EDIT_PATTERNS: RegExp[] = [
+  STATIC_FROM_AGENT_TASK_EDIT,
+  /\bimport\s+['"][^'"]*agent-task-edit['"]/,
+  /\brequire\s*\(\s*['"][^'"]*agent-task-edit['"]\s*\)/,
+];
+
 describe('agent 修改与取消看板任务——源码读取型锁', () => {
   it("agent-task-edit.ts 不直写 status：源码不含 transitionTaskStatus，也不含 updateTask(…status 的写法", () => {
     const code = stripComments(fs.readFileSync(AGENT_TASK_EDIT, 'utf8'));
     expect(code).not.toMatch(/\btransitionTaskStatus\b/);
-    const offending = extractCallArgs(code, 'updateTask')
-      .filter((args) => /\bstatus\b/.test(args))
-      .map((args) => `updateTask(${args.replace(/\s+/g, ' ').trim()})`);
-    expect(offending).toEqual([]);
+    expect(offendingStatusWrites(code)).toEqual([]);
   });
 
-  it("task-tools.ts 只动态 import agent-task-edit（无 from './agent-task-edit' 的静态 import）", () => {
+  it('正锚：updateTask(…status 的判定体对违规写法必须能命中（防判定体退化成恒空）', () => {
+    // 与真源码走同一个判定体——构造的违规样本必须被检出
+    expect(offendingStatusWrites("await updateTask(id, { status: 'x' });")).toEqual([
+      "updateTask(id, { status: 'x' })",
+    ]);
+    expect(
+      offendingStatusWrites('updateTask(id, {\n  title: "a",\n  status: next,\n})'),
+    ).toHaveLength(1);
+    // 对照：不带 status 的调用不误报
+    expect(offendingStatusWrites("updateTask(id, { groupId: null });")).toEqual([]);
+    // 正锚同样覆盖静态导入扫描：re-export / 前置路径变体都能被同一组形态命中
+    expect("export { agentUpdateTask } from './agent-task-edit';").toMatch(
+      STATIC_FROM_AGENT_TASK_EDIT,
+    );
+    expect("import { x } from '../../agent/tools/agent-task-edit';").toMatch(
+      STATIC_FROM_AGENT_TASK_EDIT,
+    );
+  });
+
+  it("task-tools.ts 只动态 import agent-task-edit（无静态 import / re-export）", () => {
     const code = stripComments(fs.readFileSync(TASK_TOOLS, 'utf8'));
-    expect(code).not.toMatch(/\bfrom\s+['"]\.\/agent-task-edit['"]/);
-    expect(code).not.toMatch(/\bimport\s+['"]\.\/agent-task-edit['"]/);
-    expect(code).not.toMatch(/\brequire\s*\(\s*['"]\.\/agent-task-edit['"]\s*\)/);
+    for (const pattern of STATIC_AGENT_TASK_EDIT_PATTERNS) {
+      expect(code).not.toMatch(pattern);
+    }
     // 非 fork 环境的本地入口确实经函数体内的动态 import 接入（两处：update_task / cancel_task）
     expect(code).toMatch(/\bimport\s*\(\s*['"]\.\/agent-task-edit['"]\s*\)/);
   });

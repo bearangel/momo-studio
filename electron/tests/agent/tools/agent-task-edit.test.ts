@@ -689,6 +689,56 @@ describe('agentUpdateTask：指派对象', () => {
     expect(row.targetSessionId).toBeNull();
   });
 
+  it('目标团队属于别的空间 → 拒「目标团队不属于本工作空间」+ 候选清单，零写入', async () => {
+    const foreignTeamId = 'foreign-team-1234567890';
+    getDb()
+      .prepare(
+        `INSERT INTO teams (id, workspace_id, name, leader_instance_id) VALUES (?, 'ws2', ?, 'inst2')`,
+      )
+      .run(foreignTeamId, '别的空间的团队');
+    const t = seedTask({ title: '原标题' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { targetTeamId: foreignTeamId, title: '不该落' },
+      }),
+    );
+    const lines = msg.split('\n');
+    expect(lines[0]).toBe(`目标团队不属于本工作空间: ${foreignTeamId.slice(0, 12)}`);
+    expect(lines).toHaveLength(2);
+    const candidates = lines[1] ?? '';
+    expect(candidates.startsWith('可指派的对象（agent / 团队 / 会话）：')).toBe(true);
+    expect(candidates).toContain(`开发队（${teamId}）`);
+    expect(candidates).not.toContain('别的空间的团队');
+    expect(candidates).not.toContain(foreignTeamId);
+    const row = getTask(t.id)!;
+    expect(row.targetTeamId).toBeNull();
+    expect(row.title).toBe('原标题');
+  });
+
+  it('指派键同时给两个非空值 → 拒「三选一」，零写入（不是 SQLite 触发器文案）', async () => {
+    const t = seedTask({ title: '原标题' });
+    for (const patch of [
+      { assigneeAgentId: 'inst1', targetTeamId: teamId, title: '不该落' },
+      { targetTeamId: teamId, targetSessionId: ws1SessionId, title: '不该落' },
+      { assigneeAgentId: 'inst1', targetSessionId: ws1SessionId, title: '不该落' },
+    ]) {
+      const msg = await errorMessageOf(
+        agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch }),
+      );
+      expect(msg).toBe(
+        '指派对象只能指定一个：assigneeAgentId / targetTeamId / targetSessionId 三选一',
+      );
+      expect(msg).not.toContain('任务委派目标三列');
+      const row = getTask(t.id)!;
+      expect(row.assigneeAgentId).toBeNull();
+      expect(row.targetTeamId).toBeNull();
+      expect(row.targetSessionId).toBeNull();
+      expect(row.title).toBe('原标题');
+    }
+  });
+
   it('目标会话不存在 → 拒「目标会话不存在」', async () => {
     const t = seedTask();
     const msg = await errorMessageOf(
@@ -1225,9 +1275,35 @@ describe('agentUpdateTask：入队', () => {
       expect(res.status).toBe('assigned');
       expect(res.scheduledAt).toBe(expected);
       expect(res.queued).toBe(true);
+      // schedule 回显从对齐后的 scheduledAt 起算（不是从「现在」起算）
+      expect(res.schedule).toEqual({
+        summary: '周一到周五 08:00–18:00，每 2 小时运行',
+        nextRuns: ['2026-12-08 08:00', '2026-12-08 10:00', '2026-12-08 12:00'],
+      });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('草稿 + queue:true 但无指派对象 → 不入队、queued=false、note 说明缺指派对象', async () => {
+    const t = seedTask({ title: '原标题' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      queue: true,
+      patch: { title: '只改标题' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('draft');
+    expect(row.title).toBe('只改标题');
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.targetTeamId).toBeNull();
+    expect(row.targetSessionId).toBeNull();
+    expect(res.status).toBe('draft');
+    expect(res.queued).toBe(false);
+    expect(res.note).toBe(
+      '任务未设置指派对象，无法入队；请同时指定 assigneeAgentId / targetTeamId / targetSessionId',
+    );
   });
 
   it('草稿带未完成依赖 + 指派 → 留在 draft、queued=false、note 含「依赖未完成」与依赖 id', async () => {
@@ -1348,11 +1424,11 @@ describe('agentCancelTask', () => {
       await errorMessageOf(agentCancelTask({ taskId: 'T-999', workspaceId: 'ws1' })),
     ).toBe('任务 T-999 不存在——先用 list_tasks 查真实 ID');
 
-    // 别的工作空间（文案同 Task 3）
+    // 别的工作空间（取消路径文案是「不能取消」，与 update_task 的「不能修改」区分）
     const otherWs = seedTask({ workspaceId: 'ws2' });
     expect(
       await errorMessageOf(agentCancelTask({ taskId: otherWs.id, workspaceId: 'ws1' })),
-    ).toBe('该任务不属于当前工作空间，不能修改');
+    ).toBe('该任务不属于当前工作空间，不能取消');
     expect(getTask(otherWs.id)!.status).toBe('draft');
 
     // 派发链簿记行

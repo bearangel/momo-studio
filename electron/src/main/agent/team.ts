@@ -230,6 +230,11 @@ export function teamExists(teamId: string): boolean {
   return getTeamRow(teamId) !== undefined;
 }
 
+/** 团队所属工作空间（指派目标归属校验用）；团队不存在返回 null */
+export function getTeamWorkspaceId(teamId: string): string | null {
+  return getTeamRow(teamId)?.workspace_id ?? null;
+}
+
 /** 展开团队成员（starter 建团队执行会话时的成员快照） */
 export function expandTeamMembers(teamId: string): WorkspaceAgentMember[] {
   return loadMembersByTeam([teamId]).get(teamId) ?? [];
