@@ -10,7 +10,9 @@
 // （MessageBubble owner 正文与 ThinkingSection 展开内容不经本组件——任务书
 // 边界）；流式活跃段不经懒渲染（本就 deferHighlight）。
 import { useLazyHydration, __resetLazyObserveForTest } from '../../lib/lazy-observe';
+import { estimateMarkdownHeight } from '../../lib/timeline-height-estimate';
 import { MarkdownBody } from './MarkdownBody';
+import { useTimelineViewportWidth } from './TimelineEstimateScope';
 
 /** 已见键登记（AgentStreamSegments 段级 `${message.id}:seg:${idx}` / 组静态正文 message.id） */
 const seenMarkdownKeys = new Set<string>();
@@ -31,9 +33,19 @@ interface Props {
  */
 export function LazyMarkdownBody({ cacheKey, children, deferHighlight }: Props): JSX.Element {
   const { hydrated, placeholderRef } = useLazyHydration(cacheKey, seenMarkdownKeys);
+  const viewportWidth = useTimelineViewportWidth();
   if (hydrated) {
     return <MarkdownBody deferHighlight={deferHighlight}>{children}</MarkdownBody>;
   }
+  // 未水合降级态的占位高度 = 折行估算器算出的 markdown 高度（与 heightEstimates
+  // 共用同一个估算器）：纯文本降级 → 升级 MarkdownBody 的行高差从 ~50px 收到
+  // 几 px，水合触发的 Virtuoso 重测不再产生补偿性滚动抖动（见 TimelineEstimateScope）。
+  // 时间线场景下 LazyMarkdownBody 只用于 agent 气泡内容列（90% 宽 − px-3 24 −
+  // 水平边框 2），与估算器内宽公式同源。
+  const reservedHeight =
+    viewportWidth === null
+      ? undefined
+      : estimateMarkdownHeight(children, Math.max(80, 0.9 * (viewportWidth - 32) - 24 - 2));
   return (
     <div
       ref={placeholderRef}
@@ -42,6 +54,7 @@ export function LazyMarkdownBody({ cacheKey, children, deferHighlight }: Props):
       // 传导 → Task 10 落）：长不可断行内容（超宽代码 / 长串）在降级期与升级
       // 后宽度行为一致，消除升级那一帧的宽度差闪动
       className="overflow-hidden min-w-0 whitespace-pre-wrap break-words text-primary"
+      style={reservedHeight === undefined ? undefined : { height: reservedHeight }}
     >
       {children}
     </div>

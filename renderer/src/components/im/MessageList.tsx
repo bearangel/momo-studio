@@ -44,7 +44,7 @@
 // 程零读者，删）、isFirstRender / prevRoomIdRef（→ key 重挂 +
 // initialTopMostItemIndex）、useStreamStore.subscribe 的 rAF 贴底
 // effect（→ Virtuoso SIZE_INCREASED 内建路径，见上表第 3 行）。
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
 import { Virtuoso, type Components, type VirtuosoHandle } from 'react-virtuoso';
 import { useSessionStore } from '../../stores/session.store';
@@ -65,6 +65,8 @@ import {
 } from '../../lib/cycle-rows';
 import { groupTimelineRows, type TimelineItem } from '../../lib/reply-group';
 import { flattenTimeline, flatIndexOf, type FlatRow } from '../../lib/timeline-items';
+import { estimateTimelineHeights } from '../../lib/timeline-height-estimate';
+import { TimelineEstimateScope } from './TimelineEstimateScope';
 import { isReceiptRow } from '../../lib/receipt-meta';
 import { resolveReceiptAgentName } from './AgentReplyGroup';
 import { AgentReplyRow } from './AgentReplyRow';
@@ -102,6 +104,9 @@ const AT_BOTTOM_THRESHOLD = 120;
  *  第 4 行「含 overscan 提前量」）+ 快速滚动时空白缓冲。同时钉住 DOM 行数锁
  *  （§2.5：视口 ~20 行 × 3 ≤ 60 行）的量级。 */
 const INCREASE_VIEWPORT_BY = { top: 600, bottom: 600 } as const;
+
+/** 容器宽度测量不到时的回退值（jsdom / 隐藏容器）——仅影响行高估算的折行精度 */
+const LIST_WIDTH_FALLBACK = 800;
 
 /**
  * 列表头（§2.2 第 4 行的翻页状态位 + 旧容器 py-4 的上沿）：「加载历史中…」/
@@ -162,6 +167,73 @@ function nextFrame(): Promise<void> {
   );
 }
 
+/**
+ * 取当前视口顶部可见行（前置拼接重挂的锚点）：返回消息 id + 行顶相对滚动容器
+ * 顶边的偏移 px（行首滚出视口一部分时为负）。渲染期读取上一提交的 DOM（旧
+ * 数据仍在屏上）。无滚动容器 / 无行挂载 → null（调用方降级保留原 prepend 机制）。
+ */
+function captureViewportAnchor(
+  host: HTMLDivElement | null,
+): { id: string; offset: number } | null {
+  if (host === null) return null;
+  const scroller = host.querySelector('[data-virtuoso-scroller]');
+  if (scroller === null) return null;
+  const top = scroller.getBoundingClientRect().top;
+  for (const el of scroller.querySelectorAll('[data-ml-row]')) {
+    if (!(el instanceof HTMLElement) || !el.id.startsWith('msg-')) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > top + 1) {
+      return { id: el.id.slice(4), offset: Math.round(rect.top - top) };
+    }
+  }
+  return null;
+}
+
+/** 前置拼接重挂期间的旧列表静态快照（sticky 覆盖层——盖住新实例 4 帧隐藏态） */
+interface TimelineSnapshot {
+  node: HTMLElement;
+  scrollTop: number;
+  rect: { left: number; top: number; width: number; height: number };
+  background: string;
+}
+
+/**
+ * 克隆当前滚动容器作为静态快照：重挂新 Virtuoso 实例时，initialTopMostItemIndex
+ * 的非 0 落点会走 Virtuoso 内建 4 帧 rAF 等待（期间行列表 visibility:hidden、
+ * 内容区空白）。快照覆盖在列表区域上保持旧画面，待新实例就绪即移除，翻页不闪白。
+ * 克隆体去掉所有可查询标识（id / data-testid / data-virtuoso-scroller /
+ * data-ml-row）——不得污染真实查询面。
+ */
+function captureScrollerSnapshot(host: HTMLDivElement | null): TimelineSnapshot | null {
+  if (host === null) return null;
+  const scroller = host.querySelector('[data-virtuoso-scroller]');
+  if (!(scroller instanceof HTMLElement)) return null;
+  const rect = scroller.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const clone = scroller.cloneNode(true) as HTMLElement;
+  clone.removeAttribute('data-virtuoso-scroller');
+  clone.removeAttribute('tabindex');
+  clone.setAttribute('aria-hidden', 'true');
+  for (const el of clone.querySelectorAll('[id]')) el.removeAttribute('id');
+  for (const el of clone.querySelectorAll('[data-testid]')) el.removeAttribute('data-testid');
+  for (const el of clone.querySelectorAll('[data-ml-row]')) el.removeAttribute('data-ml-row');
+  // 覆盖层挂在 body 上：自己铺一层与列表区一致的背景色（向上找首个不透明底色）
+  let background = 'transparent';
+  for (let el: HTMLElement | null = scroller; el !== null; el = el.parentElement) {
+    const bg = getComputedStyle(el).backgroundColor;
+    if (bg !== '' && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      background = bg;
+      break;
+    }
+  }
+  return {
+    node: clone,
+    scrollTop: scroller.scrollTop,
+    rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+    background,
+  };
+}
+
 export function MessageList() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const messages = useSessionStore((s) =>
@@ -194,6 +266,32 @@ export function MessageList() {
     rows: readonly FlatRow[];
     firstItemIndex: number;
   } | null>(null);
+  /**
+   * 列表容器实测宽度（px）——heightEstimates 的 markdown 折行估算需要它；
+   * null = 尚未测量（本轮不挂 Virtuoso，layout effect 测完宽度后同帧补挂）。
+   * 挂在列表外层 host div 上（Virtuoso 滚动容器 clientWidth = host 宽度 − 滚动条，
+   * 估算按 host 宽度折行，误差在滚动条宽度量级内）。
+   */
+  const listHostRef = useRef<HTMLDivElement | null>(null);
+  const [listWidth, setListWidth] = useState<number | null>(null);
+  /**
+   * 前置拼接重挂（loadOlder 翻页 / 大数据量替换）：
+   * generation 变化 → Virtuoso key 变化（新实例用覆盖全量行的 heightEstimates
+   * 重新起算初始高度）；mountAnchorRef 记录重挂后定位的旧视口顶行（data 空间
+   * 索引 + 相对滚动容器顶边的偏移 px）。详见下方 (d) 段注释。
+   */
+  const [layoutGeneration, setLayoutGeneration] = useState(0);
+  const mountAnchorRef = useRef<{
+    generation: number;
+    index: number;
+    /** 锚点行顶相对视口顶的偏移（原始值：屏上位置 px，负值 = 行首已滚出视口） */
+    offset: number;
+    anchorId: string;
+  } | null>(null);
+  const prependHandledRef = useRef<{ session: string | null; rows: readonly FlatRow[] } | null>(null);
+  /** 重挂等待期间的旧画面快照（layout effect 取出并挂载 / 清理） */
+  const snapshotRef = useRef<TimelineSnapshot | null>(null);
+  const overlayCleanupRef = useRef<(() => void) | null>(null);
 
   // ── P3 链集合对账（spec 2026-11-22-dispatch-scheduling-linearization §6.2）──
   // 链集合 = 消息行 taskId 命中 task store origin='dispatch' 簿记行（簿记行
@@ -287,6 +385,29 @@ export function MessageList() {
   );
   const flatRows = useMemo<FlatRow[]>(() => flattenTimeline(items), [items]);
   flatRowsRef.current = flatRows; // 渲染期快照（桥读最新值——见声明处注释）
+  /**
+   * 逐行初始高度估算（Virtuoso `heightEstimates`）：修「大型会话从底部往上滚
+   * 反复底部弹跳」（2026-12-25）——未测量行的初始高度若按末行实测高统一估算，
+   * 行高方差大时总高被严重低估，向上滚动每批测量跳涨数千 px，向上补偿把
+   * scrollTop 拉回底部。按消息数据与渲染分段预估每行高度，让初始总高贴近真实，
+   * 测量校正量降到几 px（估算规则见 lib/timeline-height-estimate.ts）。
+   * 流表非响应式读取：首挂载 / 会话重挂时 Virtuoso 取用；流表后续变化由实测接管。
+   */
+  const heightEstimates = useMemo(
+    () =>
+      listWidth === null
+        ? null
+        : estimateTimelineHeights(flatRows, {
+            streams: useStreamStore.getState().streams,
+            viewportWidth: listWidth,
+          }),
+    // streams 非响应式读取（与 AgentReplyGroup 同惯例），只在行集 / 宽度变化时重算
+    [flatRows, listWidth],
+  );
+  /** 最近一次估算数组（渲染期快照——重挂 layout effect 的 rAF 循环读最新值） */
+  const heightEstimatesRef = useRef<number[] | null>(heightEstimates);
+  heightEstimatesRef.current = heightEstimates;
+
   // row 条目的附加标记查回表（cycleDelivered 只在 owner 行——组条目不含 owner 行）
   const rowById = useMemo(() => new Map(rows.map((row) => [row.message.id, row])), [rows]);
   // 已滚动基础 ssi 集（continuedBelow 的「末行已断开」判定数据源；A1 共享派生）
@@ -354,18 +475,50 @@ export function MessageList() {
   //     （锚定降级但不崩）。
   const prev = scrollBaseRef.current;
   let firstItemIndex: number;
+  let prepended = -1;
   if (prev === null || prev.session !== activeSessionId) {
     firstItemIndex = INITIAL_FIRST_ITEM_INDEX;
+    // 会话切换：清掉上一会话的重挂锚点（新会话默认落底）
+    mountAnchorRef.current = null;
   } else if (prev.rows === flatRows) {
     firstItemIndex = prev.firstItemIndex;
   } else {
     const prevFirstId = prev.rows[0]?.message.id;
-    const prepended =
+    prepended =
       prevFirstId !== undefined ? flatRows.findIndex((row) => row.message.id === prevFirstId) : -1;
     firstItemIndex =
       prepended > 0 ? nextFirstItemIndex(prev.firstItemIndex, prepended) : prev.firstItemIndex;
   }
   scrollBaseRef.current = { session: activeSessionId, rows: flatRows, firstItemIndex };
+
+  // (d) 前置拼接重挂（loadOlder 翻页 / 大数据量替换）：
+  //     Virtuoso 的 firstItemIndex 锚定只保滚动位置，新增的前置行没有逐行高度——
+  //     它们的初始高度沿用「旧首行高度」（heightEstimates 只在实例首次挂载被采纳，
+  //     之后变更被忽略）。行高方差大时，向上翻页每测到一行就补偿数百 px（果冻）。
+  //     检测到前置行后：先量旧视口顶部行（anchor，旧 DOM 仍在）并克隆旧列表快照，
+  //     把重挂代数 +1（key 变化 → 新实例、带覆盖全量行含新前置页的 heightEstimates），
+  //     重挂后的负责 layout effect 用旧快照盖住过渡、按全量估算算锚点内容坐标
+  //     直接写新滚动容器 scrollTop 落回同一内容位置——新实例一开始就有准确的
+  //     全量初始高度。渲染期 setState 只重跑本组件、在提交前丢弃本次输出
+  //     （React 同组件渲染期更新），旧 DOM 保持到重挂提交。
+  if (prepended > 0 && activeSessionId !== null) {
+    const handled = prependHandledRef.current;
+    if (handled === null || handled.rows !== flatRows || handled.session !== activeSessionId) {
+      const anchor = captureViewportAnchor(listHostRef.current);
+      const anchorIndex = anchor !== null ? flatIndexOf(flatRows, anchor.id) : -1;
+      if (anchor !== null && anchorIndex >= 0) {
+        prependHandledRef.current = { session: activeSessionId, rows: flatRows };
+        snapshotRef.current = captureScrollerSnapshot(listHostRef.current);
+        mountAnchorRef.current = {
+          generation: layoutGeneration + 1,
+          index: anchorIndex,
+          offset: anchor.offset,
+          anchorId: anchor.id,
+        };
+        setLayoutGeneration((g) => g + 1);
+      }
+    }
+  }
 
   // ── 滚动回调（props 形态，身份稳定减少行重渲）──────────────────────────────
   /**
@@ -449,6 +602,140 @@ export function MessageList() {
     });
     return unsubscribe;
   }, []);
+
+  // ── 列表容器宽度测量（heightEstimates 折行估算的输入）──────────────────────
+  // 挂在列表 host div 上：宽度到手前不挂 Virtuoso（首帧渲染 host 空 div → layout
+  // effect 量宽 setState → 同帧重渲染补挂 Virtuoso，绘制前完成，无可见空窗）。
+  // 会话切换时 key 重挂 Virtuoso，沿用已测宽度。
+  const showList =
+    activeSessionId !== null &&
+    !(loading && messages === undefined) &&
+    messages !== undefined &&
+    messages.length > 0;
+  useLayoutEffect(() => {
+    const el = listHostRef.current;
+    if (el === null) return;
+    const apply = (): void => {
+      // 滚动容器 clientWidth = host 宽度 − 全局 8px 滚动条槽（globals.css）
+      const measured = el.clientWidth;
+      const next = measured > 0 ? Math.max(160, measured - 8) : LIST_WIDTH_FALLBACK;
+      setListWidth((prev) => (prev === next ? prev : next));
+    };
+    apply();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeSessionId, showList]);
+
+  // 前置拼接重挂的定位与过渡遮罩（见 (d) 段）：重挂新实例以 initialTopMostItemIndex=0
+  // 挂载（Ke 短路——不进入 Virtuoso 内建 4 帧初始落位 / 隐藏态），旧列表的
+  // 静态快照盖在列表区上；随后在新实例内容就绪的第一帧按全量估算算出锚点内容
+  // 坐标并直接写新滚动容器 scrollTop 落回旧视口顶行，等锚点行在 DOM 里到位即
+  // 移除快照。全程旧画面保持到新内容落位，翻页不闪白、等待窗只有数帧。
+  useLayoutEffect(() => {
+    const target = mountAnchorRef.current;
+    if (target === null || target.generation !== layoutGeneration) return;
+    // StrictMode（dev）会把 layout effect 连跑两遍：先收掉上一轮可能挂上的遮罩
+    // 与 rAF（快照节点保留在 snapshotRef，重挂复用同一节点，从 body 摘下再挂回）。
+    overlayCleanupRef.current?.();
+    const snap = snapshotRef.current;
+    let cleanupOverlay = (): void => {};
+    let overlayNode: HTMLElement | null = null;
+    if (snap !== null) {
+      const { node, scrollTop, rect, background } = snap;
+      overlayNode = node;
+      node.style.position = 'fixed';
+      node.style.left = `${rect.left}px`;
+      node.style.top = `${rect.top}px`;
+      node.style.width = `${rect.width}px`;
+      node.style.height = `${rect.height}px`;
+      node.style.margin = '0';
+      node.style.zIndex = '60';
+      node.style.overflow = 'hidden';
+      node.style.pointerEvents = 'none';
+      node.style.background = background;
+      document.body.appendChild(node);
+      node.scrollTop = scrollTop;
+      cleanupOverlay = (): void => {
+        node.remove();
+      };
+    }
+
+    const host = listHostRef.current;
+    const startedAt = performance.now();
+    let scrollRequested = false;
+    let raf = 0;
+    const cleanup = (): void => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      raf = 0;
+      cleanupOverlay();
+      if (overlayCleanupRef.current === cleanup) overlayCleanupRef.current = null;
+    };
+    // 真正收尾（就绪 / 超时）：先摘遮罩，再释放快照节点引用
+    const finish = (): void => {
+      cleanup();
+      if (overlayNode !== null && snapshotRef.current?.node === overlayNode) {
+        snapshotRef.current = null;
+      }
+    };
+    overlayCleanupRef.current = cleanup;
+    const tick = (): void => {
+      raf = 0;
+      if (overlayCleanupRef.current !== cleanup) return;
+      const scroller = host?.querySelector('[data-virtuoso-scroller]');
+      const rows = scroller?.querySelectorAll('[data-ml-row]').length ?? 0;
+      if (!scrollRequested) {
+        // 等新实例把内容渲染出来再定位（太早滚动容器内容高为 0，scrollTop 会被截到 0）。
+        // 直接写 scrollTop（不走 scrollToIndex）——按新实例的全量估算算锚点内容坐标：
+        // headerHeight + 锚点上方估算总高 − 锚点屏上偏移。不走 scrollToIndex 是为了
+        // 避开其 150ms 落点复算（新行测量触发的 listRefresh 会把用户刚滚走的位移再拉回锚点）。
+        if (scroller instanceof HTMLElement && rows > 0 && scroller.scrollHeight > 0) {
+          const estimates = heightEstimatesRef.current;
+          const itemList = scroller.querySelector('[data-testid="virtuoso-item-list"]');
+          if (estimates !== null && itemList instanceof HTMLElement) {
+            const headerHeight =
+              itemList.getBoundingClientRect().top -
+              scroller.getBoundingClientRect().top +
+              scroller.scrollTop;
+            let prefix = 0;
+            for (let i = 0; i < target.index && i < estimates.length; i += 1) {
+              prefix += estimates[i] ?? 0;
+            }
+            scrollRequested = true;
+            scroller.scrollTop = Math.max(0, Math.round(headerHeight + prefix - target.offset));
+          }
+        }
+      } else if (scroller instanceof HTMLElement) {
+        const anchorEl = document.getElementById(`msg-${target.anchorId}`);
+        if (anchorEl !== null) {
+          const delta =
+            anchorEl.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top -
+            target.offset;
+          if (Math.abs(delta) < 200) {
+            finish();
+            return;
+          }
+        }
+      }
+      if (performance.now() - startedAt > 800) {
+        finish();
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+  }, [layoutGeneration]);
+
+  // 会话切换 / 卸载：清掉可能仍在的过渡遮罩（防孤儿快照节点）并释放快照引用
+  useEffect(
+    () => () => {
+      overlayCleanupRef.current?.();
+      snapshotRef.current = null;
+    },
+    [activeSessionId],
+  );
 
   if (!activeSessionId) {
     return (
@@ -552,42 +839,65 @@ export function MessageList() {
   //
   // 消息锚点归一（G2 spec §4.2）：全部顶层可见行由行容器提供 `msg-<id>` 锚点
   // （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用。
+  // 重挂后的落点：前置拼接重挂的新实例传 0（Ke 短路——不走 Virtuoso 4 帧初始
+  // 落位等待 / 隐藏态），实际位置由上面的 layout effect 在内容就绪后直接写
+  // scrollTop 落回旧视口顶行；其余挂载（会话切换 / 首次加载）落末行贴底。
+  // 初始索引只在挂载时生效。
+  const mountAnchor = mountAnchorRef.current;
+  const isPrependRemount = mountAnchor !== null && mountAnchor.generation === layoutGeneration;
+  const initialTopMostItemIndex = isPrependRemount
+    ? 0
+    : flatRows.length > 0
+      ? { index: flatRows.length - 1, align: 'end' as const }
+      : 0;
+
   return (
     <>
       <MessageFlashStyle />
-      <Virtuoso
-        // 会话切换重挂：① initialTopMostItemIndex 只在挂载时生效——换数据不重挂
-        // 则贴底退化为 followOutput（行数恰好相等时不触发，§2.2 第 1 行语义漏）；
-        // ② Virtuoso 内部尺寸缓存按索引记，换会话沿用旧索引的测量值会先错高再
-        // 重测；③ firstItemIndex 基准自然重置（scrollBaseRef 的会话分支同步）。
-        key={activeSessionId}
-        ref={virtuosoRef}
-        data={flatRows}
-        // 索引空间（Task 1 判定①，勿混用）：initialTopMostItemIndex / scrollToIndex
-        // 收 **data 空间**；computeItemKey / itemContent / rangeChanged 的 index
-        // 收**绝对空间**（dataIdx + firstItemIndex）。
-        initialTopMostItemIndex={flatRows.length > 0 ? { index: flatRows.length - 1, align: 'end' } : 0}
-        firstItemIndex={firstItemIndex}
-        computeItemKey={(_, row) => row.message.id}
-        itemContent={(index, row) => {
-          // itemContent 的 index 是绝对空间（fii + dataIdx）——换回 data 空间才能
-          // 索引 flatRows（continuedBelow 查下一行；行内容只用 row 本体）
-          const dataIdx = index - firstItemIndex;
-          return renderRow(row, dataIdx);
-        }}
-        followOutput={followOutput}
-        startReached={onStartReached}
-        atBottomThreshold={AT_BOTTOM_THRESHOLD}
-        atBottomStateChange={onAtBottomChange}
-        increaseViewportBy={INCREASE_VIEWPORT_BY}
-        components={TIMELINE_COMPONENTS}
-        // className 落在滚动容器上（dist 源码核实：根组件把剩余 props 透传给
-        // Scroller）。overflow-x-hidden 对齐旧滚动容器（Task 6 前的
-        // `flex-1 overflow-y-auto overflow-x-hidden py-4`）——宽内容（超宽代码
-        // 块 / 长不可断行串）不撑出横向滚动条；overflow-y 由 Virtuoso 内联
-        // style 给（auto），横轴交给我们。
-        className="flex-1 min-w-0 overflow-x-hidden"
-      />
+      <div ref={listHostRef} className="flex flex-1 flex-col min-h-0 min-w-0">
+        {listWidth !== null && heightEstimates !== null && (
+          <TimelineEstimateScope viewportWidth={listWidth}>
+            <Virtuoso
+              // 会话切换重挂：① initialTopMostItemIndex 只在挂载时生效——换数据不重挂
+              // 则贴底退化为 followOutput（行数恰好相等时不触发，§2.2 第 1 行语义漏）；
+              // ② Virtuoso 内部尺寸缓存按索引记，换会话沿用旧索引的测量值会先错高再
+              // 重测；③ firstItemIndex 基准自然重置（scrollBaseRef 的会话分支同步）。
+              // layoutGeneration 参与 key：前置拼接后重挂，让全量 heightEstimates 生效
+              // （见 (d) 段 / heightEstimates 注释）。
+              key={`${activeSessionId}#${layoutGeneration}`}
+              ref={virtuosoRef}
+              data={flatRows}
+              // 逐行初始高度估算（Virtuoso 4.16+）：只在首挂载 / 会话重挂时被采纳，
+              // 用于把初始总高贴近真实（详见 heightEstimates 注释）。
+              heightEstimates={heightEstimates}
+              // 索引空间（Task 1 判定①，勿混用）：initialTopMostItemIndex / scrollToIndex
+              // 收 **data 空间**；computeItemKey / itemContent / rangeChanged 的 index
+              // 收**绝对空间**（dataIdx + firstItemIndex）。
+              initialTopMostItemIndex={initialTopMostItemIndex}
+              firstItemIndex={firstItemIndex}
+              computeItemKey={(_, row) => row.message.id}
+              itemContent={(index, row) => {
+                // itemContent 的 index 是绝对空间（fii + dataIdx）——换回 data 空间才能
+                // 索引 flatRows（continuedBelow 查下一行；行内容只用 row 本体）
+                const dataIdx = index - firstItemIndex;
+                return renderRow(row, dataIdx);
+              }}
+              followOutput={followOutput}
+              startReached={onStartReached}
+              atBottomThreshold={AT_BOTTOM_THRESHOLD}
+              atBottomStateChange={onAtBottomChange}
+              increaseViewportBy={INCREASE_VIEWPORT_BY}
+              components={TIMELINE_COMPONENTS}
+              // className 落在滚动容器上（dist 源码核实：根组件把剩余 props 透传给
+              // Scroller）。overflow-x-hidden 对齐旧滚动容器（Task 6 前的
+              // `flex-1 overflow-y-auto overflow-x-hidden py-4`）——宽内容（超宽代码
+              // 块 / 长不可断行串）不撑出横向滚动条；overflow-y 由 Virtuoso 内联
+              // style 给（auto），横轴交给我们。
+              className="flex-1 min-w-0 overflow-x-hidden"
+            />
+          </TimelineEstimateScope>
+        )}
+      </div>
     </>
   );
 }
