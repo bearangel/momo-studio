@@ -2,7 +2,8 @@
 // 文件/目录右键菜单：所有回调可选，按需渲染。
 // 三组条目：目录级新建（onNewFile/onNewDir）→ shell 组（外部应用打开 /
 // 打开所在目录 / 复制路径，2026-10-11 功能优化）→ 重命名/移动/删除。
-// 根级空白区菜单只传 onNewFile/onNewDir，不传文件操作项。
+// 根级空白区菜单传 onNewFile/onNewDir 与 shell 组（打开所在目录 / 复制路径，路径为工作空间根
+// '.'；2026-12-25 §5.1），不传重命名/移动/删除等针对具体条目的操作。
 import { cn } from '../../lib/cn';
 import { useClampedMenuPosition } from '../../lib/use-clamped-menu-position';
 

@@ -770,3 +770,79 @@ describe('FileTree 右键菜单 shell 组接线（功能优化 2026-10-11）', (
     });
   });
 });
+
+describe('FileTree 空白区右键菜单（设计 2026-12-25 §5.1）', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('空白区右键 → 新建文件 / 新建文件夹 / 打开所在目录 / 复制路径 全部在', async () => {
+    render(<FileTree onSelectFile={() => {}} />);
+    const label = await screen.findByText('工作区文件');
+    const scrollArea = label.closest('div[class*="overflow-auto"]')!;
+    fireEvent.contextMenu(scrollArea, { clientX: 10, clientY: 10 });
+    expect(screen.getByText('新建文件')).toBeInTheDocument();
+    expect(screen.getByText('新建文件夹')).toBeInTheDocument();
+    expect(screen.getByText('打开所在目录')).toBeInTheDocument();
+    expect(screen.getByText('复制路径')).toBeInTheDocument();
+  });
+
+  it('空白区右键 → 打开所在目录：file.revealInFolder 传工作空间根 "."', async () => {
+    render(<FileTree onSelectFile={() => {}} />);
+    const label = await screen.findByText('工作区文件');
+    const scrollArea = label.closest('div[class*="overflow-auto"]')!;
+    fireEvent.contextMenu(scrollArea, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByText('打开所在目录'));
+    await waitFor(() => {
+      expect(mockApi.file.revealInFolder).toHaveBeenCalledWith('ws-1', '.');
+    });
+  });
+
+  it('空白区右键 → 复制路径：file.absolutePath 传工作空间根 "." 并写入剪贴板', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    render(<FileTree onSelectFile={() => {}} />);
+    const label = await screen.findByText('工作区文件');
+    const scrollArea = label.closest('div[class*="overflow-auto"]')!;
+    fireEvent.contextMenu(scrollArea, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByText('复制路径'));
+    await waitFor(() => {
+      expect(mockApi.file.absolutePath).toHaveBeenCalledWith('ws-1', '.');
+      expect(writeText).toHaveBeenCalledWith('/tmp/ws/abs');
+    });
+  });
+
+  it('空白区右键 → 打开所在目录失败：alert「打开所在目录失败：…」（剥 Electron IPC 包装前缀）', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    mockApi.file.revealInFolder.mockRejectedValueOnce(
+      new Error("Error invoking remote method 'file:revealInFolder': Error: 工作空间根不存在"),
+    );
+    render(<FileTree onSelectFile={() => {}} />);
+    const label = await screen.findByText('工作区文件');
+    const scrollArea = label.closest('div[class*="overflow-auto"]')!;
+    fireEvent.contextMenu(scrollArea, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByText('打开所在目录'));
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith('打开所在目录失败：工作空间根不存在');
+    });
+  });
+
+  it('空白区右键 → 复制路径失败：alert「复制路径失败：…」（剪贴板拒写）', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockRejectedValue(new Error('剪贴板不可用')) },
+      configurable: true,
+    });
+    render(<FileTree onSelectFile={() => {}} />);
+    const label = await screen.findByText('工作区文件');
+    const scrollArea = label.closest('div[class*="overflow-auto"]')!;
+    fireEvent.contextMenu(scrollArea, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByText('复制路径'));
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith('复制路径失败：剪贴板不可用');
+    });
+  });
+});
