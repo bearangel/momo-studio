@@ -249,12 +249,12 @@ spec:
   });
 });
 
-describe('general-assistant v2.6.0 资源创建 + 能力管理 + 任务生命周期挂载', () => {
-  it('版本 2.6.0 且十五工具在目录全集内（v2.6.0：技能包安装——defaultTools += install_skill）', () => {
+describe('general-assistant v2.7.0 资源创建 + 能力管理 + 任务生命周期挂载', () => {
+  it('版本 2.7.0 且十七工具在目录全集内（v2.7.0：看板任务修改 / 取消——defaultTools += update_task / cancel_task）', () => {
     const { def } = parseAgentManifestWithSuggestion(readGeneralAssistantYaml());
-    expect(def.version).toBe('2.6.0');
+    expect(def.version).toBe('2.7.0');
     const refs = def.defaultTools.map((t) => t.ref);
-    for (const t of ['resource_list', 'create_agent', 'add_agent_member', 'create_skill', 'install_skill', 'create_mcp', 'create_team', 'list_models', 'describe_agent', 'update_agent_capabilities', 'update_agent_profile', 'update_skill', 'update_mcp', 'request_human', 'submit_task']) {
+    for (const t of ['resource_list', 'create_agent', 'add_agent_member', 'create_skill', 'install_skill', 'create_mcp', 'create_team', 'list_models', 'describe_agent', 'update_agent_capabilities', 'update_agent_profile', 'update_skill', 'update_mcp', 'request_human', 'submit_task', 'update_task', 'cancel_task']) {
       expect(refs, `缺工具 ${t}`).toContain(t);
     }
     // 验收只属于用户任务（由验收卡承接）：两个 agent 侧验收工具不再出现在内置预置里

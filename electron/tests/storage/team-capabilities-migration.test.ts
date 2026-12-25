@@ -1,7 +1,7 @@
 // electron/tests/storage/team-capabilities-migration.test.ts
 //
 // 迁移 094 专项（团队附加能力 + 会话团队归属，2026-12-01 团队作用域设计 §6）：
-//   - 094 已注册进 MIGRATIONS（version=94；末位哨兵随迁移 098 Momo 技能包安装工具回填 落地移交）
+//   - 094 已注册进 MIGRATIONS（version=94；末位哨兵随迁移 099 Momo 看板任务修改 / 取消工具回填 落地移交）
 //   - 新表 team_capabilities 与 sessions.team_id 列存在
 //   - FK 兜底：未知 team 的 capability 写入被拒
 //   - CHECK 兜底：capability_type 只接受 skill / mcp
@@ -81,9 +81,9 @@ function seedSession(db: DB, teamId: string | null): void {
 }
 
 describe('迁移 094 — 团队附加能力与会话团队归属', () => {
-  it('已注册（末位哨兵随迁移 098 移交）', () => {
+  it('已注册（末位哨兵随迁移 099 移交）', () => {
     const all = loadMigrations().map((m) => m.version);
-    expect(all[all.length - 1]).toBe(98); // 末位哨兵随迁移 098（Momo 技能包安装工具回填）落地移交
+    expect(all[all.length - 1]).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
     expect(migration94().sql).toContain('team_capabilities');
   });
 

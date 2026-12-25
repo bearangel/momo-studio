@@ -13,7 +13,7 @@ import {
   migration074,
   MOMO_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/074_momo_all_builtin_tools';
-import { MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/098_momo_install_skill_tool';
+import { MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/099_momo_task_edit_tools';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-mig074-test-${Date.now()}-${process.pid}`);
 
@@ -118,9 +118,10 @@ describe('migration 074 Momo 全量内置工具回填', () => {
     // 同式再追加迁移 083，本断言与冻结名单同步改指 083 的 72 项全集（074 的 58
     // 项名单与 SQL 保持冻结不改——用例 A-C 仍锁 074 自身行为）。下次变更同式再追加。2026-11-20 git 工具域下线同式追加迁移 085（72 → 62）；2026-11-22
     // 末位哨兵随最新迁移移交：087（62 → 65）→ 090（Momo 验收工具删除，65 → 63，派发链摘出任务看板 P2）
-    // → 098（Momo 技能包安装工具回填，63 → 64，技能包安装通道）。
-    expect([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
-    expect(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).toHaveLength(64);
-    expect(new Set(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS.length);
+    // → 098（Momo 技能包安装工具回填，63 → 64，技能包安装通道）
+    // → 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）。
+    expect([...MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
+    expect(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS).toHaveLength(66);
+    expect(new Set(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS.length);
   });
 });

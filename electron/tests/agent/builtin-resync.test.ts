@@ -40,8 +40,8 @@ const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
  * no-op，真实存量行的 skills 与 prompt 正是靠本钩子补齐）。
  * at = '2.5.0' 时改成上一次版本的真实形态：工具面是迁移 090 落下的那一份冻结名单（当时的 63 项全集，
  * MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS——不是「当前 YAML 去掉 install_skill」：那样以后 YAML 再加工具，
- * 新工具会被一并带进「旧版本」夹具，这条锁就不再只差 2.6.0 这一跳），技能面与提示词已在场——
- * 与当前 YAML 只差 2.6.0 这一跳。用户配置的几个字段两种形态相同。
+ * 新工具会被一并带进「旧版本」夹具，这条锁就不再只差 2.7.0 这一跳），技能面与提示词已在场——
+ * 与当前 YAML 只差 2.7.0 这一跳（2.5.0 → 2.6.0 → 2.7.0）。用户配置的几个字段两种形态相同。
  */
 async function seedLegacyMomoRow(at: '2.0.0' | '2.5.0' = '2.0.0'): Promise<void> {
   const { def: parsed } = readBuiltinManifestBySlug('general-assistant');
@@ -94,8 +94,8 @@ describe('syncBuiltinPresetVersions', () => {
     syncBuiltinPresetVersions();
 
     const def = getAgentDefinition('builtin-general-assistant')!;
-    // 版本跟随 YAML（2026-12-22 v2.6.0：技能包安装——defaultTools += install_skill）
-    expect(def.version).toBe('2.6.0');
+    // 版本跟随 YAML（2026-12-24 v2.7.0：看板任务修改 / 取消——defaultTools += update_task / cancel_task）
+    expect(def.version).toBe('2.7.0');
     // 用户配置不被 YAML 覆盖（YAML 解析出的 provider/model 均为缺省值）
     expect(def.modelProviderId).toBe('user-provider');
     expect(def.modelName).toBe('user-model');
@@ -124,8 +124,8 @@ describe('syncBuiltinPresetVersions', () => {
     syncBuiltinPresetVersions();
 
     const def = getAgentDefinition('builtin-general-assistant')!;
-    // 版本跟随 YAML（2026-12-22 v2.6.0：技能包安装——defaultTools += install_skill）
-    expect(def.version).toBe('2.6.0');
+    // 版本跟随 YAML（2026-12-24 v2.7.0：看板任务修改 / 取消——defaultTools += update_task / cancel_task）
+    expect(def.version).toBe('2.7.0');
     // 工具面整列到达：与 YAML 当前值逐项相同（含顺序），新工具在其中
     const yamlRefs = readBuiltinManifestBySlug('general-assistant').def.defaultTools.map((t) => t.ref);
     expect(def.defaultTools.map((t) => t.ref)).toEqual(yamlRefs);

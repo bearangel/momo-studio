@@ -71,6 +71,7 @@ import { migration095 } from './095_skill_categories';
 import { migration096 } from './096_model_providers_stream_idle_timeout';
 import { migration097 } from './097_member_session_model_override';
 import { migration098 } from './098_momo_install_skill_tool';
+import { migration099 } from './099_momo_task_edit_tools';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1390,6 +1391,15 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 098_momo_install_skill_tool.ts（约定同 032-097）。
     version: migration098.version,
     sql: migration098.sql,
+  },
+  {
+    // Momo 看板任务修改 / 取消工具回填（agent 修改与取消看板任务设计 §6，spec
+    // 2026-12-24-agent-task-update-cancel-design）：agent 侧新增 update_task / cancel_task，
+    // 内置 Momo 的 default_tools 整列替换为 66 项全集（098 的 64 项 + 两工具，
+    // 插在 create_task 之后）。先例 074-098。SQL 住在独立模块
+    // 099_momo_task_edit_tools.ts（约定同 032-098）。
+    version: migration099.version,
+    sql: migration099.sql,
   },
 ];
 

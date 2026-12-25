@@ -3,7 +3,7 @@
 // 迁移 096 专项（模型供应商流空闲超时可配置，spec docs/specs/2026-12-14-provider-stream-idle-timeout-design.md）：
 // model_providers + stream_idle_timeout_sec 列（nullable INTEGER）。
 // 锁什么：
-//   - 096 已注册进 MIGRATIONS：version=96、链升序且无重复（末位哨兵已随 098 移交）
+//   - 096 已注册进 MIGRATIONS：version=96、链升序且无重复（末位哨兵已随 099 移交）
 //   - 095 终态库上的存量 provider 行（p-095）升级到 096 后：model_providers 含 stream_idle_timeout_sec 列，存量行读出 NULL
 //   - SQL 面包含 ALTER TABLE model_providers 与 stream_idle_timeout_sec INTEGER NULL；可正常写入/读回 null / 0 / 30 / 3600
 import { describe, it, expect } from 'vitest';
@@ -57,7 +57,7 @@ function columnsOf(db: DB, table: string): string[] {
 }
 
 describe('migration 096 —— 注册与升级兼容', () => {
-  it('096：已注册进 MIGRATIONS，链升序且无重复（末位哨兵已随 098 移交）；095 存量行升级后 stream_idle_timeout_sec 为 NULL', () => {
+  it('096：已注册进 MIGRATIONS，链升序且无重复（末位哨兵已随 099 移交）；095 存量行升级后 stream_idle_timeout_sec 为 NULL', () => {
     const { db, cleanup } = openTempDb();
     try {
       applyUpTo(db, 95);
@@ -69,7 +69,7 @@ describe('migration 096 —— 注册与升级兼容', () => {
         .get('p-095') as { stream_idle_timeout_sec: number | null };
       expect(rowBefore096.stream_idle_timeout_sec).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(98); // 末位哨兵随迁移 098（Momo 技能包安装工具回填）落地移交
+      expect(versions.at(-1)).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
       expect(new Set(versions).size).toBe(versions.length);
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
