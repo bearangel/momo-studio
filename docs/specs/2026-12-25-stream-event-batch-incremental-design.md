@@ -227,7 +227,7 @@ applyEventBatch(batch):
 
 变异验证（`event-batch-cost.test.ts` 第一条用例的比值断言）：把 `stream.store.ts` 换回 `52a67d1f` 的改前实现，后 20 批中位数 10.1031 ms、约为前段 0.1825 ms 的 55 倍，断言失败；只把 `session.store.ts` 换回 `52a67d1f` 的改前实现，后 20 批中位数 6.9517 ms、约为前段 0.1329 ms 的 52 倍，同样断言失败。另一处取证（2026-12-25，批数降到 600 的同一条用例）：在折叠里改成对整段平铺正文 `slice(-8)` 取尾——反目标点名的那种写法——后 20 批中位数 3.24 ms、约为前段 0.119 ms 的 27 倍，断言失败。
 
-两项随消息增长的成本（按 G1 是允许的）：段数——`snapshot()` 每次用 `map` 生成新的段数组，每段各调一次 `projectSegment`（流式状态下不需要改写的段原样返回并标「已暴露」；需要改写的段——终态收敛、隐藏上下文剥离——输出新对象），不只是指针拷贝；逐事件交替时每个事件各成一段（段数等于事件数），6 万段实测每批约 0.63 ms，约 10 ns 一段，按此外推 10 万段约 1 ms。带合成标记的消息每批多一次时间线指针拷贝。两者本身都只新建指针数组，不新建段对象。
+两项随消息增长的成本（按 G1 是允许的）：段数——`snapshot()` 每次用 `map` 生成新的段数组，每段各调一次 `projectSegment`（流式状态下不需要改写的段原样返回并标「已暴露」；需要改写的段——终态收敛、隐藏上下文剥离——输出新对象），不只是指针拷贝；逐事件交替时每个事件各成一段（段数等于事件数），6 万段实测每批约 0.63 ms，约 10 ns 一段，按此外推 10 万段约 1 ms。带合成标记的消息每批多一次时间线指针拷贝。两者本身只新建指针数组；段对象只为需要改写的段新建。
 
 ## 5. 测试与回归锁
 
@@ -266,6 +266,7 @@ applyEventBatch(batch):
 - **`events` 时间线是共享的活数组**（无合成标记时），新增消费者不得以其引用做缓存依赖（§4.3）。
 - **回退路径仍是 O(N)**。纯重复批不触发重建；若主进程持续推送乱序事件，会反复重建。主进程按 pending 顺序分配序号、按序推送，前提成立；恢复续流时合成标记夹在日志中间的情形由「按最后一个真实序号判快路径」覆盖（§4.4）。
 - **快照的段投影是 O(段数)**（G1 允许）：每次快照对全部段各做一次投影检查，约 10 ns 一段；逐事件交替时每个事件各成一段，6 万段每批约 0.63 ms（§4.8）。设计稿估算事故那条消息约 3 千段，折算每批约 0.03 ms。
+- **正文里出现过 `<secrecy>` 开标签后，快照的剥离成本随正文长度增长**（G1 的例外，§4.5）：标志为假时每次快照直接返回原串、不扫描；为真时每次快照对整段平铺正文（以及每个带标志、且自上次快照后被追加过的正文段）重跑 `stripHiddenContext`——先 `includes` 再两次正则替换，本机实测约 0.6 ns 一字符：平铺正文 200 万字符约 0.9 ms、800 万字符（约 20 万事件）约 5 ms 一次。`<secrecy>` 块是模型写进输出的内部策略文本（`storage/messages/text-hygiene.ts`），出现的消息才付这笔成本。后续项：把剥离也改成按增量处理（只处理新增的后缀、已处理的前缀缓存起来），要新增一台跨增量的状态机并补等价锁。
 - **带合成标记的消息每批多一次时间线指针拷贝**（恢复续流的被截断消息），无对象分配。
 - **2026-12-25 上午那次卡顿未能证明是同一个原因**（当时正在输出的消息都还小）。修复后若再出现，按同样方法取证（带调试端口启动 + 性能跟踪 + 事件规模统计）。
 - **真机验收待负责人在 Windows 上执行**：用一个带巨型消息的会话复现（含「重启后恢复任务」的路径），对比修复前后的性能跟踪里该回调的耗时与主线程忙碌占比。
@@ -276,7 +277,7 @@ applyEventBatch(batch):
 - `CHANGELOG.md` 研发账本：合入时补。
 - 版本号不动。
 - 门禁：`typecheck`、`lint`、renderer 全量。本分支不改 electron 源码，但有四个 electron 测试文件直接引用渲染层的 `aggregateEvents`——`tests/integration/restart-consistency.test.ts`、`tests/integration/task-driven-e2e.test.ts`、`tests/storage/event-compaction.test.ts`、`tests/im/events-pruning.test.ts`——必须经 `node scripts/test.mjs` 跑到；收尾时两个 workspace 依次各跑一遍全量。
-- 门禁结果（2026-12-25，取数提交 `f3ff32bd`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；renderer 333 文件 / 5535 用例全绿；electron 826 文件 / 10207 用例〔820 文件 / 10184 用例通过、3 文件 / 3 用例失败、3 文件 / 20 用例跳过；两条已知环境级既有失败——`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（本分支对 `electron/` 零改动，`git diff 52a67d1f --stat -- electron/` 为空）；另有一条已知计时偶红 `tests/agent/runtime-loop-guard-bg-read.test.ts`「带等待的读取连续 4 次不触发循环检测，回合正常收尾」——单跑 3/3 全过（7/7 用例）〕。
+- 门禁结果（2026-12-25，取数提交 `f3ff32bd`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；四个直接引用渲染层聚合器的 electron 测试（`tests/integration/restart-consistency` / `tests/integration/task-driven-e2e` / `tests/storage/event-compaction` / `tests/im/events-pruning`）4 文件 / 35 用例通过；renderer 333 文件 / 5535 用例全绿；electron 826 文件 / 10207 用例〔820 文件 / 10184 用例通过、3 文件 / 3 用例失败、3 文件 / 20 用例跳过；两条已知环境级既有失败——`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（本分支对 `electron/` 零改动，`git diff 52a67d1f --stat -- electron/` 为空）；另有一条已知计时偶红 `tests/agent/runtime-loop-guard-bg-read.test.ts`「带等待的读取连续 4 次不触发循环检测，回合正常收尾」——单跑 3/3 全过（7/7 用例）〕。
 - `electron/src/main/im/export-aggregator.ts` 是 `stream-aggregator.ts` 配对规则的镜像实现（文件头注明：改配对规则时须同步）。本设计不改配对规则，不触发同步。实现时若发现不得不动配对规则，停下来重新评审。
 
 ## 附录 A：设计者裁定
@@ -305,5 +306,5 @@ applyEventBatch(batch):
 |---|---|---|---|
 | B1 | 快路径判据「第一个 > 日志末尾序号」遇到历史加载带进来的合成标记（序号 10 亿）会永久回退——重启后恢复任务的路径上修复静默失效 | 属实。`truncateThinkingForWire` 只对终态消息在末尾追加 `thinking_truncated` 标记；`flipMessageBackToStreaming` 往同一条消息续写真实事件 | 改按「最后一个真实事件的序号」判；合成标记在折叠里单独登记；新增渲染层常量镜像与同步锁 T7、路径锁 T5 的一项、目标 G5（§1.4、§4.1–§4.4、D8、D9） |
 | B2 | T4 的「4 倍」与 G1 允许的成本增长冲突；逐事件交替形态大概率过不了 | 属实 | T4 只用段数与工具调用数不增长的形态；交替形态改为 T3 的工作量锁加 T4 的记录项（D10）。顺带把「不得对长字符串取尾部」写进设计（§4.5、D11） |
-| B3 | `session.store` 的序号索引条目永不释放，切换工作空间 / 登出后会一直强引用旧数组 | 属实 | 索引改成以数组对象为键的 `WeakMap`（§4.6、D5）（2026-12-25 实施后订正措辞：按 messageId 建键的害处是换数组后序号集合陈旧，不是强引用旧数组，见 §4.6） |
+| B3 | `session.store` 的序号索引条目永不释放，切换工作空间 / 登出后会一直强引用旧数组 | 属实（害处措辞见 §4.6 订正） | 索引改成以数组对象为键的 `WeakMap`（§4.6、D5）（2026-12-25 实施后订正措辞：按 messageId 建键的害处是换数组后序号集合陈旧，不是强引用旧数组，见 §4.6） |
 | B4 | 事实出入：首载写点叫 `selectSession` 而不是 `loadMessages`，`reset` 未列出；「既有 105 条用例」数目对不上；有四个 electron 测试直接引用渲染层的 `aggregateEvents` | 属实 | §4.6 列全五处写点；§5 改成逐文件的实际数目；§8 把四个 electron 测试加进门禁，并记下 `export-aggregator` 的镜像关系 |
