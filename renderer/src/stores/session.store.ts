@@ -73,8 +73,9 @@ let pendingDispatchSeq = 0;
  * 流式事件序号索引（spec 2026-12-25 §4.6）：事件数组 → 该数组里已有的 seq 集合。
  * 以**数组对象**为键而非 messageId：`eventsByMessage` 有五处写点会把数组或整张表换掉
  * （loadSessions 切工作空间、selectSession 首载、loadOlder 翻页、reloadMessages 重载、
- * reset 登出），旧数组被丢弃时 WeakMap 条目随之释放，无需任何清理；按 messageId 建键
- * 会一直强引用旧数组（单条可达几十 MB）。`onIncomingEventBatch` 原地追加数组，键保持稳定。
+ * reset 登出），旧数组被丢弃时 WeakMap 条目随之释放，无需任何清理；若按 messageId 建键，
+ * 数组被换成新数组后条目不会失效——序号集合变陈旧、去重会出错，得在五处写点各加清理。
+ * `onIncomingEventBatch` 原地追加数组，键保持稳定。
  */
 const eventSeqIndex = new WeakMap<MessageEventRow[], Set<number>>();
 
