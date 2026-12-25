@@ -6,7 +6,9 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
-## [未发布] — agent 修改与取消看板任务（agent 能改已有任务、能指派、能取消，不再重复建）
+## [未发布] — agent 修改与取消看板任务（alpha.104 打包；agent 能改已有任务、能指派、能取消，不再重复建）
+
+`2.1.0-alpha.104`。本次打包覆盖 12-25 实施的这一批特性（agent 修改与取消看板任务）；账本就是本节。分支以 `--no-ff` 并入 main（合并提交 `4b69872a`，无冲突）后在合并结果上重取了全量门禁，数字见下文「验证」的「合并门禁」一条。
 
 依据 spec `docs/specs/2026-12-24-agent-task-update-cancel-design.md`（负责人裁定 U1–U3、设计者裁定 D1–D12、附录 B 为 Builder Check 修订 B1–B9 与 Q-1；已知限制见其 §10）与计划 `docs/plans/2026-12-24-agent-task-update-cancel.md`（11 个任务）。分支 `feat/agent-task-update-cancel`（基线 `main@da890ea3`，代码提交 `b8f81c1b` … `508c5fdd`〔含终审修复波 `508c5fdd`〕，其后为文档回填）。消费面矩阵 `.omo/feature-matrices/2026-12-24-agent-task-update-cancel.md`（gitignored；W1–W4 已完成、W5 待真机验收回填）；执行台账 `.superpowers/sdd/2026-12-24-agent-task-update-cancel/progress.md`（gitignored）。**本批未动版本号（三处 `package.json` 仍为 `2.1.0-alpha.103`）。** 背景（实录）：agent 用 `create_task` 建了一串没带指派的草稿任务，负责人说「委派 xxx 去完成 T-YYY」时 agent 没有任何工具能改 T-YYY，只能再建一条带指派的新任务——看板上留下重复。要点、反目标与已知限制见 `AGENTS.md`「架构关键点」的「agent 修改与取消看板任务」。
 
@@ -36,6 +38,7 @@
 
 - 任务 1–10 逐个通过独立评审（0 Critical / 0 Important，Minor 处置见执行台账，其中 Task 5 经一轮修复）。
 - **全量门禁**（2026-12-25 终审修复波之后在 `508c5fdd` 上取数、先重建 `electron/dist`（`electron/dist/main/index.js` 13:03:00），两个 workspace 依次各跑一遍；证据 `.superpowers/sdd/2026-12-24-agent-task-update-cancel/final-fix-gate/`，gitignored）：`pnpm build` / `pnpm typecheck` / `pnpm lint` 退 0；`cd electron && npx eslint` 本次改动的 4 个测试文件 0 error / 0 warning；`cd electron && node scripts/test.mjs`：**824 文件 / 10170 用例——820 文件通过 / 10149 用例通过，1 文件 / 1 用例失败，3 文件 / 20 用例平台条件跳过**；`cd renderer && pnpm vitest run`：**319 文件 / 5347 用例全绿**（本分支不改 renderer 源码）。唯一失败是**既有环境问题、非本分支回归**：`tests/sandbox/seatbelt-behavior.darwin.test.ts › 打开外部应用（2026-12-24 设计 §5.2）› 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（`runOpenProbe(true)` 退出码 1 而非 0）——本分支零改动 sandbox 文件，单文件 3/3 同样失败，且宿主直接 `/usr/bin/open -g -j <探针 app>`（不经 sandbox-exec）也复现 `_LSOpenURLsWithCompletionHandler() failed with error -10669`（LaunchServices 在本环境不能拉起临时目录下的探针应用），该测试来自 2026-12-24 已合入的「打开外部应用」分支。两条已知计时偶红（`process-registry` kill-by-port、`runtime-loop-guard-bg-read` 带等待读取）本次未红。较修复波前（`c6ab9a3c` + 文档：10162）净增 8 用例：`agent-task-edit.test.ts` 53 → 56、`targets.test.ts` 6 → 7、`task-tools-context.test.ts` 5 → 8、`task-edit-source-lock.test.ts` 4 → 5。修复波前的取数（`c6ab9a3c` + 未提交锁与文档上）：electron 824 文件 / 10162 用例（10141 通过 / 1 失败 / 20 跳过）、renderer 319 / 5347 全绿。
+- **合并门禁**（2026-12-25 在合并结果 `4b69872a` 上取数——含本分支 13 个提交〔终审修复波 `508c5fdd` + 文档 `9b6bf2bf`〕与 main 侧同期的 2 个纯文档提交〔文件模块优化设计稿与计划〕，无合并冲突；三处版本号升至 `2.1.0-alpha.104`；先 `pnpm build` 重建 `electron/dist`，两个 workspace 依次各跑一遍）：`pnpm build` / `pnpm typecheck` / `pnpm lint` 退 0；electron 824 文件 / 10170 用例（820 文件 / 10149 用例通过，1 文件 / 1 用例失败 = 同上既有环境问题 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 打开外部应用 … 允许：同一探针应用被拉起`（`expected 1 to be +0`），3 文件 / 20 用例跳过）；renderer 319 文件 / 5347 用例全绿。
 
 ### 已知限制与待负责人
 
