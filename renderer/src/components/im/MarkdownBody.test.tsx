@@ -273,7 +273,8 @@ describe('MarkdownBody 可选扩展（variant / fileContext）', () => {
       expect(link.getAttribute('href')).toBe('#跳转目标');
       expect(container.querySelector('h2')!.id).toBe('跳转目标');
       // 锚点按浏览器口径解码 fragment 后能命中目标标题（原生锚点滚动的回归锁）
-      const hash = new URL(link.href).hash;
+      const anchor = link as HTMLAnchorElement;
+      const hash = new URL(anchor.href).hash;
       expect(document.getElementById(decodeURIComponent(hash.slice(1)))).toBe(
         container.querySelector('h2'),
       );
