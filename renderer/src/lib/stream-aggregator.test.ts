@@ -1386,13 +1386,20 @@ describe('折叠快照的对象身份', () => {
 });
 
 describe('折叠与全量等价（随机差分，固定种子）', () => {
-  it('200 个随机序列 × 随机分块：折叠与全量都等于黄金参照', () => {
+  it('200 个随机序列 × 随机分块：每推一块快照一次，折叠与全量都等于黄金参照', () => {
     for (let seed = 1; seed <= 200; seed++) {
       const rnd = mulberry32(seed);
       const events = randomEvents(rnd, 4 + Math.floor(rnd() * 60));
       const chunks = randomChunks(rnd, events);
-      expect(foldOf(chunks)).toEqual(legacyAggregateEvents(events));
-      expect(aggregateEvents(events)).toEqual(legacyAggregateEvents(events));
+      const agg = createStreamAggregator();
+      let n = 0;
+      for (const chunk of chunks) {
+        for (const e of chunk) agg.push(e);
+        n += chunk.length;
+        // 每块之后快照：之后的 push 会走到「已暴露的段被修改 → 先克隆」这条分支
+        expect(agg.snapshot(), `seed=${seed} 前缀 ${n}`).toEqual(legacyAggregateEvents(events.slice(0, n)));
+      }
+      expect(aggregateEvents(events), `seed=${seed}`).toEqual(legacyAggregateEvents(events));
     }
   });
 });

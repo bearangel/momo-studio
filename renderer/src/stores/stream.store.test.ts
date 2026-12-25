@@ -650,57 +650,37 @@ function pick(s: AggregatedStream) {
 function expectEqualsFull(messageId: string, events: MessageEventRow[]): void {
   expect(pick(useStreamStore.getState().streams.get(messageId)!)).toEqual(pick(fullOf(events)));
 }
-/** 监控「对大数组调用全数组方法」：run 执行期间对 Array.prototype 的 some / sort / indexOf / lastIndexOf /
- *  includes / find / findIndex 各装一个保留原行为的 spy；调用者的 this.length > threshold 时记一次方法名。
- *  run 结束（含抛错）后在 finally 里逐个 mockRestore，再返回记录——断言必须在它返回之后做，
- *  免得断言自身的数组操作被记进来 */
+/** 工作量锁监控的全数组方法。不含 map / filter：快照对段数组的 map（stream-aggregator.ts 的 snapshot）是设计
+ *  G1 允许的 O(段数) 成本，加进来会在段数随事件数增长的形态里误报。 */
+const BIG_ARRAY_METHODS = [
+  'some', 'sort', 'indexOf', 'lastIndexOf', 'includes', 'find', 'findIndex',
+  'forEach', 'every', 'reduce', 'findLast', 'findLastIndex',
+] as const;
+
+type BigArrayMethod = (typeof BIG_ARRAY_METHODS)[number];
+type ArrayMethod = (this: unknown[], ...args: unknown[]) => unknown;
+
+/** 监控「对大数组调用全数组方法」：run 执行期间给 Array.prototype 的 BIG_ARRAY_METHODS 各装一个保留原行为的 spy；
+ *  调用者的 this.length > threshold 时记一次方法名。安装与执行都在 try 里，结束（含抛错）后在 finally 里逆序
+ *  mockRestore，再返回记录——断言必须在它返回之后做，免得断言自身的数组操作被记进来 */
 function bigArrayCallsDuring(threshold: number, run: () => void): string[] {
   const hits: string[] = [];
-  const origSome = Array.prototype.some;
-  const origSort = Array.prototype.sort;
-  const origIndexOf = Array.prototype.indexOf;
-  const origLastIndexOf = Array.prototype.lastIndexOf;
-  const origIncludes = Array.prototype.includes;
-  const origFind = Array.prototype.find;
-  const origFindIndex = Array.prototype.findIndex;
-  const spySome = vi.spyOn(Array.prototype, 'some').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('some');
-    return Reflect.apply(origSome, this, args);
-  });
-  const spySort = vi.spyOn(Array.prototype, 'sort').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('sort');
-    return Reflect.apply(origSort, this, args);
-  });
-  const spyIndexOf = vi.spyOn(Array.prototype, 'indexOf').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('indexOf');
-    return Reflect.apply(origIndexOf, this, args);
-  });
-  const spyLastIndexOf = vi.spyOn(Array.prototype, 'lastIndexOf').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('lastIndexOf');
-    return Reflect.apply(origLastIndexOf, this, args);
-  });
-  const spyIncludes = vi.spyOn(Array.prototype, 'includes').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('includes');
-    return Reflect.apply(origIncludes, this, args);
-  });
-  const spyFind = vi.spyOn(Array.prototype, 'find').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('find');
-    return Reflect.apply(origFind, this, args);
-  });
-  const spyFindIndex = vi.spyOn(Array.prototype, 'findIndex').mockImplementation(function (this: unknown[], ...args: unknown[]) {
-    if (this.length > threshold) hits.push('findIndex');
-    return Reflect.apply(origFindIndex, this, args);
-  });
+  const spies: Array<{ mockRestore: () => void }> = [];
+  // 方法名是联合类型时 vi.spyOn 的重载对不上——经一个 Record 视图取原方法与装 spy
+  const proto = Array.prototype as unknown as Record<BigArrayMethod, ArrayMethod>;
   try {
+    for (const name of BIG_ARRAY_METHODS) {
+      const original = proto[name];
+      spies.push(
+        vi.spyOn(proto, name).mockImplementation(function (this: unknown[], ...args: unknown[]) {
+          if (this.length > threshold) hits.push(name);
+          return Reflect.apply(original, this, args);
+        }),
+      );
+    }
     run();
   } finally {
-    spySome.mockRestore();
-    spySort.mockRestore();
-    spyIndexOf.mockRestore();
-    spyLastIndexOf.mockRestore();
-    spyIncludes.mockRestore();
-    spyFind.mockRestore();
-    spyFindIndex.mockRestore();
+    for (let i = spies.length - 1; i >= 0; i--) spies[i]!.mockRestore();
   }
   return hits;
 }
