@@ -179,7 +179,7 @@
 - Produces:
   ```ts
   // hub/view-frames.ts
-  export interface FrameEventRow { seq: number; at: number; messageId: string; sender: string; source: string;  // 新增 source
+  export interface FrameEventRow { seq: number; at: number; messageId: string; sender: string; source?: string;  // 新增 source（本任务可选；Task 4 让 view-server 的查询与 toFrameEventRow 把它填实）
     eventType: string; payload: Record<string, unknown> | null }
   export interface AgentLabel { slug?: string; name?: string }
   export interface AggregateOptions { ext?: boolean; agentLabel?: (sender: string) => AgentLabel | null }
@@ -190,10 +190,12 @@
   ```
 
 - [ ] **Step 1: 写失败测试**（增补到 `tests/hub/view-frames.test.ts`，新 `describe('帧增量（ext）')`）。行构造沿用文件内既有 helper，补 `source` 列（本地行 `'local'`、远端来源的 owner 行 `'hub'`）：
-  - `ext` 缺省：同样输入下 `aggregateFrames(rows)` 与改前输出逐字段相同（对既有夹具断言 `toEqual` 一份硬编码期望），没有任何 `message` / `thinking` 帧、没有新字段键（`Object.keys` 断言）。
+  - `ext` 缺省：同样输入下 `aggregateFrames(rows)` 与改前输出逐字段相同（对既有夹具断言 `toEqual` 一份硬编码期望），没有任何 `message` / `thinking` 帧、没有新字段键（`Object.keys` 断言）。内部字段 `firstRowid` 不在此列——它在两种模式下都带（比较时剔除；线上由 Task 4 剥掉）。
+  - **`firstRowid` 恒带**：帧页开窗（Task 4）靠它判断整帧，与 `ext` 无关。
   - `ext: true`：
     - agent 消息 `m1` 的事件序 `thinking_delta` → `text_delta` → `final{status:'done'}`：产出 `kind:'message'` 帧（`frameId === 'msg:m1'`、`messageId === 'm1'`、`status === 'done'`、无 `content`）与 `kind:'thinking'` 帧（`frameId === 'think:m1'`、`messageId === 'm1'`、`streaming === false`、无 `content`）；思考正文的任何片段不出现在任何帧里。
-    - 同序去掉 `final`：`message` 帧 `status === 'streaming'`，`thinking` 帧 `streaming === true`。
+    - 同序去掉 `final`：`message` 帧 `status === 'streaming'`；`thinking` 帧 `streaming === false`（正文已开始——`streaming` 为真**当且仅当**最近事件是思考增量且消息未终态，设计 §6.3；执行期订正：原写 `true` 与设计稿矛盾）。
+    - 只有 `thinking_delta`、没有正文也没有 `final` 的消息：`thinking` 帧 `streaming === true`；用 `aggregateTail` 聚合时 `openStarts` 含 `think:<messageId>`，值 = 该消息第一条思考事件的 rowid——**未终态的思考帧恒进 `openStarts`**（否则正文开始后思考事件滑出尾部重读窗口，主节点永远收不到「思考结束」）；消息终态后不再进 `openStarts`。
     - `final{status:'failed', error:'模型未配置'}`：`message` 帧 `status === 'failed'` 且 `error === '模型未配置'`。
     - `tool_call_start{callId:'c1', toolName:'bash'}` / `tool_call_result{callId:'c1', …}` → 工具帧带 `messageId === 'm1'`。
     - `agentLabel: () => ({ slug: 'architect', name: '架构师' })` → agent 帧带 `senderSlug === 'architect'`、`senderName === '架构师'`；`agentLabel` 返回 `null` → 两字段都不带。
