@@ -29,7 +29,11 @@ export interface MessageEventRow {
     | 'steer'
     // wire-only 合成事件（不落库）：thinking wire 截断的 marker——历史加载路径
     // truncateThinkingForWire 追加，renderer 聚合出 thinkingTruncated 标志
-    | 'thinking_truncated';
+    | 'thinking_truncated'
+    // 直落行事件化：登记会话的 owner / system 行落库后追加（载荷 { body }）
+    | 'direct_body'
+    // 镜像思考占位事件（主节点投影器写入）
+    | 'remote_thinking';
   payload: Record<string, unknown>;
   createdAt: number;
 }
