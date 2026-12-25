@@ -1304,16 +1304,37 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     ]));
   });
 
-  it('快照之后继续追加：带开标签的正文段在写时复制之后仍被剥离，等于黄金参照', () => {
+  it('快照之后继续追加：剥离副本对外输出、内部原文继续追加仍被剥离，等于黄金参照', () => {
     const agg = createStreamAggregator();
     agg.push(ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }));
-    agg.snapshot();   // 该段自此对外暴露；下一次追加会走写时复制
+    const s1 = agg.snapshot();
+    // 首次快照返回剥离后的副本（内部段未暴露）；下一次追加直接续在内部原文上，旧快照副本不受影响
+    expect(s1.segments[0]).toEqual({ kind: 'text', text: '可见' });
     agg.push(ev(1, 'text_delta', { delta: '更多</secrecy>后续' }));
     const out = agg.snapshot();
     expect(out.text).toBe('可见后续');
     expect(out).toEqual(legacyAggregateEvents([
       ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }),
       ev(1, 'text_delta', { delta: '更多</secrecy>后续' }),
+    ]));
+  });
+
+  it('已暴露的正文段后续才出现开标签（跨增量边界）：写时复制保留尾部短串并剥离，等于黄金参照', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '可见<sec' }));     // 开标签未完成，快照原样暴露该段
+    const s1 = agg.snapshot();
+    agg.push(ev(1, 'text_delta', { delta: 're' }));
+    agg.push(ev(2, 'text_delta', { delta: 'cy>隐藏</secrecy>续写' }));
+    const s2 = agg.snapshot();
+    expect(s2.segments[0]).not.toBe(s1.segments[0]);          // 确实走了克隆
+    expect(s1.segments[0]).toEqual({ kind: 'text', text: '可见<sec' }); // 旧快照不被后续 push 改写
+    expect(s2.segments[0]).toEqual({ kind: 'text', text: '可见续写' });
+    expect(s2.text).toBe('可见续写');
+    expect(s1.text).toBe('可见<sec');
+    expect(s2).toEqual(legacyAggregateEvents([
+      ev(0, 'text_delta', { delta: '可见<sec' }),
+      ev(1, 'text_delta', { delta: 're' }),
+      ev(2, 'text_delta', { delta: 'cy>隐藏</secrecy>续写' }),
     ]));
   });
 });
