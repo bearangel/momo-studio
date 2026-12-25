@@ -4,7 +4,7 @@
 // 守卫 / 白名单 / 分档闸 / 六个基础字段。
 // 隔离夹具照 tests/agent/tools/task-tools.test.ts：临时 AP_USER_DATA_DIR +
 // runMigrations() + closeDb()；绝不写真实用户库。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -15,7 +15,9 @@ import {
   updateTask,
   type TaskRow,
 } from '../../../src/main/storage/tasks/repo';
-import { createGroup } from '../../../src/main/storage/task-groups/repo';
+import { archiveGroup, createGroup } from '../../../src/main/storage/task-groups/repo';
+import { listDependencyEdges } from '../../../src/main/storage/tasks/dependencies-repo';
+import { setTaskRelations } from '../../../src/main/task/relations';
 import { insertSession } from '../../../src/main/storage/sessions/repo';
 import { createTeam } from '../../../src/main/agent/team';
 import {
@@ -25,6 +27,10 @@ import {
   seedMember,
 } from '../availability-fixture';
 import { agentUpdateTask } from '../../../src/main/agent/tools/agent-task-edit';
+import * as executorMod from '../../../src/main/task/executor';
+
+// 调度器通知断言：spy 模块导出（tsc→CJS 编译为属性访问，spy 生效；照 ipc-handlers.test.ts 先例）
+const notifyExecutorSpy = vi.spyOn(executorMod, 'notifyExecutor');
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -87,6 +93,7 @@ afterEach(() => {
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
+  notifyExecutorSpy.mockClear();
 });
 
 describe('agentUpdateTask：守卫与白名单', () => {
@@ -490,31 +497,6 @@ describe('agentUpdateTask：基础字段', () => {
     expect(cleared.recurrenceRule).toBeNull();
   });
 
-  it('白名单内尚未接入的键（groupId / dependsOn / parentTaskId）→ 抛「该字段尚未接入」、零写入', async () => {
-    const t = seedTask({ title: '原标题' });
-    const patches: Array<Record<string, unknown>> = [
-      { groupId },
-      { dependsOn: [] },
-      { parentTaskId: null },
-    ];
-    for (const patch of patches) {
-      const msg = await errorMessageOf(
-        agentUpdateTask({
-          taskId: t.id,
-          workspaceId: 'ws1',
-          patch: { ...patch, title: '不该落' },
-        }),
-      );
-      expect(msg).toBe('该字段尚未接入');
-      const row = getTask(t.id)!;
-      expect(row.title).toBe('原标题');
-      expect(row.groupId).toBeNull();
-      expect(row.assigneeAgentId).toBeNull();
-      expect(row.targetTeamId).toBeNull();
-      expect(row.targetSessionId).toBeNull();
-      expect(row.parentTaskId).toBeNull();
-    }
-  });
 });
 
 describe('agentUpdateTask：指派对象', () => {
@@ -819,5 +801,312 @@ describe('agentUpdateTask：指派对象', () => {
       expect(row.assigneeAgentId).toBe('inst1');
       expect(row.title).toBe('原标题');
     }
+  });
+});
+
+describe('agentUpdateTask：分组与关系', () => {
+  it('改 groupId 为合法组 → 生效；null 清空；不存在 / 别的空间 / 已归档组 → 拒、零写入', async () => {
+    const t = seedTask({ title: '原标题' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { groupId, title: '改了标题' },
+    });
+    expect(getTask(t.id)!.groupId).toBe(groupId);
+    expect(getTask(t.id)!.title).toBe('改了标题');
+    expect(res.groupId).toBe(groupId);
+
+    // null 清空分组
+    const cleared = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { groupId: null },
+    });
+    expect(getTask(t.id)!.groupId).toBeNull();
+    expect(cleared.groupId).toBeNull();
+
+    // 不存在
+    const missing = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { groupId: 'G-999', title: '不该落' },
+      }),
+    );
+    expect(missing).toBe('任务分组 G-999 不存在');
+
+    // 别的工作空间的分组
+    const otherGroup = createGroup({ workspaceId: 'ws2', name: '别的空间的组' });
+    const crossWs = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { groupId: otherGroup.id, title: '不该落' },
+      }),
+    );
+    expect(crossWs).toBe(`任务分组 ${otherGroup.id} 不属于当前工作空间，拒绝跨工作空间落组`);
+
+    // 已归档的分组
+    const archivedGroup = createGroup({ workspaceId: 'ws1', name: '旧组' });
+    archiveGroup(archivedGroup.id);
+    const archived = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { groupId: archivedGroup.id, title: '不该落' },
+      }),
+    );
+    expect(archived).toBe(
+      `任务分组 ${archivedGroup.id} 已归档，不可作为新建任务的目标分组`,
+    );
+
+    // 三种拒绝均零写入（分组仍为 null、标题仍为上一次合法值）
+    const row = getTask(t.id)!;
+    expect(row.groupId).toBeNull();
+    expect(row.title).toBe('改了标题');
+  });
+
+  it('dependsOn 全量替换 → 生效；依赖不存在 → 拒「依赖任务 T-999 不存在」；非字符串数组 → 拒', async () => {
+    const a = seedTask({ title: 'A' });
+    const b = seedTask({ title: 'B' });
+    const t = seedTask({ title: 'T' });
+
+    await agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { dependsOn: [a.id] } });
+    expect(listDependencyEdges()).toEqual([{ from: t.id, to: a.id }]);
+
+    // 全量替换：[a] → [b]
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { dependsOn: [b.id] },
+    });
+    expect(listDependencyEdges()).toEqual([{ from: t.id, to: b.id }]);
+    expect(res.id).toBe(t.id);
+
+    // [] 全量替换为空（清空依赖）
+    await agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { dependsOn: [] } });
+    expect(listDependencyEdges()).toEqual([]);
+
+    // 依赖不存在 → 拒、零写入
+    const missing = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { dependsOn: ['T-999'], title: '不该落' },
+      }),
+    );
+    expect(missing).toBe('依赖任务 T-999 不存在');
+    expect(getTask(t.id)!.title).toBe('T');
+    expect(listDependencyEdges()).toEqual([]);
+
+    // 非字符串数组 → 拒、零写入
+    for (const value of ['x', [1], {}, null] as unknown[]) {
+      const msg = await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { dependsOn: value, title: '不该落' },
+        }),
+      );
+      expect(msg).toBe('dependsOn 必须是字符串数组');
+      expect(getTask(t.id)!.title).toBe('T');
+    }
+  });
+
+  it('同笔补丁「改标题 + 加一条成环的依赖」→ 抛「存在依赖环：…」且标题也没被改（回滚）', async () => {
+    const a = seedTask({ title: '原标题' });
+    const b = seedTask({ title: 'B' });
+    // 既有边 B → A；再给 A 加依赖 B 即两点环
+    setTaskRelations({ taskId: b.id, dependsOn: [a.id] });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: a.id,
+        workspaceId: 'ws1',
+        patch: { title: '不该落', dependsOn: [b.id] },
+      }),
+    );
+    expect(msg).toMatch(
+      new RegExp(`^存在依赖环：(${a.id} → ${b.id} → ${a.id}|${b.id} → ${a.id} → ${b.id})$`),
+    );
+    expect(getTask(a.id)!.title).toBe('原标题');
+    expect(listDependencyEdges()).toEqual([{ from: b.id, to: a.id }]);
+  });
+
+  it('同笔补丁「改标题 + 自依赖」→ 拒「任务不能依赖自身」且标题未改', async () => {
+    const t = seedTask({ title: '原标题' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { title: '不该落', dependsOn: [t.id] },
+      }),
+    );
+    expect(msg).toBe('任务不能依赖自身');
+    expect(getTask(t.id)!.title).toBe('原标题');
+    expect(listDependencyEdges()).toEqual([]);
+  });
+
+  it('parentTaskId 设为存在任务 → 生效；null 清空；设为自身 / 不存在 → 拒、零写入', async () => {
+    const parent = seedTask({ title: '父任务' });
+    const t = seedTask({ title: '原标题' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { parentTaskId: parent.id, title: '新标题' },
+    });
+    expect(getTask(t.id)!.parentTaskId).toBe(parent.id);
+    expect(getTask(t.id)!.title).toBe('新标题');
+    expect(res.id).toBe(t.id);
+
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { parentTaskId: null },
+    });
+    expect(getTask(t.id)!.parentTaskId).toBeNull();
+
+    const self = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { title: '不该落', parentTaskId: t.id },
+      }),
+    );
+    expect(self).toBe('父任务不能是任务自身');
+
+    const missing = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { title: '不该落', parentTaskId: 'T-999' },
+      }),
+    );
+    expect(missing).toBe('父任务 T-999 不存在');
+
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('新标题');
+    expect(row.parentTaskId).toBeNull();
+  });
+
+  it('同笔补丁「改标题 + 改分组 + 自依赖」→ 分组与标题一并回滚（整笔不落）', async () => {
+    const t = seedTask({ title: '原标题' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { title: '不该落', groupId, dependsOn: [t.id] },
+      }),
+    );
+    expect(msg).toBe('任务不能依赖自身');
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('原标题');
+    expect(row.groupId).toBeNull();
+    expect(listDependencyEdges()).toEqual([]);
+  });
+
+  it('关系与分组已写后 applyTaskUpdate 抛错（非法 recurrenceRule）→ 边表与分组一并回滚（整笔不落）', async () => {
+    const a = seedTask({ title: 'A' });
+    const t = seedTask({ title: '原标题' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { dependsOn: [a.id], groupId, recurrenceRule: '0 25 * * *' },
+      }),
+    );
+    expect(msg).toBe('循环规则无效：小时 25 超出 0–23');
+    // 事务内 setTaskRelations 与 updateTask(groupId) 先写成功，applyTaskUpdate 的循环
+    // 规则校验随后抛错——外层事务必须把已写的依赖边与分组一并回滚（去事务即失败）
+    expect(listDependencyEdges()).toEqual([]);
+    const row = getTask(t.id)!;
+    expect(row.groupId).toBeNull();
+    expect(row.recurrenceRule).toBeNull();
+    expect(row.title).toBe('原标题');
+  });
+
+  it('groupId / parentTaskId 非 null 且非空字符串 → 拒、零写入', async () => {
+    const t = seedTask({ title: '原标题' });
+    for (const value of ['', '   ', 123, true, {}] as unknown[]) {
+      expect(
+        await errorMessageOf(
+          agentUpdateTask({
+            taskId: t.id,
+            workspaceId: 'ws1',
+            patch: { groupId: value, title: '不该落' },
+          }),
+        ),
+      ).toBe('groupId 必须是 null 或非空字符串');
+      expect(
+        await errorMessageOf(
+          agentUpdateTask({
+            taskId: t.id,
+            workspaceId: 'ws1',
+            patch: { parentTaskId: value, title: '不该落' },
+          }),
+        ),
+      ).toBe('parentTaskId 必须是 null 或非空字符串');
+    }
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('原标题');
+    expect(row.groupId).toBeNull();
+    expect(row.parentTaskId).toBeNull();
+  });
+
+  it('关系被触碰且提交成功 → 事务提交后通知调度器一次；仅改分组 → 不通知', async () => {
+    const a = seedTask({ title: 'A' });
+    const t = seedTask({ title: 'T' });
+    notifyExecutorSpy.mockClear();
+
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { dependsOn: [a.id] },
+    });
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+
+    notifyExecutorSpy.mockClear();
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { parentTaskId: a.id },
+    });
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+
+    notifyExecutorSpy.mockClear();
+    await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { groupId },
+    });
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('关系写入失败回滚（成环 / 自依赖，即使同笔带字段修改）→ 不通知调度器', async () => {
+    const a = seedTask({ title: '原标题' });
+    const b = seedTask({ title: 'B' });
+    setTaskRelations({ taskId: b.id, dependsOn: [a.id] });
+    notifyExecutorSpy.mockClear();
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: a.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', dependsOn: [b.id] },
+        }),
+      ),
+    ).toMatch(/^存在依赖环：/);
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: a.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', dependsOn: [a.id] },
+        }),
+      ),
+    ).toBe('任务不能依赖自身');
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
   });
 });

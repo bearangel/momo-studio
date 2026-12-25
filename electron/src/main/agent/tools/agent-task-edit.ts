@@ -3,16 +3,24 @@
 // agent 修改看板任务的主进程入口（设计 docs/specs/2026-12-24-agent-task-update-cancel-design.md
 // §5.1 / §6）。Task 3 落守卫、白名单、分档闸与六个基础字段
 // （title / description / priority / deadlineAt / scheduledAt / recurrenceRule）；
-// Task 4 落三个指派键（替换语义、D6 清空拒绝、D11 存在与归属 + 候选清单）。
-// 白名单内其余键（groupId / dependsOn / parentTaskId）仍占位抛「该字段尚未接入」，
-// 由 Task 5 替换为正式实现；入队与 schedule 回显在 Task 6。
+// Task 4 落三个指派键（替换语义、D6 清空拒绝、D11 存在与归属 + 候选清单）；
+// Task 5 落分组（groupId，先三重纯读校验）与父子 / 依赖（parentTaskId / dependsOn，
+// 经 setTaskRelations）——字段 + 分组 + 关系在同一个数据库事务里写，任一失败整笔回滚；
+// 入队与 schedule 回显在 Task 6。
 //
 // 叶子纪律：不 import electron（只依赖 storage / 任务域纯逻辑叶子；候选清单复用
 // ./task-tools 的 listDelegationTargets，task-tools 不反向依赖本模块、无环）。
-import { getTask, type TaskRow } from '../../storage/tasks/repo';
+import { getDb } from '../../storage/db';
+import { getTask, updateTask, type TaskRow } from '../../storage/tasks/repo';
 import { isTerminal, type TaskStatus } from '../../storage/tasks/state-machine';
+import { notifyExecutor } from '../../task/executor';
+import { setTaskRelations } from '../../task/relations';
 import { taskTargetError } from '../../task/targets';
-import { applyTaskUpdate, assertNotDispatchRow } from '../../task/update-service';
+import {
+  applyTaskUpdate,
+  assertBoardGroupValid,
+  assertNotDispatchRow,
+} from '../../task/update-service';
 import { listDelegationTargets, type DelegationTargetList } from './task-tools';
 
 /** agent 修改任务的入参（patch 为 LLM 原始补丁，不含 taskId / queue） */
@@ -76,9 +84,6 @@ const IN_PROGRESS_STATUSES: ReadonlySet<TaskStatus> = new Set([
   'paused',
 ]);
 
-/** 白名单内尚未接入正式实现的键——出现即占位抛错，Task 5 替换 */
-const NOT_YET_WIRED_KEYS = ['groupId', 'dependsOn', 'parentTaskId'] as const;
-
 /** 三个指派键（替换语义：任一出现即整组以本次传入为准） */
 const ASSIGN_KEYS = ['assigneeAgentId', 'targetTeamId', 'targetSessionId'] as const;
 
@@ -90,6 +95,11 @@ function hasKey(patch: Record<string, unknown>, key: string): boolean {
 /** deadlineAt / scheduledAt 的取值域：null 或有限数字 */
 function isFiniteNumberOrNull(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+/** 字符串数组判定（dependsOn 取值域） */
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
 }
 
 /**
@@ -261,12 +271,76 @@ export async function agentUpdateTask(
     fieldPatch.targetTeamId = next.targetTeamId;
     fieldPatch.targetSessionId = next.targetSessionId;
   }
-  // 白名单内其余键尚未接入：出现即占位抛错（Task 5 替换）
-  if (NOT_YET_WIRED_KEYS.some((k) => hasKey(patch, k))) {
-    throw new Error('该字段尚未接入');
+  // 分组（设计 §5.1 / §6 第 5 步）：null 或非空字符串；非 null 先做三重纯读校验
+  // （存在 / 同工作空间 / 未归档）——校验先于任何写。写入不放进 applyTaskUpdate
+  // 的补丁（它会把 groupId 当受保护字段剥离），在下方事务内直接 updateTask。
+  let groupIdTouched = false;
+  let nextGroupId: string | null = null;
+  if (hasKey(patch, 'groupId')) {
+    const v = patch['groupId'];
+    if (v !== null) {
+      if (typeof v !== 'string' || v.trim().length === 0) {
+        throw new Error('groupId 必须是 null 或非空字符串');
+      }
+      assertBoardGroupValid(task.workspaceId, v);
+      nextGroupId = v;
+    }
+    groupIdTouched = true;
   }
-  // 落库：applyTaskUpdate 的循环规则校验排在 updateTask 之前（拒绝即整笔零写入）
-  applyTaskUpdate(input.taskId, fieldPatch);
+  // 父子与依赖（设计 §5.1 / §7）：只做类型校验；存在性、自身与环检测由
+  // setTaskRelations 单点做（事务内调用，抛错原样上抛 → 事务回滚）
+  let dependsOnTouched = false;
+  let nextDependsOn: string[] = [];
+  if (hasKey(patch, 'dependsOn')) {
+    const v = patch['dependsOn'];
+    if (!isStringArray(v)) {
+      throw new Error('dependsOn 必须是字符串数组');
+    }
+    dependsOnTouched = true;
+    nextDependsOn = v;
+  }
+  let parentTouched = false;
+  let nextParentTaskId: string | null = null;
+  if (hasKey(patch, 'parentTaskId')) {
+    const v = patch['parentTaskId'];
+    if (v !== null) {
+      if (typeof v !== 'string' || v.trim().length === 0) {
+        throw new Error('parentTaskId 必须是 null 或非空字符串');
+      }
+      nextParentTaskId = v;
+    }
+    parentTouched = true;
+  }
+
+  // 落库：字段 + 分组 + 父子与依赖在同一个事务里（设计 §6 第 6 步）——任一失败
+  // 整体回滚（含已写的字段 / 分组 / 关系），整笔零写入。
+  // 事务内次序：setTaskRelations（自带嵌套事务，降级为 SAVEPOINT）→ 直接 updateTask
+  // 写 groupId → applyTaskUpdate（循环规则校验 / 可用性 / 字段写入，内含 notifyExecutor）。
+  // 关系写排在 applyTaskUpdate 之前：它的存在性 / 自身 / 环检测会抛错，排在前面就能保证
+  // 回滚路径走不到 applyTaskUpdate 末尾的 notifyExecutor——整笔失败不通知调度器。
+  const relationsTouched = dependsOnTouched || parentTouched;
+  const db = getDb();
+  const run = db.transaction(() => {
+    if (relationsTouched) {
+      setTaskRelations({
+        taskId: input.taskId,
+        ...(dependsOnTouched ? { dependsOn: nextDependsOn } : {}),
+        ...(parentTouched ? { parentTaskId: nextParentTaskId } : {}),
+      });
+    }
+    if (groupIdTouched) {
+      updateTask(input.taskId, { groupId: nextGroupId });
+    }
+    if (Object.keys(fieldPatch).length > 0) {
+      applyTaskUpdate(input.taskId, fieldPatch);
+    }
+  });
+  run();
+  // 事务已提交：关系变化可能解锁排队中的 assigned 任务 → 通知调度器重评估
+  // （与界面 task:setRelations 同款；只在提交之后调，回滚不通知）
+  if (relationsTouched) {
+    notifyExecutor();
+  }
 
   // 7. 读回并组装返回体（queued 本任务恒 false；schedule 回显在 Task 6 接入）
   const final = getTask(input.taskId)!;
