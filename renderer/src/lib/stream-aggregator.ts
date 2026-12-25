@@ -157,11 +157,12 @@ export type StreamSegment =
 export interface StreamAggregator {
   /** 按到达顺序处理一个事件 */
   push(event: MessageEventRow): void;
-  /** 当前聚合结果；纯投影，不改内部状态，可重复调用 */
+  /** 当前聚合结果；对聚合语义是纯投影（终态收敛与隐藏上下文剥离都输出新对象，不写回段与聚合状态——
+   *  只写剥离缓存与「已暴露」标记），可重复调用 */
   snapshot(): AggregatedStream;
   /** 已处理的事件数（含合成标记） */
   readonly size: number;
-  /** 累计 push 次数（回归锁用） */
+  /** 累计 push 次数（回归锁用）；当前与 size 是同一个计数，只为回归锁保留 */
   readonly processed: number;
 }
 
@@ -224,7 +225,7 @@ class StreamAggregatorImpl implements StreamAggregator {
       const old = this.meta[i]!;
       this.meta[i] = {
         exposed: false,
-        hasHiddenTag: old.hasHiddenTag,
+        hasHiddenTag: old.hasHiddenTag, // 按构造恒为 false：带标志的正文段经快照恒返回剥离副本、不会被标已暴露；防御性携带
         tail: old.tail,
         stripped: null,
       };
@@ -458,8 +459,8 @@ class StreamAggregatorImpl implements StreamAggregator {
 
   /**
    * 把单个内部段投影为对外输出段；需要改写时返回新对象，否则返回原段。
-   * 终态收敛与隐藏上下文剥离都在这里做，绝不写回内部状态——
-   * 流到终态后可能翻回 streaming 续流。
+   * 终态收敛与隐藏上下文剥离都在这里做：需要改写时输出新对象，不写回段与聚合状态
+   * （只写该段的剥离缓存）——流到终态后可能翻回 streaming 续流。
    */
   private projectSegment(
     seg: StreamSegment,

@@ -2,12 +2,14 @@
 //
 // A 子系统重写：基于 message_events 事件流聚合 StreamState。
 //
-// 数据来源（两条路径走同一份 events + 同一个 aggregateEvents 函数，UI 必然一致）：
+// 数据来源（两条路径共用同一个折叠，UI 必然一致）：
 //   - 实时：ipc.session.onMessageEventBatch 推送（主进程 MessageEventBuffer 每 50ms flush）
 //   - 重启：ipc.session.getMessages 返回的 eventsByMessage（selectSession 时一次性拉取）
 //
-// 核心不变量：renderer 实时显示与重启后显示完全一致——因为两路都用 aggregateEvents
-// 处理同一份 MessageEventRow 数组。
+// 核心不变量：renderer 实时显示与重启后显示完全一致——因为两路共用同一个折叠
+// （lib/stream-aggregator.ts）：实时路径走增量的 push + snapshot()，重启路径经 aggregateEvents
+// 从头折叠同一份 MessageEventRow 数组。改聚合逻辑要改折叠的 push / snapshot()，不要只改
+// aggregateEvents 这个薄包装——那样两路会分叉，而且没有锁会红。
 //
 // v2.0 A 子系统相对 v1.4 的根本变化：
 //   - streams Map 改为 keyed by messageId（不再用 streamSessionId）
@@ -98,14 +100,14 @@ interface StreamStoreState {
   netBlockedSeen: boolean;
   /**
    * 接收主进程 MessageEventBuffer flush 推送的批量 events。
-   * 累积到内部 eventLog 后重新聚合所有受影响的 messageId。
+   * 累积到内部 eventLog；序号递增的批次只把新事件推进折叠，其余情况从头重新聚合受影响的 messageId。
    *（v2.5 工具链子串扫描链已于 2026-10-03 随事件驱动授权卡废除——写拦截信号
    *  走 sandbox:writeBlocked 推送 + write-grant.store，见 spec §5.4）
    */
   applyEventBatch: (batch: MessageEventRow[]) => void;
   /**
    * 重启场景：从 IPC im.getMessages 拉到的 events 初始化指定 messageId 的 StreamState。
-   * 与实时路径走同一个 aggregateEvents，保证重启后聚合一致。
+   * 与实时路径走同一个折叠（这里经 aggregateEvents 从头折叠），保证重启后聚合一致。
    *
    * fallbackBody（事件裁剪回退，2026-09-25）：getMessages 对更早/巨型消息只回
    * 结构事件（无 text_delta）——终态且聚合正文为空时用 message.body 回填，
@@ -241,6 +243,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           log.push(e);
           agg.push(e);
         }
+        // 折叠只在登记日志之后创建——走到这里日志必已在表里，这一行只是防御
         if (!eventLogByMessage.has(msgId)) eventLogByMessage.set(msgId, log);
         active = agg;
       } else {
@@ -255,6 +258,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           changed = true;
         }
         if (changed) {
+          // seq 已由批内有序 + 桶内单调，单次排序足够——不要挪回去重循环（D14 修掉的 O(N·batch·logN)）
           log.sort((a, b) => a.seq - b.seq);
           eventLogByMessage.set(msgId, log);
           active = rebuildAggregator(msgId, log);
