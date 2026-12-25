@@ -297,4 +297,7 @@ git commit -m "docs: 会话底部悬浮输入框设计、计划与门禁记录"
 - Task 1 / Task 2 / Task 3 全部完成；提交 `3ef6e327`（仅图标工具组 + Tooltip + 无成员）与 `0607884c`（悬浮卡片 / 72% 列 / 无回形针 / 文档与测试）。
 - 偏差（Ruling）：Agent 工具 Tooltip 文案从既有 title「选择要 @ 的 agent」缩为「选择 Agent」，避免与 `@` 菜单组头同文导致既有测试 `getByText` 多命中；已同步 `InputToolbar.test.tsx` 与 spec §4.3。
 - 真机视觉对照：`.omo/qa-reports/2026-12-25-session-floating-composer/report.md`（pass 6 / n-a 1 / fail 0；只读 / 跟踪只读引单测）。消费面矩阵 `.omo/feature-matrices/2026-12-25-session-floating-composer.md` W5 已回填。
-- 全量门禁：renderer 333 文件 / 5515 用例全绿；typecheck / lint / build 退 0。
+- 全量门禁：renderer 333 文件 / 5515 用例全绿；typecheck / lint / build 退 0（终审修复与追加需求之后：5517 用例全绿，见下）。
+- **整分支独立评审（2026-12-25）**：Critical 0 / Important 2 / Minor 5。Important 1 修复：`Tooltip` 改为未激活时不渲染（hover/focus 才挂 `role=tooltip`，显示时带 id + `aria-describedby`），避免隐藏文案污染 DOM / 无障碍树 / e2e 定位；`MentionInput.test.tsx` 恢复 `getByText(/任务/)` 宽断言作污染回归锁。Important 2 修复：`MiddlePanel` 补 `showMembers` 时的 Escape 键盘关闭（遮罩点击鼠标路径保留）+ 测试。Minor 1–5 记入台账延后（未在修复波处理）。
+- **实施中用户追加需求（2026-12-25）**：① 输入框至少 2 行输入——`RichComposer` 编辑面 `min-h-[3.125rem]`（50px = 2×20px 行高 + 10px 上内边距）；② 占位文案改 `有什么可以帮你的？Enter 发送，Shift+Enter 换行`（原「输入消息，Enter 发送。也可以点上方按钮选择引用」作废）。同步 spec §4.1.1 / §4.2 与测试。
+- 终审+追加需求后门禁：renderer 333 文件 / **5517 用例**全绿；root typecheck / lint 退 0；renderer build 退 0；真机复验新截图 `evidence/010-light-v2.png` / `012-dark-v2.png`（编辑面高 50px / 行高 20px / 卡片高 90px / 占位新文案、Tooltip 未激活不在 DOM 且聚焦显示 describedby、Escape 关成员浮层）。

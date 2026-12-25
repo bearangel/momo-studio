@@ -45,15 +45,21 @@
 - 输入列：`relative mx-auto w-[72%]`（宽度 = 主列百分比；不写死 px、无 `min-w`/`max-w` 上限）。
 - 菜单、提示行与卡片都在输入列内；`@` 菜单在原根部的 `bottom-full left-3 right-3 mb-1` 改为列内的 `bottom-full left-0 right-0 mb-2`（与卡片同宽，上方 8px）。
 
+### 4.1.1 负责人追加（2026-12-25 实施中）
+- 输入框至少容纳 2 行输入：编辑面 `min-h-[3.125rem]`（50px；见 §4.2）。
+- 占位文案改为 `有什么可以帮你的？Enter 发送，Shift+Enter 换行`。
+
 ### 4.2 悬浮卡片
 - 类名：`relative rounded-xl border bg-surface-2 shadow-lg focus-within:border-focus transition-colors`；拖拽态 `border-dashed border-focus`；暗色阴影加深（预览定值：`dark:shadow-[0_12px_24px_-6px_rgba(0,0,0,0.55),0_4px_8px_-4px_rgba(0,0,0,0.45)]`）。
-- 文本编辑面（`RichComposer`）：`px-3.5 pt-2.5`（左右 14px、上 10px；原 `px-3 pt-2`），`min-h-[2.6rem]` 不变。
+- 文本编辑面（`RichComposer`）：`px-3.5 pt-2.5`（左右 14px、上 10px；原 `px-3 pt-2`），`min-h-[3.125rem]`（50px：至少 2 行输入——14px / line-height 20px 两行 40px + 上内边距 10px；2026-12-25 负责人追加「输入框提供至少 2 行输入」）。
+- 占位文案（2026-12-25 负责人追加「符合目前 AI 时代文案」）：正常态 `有什么可以帮你的？Enter 发送，Shift+Enter 换行`（原「输入消息，Enter 发送。也可以点上方按钮选择引用」随工具栏移到底行而作废）；只读 / 无会话占位文案不变（`会话只读` / `请先选择房间`）。
 - 底行：`flex items-end gap-1 px-2.5 pb-2.5`（左右 10px、底 10px、间距 4px）。
 
 ### 4.3 工具按钮
 - 五个仅图标选择按钮，定序不变：Agent / 技能 / 文件 / 会话 / 任务。
 - 每个：`h-7 w-7`（28×28）、`rounded-md`、`text-secondary`；hover `bg-surface-3 text-primary`；激活（`mentionScope === kind`）`bg-surface-active text-accent-600 dark:text-accent-300`；disabled `opacity-40 cursor-not-allowed`。图标 16px / `strokeWidth 1.75`。
 - 外层用现有 `Tooltip` 组件（`renderer/src/components/ui/Tooltip.tsx`），`content` 为：选择 Agent / 选择技能 / 引用文件 / 从电脑导入 / 引用其他会话 / 引用任务；保留 `aria-label`（Agent 等）与 `aria-pressed`；去掉原生 `title` 防双重提示。
+  - **2026-12-25 整分支评审修复**：`Tooltip` 从「常驻 DOM 仅 `opacity-0`」改为**未激活时不渲染**（hover / 键盘 focus 才挂载 `role="tooltip"` 节点），显示时以唯一 id + `aria-describedby` 关联触发按钮（未激活时不挂 `aria-describedby`）。避免隐藏文案污染文本查询 / 无障碍树（此前与 `@` 菜单组头撞名曾令既有 e2e `getByText('引用文件')` 在 strict mode 多命中）。
 - 工具组容器 `inline-flex items-center gap-0.5`（2px）。
 - 删除「成员」按钮及其 props（`showMembers` / `onToggleMembers`）；`MiddlePanel` 仍通过标题胶囊的 `onOpenMembers` 渲染 `MembersPanel`。
 - 删除回形针按钮；保留 hidden `file input`（菜单「从电脑导入…」与拖拽/粘贴继续用）。
@@ -70,7 +76,7 @@
 - 五个工具按钮点击经 `bumpMentionTrigger(kind)` 触发（信号一次性消费、焦点不抢编辑器、零文本侵入），`mentionScope` 激活高亮不变。
 - 无选中会话（`!activeSessionId`）或会话只读（`activeSessionReadOnly`）时五个工具禁用；委派跟踪只读会话仍整体替换为只读占位（无编辑面、无卡片）。
 - `@` 菜单键盘导航、浏览器语义、空态文案、文件菜单固定「从电脑导入…」条目与 hidden input 触发不变。
-- `MiddlePanel` 不再渲染独立 `InputToolbar`；`showMembers` / `MembersPanel` / 背景遮罩仍由标题胶囊路径打开与关闭。
+- `MiddlePanel` 不再渲染独立 `InputToolbar`；`showMembers` / `MembersPanel` 仍由标题胶囊路径打开；关闭路径：背景遮罩点击（鼠标）+ **Escape 键**（2026-12-25 整分支评审修复：删除输入框「成员」按钮后补回键盘关闭路径，`showMembers` 为真时注册 window keydown，关闭后卸载）。
 - 会话切换 / 卸载清理草稿、菜单、scope、提示行等行为不变。
 
 ## 6. 已知限制与接受项
@@ -81,7 +87,7 @@
 
 ## 7. 验收
 
-- 单元测试：`InputToolbar.test.tsx`（仅图标 + Tooltip + 无成员）、`MentionInput.test.tsx`（悬浮列 / 卡片 / 无回形针 / 菜单导入入口 / 发送失败行类名 / 只读禁用 / 停止按钮）、`MiddlePanel.test.tsx`（不再挂独立工具条，胶囊开成员浮层仍通过）、`CycleScenario.test.tsx`（工具组新形态）。
-- 属性级对照已批准预览 v3 的定值清单（4.1–4.4）。
+- 单元测试：`InputToolbar.test.tsx`（仅图标 + Tooltip 条件渲染/aria-describedby + 无成员）、`MentionInput.test.tsx`（悬浮列 / 卡片 / ≥2 行输入 / 新占位文案 / 无回形针 / 菜单导入入口 / 发送失败行类名 / 只读禁用 / 停止按钮）、`MiddlePanel.test.tsx`（不再挂独立工具条，胶囊开成员浮层 + Escape / 遮罩关闭）、`Tooltip.test.tsx`、`CycleScenario.test.tsx`（工具组新形态）。
+- 属性级对照已批准预览 v3 的定值清单（4.1–4.4）+ 2026-12-25 追加（≥2 行输入、占位文案）。
 - renderer 全量测试、typecheck、lint、build 通过；真实 App 截图与预览对照（P1 事后验收）。
 - 消费面矩阵 `.omo/feature-matrices/2026-12-25-session-floating-composer.md` W1–W5 回填。
