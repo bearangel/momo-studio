@@ -44,19 +44,27 @@ import {
   protocolSupports,
   type RequestEnvelope,
   type RpcErrorPayload,
-  type ViewFrame,
   type ViewMessage,
   type ViewOverview,
   type ViewSessionSummary,
 } from './protocol';
 import { VIEW_WIRE } from './view-wire';
-import { aggregateFrames, aggregateTail, type FrameEventRow } from './view-frames';
+import { VIEW_FRAME_EXT_REQUIRED_MINOR, type RemoteViewFrame } from './session-wire';
+import {
+  aggregateFramesDetailed,
+  aggregateTail,
+  type AgentLabel,
+  type AggregatedFrame,
+  type FrameEventRow,
+} from './view-frames';
 import type { HubViewSettings } from './view-settings';
 import type { HubClient, HubResponderResult } from './client';
 
 /** 尾部轮询周期与单批上限（与委派进度拍同节流纪律：500ms 合并 / ≤200 条）。 */
 const TAIL_TICK_MS = 500;
 const TAIL_BATCH_MAX = 200;
+/** 帧页单次请求最多扫描的行窗数：每窗 rowWindowRows 行（防深层无帧区把一次请求拖成全表扫描）。 */
+const FRAME_PAGE_SCAN_WINDOWS = 8;
 /** 单事件 content 投影封顶（对齐 hub 侧 TAIL_CONTENT_MAX）。 */
 const CONTENT_MAX = 256 * 1024;
 /** sessions/messages 列表页尺寸上限（DoS 下限）。 */
@@ -74,6 +82,10 @@ export interface ViewServerOpts {
   settings: () => HubViewSettings;
   /** 轮询周期注入（测试用；默认 500ms） */
   tailTickMs?: number;
+  /** 帧页发言者标签解析（ext 打开时给 agent 帧带 senderSlug / senderName）；缺省按本库成员表解析 */
+  agentLabel?: (sender: string) => AgentLabel | null;
+  /** 帧页单窗读取行数 / 尾部守卫窗口（测试可注入调小；默认 FRAME_ROWS_CAP = 2000） */
+  rowWindowRows?: number;
 }
 
 interface TailWatch {
@@ -121,20 +133,119 @@ interface EventRow {
   at: number;
   message_id: string;
   sender: string;
+  source: string | null;
   event_type: string;
   payload_json: string;
 }
+
+/** 会话事件投影列（只读面单点；source 供 ext 帧定 owner 的 origin）。 */
+const EVENT_SELECT_COLUMNS =
+  'e.rowid AS seq, e.created_at AS at, e.message_id AS message_id, m.sender AS sender, m.source AS source, e.event_type AS event_type, e.payload_json AS payload_json';
 
 /** 会话事件读取（只读面单点）：rowid 全序 + 会话归属 JOIN messages。 */
 function sessionEvents(sessionId: string, afterSeq: number, direction: '>' | '>=', limit: number): EventRow[] {
   return getDb()
     .prepare(
-      `SELECT e.rowid AS seq, e.created_at AS at, e.message_id AS message_id, m.sender AS sender, e.event_type AS event_type, e.payload_json AS payload_json
+      `SELECT ${EVENT_SELECT_COLUMNS}
        FROM message_events e JOIN messages m ON m.id = e.message_id
        WHERE m.session_id = ? AND e.rowid ${direction} ?
        ORDER BY e.rowid ASC LIMIT ?`,
     )
     .all(sessionId, afterSeq, limit) as EventRow[];
+}
+
+/** 会话事件向后读取：取 rowid <= / < bound（null = 末尾）的最近 limit 行，返回升序。 */
+function sessionEventsBefore(
+  sessionId: string,
+  bound: number | null,
+  inclusive: boolean,
+  limit: number,
+): EventRow[] {
+  const db = getDb();
+  if (bound === null) {
+    const rows = db
+      .prepare(
+        `SELECT ${EVENT_SELECT_COLUMNS}
+         FROM message_events e JOIN messages m ON m.id = e.message_id
+         WHERE m.session_id = ?
+         ORDER BY e.rowid DESC LIMIT ?`,
+      )
+      .all(sessionId, limit) as EventRow[];
+    return rows.reverse();
+  }
+  const op = inclusive ? '<=' : '<';
+  const rows = db
+    .prepare(
+      `SELECT ${EVENT_SELECT_COLUMNS}
+       FROM message_events e JOIN messages m ON m.id = e.message_id
+       WHERE m.session_id = ? AND e.rowid ${op} ?
+       ORDER BY e.rowid DESC LIMIT ?`,
+    )
+    .all(sessionId, bound, limit) as EventRow[];
+  return rows.reverse();
+}
+
+/** 单条消息在指定序号之前的事件（向前开窗补齐首条消息的整帧；返回升序）。 */
+function sessionMessageEventsBefore(
+  sessionId: string,
+  messageId: string,
+  beforeSeq: number,
+  limit: number,
+): { rows: EventRow[]; complete: boolean } {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT ${EVENT_SELECT_COLUMNS}
+       FROM message_events e JOIN messages m ON m.id = e.message_id
+       WHERE m.session_id = ? AND e.message_id = ? AND e.rowid < ?
+       ORDER BY e.rowid DESC LIMIT ?`,
+    )
+    .all(sessionId, messageId, beforeSeq, limit) as EventRow[];
+  let complete = rows.length < limit;
+  if (!complete && rows.length > 0) {
+    const earlier = db
+      .prepare(
+        `SELECT 1 AS hit FROM message_events e JOIN messages m ON m.id = e.message_id
+         WHERE m.session_id = ? AND e.message_id = ? AND e.rowid < ? LIMIT 1`,
+      )
+      .get(sessionId, messageId, rows[0]!.seq);
+    complete = earlier === undefined;
+  }
+  return { rows: rows.reverse(), complete };
+}
+
+/** 会话当前最大事件 rowid（无事件 = 0）。 */
+function sessionMaxSeq(sessionId: string): number {
+  const row = getDb()
+    .prepare(
+      `SELECT COALESCE(MAX(e.rowid), 0) AS m FROM message_events e
+       JOIN messages m ON m.id = e.message_id WHERE m.session_id = ?`,
+    )
+    .get(sessionId) as { m: number };
+  return row.m;
+}
+
+/** 该会话是否还有早于 / 晚于给定 rowid 的事件（窗口边界与 hasMore 判定） */
+function hasSessionEventBefore(sessionId: string, seq: number): boolean {
+  return (
+    getDb()
+      .prepare(
+        `SELECT 1 AS hit FROM message_events e JOIN messages m ON m.id = e.message_id
+         WHERE m.session_id = ? AND e.rowid < ? LIMIT 1`,
+      )
+      .get(sessionId, seq) !== undefined
+  );
+}
+
+function hasSessionEventAfter(sessionId: string, seq: number): boolean {
+  return (
+    getDb()
+      .prepare(
+        `SELECT 1 AS hit FROM message_events e JOIN messages m ON m.id = e.message_id
+         WHERE m.session_id = ? AND e.rowid > ? LIMIT 1`,
+      )
+      .get(sessionId, seq) !== undefined
+  );
 }
 
 /**
@@ -144,22 +255,39 @@ function sessionEvents(sessionId: string, afterSeq: number, direction: '>' | '>=
  * 「二次回复数据没实时传」的根因）。帧页语义=最新 limit 帧尾窗，读取面同义。
  */
 function sessionEventsTail(sessionId: string, cap: number): EventRow[] {
-  const maxSeq = getDb()
-    .prepare(
-      `SELECT COALESCE(MAX(e.rowid), 0) AS m FROM message_events e
-       JOIN messages m ON m.id = e.message_id WHERE m.session_id = ?`,
-    )
-    .get(sessionId) as { m: number };
-  return sessionEvents(sessionId, Math.max(0, maxSeq.m - cap), '>', cap);
+  const maxSeq = sessionMaxSeq(sessionId);
+  return sessionEvents(sessionId, Math.max(0, maxSeq - cap), '>', cap);
 }
 
-/** DB 行 → 聚合输入行（payload 解包；损坏载荷置 null 由聚合层跳过）。 */
+/** DB 行 → 聚合输入行（payload 解包；损坏载荷置 null 由聚合层跳过；source 透传给 ext 判定 owner origin）。 */
 function toFrameEventRow(r: EventRow): FrameEventRow {
+  const source = r.source ?? undefined;
   try {
-    return { seq: r.seq, at: r.at, messageId: r.message_id, sender: r.sender, eventType: r.event_type, payload: JSON.parse(r.payload_json) as Record<string, unknown> };
+    return { seq: r.seq, at: r.at, messageId: r.message_id, sender: r.sender, source, eventType: r.event_type, payload: JSON.parse(r.payload_json) as Record<string, unknown> };
   } catch {
-    return { seq: r.seq, at: r.at, messageId: r.message_id, sender: r.sender, eventType: r.event_type, payload: null };
+    return { seq: r.seq, at: r.at, messageId: r.message_id, sender: r.sender, source, eventType: r.event_type, payload: null };
   }
+}
+
+/** 缺省发言者标签解析：sender = messages.sender（成员 agent_user_id）→ 定义的 slug 与 name。 */
+function resolveDefaultAgentLabel(sender: string): AgentLabel | null {
+  const row = getDb()
+    .prepare(
+      `SELECT d.slug AS slug, d.name AS name
+       FROM workspace_agent_members a
+       JOIN agent_definitions d ON d.id = a.agent_definition_id
+       WHERE a.agent_user_id = ?
+       LIMIT 1`,
+    )
+    .get(sender) as { slug: string; name: string } | undefined;
+  if (!row) return null;
+  return { slug: row.slug, name: row.name };
+}
+
+/** 内部帧剥掉开窗旁路 firstRowid（上线帧不带） */
+function stripFirstRowid(frame: AggregatedFrame): RemoteViewFrame {
+  const { firstRowid: _firstRowid, ...wire } = frame;
+  return wire;
 }
 
 function toViewMessage(r: EventRow): ViewMessage {
@@ -185,9 +313,39 @@ export class ViewServer {
   private readonly watchers = new Map<string, TailWatch>();
   private timer: NodeJS.Timeout | null = null;
   private readonly tailTickMs: number;
+  private readonly rowWindowRows: number;
+  private readonly labelResolver: (sender: string) => AgentLabel | null;
 
   constructor(private readonly opts: ViewServerOpts) {
     this.tailTickMs = opts.tailTickMs ?? TAIL_TICK_MS;
+    // 至少 2 行：尾部守卫窗口 = maxSeq - rowWindowRows + 2 才恒包含最新一行（rowWindowRows=1 时窗口起点落在 maxSeq 之后）
+    this.rowWindowRows = Math.max(2, opts.rowWindowRows ?? ViewServer.FRAME_ROWS_CAP);
+    this.labelResolver = opts.agentLabel ?? resolveDefaultAgentLabel;
+  }
+
+  /** ext 版本门单点：新帧种 / 新字段只在 hub 协议 ≥ 1.15 且连接已知时发（旧 hub 会对未知 kind 整批拒收）。 */
+  private frameExtEnabled(client: HubClient | null): boolean {
+    return client !== null && protocolSupports(client.hubProtoVer() ?? '', VIEW_FRAME_EXT_REQUIRED_MINOR);
+  }
+
+  /** 单拍 / 单页一次性的标签解析器：按 sender 记忆化，解析抛错按 null 处理并 warn（不拖垮 tick / 帧页）。 */
+  private makeAgentLabeler(): (sender: string) => AgentLabel | null {
+    const cache = new Map<string, AgentLabel | null>();
+    return (sender: string) => {
+      if (cache.has(sender)) return cache.get(sender) ?? null;
+      let label: AgentLabel | null = null;
+      try {
+        label = this.labelResolver(sender);
+      } catch (err) {
+        logger.warn('查看帧发言者标签解析失败', {
+          sender,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        label = null;
+      }
+      cache.set(sender, label);
+      return label;
+    };
   }
 
   /** view.* 八方法 responder 入口（hub 定向 req → 组装/登记 → res）。 */
@@ -236,7 +394,10 @@ export class ViewServer {
           const afterSeq = typeof p.afterSeq === 'number' && Number.isInteger(p.afterSeq) && p.afterSeq >= 0
             ? p.afterSeq
             : null;
-          return { ok: true, payload: this.assembleFramePage(sessionId, fromSeq, limit, afterSeq) };
+          return {
+            ok: true,
+            payload: this.assembleFramePage(sessionId, fromSeq, limit, afterSeq, this.frameExtEnabled(hubClient)),
+          };
         }
         return { ok: true, payload: this.assembleMessages(sessionId, fromSeq, limit) };
       }
@@ -259,7 +420,7 @@ export class ViewServer {
         const wireOk = p.wire === 2
           && client !== null
           && protocolSupports(client.hubProtoVer() ?? '', VIEW_FRAME_REQUIRED_MINOR);
-        this.subscribe(sessionId, wireOk ? 2 : undefined);
+        this.subscribe(sessionId, wireOk ? 2 : undefined, wireOk && this.frameExtEnabled(client));
         return { ok: true, payload: wireOk ? { ok: true, wire: 2 } : { ok: true } };
       }
       case VIEW_RPC.unsubscribe: {
@@ -427,31 +588,149 @@ export class ViewServer {
    *  委派执行会话常态远低于此；超限截断只影响回放深度不影响 tail 实时性）。 */
   private static readonly FRAME_ROWS_CAP = 2000;
 
-  /** view.messages 帧页组装（wire:2）：会话行全量聚合 → 帧级分页。
-   *  fromSeq=0 取最新 limit 帧；fromSeq>0 取 seq < fromSeq 中最新 limit 帧（loadEarlier）；
-   *  afterSeq>0 取 seq > afterSeq 升序前 limit 帧（断线补拉——1.13.1，优先于 fromSeq 判定）。 */
-  private assembleFramePage(sessionId: string, fromSeq: number, limit: number, afterSeq: number | null = null): { frames: ViewFrame[]; hasMore: boolean } {
-    const rows = sessionEventsTail(sessionId, ViewServer.FRAME_ROWS_CAP).map(toFrameEventRow);
-    const all = aggregateFrames(rows);
+  /**
+   * view.messages 帧页组装（wire:2）：按序号开窗，两个方向都只返回整帧（设计 2026-12-25 §7.1.2）。
+   * afterSeq>0 走向前开窗（断线补拉，优先于 fromSeq 判定）；否则向后开窗
+   * （fromSeq>0 = loadEarlier；fromSeq=0 = 最新一页）。
+   * 帧从 aggregateFramesDetailed 取得（带窗口相对 firstRowid）——上线前剥掉 firstRowid。
+   */
+  private assembleFramePage(
+    sessionId: string,
+    fromSeq: number,
+    limit: number,
+    afterSeq: number | null = null,
+    ext = false,
+  ): { frames: RemoteViewFrame[]; hasMore: boolean } {
     if (afterSeq !== null && afterSeq > 0) {
-      const ahead = all.filter((f) => f.seq > afterSeq);
-      const frames = ahead.length > limit ? ahead.slice(0, limit) : ahead;
-      return { frames, hasMore: ahead.length > frames.length };
+      return this.assembleFramePageForward(sessionId, afterSeq, limit, ext);
     }
-    const candidates = fromSeq > 0 ? all.filter((f) => f.seq < fromSeq) : all;
-    const frames = candidates.length > limit ? candidates.slice(candidates.length - limit) : candidates;
-    // 尾窗方向（fromSeq=0）：尾部窗口截断的更早历史也计 hasMore（loadEarlier
-    // 依赖它渲染「加载更早」——窗口截断≠无更早，2026-11-20 T-066 修复配套）
-    const truncatedByCap =
-      fromSeq === 0 && rows.length > 0
-        ? getDb()
-            .prepare(
-              `SELECT 1 AS hit FROM message_events e JOIN messages m ON m.id = e.message_id
-               WHERE m.session_id = ? AND e.rowid < ? LIMIT 1`,
-            )
-            .get(sessionId, rows[0]!.seq) !== undefined
-        : false;
-    return { frames, hasMore: candidates.length > frames.length || truncatedByCap };
+    return this.assembleFramePageBackward(sessionId, fromSeq, limit, ext);
+  }
+
+  /**
+   * 向前开窗（afterSeq）：读 rowid ≥ afterSeq 的行窗累加聚合，按 seq > afterSeq 过滤。
+   * 窗口上界取含头（≥ afterSeq）：光标落在帧首时该帧整帧可取；首条消息更早行一并补齐，
+   * 光标落在帧中间也能拿到整帧。窗口左 / 右边界可能截断的帧丢掉；不足 limit 帧就续读
+   * 下一窗，每窗至多 rowWindowRows 行、单次请求至多扫 FRAME_PAGE_SCAN_WINDOWS 窗；
+   * 到上界仍不足则返回已有整帧并 hasMore: true。
+   */
+  private assembleFramePageForward(
+    sessionId: string,
+    afterSeq: number,
+    limit: number,
+    ext: boolean,
+  ): { frames: RemoteViewFrame[]; hasMore: boolean } {
+    const agentLabel = this.makeAgentLabeler();
+    const budget = this.rowWindowRows * FRAME_PAGE_SCAN_WINDOWS;
+    let rows: EventRow[] = [];
+    let lastSeq = afterSeq;
+    let firstChunk = true;
+    let leftComplete = true;
+    let reachedEnd = false;
+    let safe: AggregatedFrame[] = [];
+
+    while (true) {
+      const cap = Math.min(this.rowWindowRows, budget - rows.length);
+      if (cap <= 0) break;
+      const chunk = firstChunk
+        ? sessionEvents(sessionId, afterSeq, '>=', cap)
+        : sessionEvents(sessionId, lastSeq, '>', cap);
+      if (chunk.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+      if (firstChunk) {
+        firstChunk = false;
+        // 光标可能落在帧中间：把首条消息在 afterSeq 之前的行补进窗口，保证该帧整帧
+        const firstRow = chunk[0]!;
+        const remain = budget - chunk.length;
+        const earlier = sessionMessageEventsBefore(
+          sessionId,
+          firstRow.message_id,
+          afterSeq,
+          Math.max(1, remain),
+        );
+        if (earlier.rows.length > 0 && remain > 0) {
+          rows = earlier.rows.concat(chunk);
+          leftComplete = earlier.complete;
+        } else {
+          rows = chunk;
+          leftComplete = earlier.rows.length === 0;
+        }
+      } else {
+        rows = rows.concat(chunk);
+      }
+      lastSeq = chunk[chunk.length - 1]!.seq;
+      reachedEnd = chunk.length < cap || !hasSessionEventAfter(sessionId, lastSeq);
+
+      const detailed = aggregateFramesDetailed(rows.map(toFrameEventRow), { ext, agentLabel });
+      let candidates = detailed.filter((f) => f.seq > afterSeq);
+      if (!leftComplete && rows.length > 0) {
+        const windowFirst = rows[0]!.seq;
+        candidates = candidates.filter((f) => f.firstRowid > windowFirst);
+      }
+      if (!reachedEnd && rows.length > 0) {
+        const windowLast = rows[rows.length - 1]!.seq;
+        candidates = candidates.filter((f) => f.seq < windowLast);
+      }
+      safe = candidates;
+      if (safe.length >= limit || reachedEnd || rows.length >= budget) break;
+    }
+
+    const page = safe.length > limit ? safe.slice(0, limit) : safe;
+    const frames = page.map(stripFirstRowid);
+    const hasMore = safe.length > frames.length || !reachedEnd;
+    return { frames, hasMore };
+  }
+
+  /**
+   * 向后开窗（fromSeq / 最新页）：读 rowid ≤ fromSeq（含头——恰以 fromSeq 为末行的帧
+   * 必须带齐末行，否则 computed seq < fromSeq 会以半帧混入下一页）的最近行窗，降序取数
+   * 后升序聚合。窗口首行不在会话开头时，丢 firstRowid ≤ 窗口首行 rowid 的帧
+   * （firstRowid 是窗口相对的——恰在窗口首行开始的帧分不清整帧还是被截了头）；续读更早
+   * 窗口（累加聚合）直到窗口首行所在帧的帧首落在窗口之内或读到会话开头为止；不足 limit
+   * 帧继续续读。每窗至多 rowWindowRows 行、单次请求至多扫 FRAME_PAGE_SCAN_WINDOWS 窗，
+   * 到上界仍不足则返回已有整帧并 hasMore: true。
+   */
+  private assembleFramePageBackward(
+    sessionId: string,
+    fromSeq: number,
+    limit: number,
+    ext: boolean,
+  ): { frames: RemoteViewFrame[]; hasMore: boolean } {
+    const agentLabel = this.makeAgentLabeler();
+    const budget = this.rowWindowRows * FRAME_PAGE_SCAN_WINDOWS;
+    let rows: EventRow[] = [];
+    let bound: number | null = fromSeq > 0 ? fromSeq : null;
+    let inclusive = true;
+    let windowAtStart = false;
+    let detailed: AggregatedFrame[] = [];
+
+    while (true) {
+      const cap = Math.min(this.rowWindowRows, budget - rows.length);
+      if (cap <= 0) break;
+      const chunk = sessionEventsBefore(sessionId, bound, inclusive, cap);
+      if (chunk.length === 0) {
+        windowAtStart = rows.length === 0 || !hasSessionEventBefore(sessionId, rows[0]!.seq);
+        break;
+      }
+      rows = chunk.concat(rows);
+      bound = rows[0]!.seq;
+      inclusive = false;
+      const windowFirst = rows[0]!.seq;
+      windowAtStart = !hasSessionEventBefore(sessionId, windowFirst);
+
+      detailed = aggregateFramesDetailed(rows.map(toFrameEventRow), { ext, agentLabel });
+      if (fromSeq > 0) detailed = detailed.filter((f) => f.seq < fromSeq);
+      if (!windowAtStart) detailed = detailed.filter((f) => f.firstRowid > windowFirst);
+
+      if (detailed.length >= limit || windowAtStart || rows.length >= budget) break;
+    }
+
+    const page = detailed.length > limit ? detailed.slice(detailed.length - limit) : detailed;
+    const frames = page.map(stripFirstRowid);
+    const hasMore = detailed.length > frames.length || !windowAtStart;
+    return { frames, hasMore };
   }
 
   /** view.tasks 组装：目标节点本地 #T 任务（最新在前）。 */
@@ -468,26 +747,22 @@ export class ViewServer {
    *  已帧形态订阅后 legacy 重订保持帧形态（tail 分流一致性优先于请求序）。
    *  帧形态订阅同时种子 openStarts（终审 C3c）：全量聚合一次找出「订阅锚点之前
    *  已开始、尚未终态」的帧——否则首个 tick 只读到锚点后的增量，流式帧快照缺前缀。 */
-  private subscribe(sessionId: string, wire?: 2): void {
+  private subscribe(sessionId: string, wire?: 2, ext = false): void {
     const existing = this.watchers.get(sessionId);
     if (existing) {
       if (wire === 2) existing.wire = 2;
       return;
     }
-    const anchor = getDb()
-      .prepare(
-        `SELECT COALESCE(MAX(e.rowid), 0) AS max_seq FROM message_events e
-         JOIN messages m ON m.id = e.message_id WHERE m.session_id = ?`,
-      )
-      .get(sessionId) as { max_seq: number };
+    const maxSeq = sessionMaxSeq(sessionId);
     let openStarts = new Map<string, number>();
-    if (wire === 2 && anchor.max_seq > 0) {
+    if (wire === 2 && maxSeq > 0) {
+      // openStarts 种子仍读尾窗（不回退成全量聚合）：ext 打开时把未终态 message / thinking 帧一并种上
       const rows = sessionEventsTail(sessionId, ViewServer.FRAME_ROWS_CAP).map(toFrameEventRow);
-      openStarts = new Map(aggregateTail(rows).openStarts);
+      openStarts = new Map(aggregateTail(rows, { ext }).openStarts);
     }
-    this.watchers.set(sessionId, { sessionId, cursor: anchor.max_seq, ...(wire === 2 ? { wire } : {}), openStarts });
+    this.watchers.set(sessionId, { sessionId, cursor: maxSeq, ...(wire === 2 ? { wire } : {}), openStarts });
     this.ensureTimer();
-    logger.info('查看尾部订阅已登记', { sessionId, cursor: anchor.max_seq, wire, openSeeds: openStarts.size });
+    logger.info('查看尾部订阅已登记', { sessionId, cursor: maxSeq, wire, openSeeds: openStarts.size });
   }
 
   private unsubscribe(sessionId: string): void {
@@ -533,33 +808,43 @@ export class ViewServer {
     }
   }
 
-  /** 帧形态 tick：从 min(cursor+1, 未终态帧首) 重读整帧 → 聚合上行 → 游标推到末行。 */
+  /** 帧形态 tick：从 min(cursor+1, 未终态帧首) 重读整帧 → 聚合上行 → 游标只朝前推进。 */
   private tickFrames(w: TailWatch, client: HubClient | null, allowed: boolean): void {
-    const readFrom = Math.min(w.cursor + 1, ...(w.openStarts.size > 0 ? [...w.openStarts.values()] : [Infinity]));
+    const maxSeq = sessionMaxSeq(w.sessionId);
+    const rawReadFrom = Math.min(w.cursor + 1, ...(w.openStarts.size > 0 ? [...w.openStarts.values()] : [Infinity]));
+    // 尾流不冻结守卫：未终态帧首距游标超过单窗行数时，原实现读取窗恒被截在
+    // readFrom + rowWindowRows - 1、成功回调又把 cursor 钉回该处，下一拍读到同一批行——
+    // 该订阅的实时尾流从此冻结。窗口起点抬到 maxSeq - rowWindowRows + 2，保证窗口
+    // 永远包含最新一行；被裁掉头部的帧是截断视图（Task 7 的尾缀规则负责跳过、本处不管落库）。
+    const readFrom = Math.max(rawReadFrom, maxSeq - this.rowWindowRows + 2);
     // 深帧重读窗（2026-11-20 T-069 实测修复）：未终态帧首距游标超单拍上限时，
     // 读取窗放大到「帧首 → 游标 + 单拍余量」——否则 LIMIT 恒截在帧尾 final
-    // 事件之前，帧永不闭合（正文 813 事件帧永远 streaming 半截，final 不上行）。
-    // 上限 FRAME_ROWS_CAP（DoS 下界——帧超 CAP 属极端，截断只影响该帧闭合不拖垮 tick）
-    const span = w.cursor + 1 - readFrom;
-    const batch =
+    // 事件之前，帧永不闭合。单拍上限 rowWindowRows（DoS 下界），并确保覆盖到 maxSeq。
+    const rowsToLatest = Math.max(0, maxSeq - readFrom + 1);
+    const marginSpan = Math.max(0, w.cursor + 1 - readFrom);
+    const span = Math.max(rowsToLatest, marginSpan);
+    const rawBatch =
       span >= TAIL_BATCH_MAX
-        ? Math.min(span + TAIL_BATCH_MAX, ViewServer.FRAME_ROWS_CAP)
+        ? Math.min(span + TAIL_BATCH_MAX, this.rowWindowRows)
         : TAIL_BATCH_MAX;
+    const batch = Math.min(rawBatch, this.rowWindowRows);
     const rows = sessionEvents(w.sessionId, readFrom - 1, '>', batch);
     if (rows.length === 0) return;
     if (!allowed) return;
     if (!client || client.state() !== 'online') return;
-    const agg = aggregateTail(rows.map(toFrameEventRow));
-    // 全部行被裁剪（如纯 thinking 批）——无帧可发但仍可安全推游标
+    const ext = this.frameExtEnabled(client);
+    const agg = aggregateTail(rows.map(toFrameEventRow), { ext, agentLabel: this.makeAgentLabeler() });
+    const lastSeq = rows[rows.length - 1]!.seq;
+    // 全部行被裁剪（如纯 thinking 批 ext 关闭）——无帧可发但仍可安全推游标（只朝前）
     if (agg.frames.length === 0) {
-      w.cursor = rows[rows.length - 1]!.seq;
+      w.cursor = Math.max(w.cursor, lastSeq);
       w.openStarts = new Map();
       return;
     }
     void client
       .request(VIEW_WIRE.tail, { sessionId: w.sessionId, frames: agg.frames })
       .then(() => {
-        w.cursor = rows[rows.length - 1]!.seq;
+        w.cursor = Math.max(w.cursor, lastSeq);
         w.openStarts = new Map(agg.openStarts);
       })
       .catch((err) => {
