@@ -184,6 +184,8 @@ export function registerFilePreviewProtocol(
 
     const headers: Record<string, string> = {
       'Content-Type': contentType,
+      // HEAD 只能取 stat 的磁盘字节数：proxy 模式下可能是密文 / 填充长度，
+      // GET 会在走内容通道解密后以实际读到的字节数回填
       'Content-Length': String(stat.size),
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
@@ -192,15 +194,29 @@ export function registerFilePreviewProtocol(
       headers['Access-Control-Allow-Origin'] = '*';
     }
 
-    // 9) HEAD 无 body；GET 读文件
+    // 9) HEAD 无 body；GET 经 WorkspaceFS 内容通道读文件
     if (method === 'HEAD') {
       return new Response(null, { status: 200, headers });
     }
     let body: Buffer;
     try {
-      body = await fs.promises.readFile(absPath);
-    } catch {
-      return new Response('文件不存在', { status: 404 });
+      // 必须走 wsFs.readFile（内容通道）：proxy 模式由 FileIoService / 桥代理解密；
+      // direct + strict 读到 E-SafeNet 密文硬失败（EENCRYPTED），绝不把密文当静态资源吐出
+      body = await wsFs.readFile(relPath);
+    } catch (err) {
+      const code =
+        err !== null && typeof err === 'object' && 'code' in err
+          ? (err as { code?: unknown }).code
+          : undefined;
+      // 区分「文件不存在」（竞态删除等）与读取失败：EENCRYPTED 拒绝吐密文，
+      // 其它读取错误不伪装成 404
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return new Response('文件不存在', { status: 404 });
+      }
+      if (code === 'EENCRYPTED') {
+        return new Response('文件为加密格式，无法读取', { status: 403 });
+      }
+      return new Response('文件读取失败', { status: 500 });
     }
     // stat 与 read 之间文件可能增长：以实际读到的长度复核上限
     if (body.byteLength > FILE_PROTOCOL_MAX_BYTES) {

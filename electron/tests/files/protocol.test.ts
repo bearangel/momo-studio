@@ -17,6 +17,8 @@ import {
   registerFilePreviewProtocol,
   type ProtocolLike,
 } from '../../src/main/files/protocol';
+import { setDefaultContentIo } from '../../src/main/files/workspace-fs';
+import { FileIoError } from '../../src/main/files/file-io/types';
 
 // protocol 默认路径静态引用 ipc.handlers（其顶层 import electron）——测试里桩掉 electron，
 // 不让 Electron 主进程模块在纯 Node 测试进程里求值。
@@ -29,6 +31,11 @@ vi.mock('electron', () => ({
 const WS_ID = 'ws-1';
 const INDEX_HTML = '<!doctype html><h1>hello</h1>';
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** E-SafeNet 加密容器头（与 tests/files/workspace-fs-content-io.test.ts 同源） */
+const CIPHER_HEAD = Buffer.from(
+  '62142365DA00260100000001452D536166654E65740000004C4F434B',
+  'hex',
+);
 
 let tmpRoot: string;
 let wsDir: string;
@@ -72,6 +79,7 @@ beforeEach(() => {
   writeWsFile('中文 页.html', '<p>中文</p>');
   writeWsFile('a#b?c.png', PNG_BYTES);
   writeWsFile('big.bin', 'binary');
+  writeWsFile('enc.png', CIPHER_HEAD);
   writeWsFile('sub/page.html', '<p>nested</p>');
   writeWsFile('.git/config', '[core]\n\trepositoryformatversion = 0\n');
   // 目录：带白名单扩展名，才能走到 stat → 「非普通文件 → 404」
@@ -91,6 +99,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setDefaultContentIo(null);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -216,6 +225,43 @@ describe('正常 GET / HEAD', () => {
     expect((await call('momo-file://workspace/ws-1/icon.svg')).headers.get('content-type')).toBe(
       'image/svg+xml',
     );
+  });
+});
+
+describe('读取走 WorkspaceFS 内容通道', () => {
+  it('经默认内容通道读文件（proxy / 注入内容通道生效，不绕过通道直读磁盘）', async () => {
+    const reads: string[] = [];
+    setDefaultContentIo({
+      readFile: async (p) => {
+        reads.push(p);
+        return Buffer.from('via-io');
+      },
+      readFiles: async () => [],
+      writeFile: async () => undefined,
+    });
+    const r = await call('momo-file://workspace/ws-1/index.html');
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('via-io');
+    expect(r.headers.get('content-length')).toBe('6');
+    expect(reads).toEqual([path.join(wsDir, 'index.html')]);
+  });
+
+  it('direct 通道读到 E-SafeNet 密文 → 403（EENCRYPTED 硬失败，不吐密文）', async () => {
+    const r = await call('momo-file://workspace/ws-1/enc.png');
+    expect(r.status).toBe(403);
+    expect(await r.text()).not.toContain('E-SafeNet');
+  });
+
+  it('读取失败不伪装成 404（EREAD → 500）', async () => {
+    setDefaultContentIo({
+      readFile: async () => {
+        throw new FileIoError('EREAD', 'boom');
+      },
+      readFiles: async () => [],
+      writeFile: async () => undefined,
+    });
+    const r = await call('momo-file://workspace/ws-1/index.html');
+    expect(r.status).toBe(500);
   });
 });
 
