@@ -1,11 +1,12 @@
 // renderer/src/components/im/InputToolbar.test.tsx
-// InputToolbar 工具条（2026-11-05 工具条可视化）：五个选择按钮（定序
-// Agent/技能/文件/会话/任务）+ 成员贴右；创建任务按钮下线；按钮经
+// 输入框工具按钮组（2026-12-25 悬浮输入框）：五个仅图标选择按钮（定序
+// Agent/技能/文件/会话/任务）+ Tooltip 悬停提示；无文字标签、无成员按钮
+// （成员入口改由会话标题胶囊打开）；创建任务按钮下线；按钮经
 // bumpMentionTrigger 发信号，mentionScope 驱动激活态高亮。
 // P2 停止切片（spec 2026-11-24 §8）：「结束周期」按钮退役——周期控制点
 // 从工具条删除（停止收敛输入框底行），退役面由文末 describe 锁「不在场」。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import type { ImMessage } from '../../ipc/types';
 import { InputToolbar } from './InputToolbar';
 
@@ -51,12 +52,14 @@ function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
   };
 }
 
-function toolbarButtons(): HTMLElement[] {
-  // 工具条容器 = 五选择按钮 + 成员的共同父级（border-t bg-surface-1）
-  const member = screen.getByRole('button', { name: '成员' });
-  const bar = member.parentElement as HTMLElement;
-  return within(bar).getAllByRole('button');
-}
+const SELECTOR_LABELS = ['Agent', '技能', '文件', '会话', '任务'];
+const SELECTOR_TIPS = [
+  '选择 Agent',
+  '选择技能',
+  '引用文件 / 从电脑导入',
+  '引用其他会话',
+  '引用任务',
+];
 
 // 文件级复位（覆盖两个平级 describe——reset 收敛在单点防 spy 跨用例泄漏）
 beforeEach(() => {
@@ -68,22 +71,46 @@ beforeEach(() => {
 });
 
 describe('InputToolbar', () => {
-  it('渲染五个选择按钮（预览合同定序）+ 成员，且成员排最后', () => {
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
-    const buttons = toolbarButtons();
-    const labels = buttons.map((b) => b.getAttribute('aria-label'));
-    expect(labels).toEqual(['Agent', '技能', '文件', '会话', '任务', '成员']);
-    // 成员贴右（ml-auto 分区）
-    expect(buttons[5]!.className).toContain('ml-auto');
+  it('渲染五个仅图标选择按钮（定序）；无成员按钮、无可见文字、无原生 title、初始无 Tooltip 文案污染 DOM', () => {
+    render(<InputToolbar disabled={false} />);
+    const buttons = screen.getAllByRole('button');
+    expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(SELECTOR_LABELS);
+    for (const b of buttons) {
+      expect(b.textContent).toBe('');
+      expect(b.className).toContain('h-7');
+      expect(b.className).toContain('w-7');
+      expect(b).not.toHaveAttribute('title');
+    }
+    expect(screen.queryByRole('button', { name: '成员' })).toBeNull();
+    expect(screen.queryAllByRole('tooltip')).toHaveLength(0);
+    for (const tip of SELECTOR_TIPS) expect(screen.queryByText(tip)).toBeNull();
+  });
+
+  it('悬停 / 聚焦各工具按钮显示对应 Tooltip（名称），离开 / 失焦后移除', () => {
+    render(<InputToolbar disabled={false} />);
+    SELECTOR_LABELS.forEach((label, i) => {
+      const btn = screen.getByRole('button', { name: label });
+      const wrap = btn.parentElement as HTMLElement;
+      fireEvent.mouseEnter(wrap);
+      expect(screen.getByRole('tooltip')).toHaveTextContent(SELECTOR_TIPS[i]!);
+      expect(btn).toHaveAttribute('aria-describedby', screen.getByRole('tooltip').id);
+      fireEvent.mouseLeave(wrap);
+      expect(screen.queryByRole('tooltip')).toBeNull();
+    });
+    const skill = screen.getByRole('button', { name: '技能' });
+    fireEvent.focus(skill);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('选择技能');
+    fireEvent.blur(skill);
+    expect(screen.queryByRole('tooltip')).toBeNull();
   });
 
   it('创建任务按钮已下线', () => {
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+    render(<InputToolbar disabled={false} />);
     expect(screen.queryByRole('button', { name: '创建任务' })).toBeNull();
   });
 
   it('点击选择按钮 → bumpMentionTrigger(kind)', () => {
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+    render(<InputToolbar disabled={false} />);
     fireEvent.click(screen.getByRole('button', { name: 'Agent' }));
     fireEvent.click(screen.getByRole('button', { name: '技能' }));
     fireEvent.click(screen.getByRole('button', { name: '文件' }));
@@ -98,7 +125,7 @@ describe('InputToolbar', () => {
 
   it('mentionScope 匹配的按钮高亮（surface-active），其余不高亮', () => {
     sessionState.mentionScope = 'file';
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+    render(<InputToolbar disabled={false} />);
     const file = screen.getByRole('button', { name: '文件' });
     const agent = screen.getByRole('button', { name: 'Agent' });
     expect(file.className).toContain('surface-active');
@@ -108,26 +135,14 @@ describe('InputToolbar', () => {
   });
 
   it('disabled=true 时全部按钮禁用', () => {
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={true} />);
-    for (const b of toolbarButtons()) expect(b).toBeDisabled();
+    render(<InputToolbar disabled={true} />);
+    for (const name of SELECTOR_LABELS) expect(screen.getByRole('button', { name })).toBeDisabled();
   });
 
-  it('会话只读（activeSessionReadOnly）→ 选择按钮禁用、成员按钮仍可用（成员面板可看）', () => {
+  it('会话只读（activeSessionReadOnly）→ 五个选择按钮全禁用', () => {
     sessionState.activeSessionReadOnly = true;
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
-    expect(screen.getByRole('button', { name: 'Agent' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '成员' })).toBeEnabled();
-  });
-
-  it('点击成员按钮触发 onToggleMembers；showMembers=true 高亮', () => {
-    const onToggle = vi.fn();
-    const { rerender } = render(
-      <InputToolbar showMembers={false} onToggleMembers={onToggle} disabled={false} />,
-    );
-    fireEvent.click(screen.getByRole('button', { name: '成员' }));
-    expect(onToggle).toHaveBeenCalledOnce();
-    rerender(<InputToolbar showMembers={true} onToggleMembers={onToggle} disabled={false} />);
-    expect(screen.getByRole('button', { name: '成员' }).className).toContain('surface-active');
+    render(<InputToolbar disabled={false} />);
+    for (const name of SELECTOR_LABELS) expect(screen.getByRole('button', { name })).toBeDisabled();
   });
 });
 
@@ -140,15 +155,14 @@ describe('InputToolbar 「结束周期」退役（P2 停止切片，spec 2026-11
 
   it('open 周期也不渲染「结束周期」按钮（停止入口收敛输入框底行）', () => {
     sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+    render(<InputToolbar disabled={false} />);
     expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
-    // 周期控制点退役后，工具条按钮恒为六个（五选择 + 成员）
-    expect(toolbarButtons()).toHaveLength(6);
+    expect(screen.getAllByRole('button')).toHaveLength(5);
   });
 
   it('闭合 / 无锚点同样无「结束周期」；无确认弹层（退役后无残留交互）', () => {
     sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+    render(<InputToolbar disabled={false} />);
     expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
