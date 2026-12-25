@@ -75,7 +75,27 @@ function extractCode(node: Element): { code: string; lang: string } {
 type MarkdownAnchorProps = AnchorHTMLAttributes<HTMLAnchorElement> & { node?: Element };
 type MarkdownImageProps = ImgHTMLAttributes<HTMLImageElement> & { node?: Element };
 
-/** fileContext 下的图片：scheme / protocol-relative 原样；绝对路径不渲染；相对路径落回工作空间 → momo-file URL */
+/** decodeURIComponent 成功则用解码结果；畸形编码（如孤立 %）保持原样 */
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** 拆路径与 ?query/#fragment（解码只作用于路径部分，查询 / 片段原样保留） */
+function splitPathSuffix(value: string): { path: string; suffix: string } {
+  const cut = value.search(/[?#]/);
+  if (cut === -1) return { path: value, suffix: '' };
+  return { path: value.slice(0, cut), suffix: value.slice(cut) };
+}
+
+/**
+ * fileContext 下的图片：scheme / protocol-relative 原样；绝对路径不渲染；
+ * 相对路径解码一次（上游 mdast-util-to-hast 的 normalizeUri 先把非 ASCII percent-encode，
+ * 作者手写的 %XX 也在这里还原）后落回工作空间 → momoFileUrl 再单次编码。
+ */
 function FileContextImage({
   fileContext,
   src,
@@ -89,7 +109,9 @@ function FileContextImage({
     return <img src={src} alt={alt} title={title} {...rest} />;
   }
   if (src.startsWith('/')) return null;
-  const resolved = resolveWorkspaceRelative(fileContext.filePath, src);
+  const { path } = splitPathSuffix(src);
+  const decodedPath = safeDecode(path);
+  const resolved = resolveWorkspaceRelative(fileContext.filePath, decodedPath);
   if (resolved === null) return null;
   return (
     <img
@@ -101,7 +123,10 @@ function FileContextImage({
   );
 }
 
-/** fileContext 下的链接：# 锚点不拦截、http(s)/mailto 走 SafeAnchor、相对路径调 onOpenFile、其它只 preventDefault */
+/**
+ * fileContext 下的链接：# 锚点不拦截（fragment 解码还原成与标题 slug id 同字面）、
+ * http(s)/mailto 走 SafeAnchor、相对路径解码一次后调 onOpenFile、其它只 preventDefault。
+ */
 function FileContextAnchor({
   fileContext,
   href,
@@ -111,8 +136,10 @@ function FileContextAnchor({
 }: MarkdownAnchorProps & { fileContext: MarkdownFileContext }): JSX.Element {
   const { workspaceId, filePath, onOpenFile } = fileContext;
   if (typeof href === 'string' && href.startsWith('#')) {
+    // 上游 normalizeUri 会把 `#跳转目标` 编码成 `#%E8…`；解码后 href 与标题 id 同为字面文本
+    const decodedHref = `#${safeDecode(href.slice(1))}`;
     return (
-      <a href={href} {...rest}>
+      <a href={decodedHref} {...rest}>
         {children as ReactNode}
       </a>
     );
@@ -124,10 +151,20 @@ function FileContextAnchor({
       </SafeAnchor>
     );
   }
-  const resolved = typeof href === 'string' ? resolveWorkspaceRelative(filePath, href) : null;
+  let resolved: string | null = null;
+  let renderHref = href;
+  if (typeof href === 'string') {
+    const { path, suffix } = splitPathSuffix(href);
+    // 带 scheme 的路径不解码（javascript: 已被 urlTransform 清空；其它 scheme 解析为 null 只拦截）
+    const decodedPath = SCHEME_RE.test(path) ? path : safeDecode(path);
+    renderHref = `${decodedPath}${suffix}`;
+    resolved = SCHEME_RE.test(decodedPath)
+      ? null
+      : resolveWorkspaceRelative(filePath, decodedPath);
+  }
   return (
     <a
-      href={href}
+      href={renderHref}
       {...rest}
       onClick={(event: MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault();
@@ -139,10 +176,69 @@ function FileContextAnchor({
   );
 }
 
-/** react-markdown 默认 urlTransform 会清空 data: / blob:；fileContext 下对图片 src 放行 */
+/**
+ * react-markdown 默认 urlTransform 会清空 data: / blob:；fileContext 下对图片 src 放行。
+ * 相对路径与 #fragment 按默认策略原样放行、javascript: 等危险 scheme 仍由默认策略清空；
+ * 注意上游 mdast-util-to-hast 的 normalizeUri 会先把非 ASCII 字符 percent-encode，
+ * 还原由 FileContextImage / FileContextAnchor 收到 URL 后做一次 decode 完成。
+ */
 function fileContextUrlTransform(value: string, key: string): string {
   if (key === 'src' && /^(data:|blob:)/i.test(value)) return value;
   return defaultUrlTransform(value);
+}
+
+interface MdNode {
+  type: string;
+  value?: string;
+  alt?: string;
+  depth?: number;
+  children?: MdNode[];
+  data?: { hProperties?: Record<string, unknown> };
+}
+
+/** 取 mdast 节点纯文本（标题 slug 用） */
+function mdastText(node: MdNode): string {
+  if (node.type === 'text' || node.type === 'inlineCode') return node.value ?? '';
+  if (node.type === 'image') return node.alt ?? '';
+  return (node.children ?? []).map(mdastText).join('');
+}
+
+/** 标题 slug（GFM / GitHub 常见规则）：trim → 小写 → 去标点（保留字母 / 数字 / 中文 / 空格 / - / _）→ 空格换 - */
+function headingSlug(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s/g, '-');
+}
+
+/** remark 插件：给标题写唯一 slug id（同文档内重复标题按 -1 / -2 递增）到 data.hProperties.id */
+function remarkHeadingIds(): (tree: unknown) => void {
+  return (tree: unknown): void => {
+    const seen = new Map<string, number>();
+    const used = new Set<string>();
+    const visit = (node: MdNode): void => {
+      if (node.type === 'heading' && typeof node.depth === 'number') {
+        const base = headingSlug(mdastText(node));
+        let suffix = seen.get(base) ?? 0;
+        let id = suffix === 0 ? base : `${base}-${suffix}`;
+        // 与既有显式同名标题（如 `A` + `A-1` + 再一个 `A`）冲突时继续递增
+        while (used.has(id)) {
+          suffix += 1;
+          id = `${base}-${suffix}`;
+        }
+        seen.set(base, suffix + 1);
+        used.add(id);
+        node.data = {
+          ...node.data,
+          hProperties: { ...(node.data?.hProperties ?? {}), id },
+        };
+        return;
+      }
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(tree as MdNode);
+  };
 }
 
 interface Props {
@@ -191,10 +287,15 @@ export const MarkdownBody = memo(function MarkdownBody({
     variant === 'document'
       ? 'md-body md-document overflow-hidden min-w-0'
       : 'md-body overflow-hidden min-w-0 [&_p]:my-0 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0';
+  // 标题 slug id 只在文件预览（document 或 fileContext）生效；缺省 chat 调用方 DOM 不变
+  const remarkPlugins =
+    variant === 'document' || fileContext !== undefined
+      ? [remarkGfm, remarkHeadingIds]
+      : [remarkGfm];
   return (
     <div className={className}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={remarkPlugins}
         components={components}
         urlTransform={fileContext !== undefined ? fileContextUrlTransform : undefined}
       >

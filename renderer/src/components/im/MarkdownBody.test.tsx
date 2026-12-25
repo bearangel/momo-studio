@@ -70,10 +70,11 @@ describe('MarkdownBody 可选扩展（variant / fileContext）', () => {
   });
 
   describe('fileContext 覆写 img / a', () => {
-    function renderWithContext(markdown: string, onOpenFile = vi.fn()) {
+    function renderWithContext(markdown: string, filePath = 'docs/a.md') {
+      const onOpenFile = vi.fn();
       const result = render(
         <MarkdownBody
-          fileContext={{ workspaceId: 'w1', filePath: 'docs/a.md', onOpenFile }}
+          fileContext={{ workspaceId: 'w1', filePath, onOpenFile }}
         >
           {markdown}
         </MarkdownBody>,
@@ -163,6 +164,136 @@ describe('MarkdownBody 可选扩展（variant / fileContext）', () => {
       expect(onOpenFile).not.toHaveBeenCalled();
       expect(openSpy).not.toHaveBeenCalled();
       openSpy.mockRestore();
+    });
+
+    it('中文文件名相对图片单次编码（不是二次编码）', () => {
+      const { container } = renderWithContext(
+        '![本地图](./assets/图.png)',
+        'docs/中文说明.md',
+      );
+      const img = container.querySelector('img');
+      expect(img).not.toBeNull();
+      expect(img!.getAttribute('src')).toBe(
+        'momo-file://workspace/w1/docs/assets/%E5%9B%BE.png',
+      );
+    });
+
+    it('中文文件名相对链接点击调 onOpenFile 并 preventDefault', () => {
+      const { onOpenFile } = renderWithContext(
+        '[打开其他文档](./其他文档.md)',
+        'docs/中文说明.md',
+      );
+      const link = screen.getByText('打开其他文档').closest('a')!;
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(onOpenFile).toHaveBeenCalledWith('w1', 'docs/其他文档.md');
+    });
+
+    it('作者手写的已编码相对路径（%E5%9B%BE / %20）还原后同样解析', () => {
+      const img = renderWithContext('![](./assets/%E5%9B%BE.png)', 'docs/中文说明.md');
+      expect(img.container.querySelector('img')!.getAttribute('src')).toBe(
+        'momo-file://workspace/w1/docs/assets/%E5%9B%BE.png',
+      );
+      img.unmount();
+      const second = renderWithContext('[空格](./a%20b.md)', 'docs/中文说明.md');
+      const link = screen.getByText('空格').closest('a')!;
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(second.onOpenFile).toHaveBeenCalledWith('w1', 'docs/a b.md');
+    });
+
+    it('编码后的越界路径解码后仍被拒（不渲染 / 不打开）', () => {
+      const img = renderWithContext('![](./%2e%2e/%2e%2e/out.png)', 'docs/a.md');
+      expect(img.container.querySelector('img')).toBeNull();
+      img.unmount();
+      const link = renderWithContext('[越界编码](./%2e%2e/%2e%2e/out.md)', 'docs/a.md');
+      const anchor = screen.getByText('越界编码').closest('a')!;
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      anchor.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(link.onOpenFile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('标题 slug 与 # 锚点', () => {
+    it('document 变体为标题生成 slug id（中文保留、标点去除、空格转 -）', () => {
+      const { container } = render(
+        <MarkdownBody variant="document">
+          {'# 标题\n\n## 跳转目标\n\n### Sub Title!\n\n#### snake_case-v2'}
+        </MarkdownBody>,
+      );
+      const ids = Array.from(container.querySelectorAll('h1, h2, h3, h4')).map((h) => h.id);
+      expect(ids).toEqual(['标题', '跳转目标', 'sub-title', 'snake_case-v2']);
+    });
+
+    it('重复标题按 -1 / -2 递增去重（同一文档内）', () => {
+      const { container } = render(
+        <MarkdownBody variant="document">{'# 同名\n\n## 同名\n\n### 同名'}</MarkdownBody>,
+      );
+      const ids = Array.from(container.querySelectorAll('h1, h2, h3')).map((h) => h.id);
+      expect(ids).toEqual(['同名', '同名-1', '同名-2']);
+    });
+
+    it('重复 slug 与显式同名标题（A / A-1 / A）不撞 id', () => {
+      const { container } = render(
+        <MarkdownBody variant="document">{'# A\n\n## A-1\n\n### A'}</MarkdownBody>,
+      );
+      const ids = Array.from(container.querySelectorAll('h1, h2, h3')).map((h) => h.id);
+      expect(ids).toEqual(['a', 'a-1', 'a-2']);
+    });
+
+    it('缺省 chat 变体标题不带 id（既有调用方 DOM 不变）', () => {
+      const { container } = render(<MarkdownBody>{'# 标题'}</MarkdownBody>);
+      expect(container.querySelector('h1')!.hasAttribute('id')).toBe(false);
+    });
+
+    it('只传 fileContext（variant 缺省）也生成标题 id', () => {
+      const { container } = render(
+        <MarkdownBody
+          fileContext={{ workspaceId: 'w1', filePath: 'docs/中文说明.md', onOpenFile: vi.fn() }}
+        >
+          {'# 标题'}
+        </MarkdownBody>,
+      );
+      expect(container.querySelector('h1')!.id).toBe('标题');
+    });
+
+    it('文件预览下 [跳转](#跳转目标) 的 href 原样不编码、点击不拦截也不 window.open', () => {
+      const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+      const { container } = render(
+        <MarkdownBody
+          fileContext={{ workspaceId: 'w1', filePath: 'docs/中文说明.md', onOpenFile: vi.fn() }}
+        >
+          {'[跳到跳转目标](#跳转目标)\n\n## 跳转目标'}
+        </MarkdownBody>,
+      );
+      const link = screen.getByRole('link');
+      expect(link.getAttribute('href')).toBe('#跳转目标');
+      expect(container.querySelector('h2')!.id).toBe('跳转目标');
+      // 锚点按浏览器口径解码 fragment 后能命中目标标题（原生锚点滚动的回归锁）
+      const hash = new URL(link.href).hash;
+      expect(document.getElementById(decodeURIComponent(hash.slice(1)))).toBe(
+        container.querySelector('h2'),
+      );
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(openSpy).not.toHaveBeenCalled();
+      openSpy.mockRestore();
+    });
+
+    it('已编码的 # 锚点 fragment 解码后同样命中标题 id', () => {
+      const { container } = render(
+        <MarkdownBody
+          fileContext={{ workspaceId: 'w1', filePath: 'docs/中文说明.md', onOpenFile: vi.fn() }}
+        >
+          {'[已编码](#%E8%B7%B3%E8%BD%AC%E7%9B%AE%E6%A0%87)\n\n## 跳转目标'}
+        </MarkdownBody>,
+      );
+      expect(screen.getByRole('link').getAttribute('href')).toBe('#跳转目标');
+      expect(container.querySelector('h2')!.id).toBe('跳转目标');
     });
   });
 });
