@@ -226,6 +226,11 @@ describe('agentUpdateTask：分档闸（Q-1：排队中全字段可改）', () =
         recurrenceRule: 'cron:0 9 * * *',
         groupId: null,
         queued: false,
+        // Task 6 起规则非空带 schedule 回显（精确时刻表见「入队」describe 的假时钟锁）
+        schedule: expect.objectContaining({
+          summary: '每天 09:00',
+          nextRuns: expect.any(Array),
+        }),
       });
     }
   });
@@ -548,10 +553,12 @@ describe('agentUpdateTask：指派对象', () => {
     expect(row.assigneeAgentId).toBe('inst1');
     expect(row.targetTeamId).toBeNull();
     expect(row.targetSessionId).toBeNull();
-    expect(row.status).toBe('draft');
+    // Task 6 起草稿带指派键即入队（原断言为 draft，按设计 §6 第 7 步改准）
+    expect(row.status).toBe('assigned');
     expect(res.assigneeAgentId).toBe('inst1');
     expect(res.targetTeamId).toBeNull();
     expect(res.targetSessionId).toBeNull();
+    expect(res.queued).toBe(true);
   });
 
   it('已有 targetTeamId 的任务改派 agent → 团队列被清空', async () => {
@@ -1108,5 +1115,176 @@ describe('agentUpdateTask：分组与关系', () => {
       ),
     ).toBe('任务不能依赖自身');
     expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('agentUpdateTask：入队', () => {
+  // 第二个可指派成员 inst3（改派用；外层 beforeEach 已种 ws1 / def1 / inst1 / 分组）
+  beforeEach(() => {
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO agent_definitions (id, slug, name, version, system_prompt, model_name)
+       VALUES (?, ?, ?, '1', 'p', 'm')`,
+    ).run('def3', 'def3', 'def3');
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, ?, ?, ?)`,
+    ).run('inst3', 'ws1', 'def3', '@inst3:s');
+  });
+
+  it('草稿 + 指派键 → status=assigned、queued=true', async () => {
+    const t = seedTask();
+    notifyExecutorSpy.mockClear();
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: 'inst1' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('assigned');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(res.status).toBe('assigned');
+    expect(res.queued).toBe(true);
+    expect(res.note).toBeUndefined();
+    // 入队经 executeMove → enqueueTask，调度器被叫到
+    expect(notifyExecutorSpy).toHaveBeenCalled();
+  });
+
+  it('草稿 + 只改 title（无指派键、不带 queue）→ 仍有指派的草稿也不被放出去：status=draft、queued=false', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { title: '只改标题' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('只改标题');
+    expect(row.status).toBe('draft');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(res.status).toBe('draft');
+    expect(res.queued).toBe(false);
+    expect(res.note).toBeUndefined();
+  });
+
+  it('草稿（已有指派）+ queue:true 只改 title → 入队（status=assigned）', async () => {
+    const t = seedTask({ assigneeAgentId: 'inst1', title: '原标题' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      queue: true,
+      patch: { title: '新标题' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('assigned');
+    expect(row.title).toBe('新标题');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(res.status).toBe('assigned');
+    expect(res.queued).toBe(true);
+    expect(res.note).toBeUndefined();
+  });
+
+  it('草稿 + 指派键 + queue:false → 仍为 draft、queued=false', async () => {
+    const t = seedTask();
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      queue: false,
+      patch: { assigneeAgentId: 'inst1', title: '指派但不入队' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('draft');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(row.title).toBe('指派但不入队');
+    expect(res.status).toBe('draft');
+    expect(res.queued).toBe(false);
+    expect(res.note).toBeUndefined();
+  });
+
+  it('草稿带 cron 规则（scheduledAt 为空）+ 指派 → 入队且 scheduledAt 对齐到下一个时间点（同 executeMove）', async () => {
+    const MONDAY_EVENING = new Date(2026, 11, 7, 19, 30).getTime();
+    const t = seedTask({ recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: null });
+    vi.useFakeTimers();
+    vi.setSystemTime(MONDAY_EVENING);
+    try {
+      const res = await agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { assigneeAgentId: 'inst1' },
+      });
+      const expected = new Date(2026, 11, 8, 8, 0).getTime();
+      const row = getTask(t.id)!;
+      expect(row.status).toBe('assigned');
+      expect(row.scheduledAt).toBe(expected);
+      expect(res.status).toBe('assigned');
+      expect(res.scheduledAt).toBe(expected);
+      expect(res.queued).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('草稿带未完成依赖 + 指派 → 留在 draft、queued=false、note 含「依赖未完成」与依赖 id', async () => {
+    const dep = seedTask({ title: '未完成的前置' }); // draft = 未完成
+    const t = seedTask();
+    setTaskRelations({ taskId: t.id, dependsOn: [dep.id] });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: 'inst1' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('draft');
+    expect(row.assigneeAgentId).toBe('inst1');
+    expect(res.status).toBe('draft');
+    expect(res.queued).toBe(false);
+    expect(res.note).toBe(
+      `依赖未完成（${dep.id}），任务仍在草稿；依赖完成后需再次调用或到看板入队`,
+    );
+    expect(res.note).toContain('依赖未完成');
+    expect(res.note).toContain(dep.id);
+  });
+
+  it('assigned 任务改派 → 仍为 assigned、queued=false（不重复入队）', async () => {
+    const t = seedTask({ status: 'assigned', assigneeAgentId: 'inst1' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { assigneeAgentId: 'inst3' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('assigned');
+    expect(row.assigneeAgentId).toBe('inst3');
+    expect(res.status).toBe('assigned');
+    expect(res.queued).toBe(false);
+    expect(res.note).toBeUndefined();
+  });
+
+  it('返回体带 schedule 回显（规则非空时），不带时为 undefined', async () => {
+    const without = seedTask();
+    const resWithout = await agentUpdateTask({
+      taskId: without.id,
+      workspaceId: 'ws1',
+      patch: { title: '无规则' },
+    });
+    expect(resWithout.recurrenceRule).toBeNull();
+    expect(resWithout.schedule).toBeUndefined();
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const withRule = seedTask();
+      const res = await agentUpdateTask({
+        taskId: withRule.id,
+        workspaceId: 'ws1',
+        patch: { recurrenceRule: '0 9 * * *' },
+      });
+      expect(res.recurrenceRule).toBe('cron:0 9 * * *');
+      expect(res.schedule).toEqual({
+        summary: '每天 09:00',
+        nextRuns: ['2026-12-08 09:00', '2026-12-09 09:00', '2026-12-10 09:00'],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -6,14 +6,16 @@
 // Task 4 落三个指派键（替换语义、D6 清空拒绝、D11 存在与归属 + 候选清单）；
 // Task 5 落分组（groupId，先三重纯读校验）与父子 / 依赖（parentTaskId / dependsOn，
 // 经 setTaskRelations）——字段 + 分组 + 关系在同一个数据库事务里写，任一失败整笔回滚；
-// 入队与 schedule 回显在 Task 6。
+// Task 6 接入队（设计 §6 第 7 步：草稿 + 指派键 / queue: true 经 executeMove 入队，
+// 依赖未完成留草稿并带 note）与返回体（schedule 回显）。
 //
-// 叶子纪律：不 import electron（只依赖 storage / 任务域纯逻辑叶子；候选清单复用
-// ./task-tools 的 listDelegationTargets，task-tools 不反向依赖本模块、无环）。
+// 叶子纪律：不直接 import electron（直接依赖 storage 与任务域模块；候选清单与
+// scheduleEcho 复用 ./task-tools，task-tools 不反向依赖本模块、无环）。
 import { getDb } from '../../storage/db';
 import { getTask, updateTask, type TaskRow } from '../../storage/tasks/repo';
 import { isTerminal, type TaskStatus } from '../../storage/tasks/state-machine';
 import { notifyExecutor } from '../../task/executor';
+import { executeMove } from '../../task/move';
 import { setTaskRelations } from '../../task/relations';
 import { taskTargetError } from '../../task/targets';
 import {
@@ -21,7 +23,11 @@ import {
   assertBoardGroupValid,
   assertNotDispatchRow,
 } from '../../task/update-service';
-import { listDelegationTargets, type DelegationTargetList } from './task-tools';
+import {
+  listDelegationTargets,
+  scheduleEcho,
+  type DelegationTargetList,
+} from './task-tools';
 
 /** agent 修改任务的入参（patch 为 LLM 原始补丁，不含 taskId / queue） */
 export interface AgentUpdateTaskInput {
@@ -29,7 +35,7 @@ export interface AgentUpdateTaskInput {
   workspaceId: string;
   /** 调用方所在会话（Task 4 的指派对象候选清单用） */
   roomId?: string;
-  /** undefined = 未传；true / false = 显式（入队语义在 Task 6 接入） */
+  /** undefined = 未传；true / false = 显式（入队语义见设计 §6 第 7 步） */
   queue?: boolean;
   /** LLM 原始补丁（不含 taskId / queue），由本函数做白名单与类型归一 */
   patch: Record<string, unknown>;
@@ -236,7 +242,14 @@ export async function agentUpdateTask(
   }
   // 三个指派键（替换语义，设计 §5.1 / D6 / D11）：任一出现 → 三列以本次传入为准，
   // 没传的另两个清空；三者都没传 → 不动指派列
-  if (ASSIGN_KEYS.some((k) => hasKey(patch, k))) {
+  const hasAssignKey = ASSIGN_KEYS.some((k) => hasKey(patch, k));
+  // 补丁后的指派三列（没带指派键时即任务行现值）——入队触发条件的 hasTarget 用它判
+  let nextAssign = {
+    assigneeAgentId: task.assigneeAgentId,
+    targetTeamId: task.targetTeamId,
+    targetSessionId: task.targetSessionId,
+  };
+  if (hasAssignKey) {
     const next = {
       assigneeAgentId: normalizeAssignTarget(patch['assigneeAgentId']),
       targetTeamId: normalizeAssignTarget(patch['targetTeamId']),
@@ -270,6 +283,7 @@ export async function agentUpdateTask(
     fieldPatch.assigneeAgentId = next.assigneeAgentId;
     fieldPatch.targetTeamId = next.targetTeamId;
     fieldPatch.targetSessionId = next.targetSessionId;
+    nextAssign = next;
   }
   // 分组（设计 §5.1 / §6 第 5 步）：null 或非空字符串；非 null 先做三重纯读校验
   // （存在 / 同工作空间 / 未归档）——校验先于任何写。写入不放进 applyTaskUpdate
@@ -342,8 +356,40 @@ export async function agentUpdateTask(
     notifyExecutor();
   }
 
-  // 7. 读回并组装返回体（queued 本任务恒 false；schedule 回显在 Task 6 接入）
+  // 7. 入队（设计 §6 第 7 步，D1）：任务当前是草稿、补丁后有指派对象、且本次调用
+  // 传入了任一指派键或显式 queue: true，且不是 queue: false —— 全部成立才入队。
+  // 只改标题 / 描述等其它字段、不带 queue 的调用不会把已有指派的草稿顺手放出去。
+  // 入队走看板「拖进排队中」的单点 executeMove（自带首跑对齐与 enqueueTask），
+  // 不在这里直写 status；对非草稿任务 queue 无意义（忽略）。
+  const hasTarget =
+    nextAssign.assigneeAgentId !== null ||
+    nextAssign.targetTeamId !== null ||
+    nextAssign.targetSessionId !== null;
+  const shouldEnqueue =
+    task.status === 'draft' &&
+    hasTarget &&
+    input.queue !== false &&
+    (hasAssignKey || input.queue === true);
+  let queued = false;
+  let note: string | undefined;
+  if (shouldEnqueue) {
+    // 事务提交后读回最新行（同笔补丁里新加的依赖也在内）——依赖未完成则不入队、
+    // 留在草稿，note 说明原因与出路（再次调用或到看板入队）；否则交 executeMove 入队
+    const after = getTask(input.taskId)!;
+    if (after.blocked) {
+      note = `依赖未完成（${after.blockedBy?.join('、') ?? ''}），任务仍在草稿；依赖完成后需再次调用或到看板入队`;
+    } else {
+      await executeMove(input.taskId, { column: 'assigned', groupId: after.groupId });
+      queued = true;
+    }
+  }
+
+  // 8. 读回并组装返回体：十一个字段取 final；规则非空时带 schedule 回显
+  // （与 create_task 同形：人话摘要 + cron 族接下来 3 次运行时间，间隔族空数组）
   const final = getTask(input.taskId)!;
+  const schedule = final.recurrenceRule
+    ? scheduleEcho(final.recurrenceRule, final.scheduledAt)
+    : undefined;
   return {
     id: final.id,
     title: final.title,
@@ -356,6 +402,8 @@ export async function agentUpdateTask(
     deadlineAt: final.deadlineAt,
     recurrenceRule: final.recurrenceRule,
     groupId: final.groupId,
-    queued: false,
+    queued,
+    ...(note !== undefined ? { note } : {}),
+    ...(schedule !== undefined ? { schedule } : {}),
   };
 }
