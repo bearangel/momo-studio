@@ -1,0 +1,607 @@
+# 远端会话「像本地一样操作」——设计
+
+- 日期：2026-12-25
+- 状态：已批准（负责人 2026-12-25 深夜授权「后续所有任务都按推荐方式走」——§12 的待定项与附录 A 的修订均按设计者推荐裁定）；未实施
+- 取舍一句话：**「主节点对子节点的会话不再是一个只读监控面板——子节点是正本、主节点留一份按事件序号对齐的副本，界面直接用本地的消息列表和输入框；控制通道是新开的一组 `session.*` 方法，不是把任务做成永不结束」**
+- 上游：负责人 2026-12-25 头脑风暴（主从模式下主节点要能直接向子节点发起会话；委派任务结束后会话要能继续；「跟本地会话一样……无感操作」）。静态预览 `.omo/previews/2026-12-25-remote-session-parity.html` 已获负责人确认（「没有问题」），定值见 §9。消费面矩阵 `.omo/feature-matrices/2026-12-25-remote-session-parity.md`。
+- 前置依赖：momo-hub 发一版（协议 1.14.0 → 1.15.0），契约见 §6。hub 是另一个仓（本机 `~/dev/AiProject/momo-hub`，`packages/hub` 为服务端、根 `src` 为协议）；studio 三步先行，hub 侧在本地分支实现，推送与发版由负责人决定（§10）。
+- 评审：附录 A 为实现者评审（2026-12-25）后的修订 R1–R14。
+
+## 1. 背景
+
+负责人报的三处问题，读码后对应的现状：
+
+| # | 负责人说的 | 现状（读码确认） |
+|---|---|---|
+| ① | 「感觉不是在操作一个本地会话，而是仅仅可以监控远端一个操作」 | 外派任务的跟踪会话走另一套面板：`RemoteSessionPanel`（自己滚动、不虚拟化、离线时整列压到 60% 透明）+ `RemoteSteerComposer`（纯文本「补充指令」，上限 4000 字）。本机的任务执行会话用的是 `MessageList` + 悬浮输入框，两边不是一套 |
+| ② | 「无法直接新建一个远端会话，只能通过任务委托」 | hub 协议只有任务形的通道：`task.delegate / steer / answer / intervene / accept …`，外加只读的 `view.*`。没有「让子节点的智能体跑一轮」的方法 |
+| ③ | 「任务结束后这个会话就无法继续了」 | 任务终态后输入框锁成「任务已结束」。`task.steer` 只对在途任务有效（hub 对终态任务回 conflict）；主进程 `sendUserMessage` 对非终态 `out` 行另有只读闸。任务结束后既没有通道，也没有界面 |
+
+两条已有的通路，是这次能做小的事实基础：
+
+- **上行已通**：子节点把执行会话聚合成帧（正文 / 工具 / 指令），每 500ms 经 hub 推给订阅方（`ViewServer.tick`，`view.tail` → `view.appended`，协议 1.13 的帧形态）。思考事件在聚合时被有意丢弃（`view-frames.ts:124-127`，当时的 D2 裁定）。
+- **子节点「发一条消息」是现成的**：`sendUserMessage`（`session-service.ts:355`）——有回合在跑时注入当前流，没有就开新回合，与本机同一套规则。`handleTaskSteered`（`remote-intervene-bridge.ts:897`）已经在用「空闲时收到远端指令就开新回合」的语义，挡在中间的是 hub 对终态任务的校验。
+
+## 2. 目标 / 非目标 / 反目标
+
+**目标**
+
+1. 远端会话与本地会话是同一套界面：同一个消息列表（含长会话虚拟化、回复组、工具芯片、系统卡）、同一个悬浮输入框。
+2. 委派任务的会话在任务结束后可以继续：下一条消息在子节点同一个会话里开新一轮，算普通对话，不新建任务、不再验收。
+3. 可以直接新建远端会话，不必先建任务。
+4. 思考内容不传输，留一个与本地同款的「思考中…」占位。
+5. 子节点离线时主节点照样读得到历史，历史能一路翻到头。
+6. 远端回合里智能体发起的授权 / 提问 / 手动操作请求，能到达主节点并由主节点答复。
+
+**非目标**
+
+- 不改任务生命周期、派发链、周期引擎、两段式验收。
+- 不改 `task.*` 协议的既有语义；`task.steer` 只作降级通道保留。
+- 第一版不做：输入框工具按钮（@Agent / @技能 / @文件 / @会话 / @任务）、标题胶囊换对象、切会话临时模型、右侧「运行」面板、展开思考正文、逐字推送（仍是约 500ms 一拍）。
+- 不在子节点上删主节点发起的会话，也不在主节点上删子节点的会话（各管各的）。
+
+**反目标**
+
+- 把远端会话做成「一直不收口的委派任务」，靠 `task.steer` 传消息。
+- 远端会话在主进程走本地路由（`sendUserMessage` → `RouterService`）：远端会话没有本地成员，任何本地路由都是错的。
+- 给远端会话伪造本地 `session_members` 行，让它「看起来像本地会话」——那会把本机的开机恢复、模型芯片、成员启停全部带到远端会话上。
+- 为了对齐子节点的时钟，改本地行的排序键；或用子节点的消息 id 以外的键做幂等。
+- 保留第二套远端渲染路径（新界面之外再留一个旧面板）。
+- 在协议包发布前把 `session.*` 写进生产代码的正式 import 面。
+- 让子节点向旧 hub 发新帧种（旧 hub 对未知 `kind` 整批回 `bad_request`，子节点游标不推进，该会话的实时流对所有查看者冻结）。
+
+## 3. 方案取舍
+
+| 方案 | 做法 | 代价 | 结论 |
+|---|---|---|---|
+| **甲 · 新开「远端会话」通道 + 主节点留副本** | hub 加 `session.*` 方法；子节点跑普通会话回合；主节点把帧落进自己的消息表，界面用本地组件 | 要发一版 momo-hub；副本要定同步规则 | **选它**（负责人 2026-12-25「没有问题」） |
+| 乙 · 远端会话 = 一直不结束的委派任务 | 不加新方法，消息走 `task.steer`，教子节点空闲时开回合 | hub 的账本、超时、断线恢复全按「任务会结束」设计；限 4000 字纯文本；语义拧着 | 不选 |
+| 丙 · 只换界面，不落库 | 帧留在内存，历史每次向子节点拉 | 离线读不了历史（与预览矛盾）；长会话不虚拟化；搜索与导出看不到 | 不选 |
+
+甲里的连带裁定（负责人已确认前两条，其余按授权由设计者定）：
+
+- 子节点上这就是一个普通会话：子节点的所有者在自己的界面里看得到，也能插话和停止。
+- 子节点的「接受任务委派」开关（`HubDelegationSettings.acceptTasks`）同时管这件事，不另加开关。
+- 三步都做，顺序「看与说」→「请求转发」→「直接新建」（§10）。
+- 会话列表不给远端会话加标记（预览未含，§11）。
+
+## 4. 总览
+
+```
+主节点（发起方）                                      hub（1.15）                 子节点（执行方）
+────────────────────────                            ────────                   ──────────────────────
+悬浮输入框 ─ session:send ─▶ 远端会话引擎 ─ session.send ─▶ 校验：组长 → 组员 ─▶ session-server 应答
+                            （主进程新模块）              （lf 组；离线 node_offline）   ├ 登记/校验会话
+                                                                                      ├ insertMessage(id=clientMessageId) + 直落行事件
+                                                                                      └ sendUserMessage（有回合→注入，否则开新回合）
+本地 messages / message_events ◀── 投影器 ◀── view.appended（帧，500ms 一拍）◀── view.tail ▲
+        │                                                           view.messages（补拉/翻历史）│ ViewServer
+        ▼                                                                                    └ 帧聚合器（message/thinking 帧；按 hub 版本门控）
+session:message / session:message_event_batch（既有推送，形状不变）
+        │
+        ▼
+MessageList + 悬浮输入框（本地组件，零新渲染路径）
+```
+
+三个不变量：
+
+1. **子节点是正本**。主节点上的行是副本，只增不删（对端删消息不传播）；副本按对端事件序号（`seq`）对齐，落后多少都能从 `last_remote_seq` 续上。
+2. **渲染层不新增数据通路**。副本写进 `messages` / `message_events`，推送用既有的 `session:message` 与 `session:message_event_batch`；渲染层只多「远端模式」的几处闸，不多一条取数路径。
+3. **主节点自己的消息只落一次**。发送前主节点生成消息 id，经 `clientMessageId` 透传，子节点用同一个 id 落行；回流的 `user` 帧按 id 幂等，不产生第二条。
+
+## 5. 术语
+
+- **远端会话**：主节点上绑定到某个子节点会话的本地会话（`session_remote_bindings` 有一行）。分两种来源：`delegation`（委派任务的跟踪会话，升级后自动转成远端会话）与 `direct`（经发起器「运行在」直接新建）。
+- **对端**：远端会话所在的子节点。
+- **帧**：`view.tail / view.appended` 里的 `ViewFrame`，按 `frameId` 整帧替换的快照。
+- **直落行**：不经流式事件、由 `insertMessage` 一次写成完整正文的消息行——owner 行（用户消息）与 system 行（里程碑 / 模型提示等）。
+- **投影**：把帧写成本地 `messages` / `message_events` 行的过程。
+
+## 6. 协议增量（momo-hub 侧契约）
+
+本节是写给 hub 仓的契约。studio 侧在协议包发布前用本地镜像常量（`hub/session-wire.ts`，与 `view-wire.ts` / `mirror-wire.ts` 同款先例），发布后切 import。
+
+### 6.1 版本与门槛
+
+- `PROTOCOL_VERSION`：`1.14.0` → `1.15.0`。
+- 新增 `SESSION_RPC_REQUIRED_MINOR = 15`，`METHOD_REQUIRED_MINOR` 登记 §6.2 的六个方法；低于 15 的节点调它们回 `unsupported_method`。
+- 新增 `VIEW_FRAME_EXT_REQUIRED_MINOR = 15`：§6.3 的新帧种与新字段的门槛。
+  - **子节点按 hub 版本门控**：`hubProtoVer < 1.15` 时一个新帧种、一个新字段都不发——旧 hub 对未知 `kind` 整批回 `bad_request`，子节点游标不推进（`view-server.ts:565-570`），该会话的实时流对所有查看者冻结。
+  - **hub 按订阅者版本剥除**：订阅方协议 < 1.15 时，hub 在 `view.appended` 里丢掉 `message / thinking` 帧、剥掉新字段再转发（hub 保存了每条连接 hello 上报的 `peerProtoVer`，`packages/hub/src/groups.ts:285-292` 同源）。
+
+### 6.2 方法与事件
+
+| 方向 | 名称 | 载荷 | 应答 |
+|---|---|---|---|
+| 组长 → 组员 | `session.open` | `{ groupId, targetNodeId, workspaceName, target, title? }`。`target` 与任务书的执行编排同形：`{ agentSlug }` 或 `{ team: { members: [{ name, isLeader }] } }` | `{ session: { sessionId, title, agents: [{ slug, name, isLeader, modelName? }] } }` |
+| 组长 → 组员 | `session.send` | `{ groupId, targetNodeId, sessionId, body, clientMessageId }` | `{ accepted: true, mode?: 'turn' \| 'steer', agents? }`（`mode` 取不到判据时省略，§7.1） |
+| 组长 → 组员 | `session.stop` | `{ groupId, targetNodeId, sessionId }` | `{ ok: true }` |
+| 组员 → hub（事件 `session.intervention` 定向组长） | `session.intervene` | `{ groupId, ownerNodeId, sessionId, intervention }`。`intervention` 沿用 `InterventionRequest`（`interventionId / runNo / kind / title / prompt / payload? / options? / deadlineAt?`，`kind ∈ tool_gate | question | manual_action`） | `{ ok: true }`。hub 把 intervention 记进该会话的待达清单（内存态，与任务账本同一寿命），组长在线即定向，不在线留着 |
+| 组长 → hub（不转发） | `session.interventions` | `{ groupId, sessionId }` | `{ interventions: InterventionRequest[] }`——该会话仍待达 / 仍 pending 的请求；主节点重连后对账用 |
+| 组长 → 组员（事件 `session.interventionAnswered`） | `session.answer` | `{ groupId, targetNodeId, sessionId, interventionId, answer }`。`answer` 与 `task.answer` 同形 | 沿用 `TaskAnswerRes` 的 `disposition`（`granted / denied / stale / answered`）；hub 同时把它从待达清单移除 |
+
+**hub 侧校验**（与 `task.delegate` 同口径）：
+
+- 组必须是 leader-follower 组，调用方必须是组长，目标必须是在线组员；不满足回 `forbidden`，目标离线回 `node_offline`。
+- 定向到组员的 `req` 不携带原始节点 id（信封没有 `from`），组员信任 hub 的授权——与 `view.*`、`task.answer` 今天一致。
+- `session.intervene`：发送方须是该组成员，`ownerNodeId` 须是该组组长。
+- 错误码沿用现有集合（`bad_request / not_found / forbidden / conflict / node_offline / unsupported_method …`）。
+
+### 6.3 帧增量（全部可选，旧节点不带）
+
+```ts
+interface ViewFrame {
+  frameId: string;
+  seq: number;
+  at: number;
+  role: 'user' | 'assistant';
+  kind: 'text' | 'tool' | 'user' | 'steer' | 'message' | 'thinking'; // 新增 message / thinking
+  content?: string;
+  streaming?: boolean;
+  tool?: ViewToolFrame;
+  messageId?: string;          // 新增：tool / thinking / message 帧所属的对端消息 id
+  senderSlug?: string;         // 新增：assistant 帧——对端智能体 slug
+  senderName?: string;         // 新增：assistant 帧——对端智能体名（主节点本地查不到 slug 时兜底显示）
+  origin?: 'owner' | 'local';  // 新增：user 帧——owner = 经 session.send 发来；local = 子节点本机输入
+  system?: boolean;            // 新增：正文帧来自对端的系统行（里程碑 / 模型提示等）
+  status?: 'streaming' | 'done' | 'failed' | 'aborted'; // 新增：仅 message 帧
+  error?: string;              // 新增：仅 message 帧，终态为 failed 时的原因
+}
+```
+
+| 新帧 | `frameId` | `seq` | 语义 |
+|---|---|---|---|
+| `message`（生命周期帧） | `msg:<messageId>` | 该消息首事件的 rowid | 一条对端 agent 消息开始即发出；流式期间每拍重发 `status:'streaming'`；终态后 `status` 落定、不再变化。**不带正文**；失败时带 `error` |
+| `thinking`（占位帧） | `think:<messageId>` | 最近一个思考事件的 rowid | 该消息出现过思考即发出；`streaming:true` = 最近事件是思考增量且消息未终态。**不带内容** |
+
+这些东西各解决一个问题，不用它们就得靠猜：
+
+- 没有生命周期帧，主节点分不清「回合已开始、还没出字」与「什么都没发生」，也不知道只有工具调用的回合何时结束。
+- 没有生命周期帧上的 `error`，失败原因到不了主节点——对端的错误气泡是一行只有 `final{status:'failed', error}` 的消息（`stream-relay.ts:336-362`），没有正文事件就不出正文帧。
+- 没有 `messageId`，工具帧挂不到消息上（工具帧的 `frameId` 是调用 id）。
+- 没有 `senderSlug`，团队会话里所有回复看起来像同一个人。
+
+**hub 的 `view.tail` 校验是白名单、逐字段重建**（`packages/hub/src/remote-view.ts:53, 102, 117-131`）：不在白名单里的字段与新 `kind` 会被静默丢掉。1.15 必须逐项放行，漏一项等于那一项没做：
+
+- `FRAME_KINDS` 加 `message`、`thinking`。
+- 帧级字段加 `messageId / senderSlug / senderName / origin / system / status / error`（各有类型与长度上界）。
+- `view.messages` 的帧页应答是透传的（`viewHandler`），不需要改校验。
+
+### 6.4 帧页契约（子节点 `view.messages`，`wire: 2`）
+
+现状：帧页永远从「该会话最新 2000 个事件行」的尾窗里过滤（`ViewServer.assembleFramePage`）。向后翻到窗口尽头回空页、向前补拉缺口超过 2000 行时中间静默缺失——两条都让「历史翻到头」与「落后多少都能续上」落空。
+
+1.15 起子节点的帧页按序号开窗，两个方向都保证整帧（做法见 §7.1.2）。应答形状 `ViewFramePage { frames, hasMore }` 不变。
+
+### 6.5 生产者 / 消费者
+
+| 新东西 | 生产者 | 消费者 |
+|---|---|---|
+| `session.open / send / stop` 请求 | 主节点远端会话引擎（§7.5、§7.9） | 子节点 `hub/session-server.ts`（§7.1） |
+| `session.intervene` 请求 | 子节点干预桥（§7.8） | hub → 事件 `session.intervention` → 主节点镜像消费 |
+| `session.interventions` 请求 | 主节点重连对账（§7.8） | hub（读待达清单） |
+| `session.answer` 请求 | 主节点 `answerHumanRouted` 的会话键分支（§7.8） | hub → 事件 `session.interventionAnswered` → 子节点既有 `handleInterventionAnswered` |
+| `message / thinking` 帧与七个新字段 | 子节点 `hub/view-frames.ts`（按 hub 版本门控） | 主节点投影器（§7.4） |
+| 直落行事件 `direct_body` | 子节点 `insertMessage` 之后的事件_sink（§7.1） | 子节点自己的帧聚合器（默认分支按 `payload.body` 出帧） |
+| `clientMessageId` | 主节点发送路径生成 | 子节点落 `messages.id` → 帧的 `frameId` → 主节点投影器幂等键 |
+
+## 7. 设计
+
+### 7.1 子节点：登记表、三个应答器、直落行事件化
+
+**登记表**（迁移 100）：
+
+```sql
+CREATE TABLE session_remote_owners (
+  session_id     TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_node_id  TEXT NOT NULL,
+  group_id       TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+```
+
+一行 = 「本机这个会话由某个组长远程驱动」。写入时机：
+
+- `session.open` 建会时。
+- 委派建会时（`createDelegatedSession` 之后，`owner_node_id` 取委派记录的 `byNode`）。
+- 启动回填：升级前建的委派执行会话，按 `hub_delegations` 记录的 `sessionId / byNode` 补行。
+
+**`session.open`**：`acceptTasks` 关 → 拒；按名找工作空间；按 `target` 解析智能体（单智能体按 slug，团队 / 组合按名——与 `DelegationRunPorts.resolveAgentInstance / resolveAgentInstanceByName` 同两个函数）；`createCollabSession(wsId, title ?? null, target)`（`kind` 取默认 `chat`，不建任务行）；写登记行；广播 `session:listChanged`（子节点界面上立刻看得到）；回 `sessionId / title / agents`。不开回合。
+
+**`session.send`**：`acceptTasks` 关、会话不存在、会话不在登记表 → 拒；`body` 去空白后非空且 ≤ 32 KiB；`clientMessageId` 是合法 UUID（非法则子节点自生成，降级为无幂等键）。然后走 `sendUserMessage` 的**远端来源**形态（§7.1.1）。应答在消息落库、派发完成之后立刻返回，不等回合结束。
+
+`mode` 不是现成的：`routeUserChat` 返回 `Promise<void>`，内部还有排队与拉起失败分支。子节点在调 `sendUserMessage` 之前，用 RouterService 判定「会话有在途流」的同一判据先看一眼：有在途流 → `mode:'steer'`，否则 `mode:'turn'`；取不到判据就省略 `mode`，主节点按「已发送、等第一个生命周期帧」处理（§7.5）。
+
+**`session.stop`**：`RouterService.stopAll(sessionId)`——与本机停止按钮同一入口、同一语义（停本会话全部 agent）。
+
+#### 7.1.1 `sendUserMessage` 的远端来源形态
+
+新增可选入参：
+
+- `messageId`：调用方给定的消息 id（透传到 `insertMessage` 的 `id`）。
+- `remoteOrigin: true`：跳过两个人话语义钩子——冲突检测与 `#T` 激活（跨节点的任务号没有意义，和 `systemKickoff` 跳过它们是同一个理由）——并把消息行的 `source` 记为 `'hub'`，帧聚合器据此填 `origin:'owner'`。
+
+路由语义**不变**：不带 `systemKickoff`，所以有回合在跑时注入当前流并带回应义务，没有时开新回合。既有只读闸（`hasActiveOutboundTask`）对子节点上承接外派的会话不触发（那是 `out` 行，子节点上是 `in` 行）。
+
+#### 7.1.2 直落行事件化（仅登记会话）
+
+**问题**：帧只从 `message_events` 聚合（`view-server.ts:129-138` 是内连接），而 owner 行与 system 行只 `insertMessage`、不写事件——今天它们一帧都不产生（`view-frames.ts:199-216` 的「直落行」分支只有单测喂过）。不补这一步，子节点所有者说的话、子节点上的系统卡、`session.send` 那条的回流全都不会出现在主节点。
+
+**做法（写侧）**：`insertMessage` 之后有一个单点的插入后挂钩；对登记在 `session_remote_owners` 里的会话，owner 行与 system 行落库时追加一条带正文的事件：
+
+- 事件类型 `direct_body`，载荷 `{ body }`。子节点自己的流式聚合器不认识这个类型、直接忽略——子节点界面对这些行零变化；帧聚合器的默认分支按 `payload.body` 出帧。
+- `seq` 是真实 rowid，尾部推送与翻页自然覆盖，不需要另开游标。
+- 挂钩只做一次按主键的登记查询；挂钩里任何失败只记 warn，绝不影响消息行落库。
+
+实现者须验证：子节点界面对登记会话的 owner / system 行渲染零变化；事件压缩、会话重建、记忆提取等读 `message_events` 的地方对 `direct_body` 无不良反应。
+
+**帧页按序号开窗**（同一处改动）：`assembleFramePage` 不再读尾窗，改成从请求的序号起读：
+
+- 向前（`afterSeq`）：读 `rowid > afterSeq` 升序的一窗事件，聚合成帧，按 `seq` 过滤；不足一页就继续往后读，直到凑够 `limit` 帧或读尽。
+- 向后（`fromSeq`）：读 `rowid < fromSeq` 降序的一窗事件，聚合成帧；**丢掉没被整窗覆盖的帧**（帧的首事件落在窗口之前——帧的首事件 rowid 聚合器内部已有，不必上协议）；丢完不足 `limit` 帧就继续往前读。返回整帧与 `hasMore`。
+- 最新一页（`fromSeq = 0`）：从会话末尾向前，同向后规则。
+- 单次读取有行数上界（防 DoS），到上界仍凑不够就返回已有的整帧并置 `hasMore: true`。
+
+这样两个方向都不存在静默缺口，§7.4 原先的「缺口标记」不再需要。订阅种子里「已开始、未终态的帧」那次全量聚合（`subscribe` 里的 `openStarts`）仍读尾窗，不变。
+
+### 7.2 主节点：绑定表
+
+```sql
+CREATE TABLE session_remote_bindings (
+  session_id        TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  origin            TEXT NOT NULL CHECK (origin IN ('delegation','direct')),
+  node_id           TEXT,                       -- 对端节点；组内调度派发在定位到执行节点前可为空
+  group_id          TEXT NOT NULL,
+  workspace_name    TEXT NOT NULL,              -- 对端工作空间名（与本空间同名）
+  remote_session_id TEXT,                       -- 对端会话 id；定位中为空
+  agents_json       TEXT,                       -- [{ slug, name, isLeader, modelName }]，取自 open / send 应答
+  gone              INTEGER NOT NULL DEFAULT 0, -- 对端会话已不存在
+  last_remote_seq   INTEGER NOT NULL DEFAULT 0, -- 已落库的最大对端事件序号（向前补拉的锚点）
+  history_exhausted INTEGER NOT NULL DEFAULT 0, -- 向前翻历史已翻到头
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_session_remote_rsid ON session_remote_bindings(remote_session_id) WHERE remote_session_id IS NOT NULL;
+CREATE INDEX idx_session_remote_node ON session_remote_bindings(node_id);
+ALTER TABLE human_requests ADD COLUMN remote_session_ref TEXT;  -- 第二步用，见 §7.8
+```
+
+- 不新增 `sessions.kind`：该列有 `CHECK (kind IN ('chat','task_execution'))`（`storage/migrations/index.ts:658`），SQLite 改 CHECK 要重建被多张表引用的 `sessions`，风险与收益不成比例。委派来源沿用 `task_execution`，直接新建是 `chat`。「是不是远端会话」只看绑定表。
+- 新表带 `session_id` 归属键并 `ON DELETE CASCADE`（归属审计锁的出路一），不进 `OWNED_ROWS`；`remote_session_ref` 不是归属键。
+- `remote_session_id` 上的唯一索引是帧的路由键：`view.appended` 不带来源节点 id，只能按对端会话 id 找到绑定行（协议 `ViewAppendedEvent`）。
+- 在线与否不落库：`live / offline` 是运行态，渲染层从 hub store 的在线集合现算（§9）。
+
+### 7.3 主节点：会话摘要与只读语义的翻转
+
+`SessionSummary` 新增可选字段（旧载荷与存量夹具缺省为「非远端」）：
+
+```ts
+remote?: {
+  origin: 'delegation' | 'direct';
+  nodeId: string | null;
+  nodeName: string | null;
+  workspaceName: string;
+  state: 'pending' | 'live' | 'gone';   // pending = 还没定位到对端会话；gone = 对端会话已不存在
+  agents: Array<{ slug: string; name: string; isLeader: boolean; modelName: string | null }>;
+} | null;
+```
+
+- `readOnly` 的派生从 `delegationRole === 'out'` 改为 `delegationRole === 'out' && remote == null`（`im/session-ops.ts:596`）。两处摘要构造（`getSessionsForWorkspace` 与 `session.ipc.handlers.ts:185`）同口径，用契约测试绑住。
+- 渲染层 `activeSessionReadOnly`（`session.store` 的四处 `sessionMembersReadOnly`）对远端会话恒 `false`：远端会话没有本地成员，按成员数判会误判成只读。`lib/member-status.ts` 的表达式本身不动。
+- 新增单源 `renderer/src/lib/remote-session.ts`：`isRemoteSession(summary)`、`remoteOnline(summary, hubState)`。渲染层判「远端 / 在线」一律经它。
+- 主进程两处闸的判据从「非终态 `out` 行」换成「远端绑定会话（任意状态）」：`sendUserMessage` 的发送闸（`session-service.ts:385-396`）、切会话模型的守卫（`session-ops.ts:778`）。
+
+### 7.4 主节点：投影器（帧 → 本地行）
+
+纯逻辑住 `hub/remote-session-projector.ts`，写入经既有原语（`insertMessage`、`MessageEventBuffer.append`），不另开落盘路径。`insertMessage` 增一个可选入参 `createdAt`（缺省 `now`，既有调用方零变化）——它今天恒写当前时刻（`repo.ts:104, 131-132`），而镜像行要落对端时间。
+
+| 帧 | 本地落点 | 幂等 / 追加规则 |
+|---|---|---|
+| `message` | `messages` 行：`id = messageId`、`sender = 'remote-agent:<senderSlug>'`（无 slug 时 `'remote-agent:<senderName>'`）、`status` 按 `status` 映射；终态为 `failed` 且带 `error` 时追加 `final { status:'failed', error }`（本机错误气泡读的就是它） | 按行 id 幂等；`status` 只朝终态走 |
+| `thinking` | 该行的事件 `remote_thinking { state: 'start' \| 'end' }` | 每个 message id 的每种状态各一条 |
+| `text`（agent，`frameId = <messageId>` 或 `<messageId>#<n>`） | 该行的事件 `text_delta { delta, remoteSeq }`；`streaming:false` 时追加 `final` 并把行置终态 | 新内容以本地已聚合正文为前缀 → 只追加后缀；不是前缀（对端按 `final.body` 整体替换过）→ 删掉该段本地事件、整段落一条 |
+| `text`（`system: true`） | `messages` 行 `sender='system'`、正文 = `content`（界面走既有 `SystemEventCard`） | 按 `frameId` 幂等 |
+| `user` / `text`（role = user） | `messages` 行 `sender='owner'`、`status='done'`、正文 = `content` | 按 `frameId`（= 对端消息 id）幂等——自己发的那条已在本地，跳过。`origin:'local'`（子节点本机输入）的行 `sender='remote-operator:<nodeId>'`，显示名取节点名 |
+| `tool` | 挂到 `messageId` 行：`tool_call_start { toolName, callId, argsExcerpt }` / `tool_call_result { callId, result, success, truncated }` | 按 `callId` 各一条；镜像事件**不带** `isDispatch`（对端子 agent 的嵌套回复没有本地行，不能走嵌套渲染） |
+| `steer` | 忽略 | 每条插话在对端都有一条 owner 行，直落行事件化后以 `user` 帧到达；`steer` 帧是它的事件形态，落两次就重复 |
+
+约定：
+
+- **事件载荷的形状**照既有约定（`storage/messages/event-projection.ts` 与 `renderer/src/lib/stream-aggregator.ts`），实现前逐类核对，不新造字段名。
+- **工具芯片的保真度**：帧里的工具只有 `name / argsExcerpt（≤200 字）/ result（≤800 字）/ success / truncated`。参数只有摘要、结果到上限就截断，这是帧的边界（`TOOL_RESULT_WIRE_BUDGET = 800`）。聚合器把 `argsExcerpt` 原样透传给 `ToolCallChip`（芯片本就支持 `argsExcerpt` 字符串）；镜像消息上「展开拉全量」不出现——本地库里只有帧带来的那一段。记入已知限制（§11）。
+- **`created_at` 取对端时间并做会话内单调钳制**：向前追加的行不早于该会话已落库的最大 `created_at`；向前翻历史拉回的旧行不晚于已落库的最小 `created_at`。对端时钟偏了只影响显示的时刻，不影响顺序。`listOlderMessages` 的复合游标 `(created_at, rowid)` 因此稳定。
+- **首次同步例外**：`last_remote_seq = 0` 的那一轮（这个会话从没同步过）用对端真实时间、不钳到本地最末行，期间不推送，落完一次性推；`session:getMessages` 即使本地已有行也等它（上限 3 秒）。否则存量跟踪会话首同步拉回的全部镜像行都会被钳到本地已有系统卡之后，且落库后不可恢复（渲染层 `receiveMessage` 只在末尾追加）。同一轮里做**旧指令去重**：升级前主节点发的补充指令在本地是「【发起方指令】…」系统行，镜像回来会是一条同文的 owner 行——正文与某条本地系统行（去掉前缀后）相同的 `origin:'owner'` 帧跳过。
+- **流 id**：镜像行的 `stream_session_id = 's-remote-<messageId>'`，`parent_stream_session_id` 恒空（不嵌套）。
+- **`source`**：镜像行记 `'hub'`。主进程 `MessageRow.source` 的类型并集补上这个值（渲染层 `ImMessage.source` 已有），实现时核对全部按 `source` 分支的地方。
+- **`last_remote_seq`** 在一批帧全部落库之后才推进到这批的最大 `seq`。
+- **不触发本机的断网检测**：渲染层 `stream.store.applyEventBatch` 有「工具结果像沙箱断网所致 → 弹网络信任卡」的检测（`stream.store.ts:88`）。镜像来的工具结果事件要绕开它——镜像事件带标记或按远端会话整体放行，实现者定，补一条反向用例。
+- 旧于 1.13 的 hub 没有帧，`view.appended` 里是 legacy 文本行：按纯文本投影（有正文就落 `text` 行，工具行落成「调用工具 X」的系统行），保住「离线可读」这一条。
+
+### 7.5 主节点：引擎（定位 / 订阅 / 补拉 / 发送 / 停止）
+
+住 `hub/remote-session-engine.ts`，连接生命周期与 `ViewServer` 同款（模块级单例，连接重建不换实例）。
+
+**定位（把对端会话 id 绑上）**
+
+- 委派来源：`ensureTrackingSession` 建跟踪会话时同时写绑定行（`origin='delegation'`，`remote_session_id` 为空）。对端会话 id 有两个来源，谁先到用谁：进度拍 `hub:taskProgress` 的 `sessionId`（最早）；对端 `view.sessions` 里带相同 `delegationId` 的那一行（现渲染层 store 的做法，迁到主进程）。（委派记录 `hub_delegations` 只在执行侧写、记的是执行侧的本机会话 id，主节点上没有这个来源。）
+- 启动回填：给升级前就有的 `out` 行执行会话补绑定行（接替 `backfillTrackingSessions` 的一部分职责）。
+
+**帧的路由**：`view.appended` 按它带的 `sessionId` 查 `remote_session_id` 的唯一索引找到绑定行；查不到（没绑定 / 已解散）丢弃并记 debug。
+
+**订阅**
+
+- 需要订阅的情形只有两种：界面上正看着这个会话（渲染层挂载时调 `session:setRemoteViewed`），或本机刚发了一条消息、回合还在途。
+- 回合落定且没被看着 → 退订。对端每个订阅每 500ms 读一次库，不看的时候不占对端资源。
+- hub 断开或对端下线时 hub 已注销订阅；恢复后重新订阅并补拉。触发点：hub `online`（`onStateChange`）、对端 `node.online`、会话被打开。
+
+**补拉**
+
+- 订阅成功后从 `last_remote_seq` 起用 `view.messages { wire: 2, afterSeq }` 向前拉，直到短页。§7.1.2 之后每一页都从请求的序号开始，没有缺口。
+- `session:getMessages` 对远端会话：命中首次同步例外时等它；否则先返回本地行，本地一行都没有且在线时等第一页（上限 3 秒）再返回，避免先闪一个空会话。
+- `session:loadOlder` 对远端会话：本地还有更早的行就返回本地；本地翻完了、`history_exhausted = 0` 且在线，用最早一条镜像行记的对端序号做 `fromSeq` 向对端拉一页，投影后返回；对端回空页则置 `history_exhausted = 1`。离线时返回空页。
+
+**发送**（`session:send` 对远端会话的分支）
+
+1. 预检：hub 在线、对端在线、`remote_session_id` 已绑、对端与 hub 协议 ≥ 1.15、`gone = 0`。不满足直接抛人话（与本地发送「目标不可用则零副作用」同一纪律）。
+2. 正文带引用上下文（文件 / 技能 / 会话 / 任务 / 图片）→ 拒绝：「远端会话暂不支持引用，请只发文字」（输入框此时不提供这些按钮，这里是兜底）。
+3. 生成 `clientMessageId`，调 `session.send`。
+4. 应答成功后本地落 owner 行（`id = clientMessageId`）、`touchSessionLastMessage`、首条消息命名（`applyFirstMessageTitle`，直接新建的会话由此得名）、推送 `session:message`；刷新 `agents_json`；保持订阅，并记「回合在途」。
+
+先 RPC 后落行：多等一个往返，换来失败时不用回滚已落的消息行。自己那条的 `user` 帧回流时行已存在，按 id 跳过（不变量 3）。
+
+**停止**（`session:stopAll` 对远端会话的分支）：调 `session.stop`。
+
+**回合在途**：发送应答到达时置位；若应答带 `mode:'steer'`，在途状态沿用发送前的（本来就有回合在跑）。该会话所有 agent 行都到终态、或对端离线、或超过一个宽限期仍无任何帧时清除。停止按钮与「执行中」指示在「回合在途」或本会话有 `streaming` 行时出现，并且**只在对端在线时生效**（§7.6）。
+
+**状态变化的通知**：不新增推送。会话行不变；在线与否渲染层现算；回合状态走既有的消息行与事件推送。
+
+### 7.6 生命周期
+
+| 场景 | 行为 |
+|---|---|
+| 主节点解散远端会话（`session:delete`） | 退订（尽力而为）→ 走既有 `deleteSessionOp`（停流、墓碑、删行）。绑定行随 `sessions` 级联。**不通知对端**，对端会话保留 |
+| 删除工作空间 | 绑定行级联；不发任何远端调用 |
+| 对端会话被删 | 下一次订阅 / 拉页回 `not_found` → `gone = 1` → 输入框禁用并说明「对端会话已不存在」；本地历史照常可读 |
+| 应用退出 / hub 停止（`stopHub`） | 引擎销毁：清订阅登记与在途标记，不等任何在途请求 |
+| 主进程重启 | 开机清扫 `sweepStaleStreaming`（`task/resume.ts:72-76`）今天不分来源，把所有 `streaming` 行标失败并追加 `final`——**镜像行要排除**（`source='hub'`），否则「`status` 只朝终态走」与「重开后回到流式态」都做不到。「回合在途」标记丢失，不恢复；重新打开会话时补拉，对端若还在跑，`message` 帧的 `status:'streaming'` 让镜像行保持流式，停止按钮随之出现。对端离线时残留的 `streaming` 镜像行不被改写，界面上按「对端离线则不显示执行中」处理（§7.7） |
+| 已删会话的迟到事件 | 镜像写入的是本机自己的行；会话已删时外键失败，由事件缓冲既有的自愈处理（`MessageEventBuffer.flush`），不需要新的拦截 |
+
+### 7.7 渲染层：远端模式的几处闸
+
+逐点裁定见消费面矩阵 B 组。要点：
+
+- `MiddlePanel` 删除 `kind === 'task_execution' && !localExecution → RemoteSessionPanel` 分支，远端会话与本地会话走同一条渲染路径。`RemoteSessionPanel`、`RemoteSteerComposer`、`RemoteSessionStatusInline`、`remote-session.view.ts` 四个文件删除；`TaskDetailPanel` 用到的 `shortNodeId` 迁到独立叶子模块。
+- 输入框（`MentionInput`）远端模式：可输入、Enter 发送；**不解析斜杠命令与 `@` 触发符**，按纯文字发送（`/compact` 这类命令是本机操作，不能落在远端会话上）；不渲染五个工具按钮；离线时占位「节点离线，恢复后可继续发送」且不可发送；对端或 hub 版本在 [1.12, 1.15) 且任务非终态时，发送降级走既有 `task:steer`（保留今天的能力）；版本过低且无降级通道时占位「对方节点或 hub 版本过旧，升级后可对话」。失败时主进程原话照旧显示在输入框上方。
+- 头部：只读胶囊「节点 · 工作空间」、状态胶囊（实时 / 已断开）、只读模型芯片（取 `remote.agents` 里主智能体的 `modelName`，取不到不渲染）。
+- 成员浮层：只读列出对端智能体。
+- 气泡工具条：远端会话里「撤回」不出现（那是本机的整组事务），「复制」照常。
+- 思考占位：聚合器识别 `remote_thinking` 事件，产出「占位思考段」；`ThinkingSection` 对占位段显示「思考中…」（流式中）或「思考过程」+ 右侧「远端未传输」（结束后），没有展开箭头。有正文的本地思考段行为不变。
+- 名字解析：`remote-agent:` 与 `remote-operator:` 前缀的发送者，显示名与头像取 `remote.agents`（slug 在本空间成员里查得到就用本地的名字与 emoji，查不到用对端给的名字）与 `remote.nodeName`。
+- 执行中指示：停止按钮、会话列表的「执行中」脉冲点等由 `streaming` 行驱动的界面，对远端会话只在对端在线时生效。
+- 不渲染：`RoomToolBudgetBadge`、`InFlightPanel`（本机车道 / 预算数据）；「用相同成员新开会话」菜单项；`isRunPanelAvailable` 对无成员会话已为假，加一条反向用例锁住。
+
+### 7.8 第二步：远端回合里的人工请求
+
+**为什么必须有**：任务结束后接着聊的那几轮、以及直接新建的会话，都没有活动任务。智能体请求授权或提问时，今天的转发桥要求 `task.delegationId` 非空（`remote-intervene-bridge.ts` 的 `sendIntervene`），请求只会落在子节点上，主节点看到的是干等。
+
+**子节点**：`human_requests` 落行时，若没有任务键转发可用（行没有 `task_id`，或任务已终态）且会话在 `session_remote_owners` 里 → `session.intervene { ownerNodeId, sessionId, intervention }`。hub 不可达 → 降级为本地等待并落里程碑（沿用今天「干预桥降级：请求转本地等待」的做法）；组长不在线由 hub 留在待达清单里。子节点自己重连时，对远端会话里仍 pending 的请求重发一次（幂等键 `remote_id`）。
+
+**主节点**：两条路都能把请求带回来——hub 定向的事件 `session.intervention`，以及 hub `online` 后的对账 `session.interventions`（接在既有的 `reconcileOnReconnect` 后面）。镜像行照旧落 `human_requests`（`session_id` = 本地远端会话，`origin_node_id` / `remote_id` 照旧，`UNIQUE(origin_node_id, remote_id)` 保证幂等），`delegation_id` 为空，新列 `remote_session_ref` 记对端会话 id。`HumanRequestPanel` 不改，卡片出现在输入框上方。
+
+**答复**：`answerHumanRouted` 增加一个分支——镜像行没有 `delegation_id` 但有 `remote_session_ref` → `session.answer`。其余（`stale` 透传、本地落 answered、`emitHumanChanged`、留痕）与任务键代答逐字相同。
+
+**子节点消费**：事件 `session.interventionAnswered` 的载荷与 `task.interventionAnswered` 同形（`interventionId` = 子节点本地请求 id），直接交给既有 `handleInterventionAnswered`。
+
+验收类请求（acceptance）不在范围内——普通对话没有验收。
+
+### 7.9 第三步：直接新建入口
+
+- 发起器过滤条右侧加「运行在」选择（定值见 §9），默认「本机」，每次打开都重置、不记住上次的选择（远端运行花的是另一台机器的资源，每次都要显式选）。
+- 候选 = 自己担任组长的 leader-follower 组里，同时满足四条的组员节点：在线；hub 协议 ≥ 1.15；该节点协议 ≥ 1.15（`memberProtoVerOf`，`group.list` 成员 hello 上报）；对端有与当前工作空间同名的工作空间（打开选择器时现拉 `view.workspaces`，拉不到按无候选处理）。不满足的不列出。
+- 提交：新增 IPC `session:createRemote { workspaceId, target, nodeId, groupId }`。主进程把本地目标翻译成协议形状（单智能体 → 成员所在定义的 slug；团队 / 组合 → 成员名与队长，与 `expandTeamPayload` 的产出同形），调 `session.open`，成功后本地建会话（`kind='chat'`、无成员、占位标题「新会话」、`title_auto=1`）并写绑定行（`origin='direct'`），广播 `session:listChanged`，渲染层切到新会话。
+- 失败（对端拒收、离线、版本不足）→ 弹窗里原话提示，零落库。
+
+### 7.10 版本门与降级
+
+| hub | 对端 | 读 | 写 | 新建入口 |
+|---|---|---|---|---|
+| ≥ 1.15 | ≥ 1.15 | 帧（含生命周期 / 思考 / 发言者 / 失败原因） | 开 / 发 / 停 / 请求转发，全部可用 | 可用 |
+| ≥ 1.13 | ≥ 1.13（任一侧 < 1.15） | 帧（wire 2；子节点不发新帧种与新月段——回合状态靠正文帧推断，无思考占位、无失败原因） | 任务非终态 → 降级走 `task.steer`（需 ≥ 1.12）；否则只读，占位说明版本过低 | 不可用（「运行在」只列本机） |
+| 任一侧 < 1.13 | | legacy 文本行（纯文本投影） | 同上 | 不可用 |
+| 对端关闭「接受任务委派」 | | 不受影响（读走的是「允许本组查看」） | `session.open / send` 被对端拒，原话显示 | 打开选择器时探不到，发起失败并说明 |
+
+「运行在」的选择器在 hub < 1.15 时只显示「本机」，不留一个点了就报错的入口。
+
+### 7.11 安全与同意
+
+- **读**：沿用对端的「允许本组查看」（`allowGroupView`）。关了，帧与补拉都回 `forbidden`，远端会话退化为只有本地已有的副本。
+- **写**：hub 校验组长身份与组成员关系；子节点校验 `acceptTasks` 与会话归属。没有新增任何对子节点的权限——组长今天就能往组员派任务，远端会话用的是同一份授权。
+- **落库**：主节点从此持久化对端的会话内容，加密与访问控制与本地消息相同（都是本机库文件）。`main.log` 不记正文，只记会话 id、节点 id、序号与错误摘要（现有日志纪律）。
+- **提示注入面**：与委派任务相同，没有新增。
+
+## 8. 测试与回归锁
+
+实现前逐条先红后绿；以下是可以直接落成用例的清单。
+
+**投影器**（`tests/hub/remote-session-projector.test.ts`，纯函数 + 真库）
+
+- 同一批帧投两次，行数与事件数不变（幂等）。
+- 正文前缀增长只追加后缀；非前缀（整体替换）时该段事件被整段替换。
+- 自己发的消息：本地已有 `id = clientMessageId` 的行，回流 `user` 帧不新增行。
+- `steer` 帧不落行；`origin:'local'` 的 user 帧落 `remote-operator:` 行。
+- 工具帧挂到 `messageId`，按 `callId` 各一条，不带 `isDispatch`，`argsExcerpt` 原样进事件，`truncated` 透传。
+- 生命周期帧驱动行状态：`streaming → done / failed / aborted` 只朝终态走；带 `error` 的失败帧落 `final { status:'failed', error }`。
+- `created_at` 单调钳制：对端时钟落后的 agent 行不排到用户行之前；向前翻历史拉回的旧行排在最前。
+- 首次同步：不钳制、按对端时间穿插在本地系统卡之间；与本地「【发起方指令】」系统行同文的 owner 帧被跳过；首次同步期间不推送、落完一次性推。
+- legacy 文本行按纯文本投影。
+
+**帧页**（`tests/hub/view-server.test.ts` 增补）
+
+- 超过 2000 行的会话：向后翻从最新一路翻到最早，不空页、不重复、每帧完整；向前补拉从任意序号起连续到末尾。
+- 窗口边缘的半个帧被丢掉、不当作整帧返回；`hasMore` 如实。
+- 既有用例（尾窗语义）改写为新事实，其余不改。
+
+**直落行事件化**（`tests/hub/session-server.test.ts` 或 `tests/storage/messages/`）
+
+- 登记会话的 owner / system 行落库后有 `direct_body` 事件，非登记会话没有。
+- 挂钩抛错不影响消息行落库。
+- 子节点界面水合：带 `direct_body` 的 owner / system 行渲染与改前逐字相同。
+- 帧聚合器：`direct_body` 出 user / system 帧，带 `origin` / `system`。
+
+**引擎**（`tests/hub/remote-session-engine.test.ts`，fake hub client）
+
+- 定位：两个来源任一到达即绑定；绑定只发生一次。
+- 帧路由：`view.appended` 按对端会话 id 找到绑定行；未知 id 丢弃。
+- 订阅：被看着或回合在途才订阅；回合落定且没被看着即退订。
+- 补拉：`afterSeq` 从 `last_remote_seq` 起；落库成功后才推进序号；对端回 `not_found` 置 `gone`。
+- 发送：预检失败零副作用；带引用上下文被拒；应答成功后本地落行、首条消息命名、保持订阅并置在途；`mode` 缺省时按「等首个生命周期帧」处理。
+- `loadOlder`：本地优先；翻完本地才向对端拉；对端空页置 `history_exhausted`。
+
+**子节点应答器**（`tests/hub/session-server.test.ts`）
+
+- `open`：`acceptTasks` 关 / 工作空间不存在 / 智能体解析不到 → 人话拒绝，零落库；成功 → 会话建成、登记行写入、不开回合。
+- `send`：`messageId` 透传落行；`remoteOrigin` 跳过冲突检测与 `#T` 激活；在途判据给出 `mode`；正文空白 / 超 32 KiB 拒绝。
+- `stop`：调到 `RouterService.stopAll`。
+
+**帧聚合器与版本门**（`tests/hub/view-frames.test.ts`、`tests/hub/view-server.test.ts` 增补）
+
+- `message` 帧与 `thinking` 帧的 `frameId / seq / streaming / error`；思考内容不出现在任何帧里（变异自证：把 `thinking` 帧改成带 `content` → 用例红）。
+- 工具帧带 `messageId`；agent 帧带 `senderSlug / senderName`；`source='hub'` 的 owner 行 → `origin:'owner'`；系统行 → `system:true`。
+- hub < 1.15：子节点发出的 `view.tail` 里没有新帧种、没有新字段（变异自证：去掉门控 → 用例红）。
+- 旧断言「thinking 整族丢弃」改写为新语义，其余既有用例不改。
+
+**主进程闸与摘要**（`tests/im/`、`tests/task/`）
+
+- 远端会话：`sendUserMessage` 拒绝；`setSessionModelOverride` 拒绝；`session:updateTarget` 拒绝；`readOnly` 为假且 `remote` 投影正确；两处摘要构造口径一致（契约用例）。
+- `insertMessage` 的 `createdAt` 入参：给了就用、不给是当前时刻（既有调用方零变化）。
+- `sweepStaleStreaming` 跳过 `source='hub'` 的行（变异自证）。
+- 归属审计锁对新表通过；`remote_session_id` 唯一索引生效。
+
+**人工请求转发**（第二步，`tests/hub/`）
+
+- 无任务键的远端会话请求走 `session.intervene`；有活动任务的仍走 `task.intervene`（不变）。
+- hub 离线降级为本地等待并落里程碑；上线后 pending 请求重发，`remote_id` 幂等。
+- 主节点重连对账：`session.interventions` 拉回的请求幂等落镜像行。
+- `answerHumanRouted`：会话键镜像行走 `session.answer`；`stale` 透传；任务键路径逐字不变。
+
+**渲染层**（贴源 colocated）
+
+- `MentionInput`：远端模式不渲染五个工具按钮；不解析斜杠命令与 `@`；离线占位与禁用；旧版占位；降级通道走 `task:steer`；停止按钮可见性（对端离线时不出现）。
+- `SessionTargetCapsule` / `SessionModelChip` / `MembersPanel`：远端只读变体。
+- `session.store`：远端会话 `activeSessionReadOnly` 恒假（四处）。
+- `stream.store`：镜像来的工具结果事件不触发断网检测（反向用例）。
+- `stream-aggregator` / `ThinkingSection`：占位思考段两种状态。
+- `BubbleToolbar`：远端会话无「撤回」。
+- `SessionLauncher`：「运行在」候选过滤与提交分支；hub < 1.15 只列本机。
+- `session-type`：远端会话运行面板不可得（反向用例）。
+
+**源码读取型锁**
+
+- `RemoteSessionPanel` 等四个文件删除后，`renderer/src` 与 `electron/src` 不再出现这些名字。
+
+**集成**（`tests/hub/simhub-*` 同款）
+
+- 双节点全链路：委派 → 跟踪会话同款界面 → 任务验收通过 → 接着聊 → 新回合的流式回复与停止。
+- 直接新建 → 首条消息 → 回合 → 请求卡到达主节点 → 答复 → 子节点继续。
+- 断线：子节点回合中途下线 → 主节点状态与历史 → 上线后补拉无重复无缺口。
+
+**真机验收**（`momo-acceptance`，需要 hub 1.15 与两个实例）——照预览逐项对照：
+
+- 存量委派任务会话（升级前已结束）补绑定后可读、可继续；首同步后时间线顺序正确。
+- 未绑定的 `out` 会话（hub 离线、对端会话已删）保持只读且有原因说明。
+- 定值清单逐项核对（§9）后再做整体截图比对。
+
+## 9. 预览定值清单（合同）
+
+来源：`.omo/previews/2026-12-25-remote-session-parity.html`（自检脚本 `shot-remote-session-parity.mjs`：13 个场景，图标 0 压扁，胶囊 24 / 芯片 24 / 状态胶囊 20px，无溢出截断）。
+
+| # | 位置 | 定值 |
+|---|---|---|
+| 1 | 头部只读胶囊 | 高 24、圆角 6、`border-subtle`、`bg-surface-2`、`text-secondary`、12px、`gap 6`、`px 8`；图标 Monitor 12；文案「{节点名} · {工作空间名}」；无下拉箭头；点击打开成员浮层 |
+| 2 | 状态胶囊 | 高 20、圆角 999、`px 8`、11px、字重 500。在线：`bg-status-success-tint` + `text-status-success` + 圆点 + 「实时」；离线：`bg-surface-3` + `text-tertiary` + `bg-text-disabled` 圆点 + 「已断开 · 重连后恢复」（与现 `RemoteSessionStatusInline` 同值） |
+| 3 | 模型芯片 | `SessionModelChip` 现有定值（高 24、`max-w-[220px]`、圆角 6）；远端只读：无下拉箭头 |
+| 4 | 时间线 | `MessageList` / `AgentReplyRow` / `ToolCallChip` / `SystemEventCard` 现有定值，零改动 |
+| 5 | 悬浮输入框 | 与已获批的 v3 逐项相同：宽 72%、圆角 12、`border-subtle`、`bg-surface-2`、阴影、底部留白 16；占位「有什么可以帮你的？Enter 发送，Shift+Enter 换行」；编辑面最小高 50 |
+| 6 | 输入框底行 | 远端会话无工具按钮；停止按钮 = 现有 `IconButton`（ghost、28px）+ `Square` 16 / 1.75，靠右 |
+| 7 | 离线占位 | 「节点离线，恢复后可继续发送」，占位色 `text-disabled`；旧版占位「对方节点或 hub 版本过旧，升级后可对话」；对端会话已删「对端会话已不存在」 |
+| 8 | 思考占位 | `ThinkingSection` 现有定值（紫调条、圆角 4、`px 8 py 4`、12px）；流式「思考中…」+ 呼吸图标；结束「思考过程」+ 右侧「远端未传输」（11px、`text-tertiary`）；无展开箭头 |
+| 9 | 发起器「运行在」 | 位于过滤条右端、在原有右侧元素（`Tab 切换`提示 / 多选时的「自定义标题」）之右；默认无边框、`text-secondary`、11.5px、`padding 3 8`、Monitor 12 + 「运行在：本机」+ 下箭头；选了子节点：`border-subtle` + `bg-surface-active` + `text-accent-600`（暗色 `text-accent-300`）+ 字重 500 |
+| 10 | 发起器提示行 | `px 12 py 4`、11px、`text-secondary`、`bg-surface-2`、下边框 `border-subtle`；Monitor 12 取强调色；文案「将在 {节点名} 的「{工作空间名}」上运行 · 使用该节点的模型与文件」 |
+| 11 | 「运行在」菜单 | 宽 280、圆角 6、`border-subtle`、`bg-surface-1`、`shadow-lg`；项 `px 12 py 8`、13px；分组头 11px `text-tertiary`；当前项右侧 `Check` 13 取强调色；分组头文案「子节点 · 已镜像「{工作空间名}」」 |
+| 12 | 系统卡文案 | 「任务已完成 · 验收通过」为示意，落地时沿用现有里程碑文案 |
+
+## 10. 落地步骤
+
+三步 studio 侧 + 一步 hub 侧。每步独立可验收。
+
+| 步 | 仓 | 交付 | 依赖 |
+|---|---|---|---|
+| 1 · 看与说 | studio | 两张表与迁移；子节点三个应答器与直落行事件化；帧增量与版本门；帧页按序号开窗；主节点绑定 / 引擎 / 投影器；渲染层统一（委派会话先行）；任务结束后可继续 | 协议包未发布前用本地镜像常量开发与单测 |
+| 2 · 请求转发 | studio | `session.intervene / interventions / answer`；子节点桥的会话键分支；`human_requests.remote_session_ref`；主节点代答路由与重连对账 | 步 1 |
+| 3 · 直接新建 | studio | 发起器「运行在」；`session:createRemote` | 步 1（请求转发不是它的前置，但子节点无人值守时没有步 2 的直接新建会卡在授权上——这是把它排在后面的原因） |
+| 4 · hub 1.15.0 | momo-hub | §6 的全部：六个方法与两个事件、帧白名单放行、按订阅者版本剥除、待达清单；发一版并用本地 hub 做双实例验收 | 步 1–3 门禁全绿之后；**只做本地分支，不推送、不打标签、不发包**，发不发由负责人定 |
+| 收尾 | studio | 协议包发布后：`hub/session-wire.ts` 的本地镜像切成协议包导出、pin 升级、版本门常量改引协议包 | 负责人发版之后，另行安排 |
+
+## 11. 已知限制与已接受的取舍
+
+- 正文按拍出现（约 500ms 一拍），不是逐字。
+- 第一版没有工具按钮、换对象、切模型、运行面板、思考正文（非目标，§2）。
+- 工具芯片只有参数摘要（≤200 字）与截断的结果（≤800 字），不能展开拉全量——帧的边界。
+- 主节点重启后「回合在途」不恢复；重新打开会话靠补拉追上。
+- 对端删消息、改消息不传播；副本只增不删。
+- 两个人同时在一个会话里说话（主节点与子节点的所有者）：子节点本机输入的消息在主节点显示为左侧气泡并以节点名标注，不做更细的身份区分。
+- 对端子 agent 的嵌套回复在主节点按发言者分组平铺，不做嵌套条目。
+- 会话列表行不给远端会话加标记（预览未含）：委派会话的标题带「→ 节点名」，直接新建的会话在列表里与本机会话无从区分。
+- 解散远端会话不通知对端；对端的会话会一直留在子节点的列表里。
+- `session.send` 正文上限 32 KiB；引用上下文、斜杠命令一律不支持。
+- 「运行在」每次打开都重置为「本机」。
+
+## 12. 待负责人
+
+无。原列的三项（三步的步序与范围、hub 发版节奏、会话列表是否加标记）与评审修订（附录 A）均按设计者推荐裁定，依据是负责人 2026-12-25 深夜的授权「后续所有任务都按照你推荐方式走」。
+
+仍然只有负责人能做的一件事：**hub 1.15.0 的推送、打标签与协议包发布**（§10 步 4 与收尾）。
+
+设计者替负责人定的、读的时候顺手核一下：
+
+- 「运行在」每次打开都重置为「本机」（§7.9）。
+- `session.send` 正文上限 32 KiB（§7.1）。
+- 子节点的同意复用「接受任务委派」开关（§3）。
+- 团队 / 组合目标在子节点按成员名解析，与任务委派同一套函数（§6.2、§7.1）。
+- 直落行事件化走写侧、只对登记会话（附录 A R1）。
+- 帧页按序号开窗、两个方向都保证整帧（附录 A R2）。
+- 首次同步开排序例外并做旧指令去重（附录 A R3）。
+- hub 侧只在本地分支实现，不推送（§10）。
+
+## 13. 留给实现者的
+
+- 新模块的文件名与内部函数划分（§7 给的是落点与职责，不是目录）。
+- 事件载荷逐类对照 `event-projection.ts` / `stream-aggregator.ts` 的既有形状；`remote_thinking`、`direct_body` 这两个新事件类型在 `MessageEventRow['eventType']` 并集里的登记方式。
+- `source` 取值 `'hub'` 之后，全仓按 `source` 分支的地方逐个核对。
+- 投影器单条消息内「正文段 / 工具 / 思考」的顺序按帧的 `seq` 落事件即可，聚合器自会分段；若发现聚合器对同毫秒事件的排序有额外假设，以聚合器为准。
+- 引擎里「被看着」的登记方式（建议一个 IPC `session:setRemoteViewed(sessionId, viewed)`，由渲染层在远端会话挂载 / 卸载时调用）。
+- 断网检测的绕开方式（事件带标记，或按远端会话整体放行）。
+- 在途判据具体调 RouterService 的哪一个现有方法。
+- `hub/view-frames.ts` 里既有的「同文 steer 帧丢弃」「里程碑正文」逻辑在新增 `system` 字段后如何收敛，由实现者在不改既有用例的前提下决定。
+- hub 仓（步 4）的目录与测试约定，动手前先读该仓的 `AGENTS.md` / `README`。
+
+## 附录 A：实现者评审后的修订（2026-12-25）
+
+评审者按「拿到设计就要排计划」的口径读了一遍并抽查了全部行号引用，提出 4 个会改变计划的问题与 7 处事实订正。逐条核实属实，裁定如下（负责人已授权按设计者推荐走）。
+
+| # | 评审发现 | 核实 | 裁定 |
+|---|---|---|---|
+| R1 | 帧只从 `message_events` 聚合，owner / system 行不写事件——设计里「对端的用户消息与系统卡以帧到达」没有生产者 | 属实：事件只在 `runtime-spawner / stream-relay / resume` 等处追加；`sendUserMessage` 与里程碑只 `insertMessage` | 写侧补：登记会话的直落行落库时追加 `direct_body` 事件（§7.1.2）。读侧合成要另开游标，不选 |
+| R2 | 帧页只有最新 2000 行的尾窗：向后翻到窗口尽头回空页、向前补拉缺口静默缺失 | 属实（`assembleFramePage`） | 帧页按序号开窗、两个方向保证整帧（§6.4、§7.1.2）；原「缺口标记」作废 |
+| R3 | 存量会话首同步：单调钳制 + 有本地行就立刻返回 + 渲染层只追加 = 镜像行全排在本地系统卡之后且不可恢复 | 属实（`receiveMessage` 只追加） | 首次同步开排序例外并做旧指令去重（§7.4） |
+| R4 | hub 1.15 的交付与契约范围：计划含不含 hub 实现；帧校验是白名单逐字段重建，没列的静默丢；工具参数 / 结果只有摘要；失败原因到不了主节点；组长离线时的请求没有对账面 | 属实（`packages/hub/src/remote-view.ts` 白名单；`TOOL_RESULT_WIRE_BUDGET = 800`） | hub 在本地分支实现、不推送（§10 步 4）；§6.3 改成逐项列明；`message` 帧加 `error`；新增 `session.interventions` 与待达清单（§6.2、§7.8）；工具保真度记入已知限制 |
+| R5 | 子节点必须按 hub 版本门控新帧种，否则旧 hub 整批拒收、游标不推进、实时流冻结 | 属实（`view-server.ts:565-570`） | 新增 `VIEW_FRAME_EXT_REQUIRED_MINOR`；hub 对低版本订阅者剥除（§6.1） |
+| R6 | `insertMessage` 忽略 `createdAt`，恒写当前时刻 | 属实（`repo.ts:104, 131-132`） | `insertMessage` 增可选入参 `createdAt`（§7.4） |
+| R7 | `routeUserChat` 返回 `Promise<void>`，`mode` 不是现成的 | 属实（`router-service.ts:695`） | 子节点发送前用在途判据判定；取不到省略，主节点按「等首个生命周期帧」处理（§7.1、§7.5） |
+| R8 | 主节点没有「委派记录里的 `sessionId`」这个来源 | 属实（`hub_delegations` 只在执行侧写） | 定位来源改为两个（§7.5） |
+| R9 | `view.appended` 不带来源节点 id | 属实 | 按对端会话 id 路由；`remote_session_id` 加唯一索引（§7.2、§7.5） |
+| R10 | 开机清扫 `sweepStaleStreaming` 不分来源，与「重启后回到流式态」「`status` 只朝终态走」矛盾 | 属实（`task/resume.ts:72-76`） | 清扫排除 `source='hub'` 的行；执行中指示只在对端在线时生效（§7.6、§7.7） |
+| R11 | 矩阵漏点：镜像来的工具结果会触发本机断网检测 | 属实（`stream.store.ts:88`） | 镜像事件绕开断网检测（§7.4） |
+| R12 | 矩阵漏点：`/compact` 这类斜杠命令在远端会话仍被本机拦截；撤回 / 重试这类本机操作需要隐藏 | 属实 | 远端模式不解析斜杠命令与 `@`；「撤回」不出现（§7.7） |
+| R13 | `sessionMembersReadOnly` 是 4 处，矩阵写 3 处 | 属实 | 矩阵 B4 更正 |
+| R14 | §12 的两项（步序范围、hub 发版）直接卡计划 | — | 按授权裁定（§10、§12） |
