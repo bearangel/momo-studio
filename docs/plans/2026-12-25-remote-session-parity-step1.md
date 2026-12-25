@@ -242,13 +242,17 @@
   - 窗口边缘：构造一条事件数超过单次读取行数的消息（实现里把单窗行数做成可注入的常量或私有静态字段，测试把它调小）→ 向后翻页时该消息要么整帧返回、要么不返回，**绝不返回半个**。
   - 版本门：`fakeClient({ protoVer: '1.14.0' })` 下 `view.subscribe { wire: 2 }` 后触发一轮 `tick` → `request` 收到的 `view.tail` 载荷里 `frames` 每帧 `kind ∈ ['text','tool','user','steer']` 且没有 `messageId / senderSlug / senderName / origin / system / status / error` 任何一个键；`view.messages { wire: 2 }` 应答同理。`protoVer: '1.15.0'` → 同样的数据下出现 `message` 帧。
   - `agentLabel` 注入 `() => ({ slug: 'x', name: 'X' })` 且 `protoVer '1.15.0'` → agent 帧带 `senderSlug: 'x'`。
+  - **尾流不冻结**（执行期补入，Task 3 评审 Important 1）：`ext` 打开（`protoVer: '1.15.0'`），一条 agent 消息在 `final` 之前有 2500 条 `thinking_delta`；`view.subscribe { wire: 2 }` 后连跑若干轮 `tick` → 最后一轮上行的帧里 `message` 帧 `status === 'done'`、`thinking` 帧 `streaming === false`；随后给同一会话再插一条新消息并 `tick` → 新消息的帧照常上行（游标没有被钉回旧窗口）。改前这个夹具会冻结：读取窗恒截在 `readFrom + 1999`，成功回调把 `cursor` 钉回去，下一拍读到同一批行。
+  - `agentLabel` 抛错：注入 `() => { throw new Error('boom'); }` → `tick` 不抛、帧照常上行且不带 `senderSlug / senderName`。
 
 - [ ] **Step 2: 跑测试确认失败。**
 
 - [ ] **Step 3: 实现**。
   - `sessionEvents` 的 SELECT 增 `m.source AS source`，`toFrameEventRow` 透传。
   - `ext = protocolSupports(client?.hubProtoVer() ?? '', VIEW_FRAME_EXT_REQUIRED_MINOR) && client !== null`；`messages` 应答与 `tickFrames` 都按它传 `{ ext, agentLabel }`；发上线的帧剥掉 `firstRowid`。
-  - `assembleFramePage` 改用 Task 3 的 `aggregateFramesDetailed`（帧带 `firstRowid`），应答前剥掉 `firstRowid`；`tickFrames` 继续用 `aggregateTail`（线上帧不带 `firstRowid`）。按设计 §7.1.2：`afterSeq` 向前升序开窗；`fromSeq` / 最新页向后降序开窗，丢掉 `firstRowid` 落在窗口首行之前的帧，不足 `limit` 帧就续读；单次读取行数有上界（沿 `FRAME_ROWS_CAP`），到上界仍不足则返回已有的整帧并 `hasMore: true`。`subscribe` 里的 `openStarts` 种子仍读尾窗，不改。
+  - `tickFrames` 加**尾流不冻结守卫**（执行期补入）：每拍先取该会话当前最大事件 rowid（一条 `MAX(rowid)` 查询）；读取窗起点取 `max(原 readFrom, maxSeq - FRAME_ROWS_CAP + 2)`，保证窗口永远包含最新一行；成功回调里 `cursor` 只朝前推进（取 `max(旧 cursor, 末行 seq)`）。窗口被守卫裁掉头部的帧是**截断视图**（Task 7 的尾缀规则负责跳过，本任务不管落库）。注释写明这个守卫挡的是什么（未终态帧首距游标超过 `FRAME_ROWS_CAP` 时，原实现会把 `cursor` 钉回 `readFrom + 1999`、该订阅的实时尾流从此冻结）。
+  - `ViewServerOpts.agentLabel` 的缺省实现（按本库成员表解析 slug 与 name）：每次调用包 `try / catch`，抛错按 `null` 处理并 `logger.warn`，并在单拍内按 sender 记忆化（聚合器每帧调一次）。
+  - `assembleFramePage` 改用 Task 3 的 `aggregateFramesDetailed`（帧带 `firstRowid`），应答前剥掉 `firstRowid`；`tickFrames` 继续用 `aggregateTail`（线上帧不带 `firstRowid`）。按设计 §7.1.2：`afterSeq` 向前升序开窗；`fromSeq` / 最新页向后降序开窗，丢掉 `firstRowid <= 窗口首行 rowid` 的帧（`firstRowid` 是**窗口相对**的——恰在窗口首行开始的帧分不清是整帧还是被截了头；续读直到窗口首行所在帧的帧首也落在窗口之内，或读到会话开头为止），不足 `limit` 帧就续读；单次读取行数有上界（沿 `FRAME_ROWS_CAP`），到上界仍不足则返回已有的整帧并 `hasMore: true`。`subscribe` 里的 `openStarts` 种子仍读尾窗，不改。
 
 - [ ] **Step 4: 跑测试确认通过**（既有用例不改；原尾窗语义若有用例固化了「翻到窗口尽头回空页」，按新事实改写该一条并在提交说明里点名）。
 
@@ -408,12 +412,14 @@
 - [ ] **Step 1: 写失败测试**（真库做 ports，`appendEvent` / `pushMessageRow` 用数组收集；`binding` 的 `workspaceName`、`nodeId` 按需构造）。逐条：
   - 幂等：同一批帧投两次 → 第二次后 `messages` 行数、每行事件数与第一次相同，`touched` 第二次为空。
   - 正文前缀：`text` 帧 `{ frameId:'m1', content:'你好', streaming:true }` → 一条 `text_delta`，`payload.delta === '你好'` 且 `payload.mirror === true`；再投 `{ content:'你好，世界', streaming:true }` → 新增的那条 `delta === '，世界'`。非前缀（`content:'再见'`）→ 该行 `text_delta` 只剩一条且 `delta === '再见'`。
+  - **截断视图**（执行期补入）：本地正文已是 `'你好，世界'`，投来的快照是 `'好，世界'`（本地以它结尾——对端的尾流重读窗口被上限裁掉了头部）→ 跳过，不落任何事件、`touched` 为空。
   - 段：`frameId:'m1#1'` 与 `'m1'` 各自成段，互不影响。
   - 自己的消息：本地已有 `id === 'c-own'` 的 owner 行，投 `user` 帧 `{ frameId:'c-own', content:'同文' }` → 行数不变。
   - `steer` 帧 → 不落任何行。`user` 帧 `origin:'local'` → 行 `sender === 'remote-operator:<nodeId>'`；`origin:'owner'` 或缺省 → `sender === 'owner'`。`system:true` 的正文帧 → `sender === 'system'`。
   - 工具：`tool` 帧 `{ frameId:'c1', messageId:'m1', tool:{ name:'bash', argsExcerpt:'ls docs' } }` → `m1` 行上一条 `tool_call_start`，`payload.callId === 'c1'`、`toolName === 'bash'`、`argsExcerpt === 'ls docs'`、`args` 缺省、无 `isDispatch`；再投 `tool:{ name:'bash', result:'a.md', success:true, truncated:true }` → 一条 `tool_call_result`，`result === 'a.md\n…（远端结果已截断）'`；重复投 → 事件数不变。`truncated` 为假 → `result` 原样。
   - 生命周期：`message` 帧 `{ frameId:'msg:m1', messageId:'m1', senderSlug:'architect', senderName:'架构师', status:'streaming' }` → 行 `sender === 'remote-agent:architect'`、`status === 'streaming'`、`source === 'hub'`、`streamSessionId === 's-remote-m1'`；投 `{ status:'failed', error:'模型未配置' }` → 行 `status === 'failed'` 且新增一条 `final`，`payload.error === '模型未配置'`；再投 `{ status:'done' }` → 仍是 `'failed'`（只朝终态走）。
   - 无生命周期帧时：`text` 帧 `streaming:false` → 该行 `status === 'done'`。
+  - `message` 帧终态但该消息没有任何正文帧（对端是只有 `final{body}` 的分段快照行 / roll 旧行）→ 只落 agent 行与 `final` 事件、行 `status === 'done'`，不造正文、不抛。
   - 思考：`thinking` 帧 `streaming:true` → 一条 `remote_thinking { state:'start', mirror:true }`；`streaming:false` → 再一条 `state:'end'`；重复投不增。
   - 时间：`firstSync:false` 时，对端 `at` 早于该会话本地最大 `created_at` 的帧 → 落库 `createdAt` 等于本地最大值；`firstSync:true` → 等于对端 `at`。向前翻历史（`frames` 的 `at` 都早于本地最小值且 `firstSync:false`）→ 落库不晚于本地最小值。
   - 首次同步去重：本地有一条 `sender:'system'`、`body:'【发起方指令】先别动'` 的行，投 `user` 帧 `origin:'owner'`、`content:'先别动'` 且 `firstSync:true` → 不落行；`firstSync:false` 时同样输入 → 落行。
