@@ -152,15 +152,21 @@ function FileContextAnchor({
     );
   }
   let resolved: string | null = null;
-  let renderHref = href;
+  let renderHref: string | undefined = href;
   if (typeof href === 'string') {
     const { path, suffix } = splitPathSuffix(href);
     // 带 scheme 的路径不解码（javascript: 已被 urlTransform 清空；其它 scheme 解析为 null 只拦截）
     const decodedPath = SCHEME_RE.test(path) ? path : safeDecode(path);
-    renderHref = `${decodedPath}${suffix}`;
-    resolved = SCHEME_RE.test(decodedPath)
-      ? null
-      : resolveWorkspaceRelative(filePath, decodedPath);
+    if (SCHEME_RE.test(decodedPath) || decodedPath.startsWith('//') || decodedPath.length === 0) {
+      // 解码后出现 scheme / 协议相对 / 空路径：不渲染解码后的 href——urlTransform 只在原始串上
+      // 做 scheme 检查，解码会把已清掉的危险 scheme（如 javascript%3A）重新带回 DOM，
+      // 非主键点击会被 Electron 的 setWindowOpenHandler 转给 shell.openExternal
+      renderHref = undefined;
+      resolved = null;
+    } else {
+      renderHref = `${decodedPath}${suffix}`;
+      resolved = resolveWorkspaceRelative(filePath, decodedPath);
+    }
   }
   return (
     <a

@@ -166,6 +166,30 @@ describe('MarkdownBody 可选扩展（variant / fileContext）', () => {
       openSpy.mockRestore();
     });
 
+    it('解码后才出现危险 scheme / 协议相对路径的链接不渲染 href', () => {
+      const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+      const cases = [
+        'javascript%3Aalert(1)',
+        'file%3A%2F%2F%2Fetc%2Fpasswd',
+        'some-registered-scheme%3Ax',
+        '%2F%2Fevil.example',
+      ];
+      for (const target of cases) {
+        const { onOpenFile, unmount } = renderWithContext(`[危险](${target})`);
+        const anchor = screen.getByText('危险').closest('a')!;
+        // urlTransform 只在原始串上做 scheme 检查；解码后才现形的危险串不能再写回 DOM
+        const href = anchor.getAttribute('href');
+        expect(href).toBeNull();
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+        anchor.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+        expect(onOpenFile).not.toHaveBeenCalled();
+        unmount();
+      }
+      expect(openSpy).not.toHaveBeenCalled();
+      openSpy.mockRestore();
+    });
+
     it('中文文件名相对图片单次编码（不是二次编码）', () => {
       const { container } = renderWithContext(
         '![本地图](./assets/图.png)',
