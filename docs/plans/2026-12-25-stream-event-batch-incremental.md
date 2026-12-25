@@ -982,9 +982,9 @@ git commit -m "docs: 流式事件批次增量聚合——AGENTS 条目与全量�
 
 ## 执行期核对（执行时填写）
 
-执行方式：subagent-driven-development，七个任务逐个实现、评审；Task 3、Task 4、Task 6 各有一轮修复。各任务的复选框不回填（计划原文保留），完成情况以提交为准。与计划的出入如下（R-n 是执行台账里的裁定编号）：
+执行方式：subagent-driven-development，七个任务逐个实现、评审；Task 3、Task 4、Task 6、Task 7 各有一轮修复，另有整分支终审后的一波修复。各任务的复选框不回填（计划原文保留），完成情况以提交为准。与计划的出入如下（R-n 是执行台账里的裁定编号）：
 
-- Task 2：黄金参照另需 `AggregatedToolCall`（`./stream-aggregator`）与 `TodoItem`（`../ipc/types`）两个类型的导入，计划没有列全（派发时补上）。
+- Task 2：黄金参照另需 `AggregatedToolCall`（`./stream-aggregator`）与 `TodoItem`（`../ipc/types`）两个类型的导入，计划没有列全（`TodoItem` 派发时补上，`AggregatedToolCall` 由实现者按黄金参照的需要补上）。
 - Task 1：评审指出同步锁的正则没锚到声明行、新 `describe` 上方缺一句「为什么读主进程源码而不 import」——两条次要项并入 Task 3 的提交改掉。
 - Task 2：合成标记另加自身的到达序判据——计划的示例只查了 `timeline`，不满足设计 §4.2「任一部分到达序不递增就返回整体排序的副本」（R-9）。
 - Task 3：评审指出「快照之后继续追加」那条用例实际没走到写时复制（带开标签的段快照时必然输出剥离副本、内部段不会被标已暴露）——补一条「先暴露未完成的开标签、下一批补全」的用例并订正标题注释（`3a09ceea`）。
@@ -993,3 +993,4 @@ git commit -m "docs: 流式事件批次增量聚合——AGENTS 条目与全量�
 - Task 5：测试原文的 `get('m1))` 少了引号，按本意改成 `get('m1')`（R-16）。
 - Task 6：变异自证在计划 Step 3 之外加一个——只把 `session.store.ts` 换回改前实现（R-17）；耗时比锁的文件头另加三行灵敏度说明（R-18）。§4.8 的回填经两轮修订：第一轮（`427534dd`）把实测与外推分开写、改准段投影的成本；第二轮（定点复审指出「段对象与元数据对象不重复分配」不成立）并入 Task 7 的提交。
 - Task 7：并入文档订正——设计稿 §4.3、§4.6、§4.8、§7 与附录 A / B 的几处措辞（R-21、R-24），`session.store.ts` 序号索引的注释同一句一并改准；`AGENTS.md` 条目的根因段只用设计稿 §1.2 里有出处的数字（计划原文里的「该回调占主线程非空闲时间 74%」没有出处，不写，R-22）；`AGENTS.md`「常见陷阱」表加一行（R-20）；设计稿 §7 与 `AGENTS.md` 补记一条已知成本——正文里出现过 `<secrecy>` 开标签后，快照的剥离成本随正文长度增长（R-25）。
+- 整分支终审修复波（`8d648c09`、`38d6f33c`、`d1173e9f`）：工作量锁的全数组方法清单由七个补到十二个（加 `forEach` / `every` / `reduce` / `findLast` / `findLastIndex`，不含 `map` / `filter`）并改成表驱动、spy 从第一个起就在 `try` 里；随机差分改成每推一块快照一次并与前缀的黄金参照比对、失败信息带种子；核心不变量的注释（`stream.store.ts` 文件头与两处文档注释、`stream-aggregator.ts` 三处）改到现行机制；`onIncomingEventBatch` 的判空由 `=== undefined` 改回 `== null`（保持改前对 `null` 值的容忍度）。
