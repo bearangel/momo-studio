@@ -11,6 +11,7 @@ import { useFileStore } from '../../stores/file.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useUiStore } from '../../stores/ui.store';
 import { ipc } from '../../ipc/client';
+import { ipcErrorMessage } from '../../lib/ipc-error';
 import type { FileSearchOptions, SearchHit } from '../../ipc/types';
 import { FileTypeIcon, FolderTypeIcon } from './file-icon';
 
@@ -204,6 +205,24 @@ export function FileTree({ onSelectFile }: Props) {
     }
   };
 
+  // 根级 shell 组动作（设计 2026-12-25 §5.1）：路径恒为工作空间根 '.'，文案与顺序同 FileTreeView 行级菜单
+  const revealRoot = async () => {
+    if (!workspace) return;
+    try {
+      await ipc.file.revealInFolder(workspace.id, '.');
+    } catch (e) {
+      alert(`打开所在目录失败：${ipcErrorMessage(e)}`);
+    }
+  };
+  const copyRootPath = async () => {
+    if (!workspace) return;
+    try {
+      await navigator.clipboard.writeText(await ipc.file.absolutePath(workspace.id, '.'));
+    } catch (e) {
+      alert(`复制路径失败：${ipcErrorMessage(e)}`);
+    }
+  };
+
   // tooltip 文案：选中根目录时不显示「（到 .）」，子目录显示「（到 {dir}）」
   const targetLabel = selectedDir && selectedDir !== '.' ? `（到 ${selectedDir}）` : '';
   const remaining = !truncated && totalMatched > results.length ? totalMatched - results.length : 0;
@@ -373,6 +392,8 @@ export function FileTree({ onSelectFile }: Props) {
           isDirectory={true}
           onNewFile={() => setCreating('file')}
           onNewDir={() => setCreating('dir')}
+          onReveal={() => void revealRoot()}
+          onCopyPath={() => void copyRootPath()}
           onClose={() => setEmptyMenu(null)}
         />
       )}

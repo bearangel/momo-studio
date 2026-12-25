@@ -103,6 +103,8 @@ import {
   registerFileHandlers,
   __resetFsCacheForTest,
   EDITOR_PREVIEW_MAX_BYTES,
+  IMAGE_EXTENSIONS,
+  IMAGE_PREVIEW_MAX_BYTES,
 } from '../../src/main/files/ipc.handlers';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-file-ipc-test-${Date.now()}`);
@@ -521,9 +523,80 @@ describe('files/ipc.handlers 文件区功能优化通道（absolutePath / reveal
     );
 
     const handler = ipcHandlers.get('file:readForEditor')!;
-    const result = await handler({}, 'ws-1', 'logo.png');
+    const result = await handler({}, 'ws-1', 'logo.bin');
 
     expect(result).toEqual({ kind: 'binary' });
+  });
+
+  it('file:readForEditor 图片（.png）→ {kind:"image", size} 且不读内容', async () => {
+    getWorkspaceMock.mockReturnValue(fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1')));
+    mockStatSize.mockResolvedValue(4096);
+
+    const handler = ipcHandlers.get('file:readForEditor')!;
+    const r = await handler({}, 'ws-1', 'assets/海报.PNG');
+
+    expect(r).toEqual({ kind: 'image', size: 4096 });
+    expect(mockStatSize).toHaveBeenCalledWith('assets/海报.PNG');
+    expect(mockReadFile).not.toHaveBeenCalled();
+  });
+
+  it('file:readForEditor 图片超 20 MiB → {kind:"tooLarge", size} 且不读内容', async () => {
+    getWorkspaceMock.mockReturnValue(fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1')));
+    mockStatSize.mockResolvedValue(IMAGE_PREVIEW_MAX_BYTES + 1);
+
+    const handler = ipcHandlers.get('file:readForEditor')!;
+    const r = await handler({}, 'ws-1', 'big.jpg');
+
+    expect(r).toEqual({ kind: 'tooLarge', size: IMAGE_PREVIEW_MAX_BYTES + 1 });
+    expect(mockReadFile).not.toHaveBeenCalled();
+  });
+
+  it('file:readForEditor 图片恰好等于 20 MiB → 仍返回 image（阈值「超过」才拦）', async () => {
+    getWorkspaceMock.mockReturnValue(fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1')));
+    mockStatSize.mockResolvedValue(IMAGE_PREVIEW_MAX_BYTES);
+
+    const handler = ipcHandlers.get('file:readForEditor')!;
+    const r = await handler({}, 'ws-1', 'edge.webp');
+
+    expect(r).toEqual({ kind: 'image', size: IMAGE_PREVIEW_MAX_BYTES });
+    expect(mockReadFile).not.toHaveBeenCalled();
+  });
+
+  it('file:readForEditor 非图片扩展名的二进制仍 binary；svg 仍 text', async () => {
+    getWorkspaceMock.mockReturnValue(fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1')));
+    const handler = ipcHandlers.get('file:readForEditor')!;
+
+    mockReadFile.mockResolvedValueOnce(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
+    );
+    expect(await handler({}, 'ws-1', 'logo.bin')).toEqual({ kind: 'binary' });
+
+    mockReadFile.mockResolvedValueOnce(Buffer.from('<svg/>', 'utf-8'));
+    expect(await handler({}, 'ws-1', 'icon.svg')).toEqual({ kind: 'text', content: '<svg/>' });
+    expect(mockReadFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('file:readForEditor 点开头隐藏文件不算扩展名（.png 不走图片分支）', async () => {
+    getWorkspaceMock.mockReturnValue(fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1')));
+    mockReadFile.mockResolvedValue(Buffer.from('plain', 'utf-8'));
+
+    const handler = ipcHandlers.get('file:readForEditor')!;
+    expect(await handler({}, 'ws-1', '.png')).toEqual({ kind: 'text', content: 'plain' });
+    expect(mockReadFile).toHaveBeenCalledWith('.png');
+  });
+
+  it('导出图片扩展名集合与预览上限常量（与 renderer preview-kind 契约单源）', () => {
+    expect(IMAGE_EXTENSIONS).toEqual([
+      'png',
+      'jpg',
+      'jpeg',
+      'gif',
+      'webp',
+      'bmp',
+      'ico',
+      'avif',
+    ]);
+    expect(IMAGE_PREVIEW_MAX_BYTES).toBe(20 * 1024 * 1024);
   });
 
   it('file:readForEditor 超过预览上限 → {kind:"tooLarge", size} 且不读内容', async () => {

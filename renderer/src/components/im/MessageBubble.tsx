@@ -21,7 +21,8 @@
 //
 // v2.11 Task 11：
 //   - owner 消息 body 上方渲染输入上下文 chip 行：技能 chip 纯展示、文件 chip
-//     点击 file:read(workspaceId, path) 后打开编辑器 tab；读取失败降级 disabled
+//     点击经统一打开入口 openFileAtPath 打开（文本源码 / md·html·svg 预览 /
+//     图片预览 tab）；读取失败或跨空间占位降级 disabled（2026-12-25 §5.12）
 //
 // 2026-09-26 多模态 Task 10（spec §10/§11）：
 //   - context_json.images 缩略图行：经 ipc.asset.readDataUrl 读 data URL，
@@ -36,13 +37,13 @@ import type {
   ImageContextItem,
   SessionContextItem,
 } from '../../ipc/types';
-import { ipc } from '../../ipc/client';
 import { useStreamStore } from '../../stores/stream.store';
 import { useEditorStore } from '../../stores/editor.store';
 import { useFileStore } from '../../stores/file.store';
 import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { parseMessageContext } from '../../lib/message-context';
+import { openFileAtPath } from '../../lib/open-file-at-path';
 import { loadAssetDataUrl } from '../../lib/asset-data-url';
 import { isSystemSender } from '../../lib/sender';
 import { cn } from '../../lib/cn';
@@ -196,7 +197,8 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
   // 2026-12-13 Task 10：文件夹 chip 定位失败降级记录（目录已删 / 不可访问 → 置 disabled 不切视图）
   const [failedFolderPaths, setFailedFolderPaths] = useState<string[]>([]);
 
-  /** 文件 chip 点击：读 workspace 文件后打开编辑器 tab；失败记入 failedPaths 置 disabled */
+  /** 文件 chip 点击：经统一打开入口打开（图片 / md / html / svg 预览、普通文本源码）；
+   *  失败或跨空间占位（helper 未写当前分片）记入 failedPaths 置 disabled */
   async function openInEditor(filePath: string): Promise<void> {
     // owner 消息落库必带 workspaceId（sendUserMessage 写入 session.workspaceId）；
     // 缺失属异常数据——直接走失败降级，不发必然失败的 IPC
@@ -204,12 +206,18 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
       markFailed(filePath);
       return;
     }
-    try {
-      const content = await ipc.file.read(message.workspaceId, filePath);
-      // workspaceId 显式传入：消息可能属于非活跃空间，tab 必须落入该空间的
-      // 分片，否则会污染当前空间的 tabs（保存时按当前空间解析相对路径 → 写错文件）
-      useEditorStore.getState().openFile(filePath, content, message.workspaceId);
-    } catch {
+    // workspaceId 取自消息：消息可能属于非活跃空间，tab 落入该空间分片，
+    // 不污染当前空间的 tabs（保存时按当前空间解析相对路径 → 写错文件）
+    const r = await openFileAtPath({ workspaceId: message.workspaceId, filePath });
+    if (r.kind === 'failed') {
+      markFailed(filePath);
+      return;
+    }
+    if (
+      (r.kind === 'binary' || r.kind === 'tooLarge') &&
+      useEditorStore.getState().currentWorkspaceId !== message.workspaceId
+    ) {
+      // 跨工作空间：helper 未写当前分片（占位卡不会出现），置灰降级
       markFailed(filePath);
     }
   }

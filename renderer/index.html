@@ -9,11 +9,14 @@
       - style-src 'unsafe-inline'：Vite dev 注入 <style> 与组件内联样式所需
       - worker-src 'self' blob:：Monaco 编辑器以 blob: 创建 web worker
       - connect-src：dev 模式 Vite HMR（ws/http localhost）+ 应用自身；renderer 无其他外呼需求
-      - img-src data:/blob:：markdown 图片与高亮的数据 URI
+      - img-src data:/blob:/momo-file:：markdown 图片与高亮的数据 URI；momo-file: 供 md 预览的
+        工作空间相对图片加载（设计 2026-12-25 §5.13）
+      - frame-src momo-plugin:/momo-file:：插件面板 iframe 与 HTML 预览 iframe
+        （momo-file://workspace/… 只读协议，设计 2026-12-25 §5.7 / §5.13）
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; frame-src momo-plugin:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://localhost:* http://localhost:*; worker-src 'self' blob:;"
+      content="default-src 'self'; frame-src momo-plugin: momo-file:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: momo-file:; font-src 'self' data:; connect-src 'self' ws://localhost:* http://localhost:*; worker-src 'self' blob:;"
     />
     <!-- 防白闪：parser 阻塞的经典脚本，首绘前设定主题 class（见 public/theme-boot.js） -->
     <script src="/theme-boot.js"></script>

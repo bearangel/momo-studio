@@ -16,16 +16,42 @@ export const FILE_INDEX_READY_CHANNEL = 'file:indexReady';
 /**
  * file:readForEditor 返回形状（与 renderer types.d.ts 的 EditorFileContent
  * 跨进程独立定义、仅结构对齐——本仓既有约定，如 JournalEntryView / GroupRow）。
- * tooLarge：超过预览上限的文件不读内容，UI 转占位卡 + 外部应用打开。
+ * tooLarge：超过预览上限的文件不读内容，UI 转占位卡 + 外部应用打开；
+ * image：图片文件（未读内容，仅带大小），UI 转图片预览。
  */
 export type EditorFileContent =
   | { kind: 'text'; content: string }
   | { kind: 'binary' }
-  | { kind: 'tooLarge'; size: number };
+  | { kind: 'tooLarge'; size: number }
+  | { kind: 'image'; size: number };
 
 /** 编辑器预览大小上限：超过即不读内容。整读 + utf-8 round-trip 是主进程同步
  *  全量运算，超大 PDF/压缩包会让事件循环阻塞数秒（真机实测点开即卡死）。 */
 export const EDITOR_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+
+/** 图片预览扩展名集合（小写、不含点）。与 renderer/src/lib/preview-kind.ts
+ *  的图片扩展集同值（契约测试比对）——主进程按它分流，不读图片内容。 */
+export const IMAGE_EXTENSIONS: readonly string[] = [
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'bmp',
+  'ico',
+  'avif',
+];
+
+/** 图片预览大小上限：超过即转 tooLarge 占位卡（不读内容）。 */
+export const IMAGE_PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
+
+/** 取路径最后一段的扩展名（小写）；无扩展名或点开头的隐藏文件返回 null。 */
+function imageExtensionOf(filePath: string): string | null {
+  const base = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return null;
+  return base.slice(dot + 1).toLowerCase();
+}
 
 /** 缓存每个 workspace 的 WorkspaceFS 实例。 */
 export const fsCache = new Map<string, WorkspaceFS>();
@@ -44,7 +70,7 @@ function broadcastFileIndexReady(workspaceId: string): void {
   }
 }
 
-function getWorkspaceFs(workspaceId: string): WorkspaceFS {
+export function getWorkspaceFs(workspaceId: string): WorkspaceFS {
   const cached = fsCache.get(workspaceId);
   if (cached) return cached;
 
@@ -185,6 +211,17 @@ export function registerFileHandlers(): void {
     'file:readForEditor',
     async (_evt, workspaceId: string, filePath: string): Promise<EditorFileContent> => {
       const wsFs = getWorkspaceFs(workspaceId);
+
+      // 图片先判：命中图片扩展名只取大小（不读内容、不做 utf-8 往返），
+      // 上限 20 MiB 超过转 tooLarge；其余扩展名逐字走下方文本路径。
+      const ext = imageExtensionOf(filePath);
+      if (ext !== null && IMAGE_EXTENSIONS.includes(ext)) {
+        const imageSize = await wsFs.statSize(filePath);
+        return imageSize > IMAGE_PREVIEW_MAX_BYTES
+          ? { kind: 'tooLarge', size: imageSize }
+          : { kind: 'image', size: imageSize };
+      }
+
       const size = await wsFs.statSize(filePath);
       if (size > EDITOR_PREVIEW_MAX_BYTES) return { kind: 'tooLarge', size };
 

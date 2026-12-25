@@ -134,6 +134,21 @@ body,
   background: transparent;
 }
 
+/* 编辑器标签页栏专用横向滚动条（设计 2026-12-25 §5.14：高 4px / thumb border-strong /
+   圆角 2px / 轨道透明 / 溢出时常驻可见）。只作用于 .editor-tab-scroll，不改全局滚动条；
+   刻意不写标准 scrollbar-width / scrollbar-color——Chromium 下二者一旦非 auto 会整组
+   禁用 ::-webkit-scrollbar 规则，4px 定值即失效 */
+.editor-tab-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.editor-tab-scroll::-webkit-scrollbar-thumb {
+  background: rgb(var(--border-strong));
+  border-radius: 2px;
+}
+.editor-tab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 /* Markdown 渲染（消息正文；P2 会话域迁移时接线到 .md-body） */
 .md-body pre {
   background: rgb(var(--surface-2));
@@ -209,6 +224,122 @@ body,
 .md-body ul, .md-body ol { margin: 4px 0 8px; padding-left: 20px; line-height: 1.7; }
 .md-body img { max-width: 100%; border-radius: 6px; }
 .md-body hr { border: none; border-top: 1px solid rgb(var(--border-subtle)); margin: 8px 0; }
+
+/* ── Markdown 文档预览（.md-document；定值来自 2026-12-25 预览门禁 §5.14）──
+   作用于 MarkdownBody variant="document"（md-body md-document 同一元素）；
+   置于 .md-body 基础规则之后，同特异性后者覆盖聊天气泡的紧凑排版。
+   列宽 / 居中 / 内边距挂在 .md-document 自身（MarkdownPreview 滚动容器内直挂）。 */
+.md-document {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 28px 32px 44px;
+  font-size: 14px;
+  line-height: 1.75;
+  color: rgb(var(--text-primary));
+}
+.md-document h1 {
+  font-size: 24px;
+  line-height: 1.35;
+  font-weight: 600;
+  margin: 0 0 14px;
+  letter-spacing: -0.01em;
+}
+.md-document h2 {
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 600;
+  margin: 22px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgb(var(--border-subtle));
+}
+.md-document h3 {
+  font-size: 15px;
+  line-height: 1.5;
+  font-weight: 600;
+  margin: 18px 0 8px;
+}
+.md-document p {
+  margin: 0 0 12px;
+}
+.md-document strong {
+  font-weight: 600;
+}
+.md-document a {
+  color: rgb(var(--accent-600));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dark .md-document a {
+  color: rgb(var(--accent-300));
+}
+.md-document ul,
+.md-document ol {
+  margin: 6px 0 12px;
+  padding-left: 22px;
+  line-height: 1.75;
+}
+.md-document li {
+  margin: 0 0 4px;
+}
+.md-document li::marker {
+  color: rgb(var(--text-tertiary));
+}
+.md-document blockquote {
+  margin: 10px 0 12px;
+  padding-left: 12px;
+  border-left: 3px solid rgb(var(--border-strong));
+  color: rgb(var(--text-secondary));
+}
+.md-document .md-table-wrap {
+  overflow-x: auto;
+  margin: 8px 0 14px;
+}
+.md-document table {
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.md-document th,
+.md-document td {
+  border: 1px solid rgb(var(--border-strong));
+  padding: 6px 12px;
+  text-align: left;
+  vertical-align: top;
+}
+.md-document th {
+  background: rgb(var(--surface-3));
+  font-weight: 600;
+}
+.md-document .md-codeblock {
+  margin: 10px 0 14px;
+  border-radius: 8px;
+  border: 1px solid rgb(var(--border-subtle));
+  background: rgb(var(--surface-1));
+}
+.md-document .md-codeblock pre,
+.md-document .md-codeblock .shiki {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: rgb(var(--text-primary));
+}
+.md-document :not(pre) > code {
+  background: rgb(var(--surface-2));
+  color: rgb(var(--text-primary));
+  border: 1px solid rgb(var(--border-subtle));
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+.md-document img {
+  display: block;
+  max-width: 100%;
+  margin: 10px 0 0;
+  border-radius: 6px;
+}
 
 /* ── 运行面板链卡：紧凑 Markdown（任务书 / 追问；定值来自 2026-12-10 预览）──
    作用域挂在 MarkdownBody 外层（.md-body-compact .md-body …）：行高 1.5、

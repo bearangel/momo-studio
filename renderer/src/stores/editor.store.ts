@@ -5,12 +5,25 @@
 // ViewSidebar/MessageBubble）读顶层字段的代码零改动。绑定由 App 顶层 effect
 // 调 setWorkspace（任何 openFile 前完成，真实时序见 editor.store.test.ts）。
 import { create } from 'zustand';
+import type { PreviewKind } from '../lib/preview-kind';
+
+export type { PreviewKind };
+
+/** 预览 tab 的视图切换（仅 previewKind 为 markdown/html/svg 时有意义；image 恒预览） */
+export type TabView = 'source' | 'preview';
 
 export interface EditorTab {
   filePath: string;
   content: string;
   dirty: boolean;
+  /** 无预览能力的普通文本为 undefined；md/html/svg 为对应类型；图片为 'image' */
+  previewKind?: PreviewKind;
+  /** 仅 previewKind 为 markdown/html/svg 时有意义；'image' 恒按预览渲染，不用此字段 */
+  view?: TabView;
 }
+
+/** 可在源码 / 预览之间切换的预览类型（image 恒预览、不可切） */
+const SWITCHABLE_PREVIEW_KINDS: ReadonlySet<PreviewKind> = new Set(['markdown', 'html', 'svg']);
 
 /** 编辑器占位（VS Code 式）：无法在 Monaco 中预览的文件。
  *  binary=非 utf-8；tooLarge=超过主进程预览上限（未读取内容） */
@@ -42,10 +55,20 @@ interface EditorState {
   /** 不可预览文件被点击：当前分片写入占位（编辑区渲染占位卡，不建 tab） */
   showFileNotice: (notice: PendingFileNotice) => void;
   // 打开文件（已存在则仅激活，否则新建 tab 并激活）；workspaceId 缺省 = 当前
-  // 空间，显式传入用于跨空间打开（消息 chip 的 workspaceId 取自消息本身）
-  openFile: (filePath: string, content: string, workspaceId?: string) => void;
+  // 空间，显式传入用于跨空间打开（消息 chip 的 workspaceId 取自消息本身）；
+  // opts 仅用于新建 tab（已存在时只激活，不改 view / content）
+  openFile: (
+    filePath: string,
+    content: string,
+    workspaceId?: string,
+    opts?: { previewKind?: PreviewKind; view?: TabView },
+  ) => void;
   // 关闭 tab，关闭的是激活 tab 时回退到最后一个
   closeTab: (filePath: string) => void;
+  // 关闭当前分片全部 tab（清空 tabs / activeTab / pendingFileNotice）；别空间分片不动
+  closeAllTabs: () => void;
+  // 切换预览 tab 的视图；仅 previewKind ∈ markdown/html/svg 生效，其余 no-op
+  setTabView: (filePath: string, view: TabView) => void;
   // 更新某 tab 内容并标记为 dirty
   updateContent: (filePath: string, content: string) => void;
   // 标记某 tab 已保存（dirty 置 false）
@@ -107,7 +130,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set(writeSlice(state, wsId, { ...slice, pendingFileNotice: notice }));
   },
 
-  openFile: (filePath, content, workspaceId) => {
+  openFile: (filePath, content, workspaceId, opts) => {
     const state = get();
     const target = workspaceId ?? state.currentWorkspaceId;
     if (target === null) return;
@@ -116,16 +139,54 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const cleared =
       slice.pendingFileNotice === null ? slice : { ...slice, pendingFileNotice: null };
     if (cleared.tabs.some((t) => t.filePath === filePath)) {
+      // 已存在：只激活，不改其 view / content（保留用户在此 tab 上选过的视图）
       set(writeSlice(state, target, { ...cleared, activeTab: filePath }));
       return;
     }
+    // 新 tab：仅当 opts.previewKind 存在才写入 previewKind；view 一并写入、缺省不写
+    const tab: EditorTab = { filePath, content, dirty: false };
+    if (opts?.previewKind !== undefined) tab.previewKind = opts.previewKind;
+    if (opts?.view !== undefined) tab.view = opts.view;
     set(
       writeSlice(state, target, {
         ...cleared,
-        tabs: [...cleared.tabs, { filePath, content, dirty: false }],
+        tabs: [...cleared.tabs, tab],
         activeTab: filePath,
       }),
     );
+  },
+
+  closeAllTabs: () => {
+    const state = get();
+    const wsId = state.currentWorkspaceId;
+    if (wsId === null) return;
+    const slice = state.byWorkspace[wsId] ?? EMPTY_SLICE;
+    if (
+      slice.tabs.length === 0 &&
+      slice.activeTab === null &&
+      slice.pendingFileNotice === null
+    ) {
+      return;
+    }
+    set(writeSlice(state, wsId, EMPTY_SLICE));
+  },
+
+  setTabView: (filePath, view) => {
+    const state = get();
+    const wsId = state.currentWorkspaceId;
+    if (wsId === null) return;
+    const slice = state.byWorkspace[wsId] ?? EMPTY_SLICE;
+    const target = slice.tabs.find((t) => t.filePath === filePath);
+    if (
+      target === undefined ||
+      target.previewKind === undefined ||
+      !SWITCHABLE_PREVIEW_KINDS.has(target.previewKind) ||
+      target.view === view
+    ) {
+      return;
+    }
+    const tabs = slice.tabs.map((t) => (t.filePath === filePath ? { ...t, view } : t));
+    set(writeSlice(state, wsId, { ...slice, tabs }));
   },
 
   closeTab: (filePath) => {

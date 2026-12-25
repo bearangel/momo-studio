@@ -23,9 +23,26 @@ vi.mock('../im/RoomList', () => ({
 vi.mock('../im/SessionSidebarHeader', () => ({
   SessionSidebarHeader: () => <div data-testid="session-entry-stub" />,
 }));
+// FileTree 桩：为每个路径渲染独立按钮，onSelectFile 用例可按路径点击（点整个容器
+// 仍等价于点 a.ts，兼容既有分发用例；tab 数组在工厂内联——vi.mock 工厂被提升，
+// 读不到模块顶层的 const）
 vi.mock('../files/FileTree', () => ({
   FileTree: ({ onSelectFile }: { onSelectFile: (p: string) => void }) => (
-    <div data-testid="file-tree-stub" onClick={() => onSelectFile('a.ts')} />
+    <div data-testid="file-tree-stub" onClick={() => onSelectFile('a.ts')}>
+      {['a.ts', 'docs/a.md', 'assets/b.png', 'bin/a.pdf', 'big.txt', 'fail/a.ts'].map((p) => (
+        <button
+          key={p}
+          type="button"
+          data-testid={`select-${p}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectFile(p);
+          }}
+        >
+          {p}
+        </button>
+      ))}
+    </div>
   ),
 }));
 vi.mock('../task-board/TaskSidebarPanel', () => ({
@@ -116,7 +133,7 @@ describe('ViewSidebar', () => {
   });
 });
 
-describe('ViewSidebar handleSelectFile（readForEditor 分流，功能优化 2026-10-11）', () => {
+describe('ViewSidebar handleSelectFile（统一打开入口 openFileAtPath）', () => {
   // FileTree 桩点击 → onSelectFile('a.ts')（文件顶部 vi.mock 已定义）
   const fileApi = {
     readForEditor: vi.fn(),
@@ -160,27 +177,62 @@ describe('ViewSidebar handleSelectFile（readForEditor 分流，功能优化 202
     });
   });
 
-  it('文本文件 → readForEditor 返回内容，打开编辑器 tab', async () => {
+  it('文本文件 a.ts → readForEditor 返回内容，打开源码 tab（无 previewKind）', async () => {
     fileApi.readForEditor.mockResolvedValue({ kind: 'text', content: 'hello' });
     render(<ViewSidebar />);
-    fireEvent.click(screen.getByTestId('file-tree-stub'));
+    fireEvent.click(screen.getByTestId('select-a.ts'));
     await waitFor(() => {
       expect(useEditorStore.getState().tabs).toEqual([
         { filePath: 'a.ts', content: 'hello', dirty: false },
       ]);
       expect(useEditorStore.getState().activeTab).toBe('a.ts');
     });
+    expect(fileApi.readForEditor).toHaveBeenCalledWith('ws-1', 'a.ts');
+    expect(useEditorStore.getState().tabs[0]!.previewKind).toBeUndefined();
+    expect(fileApi.openWithDefaultApp).not.toHaveBeenCalled();
+  });
+
+  it('docs/a.md → 打开预览 tab（previewKind markdown、view preview）', async () => {
+    fileApi.readForEditor.mockResolvedValue({ kind: 'text', content: '# 标题' });
+    render(<ViewSidebar />);
+    fireEvent.click(screen.getByTestId('select-docs/a.md'));
+    await waitFor(() => {
+      expect(useEditorStore.getState().tabs).toEqual([
+        {
+          filePath: 'docs/a.md',
+          content: '# 标题',
+          dirty: false,
+          previewKind: 'markdown',
+          view: 'preview',
+        },
+      ]);
+      expect(useEditorStore.getState().activeTab).toBe('docs/a.md');
+    });
+    expect(fileApi.readForEditor).toHaveBeenCalledWith('ws-1', 'docs/a.md');
+  });
+
+  it('assets/b.png（image）→ 打开图片预览 tab（content 空串），不走占位卡', async () => {
+    fileApi.readForEditor.mockResolvedValue({ kind: 'image', size: 1 });
+    render(<ViewSidebar />);
+    fireEvent.click(screen.getByTestId('select-assets/b.png'));
+    await waitFor(() => {
+      expect(useEditorStore.getState().tabs).toEqual([
+        { filePath: 'assets/b.png', content: '', dirty: false, previewKind: 'image' },
+      ]);
+      expect(useEditorStore.getState().activeTab).toBe('assets/b.png');
+    });
+    expect(useEditorStore.getState().pendingFileNotice).toBeNull();
     expect(fileApi.openWithDefaultApp).not.toHaveBeenCalled();
   });
 
   it('二进制文件 → 写 binary 占位，不建 tab 也不自动拉起外部应用（④ 回归锁）', async () => {
     fileApi.readForEditor.mockResolvedValue({ kind: 'binary' });
     render(<ViewSidebar />);
-    fireEvent.click(screen.getByTestId('file-tree-stub'));
+    fireEvent.click(screen.getByTestId('select-bin/a.pdf'));
     await waitFor(() => {
       expect(useEditorStore.getState().pendingFileNotice).toEqual({
         kind: 'binary',
-        filePath: 'a.ts',
+        filePath: 'bin/a.pdf',
       });
     });
     expect(useEditorStore.getState().tabs).toEqual([]);
@@ -191,17 +243,34 @@ describe('ViewSidebar handleSelectFile（readForEditor 分流，功能优化 202
   it('超大文件（tooLarge）→ 写 tooLarge 占位（带 size），不建 tab 不读内容', async () => {
     fileApi.readForEditor.mockResolvedValue({ kind: 'tooLarge', size: 28 * 1024 * 1024 });
     render(<ViewSidebar />);
-    fireEvent.click(screen.getByTestId('file-tree-stub'));
+    fireEvent.click(screen.getByTestId('select-big.txt'));
     await waitFor(() => {
       expect(useEditorStore.getState().pendingFileNotice).toEqual({
         kind: 'tooLarge',
-        filePath: 'a.ts',
+        filePath: 'big.txt',
         size: 28 * 1024 * 1024,
       });
     });
     expect(useEditorStore.getState().tabs).toEqual([]);
     expect(useEditorStore.getState().activeTab).toBeNull();
     expect(fileApi.openWithDefaultApp).not.toHaveBeenCalled();
+  });
+
+  it('readForEditor 抛错 → alert「打开失败：<原因>」，不建 tab 不写占位', async () => {
+    fileApi.readForEditor.mockRejectedValue(new Error('文件不存在：fail/a.ts'));
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    try {
+      render(<ViewSidebar />);
+      fireEvent.click(screen.getByTestId('select-fail/a.ts'));
+      await waitFor(() => {
+        expect(alertSpy).toHaveBeenCalledWith('打开失败：文件不存在：fail/a.ts');
+      });
+      expect(useEditorStore.getState().tabs).toEqual([]);
+      expect(useEditorStore.getState().activeTab).toBeNull();
+      expect(useEditorStore.getState().pendingFileNotice).toBeNull();
+    } finally {
+      alertSpy.mockRestore();
+    }
   });
 });
 
