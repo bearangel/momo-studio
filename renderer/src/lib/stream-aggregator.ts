@@ -24,6 +24,34 @@ export function isSyntheticMarkerSeq(seq: number): boolean {
   return seq >= THINKING_TRUNCATED_SEQ;
 }
 
+/**
+ * 只看「前文尾部 8 个字符 + 本增量」判断是否出现 `<secrecy>` 开标签：
+ * 开标签长 9，被增量边界切开的开标签一定完整落在这个窗口里（§4.5）。
+ */
+function windowHasOpenTag(tail: string, delta: string): boolean {
+  return (tail + delta).includes('<secrecy>');
+}
+
+/**
+ * 在单独维护的尾部短串上追加增量并保留末 8 个字符。
+ * 不对正在累积的长正文做 `slice(-8)`——那会把整串拍平，每次都是 O(正文长度)。
+ */
+function nextTail(tail: string, delta: string): string {
+  return delta.length >= 8 ? delta.slice(-8) : (tail + delta).slice(-8);
+}
+
+/** 段的旁路元数据（与 segs 并排存放）。 */
+interface SegmentMeta {
+  /** 是否已对外暴露：修改前必须先克隆（写时复制） */
+  exposed: boolean;
+  /** 正文是否出现过 `<secrecy>` 开标签（一旦为真不回退；thinking 段恒假） */
+  hasHiddenTag: boolean;
+  /** 正文尾部 8 个字符（跨增量边界识别被切开的开标签；thinking 段不用） */
+  tail: string;
+  /** 正文剥离结果缓存（段再被修改时清空） */
+  stripped: string | null;
+}
+
 export interface AggregatedToolCall {
   callId: string;
   toolName: string;
@@ -157,9 +185,13 @@ class StreamAggregatorImpl implements StreamAggregator {
   private dispatchStarts = new Map<string, Omit<AggregatedDispatch, 'status'>>();
   private dispatchStatuses = new Map<string, AggregatedDispatch['status']>();
 
-  // 时间线分段（UI 线性渲染的数据源）；meta 与 segs 并排存放，记录段是否已对外暴露
+  // 时间线分段（UI 线性渲染的数据源）；meta 与 segs 并排存放
   private segs: StreamSegment[] = [];
-  private meta: Array<{ exposed: boolean }> = [];
+  private meta: SegmentMeta[] = [];
+
+  // 平铺正文的隐藏上下文标志与尾部短串（只对正文增量更新，畸形载荷忽略）
+  private textHasHiddenTag = false;
+  private textTail = '';
 
   // 真实事件与合成标记分开登记（合成标记的序号恒大于真实序号）
   private timeline: AggregatedStream['events'] = [];
@@ -179,18 +211,33 @@ class StreamAggregatorImpl implements StreamAggregator {
 
   private pushSegment(seg: StreamSegment): void {
     this.segs.push(seg);
-    this.meta.push({ exposed: false });
+    this.meta.push({ exposed: false, hasHiddenTag: false, tail: '', stripped: null });
   }
 
   /**
    * 段的写时复制：修改已有段之前先调它——对外暴露过的对象永不被就地修改。
+   * 元数据里的开标签标志与尾部短串随段带到新段上，只清剥离缓存。
    */
   private segForWrite(i: number): StreamSegment {
     if (this.meta[i]!.exposed) {
       this.segs[i] = { ...this.segs[i]! } as StreamSegment;
-      this.meta[i] = { exposed: false };
+      const old = this.meta[i]!;
+      this.meta[i] = {
+        exposed: false,
+        hasHiddenTag: old.hasHiddenTag,
+        tail: old.tail,
+        stripped: null,
+      };
     }
     return this.segs[i]!;
+  }
+
+  /** 记录正文段收到一次增量：更新开标签标志与尾部短串，并清掉剥离缓存。 */
+  private noteTextSegmentDelta(i: number, delta: string): void {
+    const meta = this.meta[i]!;
+    if (!meta.hasHiddenTag && windowHasOpenTag(meta.tail, delta)) meta.hasHiddenTag = true;
+    meta.tail = nextTail(meta.tail, delta);
+    meta.stripped = null;
   }
 
   private appendTextSegment(kind: 'thinking' | 'text', delta: string): void {
@@ -199,8 +246,10 @@ class StreamAggregatorImpl implements StreamAggregator {
     if (last !== undefined && last.kind === kind) {
       const seg = this.segForWrite(lastIndex);
       if (seg.kind === 'thinking' || seg.kind === 'text') seg.text += delta;
+      if (kind === 'text') this.noteTextSegmentDelta(lastIndex, delta);
     } else {
       this.pushSegment({ kind, text: delta });
+      if (kind === 'text') this.noteTextSegmentDelta(this.segs.length - 1, delta);
     }
   }
 
@@ -216,6 +265,10 @@ class StreamAggregatorImpl implements StreamAggregator {
       case 'text_delta':
         if (typeof p.delta === 'string') {
           this.text += p.delta;
+          if (!this.textHasHiddenTag && windowHasOpenTag(this.textTail, p.delta)) {
+            this.textHasHiddenTag = true;
+          }
+          this.textTail = nextTail(this.textTail, p.delta);
           this.appendTextSegment('text', p.delta);
         }
         break;
@@ -408,7 +461,11 @@ class StreamAggregatorImpl implements StreamAggregator {
    * 终态收敛与隐藏上下文剥离都在这里做，绝不写回内部状态——
    * 流到终态后可能翻回 streaming 续流。
    */
-  private projectSegment(seg: StreamSegment, pendingToolResult: string | null): StreamSegment {
+  private projectSegment(
+    seg: StreamSegment,
+    index: number,
+    pendingToolResult: string | null,
+  ): StreamSegment {
     if (pendingToolResult !== null) {
       // 终态收敛：流到达 done/failed/aborted 后，runtime 因「防中断-重试死循环」
       // 刻意不回填的 tool_result / dispatch result 必须在此收敛为终态展示，
@@ -423,9 +480,16 @@ class StreamAggregatorImpl implements StreamAggregator {
       }
     }
     // F3：实时 UI 是用户可见面——正文剥离 <secrecy> 隐藏上下文（事件库原文保真不动）；
-    // thinking 不剥离（折叠区本就是模型私有推理展示位）
+    // thinking 不剥离（折叠区本就是模型私有推理展示位）。
+    // 没有出现过开标签就不扫描；剥离结果缓存到段元数据上，段再被修改时清空。
     if (seg.kind === 'text') {
-      const stripped = stripHiddenContext(seg.text);
+      const meta = this.meta[index]!;
+      if (!meta.hasHiddenTag) return seg;
+      let stripped = meta.stripped;
+      if (stripped === null) {
+        stripped = stripHiddenContext(seg.text);
+        meta.stripped = stripped;
+      }
       if (stripped !== seg.text) return { ...seg, text: stripped };
     }
     return seg;
@@ -437,13 +501,14 @@ class StreamAggregatorImpl implements StreamAggregator {
 
     // 投影段：每次快照返回新数组；只有原段被直接输出时才标「已暴露」（此后修改前先克隆）
     const segments = this.segs.map((seg, i) => {
-      const projected = this.projectSegment(seg, pendingToolResult);
-      if (projected === seg) this.meta[i] = { ...this.meta[i]!, exposed: true };
+      const projected = this.projectSegment(seg, i, pendingToolResult);
+      // 就地赋值——不给每段每次快照新建元数据对象
+      if (projected === seg) this.meta[i]!.exposed = true;
       return projected;
     });
 
-    // 平铺正文同样剥离隐藏上下文（内部保存未剥离原文）
-    const text = stripHiddenContext(this.text);
+    // 平铺正文同样剥离隐藏上下文（内部保存未剥离原文）；没出现过开标签直接返回原串
+    const text = this.textHasHiddenTag ? stripHiddenContext(this.text) : this.text;
 
     // 配对 tool calls（平铺字段与 segments 保持一致）
     const toolCalls: AggregatedToolCall[] = Array.from(this.toolStarts.entries()).map(
