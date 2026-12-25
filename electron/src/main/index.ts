@@ -17,6 +17,7 @@ import { initPluginBus, getPluginBus } from './plugin/bus-instance';
 import { wirePluginEventSources } from './plugin/event-sources';
 import { reactivatePluginsOnBoot } from './plugin/boot';
 import { PLUGIN_PANEL_SCHEME, registerPluginPanelProtocol } from './plugin/protocol';
+import { MOMO_FILE_SCHEME, registerFilePreviewProtocol } from './files/protocol';
 import { wirePanelEventPush } from './plugin/panel-sync';
 import { wireHookBridgeAudit } from './plugin/hook-bridge-main';
 import { stopAllPluginServices } from './plugin/service-manager';
@@ -98,6 +99,8 @@ if (!app.requestSingleInstanceLock()) {
     { scheme: BROWSER_SHOT_SCHEME, privileges: { standard: true, stream: true } },
     // 插件面板 P4：momo-plugin:// standard（origin = momo-plugin://<id>，插件间隔离）
     { scheme: PLUGIN_PANEL_SCHEME, privileges: { standard: true } },
+    // 文件模块预览：momo-file:// 只读工作空间静态资源（corsEnabled 仅供 ES 模块 / 字体的 CORS 模式加载）
+    { scheme: MOMO_FILE_SCHEME, privileges: { standard: true, stream: true, corsEnabled: true } },
   ]);
 
   app.whenReady().then(async () => {
@@ -161,6 +164,8 @@ if (!app.requestSingleInstanceLock()) {
   void reactivatePluginsOnBoot().catch(() => undefined);
   // P4：momo-plugin:// 静态面板协议（只放行插件安装目录内，spec §6.1）
   registerPluginPanelProtocol(protocol);
+  // 文件模块预览：momo-file:// 只读工作空间文件协议（白名单 MIME / CORS 作用域 / 50MiB 上限）
+  registerFilePreviewProtocol(protocol);
       logger.info('Migrations complete');
 
       // v2.1 预设 agent 启用链路（spec 2026-09-22）：启动只填 suggestions Map（平台

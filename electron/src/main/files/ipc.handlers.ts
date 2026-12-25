@@ -70,7 +70,7 @@ function broadcastFileIndexReady(workspaceId: string): void {
   }
 }
 
-function getWorkspaceFs(workspaceId: string): WorkspaceFS {
+export function getWorkspaceFs(workspaceId: string): WorkspaceFS {
   const cached = fsCache.get(workspaceId);
   if (cached) return cached;
 
