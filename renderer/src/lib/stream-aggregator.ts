@@ -87,6 +87,12 @@ export interface AggregatedStream {
   thinkingTruncated?: boolean;
   /** 截断前的 thinking 全量字符数（marker 携带；未截断为 undefined） */
   thinkingFullChars?: number;
+  /**
+   * 时间线事件列表。
+   * 约束（设计 2026-12-25 §4.3）：无合成标记时快照返回的是内部共享的活数组，
+   * 后续 push 会继续往里追加——新增消费者不得用它的引用做缓存依赖，
+   * 需要稳定快照就自己拷贝。
+   */
   events: Array<{ seq: number; type: string; content?: string }>;
   /**
    * 时间线分段：thinking / text / tool_call / dispatch 按事件实际发生顺序交错。
@@ -120,61 +126,97 @@ export type StreamSegment =
       status: AggregatedDispatch['status'];
     };
 
-/**
- * 把一串按 seq 升序的 MessageEventRow 聚合成完整的 stream 状态。
- *
- * 关键配对规则：
- * - tool_call_start / tool_call_result 按 callId 配对（用 Map 暂存 start payload）
- * - dispatch_start / dispatch_result 按 callId 配对（同上）
- * - todo_update 全量替换（最后一次写入胜出）
- * - status_change 显式覆盖 status；final 事件固定为 'done'
- * - segment_boundary 仅写入 events 时间线，不参与任何聚合
- */
-export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
-  let thinking = '';
-  let text = '';
-  let status: AggregatedStream['status'] = 'streaming';
-  let streamError: string | undefined;
-  let thinkingTruncated = false;
-  let thinkingFullChars: number | undefined;
-  let todos: TodoItem[] = [];
+export interface StreamAggregator {
+  /** 按到达顺序处理一个事件 */
+  push(event: MessageEventRow): void;
+  /** 当前聚合结果；纯投影，不改内部状态，可重复调用 */
+  snapshot(): AggregatedStream;
+  /** 已处理的事件数（含合成标记） */
+  readonly size: number;
+  /** 累计 push 次数（回归锁用） */
+  readonly processed: number;
+}
+
+/** 可续算折叠的内部实现（设计 2026-12-25 §4.1–§4.3）。 */
+class StreamAggregatorImpl implements StreamAggregator {
+  // 折叠的内部状态：原 aggregateEvents 的局部变量
+  private thinking = '';
+  private text = '';
+  private status: AggregatedStream['status'] = 'streaming';
+  private streamError: string | undefined;
+  private thinkingTruncated = false;
+  private thinkingFullChars: number | undefined;
+  private todos: TodoItem[] = [];
 
   // tool_call / dispatch 按 callId 暂存 start payload，再被 result 配对
-  const toolStarts = new Map<string, { toolName: string; args: Record<string, unknown> }>();
-  const toolResults = new Map<
+  private toolStarts = new Map<string, { toolName: string; args: Record<string, unknown> }>();
+  private toolResults = new Map<
     string,
     { result: string; success: boolean; resultTruncated?: boolean; resultFullLength?: number }
   >();
-  const dispatchStarts = new Map<string, Omit<AggregatedDispatch, 'status'>>();
-  const dispatchStatuses = new Map<string, AggregatedDispatch['status']>();
+  private dispatchStarts = new Map<string, Omit<AggregatedDispatch, 'status'>>();
+  private dispatchStatuses = new Map<string, AggregatedDispatch['status']>();
 
-  // 时间线分段（UI 线性渲染的数据源）
-  const segments: StreamSegment[] = [];
-  const appendTextSegment = (kind: 'thinking' | 'text', delta: string): void => {
-    const last = segments[segments.length - 1];
-    if (last !== undefined && last.kind === kind) {
-      last.text += delta;
-    } else {
-      segments.push({ kind, text: delta });
+  // 时间线分段（UI 线性渲染的数据源）；meta 与 segs 并排存放，记录段是否已对外暴露
+  private segs: StreamSegment[] = [];
+  private meta: Array<{ exposed: boolean }> = [];
+
+  // 真实事件与合成标记分开登记（合成标记的序号恒大于真实序号）
+  private timeline: AggregatedStream['events'] = [];
+  private markers: AggregatedStream['events'] = [];
+  private realMonotonic = true;
+  private markersMonotonic = true;
+
+  private processedCount = 0;
+
+  get size(): number {
+    return this.processedCount;
+  }
+
+  get processed(): number {
+    return this.processedCount;
+  }
+
+  private pushSegment(seg: StreamSegment): void {
+    this.segs.push(seg);
+    this.meta.push({ exposed: false });
+  }
+
+  /**
+   * 段的写时复制：修改已有段之前先调它——对外暴露过的对象永不被就地修改。
+   */
+  private segForWrite(i: number): StreamSegment {
+    if (this.meta[i]!.exposed) {
+      this.segs[i] = { ...this.segs[i]! } as StreamSegment;
+      this.meta[i] = { exposed: false };
     }
-  };
+    return this.segs[i]!;
+  }
 
-  const timeline: AggregatedStream['events'] = [];
+  private appendTextSegment(kind: 'thinking' | 'text', delta: string): void {
+    const lastIndex = this.segs.length - 1;
+    const last = this.segs[lastIndex];
+    if (last !== undefined && last.kind === kind) {
+      const seg = this.segForWrite(lastIndex);
+      if (seg.kind === 'thinking' || seg.kind === 'text') seg.text += delta;
+    } else {
+      this.pushSegment({ kind, text: delta });
+    }
+  }
 
-  for (const e of events) {
-    timeline.push({ seq: e.seq, type: e.eventType });
-    const p = e.payload;
-    switch (e.eventType) {
+  push(event: MessageEventRow): void {
+    const p = event.payload;
+    switch (event.eventType) {
       case 'thinking_delta':
         if (typeof p.delta === 'string') {
-          thinking += p.delta;
-          appendTextSegment('thinking', p.delta);
+          this.thinking += p.delta;
+          this.appendTextSegment('thinking', p.delta);
         }
         break;
       case 'text_delta':
         if (typeof p.delta === 'string') {
-          text += p.delta;
-          appendTextSegment('text', p.delta);
+          this.text += p.delta;
+          this.appendTextSegment('text', p.delta);
         }
         break;
       case 'tool_call_start': {
@@ -192,16 +234,16 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
               ...(typeof p.subAgentAvatar === 'string' ? { subAgentAvatar: p.subAgentAvatar } : {}),
               task: typeof args.task === 'string' ? args.task : '',
             };
-            dispatchStarts.set(p.callId, start);
-            dispatchStatuses.set(p.callId, 'executing');
-            segments.push({ kind: 'dispatch', ...start, status: 'executing' });
+            this.dispatchStarts.set(p.callId, start);
+            this.dispatchStatuses.set(p.callId, 'executing');
+            this.pushSegment({ kind: 'dispatch', ...start, status: 'executing' });
             break;
           }
-          toolStarts.set(p.callId, {
+          this.toolStarts.set(p.callId, {
             toolName: p.toolName,
             args: (p.args as Record<string, unknown>) ?? {},
           });
-          segments.push({
+          this.pushSegment({
             kind: 'tool_call',
             callId: p.callId,
             toolName: p.toolName,
@@ -222,17 +264,18 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
             p.subStatus === 'timeout' ||
             p.subStatus === 'dispatched'
           ) {
-            dispatchStatuses.set(p.callId, p.subStatus);
-            for (let i = segments.length - 1; i >= 0; i--) {
-              const seg = segments[i]!;
+            this.dispatchStatuses.set(p.callId, p.subStatus);
+            for (let i = this.segs.length - 1; i >= 0; i--) {
+              const seg = this.segs[i]!;
               if (seg.kind === 'dispatch' && seg.callId === p.callId) {
-                seg.status = p.subStatus;
+                const target = this.segForWrite(i);
+                if (target.kind === 'dispatch') target.status = p.subStatus;
                 break;
               }
             }
             break;
           }
-          toolResults.set(p.callId, {
+          this.toolResults.set(p.callId, {
             result: typeof p.result === 'string' ? p.result : '',
             success: p.success === true,
             // wire 截断标志透传（未截断事件无 truncated 键 → undefined）
@@ -241,15 +284,18 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
               : {}),
           });
           // 从尾部找最近的未配对同 callId tool 段（result 总在 start 之后）
-          for (let i = segments.length - 1; i >= 0; i--) {
-            const seg = segments[i]!;
+          for (let i = this.segs.length - 1; i >= 0; i--) {
+            const seg = this.segs[i]!;
             if (seg.kind === 'tool_call' && seg.callId === p.callId) {
               if (seg.result === null) {
-                seg.result = typeof p.result === 'string' ? p.result : '';
-                seg.success = p.success === true;
-                if (p.truncated === true) {
-                  seg.resultTruncated = true;
-                  if (typeof p.fullLength === 'number') seg.resultFullLength = p.fullLength;
+                const target = this.segForWrite(i);
+                if (target.kind === 'tool_call') {
+                  target.result = typeof p.result === 'string' ? p.result : '';
+                  target.success = p.success === true;
+                  if (p.truncated === true) {
+                    target.resultTruncated = true;
+                    if (typeof p.fullLength === 'number') target.resultFullLength = p.fullLength;
+                  }
                 }
               }
               break;
@@ -260,12 +306,12 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
       }
       case 'todo_update':
         if (Array.isArray(p.todos)) {
-          todos = p.todos as TodoItem[];
+          this.todos = p.todos as TodoItem[];
         }
         break;
       case 'dispatch_start':
         if (typeof p.callId === 'string' && typeof p.subStreamSessionId === 'string') {
-          dispatchStarts.set(p.callId, {
+          this.dispatchStarts.set(p.callId, {
             callId: p.callId,
             toolName: '',
             subStreamSessionId: p.subStreamSessionId,
@@ -273,8 +319,8 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
             ...(typeof p.subAgentAvatar === 'string' ? { subAgentAvatar: p.subAgentAvatar } : {}),
             task: typeof p.task === 'string' ? p.task : '',
           });
-          dispatchStatuses.set(p.callId, 'executing');
-          segments.push({
+          this.dispatchStatuses.set(p.callId, 'executing');
+          this.pushSegment({
             kind: 'dispatch',
             callId: p.callId,
             toolName: '',
@@ -294,11 +340,12 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
             p.status === 'timeout' ||
             p.status === 'dispatched')
         ) {
-          dispatchStatuses.set(p.callId, p.status);
-          for (let i = segments.length - 1; i >= 0; i--) {
-            const seg = segments[i]!;
+          this.dispatchStatuses.set(p.callId, p.status);
+          for (let i = this.segs.length - 1; i >= 0; i--) {
+            const seg = this.segs[i]!;
             if (seg.kind === 'dispatch' && seg.callId === p.callId) {
-              seg.status = p.status;
+              const target = this.segForWrite(i);
+              if (target.kind === 'dispatch') target.status = p.status;
               break;
             }
           }
@@ -308,8 +355,8 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
         // 仅时间线记录，不参与聚合
         break;
       case 'thinking_truncated':
-        thinkingTruncated = true;
-        if (typeof p.fullChars === 'number') thinkingFullChars = p.fullChars;
+        this.thinkingTruncated = true;
+        if (typeof p.fullChars === 'number') this.thinkingFullChars = p.fullChars;
         break;
       case 'status_change':
         if (
@@ -318,7 +365,7 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
           p.status === 'failed' ||
           p.status === 'aborted'
         ) {
-          status = p.status;
+          this.status = p.status;
         }
         break;
       case 'final':
@@ -328,97 +375,148 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
           p.status === 'failed' ||
           p.status === 'aborted'
         ) {
-          status = p.status;
+          this.status = p.status;
         } else if (p.status === undefined) {
           // 旧形状 final（segment_boundary 落的 final{body}）无 status 字段——保持 done 兜底
-          status = 'done';
+          this.status = 'done';
         }
         // 软续期（2026-10-10）：预算耗尽的 final 带 reason——呈现层覆盖为待续期
         // （DB status 是 failed，此处仅改前端聚合态；旧事件无 reason 不受影响）
-        if (p.reason === 'budget_exhausted') status = 'awaiting_renewal';
-        if (typeof p.error === 'string') streamError = p.error;
+        if (p.reason === 'budget_exhausted') this.status = 'awaiting_renewal';
+        if (typeof p.error === 'string') this.streamError = p.error;
         break;
     }
+
+    // 合成标记与真实事件分开登记，只有各自分组参与「到达序是否递增」的判断
+    // （合成标记的序号恒大于真实序号，恢复续流时日志里标记后面还会跟着真实事件）
+    if (isSyntheticMarkerSeq(event.seq)) {
+      if (this.markers.length > 0 && this.markers[this.markers.length - 1]!.seq >= event.seq) {
+        this.markersMonotonic = false;
+      }
+      this.markers.push({ seq: event.seq, type: event.eventType });
+    } else {
+      if (this.timeline.length > 0 && this.timeline[this.timeline.length - 1]!.seq >= event.seq) {
+        this.realMonotonic = false;
+      }
+      this.timeline.push({ seq: event.seq, type: event.eventType });
+    }
+    this.processedCount++;
   }
 
-  // 终态收敛：流到达 done/failed/aborted 后，runtime 因「防中断-重试死循环」
-  // 刻意不回填的 tool_result / dispatch result 必须在此收敛为终态展示，
-  // 否则 UI 永久显示「执行中」、dispatch chip 计时器持续跳动
-  // （实时与重启两路径共用本函数，收敛在这里做一次即两路一致）。
-  // F2：dispatch_bg 的后台完成走 gather 旁路（已被 gather 回链 patch 的段已是终态），
-  // 仍未收割的 bg 委派收敛为 delegated（已派出），只有同步 dispatch 才收敛 aborted。
-  if (status !== 'streaming') {
-    const pendingToolResult =
-      status === 'aborted' ? '(已中断)' : '(未返回结果)';
-    for (const seg of segments) {
+  /**
+   * 把单个内部段投影为对外输出段；需要改写时返回新对象，否则返回原段。
+   * 终态收敛与隐藏上下文剥离都在这里做，绝不写回内部状态——
+   * 流到终态后可能翻回 streaming 续流。
+   */
+  private projectSegment(seg: StreamSegment, pendingToolResult: string | null): StreamSegment {
+    if (pendingToolResult !== null) {
+      // 终态收敛：流到达 done/failed/aborted 后，runtime 因「防中断-重试死循环」
+      // 刻意不回填的 tool_result / dispatch result 必须在此收敛为终态展示，
+      // 否则 UI 永久显示「执行中」、dispatch chip 计时器持续跳动。
+      // F2：dispatch_bg 的后台完成走 gather 旁路（已被 gather 回链 patch 的段已是终态），
+      // 仍未收割的 bg 委派收敛为 delegated（已派出），只有同步 dispatch 才收敛 aborted。
       if (seg.kind === 'tool_call' && seg.result === null) {
-        seg.result = pendingToolResult;
-        seg.success = false;
-      } else if (seg.kind === 'dispatch' && (seg.status === 'executing' || seg.status === 'queued')) {
-        seg.status = seg.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted';
+        return { ...seg, result: pendingToolResult, success: false };
+      }
+      if (seg.kind === 'dispatch' && (seg.status === 'executing' || seg.status === 'queued')) {
+        return { ...seg, status: seg.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted' };
       }
     }
-    // 平铺字段（toolCalls / dispatches）与 segments 保持一致
-    for (const callId of toolStarts.keys()) {
-      if (!toolResults.has(callId)) {
-        toolResults.set(callId, { result: pendingToolResult, success: false });
-      }
+    // F3：实时 UI 是用户可见面——正文剥离 <secrecy> 隐藏上下文（事件库原文保真不动）；
+    // thinking 不剥离（折叠区本就是模型私有推理展示位）
+    if (seg.kind === 'text') {
+      const stripped = stripHiddenContext(seg.text);
+      if (stripped !== seg.text) return { ...seg, text: stripped };
     }
-    for (const [callId, start] of dispatchStarts) {
-      const s = dispatchStatuses.get(callId);
-      if (s === 'executing' || s === 'queued') {
-        dispatchStatuses.set(callId, start.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted');
-      }
-    }
+    return seg;
   }
 
-  // F3：实时 UI 是用户可见面——正文剥离 <secrecy> 隐藏上下文（事件库原文保真不动）；
-  // thinking 不剥离（折叠区本就是模型私有推理展示位）
-  text = stripHiddenContext(text);
-  for (const seg of segments) {
-    if (seg.kind === 'text') seg.text = stripHiddenContext(seg.text);
+  snapshot(): AggregatedStream {
+    const pendingToolResult =
+      this.status === 'streaming' ? null : this.status === 'aborted' ? '(已中断)' : '(未返回结果)';
+
+    // 投影段：每次快照返回新数组；只有原段被直接输出时才标「已暴露」（此后修改前先克隆）
+    const segments = this.segs.map((seg, i) => {
+      const projected = this.projectSegment(seg, pendingToolResult);
+      if (projected === seg) this.meta[i] = { ...this.meta[i]!, exposed: true };
+      return projected;
+    });
+
+    // 平铺正文同样剥离隐藏上下文（内部保存未剥离原文）
+    const text = stripHiddenContext(this.text);
+
+    // 配对 tool calls（平铺字段与 segments 保持一致）
+    const toolCalls: AggregatedToolCall[] = Array.from(this.toolStarts.entries()).map(
+      ([callId, start]) => {
+        const result = this.toolResults.get(callId);
+        const effective =
+          result ??
+          (pendingToolResult !== null ? { result: pendingToolResult, success: false } : undefined);
+        return {
+          callId,
+          toolName: start.toolName,
+          args: start.args,
+          result: effective?.result ?? null,
+          success: effective?.success ?? null,
+          ...(result?.resultTruncated === true
+            ? { resultTruncated: true, ...(result.resultFullLength !== undefined ? { resultFullLength: result.resultFullLength } : {}) }
+            : {}),
+        };
+      },
+    );
+
+    // 配对 dispatches
+    const dispatches: AggregatedDispatch[] = Array.from(this.dispatchStarts.values()).map((start) => {
+      const raw = this.dispatchStatuses.get(start.callId);
+      let status: AggregatedDispatch['status'] = raw ?? 'queued';
+      if (pendingToolResult !== null && (raw === 'executing' || raw === 'queued')) {
+        status = start.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted';
+      }
+      return { ...start, status };
+    });
+
+    // 时间线：两部分各自到达序递增时无需排序（合成标记序号恒大于真实序号，放末尾即升序）；
+    // 任一部分乱序时整体按 seq 升序（与改前的防御性排序同比较器、同为稳定排序）。
+    const events =
+      !this.realMonotonic || !this.markersMonotonic
+        ? [...this.timeline, ...this.markers].sort((a, b) => a.seq - b.seq)
+        : this.markers.length > 0
+          ? [...this.timeline, ...this.markers]
+          : this.timeline;
+
+    return {
+      thinking: this.thinking,
+      text,
+      toolCalls,
+      todos: this.todos,
+      dispatches,
+      status: this.status,
+      ...(this.streamError !== undefined ? { error: this.streamError } : {}),
+      ...(this.thinkingTruncated ? { thinkingTruncated: true, thinkingFullChars: this.thinkingFullChars } : {}),
+      events,
+      segments,
+    };
   }
+}
 
-  // 配对 tool calls
-  const toolCalls: AggregatedToolCall[] = Array.from(toolStarts.entries()).map(
-    ([callId, start]) => {
-      const result = toolResults.get(callId);
-      return {
-        callId,
-        toolName: start.toolName,
-        args: start.args,
-        result: result?.result ?? null,
-        success: result?.success ?? null,
-        ...(result?.resultTruncated === true
-          ? { resultTruncated: true, ...(result.resultFullLength !== undefined ? { resultFullLength: result.resultFullLength } : {}) }
-          : {}),
-      };
-    },
-  );
+export function createStreamAggregator(): StreamAggregator {
+  return new StreamAggregatorImpl();
+}
 
-  // 配对 dispatches
-  const dispatches: AggregatedDispatch[] = Array.from(dispatchStarts.values()).map((start) => ({
-    ...start,
-    status: dispatchStatuses.get(start.callId) ?? 'queued',
-  }));
-
-  // 时间线按 seq 升序输出（即使调用方传入乱序 events 也保证稳定顺序，
-  // 便于 UI 渲染和调试时间线对比）。DB 层 ORDER BY seq ASC 通常已保证，
-  // 这里做防御性排序以容忍批量回填或合并场景。
-  // D14：原地排序替代 [...timeline] 防御拷贝——timeline 为本函数局部数组无别名，
-  // 大回合桶（数万事件）下每次聚合省一次全量拷贝
-  timeline.sort((a, b) => a.seq - b.seq);
-
-  return {
-    thinking,
-    text,
-    toolCalls,
-    todos,
-    dispatches,
-    status,
-    ...(streamError !== undefined ? { error: streamError } : {}),
-    ...(thinkingTruncated ? { thinkingTruncated: true, thinkingFullChars } : {}),
-    events: timeline,
-    segments,
-  };
+/**
+ * 把一串按 seq 升序的 MessageEventRow 聚合成完整的 stream 状态。
+ *
+ * 关键配对规则：
+ * - tool_call_start / tool_call_result 按 callId 配对（用 Map 暂存 start payload）
+ * - dispatch_start / dispatch_result 按 callId 配对（同上）
+ * - todo_update 全量替换（最后一次写入胜出）
+ * - status_change 显式覆盖 status；final 事件固定为 'done'
+ * - segment_boundary 仅写入 events 时间线，不参与任何聚合
+ *
+ * 实现为「创建折叠 → 依次 push → snapshot」，与实时增量路径共用同一个折叠。
+ */
+export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
+  const aggregator = createStreamAggregator();
+  for (const e of events) aggregator.push(e);
+  return aggregator.snapshot();
 }
