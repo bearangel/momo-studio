@@ -6,7 +6,12 @@
 // 重启后所有零事件消息（用户消息）被灌入幽灵流式状态，MessageBubble 把它们
 // 渲染成空的"流式中"气泡，用户消息文本完全不显示。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useStreamStore } from './stream.store';
+import { useStreamStore, __aggregatorStatsForTest } from './stream.store';
+import {
+  aggregateEvents,
+  THINKING_TRUNCATED_SEQ,
+  type AggregatedStream,
+} from '../lib/stream-aggregator';
 import type { MessageEventRow } from '../ipc/types';
 
 function ev(seq: number, eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
@@ -629,5 +634,264 @@ describe('stream.store：expandToolResults（wire 截断展开）', () => {
     useStreamStore.getState().expandToolResults('m-tools', []);
     const s = useStreamStore.getState().streams.get('m-tools')!;
     expect(s.toolCalls[0]!.resultTruncated).toBe(true);
+  });
+});
+
+/** 全量口径：按 seq 去重并升序后交给 aggregateEvents */
+function fullOf(events: MessageEventRow[]): AggregatedStream {
+  const unique = [...new Map(events.map((e) => [e.seq, e] as const)).values()];
+  return aggregateEvents(unique.sort((a, b) => a.seq - b.seq));
+}
+/** 取聚合字段做比较（messageId / startedAt / lastEventAt 另行断言） */
+function pick(s: AggregatedStream) {
+  const { thinking, text, toolCalls, todos, dispatches, status, error, thinkingTruncated, thinkingFullChars, events, segments } = s;
+  return { thinking, text, toolCalls, todos, dispatches, status, error, thinkingTruncated, thinkingFullChars, events, segments };
+}
+function expectEqualsFull(messageId: string, events: MessageEventRow[]): void {
+  expect(pick(useStreamStore.getState().streams.get(messageId)!)).toEqual(pick(fullOf(events)));
+}
+/** 监控「对大数组调用全数组方法」：run 执行期间对 Array.prototype 的 some / sort / indexOf / lastIndexOf /
+ *  includes / find / findIndex 各装一个保留原行为的 spy；调用者的 this.length > threshold 时记一次方法名。
+ *  run 结束（含抛错）后在 finally 里逐个 mockRestore，再返回记录——断言必须在它返回之后做，
+ *  免得断言自身的数组操作被记进来 */
+function bigArrayCallsDuring(threshold: number, run: () => void): string[] {
+  const hits: string[] = [];
+  const origSome = Array.prototype.some;
+  const origSort = Array.prototype.sort;
+  const origIndexOf = Array.prototype.indexOf;
+  const origLastIndexOf = Array.prototype.lastIndexOf;
+  const origIncludes = Array.prototype.includes;
+  const origFind = Array.prototype.find;
+  const origFindIndex = Array.prototype.findIndex;
+  const spySome = vi.spyOn(Array.prototype, 'some').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('some');
+    return Reflect.apply(origSome, this, args);
+  });
+  const spySort = vi.spyOn(Array.prototype, 'sort').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('sort');
+    return Reflect.apply(origSort, this, args);
+  });
+  const spyIndexOf = vi.spyOn(Array.prototype, 'indexOf').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('indexOf');
+    return Reflect.apply(origIndexOf, this, args);
+  });
+  const spyLastIndexOf = vi.spyOn(Array.prototype, 'lastIndexOf').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('lastIndexOf');
+    return Reflect.apply(origLastIndexOf, this, args);
+  });
+  const spyIncludes = vi.spyOn(Array.prototype, 'includes').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('includes');
+    return Reflect.apply(origIncludes, this, args);
+  });
+  const spyFind = vi.spyOn(Array.prototype, 'find').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('find');
+    return Reflect.apply(origFind, this, args);
+  });
+  const spyFindIndex = vi.spyOn(Array.prototype, 'findIndex').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    if (this.length > threshold) hits.push('findIndex');
+    return Reflect.apply(origFindIndex, this, args);
+  });
+  try {
+    run();
+  } finally {
+    spySome.mockRestore();
+    spySort.mockRestore();
+    spyIndexOf.mockRestore();
+    spyLastIndexOf.mockRestore();
+    spyIncludes.mockRestore();
+    spyFind.mockRestore();
+    spyFindIndex.mockRestore();
+  }
+  return hits;
+}
+
+describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4）', () => {
+  const text = (seq: number, delta: string) => mkEvent('m', seq, 'text_delta', { delta });
+
+  beforeEach(() => {
+    useStreamStore.getState().reset();
+  });
+
+  it('快路径：序号递增的批次只把新事件推进折叠，每批之后等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
+    expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2 });
+    useStreamStore.getState().applyEventBatch([text(2, '丙')]);
+    expect(__aggregatorStatsForTest('m')).toEqual({ size: 3, processed: 3 });
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
+  });
+
+  it('纯重复批：结果不变，折叠不被重建（processed 不变）', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
+    const before = structuredClone(pick(useStreamStore.getState().streams.get('m')!));
+    useStreamStore.getState().applyEventBatch([text(1, '乙')]);
+    expect(pick(useStreamStore.getState().streams.get('m')!)).toEqual(before);
+    expect(__aggregatorStatsForTest('m')!.processed).toBe(2);
+  });
+
+  it('乱序批（序号回退）：走回退路径，三条都在，等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲'), text(2, '丙')]);
+    useStreamStore.getState().applyEventBatch([text(1, '乙')]);
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
+  });
+
+  it('同一批里重复事件与新事件混合（flush 边界回放）：新事件不丢，等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
+    useStreamStore.getState().applyEventBatch([text(1, '乙'), text(2, '丙'), text(0, '甲'), text(3, '丁')]);
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙'), text(3, '丁')]);
+  });
+
+  it('展开 thinking / 工具结果后继续实时批次：等于全量', () => {
+    useStreamStore.getState().applyEventBatch([
+      mkEvent('m', 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      mkEvent('m', 1, 'tool_call_result', { callId: 'c1', result: '预览', success: true, truncated: true, fullLength: 900 }),
+    ]);
+    useStreamStore.getState().expandToolResults('m', [{ seq: 1, callId: 'c1', result: '全量结果' }]);
+    useStreamStore.getState().applyEventBatch([text(2, '后续')]);
+    expect(useStreamStore.getState().streams.get('m')!.toolCalls[0]!.result).toBe('全量结果');
+    expectEqualsFull('m', [
+      mkEvent('m', 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      mkEvent('m', 1, 'tool_call_result', { callId: 'c1', result: '全量结果', success: true }),
+      text(2, '后续'),
+    ]);
+  });
+
+  it('展开 thinking 后继续实时批次：等于全量', () => {
+    useStreamStore.getState().applyEventBatch([
+      mkEvent('m', 0, 'thinking_delta', { delta: '预览' }),
+      text(1, '正文'),
+    ]);
+    useStreamStore.getState().expandThinking('m', [{ seq: 0, delta: '完整思考' }], undefined);
+    useStreamStore.getState().applyEventBatch([text(2, '后续')]);
+    expectEqualsFull('m', [
+      mkEvent('m', 0, 'thinking_delta', { delta: '完整思考' }),
+      text(1, '正文'),
+      text(2, '后续'),
+    ]);
+  });
+
+  it('实时批次里出现合成标记（生产上不会发生）：走回退路径，结果等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲')]);
+    const marker = mkEvent('m', THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 });
+    useStreamStore.getState().applyEventBatch([text(1, '乙'), marker]);
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), marker]);
+    expect(useStreamStore.getState().streams.get('m')!.thinkingTruncated).toBe(true);
+  });
+
+  it('终态 → status_change streaming → 新工具调用 → 再终态：等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲'), mkEvent('m', 1, 'final', { status: 'failed', error: '出错' })]);
+    useStreamStore.getState().applyEventBatch([
+      mkEvent('m', 2, 'status_change', { status: 'streaming' }),
+      mkEvent('m', 3, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+    ]);
+    useStreamStore.getState().applyEventBatch([
+      mkEvent('m', 4, 'tool_call_result', { callId: 'c1', result: '输出', success: true }),
+      mkEvent('m', 5, 'final', { status: 'done' }),
+    ]);
+    expectEqualsFull('m', [
+      text(0, '甲'),
+      mkEvent('m', 1, 'final', { status: 'failed', error: '出错' }),
+      mkEvent('m', 2, 'status_change', { status: 'streaming' }),
+      mkEvent('m', 3, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      mkEvent('m', 4, 'tool_call_result', { callId: 'c1', result: '输出', success: true }),
+      mkEvent('m', 5, 'final', { status: 'done' }),
+    ]);
+  });
+
+  it('历史加载带合成标记后续流（重启后恢复任务）：仍走快路径，结果等于全量', () => {
+    const marker = mkEvent('m', THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 });
+    const history = [text(0, '甲'), text(1, '乙'), mkEvent('m', 2, 'final', { status: 'failed', error: '进程中断' })];
+    useStreamStore.getState().hydrateFromEvents('m', [...history, marker], undefined);
+    const resume = [mkEvent('m', 3, 'status_change', { status: 'streaming' }), text(4, '续写')];
+    useStreamStore.getState().applyEventBatch(resume);   // 水合之后的第一批走回退（重建）
+    expect(bigArrayCallsDuring(2, () => useStreamStore.getState().applyEventBatch([text(5, '再续')]))).toEqual([]);
+    // 日志里的合成标记属于全部事件，全量口径也必须带上它
+    expectEqualsFull('m', [...history, marker, ...resume, text(5, '再续')]);
+    expect(useStreamStore.getState().streams.get('m')!.thinkingTruncated).toBe(true);
+  });
+
+  it('带合成标记的消息被二次水合（切走再切回）后继续实时输出：走快路径，结果等于全量', () => {
+    const marker = mkEvent('m', THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 });
+    useStreamStore.getState().hydrateFromEvents('m', [text(0, '甲'), marker], undefined);
+    useStreamStore.getState().applyEventBatch([text(1, '乙')]);
+    useStreamStore.getState().hydrateFromEvents('m', [text(0, '甲'), text(1, '乙'), marker], undefined);
+    useStreamStore.getState().applyEventBatch([text(2, '丙')]);
+    expect(bigArrayCallsDuring(3, () => useStreamStore.getState().applyEventBatch([text(3, '丁')]))).toEqual([]);
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙'), text(3, '丁'), marker]);
+  });
+
+  it('一批里多条消息各走各的路径：乱序的那条回退，正常的那条不受影响', () => {
+    const a = (seq: number) => mkEvent('a', seq, 'text_delta', { delta: `a${seq}` });
+    const b = (seq: number) => mkEvent('b', seq, 'text_delta', { delta: `b${seq}` });
+    useStreamStore.getState().applyEventBatch([a(0), a(2), b(0)]);
+    useStreamStore.getState().applyEventBatch([a(1), b(1)]);
+    expectEqualsFull('a', [a(0), a(1), a(2)]);
+    expectEqualsFull('b', [b(0), b(1)]);
+    expect(__aggregatorStatsForTest('a')!.processed).toBe(3);   // 回退重建后为 3
+    expect(__aggregatorStatsForTest('b')!.processed).toBe(2);   // 全程快路径
+  });
+
+  it('reset 之后同一个 messageId 重新出现：不带旧状态', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '旧')]);
+    useStreamStore.getState().reset();
+    expect(__aggregatorStatsForTest('m')).toBeUndefined();
+    useStreamStore.getState().applyEventBatch([text(5, '新')]);
+    expect(useStreamStore.getState().streams.get('m')!.text).toBe('新');
+    expect(useStreamStore.getState().streams.get('m')!.events).toEqual([{ seq: 5, type: 'text_delta' }]);
+  });
+});
+
+describe('每批的工作量与消息历史长度无关（设计 2026-12-25 G1）', () => {
+  beforeEach(() => {
+    useStreamStore.getState().reset();
+  });
+
+  function feed(messageId: string, fromSeq: number, count: number, alternate: boolean): MessageEventRow[] {
+    const batch: MessageEventRow[] = [];
+    for (let i = 0; i < count; i++) {
+      const seq = fromSeq + i;
+      const type = alternate && seq % 2 === 0 ? 'thinking_delta' : 'text_delta';
+      batch.push(mkEvent(messageId, seq, type, { delta: `片段${seq}` }));
+    }
+    useStreamStore.getState().applyEventBatch(batch);
+    return batch;
+  }
+
+  it('6 万事件分批喂入：每批只处理本批事件，批内没有对大数组的全数组调用', () => {
+    for (let b = 0; b < 2000; b++) {
+      const before = __aggregatorStatsForTest('m')?.processed ?? 0;
+      if (b === 10 || b === 500 || b === 1999) {
+        expect(bigArrayCallsDuring(30, () => feed('m', b * 30, 30, false))).toEqual([]);
+      } else {
+        feed('m', b * 30, 30, false);
+      }
+      expect(__aggregatorStatsForTest('m')!.processed - before).toBe(30);
+    }
+    // 正文 = 6 万个「片段」（2 字）+ 序号 0…59999 的十进制位数之和（288890）
+    expect(useStreamStore.getState().streams.get('m')!.text.length).toBe(120_000 + 288_890);
+  });
+
+  it('200 事件的消息与 2 万事件的消息处理同一批：工作量计数相等，都没有全数组调用', () => {
+    for (let i = 0; i < 200; i += 30) feed('small', i, Math.min(30, 200 - i), false);
+    for (let i = 0; i < 20_000; i += 30) feed('big', i, Math.min(30, 20_000 - i), false);
+    // 各自取大于自己末尾序号的序号，两条才都走快路径（给 big 用 900 是乱序，会走回退）
+    const batch = [mkEvent('small', 900, 'text_delta', { delta: '同一批' }), mkEvent('big', 20_000, 'text_delta', { delta: '同一批' })];
+    const beforeSmall = __aggregatorStatsForTest('small')!.processed;
+    const beforeBig = __aggregatorStatsForTest('big')!.processed;
+    expect(bigArrayCallsDuring(2, () => useStreamStore.getState().applyEventBatch(batch))).toEqual([]);
+    expect(__aggregatorStatsForTest('small')!.processed - beforeSmall).toBe(1);
+    expect(__aggregatorStatsForTest('big')!.processed - beforeBig).toBe(1);
+  });
+
+  it('逐事件交替形态（段数随事件数增长）：工作量仍只跟本批有关', () => {
+    for (let b = 0; b < 200; b++) {
+      const before = __aggregatorStatsForTest('alt')?.processed ?? 0;
+      if (b === 150) {
+        expect(bigArrayCallsDuring(30, () => feed('alt', b * 30, 30, true))).toEqual([]);
+      } else {
+        feed('alt', b * 30, 30, true);
+      }
+      expect(__aggregatorStatsForTest('alt')!.processed - before).toBe(30);
+    }
+    expect(useStreamStore.getState().streams.get('alt')!.segments.length).toBe(6_000);
   });
 });

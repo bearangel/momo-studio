@@ -16,7 +16,14 @@
 //   - StreamState extends AggregatedStream（共用聚合输出类型）
 import { create } from 'zustand';
 import type { MessageEventRow } from '../ipc/types';
-import { aggregateEvents, type AggregatedStream, type StreamSegment } from '../lib/stream-aggregator';
+import {
+  aggregateEvents,
+  createStreamAggregator,
+  isSyntheticMarkerSeq,
+  type AggregatedStream,
+  type StreamAggregator,
+  type StreamSegment,
+} from '../lib/stream-aggregator';
 
 export type { StreamSegment };
 
@@ -143,6 +150,65 @@ interface StreamStoreState {
  */
 const eventLogByMessage = new Map<string, MessageEventRow[]>();
 
+/**
+ * 每条消息的增量折叠缓存（设计 2026-12-25 §4.4），与 eventLogByMessage 同生命周期。
+ * 序号严格递增的批次把新事件直接推进折叠；重复 / 乱序 / 水合或展开后的第一批
+ * 回退到从头折叠整条日志。三条全量路径改写日志后 delete 对应条目，reset 清空。
+ */
+const aggregators = new Map<string, StreamAggregator>();
+
+/** 测试钩子：读某条消息折叠的计数（没有折叠时返回 undefined）。 */
+export function __aggregatorStatsForTest(
+  messageId: string,
+): { size: number; processed: number } | undefined {
+  const agg = aggregators.get(messageId);
+  return agg === undefined ? undefined : { size: agg.size, processed: agg.processed };
+}
+
+/**
+ * 日志里最后一个「真实事件」的序号（从末尾往前跳过合成标记；没有真实事件时为 -Infinity）。
+ *
+ * 不能用日志末尾的序号：历史加载会给终态消息追加序号 10 亿的合成标记，恢复任务后
+ * 真实事件续写在它后面（日志形如「真实事件…、合成标记、真实事件…」）。若按末尾
+ * 序号判，这条路径的每一批都会落进回退分支，增量修复在「重启后恢复任务」上静默失效。
+ * 合成标记至多一两个，向前跳过的成本是 O(1)。
+ */
+function lastRealEventSeq(log: MessageEventRow[]): number {
+  for (let i = log.length - 1; i >= 0; i--) {
+    const seq = log[i]!.seq;
+    if (!isSyntheticMarkerSeq(seq)) return seq;
+  }
+  return -Infinity;
+}
+
+/**
+ * 快路径判据（设计 2026-12-25 §4.4）：折叠与日志同步、本批全是真实事件、
+ * 批内序号严格递增、且第一个序号大于日志最后一个真实事件的序号。
+ */
+function canAppendIncrementally(
+  agg: StreamAggregator,
+  log: MessageEventRow[],
+  events: MessageEventRow[],
+): boolean {
+  if (agg.size !== log.length) return false;
+  let prev = lastRealEventSeq(log);
+  for (const e of events) {
+    // 新事件是合成标记（生产上不会随实时推送进入）→ 走回退路径；
+    // 用 !(seq > prev) 同时覆盖回退、相等与 NaN
+    if (isSyntheticMarkerSeq(e.seq) || !(e.seq > prev)) return false;
+    prev = e.seq;
+  }
+  return true;
+}
+
+/** 从头折叠整条日志并登记为新缓存。 */
+function rebuildAggregator(msgId: string, log: MessageEventRow[]): StreamAggregator {
+  const rebuilt = createStreamAggregator();
+  for (const e of log) rebuilt.push(e);
+  aggregators.set(msgId, rebuilt);
+  return rebuilt;
+}
+
 export const useStreamStore = create<StreamStoreState>((set) => ({
   streams: new Map(),
   netBlockedSeen: false,
@@ -150,36 +216,63 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   applyEventBatch: (batch) => {
     if (batch.length === 0) return;
     // net-off 检测只看实时批次；hydrateFromEvents 回放历史不触发（「重启自然消失」语义）
+    // 只扫描本批（批很小），不回看整条消息日志
     const netBlocked = batch.some(
       (e) =>
         e.eventType === 'tool_call_result' &&
         typeof e.payload.result === 'string' &&
         detectNetBlocked(e.payload.result),
     );
-    // 累积到 eventLog（按 messageId 分桶 + 去重 + 按 seq 升序）
-    // D14（验收报告）：逐事件全量 sort → 批量去重 append 后单次 sort——
-    // 大回合桶（数万事件）下循环内排序是 O(N·batch·logN) 重活（停止路径阻塞的
-    // 构成部分）；seq 已由批内有序 + 桶内单调，单次排序足够
-    const touched = new Map<string, MessageEventRow[]>();
+    // 按 messageId 分组，保持批内顺序与批内首次出现的顺序
+    const grouped = new Map<string, MessageEventRow[]>();
     for (const e of batch) {
-      const list = eventLogByMessage.get(e.messageId) ?? [];
-      // 去重按 seq（桶内唯一、由 DB 计数器分配）而非 id——流式事件与重启 hydrate
-      // 的 id 生成时机不同，按 id 去重在 id 缺失/占位时会误杀后续批次（P0-5）
-      if (list.some((x) => x.seq === e.seq)) continue;
-      list.push(e);
-      touched.set(e.messageId, list);
-      eventLogByMessage.set(e.messageId, list);
+      const group = grouped.get(e.messageId);
+      if (group === undefined) grouped.set(e.messageId, [e]);
+      else group.push(e);
     }
-    for (const list of touched.values()) {
-      list.sort((a, b) => a.seq - b.seq);
+    const snapshots = new Map<string, AggregatedStream>();
+    for (const [msgId, events] of grouped) {
+      const log = eventLogByMessage.get(msgId) ?? [];
+      const agg = aggregators.get(msgId);
+      let active: StreamAggregator;
+      if (agg !== undefined && canAppendIncrementally(agg, log, events)) {
+        // 快路径：不扫描、不排序，只把本批新事件推进日志与折叠
+        for (const e of events) {
+          log.push(e);
+          agg.push(e);
+        }
+        if (!eventLogByMessage.has(msgId)) eventLogByMessage.set(msgId, log);
+        active = agg;
+      } else {
+        // 回退路径：按 seq 去重后并入、整体按 seq 排序，再从头折叠整条日志
+        // D14（验收报告）：去重按 seq（桶内唯一、由 DB 计数器分配）而非 id——
+        // 流式事件与重启 hydrate 的 id 生成时机不同，按 id 去重在 id 缺失/占位时
+        // 会误杀后续批次（P0-5）
+        let changed = false;
+        for (const e of events) {
+          if (log.some((x) => x.seq === e.seq)) continue;
+          log.push(e);
+          changed = true;
+        }
+        if (changed) {
+          log.sort((a, b) => a.seq - b.seq);
+          eventLogByMessage.set(msgId, log);
+          active = rebuildAggregator(msgId, log);
+        } else if (agg === undefined || agg.size !== log.length) {
+          // 纯重复批但折叠缺失 / 失步（如水合或展开后的第一批）：补建一次；
+          // 日志未变且折叠仍同步时保留原折叠，不重建
+          eventLogByMessage.set(msgId, log);
+          active = rebuildAggregator(msgId, log);
+        } else {
+          active = agg;
+        }
+      }
+      snapshots.set(msgId, active.snapshot());
     }
-    // 重新聚合所有受影响的 messageId
     set((state) => {
       const newStreams = new Map(state.streams);
-      const affectedIds = new Set(batch.map((e) => e.messageId));
-      for (const msgId of affectedIds) {
+      for (const [msgId, aggregated] of snapshots) {
         const events = eventLogByMessage.get(msgId) ?? [];
-        const aggregated = aggregateEvents(events);
         newStreams.set(msgId, {
           ...aggregated,
           messageId: msgId,
@@ -211,6 +304,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     for (const e of events) bySeq.set(e.seq, e);
     const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
     eventLogByMessage.set(messageId, merged);
+    aggregators.delete(messageId);
     set((state) => {
       const newStreams = new Map(state.streams);
       const aggregated = aggregateEvents(eventLogByMessage.get(messageId) ?? []);
@@ -261,6 +355,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     }));
     const merged = [...kept, ...full].sort((a, b) => a.seq - b.seq);
     eventLogByMessage.set(messageId, merged);
+    aggregators.delete(messageId);
     set((state) => {
       const newStreams = new Map(state.streams);
       const aggregated = aggregateEvents(merged);
@@ -309,6 +404,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     }
     const merged = log.map((e) => replaceBySeq.get(e.seq) ?? e);
     eventLogByMessage.set(messageId, merged);
+    aggregators.delete(messageId);
     set((state) => {
       const newStreams = new Map(state.streams);
       const aggregated = aggregateEvents(merged);
@@ -336,6 +432,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   reset: () => {
     eventLogByMessage.clear();
+    aggregators.clear();
     // 刻意不清 netBlockedSeen：一次性标志每 app 运行至多置一次，workspace 切换不重置
     set({ streams: new Map() });
   },
