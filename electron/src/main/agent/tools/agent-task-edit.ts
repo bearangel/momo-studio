@@ -7,7 +7,9 @@
 // Task 5 落分组（groupId，先三重纯读校验）与父子 / 依赖（parentTaskId / dependsOn，
 // 经 setTaskRelations）——字段 + 分组 + 关系在同一个数据库事务里写，任一失败整笔回滚；
 // Task 6 接入队（设计 §6 第 7 步：草稿 + 指派键 / queue: true 经 executeMove 入队，
-// 依赖未完成留草稿并带 note）与返回体（schedule 回显）。
+// 依赖未完成留草稿并带 note）与返回体（schedule 回显）；
+// Task 7 落取消入口 agentCancelTask（存在 / 工作空间 / 行类守卫 / 分档 → 取消单点
+// cancelTask，不直写 status；不另加归档闸，与界面 task:cancel 一致）。
 //
 // 叶子纪律：不直接 import electron（直接依赖 storage 与任务域模块；候选清单与
 // scheduleEcho 复用 ./task-tools，task-tools 不反向依赖本模块、无环）。
@@ -15,6 +17,7 @@ import { getDb } from '../../storage/db';
 import { getTask, updateTask, type TaskRow } from '../../storage/tasks/repo';
 import { isTerminal, type TaskStatus } from '../../storage/tasks/state-machine';
 import { notifyExecutor } from '../../task/executor';
+import { cancelTask } from '../../task/lifecycle';
 import { executeMove } from '../../task/move';
 import { setTaskRelations } from '../../task/relations';
 import { taskTargetError } from '../../task/targets';
@@ -406,4 +409,53 @@ export async function agentUpdateTask(
     ...(note !== undefined ? { note } : {}),
     ...(schedule !== undefined ? { schedule } : {}),
   };
+}
+
+/** agent 取消任务的入参 */
+export interface AgentCancelTaskInput {
+  taskId: string;
+  workspaceId: string;
+  /** 调用方所在会话（与 update_task 入参同形；取消本身不消费） */
+  roomId?: string;
+}
+
+/**
+ * agent 取消看板任务（设计 §6「取消」主流程、§5.2 分档表）。
+ * 校验次序（全部纯读、先于任何写）：存在 → 工作空间归属 → 派发链簿记行 →
+ * 跨节点 / 待派发（D7）→ 待验收 → 终态 → 取消单点 cancelTask。
+ * 状态写入只经 cancelTask → markTaskCancelled（不直写 TaskRow.status）；
+ * 不另加归档闸（与界面 task:cancel 一致）。
+ */
+export async function agentCancelTask(
+  input: AgentCancelTaskInput,
+): Promise<{ id: string; status: 'cancelled' }> {
+  // 1. 存在性（文案同 update_task）
+  const task = getTask(input.taskId);
+  if (!task) {
+    throw new Error(`任务 ${input.taskId} 不存在——先用 list_tasks 查真实 ID`);
+  }
+  // 2. 工作空间归属（文案同 update_task）
+  if (task.workspaceId !== input.workspaceId) {
+    throw new Error('该任务不属于当前工作空间，不能修改');
+  }
+  // 3. 行类守卫：派发链簿记行（origin=dispatch）→ 跨节点 / 待派发（D7）
+  assertNotDispatchRow(input.taskId);
+  if (
+    task.routing.mode !== 'local' ||
+    task.delegationId !== null ||
+    task.delegationRole !== null ||
+    task.status === 'pending'
+  ) {
+    throw new Error('跨节点任务不支持取消，请到看板处理');
+  }
+  // 4. 分档：待验收锁住（球在用户手里）→ 终态不可取消
+  if (task.status === 'submitted') {
+    throw new Error('任务待验收，不能由 agent 取消——请用户在看板通过或打回');
+  }
+  if (isTerminal(task.status)) {
+    throw new Error(`任务已结束（${task.status}），不能取消`);
+  }
+  // 5. 取消单点：markTaskCancelled → 中止执行 → 落定在途派发链 → notifyExecutor
+  await cancelTask(input.taskId);
+  return { id: input.taskId, status: 'cancelled' };
 }

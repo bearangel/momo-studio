@@ -26,11 +26,17 @@ import {
   seedPluginAgentDef,
   seedMember,
 } from '../availability-fixture';
-import { agentUpdateTask } from '../../../src/main/agent/tools/agent-task-edit';
+import {
+  agentCancelTask,
+  agentUpdateTask,
+} from '../../../src/main/agent/tools/agent-task-edit';
 import * as executorMod from '../../../src/main/task/executor';
+import * as lifecycleMod from '../../../src/main/task/lifecycle';
 
 // 调度器通知断言：spy 模块导出（tsc→CJS 编译为属性访问，spy 生效；照 ipc-handlers.test.ts 先例）
 const notifyExecutorSpy = vi.spyOn(executorMod, 'notifyExecutor');
+// 取消单点断言：agentCancelTask 必须走 cancelTask（不直写 status；照 groups-ipc.test.ts 先例）
+const cancelTaskSpy = vi.spyOn(lifecycleMod, 'cancelTask');
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -94,6 +100,7 @@ afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
   notifyExecutorSpy.mockClear();
+  cancelTaskSpy.mockClear();
 });
 
 describe('agentUpdateTask：守卫与白名单', () => {
@@ -1286,5 +1293,110 @@ describe('agentUpdateTask：入队', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('agentCancelTask', () => {
+  it('draft / assigned 取消 → status=cancelled，返回 { id, status: cancelled }', async () => {
+    for (const status of ['draft', 'assigned'] as const) {
+      const t = seedTask({ status });
+      notifyExecutorSpy.mockClear();
+      cancelTaskSpy.mockClear();
+      const res = await agentCancelTask({ taskId: t.id, workspaceId: 'ws1' });
+      expect(res).toEqual({ id: t.id, status: 'cancelled' });
+      expect(getTask(t.id)!.status).toBe('cancelled');
+      expect(cancelTaskSpy).toHaveBeenCalledWith(t.id);
+      expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('in_progress（及同档 session_queued / waiting_human / paused）取消 → status=cancelled（走 cancelTask）', async () => {
+    for (const status of ['in_progress', 'session_queued', 'waiting_human', 'paused'] as const) {
+      const t = seedTask({ status });
+      notifyExecutorSpy.mockClear();
+      cancelTaskSpy.mockClear();
+      const res = await agentCancelTask({ taskId: t.id, workspaceId: 'ws1', roomId: 'room-1' });
+      expect(res).toEqual({ id: t.id, status: 'cancelled' });
+      expect(getTask(t.id)!.status).toBe('cancelled');
+      expect(cancelTaskSpy).toHaveBeenCalledTimes(1);
+      expect(cancelTaskSpy).toHaveBeenCalledWith(t.id);
+      expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('submitted 拒「待验收」；completed / failed / cancelled 拒「已结束」，零写入不通知调度器', async () => {
+    const submitted = seedTask({ status: 'submitted' });
+    const submittedMsg = await errorMessageOf(
+      agentCancelTask({ taskId: submitted.id, workspaceId: 'ws1' }),
+    );
+    expect(submittedMsg).toBe('任务待验收，不能由 agent 取消——请用户在看板通过或打回');
+    expect(getTask(submitted.id)!.status).toBe('submitted');
+
+    for (const status of ['completed', 'failed', 'cancelled'] as const) {
+      const t = seedTask({ status });
+      const msg = await errorMessageOf(agentCancelTask({ taskId: t.id, workspaceId: 'ws1' }));
+      expect(msg).toBe(`任务已结束（${status}），不能取消`);
+      expect(getTask(t.id)!.status).toBe(status);
+    }
+    expect(cancelTaskSpy).not.toHaveBeenCalled();
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('派发链簿记行 / 跨节点行 / pending 拒；别的空间拒；不存在拒，零写入', async () => {
+    // 不存在
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: 'T-999', workspaceId: 'ws1' })),
+    ).toBe('任务 T-999 不存在——先用 list_tasks 查真实 ID');
+
+    // 别的工作空间（文案同 Task 3）
+    const otherWs = seedTask({ workspaceId: 'ws2' });
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: otherWs.id, workspaceId: 'ws1' })),
+    ).toBe('该任务不属于当前工作空间，不能修改');
+    expect(getTask(otherWs.id)!.status).toBe('draft');
+
+    // 派发链簿记行
+    const dispatch = seedTask({ origin: 'dispatch' });
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: dispatch.id, workspaceId: 'ws1' })),
+    ).toBe('派发链由会话链管理，不可从任务接口编辑/移动/置顶');
+    expect(getTask(dispatch.id)!.status).toBe('draft');
+
+    // 跨节点 / 待派发（routing 非本机 / delegationId 非空 / delegationRole 非空 / status=pending）
+    const copy = '跨节点任务不支持取消，请到看板处理';
+    const routed = seedTask({ routing: { mode: 'group', groupId: 'wg1' } });
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: routed.id, workspaceId: 'ws1' })),
+    ).toBe(copy);
+    expect(getTask(routed.id)!.status).toBe('draft');
+
+    const delegated = seedTask({ delegationId: 'del-1' });
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: delegated.id, workspaceId: 'ws1' })),
+    ).toBe(copy);
+    expect(getTask(delegated.id)!.status).toBe('draft');
+
+    const role = seedTask();
+    updateTask(role.id, { delegationRole: 'in' });
+    expect(await errorMessageOf(agentCancelTask({ taskId: role.id, workspaceId: 'ws1' }))).toBe(
+      copy,
+    );
+    expect(getTask(role.id)!.status).toBe('draft');
+
+    const pending = seedTask({ status: 'pending' });
+    expect(
+      await errorMessageOf(agentCancelTask({ taskId: pending.id, workspaceId: 'ws1' })),
+    ).toBe(copy);
+    expect(getTask(pending.id)!.status).toBe('pending');
+
+    expect(cancelTaskSpy).not.toHaveBeenCalled();
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('已归档任务不设归档闸（与界面 task:cancel 一致）→ 仍可取消', async () => {
+    const t = seedTask({ archivedAt: Date.now() });
+    const res = await agentCancelTask({ taskId: t.id, workspaceId: 'ws1' });
+    expect(res).toEqual({ id: t.id, status: 'cancelled' });
+    expect(getTask(t.id)!.status).toBe('cancelled');
   });
 });
