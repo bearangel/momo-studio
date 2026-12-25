@@ -4,10 +4,11 @@
 // 背景：create_task 的 routing 分支与 list_workgroups 需要触达 hub 连接
 // （listGroups/delegate——HubClient 只活在主进程），而 agent 工具在 runtime
 // 子进程执行——子进程侧直调必得「hub 未连接」（实测会话 08:31 两次同错）。
-// 本桥把两操作代理为主进程侧执行（镜像 process-bridge.ts 结构）。
+// 本桥把各操作代理为主进程侧执行（镜像 process-bridge.ts 结构）。
 //
 // 线协议（两端同 commit 修改——momo-boundary-rules 生产者消费者成对）：
-//   child → main: { type: 'task-op', requestId, op: 'list_workgroups' | 'create_routed',
+//   child → main: { type: 'task-op', requestId,
+//                   op: 'list_workgroups' | 'create_routed' | 'update_task' | 'cancel_task',
 //                   input? }
 //   main → child: { type: 'task-op:result', requestId, ok, payload? | error }
 //
@@ -17,6 +18,7 @@
 //   - process.send 必须以方法调用形式发送（真实 Node 读 this.connected）
 import { randomUUID } from 'node:crypto';
 import type { TaskRow } from '../../storage/tasks/repo';
+import type { AgentCancelTaskInput, AgentTaskUpdateResult, AgentUpdateTaskInput } from './agent-task-edit';
 import type { CreateTaskInput } from './task-tools';
 
 /** 超时中文文案（同时覆盖「主进程未接线」情形——含 hub RPC 慢的场景） */
@@ -51,6 +53,18 @@ export type TaskCreateRoutedPayload = TaskRow & { dispatched?: boolean; nodeId?:
  *  workspaceId/creatorUserId，主进程侧落库需要；互斥键校验在主进程侧同源执行） */
 export type TaskCreateRoutedInput = CreateTaskInput;
 
+/** update_task 请求载荷（AgentUpdateTaskInput 原样透传） */
+export type TaskUpdateOpInput = AgentUpdateTaskInput;
+
+/** cancel_task 请求载荷（AgentCancelTaskInput 原样透传） */
+export type TaskCancelOpInput = AgentCancelTaskInput;
+
+/** sendTaskOp 的 op 并集 */
+type TaskOpName = 'list_workgroups' | 'create_routed' | 'update_task' | 'cancel_task';
+
+/** sendTaskOp 的 input 并集（list_workgroups 不带 input） */
+type TaskOpInput = TaskCreateRoutedInput | TaskUpdateOpInput | TaskCancelOpInput;
+
 interface PendingEntry {
   readonly resolve: (payload: unknown) => void;
   readonly reject: (err: Error) => void;
@@ -60,7 +74,7 @@ interface PendingEntry {
 /** requestId → 在途请求（进程级单例） */
 const pending = new Map<string, PendingEntry>();
 
-function sendTaskOp(op: 'list_workgroups' | 'create_routed', input?: TaskCreateRoutedInput): Promise<unknown> {
+function sendTaskOp(op: TaskOpName, input?: TaskOpInput): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
     if (typeof process.send !== 'function') {
       reject(new Error(NO_SEND_MESSAGE));
@@ -94,6 +108,16 @@ export function requestListWorkgroups(): Promise<TaskWorkgroupsPayload> {
 /** create_routed：主进程侧走 submitRoutedTask 全链 */
 export function requestCreateRouted(input: TaskCreateRoutedInput): Promise<TaskCreateRoutedPayload> {
   return sendTaskOp('create_routed', input) as Promise<TaskCreateRoutedPayload>;
+}
+
+/** update_task：主进程侧走 agentUpdateTask（守卫 / 落库 / 入队都在主进程） */
+export function requestUpdateTask(input: TaskUpdateOpInput): Promise<AgentTaskUpdateResult> {
+  return sendTaskOp('update_task', input) as Promise<AgentTaskUpdateResult>;
+}
+
+/** cancel_task：主进程侧走 agentCancelTask（取消单点 cancelTask） */
+export function requestCancelTask(input: TaskCancelOpInput): Promise<{ id: string; status: 'cancelled' }> {
+  return sendTaskOp('cancel_task', input) as Promise<{ id: string; status: 'cancelled' }>;
 }
 
 /**

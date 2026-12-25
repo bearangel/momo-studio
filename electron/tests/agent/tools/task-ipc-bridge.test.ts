@@ -1,13 +1,16 @@
 // electron/tests/agent/tools/task-ipc-bridge.test.ts
 //
-// task-op 子进程桥单元（2026-11-09 agent 工作组路由面）：请求/应答往返 /
-// 失败透传 / 超时清理 / 非 fork 环境 / 未知 requestId 容忍。process.send 按
-// 真实语义 stub（方法调用形式、捕获载荷回放应答）。
+// task-op 子进程桥单元（2026-11-09 agent 工作组路由面；2026-12-25 增
+// update_task / cancel_task 两操作）：请求/应答往返 / 失败透传 / 超时清理 /
+// 非 fork 环境 / 未知 requestId 容忍。process.send 按真实语义 stub
+// （方法调用形式、捕获载荷回放应答）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   handleTaskOpResult,
+  requestCancelTask,
   requestCreateRouted,
   requestListWorkgroups,
+  requestUpdateTask,
   TASK_OP_BRIDGE_TIMEOUT_MS,
   type TaskWorkgroupsPayload,
 } from '../../../src/main/agent/tools/task-ipc-bridge';
@@ -20,7 +23,6 @@ interface SendCapture {
 function stubProcessSend(): SendCapture {
   const calls: Array<Record<string, unknown>> = [];
   const proc = process as unknown as { send?: unknown };
-  const original = proc.send;
   proc.send = (msg: Record<string, unknown>) => {
     calls.push(msg);
     return true;
@@ -72,6 +74,52 @@ describe('task-ipc-bridge', () => {
     await vi.waitFor(() => expect(cap.calls.length).toBe(1));
     cap.reply({ type: 'task-op:result', requestId: cap.calls[0]!['requestId'], ok: false, error: '工作组 g-none 不存在——先调用 list_workgroups 获取真实组 ID' });
     await expect(p).rejects.toThrow('list_workgroups');
+  });
+
+  it('update_task 往返：请求 type=task-op / op=update_task / 带 input → 应答 payload 原样 resolve', async () => {
+    const cap = stubProcessSend();
+    const input = { taskId: 'T-1', workspaceId: 'ws1', patch: { title: '改标题' } };
+    const payload = {
+      id: 'T-1',
+      title: '改标题',
+      status: 'draft',
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      priority: 0,
+      scheduledAt: null,
+      deadlineAt: null,
+      recurrenceRule: null,
+      groupId: null,
+      queued: false,
+    };
+    const p = requestUpdateTask(input);
+    await vi.waitFor(() => expect(cap.calls.length).toBe(1));
+    const sent = cap.calls[0]!;
+    expect(sent['type']).toBe('task-op');
+    expect(sent['op']).toBe('update_task');
+    expect(sent['input']).toEqual(input);
+    expect(typeof sent['requestId']).toBe('string');
+    cap.reply({ type: 'task-op:result', requestId: sent['requestId'], ok: true, payload });
+    await expect(p).resolves.toEqual(payload);
+  });
+
+  it('cancel_task 失败透传：ok:false error 文本成 Error', async () => {
+    const cap = stubProcessSend();
+    const input = { taskId: 'T-2', workspaceId: 'ws1' };
+    const p = requestCancelTask(input);
+    await vi.waitFor(() => expect(cap.calls.length).toBe(1));
+    const sent = cap.calls[0]!;
+    expect(sent['type']).toBe('task-op');
+    expect(sent['op']).toBe('cancel_task');
+    expect(sent['input']).toEqual(input);
+    cap.reply({
+      type: 'task-op:result',
+      requestId: sent['requestId'],
+      ok: false,
+      error: '任务已结束（cancelled），不能取消',
+    });
+    await expect(p).rejects.toThrow('任务已结束');
   });
 
   it('超时：到点清 pending 并 reject 中文文案（防泄漏——迟到结果安全 no-op）', async () => {
