@@ -9,8 +9,9 @@
 //   - 新增 streaming/静态分支测试
 //
 // v2.11 Task 11：
-//   - owner 消息 context chip 渲染（技能纯展示 / 文件点击 file:read 打开编辑器 tab）
-//   - 错误路径：读取失败降级 disabled、损坏 JSON 不崩、非法项过滤、workspaceId 缺失
+//   - owner 消息 context chip 渲染（技能纯展示 / 文件点击经统一入口 openFileAtPath 打开：
+//     文本源码、md/html/svg 预览、图片预览；2026-12-25 §5.12 改走 readForEditor）
+//   - 错误路径：读取失败 / 跨空间占位降级 disabled、损坏 JSON 不崩、非法项过滤、workspaceId 缺失
 //
 // 2026-09-26 多模态 Task 10：
 //   - context_json.images 缩略图行（ipc.asset.readDataUrl mock → data URL img）
@@ -46,12 +47,13 @@ vi.mock('./AgentStreamBubble', () => ({
   ),
 }));
 
-// window.api mock：文件 chip 点击经 ipc Proxy 直读 window.api.file.read
-// （真实契约：read(workspaceId, filePath) → Promise<string>，同 ViewSidebar 用法）。
-// 不设置时组件内 ipc.file.read 访问即抛错。
+// window.api mock：文件 chip 点击经统一打开入口 openFileAtPath 调 readForEditor
+// （真实契约：readForEditor(workspaceId, filePath) → Promise<EditorFileContent>）。
+// 旧链路 ipc.file.read 不再被调用——保留桩用于回归断言「未调用」。
 const mockApi = {
   file: {
     read: vi.fn(),
+    readForEditor: vi.fn(),
     list: vi.fn(),
   },
   asset: {
@@ -292,9 +294,16 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
     // 仅设置 api，不替换整个 window（保留 jsdom Window 的其它属性，避免破坏 react-dom）
     (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
     mockApi.file.read.mockReset();
+    mockApi.file.readForEditor.mockReset();
     // 编辑器是真实 zustand store：逐用例重置（分片化后含 byWorkspace 与绑定，
     // 仿真 App 顶层 effect 先于任何 openFile 的时序）；消息 chip 用例的 ws-1 即活跃空间
-    useEditorStore.setState({ tabs: [], activeTab: null, byWorkspace: {}, currentWorkspaceId: 'ws-1' });
+    useEditorStore.setState({
+      tabs: [],
+      activeTab: null,
+      pendingFileNotice: null,
+      byWorkspace: {},
+      currentWorkspaceId: 'ws-1',
+    });
   });
 
   it('owner 消息渲染技能与文件 chip', () => {
@@ -311,8 +320,8 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
     expect(screen.getByText('检查这个')).toBeInTheDocument();
   });
 
-  it('文件 chip 点击 file:read 后打开编辑器 tab（workspaceId 取自消息）', async () => {
-    mockApi.file.read.mockResolvedValue('const a = 1;');
+  it('文件 chip 点击走统一入口 readForEditor，ts 打开源码 tab（workspaceId 取自消息）', async () => {
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'text', content: 'const a = 1;' });
     render(<MessageBubble message={makeMsg('m1', {
       sender: 'owner', body: 'x', workspaceId: 'ws-1',
       contextJson: JSON.stringify({ skills: [], files: [{ path: 'src/a.ts' }] }),
@@ -321,12 +330,55 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
     await waitFor(() => {
       expect(useEditorStore.getState().activeTab).toBe('src/a.ts');
     });
-    expect(mockApi.file.read).toHaveBeenCalledWith('ws-1', 'src/a.ts');
-    expect(useEditorStore.getState().tabs[0]!.content).toBe('const a = 1;');
+    expect(mockApi.file.readForEditor).toHaveBeenCalledWith('ws-1', 'src/a.ts');
+    expect(mockApi.file.read).not.toHaveBeenCalled();
+    const tab = useEditorStore.getState().tabs[0]!;
+    expect(tab.content).toBe('const a = 1;');
+    expect(tab.previewKind).toBeUndefined();
+  });
+
+  it('md chip 点击 → 预览 tab（previewKind markdown、view preview）', async () => {
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'text', content: '# 标题' });
+    render(<MessageBubble message={makeMsg('m1', {
+      sender: 'owner', body: 'x', workspaceId: 'ws-1',
+      contextJson: JSON.stringify({ skills: [], files: [{ path: 'docs/a.md' }] }),
+    })} isSelf={true} />);
+    fireEvent.click(screen.getByRole('button', { name: 'docs/a.md' }));
+    await waitFor(() => {
+      expect(useEditorStore.getState().activeTab).toBe('docs/a.md');
+    });
+    expect(useEditorStore.getState().tabs).toEqual([
+      {
+        filePath: 'docs/a.md',
+        content: '# 标题',
+        dirty: false,
+        previewKind: 'markdown',
+        view: 'preview',
+      },
+    ]);
+    expect(mockApi.file.read).not.toHaveBeenCalled();
+  });
+
+  it('图片 chip 点击 → 图片预览 tab，且旧链路 window.api.file.read 未被调用', async () => {
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'image', size: 1 });
+    render(<MessageBubble message={makeMsg('m1', {
+      sender: 'owner', body: 'x', workspaceId: 'ws-1',
+      contextJson: JSON.stringify({ skills: [], files: [{ path: 'assets/b.png' }] }),
+    })} isSelf={true} />);
+    fireEvent.click(screen.getByRole('button', { name: 'assets/b.png' }));
+    await waitFor(() => {
+      expect(useEditorStore.getState().activeTab).toBe('assets/b.png');
+    });
+    expect(mockApi.file.readForEditor).toHaveBeenCalledWith('ws-1', 'assets/b.png');
+    expect(mockApi.file.read).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().tabs).toEqual([
+      { filePath: 'assets/b.png', content: '', dirty: false, previewKind: 'image' },
+    ]);
+    expect(useEditorStore.getState().pendingFileNotice).toBeNull();
   });
 
   it('消息属于非活跃空间 → tab 落入该空间分片，不污染当前空间（隔离回归锁）', async () => {
-    mockApi.file.read.mockResolvedValue('ws-2 的内容');
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'text', content: 'ws-2 的内容' });
     render(<MessageBubble message={makeMsg('m1', {
       sender: 'owner', body: 'x', workspaceId: 'ws-2',
       contextJson: JSON.stringify({ skills: [], files: [{ path: 'report.md' }] }),
@@ -335,7 +387,15 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
     await waitFor(() => {
       // 落 ws-2 分片：当前 ws-1 镜像不出现该 tab
       expect(useEditorStore.getState().tabs).toEqual([]);
-      expect(useEditorStore.getState().byWorkspace['ws-2']!.tabs.map((t) => t.filePath)).toEqual(['report.md']);
+      expect(useEditorStore.getState().byWorkspace['ws-2']!.tabs).toEqual([
+        {
+          filePath: 'report.md',
+          content: 'ws-2 的内容',
+          dirty: false,
+          previewKind: 'markdown',
+          view: 'preview',
+        },
+      ]);
     });
   });
 
@@ -349,7 +409,7 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
   });
 
   it('读取失败 chip 降级不可点（错误路径用例）', async () => {
-    mockApi.file.read.mockRejectedValue(new Error('不存在'));
+    mockApi.file.readForEditor.mockRejectedValue(new Error('不存在'));
     render(<MessageBubble message={makeMsg('m1', {
       sender: 'owner', body: 'x', workspaceId: 'ws-1',
       contextJson: JSON.stringify({ skills: [], files: [{ path: 'gone.ts' }] }),
@@ -359,6 +419,38 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
       expect(screen.getByRole('button', { name: 'gone.ts' })).toBeDisabled();
     });
     expect(useEditorStore.getState().activeTab).toBeNull();
+  });
+
+  it('同空间 binary → 占位卡已写入当前分片，chip 保持可点', async () => {
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'binary' });
+    render(<MessageBubble message={makeMsg('m1', {
+      sender: 'owner', body: 'x', workspaceId: 'ws-1',
+      contextJson: JSON.stringify({ skills: [], files: [{ path: 'bin/a.pdf' }] }),
+    })} isSelf={true} />);
+    fireEvent.click(screen.getByRole('button', { name: 'bin/a.pdf' }));
+    await waitFor(() => {
+      expect(useEditorStore.getState().pendingFileNotice).toEqual({
+        kind: 'binary',
+        filePath: 'bin/a.pdf',
+      });
+    });
+    expect(screen.getByRole('button', { name: 'bin/a.pdf' })).not.toBeDisabled();
+    expect(useEditorStore.getState().tabs).toEqual([]);
+  });
+
+  it('跨空间 binary → helper 未写当前分片，chip 置灰不可点', async () => {
+    mockApi.file.readForEditor.mockResolvedValue({ kind: 'binary' });
+    render(<MessageBubble message={makeMsg('m1', {
+      sender: 'owner', body: 'x', workspaceId: 'ws-2',
+      contextJson: JSON.stringify({ skills: [], files: [{ path: 'bin/a.pdf' }] }),
+    })} isSelf={true} />);
+    fireEvent.click(screen.getByRole('button', { name: 'bin/a.pdf' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'bin/a.pdf' })).toBeDisabled();
+    });
+    expect(useEditorStore.getState().pendingFileNotice).toBeNull();
+    expect(useEditorStore.getState().byWorkspace['ws-2']).toBeUndefined();
+    expect(useEditorStore.getState().tabs).toEqual([]);
   });
 
   it('损坏 contextJson 不崩、无 chip 行（解析失败按无上下文兜底）', () => {
@@ -410,6 +502,7 @@ describe('MessageBubble context chip 渲染（v2.11 Task 11）', () => {
       expect(screen.getByRole('button', { name: 'a.ts' })).toBeDisabled();
     });
     expect(mockApi.file.read).not.toHaveBeenCalled();
+    expect(mockApi.file.readForEditor).not.toHaveBeenCalled();
     expect(useEditorStore.getState().activeTab).toBeNull();
   });
 });

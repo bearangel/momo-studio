@@ -1,15 +1,14 @@
 // renderer/src/components/layout/ViewSidebar.tsx
 //
 // 统一侧边栏：按 activeView 分发侧边栏内容。
-//   im → RoomList；files → FileTree（onSelectFile 内部直连 editor.store + ipc）；
+//   im → RoomList；files → FileTree（onSelectFile 经统一打开入口 openFileAtPath）；
 //   tasks → TaskSidebarPanel；agents/marketplace/settings → null（主区全宽）。
 // v2.2：收起 = 完全消失（return null，废弃 48px 图标轨）且按视图独立；宽度从
 // ui.store.sidebarWidths 按视图独立透传；拖拽提交绑 setSidebarWidth。Ctrl/Cmd+B 在 MainLayout。
 import { useCallback } from 'react';
 import { useUiStore, SIDEBAR_VIEWS, SIDEBAR_WIDTH_DEFAULT, type SidebarViewKey } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import { useEditorStore } from '../../stores/editor.store';
-import { ipc } from '../../ipc/client';
+import { openFileAtPath } from '../../lib/open-file-at-path';
 import { RoomList } from '../im/RoomList';
 import { SessionSidebarHeader } from '../im/SessionSidebarHeader';
 import { FileTree } from '../files/FileTree';
@@ -44,29 +43,17 @@ export function ViewSidebar() {
       : SIDEBAR_WIDTH_DEFAULT,
   );
   const workspace = useWorkspaceStore((s) => s.getActive());
-  const openFile = useEditorStore((s) => s.openFile);
-  const showFileNotice = useEditorStore((s) => s.showFileNotice);
 
-  // 与 MiddlePanel 原 files 分支逻辑一致：IPC 读文件 → 打开编辑器 tab。
-  // 2026-10-23 ④：二进制文件改走 VS Code 式占位卡（编辑区显式按钮触发外部
-  // 打开），不再点击即静默拉起系统应用。2026-11-11：超过预览上限的文件同走
-  // 占位卡（主进程只 stat 不读内容，避免超大文件阻塞）。
+  // 文件树行与搜索结果行都经统一打开入口 openFileAtPath（设计 2026-12-25 §5.5）：
+  // 文本 → 源码 / 预览 tab，图片 → 图片预览 tab，binary / tooLarge → 占位卡；
+  // 只有读取失败才 alert（与文件树其它操作的 alert 风格一致）。
   const handleSelectFile = useCallback(
     async (filePath: string) => {
       if (!workspace) return;
-      const result = await ipc.file.readForEditor(workspace.id, filePath);
-      // image：Task 7 统一打开入口接管前，先与 binary 同走占位卡（不读内容）
-      if (result.kind === 'binary' || result.kind === 'image') {
-        showFileNotice({ kind: 'binary', filePath });
-        return;
-      }
-      if (result.kind === 'tooLarge') {
-        showFileNotice({ kind: 'tooLarge', filePath, size: result.size });
-        return;
-      }
-      openFile(filePath, result.content);
+      const r = await openFileAtPath({ workspaceId: workspace.id, filePath });
+      if (r.kind === 'failed') alert(`打开失败：${r.message}`);
     },
-    [workspace, openFile, showFileNotice],
+    [workspace],
   );
 
   // 面板模式（P4）：activeKey 非空 → 侧栏槽整体让给 PanelHost（主区不动）
