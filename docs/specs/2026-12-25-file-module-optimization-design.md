@@ -1,7 +1,7 @@
 # 文件模块优化：预览（md / html / svg / 图片）+ 标签页与右键菜单——设计
 
 - 日期：2026-12-25
-- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准）；静态预览两轮确认完毕（2026-12-25，定值清单见 §5.14），待实施
+- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准）；静态预览两轮确认完毕（2026-12-25，定值清单见 §5.14）；**已实施**（2026-12-25，Task 2–14 产品代码完成；实施期修订见文末附录 C 与计划文末「执行期修订」；真机验收 Task 16 待执行）
 - 取舍一句话：**四种文件在应用内直接看——预览做成真正的 tab，内容经一个只通向工作空间目录的 `momo-file://` 协议送到界面，HTML 放在沙箱 iframe 里跑；顺带补齐文件树空白处菜单与标签页滚动、右键菜单**
 - 需求来源：负责人 2026-12-25 四条原始诉求：① 右击文件列表空白菜单添加「打开所在目录」「复制路径」；② 打开文件的 tab 支持滚动（多文件溢出后看不到）；③ tab 右键菜单加「关闭」「关闭所有」；④ 支持 md、html、svg、图片文件预览。
 - 消费面矩阵：`.omo/feature-matrices/2026-12-25-file-module-optimization.md`（`.omo` gitignored）
@@ -419,3 +419,14 @@ export type OpenFileResult =
 | 2 | HTML 预览要不要支持本地字体与 ES 模块脚本？（opaque origin + 无 CORS 头 → CORS 模式资源被挡） | 支持：`corsEnabled: true` + ACAO `*` 只给 `.js` / `.mjs` 与四个字体扩展名（§5.7）；`fetch` / JSON 模块导入仍被 CORS 挡（裁定 12、§8） |
 | 3 | md 预览的 `http(s)` 远程图片要不要渲染？（应用 `img-src` 不含 http(s)，放开是全局 CSP / 隐私变更，会同时影响聊天正文） | 不渲染：保持全局 CSP 不动（与聊天正文一致），记为已知限制（裁定 11）；要放开需负责人另行裁定 |
 | 4 | §9 十条裁定未获负责人确认 | 并入待负责人确认的裁定清单（§9，现 13 条）；附录 A 待回填 |
+
+## 附录 C：实施期修订（2026-12-25）
+
+实现与设计 / 计划的出入全部落在实现细节，不改变 §5.1–§5.14 的契约与 §9 的 13 条裁定；逐条明细见计划 `docs/plans/2026-12-25-file-module-optimization.md` 文末「执行期修订」。要点：
+
+- **协议读取走 WorkspaceFS 内容通道**（§5.7）：`protocol.ts` 的 GET 读文件走 `wsFs.readFile(relPath)`（`getWorkspaceFs` 复用 `fsCache`）而非直接读盘——亿赛通 `proxy` 模式经内容通道解密；`direct` 模式读到密文硬失败返 403（`EENCRYPTED`），其它读取失败返 500，`ENOENT` / `ENOTDIR` 才返 404；GET 后以实读字节数复核 50 MiB 上限并回填 `Content-Length`。
+- **`MarkdownPreview` 外层**用 `flex-1 min-h-0 overflow-y-auto`（配合 `PreviewPane` 的 `flex flex-col` 吃满主区并内部滚动）；`MarkdownBody` 的 `fileContext` 分支补 `urlTransform` 让 `data:` / `blob:` 图片 src 原样放行。
+- **`PreviewPane`** 给 `SvgPreview` / `ImagePreview` 加 `key={tab.filePath}`：换文件即换实例，失败态不跨文件泄漏。
+- **`PreviewToolbar`** 按 §5.14 定值落位（`h-10` / `px-3` / `justify-end` / `gap-2`；dirty 提示 `text-xs leading-4 text-status-warning`；刷新 `IconButton` `size="sm"` + `h-7 w-7 shrink-0` 即 28×28）。
+- **`CodeEditor`** 的 ResizeObserver / 滚轮 effect 依赖含 `isEmptyEditor`（空态 ↔ 占位态切换时滚动容器挂载 / 卸载，防旧箭头残留）；`.editor-tab-scroll` 不写标准 `scrollbar-width`（避免整组禁用 4px WebKit 滚动条定值）。
+- 其余偏离（Task 2 过渡收窄被 Task 7 替换、Task 5 契约锁路径、Task 9 示例数值更正）见计划「执行期修订」。

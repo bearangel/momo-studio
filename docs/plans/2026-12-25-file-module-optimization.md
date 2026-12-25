@@ -543,9 +543,9 @@ export function PreviewToolbar(props: {
   onReload: () => void;
 }): JSX.Element;
 ```
-- 容器类按 Task 1 清单（例：`flex h-[32px] shrink-0 items-center justify-between gap-2 border-b border-subtle bg-surface-1 px-2`，以清单为准），`data-testid="preview-toolbar"`。
+- 容器类按设计 §5.14 定值清单：`flex h-10 shrink-0 items-center justify-end gap-2 border-b border-subtle bg-surface-1 px-3`，`data-testid="preview-toolbar"`（旧例 `h-[32px]` / `justify-between` / `px-2` 是 Task 1 回填清单之前的旧稿，已作废——见执行期修订「Task 13 修订」）。
 - 最右（**恒贴最右**，2026-12-25 负责人预览反馈）：`<Segmented<'preview' | 'source'> aria-label="视图切换" options={[{ value: 'preview', label: '预览' }, { value: 'source', label: '源码' }]} value={view} onChange={onViewChange} />`（`../ui/Segmented`）。
-- 切换左侧（仅 `previewKind === 'html' && view === 'preview'`）：`dirty && <span data-testid="html-preview-dirty-hint" className="text-xs text-status-warning">有未保存的修改，预览的是磁盘上的版本</span>` + `<IconButton aria-label="刷新预览" size="sm" onClick={onReload}><RotateCw size={16} strokeWidth={1.75} aria-hidden /></IconButton>`；其余预览类型的工具栏左侧为空。
+- 切换左侧（仅 `previewKind === 'html' && view === 'preview'`）：`dirty && <span data-testid="html-preview-dirty-hint" className="text-xs leading-4 text-status-warning">有未保存的修改，预览的是磁盘上的版本</span>` + `<IconButton aria-label="刷新预览" size="sm" className="h-7 w-7 shrink-0" onClick={onReload}><RotateCw size={16} strokeWidth={1.75} aria-hidden /></IconButton>`（按 §5.14 的 28×28 定值——`size="sm"` 默认更小，`h-7 w-7` 由 twMerge 覆盖）；其余预览类型的工具栏左侧为空。
 
 - [ ] **Step 1: 写失败测试**：渲染含「预览」「源码」两个 radio（`getByRole('radio', { name: '源码' })`），点击调 `onViewChange('source')`；`previewKind='html' | view='preview' | dirty` → dirty 提示在 + 点「刷新预览」调 `onReload`；`dirty=false` → 无提示但刷新按钮在；`view='source'` 或 `previewKind='markdown'` → 无刷新按钮 / 无提示。
 - [ ] **Step 2: 跑测试确认失败**：`cd renderer && npx pnpm@9.0.0 vitest run src/components/editor/PreviewToolbar.test.tsx`。
@@ -639,3 +639,40 @@ export function PreviewToolbar(props: {
 ### Task 1 修订（2026-12-25）
 
 - 负责人预览第一轮反馈「预览和源码按钮放在最右边」：预览 HTML、设计 §5.11 / 附录 A 与本计划 Task 13 的工具栏左右顺序改为「**最右恒为预览 / 源码切换**；其左侧依次是刷新按钮与 dirty 提示（仅 HTML 预览态）；其余预览类型工具栏左侧为空」。
+
+### Task 2 / Task 7 修订（2026-12-25）
+
+- `ViewSidebar.tsx` 在 Task 2 因 `EditorFileContent` 新增 `image` 成员触发 TS2339，做了 1 行过渡收窄（`image` 暂与 `binary` 同走占位卡）；Task 7 把 `handleSelectFile` 整段替换为统一入口 `openFileAtPath`，该过渡分支已消失（不在最终代码里，仅留历史）。
+
+### Task 3 修订（2026-12-25）
+
+- fix round 1（`fffa0f15`）：协议读文件改走 `WorkspaceFS.readFile` 内容通道（经 `getWorkspaceFs` 复用 `fsCache`）而非 `fs.promises.readFile`——亿赛通 `proxy` 模式经内容通道解密、`direct` 模式读到密文硬失败返 403（`EENCRYPTED`），其余读取失败不伪装成 404（`ENOENT` / `ENOTDIR` → 404，其它 → 500）；GET 后以实读字节数复核 50 MiB 上限、`Content-Length` 回填实读长度（HEAD 用 stat 值）。
+- 裁定 R3：`new URL` 对标准 scheme 会先归一 `.` / `..` 点段，`..` 用例以最终 403 为断言，`decodeSegments` 的 `..` / `.` 校验保留为纵深防御；反斜杠 / `%00` / 非法 percent 在自定义 scheme 下原样到 handler 逐段校验。
+
+### Task 5 修订（2026-12-25）
+
+- 裁定 R1：renderer 是 ESM（无 `__dirname`），契约锁读主进程源码改用 `path.join(process.cwd(), '../electron/src/main/files/…')`（计划里 `path.resolve(__dirname, …)` 作废）。
+
+### Task 9 修订（2026-12-25）
+
+- 裁定 R2：`computeTabScrollState` 以 Interfaces 的公式为准，计划 Step 1 的示例数值更正（`{300,600,300}` → 左可 / 右不可，`{100,600,300}` → 左右皆可）。
+- `CodeEditor` 的 ResizeObserver / 滚轮 effect 依赖多一个 `isEmptyEditor`（空态 ↔ 占位态 / 有 tab 态切换时滚动容器挂载 / 卸载，防旧溢出箭头残留；Task 9 评审认可、有测试）。
+- `.editor-tab-scroll` 刻意不写标准 `scrollbar-width: thin`——Chromium 下标准属性非 `auto` 会整组禁用 `::-webkit-scrollbar` 规则，4px 定值即失效。
+
+### Task 11 修订（2026-12-25）
+
+- `MarkdownPreview` 外层用 `flex-1 min-h-0 overflow-y-auto`（计划字面是 `h-full overflow-y-auto`——`PreviewPane` 是 `flex flex-col`，`flex-1 min-h-0` 才能吃满并内部滚动）。
+- `MarkdownBody` 在 `fileContext` 下补 `urlTransform`：`data:` / `blob:` 图片 src 原样放行，其余走 `defaultUrlTransform`（`javascript:` 仍被 sanitize）。
+
+### Task 12 修订（2026-12-25）
+
+- fix round 1（`b7261079`）：`PreviewPane` 给 `SvgPreview` / `ImagePreview` 加 `key={tab.filePath}`——换文件即换实例，图片失败态不带到下一张；`SvgPreview` 同内容换文件也复位。
+
+### Task 13 修订（2026-12-25）
+
+- 控制器裁定：设计 §5.14 定值清单（负责人两轮确认）为权威；计划 Task 13 正文的旧容器示例类（`h-[32px]` / `justify-between` / `px-2`）是 Task 1 回填清单之前的旧稿、作废——已改准为 `h-10` / `px-3` / `justify-end` / `gap-2`、dirty 提示 `text-xs leading-4 text-status-warning`、刷新按钮 `size="sm"` + `h-7 w-7 shrink-0`（按清单 28×28，twMerge 取后者）。
+
+### Task 15 修订（2026-12-25）
+
+- 文档回填：设计 / 计划两行进 `AGENTS.md` 关键文档；门禁数字回填 `AGENTS.md` / `CHANGELOG.md` 与消费面矩阵 W5；设计稿状态行改为「已实施（Task 16 真机验收待执行）」。
+- 遗留 Minor（Task 2–14 评审台账）不随 Task 15 修，全表列在消费面矩阵「W5 备注 · 遗留 Minor」供整分支评审分诊。
