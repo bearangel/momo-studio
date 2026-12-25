@@ -1385,3 +1385,76 @@ describe('AgentRunner process-op Windows 路由与错误透传', () => {
     }
   });
 });
+
+// === update_task / cancel_task 的 task-op 桥路由（2026-12-24 agent 修改与取消看板任务：Task 8 增 op、Task 9 补路由锁） ===
+// 两个 op 在主进程侧经动态 import 的 agent-task-edit 执行（agent 改任务 / 取消只在主进程做得到）：
+// 应答原路回送、载荷是真落库结果；未知 op 路径由上方既有用例锁住。
+describe('AgentRunner task-op 桥路由：update_task / cancel_task', () => {
+  let runner: AgentRunner | undefined;
+
+  beforeEach(() => {
+    setupDb();
+  });
+
+  afterEach(() => {
+    runner?.destroy();
+    runner = undefined;
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('update_task / cancel_task 经主进程入口执行 → 应答原路回送（改标题真落库 / 取消走取消单点）', async () => {
+    const child = mkMockChild();
+    const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+    await warmPool.warm('inst1');
+    runner = mkRunner(warmPool);
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: '!r:home',
+      body: 'x',
+      streamSessionId: 'ss-taskop-edit',
+    });
+    const handler = getMessageHandler(child);
+    const waitReply = async (requestId: string): Promise<{ ok?: boolean; payload?: unknown; error?: string }> => {
+      let reply: { ok?: boolean; payload?: unknown; error?: string } | undefined;
+      await vi.waitFor(
+        () => {
+          const calls = (child.send as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+          reply = calls.find(
+            (m) =>
+              (m as { type?: string }).type === 'task-op:result' &&
+              (m as { requestId?: string }).requestId === requestId,
+          ) as typeof reply;
+          expect(reply).toBeDefined();
+        },
+        10_000,
+      );
+      return reply!;
+    };
+
+    const t = insertTask({ workspaceId: 'ws1', title: '原标题', creatorUserId: '@owner:home' });
+
+    handler({
+      type: 'task-op',
+      requestId: 'req-upd',
+      op: 'update_task',
+      input: { taskId: t.id, workspaceId: 'ws1', patch: { title: '新标题' } },
+    });
+    const upd = await waitReply('req-upd');
+    expect(upd.ok).toBe(true);
+    expect(upd.payload).toMatchObject({ id: t.id, title: '新标题', queued: false });
+    expect(getTask(t.id)!.title).toBe('新标题');
+
+    handler({
+      type: 'task-op',
+      requestId: 'req-cancel',
+      op: 'cancel_task',
+      input: { taskId: t.id, workspaceId: 'ws1' },
+    });
+    const cancelled = await waitReply('req-cancel');
+    expect(cancelled.ok).toBe(true);
+    expect(cancelled.payload).toEqual({ id: t.id, status: 'cancelled' });
+    expect(getTask(t.id)!.status).toBe('cancelled');
+  });
+});
