@@ -470,3 +470,21 @@ it('execute cancel_task：取消成功返回 { id, status } 且同样附未挂�
 
 - 计划完成后由负责人走隔离真机验收（设计 §11 的十项）与最终评审；真实模型下「选 update_task 而不是 create_task」需负责人用真实模型确认。
 - 扫描面之外本次不动：`renderer/` 源码、`task-companions`、`preload` / `types.d.ts`、hub 跨节点同步。
+
+---
+
+## 执行期核对（2026-12-25）
+
+11 个任务全部完成，逐任务独立评审通过（0 Critical / 0 Important；Task 5 经一轮修复）。代码提交 `b8f81c1b..508c5fdd`（含终审修复波 `508c5fdd`，其后为文档回填）；设计稿附录 C 已回填实施期修订。各任务提交段：T1 `da890ea3..b8f81c1b`、T2 `b8f81c1b..16cad507`、T3 `16cad507..4c2bad67`、T4 `4c2bad67..f99c4ed7`、T5 `f99c4ed7..3b0f83d8`（含修复轮）、T6 `3b0f83d8..a109d5e6`、T7 `a109d5e6..c4a15175`、T8 `c4a15175..b12752e7`、T9 `b12752e7..fd7d9841`、T10 `fd7d9841..c6ab9a3c`、T11 `c6ab9a3c..c63c23ca`。
+
+与计划的出入（均已记入设计稿附录 C）：
+
+- **F1**：`taskTargetError` 新增会话归属判据（并随终审修复波补团队归属判据），executor 对跨空间目标转 `failed`——既有被测行为不变，只新增这一条拒绝。
+- `isCrossNodeRouting` 从 `task/update-service.ts` 导出（`createTaskFromForm` 仍用）。
+- **T5（R-T5-1）**：事务内次序定为 `setTaskRelations` → `groupId` → `applyTaskUpdate`（关系写失败 / 回滚不通知调度器），关系被触碰且提交成功后事务外补一次 `notifyExecutor`；字段 + 关系同笔成功时通知两次（去抖无害）。`groupId` / `parentTaskId` 空白串也拒（比 brief 略严）。T5 修复轮另补回滚鉴别力锁（关系 + 分组已写后非法循环规则抛错 → 一并回滚）与变异自证。
+- **T9-1**：`execute` 里未挂靠警示应为 `!hasPendingUserTodos(ctx.streamSessionId)`（brief 代码片段漏 `!`，按 brief 测试要求与 `create_task` 先例实现）。
+- **T10-1**：098 测试的 D/E/F 与末位哨兵改指 099（A–C 断言不动）；另更新 3 个 builtin 版本锁测试与 9 个末位迁移哨兵测试（新事实更新，非放宽）。F2：preset 测试按实际存在的 `builtin-yaml-tier1` / `preset-consistency` 执行。
+- **终审修复波（`508c5fdd`）**：D11 团队归属判据（`team.ts` 导出 `getTeamWorkspaceId`；`目标团队不属于本工作空间` 人话拒绝；去掉 assignee 早退）+ 三选一互斥闸（不让 SQLite 触发器文案冒到用户面前）；`queue: true` 无指派对象 → 不入队 + `note`；cancel 路径工作空间拒绝文案改「不能取消」；外层事务改 `.immediate()`（BEGIN IMMEDIATE）；补 W3 消费面锁（`task-tools-context.test.ts` update_task / cancel_task 的 workspaceId 只认 `ToolContext`）、源码锁正锚与任意前缀静态导入扫描；补 targets 跨空间团队、queue 无目标 note、cron 对齐后 `schedule.nextRuns` 断言。
+- **门禁（2026-12-25 终审修复波之后在 `508c5fdd` 上；先 `pnpm build`，两个 workspace 依次各跑一遍）**：build / typecheck / lint 退 0；改动的 4 个测试文件手工 eslint 0/0；electron 824 文件 / 10170 用例（820 文件 / 10149 用例通过，1 失败 = 既有环境问题 `seatbelt-behavior.darwin.test.ts` 打开外部应用探针、本分支零 sandbox 改动，3 文件 / 20 用例平台条件跳过）；renderer 319 文件 / 5347 用例全绿。
+
+原计划文末的「交接备注」仍有效：隔离真机验收、真实模型下的工具选型与 Windows 实机待负责人执行。
