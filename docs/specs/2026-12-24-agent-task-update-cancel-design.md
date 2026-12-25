@@ -1,11 +1,11 @@
 # agent 修改与取消看板任务（`update_task` / `cancel_task`）设计
 
 - 日期：2026-12-24
-- 状态：设计稿（2026-12-25 定稿：Q-1 按设计者倾向定为「排队中的任务全字段可改」，待负责人实施前过目）
+- 状态：已实施（2026-12-25，分支 `feat/agent-task-update-cancel`）
 - 取舍一句话：**agent 建得了任务就改得了任务——两个能力工具经桥在主进程执行，字段校验与界面「编辑任务」共用一个函数；按任务阶段分档，验收方式与执行位置不开放**
 - 关联设计：派发链不是看板任务（`2026-11-29-dispatch-chain-off-task-board-design.md`）、任务生命周期 v2（`2026-11-13-task-human-loop-lifecycle-design.md`）、插件总闸（`2026-12-05-plugin-master-switch-agents-design.md`）、循环规则（`2026-12-07-cron-recurrence-design.md`）
 - 消费面矩阵：`.omo/feature-matrices/2026-12-24-agent-task-update-cancel.md`（gitignored）
-- 评审记录：附录 B（Builder Check 修订）、附录 C（实施期修订，实施时补）
+- 评审记录：附录 B（Builder Check 修订）、附录 C（实施期修订）
 
 ## 1. 背景与意图
 
@@ -296,6 +296,20 @@
 - **B9 漏了一处消费面**：`create-agent` 的工具速查表，矩阵与 §9 同步补上。
 - **Q-1（2026-12-25 定：保持宽）**：排队中的任务，agent 能不能全字段改——界面自 2026-09-30 起从 `assigned` 就锁定编辑，agent 分档表比界面宽。按负责人「继续」指示采纳设计者倾向：agent 全字段可改、界面不动。
 
-## 附录 C：实施期修订
+## 附录 C：实施期修订（2026-12-25）
 
-（实施时补。）
+- **Ruling F1（executor 判据）**：`taskTargetError` 按设计 D11 新增「目标会话不属于本工作空间」判据（以及终审修复波补的「目标团队不属于本工作空间」），executor 放行前做目标校验、不过即落 `failed`——executor 既有的被测行为不变，只新增这一条拒绝（跨空间会话 / 团队目标以前能跑、现在在 executor 处转 `failed`；这类配置本身是误配）。
+- **`isCrossNodeRouting` 导出**：Task 1 抽出 `update-service.ts` 时把 `isCrossNodeRouting` 一并导出（`task/create-status.ts` 的 `createTaskFromForm` 仍在用，行为不变）。
+- **T5 事务内次序与 `notifyExecutor`（R-T5-1）**：外层事务内的写入次序定为 `setTaskRelations`（自带嵌套事务，降级 SAVEPOINT）→ 直接 `updateTask` 写 `groupId` → `applyTaskUpdate`（循环规则校验 / 可用性 / 字段写入，内含 `notifyExecutor`）。关系写排在 `applyTaskUpdate` 之前，使存在性 / 自身 / 环检测的抛错在通知之前发生、回滚路径走不到通知；关系被触碰且事务提交成功后，再在事务外单独 `notifyExecutor()` 一次（回滚不通知）。已知现象：字段 + 关系同笔成功时 `notifyExecutor` 会被调两次（`applyTaskUpdate` 内一次 + 事务提交后一次，去抖无害，仅关系路径锁「恰好一次」）。
+- **字段校验严于 brief**：`groupId` / `parentTaskId` 是「null 或非空字符串」，只含空白的串也拒（比 brief 的「非空字符串」略严，文案为自拟；`groupId` 校验顺序：类型 → 三重纯读校验先于任何写）。
+- **T9-1（未挂靠警示）**：计划 Task 9 的 `execute` 代码片段里 `hasPendingUserTodos(ctx.streamSessionId)` 漏写 `!`——按 brief 测试要求「无挂靠时附 warning」与 `create_task` 先例，实现为 `!hasPendingUserTodos(...)` 并双向锁定（有挂靠不带 warning、无挂靠带 `SIDEEFFECT_UNLINKED_WARNING`）。
+- **T10-1（迁移测试改指 099）**：计划写「098 自己的测试不动」，但 098 测试的 D/E/F 断言对活目录（64 项）/ YAML 版本（2.6.0）/ 末位迁移（98）做断言，与「Task 10 后全部绿」矛盾——按 087 先例把 D/E/F 与末位哨兵改指 099（A–C 断言不动）；另更新 3 个 builtin 版本锁测试（`builtin` / `builtin-resync` / `builtin-shanhai`）与 9 个末位迁移哨兵测试（均为新事实更新，非放宽）。Ruling F2：plan 里猜的 preset 测试路径按实际存在的 `tests/agent/builtin-yaml-tier1.test.ts` 与 `tests/skill/preset-consistency.test.ts` 执行。
+- **终审修复波（2026-12-25，提交 `508c5fdd`）**：
+  - **D11 团队归属**：`agent/team.ts` 导出 `getTeamWorkspaceId(teamId)`；`taskTargetError` 对团队改为存在性 + 归属双判据——不存在仍报 `目标团队已解散: <id前12位>`，存在但属别的工作空间报 `目标团队不属于本工作空间: <id前12位>`；去掉 assignee 分支的提前 `return null`（其余目标列仍逐列校验），三目标全空判据相应改为 `assigneeAgentId` 也为空才成立。
+  - **三选一互斥闸**：`agentUpdateTask` 归一指派三列后先数非空个数，> 1 抛人话错误「指派对象只能指定一个：assigneeAgentId / targetTeamId / targetSessionId 三选一」（零写入，不让 SQLite 触发器原话「任务委派目标三列（agent/team/session）最多一个非空」成为用户文案）。
+  - **`queue: true` 但无指派对象**：草稿 + 无目标 + 显式 `queue: true` 时不入队（`queued: false`），`note` 为「任务未设置指派对象，无法入队；请同时指定 assigneeAgentId / targetTeamId / targetSessionId」。
+  - **取消路径文案**：`agentCancelTask` 工作空间归属拒绝改为「该任务不属于当前工作空间，不能取消」（`agentUpdateTask` 保持「不能修改」）。
+  - **外层事务改 `BEGIN IMMEDIATE`**：`agentUpdateTask` 的落库事务由 deferred 改 `.immediate()`（先读依赖图后写，按 AGENTS.md 口径防 `SQLITE_BUSY_SNAPSHOT`；嵌套的 `setTaskRelations` 事务降级为 SAVEPOINT，既有回滚用例不变）。
+  - **锁补强**：`task-tools-context.test.ts` 补消费面 W3 锁——`update_task` / `cancel_task` 的 `workspaceId` 只认 `ToolContext`（args 里的 `workspaceId` 对跨空间任务不作数、对本空间任务按不支持字段拒；`cancel_task` 同类）；`task-edit-source-lock.test.ts` 加正锚（同一判定体必须能检出 `updateTask(id, { status: 'x' })` 违规样本与 re-export / 多级路径导入样本）+ 静态导入扫描放宽到任意前缀路径（`from\s+['"][^'"]*agent-task-edit['"]` 等）；`targets.test.ts` / `agent-task-edit.test.ts` 补跨空间团队、三选一互斥、queue 无目标 note 与 `schedule.nextRuns` 从对齐后 `scheduledAt` 起算的断言。
+  - **变异自证**：临时去掉团队归属判据（只留存在性）→ `tests/task/targets.test.ts` 与 `tests/agent/tools/agent-task-edit.test.ts` 两条新用例红（2 failed / 61 passed），恢复后 4 文件 76 用例全绿。
+- **门禁取数（2026-12-25，终审修复波之后在 `508c5fdd` 上；先 `pnpm build`（`electron/dist/main/index.js` 13:03:00），两个 workspace 依次各跑一遍）**：`pnpm build` / `pnpm typecheck` / `pnpm lint` 退 0；改动的 4 个测试文件手工 eslint 0 errors / 0 warnings；`electron` 全量 **824 文件 / 10170 用例**（820 文件 / 10149 用例通过，1 文件 / 1 用例失败 = 既有环境问题 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起`，本分支零 sandbox 改动，3 文件 / 20 用例平台条件跳过；较修复波前 10162 净增 8 用例：agent-task-edit +3、targets +1、task-tools-context +3、source lock +1）；`renderer` **319 文件 / 5347 用例全绿**。

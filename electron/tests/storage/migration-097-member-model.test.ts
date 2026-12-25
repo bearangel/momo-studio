@@ -2,7 +2,7 @@
 //
 // 迁移 097 专项（成员级模型配置与会话临时模型，spec
 // docs/specs/2026-12-15-member-session-model-override-design.md §4 / §5.4）。锁什么：
-//   - 097 已注册进 MIGRATIONS：链升序且无重复（末位哨兵已随迁移 098 移交）
+//   - 097 已注册进 MIGRATIONS：链升序且无重复（末位哨兵已随迁移 099 移交）
 //   - workspace_agent_members 加四列：model_provider_id / model_name / thinking_json
 //     （成员级配置，NULL = 跟随定义）+ api_key_override_provider_id（覆盖密钥所属供应商）；
 //     存量成员四列读出 NULL
@@ -118,9 +118,9 @@ function countOverrides(db: DB): number {
 }
 
 describe('migration 097 —— 成员模型配置列、密钥归属列与会话临时模型表', () => {
-  it('097 注册在 MIGRATIONS，链升序且无重复（末位哨兵随 098 落地移交）', () => {
+  it('097 注册在 MIGRATIONS，链升序且无重复（末位哨兵随 099 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(98); // 末位哨兵随迁移 098（Momo 技能包安装工具回填）落地移交
+    expect(versions.at(-1)).toBe(99); // 末位哨兵随迁移 099（Momo 看板任务修改 / 取消工具回填）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
     // 版本有序（runner 依赖升序执行）

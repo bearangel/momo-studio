@@ -29,8 +29,7 @@ import { getDb } from '../storage/db';
 import { getTask, type TaskRow } from '../storage/tasks/repo';
 import { markSessionQueued, markTaskFailed } from './lifecycle-runs';
 import { startTask } from './starter';
-import { teamExists } from '../agent/team';
-import { getSession } from '../storage/sessions/repo';
+import { taskTargetError } from './targets';
 import { getGlobalSettings } from '../settings/crud';
 import { isLaneOccupied } from '../agent/session-lane';
 import { dispatchGate } from '../agent/dispatch-concurrency-gate';
@@ -148,7 +147,7 @@ export class TaskExecutor {
       logger.info('executor 跳过：接待者所属插件在本工作空间已停用', { taskId: task.id });
       return false;
     }
-    const invalid = validateTarget(task);
+    const invalid = taskTargetError(task);
     if (invalid) {
       failQuietly(task.id, invalid);
       return false;
@@ -286,31 +285,6 @@ function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | n
   for (const r of rows) {
     const t = getTask(r.id);
     if (t && (t.status === 'assigned' || t.status === 'session_queued')) return t; // SELECT 与读取间竞态防御
-  }
-  return null;
-}
-
-/** 目标有效性校验：返回错误文案（null = 通过）。spec §9 边界表 */
-function validateTarget(task: TaskRow): string | null {
-  if (task.assigneeAgentId) {
-    const member = getDb()
-      .prepare(
-        `SELECT 1 FROM workspace_agent_members WHERE instance_id = ? AND workspace_id = ?`,
-      )
-      .get(task.assigneeAgentId, task.workspaceId);
-    if (!member) return `指派 agent 已不在工作空间: ${task.assigneeAgentId.slice(0, 12)}`;
-    return null;
-  }
-  if (task.targetTeamId && !teamExists(task.targetTeamId)) {
-    return `目标团队已解散: ${task.targetTeamId.slice(0, 12)}`;
-  }
-  if (task.targetSessionId && !getSession(task.targetSessionId)) {
-    return `目标会话不存在: ${task.targetSessionId.slice(0, 12)}`;
-  }
-  // 三目标列全空（手动 transition 产出的无目标 assigned 边角）：自动放行只会
-  // 静默新建会话无人接待——明示失败，用户可在 UI 看到原因
-  if (!task.targetTeamId && !task.targetSessionId) {
-    return '任务无委派目标，无法自动执行';
   }
   return null;
 }

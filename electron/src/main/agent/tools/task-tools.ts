@@ -3,12 +3,14 @@
 // 任务工具（v2 B10 + 任务生命周期 v2 Task 14）——暴露给 agent 用，让 agent 能读
 // 任务上下文、创建任务、发起人工请求、提交验收、标记失败。
 //
-// 13 个工具定义的语义（complete_task 是 submit_task 的废弃别名）：
+// 15 个工具定义的语义（complete_task 是 submit_task 的废弃别名）：
 //   - read_task(taskId)             → TaskContext 摘要（go through MemoryProvider）
 //   - read_task_history(taskId)     → execution_room 内的 messages
 //   - read_task_progress(taskId)    → task 关联的所有 message_events
 //   - list_delegation_targets()     → 三类委派目标清单（agent 成员 / 团队 / 会话）
 //   - create_task(input)            → 新建任务（K1 落态：有目标 assigned、否则 draft——pending 已随迁移 051 退役）
+//   - update_task(taskId, …)        → 修改已有看板任务（分档 + 指派对象替换 + 入队；能力工具）
+//   - cancel_task(taskId)           → 取消已有看板任务（走 cancelTask 取消单点；能力工具）
 //   - request_human(kind,title,...) → 发起人工请求（question/manual_action），任务挂等人体
 //   - request_adjudication(title,prompt) → dispatch 子任务中把问题呈报队长裁决（机制工具）
 //   - submit_task(taskId,summary)   → 提交验收（两段式第一段：任务 submitted，验收权在发起方）
@@ -91,8 +93,11 @@ import { parseStringArg } from './shared/arg-parse';
 import { hasPendingUserTodos } from './todo-tools';
 import { SIDEEFFECT_UNLINKED_WARNING } from './shared/mandate-warning';
 import {
+  requestCancelTask,
   requestCreateRouted,
-  requestListWorkgroups } from './task-ipc-bridge';
+  requestListWorkgroups,
+  requestUpdateTask,
+} from './task-ipc-bridge';
 
 /**
  * read_task 的返回结构（task 上下文摘要）。
@@ -957,11 +962,14 @@ export function scheduleEcho(
 
 /**
  * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
- * 13 个工具定义 read_task / read_task_history / read_task_progress /
- *   list_delegation_targets / create_task / request_human / request_adjudication /
+ * 15 个工具定义 read_task / read_task_history / read_task_progress /
+ *   list_delegation_targets / create_task / update_task / cancel_task /
+ *   request_human / request_adjudication /
  *   submit_task / complete_task（submit 的废弃别名）/ fail_task / list_tasks /
  *   list_task_groups / list_workgroups。accept_task / reject_task 已随派发链摘出
  *   任务看板 P2 删除（验收只属于用户任务，由验收卡与 hub task.accept / reject 承接）。
+ *   update_task / cancel_task 是能力工具（非协作机制工具、defaultOn=false；设计
+ *   2026-12-24 agent 修改与取消看板任务 §5）。
  *
  * 结果通过 JSON.stringify 回给 LLM（message 数据天然是结构化的，JSON 表达最清晰）。
  */
@@ -977,6 +985,8 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   list_task_groups: { displayName: '任务分组', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
   list_workgroups: { displayName: '工作组清单', category: '任务', categoryEmoji: '🗃️', defaultOn: true },
   create_task: { displayName: '在看板上建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  update_task: { displayName: '修改任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  cancel_task: { displayName: '取消任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
   request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, tier: 'mechanism' },
   submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
@@ -1035,7 +1045,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'create_task',
         description:
-          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id；有委派目标时 status=assigned 建即入队，未指派时 status=draft 且返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。',
+          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id；有委派目标时 status=assigned 建即入队，未指派时 status=draft 且返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。已有任务要改指派对象或内容（或要取消）用 update_task / cancel_task，不要用 create_task 重复创建。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1104,6 +1114,63 @@ export class TaskTools implements ToolModule {
             },
           },
           required: ['title'],
+        },
+      },
+      {
+        name: 'update_task',
+        description:
+          '修改已有看板任务：用户让你把已有任务指派给某个执行对象（agent / 团队 / 会话）、或修改任务内容时使用。已有任务要改指派对象或内容不要用 create_task 重复创建——用本工具改原任务（取消已有任务用 cancel_task）。只传要改的字段，没传的不动。指派对象（assigneeAgentId / targetTeamId / targetSessionId）是替换语义：三者任一被传入时，指派对象就以本次传入为准（没传的另两个清空）；传 null 表示清空该列；三者都没传则不动。queue（入队）：缺省——本次带了任一指派键才会把草稿任务入队；true——显式要求入队；false——留在草稿不入队。分档：未开工（draft / assigned）可改全部字段；已开工（session_queued / in_progress / waiting_human / paused）只能改 title、priority、deadlineAt；待验收（submitted）与已结束（completed / failed / cancelled）不能改；跨节点与待派发任务（pending 等）不支持。验收方式（acceptancePolicy / autoAccept）与执行位置（routing）建后改不了。换人（更换执行对象）请先 cancel_task 取消原任务再新建并指派。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '任务 ID（精确匹配；先 list_tasks 查真实 ID）' },
+            title: { type: 'string', description: '新标题（不能为空或空白）' },
+            description: { type: 'string', description: '新描述（传 "" 清空）' },
+            priority: { type: 'number', description: '新优先级（整数）' },
+            deadlineAt: { type: 'number', description: '新截止时间（毫秒时间戳；传 null 清空）' },
+            scheduledAt: { type: 'number', description: '新计划开始时间（毫秒时间戳；传 null 清空）' },
+            recurrenceRule: {
+              type: 'string',
+              description: '新循环规则（与 create_task 同一套规则；传 null 清空；值变化才校验）',
+            },
+            groupId: { type: 'string', description: '看板分组 ID（传 null 清空；先 list_task_groups 查真实 ID）' },
+            dependsOn: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '依赖任务 ID 列表（全量替换；传 [] 清空）',
+            },
+            parentTaskId: { type: 'string', description: '父任务 ID（传 null 清空）' },
+            assigneeAgentId: {
+              type: 'string',
+              description: '指派目标 agent 的 instance ID（替换语义：传 null 清空；先 list_delegation_targets 查真实 ID）',
+            },
+            targetTeamId: {
+              type: 'string',
+              description: '指派目标 team ID（替换语义：传 null 清空；先 list_delegation_targets 查真实 ID）',
+            },
+            targetSessionId: {
+              type: 'string',
+              description: '指派目标 session ID（替换语义：传 null 清空；先 list_delegation_targets 查真实 ID）',
+            },
+            queue: {
+              type: 'boolean',
+              description:
+                '草稿任务是否入队：缺省 = 仅本次带了指派键才入队；true = 显式要求入队；false = 留在草稿不入队。对非草稿任务无意义',
+            },
+          },
+          required: ['taskId'],
+        },
+      },
+      {
+        name: 'cancel_task',
+        description:
+          '取消已有看板任务：用户让你取消某条任务时使用。在跑的任务会中断执行（中止当前执行流、落定在途派发链），当前这一轮也可能一起被中止。待验收（submitted）的任务不能由 agent 取消——请用户在看板通过或打回；已结束（completed / failed / cancelled）的任务不能取消；跨节点与待派发任务不支持。换人（更换执行对象）请先取消原任务再新建并指派。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '任务 ID（先 list_tasks 查真实 ID）' },
+          },
+          required: ['taskId'],
         },
       },
       {
@@ -1348,6 +1415,8 @@ export class TaskTools implements ToolModule {
       name === 'read_task_progress' ||
       name === 'list_delegation_targets' ||
       name === 'create_task' ||
+      name === 'update_task' ||
+      name === 'cancel_task' ||
       name === 'request_human' ||
       name === 'request_adjudication' ||
       name === 'submit_task' ||
@@ -1466,6 +1535,50 @@ export class TaskTools implements ToolModule {
           return JSON.stringify({ ...result, schedule, warning: SIDEEFFECT_UNLINKED_WARNING });
         }
         return JSON.stringify({ ...result, schedule });
+      }
+      case 'update_task': {
+        // 修改已有看板任务（设计 2026-12-24 agent 修改与取消看板任务 §5.1）：
+        // 工具层只做入参归一，校验 / 分档 / 落库 / 入队都在主进程入口 agentUpdateTask
+        // （runtime 子进程内经 task-op 桥代理主进程；非 fork 环境动态 import 本地入口
+        // ——不静态 import 防模块环，同 defaultPorts 先例）
+        const taskId = parseStringArg(args.taskId, 'taskId');
+        if (args.queue !== undefined && typeof args.queue !== 'boolean') {
+          throw new Error('queue 必须是布尔值');
+        }
+        // taskId / queue 之外的键整包作为 patch 交给主进程入口做白名单与分档
+        const { taskId: _t, queue: _q, ...patch } = args;
+        const input = {
+          taskId,
+          workspaceId: ctx.workspaceId,
+          roomId: ctx.roomId,
+          ...(typeof args.queue === 'boolean' ? { queue: args.queue } : {}),
+          patch,
+        };
+        const result = inRuntimeChild()
+          ? await requestUpdateTask(input)
+          : await (await import('./agent-task-edit')).agentUpdateTask(input);
+        // 未挂靠警示（与 create_task 同款，设计 §5.1）：本轮没有 source=user 待办挂靠时附 warning
+        return JSON.stringify(
+          !hasPendingUserTodos(ctx.streamSessionId)
+            ? { ...result, warning: SIDEEFFECT_UNLINKED_WARNING }
+            : result,
+        );
+      }
+      case 'cancel_task': {
+        // 取消已有看板任务（设计 2026-12-24 §6「取消」）：取消单点只有在主进程做得到
+        // （中止执行流 / 落定在途派发链），runtime 子进程内经桥代理；
+        // 非 fork 环境动态 import 本地入口（同 update_task）
+        const taskId = parseStringArg(args.taskId, 'taskId');
+        const input = { taskId, workspaceId: ctx.workspaceId, roomId: ctx.roomId };
+        const result = inRuntimeChild()
+          ? await requestCancelTask(input)
+          : await (await import('./agent-task-edit')).agentCancelTask(input);
+        // 未挂靠警示（与 create_task 同款）：本轮没有 source=user 待办挂靠时附 warning
+        return JSON.stringify(
+          !hasPendingUserTodos(ctx.streamSessionId)
+            ? { ...result, warning: SIDEEFFECT_UNLINKED_WARNING }
+            : result,
+        );
       }
       case 'request_human': {
         // 服务端角色闸（队长或执行者可调；子 agent 一律拒绝——问题须呈报队长裁决）

@@ -55,6 +55,8 @@ bash 工具执行，受 bash 既有防线约束（OS 沙箱 / 环境变量白名
 - todowrite：全量替换任务清单（source=user 是本轮授权依据）
 - list_delegation_targets：列出可指派的委派目标（create_task 前必查真实 ID）
 - create_task：创建任务（本机指派或跨节点路由二选一）
+- update_task：修改已有任务（改派 / 改字段 / 入队）
+- cancel_task：取消已有任务
 - read_task：读任务详情与执行历史摘要
 - read_task_history：读任务执行室 IM 消息历史
 - read_task_progress：读任务执行进度流（message_events 全量）

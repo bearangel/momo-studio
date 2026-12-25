@@ -37,12 +37,15 @@ describe('tools/catalog 派生常量', () => {
   it('ALL_BUILTIN_TOOLS 不含 accept_task / reject_task（验收只属于用户任务，由验收卡承接——派发链摘出任务看板 P2）', () => {
     expect(ALL_BUILTIN_TOOLS).not.toContain('accept_task');
     expect(ALL_BUILTIN_TOOLS).not.toContain('reject_task');
-    expect(ALL_BUILTIN_TOOLS).toHaveLength(64);
+    // update_task / cancel_task（2026-12-24 agent 修改与取消看板任务）：两个能力工具进全集
+    expect(ALL_BUILTIN_TOOLS).toContain('update_task');
+    expect(ALL_BUILTIN_TOOLS).toContain('cancel_task');
+    expect(ALL_BUILTIN_TOOLS).toHaveLength(66);
   });
 
   // 打开外部应用申请工具（2026-12-24 设计 §5.4，评审修订 R1）：独立登记，不进目录全集
   it('request_open_external 不在 ALL_BUILTIN_TOOLS 与 selectableToolCatalog；注册表 = 无条件模块 + 平台模块（平台模块目录条目为空）', () => {
-    expect(ALL_BUILTIN_TOOLS).toHaveLength(64);
+    expect(ALL_BUILTIN_TOOLS).toHaveLength(66);
     expect(ALL_BUILTIN_TOOLS).not.toContain(REQUEST_OPEN_EXTERNAL_TOOL_NAME);
     expect(selectableToolCatalog().map((e) => e.name)).not.toContain(
       REQUEST_OPEN_EXTERNAL_TOOL_NAME,

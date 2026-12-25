@@ -18,10 +18,11 @@ import {
   migration087,
   MOMO_P2_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/087_momo_acceptance_tools';
-// 末位哨兵已随迁移 098（Momo 技能包安装工具回填，63 → 64，技能包安装通道）移交：用例 D 的
-// 「与 ALL_BUILTIN_TOOLS 全集一致」改指 098 冻结名单（经 090：Momo 验收工具删除，65 → 63，
-// 派发链摘出任务看板 P2）；本文件 65 项名单与 SQL 保持冻结——用例 A-C 仍锁 087 自身行为
-import { MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/098_momo_install_skill_tool';
+// 末位哨兵已随迁移 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）移交：
+// 用例 D 的「与 ALL_BUILTIN_TOOLS 全集一致」改指 099 冻结名单（经 098：Momo 技能包安装工具回填，
+// 63 → 64；经 090：Momo 验收工具删除，65 → 63，派发链摘出任务看板 P2）；本文件 65 项名单与 SQL
+// 保持冻结——用例 A-C 仍锁 087 自身行为
+import { MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/099_momo_task_edit_tools';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-mig087-test-${Date.now()}-${process.pid}`);
 
@@ -97,12 +98,12 @@ describe('migration 087 Momo 裁决/验收三工具回填（62 → 65）', () =>
     expect(readTools('momo')).toEqual(first);
   });
 
-  it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致；名单已随 098 移交）', () => {
-    expect([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
+  it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致；名单已随 099 移交）', () => {
+    expect([...MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
     // 冻结名单文档声称「顺序即落库顺序」——与 catalog 注册顺序（模块注册序）锁死
-    expect([...MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
-    expect(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).toHaveLength(64);
-    expect(new Set(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_INSTALL_SKILL_ALL_BUILTIN_TOOL_REFS.length);
+    expect([...MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
+    expect(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS).toHaveLength(66);
+    expect(new Set(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS.length);
   });
 
   it('用例 E：087 注册在迁移链中（末位哨兵随 088 落地移交其测试，070→080→082→083→084→085→086 先例）', () => {

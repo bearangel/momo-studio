@@ -806,10 +806,12 @@ export class AgentRunner {
 
   /**
    * task-op 请求路由回程（routeProcessOpToChild 同型）：list_workgroups /
-   * create_routed 在主进程侧执行（hub 连接 + 派发管线只活在主进程）。
-   * task-tools 经动态 import 解析——静态链会经 dispatch-ports → task/
-   * ipc.handlers 回指 agent/tools 构成模块环（2026-11-09 实测）。失败统一
-   * 序列化 {ok:false, error}；child.send 失败只记日志（子进程侧 30s 超时兜底）。
+   * create_routed / update_task / cancel_task 在主进程侧执行（hub 连接 + 派发管线
+   * 只活在主进程；agent 改任务 / 取消任务同样只在主进程）。
+   * task-tools 与 agent-task-edit 经动态 import 解析——静态链会经 dispatch-ports →
+   * task/ipc.handlers 回指 agent/tools 构成模块环（2026-11-09 实测），且
+   * runtime 子进程静态图不得混入 agent-task-edit（含 task/lifecycle 宽闭包）。
+   * 失败统一序列化 {ok:false, error}；child.send 失败只记日志（子进程侧 30s 超时兜底）。
    */
   private async routeTaskOpToChild(child: ChildProcess, msg: unknown): Promise<void> {
     const m = msg as { requestId?: unknown; op?: unknown; input?: unknown };
@@ -821,6 +823,12 @@ export class AgentRunner {
         outcome = { ok: true, payload: await taskTools.listWorkgroups() };
       } else if (m.op === 'create_routed') {
         outcome = { ok: true, payload: await taskTools.createTask(m.input as never) };
+      } else if (m.op === 'update_task' || m.op === 'cancel_task') {
+        const mod = await import('./tools/agent-task-edit');
+        outcome =
+          m.op === 'update_task'
+            ? { ok: true, payload: await mod.agentUpdateTask(m.input as never) }
+            : { ok: true, payload: await mod.agentCancelTask(m.input as never) };
       } else {
         outcome = { ok: false, error: `未知 task-op: ${String(m.op)}` };
       }
