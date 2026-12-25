@@ -230,4 +230,172 @@ describe('editor.store', () => {
       expect(useEditorStore.getState().pendingFileNotice).toBeNull();
     });
   });
+
+  describe('预览 tab 扩展（previewKind / view / setTabView / closeAllTabs）', () => {
+    it('openFile 带 opts 初始化 previewKind 与 view', () => {
+      const { openFile } = useEditorStore.getState();
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'preview' });
+      const tab = useEditorStore.getState().tabs[0]!;
+      expect(tab).toEqual({
+        filePath: 'docs/a.md',
+        content: '# x',
+        dirty: false,
+        previewKind: 'markdown',
+        view: 'preview',
+      });
+    });
+
+    it('openFile 不带 opts 的新 tab 不写 previewKind / view 字段（既有形状不变）', () => {
+      const { openFile } = useEditorStore.getState();
+      openFile('a.ts', 'code');
+      const tab = useEditorStore.getState().tabs[0]!;
+      expect(tab).toEqual({ filePath: 'a.ts', content: 'code', dirty: false });
+      expect('previewKind' in tab).toBe(false);
+      expect('view' in tab).toBe(false);
+    });
+
+    it('openFile 带 previewKind 但缺省 view 时不写 view 字段', () => {
+      const { openFile } = useEditorStore.getState();
+      openFile('img.png', '', undefined, { previewKind: 'image' });
+      const tab = useEditorStore.getState().tabs[0]!;
+      expect(tab.previewKind).toBe('image');
+      expect('view' in tab).toBe(false);
+    });
+
+    it('已存在该 filePath 时只激活：不改 view、不改 content、tabs 仍 1 条', () => {
+      const { openFile, setActive } = useEditorStore.getState();
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'preview' });
+      openFile('other.ts', 'other');
+      setActive('other.ts');
+      openFile('docs/a.md', 'changed', undefined, { previewKind: 'markdown', view: 'source' });
+      const state = useEditorStore.getState();
+      expect(state.tabs).toHaveLength(2);
+      expect(state.activeTab).toBe('docs/a.md');
+      const tab = state.tabs.find((t) => t.filePath === 'docs/a.md')!;
+      expect(tab.view).toBe('preview');
+      expect(tab.content).toBe('# x');
+    });
+
+    it('setTabView 对 markdown / html / svg 生效（正反切换）', () => {
+      const { openFile, setTabView } = useEditorStore.getState();
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'preview' });
+      openFile('page.html', '<p/>', undefined, { previewKind: 'html', view: 'preview' });
+      openFile('icon.svg', '<svg/>', undefined, { previewKind: 'svg', view: 'preview' });
+
+      setTabView('docs/a.md', 'source');
+      expect(useEditorStore.getState().tabs.find((t) => t.filePath === 'docs/a.md')!.view).toBe(
+        'source',
+      );
+      setTabView('docs/a.md', 'preview');
+      expect(useEditorStore.getState().tabs.find((t) => t.filePath === 'docs/a.md')!.view).toBe(
+        'preview',
+      );
+
+      setTabView('page.html', 'source');
+      expect(useEditorStore.getState().tabs.find((t) => t.filePath === 'page.html')!.view).toBe(
+        'source',
+      );
+      setTabView('icon.svg', 'source');
+      expect(useEditorStore.getState().tabs.find((t) => t.filePath === 'icon.svg')!.view).toBe(
+        'source',
+      );
+    });
+
+    it('setTabView 对 image tab no-op', () => {
+      const { openFile, setTabView } = useEditorStore.getState();
+      openFile('img.png', '', undefined, { previewKind: 'image' });
+      const before = useEditorStore.getState();
+      setTabView('img.png', 'source');
+      const after = useEditorStore.getState();
+      expect(after.tabs).toBe(before.tabs);
+      expect(after.tabs[0]!.view).toBeUndefined();
+    });
+
+    it('setTabView 对普通文本 tab / 不存在的文件 no-op', () => {
+      const { openFile, setTabView } = useEditorStore.getState();
+      openFile('a.ts', 'code');
+      const before = useEditorStore.getState();
+      setTabView('a.ts', 'preview');
+      expect(useEditorStore.getState().tabs).toBe(before.tabs);
+      expect(useEditorStore.getState().tabs[0]!.view).toBeUndefined();
+
+      setTabView('nope.md', 'source');
+      expect(useEditorStore.getState().tabs).toBe(before.tabs);
+    });
+
+    it('未绑定工作空间时 setTabView no-op（防御锁）', () => {
+      useEditorStore.setState({ currentWorkspaceId: null, tabs: [], activeTab: null });
+      const before = useEditorStore.getState();
+      useEditorStore.getState().setTabView('docs/a.md', 'source');
+      expect(useEditorStore.getState().tabs).toBe(before.tabs);
+    });
+
+    it('closeAllTabs 清空当前分片 tabs / activeTab / pendingFileNotice，别空间分片不动', () => {
+      const { setWorkspace, openFile, showFileNotice, closeAllTabs } = useEditorStore.getState();
+      setWorkspace('ws-a');
+      openFile('a.ts', 'a');
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'preview' });
+      showFileNotice({ kind: 'binary', filePath: 'img.png' });
+      setWorkspace('ws-b');
+      openFile('b.ts', 'b');
+
+      // 当前 ws-b：先造出占位再清空
+      showFileNotice({ kind: 'binary', filePath: 'b.png' });
+      closeAllTabs();
+      let state = useEditorStore.getState();
+      expect(state.tabs).toEqual([]);
+      expect(state.activeTab).toBeNull();
+      expect(state.pendingFileNotice).toBeNull();
+      // ws-b 分片自身也已清空
+      expect(state.byWorkspace['ws-b']).toEqual({
+        tabs: [],
+        activeTab: null,
+        pendingFileNotice: null,
+      });
+
+      // 切到 ws-a：分片原状不受影响（随后再切回 ws-b 仍是空的）
+      setWorkspace('ws-a');
+      state = useEditorStore.getState();
+      expect(state.tabs.map((t) => t.filePath)).toEqual(['a.ts', 'docs/a.md']);
+      expect(state.activeTab).toBe('docs/a.md');
+      expect(state.pendingFileNotice).toEqual({ kind: 'binary', filePath: 'img.png' });
+      setWorkspace('ws-b');
+      expect(useEditorStore.getState().tabs).toEqual([]);
+    });
+
+    it('未绑定工作空间时 closeAllTabs no-op（防御锁）', () => {
+      useEditorStore.setState({ currentWorkspaceId: null, tabs: [], activeTab: null });
+      const before = useEditorStore.getState();
+      useEditorStore.getState().closeAllTabs();
+      expect(useEditorStore.getState().tabs).toBe(before.tabs);
+      expect(useEditorStore.getState().byWorkspace).toBe(before.byWorkspace);
+    });
+
+    it('renameTab 对预览 tab 生效且保留 previewKind / view', () => {
+      const { openFile, renameTab } = useEditorStore.getState();
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'source' });
+      renameTab('docs/a.md', 'docs/b.md');
+      const state = useEditorStore.getState();
+      expect(state.tabs).toHaveLength(1);
+      const tab = state.tabs[0]!;
+      expect(tab.filePath).toBe('docs/b.md');
+      expect(tab.previewKind).toBe('markdown');
+      expect(tab.view).toBe('source');
+      expect(state.activeTab).toBe('docs/b.md');
+    });
+
+    it('closeTabIfPath 对预览 tab 生效', () => {
+      const { openFile, closeTabIfPath } = useEditorStore.getState();
+      openFile('docs/a.md', '# x', undefined, { previewKind: 'markdown', view: 'preview' });
+      openFile('img.png', '', undefined, { previewKind: 'image' });
+      closeTabIfPath('docs/a.md');
+      let state = useEditorStore.getState();
+      expect(state.tabs.map((t) => t.filePath)).toEqual(['img.png']);
+      expect(state.activeTab).toBe('img.png');
+      closeTabIfPath('img.png');
+      state = useEditorStore.getState();
+      expect(state.tabs).toEqual([]);
+      expect(state.activeTab).toBeNull();
+    });
+  });
 });
