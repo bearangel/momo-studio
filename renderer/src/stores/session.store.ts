@@ -8,8 +8,8 @@
 // v2.0 A 子系统：消息唯一真相源是 SQLite。
 //   - messages 表是消息正文（id / body / sender / createdAt...）
 //   - message_events 表是流式事件溯源（thinking_delta / tool_call_start...）
-//   - renderer 通过 stream-aggregator 的 aggregateEvents(events) 重建 StreamState
-//   - 实时显示（增量 events 推送）和重启显示（一次性 loadAll events）走同一份聚合逻辑
+//   - renderer 通过 stream-aggregator 的折叠重建 StreamState（实时：增量 push + snapshot；重启：aggregateEvents(events) 从头折叠）
+//   - 实时显示（增量 events 推送）和重启显示（一次性 loadAll events）共用同一个折叠
 //
 // 与 im.store 的差异：
 //   - IPC 全部走 ipc.session.*（list/get/send/getMessages/loadOlder）
@@ -700,7 +700,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const evMap = new Map(state.eventsByMessage);
       for (const e of batch) {
         let list = evMap.get(e.messageId);
-        if (list === undefined) {
+        if (list == null) {
           list = [];
           evMap.set(e.messageId, list);
         }
