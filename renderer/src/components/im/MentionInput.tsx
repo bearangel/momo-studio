@@ -31,16 +31,19 @@
 //   - 菜单键盘导航（2026-09-26 可用性 P0）：三类菜单统一为跨组扁平条目，
 //     ↑/↓ 循环移动高亮、Enter/Tab 选中、Esc 关闭（RichComposer onNavigate
 //     裁决 + onEnter 让位）；菜单有条目时 Enter 不发送
-//   - Kimi 式单一容器（v2.11.1 F3→v3）：RichComposer 无边框置于容器内，
-//     框内底行仅剩 📎 左下角（chips 已由编辑器内联 pill 取代）
-//   - 工具条选择按钮（2026-11-05 定案：零文本侵入 + 菜单内搜索）：InputToolbar
+//   - 悬浮输入框（2026-12-25 预览 .omo/previews/2026-12-25-session-input-floating-v3.html）：
+//     底部不再有通栏灰底 / 分隔线；外层透明 pb-4，内层列 w-[72%] mx-auto 居中
+//     悬浮卡片（rounded-xl border bg-surface-2 shadow-lg），内含 RichComposer、
+//     底行仅图标工具按钮组（InputToolbar，16px 图标 / 28×28 点击区 / Tooltip
+//     悬停名称）与右侧停止按钮；无成员按钮（标题胶囊开成员浮层）、无回形针
+//   - 工具按钮（2026-11-05 定案：零文本侵入 + 菜单内搜索）：InputToolbar
 //     五按钮经 session.store mentionTrigger 触发——直开对应菜单类型
 //     （agent/file/session→@ 统一菜单型、task→#、skill→/ 仅技能组），不向
 //     输入框插入任何触发符（放弃选择零残留）；限定菜单顶部有独立搜索框
 //     （scopeQuery，输入即过滤 + 键盘闭环），手动键入 @/#// 仍在会话框过滤
 //     （query 路径不变）；scope 随菜单生命周期清空（选中/Esc/发送/切会话/
 //     触发符失配），信号一次性消费防重挂载回放
-//   - 文件导入（预览方案 A/C）：📎 转为直接导入按钮 + 文件限定菜单底部固定
+//   - 文件导入（2026-12-25 起无回形针按钮）：文件限定菜单底部固定
 //     「从电脑导入…」条目 + 拖拽泛化（onDropFiles 全文件路由）——同一管线：
 //     图片扩展名走 image pill（降采样 + saveImage），其余 asset:importFile
 //     复制进 imports/ 后插 file pill（id=相对路径进序列化、label=文件名显示）
@@ -57,7 +60,6 @@ import {
   Loader2,
   Lock,
   MessagesSquare,
-  Paperclip,
   Pin,
   Square,
   Terminal,
@@ -74,6 +76,7 @@ import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isMemberOnline } from '../../lib/member-status';
 import { IconButton } from '../ui/IconButton';
+import { InputToolbar } from './InputToolbar';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
 import {
   draftToSegments,
@@ -1292,13 +1295,14 @@ export function MentionInput() {
   };
 
   return (
-    <div className="border-t border-subtle bg-surface-1 p-3 relative">
+    <div className="relative shrink-0 pb-4">
+      <div data-testid="composer-column" className="relative mx-auto w-[72%]">
       {/* 统一菜单（@ = agent+文件 / # = 任务 / = 命令+技能）：跨组扁平序列，
           组头分隔；键盘高亮 data-active，hover 同步索引 */}
       {menuOpen && (
         <div
           ref={menuListRef}
-          className="absolute bottom-full left-3 right-3 mb-1 border border-subtle bg-surface-1 rounded-lg shadow-lg py-1 max-h-48 overflow-auto z-50"
+          className="absolute bottom-full left-0 right-0 mb-2 border border-subtle bg-surface-1 rounded-lg shadow-lg py-1 max-h-48 overflow-auto z-50"
         >
           {mentionScope !== null && (
             <div className="px-2.5 py-1.5 border-b border-subtle sticky top-0 bg-surface-1">
@@ -1500,7 +1504,7 @@ export function MentionInput() {
       )}
 
       {commandHint && (
-        <div className="px-3 py-1 text-xs text-secondary border-t border-subtle">{commandHint}</div>
+        <div className="px-1.5 pb-1.5 text-xs text-secondary">{commandHint}</div>
       )}
 
       {/* 图片管线内联提示（上限拦截 / 落盘失败，transient 自动消失，spec §11） */}
@@ -1545,7 +1549,7 @@ export function MentionInput() {
       {sendError !== null && sendError.sessionId === activeSessionId && (
         <div
           data-testid="send-error-hint"
-          className="px-3 py-1 text-xs text-status-warning border-t border-subtle"
+          className="px-1.5 pb-1.5 text-xs text-status-warning"
         >
           <span className="inline-flex items-center gap-1">
             <TriangleAlert size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
@@ -1560,21 +1564,21 @@ export function MentionInput() {
       {sessionsHydrating ? (
         <div
           data-testid="composer-hydrating"
-          className="flex min-h-[42px] items-center rounded-lg border border-subtle px-3 text-[13px] text-disabled opacity-50"
+          className="flex min-h-[42px] items-center rounded-xl border border-subtle bg-surface-2 px-3 text-[13px] text-disabled opacity-50"
         >
           加载中…
         </div>
       ) : trackingReadOnly ? (
         <div
           data-testid="composer-readonly"
-          className="flex min-h-[42px] items-center gap-2 rounded-lg border border-subtle px-3 text-[13px] text-disabled opacity-50"
+          className="flex min-h-[42px] items-center gap-2 rounded-xl border border-subtle bg-surface-2 px-3 text-[13px] text-disabled opacity-50"
         >
           <Lock size={14} strokeWidth={1.75} aria-hidden />
           只读跟踪会话 · 操作经请求面板
         </div>
       ) : (
       <div
-        className={`relative rounded-lg border bg-surface-2 focus-within:border-focus transition-colors ${
+        className={`relative rounded-xl border bg-surface-2 shadow-lg dark:shadow-[0_12px_24px_-6px_rgba(0,0,0,0.55),0_4px_8px_-4px_rgba(0,0,0,0.45)] focus-within:border-focus transition-colors ${
           dragOver ? 'border-dashed border-focus' : 'border-subtle'
         }`}
         onDragEnter={(e) => {
@@ -1597,7 +1601,7 @@ export function MentionInput() {
         {dragOver && (
           <div
             data-testid="drop-hint"
-            className="absolute inset-0 z-10 rounded-lg bg-surface-active flex items-center justify-center gap-2 text-sm text-primary pointer-events-none"
+            className="absolute inset-0 z-10 rounded-xl bg-surface-active flex items-center justify-center gap-2 text-sm text-primary pointer-events-none"
           >
             <Upload
               size={16}
@@ -1647,17 +1651,10 @@ export function MentionInput() {
             closeMentionScope();
           }}
         />
-        <div className="flex items-end gap-2 px-2 pb-2">
-          {/* 📎 语义转换（2026-11-05 预览）：引用文件 → 从电脑导入——直接开系统
-              文件选择器（不再打开 @ 菜单）；图标保持 Paperclip 附件心智 */}
-          <IconButton
-            aria-label="从电脑导入"
-            title="从电脑导入"
-            disabled={!activeSessionId || readOnly}
-            onClick={openImportPicker}
-          >
-            <Paperclip size={16} strokeWidth={1.75} aria-hidden />
-          </IconButton>
+        <div className="flex items-end gap-1 px-2.5 pb-2.5">
+          {/* 工具按钮组（2026-12-25）：五个仅图标选择按钮 + Tooltip 悬停名称；
+              无成员按钮（标题胶囊开成员浮层）、无回形针（文件菜单底部「从电脑导入…」） */}
+          <InputToolbar disabled={!activeSessionId} />
           <input
             ref={fileInputRef}
             type="file"
@@ -1666,7 +1663,7 @@ export function MentionInput() {
             data-testid="import-file-input"
             onChange={handleImportChange}
           />
-          {/* 停止按钮（P2 停止切片）：底行最右端 ml-auto，与左侧回形针对称的
+          {/* 停止按钮（P2 停止切片）：底行最右端 ml-auto
               IconButton（ghost / 28px）+ Square 16/1.75，不带文字；hover 经
               className 覆盖 ghost 的 hover:text-primary 转状态红（预览合同
               .omo/previews/2026-11-25-stop-button.html A 组）；禁用态悬停不显
@@ -1685,6 +1682,7 @@ export function MentionInput() {
         </div>
       </div>
       )}
+      </div>
     </div>
   );
 }

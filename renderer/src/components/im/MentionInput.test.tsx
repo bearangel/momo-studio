@@ -419,11 +419,14 @@ describe('MentionInput 只读提示的两个变体（插件总闸 R10）', () =>
     expect(lock).not.toBeNull();
     expect(lock).toHaveAttribute('width', '12');
     expect(lock).toHaveAttribute('aria-hidden', 'true');
-    // 连带（既有行为）：输入框禁用 + 占位「会话只读」+ 回形针禁用
+    // 连带（既有行为）：输入框禁用 + 占位「会话只读」+ 五个工具按钮禁用；回形针已删除
     const el = editor();
     expect(el).toHaveAttribute('contenteditable', 'false');
     expect(el).toHaveAttribute('data-placeholder', '会话只读');
-    expect(screen.getByLabelText('从电脑导入')).toBeDisabled();
+    expect(screen.queryByLabelText('从电脑导入')).toBeNull();
+    for (const name of ['Agent', '技能', '文件', '会话', '任务']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+    }
   });
 
   it('成员全部移出 → 仍显示既有提示「会话成员已全部移出，会话只读（历史可查看）」', () => {
@@ -516,9 +519,12 @@ describe('MentionInput 委派跟踪只读态（T23）', () => {
     const locked = screen.getByTestId('composer-readonly');
     expect(locked).toHaveTextContent('只读跟踪会话 · 操作经请求面板');
     expect(locked.querySelector('svg')).toBeInTheDocument();
-    // 整体替换：无编辑面、无 📎 导入按钮（HumanRequestPanel 独立挂载不受影响）
+    // 占位框仍在 72% 输入列内
+    expect(locked.closest('[data-testid="composer-column"]')).toBeTruthy();
+    // 整体替换：无编辑面、无工具按钮、无回形针（HumanRequestPanel 独立挂载不受影响）
     expect(screen.queryByRole('textbox', { name: '消息输入框' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('从电脑导入')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Agent' })).not.toBeInTheDocument();
   });
 
   it('非跟踪会话（readOnly=false）→ 编辑面正常、无占位', () => {
@@ -535,7 +541,9 @@ describe('MentionInput 委派跟踪只读态（T23）', () => {
     sessionState.sessions = [];
     sessionState.loading = true;
     render(<MentionInput />);
-    expect(screen.getByTestId('composer-hydrating')).toHaveTextContent('加载中');
+    const hydrating = screen.getByTestId('composer-hydrating');
+    expect(hydrating).toHaveTextContent('加载中');
+    expect(hydrating.closest('[data-testid="composer-column"]')).toBeTruthy();
     expect(screen.queryByTestId('composer-readonly')).not.toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: '消息输入框' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('从电脑导入')).not.toBeInTheDocument();
@@ -920,9 +928,9 @@ describe('MentionInput 发送被拒提示（插件总闸 R10）', () => {
     await waitFor(() => expect(sessionState.sendMessage).toHaveBeenCalled());
   }
 
-  /** 输入框容器（RichComposer 外层的圆角边框容器） */
+  /** 输入框容器（RichComposer 外层的圆角边框容器；2026-12-25 悬浮卡片 rounded-xl） */
   function composerBox(): HTMLElement {
-    return editor().closest('.rounded-lg') as HTMLElement;
+    return editor().closest('.rounded-xl') as HTMLElement;
   }
 
   it('发送失败 → 输入框正上方出现提示行，文案 = 主进程返回的错误逐字；草稿恢复不变', async () => {
@@ -934,8 +942,8 @@ describe('MentionInput 发送被拒提示（插件总闸 R10）', () => {
     const hint = await screen.findByTestId('send-error-hint');
     // 文案逐字（图标 aria-hidden，不贡献文字）
     expect(hint.textContent).toBe(REJECTED);
-    // 样式（定值清单 §4）：外层块级整行宽；内层图标 + 文字
-    expect(hint.className).toBe('px-3 py-1 text-xs text-status-warning border-t border-subtle');
+    // 样式（2026-12-25 悬浮输入框定值）：输入列内、无 border-t；内层图标 + 文字
+    expect(hint.className).toBe('px-1.5 pb-1.5 text-xs text-status-warning');
     const inner = hint.firstElementChild as HTMLElement;
     expect(inner.className).toBe('inline-flex items-center gap-1');
     const icon = inner.querySelector('svg');
@@ -2191,9 +2199,31 @@ describe('MentionInput 句中 / 触发（v3.1：与 @/# 对称）', () => {
   });
 });
 
-// === Kimi 式单一容器（v2.11.1 F3→v3 pill 形态）：pills-in-editor + 📎 框内 ===
-describe('MentionInput Kimi 式容器（pill 时代形态）', () => {
-  it('选文件后 pill 渲染在编辑器内（pills-in-editor）；📎 仍在 .rounded-lg 容器框内', async () => {
+// === 悬浮输入框形态（2026-12-25）：pills-in-editor + 卡片底行仅图标工具（无回形针 / 无成员）===
+describe('MentionInput 悬浮输入框形态', () => {
+  it('外层透明 pb-4、输入列 w-[72%] mx-auto、卡片 rounded-xl + shadow；工具按钮在卡片内', () => {
+    render(<MentionInput />);
+    const card = editor().closest('.rounded-xl') as HTMLElement;
+    expect(card).toBeTruthy();
+    expect(card.className).toContain('bg-surface-2');
+    expect(card.className).toContain('shadow-lg');
+    const col = screen.getByTestId('composer-column');
+    expect(col.className).toContain('w-[72%]');
+    expect(col.className).toContain('mx-auto');
+    expect(col.className).toContain('relative');
+    expect(col.parentElement?.className).toContain('pb-4');
+    expect(col.parentElement?.className).not.toContain('border-t');
+    expect(col.parentElement?.className).not.toContain('bg-surface-1');
+    for (const name of ['Agent', '技能', '文件', '会话', '任务']) {
+      const btn = screen.getByRole('button', { name });
+      expect(card.contains(btn)).toBe(true);
+    }
+    expect(screen.queryByRole('button', { name: '成员' })).toBeNull();
+    expect(screen.queryByLabelText('从电脑导入')).toBeNull();
+    expect(screen.getByTestId('import-file-input')).toBeInTheDocument();
+  });
+
+  it('选文件后 pill 渲染在编辑器内（pills-in-editor）；工具按钮在悬浮卡片内', async () => {
     mockApi.file.searchNames.mockResolvedValue({
       hits: [{ path: 'a.ts', isDirectory: false }],
       truncated: false,
@@ -2202,25 +2232,30 @@ describe('MentionInput Kimi 式容器（pill 时代形态）', () => {
     typeInEditor(editor(), '@a');
     fireEvent.click(await screen.findByText('a.ts'));
     expect(editor().querySelector('[data-kind="file"]')).not.toBeNull();
-    expect(screen.getByLabelText('从电脑导入').closest('.rounded-lg')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '文件' }).closest('.rounded-xl')).toBeTruthy();
   });
 
-  it('📎（从电脑导入）点击打开系统文件选择器（hidden input），不再走菜单触发', () => {
+  it('文件菜单「从电脑导入…」点击 → hidden input click，不 bump 菜单触发', async () => {
     const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {});
-    render(<MentionInput />);
-    const btn = screen.getByLabelText('从电脑导入');
-    expect(btn.closest('.rounded-lg')).toBeTruthy();
-    fireEvent.click(btn);
-    // 语义转换（2026-11-05 预览）：直接开文件选择器，不 bump 菜单触发
+    mockApi.file.searchNames.mockResolvedValue({ hits: [], truncated: false, totalMatched: 0 });
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    expect(await screen.findByText('工作空间暂无文件')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('从电脑导入…'));
     expect(clickSpy).toHaveBeenCalledOnce();
     expect(sessionState.bumpMentionTrigger).not.toHaveBeenCalled();
     clickSpy.mockRestore();
   });
 
-  it('readOnly → 📎 禁用；chip 行退役后底行仅 📎', () => {
+  it('readOnly → 五个工具按钮禁用；无回形针、无移除 chip', () => {
     sessionState.activeSessionReadOnly = true;
     render(<MentionInput />);
-    expect((screen.getByLabelText('从电脑导入') as HTMLButtonElement).disabled).toBe(true);
+    for (const name of ['Agent', '技能', '文件', '会话', '任务']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+    }
+    expect(screen.queryByLabelText('从电脑导入')).toBeNull();
     expect(screen.queryByLabelText(/移除/)).toBeNull();
   });
 });
@@ -3703,7 +3738,7 @@ describe('MentionInput 任务直查（ipc.task.search 加载态 / 截断提示 /
       expect.objectContaining({ query: '订单' }),
     );
     await waitFor(() => expect(screen.queryByText('正在搜索任务…')).toBeNull());
-    expect(screen.getByText(/任务/)).toBeInTheDocument();
+    expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
   });
 
   it('防抖窗竞态（任务）：首查在防抖窗内返回旧项 → 被丢弃，不闪现旧列表、加载态保持', async () => {

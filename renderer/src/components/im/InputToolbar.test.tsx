@@ -54,7 +54,7 @@ function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
 
 const SELECTOR_LABELS = ['Agent', '技能', '文件', '会话', '任务'];
 const SELECTOR_TIPS = [
-  '选择要 @ 的 agent',
+  '选择 Agent',
   '选择技能',
   '引用文件 / 从电脑导入',
   '引用其他会话',

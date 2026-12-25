@@ -13,7 +13,6 @@ import { MessageList } from '../im/MessageList';
 import { MentionInput } from '../im/MentionInput';
 import { HumanRequestPanel } from '../im/HumanRequestPanel';
 import { MembersPanel } from '../im/MembersPanel';
-import { InputToolbar } from '../im/InputToolbar';
 import { RoomToolBudgetBadge } from '../im/RoomToolBudgetBadge';
 import { ExportChatButton } from '../im/ExportChatButton';
 import { TaskProgressButton } from '../im/TaskProgressButton';
@@ -258,11 +257,6 @@ export function MiddlePanel() {
           ) : (
             <>
               <MessageList />
-              <InputToolbar
-                showMembers={showMembers}
-                onToggleMembers={() => setShowMembers((v) => !v)}
-                disabled={!activeSessionId}
-              />
             </>
           )}
           {/* 会话请求面板（任务生命周期 v2 T22）：composer 上方唯一人工行动入口，

@@ -22,7 +22,6 @@ vi.mock('../editor/CodeEditor', () => ({ CodeEditor: () => <div data-testid="cod
 vi.mock('../im/MessageList', () => ({ MessageList: () => <div /> }));
 vi.mock('../im/MentionInput', () => ({ MentionInput: () => <div data-testid="mention-input-stub" /> }));
 vi.mock('../im/MembersPanel', () => ({ MembersPanel: () => <div /> }));
-vi.mock('../im/InputToolbar', () => ({ InputToolbar: () => <div /> }));
 vi.mock('../im/RoomToolBudgetBadge', () => ({ RoomToolBudgetBadge: () => <div /> }));
 vi.mock('../im/ExportChatButton', () => ({ ExportChatButton: () => <div /> }));
 vi.mock('../im/TaskProgressButton', () => ({ TaskProgressButton: () => <div /> }));
@@ -416,7 +415,7 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     useHubStore.setState({ status: null });
   }
 
-  it('本机任务（routing local）→ 形态①原样：MessageList + 工具条 + 完整输入框，不渲染远端面板', async () => {
+  it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不渲染远端面板', async () => {
     setupTaskSession(mkExecTask('T-901', 'sess-local-1', { mode: 'local' }));
     render(ui());
     // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构

@@ -109,7 +109,7 @@ function Scenario() {
         <RunPanel />
       </div>
       <div data-testid="sc-input">
-        <InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />
+        <InputToolbar disabled={false} />
       </div>
     </div>
   );

@@ -35,7 +35,7 @@ const SELECTORS: ReadonlyArray<{
   title: string;
   Icon: LucideIcon;
 }> = [
-  { kind: 'agent', label: 'Agent', title: '选择要 @ 的 agent', Icon: Bot },
+  { kind: 'agent', label: 'Agent', title: '选择 Agent', Icon: Bot },
   { kind: 'skill', label: '技能', title: '选择技能', Icon: Zap },
   { kind: 'file', label: '文件', title: '引用文件 / 从电脑导入', Icon: FileText },
   { kind: 'session', label: '会话', title: '引用其他会话', Icon: MessagesSquare },
