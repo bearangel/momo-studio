@@ -329,6 +329,19 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
       ev(4, 'text_delta', { delta: 'cy>隐藏' }),
     ]));
   });
+
+  it('快照之后继续追加：带开标签的正文段在写时复制之后仍被剥离，等于黄金参照', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }));
+    agg.snapshot();   // 该段自此对外暴露；下一次追加会走写时复制
+    agg.push(ev(1, 'text_delta', { delta: '更多</secrecy>后续' }));
+    const out = agg.snapshot();
+    expect(out.text).toBe('可见后续');
+    expect(out).toEqual(legacyAggregateEvents([
+      ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }),
+      ev(1, 'text_delta', { delta: '更多</secrecy>后续' }),
+    ]));
+  });
 });
 
 describe('折叠快照的对象身份', () => {
@@ -407,6 +420,8 @@ Expected: 「正文从没出现 `<secrecy>`：…不调用 `stripHiddenContext`�
 
 按 spec §4.5：`push` 追加正文增量时，用「单独维护的尾部短字符串（最近 8 个字符）+ 本增量」判断是否出现 `<secrecy>`，命中就把平铺正文的标志或该正文段的标志置真，然后更新尾部短字符串；只有 `typeof delta === 'string'` 时才做这两步。`snapshot()` 只对标志为真的串调用 `stripHiddenContext`；正文段的剥离结果缓存在段元数据上，该段再次被修改时清除缓存。`thinking` 不剥离（不变）。
 
+写时复制克隆段的时候（Task 2 的 `segForWrite`），元数据里的开标签标志必须带到新段上，只清除剥离缓存——Task 2 的示例写的是整条元数据换成 `{ exposed: false }`，那时元数据只有这一个字段；这里要改成保留标志。标志一旦为真就不会回退（追加只会让正文更长）。
+
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/lib/stream-aggregator.test.ts`
@@ -436,7 +451,7 @@ git commit -m "fix(stream): 折叠快照的隐藏上下文按增量维护标志�
 
 - [ ] **Step 1: 写失败测试**
 
-测试文件顶部把 `__aggregatorStatsForTest` 加进 `./stream.store` 的导入；`aggregateEvents`、`AggregatedStream`、`THINKING_TRUNCATED_SEQ` 从 `../lib/stream-aggregator` 导入。文件末尾追加辅助函数与测试（第一个 describe 开头加 `beforeEach(() => { useStreamStore.getState().reset(); });`）：
+测试文件顶部把 `__aggregatorStatsForTest` 加进 `./stream.store` 的导入；`aggregateEvents`、`AggregatedStream`、`THINKING_TRUNCATED_SEQ` 从 `../lib/stream-aggregator` 导入。文件末尾追加辅助函数与测试（下面两个 describe 开头各加 `beforeEach(() => { useStreamStore.getState().reset(); });`，避免前一组留下的状态影响后一组的计数断言）：
 
 ```ts
 /** 全量口径：按 seq 去重并升序后交给 aggregateEvents */
@@ -507,6 +522,28 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
       mkEvent('m', 1, 'tool_call_result', { callId: 'c1', result: '全量结果', success: true }),
       text(2, '后续'),
     ]);
+  });
+
+  it('展开 thinking 后继续实时批次：等于全量', () => {
+    useStreamStore.getState().applyEventBatch([
+      mkEvent('m', 0, 'thinking_delta', { delta: '预览' }),
+      text(1, '正文'),
+    ]);
+    useStreamStore.getState().expandThinking('m', [{ seq: 0, delta: '完整思考' }], undefined);
+    useStreamStore.getState().applyEventBatch([text(2, '后续')]);
+    expectEqualsFull('m', [
+      mkEvent('m', 0, 'thinking_delta', { delta: '完整思考' }),
+      text(1, '正文'),
+      text(2, '后续'),
+    ]);
+  });
+
+  it('实时批次里出现合成标记（生产上不会发生）：走回退路径，结果等于全量', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲')]);
+    const marker = mkEvent('m', THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 });
+    useStreamStore.getState().applyEventBatch([text(1, '乙'), marker]);
+    expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), marker]);
+    expect(useStreamStore.getState().streams.get('m')!.thinkingTruncated).toBe(true);
   });
 
   it('终态 → status_change streaming → 新工具调用 → 再终态：等于全量', () => {
@@ -637,7 +674,7 @@ describe('每批的工作量与消息历史长度无关（设计 2026-12-25 G1�
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/stores/stream.store.test.ts`
-Expected: 既有 47 条通过；新增用例里凡断言 `__aggregatorStatsForTest` 或断言「走快路径（没有全数组调用）」的失败（前者因钩子未导出，后者因改前每批都全量扫描），只断言「结果等于全量」的四条（乱序批、混合批、展开后继续、终态翻转）在改前也通过——它们是行为锁，不是红绿锁。
+Expected: 既有 47 条通过；新增用例里凡断言 `__aggregatorStatsForTest` 或断言「走快路径（没有全数组调用）」的失败（前者因钩子未导出，后者因改前每批都全量扫描），只断言「结果等于全量」的六条（乱序批、混合批、展开工具结果、展开 thinking、终态翻转、实时批含合成标记）在改前也通过——它们是行为锁，不是红绿锁。
 
 - [ ] **Step 3: 实现**
 
