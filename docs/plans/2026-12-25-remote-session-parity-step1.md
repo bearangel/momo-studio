@@ -22,6 +22,7 @@
 - 子节点发新帧种 / 新字段的前提：hub 协议 ≥ 1.15（`VIEW_FRAME_EXT_REQUIRED_MINOR`）。`ext` 关闭时聚合器的输出与改前逐字相同，既有 `view-frames` / `view-server` 用例一个不改。
 - 不改任务生命周期 / 派发链 / 两段式验收；`task.*` 协议语义不变。
 - 界面定值以 `.omo/previews/2026-12-25-remote-session-parity.html` 为准（设计 §9）。
+- **加迁移必须移交末位哨兵**（执行期补入，Task 1 评审 Critical 1）：本仓十余个既有测试断言 `loadMigrations()` 的末位版本号（`tests/storage/` 下 `migration-08x…097`、`099-momo-task-edit-tools`、`skill-categories-repo`、`team-capabilities-migration`、`migrations/092_provider_models_kind`），新迁移落地时把它们逐个改指新版本号、注释同步，被取代的那一条改成 `toContain(<旧版本号>)`，并在新迁移的测试里补一条「新版本注册为末位迁移」锁（末位 + 版本唯一 + 升序）。
 - 在 worktree `feat/remote-session-parity` 执行；每任务一个 commit，提交前跑该任务的相关单测。
 - 已知环境偶红（与本计划无关，单跑 3 次全过即非回归）：`tests/sandbox/win-process-view.test.ts` 的深路径断言、`seatbelt-behavior.darwin.test.ts` 的环境探针、`runtime-loop-guard-bg-read` 与 `shell-background` 的两条计时用例。
 
@@ -74,7 +75,8 @@
 - [ ] **Step 1: 写失败测试**（`tests/storage/sessions/remote-bindings.test.ts`，夹具照 Global Constraints）。逐条断言：
   - `runMigrations()` 后 `session_remote_bindings` / `session_remote_owners` 两表存在，`human_requests` 有列 `remote_session_ref`。
   - 建工作空间与会话后 `insertRemoteBinding({ sessionId, origin: 'delegation', nodeId: null, groupId: 'g1', workspaceName: '投标项目部' })` → `getRemoteBinding` 读回 `gone === false`、`lastRemoteSeq === 0`、`historyExhausted === false`、`remoteSessionId === null`；`isRemoteBoundSession(sessionId) === true`。
-  - `updateRemoteBinding(id, { remoteSessionId: 'rs-1', lastRemoteSeq: 42, gone: true })` → 读回三值，且 `updatedAt ≥ createdAt`。
+  - `updateRemoteBinding(id, { remoteSessionId: 'rs-1', lastRemoteSeq: 42, gone: true })` → 读回三值，且 `updatedAt` 被推进：`vi.useFakeTimers()`，插入后把系统时间拨快 1 秒再更新，断言 `updatedAt > created.updatedAt`（执行期订正：原写法 `updatedAt ≥ createdAt` 恒真，删掉 bump 也过）。
+  - 末位迁移哨兵：`loadMigrations()` 的末位是 100、版本号唯一且升序；既有测试里断言末位为 99 的那些逐个改指 100（见 Global Constraints）。
   - `findRemoteBindingByRemoteSessionId('rs-1')` 命中；第二个绑定行写同一个 `remoteSessionId` 抛 `UNIQUE` 约束错误。
   - 删除该会话行（`deleteSession`）→ 绑定行消失；`upsertRemoteOwner` 两次（同 `sessionId` 不同 `ownerNodeId`）只留一行且取后写值，删除会话后登记行消失；`getRemoteOwner(未知) === null`。
 
