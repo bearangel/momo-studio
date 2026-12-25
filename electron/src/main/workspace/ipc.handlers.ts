@@ -25,6 +25,9 @@ import {
   type CapabilityType,
 } from './allocation';
 import { reconfigureWorkspaceRuntime } from '../agent/runtime-registry';
+// 预置团队运行期就绪触发（设计 2026-12-25-preset-team-auto-provision）：建空间 / 设默认 agent
+// 后就绪即补位——永不上抛，失败只 warn、不改变 handler 应答语义
+import { ensureShanhaiTeamWhenReady } from '../agent/preset-team-bootstrap';
 // 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：设默认入口对不可用的成员先拒——
 // 叶子模块，只依赖 plugin/registry 与 storage/db
 import { getMemberByInstanceId } from '../agent/agent-queries';
@@ -101,6 +104,9 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
   ipcMain.handle('workspace:create', async (_evt, input: CreateWorkspaceInput) => {
     // v2（Task 11）：单用户本地应用——owner 身份为结构常量（原从 Matrix 登录会话读取）
     const ws = await createWorkspace(input, 'owner');
+    // 应答返回前补位（模型已就绪时 4 人 + 山海小队随新建空间直接就位）；引导 pending / 无绑定
+    // 来源跳过，补位失败只 warn（入口永不上抛）——返回形状与失败语义不变
+    await ensureShanhaiTeamWhenReady(ws.id, 'workspace-created');
     emitPluginEvent('workspaceOpened', { workspaceId: ws.id, reason: 'created' });
     return ws;
   });
@@ -199,6 +205,10 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
         );
       }
       setDefaultAgent(workspaceId, instanceId);
+      // 设为非空成员后补位（默认 agent 的模型是绑定来源①）；传 null 清除不触发
+      if (instanceId !== null) {
+        await ensureShanhaiTeamWhenReady(workspaceId, 'default-agent');
+      }
       return { ok: true };
     },
   );
