@@ -1385,19 +1385,35 @@ describe('折叠快照的对象身份', () => {
   });
 });
 
+/** 回查旧快照用：`events` 按设计是共享的活数组（后续 push 会往里追加），不参与「旧快照不随之改变」的比对 */
+function withoutEvents(stream: AggregatedStream): Omit<AggregatedStream, 'events'> {
+  const { events: _events, ...rest } = stream;
+  return rest;
+}
+
 describe('折叠与全量等价（随机差分，固定种子）', () => {
-  it('200 个随机序列 × 随机分块：每推一块快照一次，折叠与全量都等于黄金参照', () => {
+  it('200 个随机序列 × 随机分块：每推一块快照一次，旧快照不随后续 push 改变，折叠与全量都等于黄金参照', () => {
     for (let seed = 1; seed <= 200; seed++) {
       const rnd = mulberry32(seed);
       const events = randomEvents(rnd, 4 + Math.floor(rnd() * 60));
       const chunks = randomChunks(rnd, events);
       const agg = createStreamAggregator();
       let n = 0;
+      let prev: AggregatedStream | null = null;
+      let prevN = 0;
       for (const chunk of chunks) {
         for (const e of chunk) agg.push(e);
         n += chunk.length;
+        // 之后的 push 不得改动已对外暴露的段对象（写时复制）——先回查上一份快照
+        if (prev !== null) {
+          expect(withoutEvents(prev), `seed=${seed} 前缀 ${prevN} 在推入 ${n} 个事件之后`).toEqual(
+            withoutEvents(legacyAggregateEvents(events.slice(0, prevN))),
+          );
+        }
+        prev = agg.snapshot();
+        prevN = n;
         // 每块之后快照：之后的 push 会走到「已暴露的段被修改 → 先克隆」这条分支
-        expect(agg.snapshot(), `seed=${seed} 前缀 ${n}`).toEqual(legacyAggregateEvents(events.slice(0, n)));
+        expect(prev, `seed=${seed} 前缀 ${n}`).toEqual(legacyAggregateEvents(events.slice(0, n)));
       }
       expect(aggregateEvents(events), `seed=${seed}`).toEqual(legacyAggregateEvents(events));
     }
