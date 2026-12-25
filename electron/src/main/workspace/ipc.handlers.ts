@@ -108,7 +108,10 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
     // 来源跳过，补位失败只 warn（入口永不上抛）——返回形状与失败语义不变
     await ensureShanhaiTeamWhenReady(ws.id, 'workspace-created');
     emitPluginEvent('workspaceOpened', { workspaceId: ws.id, reason: 'created' });
-    return ws;
+    // 重读快照再返回：补位可能把默认会话 agent 设为墨墨（assemblePresetTeam 落库），建空间时的
+    // 旧对象仍是 defaultAgentInstanceId: null——renderer 直接把它入 store 会缺 ★ 默认标记与
+    // 快速会话默认对象（整分支终审 Important #1）。读不到（极端并发删除）回落旧快照、形状不变
+    return getWorkspace(ws.id) ?? ws;
   });
 
   // D7：只读路径探测（确认弹层数据源）——无 DB 无副作用

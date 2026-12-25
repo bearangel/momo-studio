@@ -26,6 +26,11 @@ vi.mock('electron', () => ({
 vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+// 编排层透传 spy（preset-team-bootstrap.test.ts 同款）：行为不变（真 DB / 真 YAML），只用于失败注入
+vi.mock('../../src/main/agent/preset-team', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/preset-team')>();
+  return { ...actual, assemblePresetTeam: vi.fn(actual.assemblePresetTeam) };
+});
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setBuiltinAgentsDir, clearBuiltinSuggestionsForTest } from '../../src/main/agent/builtin';
@@ -35,8 +40,11 @@ import { markOnboardingDone } from '../../src/main/onboarding/status';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { addMember, listMembers } from '../../src/main/agent/crud';
 import { listTeams } from '../../src/main/agent/team';
+import { assemblePresetTeam } from '../../src/main/agent/preset-team';
 import { isShanhaiPresetDone } from '../../src/main/agent/preset-team-bootstrap';
 import type { Workspace } from '../../src/main/workspace/types';
+
+const assembleSpy = vi.mocked(assemblePresetTeam);
 
 // 真身仓库资源目录（preset-team.test.ts 同源）——启用链解析真 YAML
 const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
@@ -93,6 +101,9 @@ describe('workspace IPC 预置团队接线', () => {
     expect(teams[0]!.members).toHaveLength(4);
     const momo = members.find((m) => m.agentDefinitionId === 'builtin-general-assistant')!;
     expect(teams[0]!.leaderInstanceId).toBe(momo.instanceId);
+    // 应答对象本身即补位后的快照（终审 Important #1）：renderer 拿它入 store，不能是建空间时
+    // defaultAgentInstanceId: null 的旧对象
+    expect(ws.defaultAgentInstanceId).toBe(momo.instanceId);
     expect(getWorkspace(ws.id)?.defaultAgentInstanceId).toBe(momo.instanceId);
     expect(isShanhaiPresetDone(ws.id)).toBe(true);
   });
@@ -148,6 +159,46 @@ describe('workspace IPC 预置团队接线', () => {
     ]);
     expect(getWorkspace(wsId)?.defaultAgentInstanceId).toBe(custom.instanceId);
     expect(isShanhaiPresetDone(wsId)).toBe(true);
+  });
+
+  it('补位失败（assemblePresetTeam 抛错）→ 两 handler 应答形状与抛错语义不变、flag 不置位', async () => {
+    markOnboardingDone(true);
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-a', modelId: 'm' } });
+    // ① workspace:create：仍解析为 Workspace 快照（不抛错），补位未成 → 无成员 / 团队、flag 未置
+    assembleSpy.mockImplementationOnce(async () => {
+      throw new Error('boom');
+    });
+    const ws = (await handlers.get('workspace:create')!(null, {
+      name: '补位失败空间',
+      directoryPath: path.join(tmpRoot, 'ws-failed'),
+    })) as Workspace;
+    expect(ws).toMatchObject({ name: '补位失败空间', defaultAgentInstanceId: null });
+    expect(listMembers(ws.id)).toEqual([]);
+    expect(listTeams(ws.id)).toEqual([]);
+    expect(isShanhaiPresetDone(ws.id)).toBe(false);
+
+    // ② workspace:setDefaultAgent：仍解析为 { ok: true }，默认 agent 已落库、补位未成不置 flag
+    const wsId = 'ws-default-agent-fail';
+    getDb()
+      .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, '失败默认', '/tmp', '@o')`)
+      .run(wsId);
+    getDb()
+      .prepare(
+        `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, model_provider_id)
+         VALUES ('cust-def-f', '自定义', 'custf', '1', 'p', 'm', 'prov-a')`,
+      )
+      .run();
+    const custom = await addMember(wsId, 'cust-def-f', 'agent-cust-f');
+    assembleSpy.mockImplementationOnce(async () => {
+      throw new Error('boom');
+    });
+    await expect(
+      handlers.get('workspace:setDefaultAgent')!(null, wsId, custom.instanceId),
+    ).resolves.toEqual({ ok: true });
+    expect(getWorkspace(wsId)?.defaultAgentInstanceId).toBe(custom.instanceId);
+    expect(listMembers(wsId)).toHaveLength(1); // 仅自定义 1，预置 4 人未落位
+    expect(listTeams(wsId)).toEqual([]);
+    expect(isShanhaiPresetDone(wsId)).toBe(false);
   });
 
   it('workspace:setDefaultAgent 传 null 清除 → 不触发补位', async () => {

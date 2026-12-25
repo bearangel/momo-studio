@@ -755,6 +755,9 @@ describe('ensureShanhaiTeamWhenReady — 运行期触发', () => {
       expect(listTeams(WS_ID)).toHaveLength(1);
       expect(listTeams('ws-boot-2')).toHaveLength(1);
     } finally {
+      // 兜底释放闸门（Promise resolver 幂等）：release 前的断言失败时不得把全局 readyQueue
+      // 永久挂起、拖死本文件后续用例（整分支终审 Minor）
+      release();
       assembleSpy.mockImplementation(original);
     }
   });
