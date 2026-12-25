@@ -1,14 +1,19 @@
 // renderer/src/components/editor/CodeEditor.tsx
 // Monaco 编辑器组件：多 tab 栏 + 编辑区 + Ctrl+S 保存（IPC file:write）
 // v2.1 P3：tab 栏/空态 token 化（EmptyState + File/X lucide）；主题接线（P2 Task 10）不动
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Editor, { type Monaco } from '@monaco-editor/react';
-import { File, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, File, X } from 'lucide-react';
 import { useEditorStore } from '../../stores/editor.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useThemeStore } from '../../stores/theme.store';
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
+import {
+  computeTabScrollState,
+  TAB_SCROLL_STEP_RATIO,
+  type TabScrollState,
+} from '../../lib/tab-scroll';
 import { EmptyState } from '../ui/EmptyState';
 import { SidebarRestoreButton } from '../layout/SidebarRestoreButton';
 import { FilePreviewNotice } from './FilePreviewNotice';
@@ -20,6 +25,64 @@ export function CodeEditor() {
   const resolved = useThemeStore((s) => s.resolved);
   const [themeFallback, setThemeFallback] = useState(false);
   const activeTabData = tabs.find((t) => t.filePath === activeTab);
+
+  // 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14）：无 tab 且无占位时渲染空态行，无滚动容器
+  const isEmptyEditor = tabs.length === 0 && pendingFileNotice === null;
+  const [scrollState, setScrollState] = useState<TabScrollState>({
+    overflow: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+  });
+  const tabScrollRef = useRef<HTMLDivElement>(null);
+
+  const refreshScrollState = useCallback(() => {
+    const el = tabScrollRef.current;
+    if (!el) return;
+    setScrollState(computeTabScrollState(el));
+  }, []);
+
+  // 溢出状态重算：ResizeObserver（容器 / 内容尺寸变化）+ tab 数 / 活动 tab 变化；
+  // isEmptyEditor 也进依赖——空态 ↔ 仅占位态 / 有 tab 态切换时滚动容器会挂载 / 卸载
+  useEffect(() => {
+    refreshScrollState();
+    const el = tabScrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => refreshScrollState());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tabs.length, activeTab, isEmptyEditor, refreshScrollState]);
+
+  // 滚轮转横向：原生监听（{ passive: false }）；React onWheel 是被动监听，无法 preventDefault
+  useEffect(() => {
+    const el = tabScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        el.scrollLeft += e.deltaY;
+        e.preventDefault();
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [isEmptyEditor]);
+
+  // 活动 tab 自动滚进视野（新开 / 点击切换 / 关闭后回落）
+  useEffect(() => {
+    tabScrollRef.current
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeTab, tabs.length]);
+
+  // 箭头点击：左右各滚可视宽度的 80%（平滑）
+  const handleScrollStep = useCallback((direction: -1 | 1) => {
+    const el = tabScrollRef.current;
+    if (!el) return;
+    el.scrollBy({
+      left: direction * el.clientWidth * TAB_SCROLL_STEP_RATIO,
+      behavior: 'smooth',
+    });
+  }, []);
 
   // Ctrl/Cmd+S 保存当前 tab 内容到磁盘
   const handleSave = useCallback(
@@ -55,7 +118,7 @@ export function CodeEditor() {
   );
 
   // 无 tab 且无不可预览占位时显示空状态（v2.2：顶部补恢复按钮行，收起时侧边栏入口不丢失）
-  if (tabs.length === 0 && pendingFileNotice === null) {
+  if (isEmptyEditor) {
     return (
       <div className="flex flex-1 flex-col">
         <div className="flex h-[30px] shrink-0 items-center border-b border-subtle bg-surface-1 px-1.5">
@@ -70,44 +133,76 @@ export function CodeEditor() {
 
   return (
     <div className="flex-1 flex flex-col" onKeyDown={handleKeyDown}>
-      {/* Tab 栏 */}
-      <div role="tablist" className="flex bg-surface-1 border-b border-subtle overflow-x-auto">
+      {/* Tab 栏：恢复按钮不参与滚动；左右箭头仅溢出时出现；tab 装在独立横向滚动容器内 */}
+      <div className="flex items-center bg-surface-1 border-b border-subtle">
         {/* 收起时恢复按钮停靠 tab 行首位（参与 flex 布局，tab 右移不遮挡，spec D3） */}
         <SidebarRestoreButton />
-        {tabs.map((tab) => {
-          const tabName = tab.filePath.split('/').pop() ?? '';
-          const isActive = tab.filePath === activeTab;
-          return (
-            // 外层 div + role=tab：避免嵌套 button（HTML 非法）；tabIndex 0 + onKeyDown Enter/Space 保持键盘可激活
-            <div
-              key={tab.filePath}
-              role="tab"
-              tabIndex={0}
-              aria-selected={isActive}
-              onClick={() => setActive(tab.filePath)}
-              onKeyDown={(e) => handleTabKeyDown(e, tab.filePath)}
-              className={cn(
-                'px-3 py-1.5 text-sm border-r border-subtle flex items-center gap-2 whitespace-nowrap cursor-pointer',
-                isActive ? 'bg-surface-2 text-primary' : 'hover:bg-surface-3',
-              )}
-            >
-              {/* dirty 标记（● 文本，非 emoji） */}
-              <span>{tab.dirty ? '●' : ''}</span>
-              <span className="truncate max-w-[150px]">{tabName}</span>
-              <button
-                type="button"
-                aria-label={`关闭 ${tabName}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(tab.filePath);
-                }}
-                className="text-tertiary hover:text-primary ml-1"
+        {scrollState.overflow && (
+          <button
+            type="button"
+            data-testid="tab-scroll-left"
+            aria-label="向左滚动标签页"
+            disabled={!scrollState.canScrollLeft}
+            onClick={() => handleScrollStep(-1)}
+            className="flex w-7 shrink-0 self-stretch items-center justify-center transition-colors text-secondary hover:bg-surface-3 hover:text-primary disabled:text-disabled disabled:hover:bg-transparent disabled:hover:text-disabled border-r border-subtle"
+          >
+            <ChevronLeft size={16} strokeWidth={1.75} aria-hidden />
+          </button>
+        )}
+        <div
+          ref={tabScrollRef}
+          role="tablist"
+          data-testid="editor-tab-scroll"
+          className="editor-tab-scroll flex min-w-0 flex-1 items-center overflow-x-auto"
+          onScroll={refreshScrollState}
+        >
+          {tabs.map((tab) => {
+            const tabName = tab.filePath.split('/').pop() ?? '';
+            const isActive = tab.filePath === activeTab;
+            return (
+              // 外层 div + role=tab：避免嵌套 button（HTML 非法）；tabIndex 0 + onKeyDown Enter/Space 保持键盘可激活
+              <div
+                key={tab.filePath}
+                role="tab"
+                tabIndex={0}
+                aria-selected={isActive}
+                onClick={() => setActive(tab.filePath)}
+                onKeyDown={(e) => handleTabKeyDown(e, tab.filePath)}
+                className={cn(
+                  'px-3 py-1.5 text-sm border-r border-subtle flex items-center gap-2 whitespace-nowrap cursor-pointer shrink-0',
+                  isActive ? 'bg-surface-2 text-primary' : 'hover:bg-surface-3',
+                )}
               >
-                <X size={12} strokeWidth={1.75} aria-hidden />
-              </button>
-            </div>
-          );
-        })}
+                {/* dirty 标记（● 文本，非 emoji） */}
+                <span>{tab.dirty ? '●' : ''}</span>
+                <span className="truncate max-w-[150px]">{tabName}</span>
+                <button
+                  type="button"
+                  aria-label={`关闭 ${tabName}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(tab.filePath);
+                  }}
+                  className="text-tertiary hover:text-primary ml-1"
+                >
+                  <X size={12} strokeWidth={1.75} aria-hidden />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {scrollState.overflow && (
+          <button
+            type="button"
+            data-testid="tab-scroll-right"
+            aria-label="向右滚动标签页"
+            disabled={!scrollState.canScrollRight}
+            onClick={() => handleScrollStep(1)}
+            className="flex w-7 shrink-0 self-stretch items-center justify-center transition-colors text-secondary hover:bg-surface-3 hover:text-primary disabled:text-disabled disabled:hover:bg-transparent disabled:hover:text-disabled border-l border-subtle"
+          >
+            <ChevronRight size={16} strokeWidth={1.75} aria-hidden />
+          </button>
+        )}
       </div>
 
       {/* 不可预览占位（④ VS Code 式）：替代 Monaco 主体；tab 栏保持可见可点击返回 */}

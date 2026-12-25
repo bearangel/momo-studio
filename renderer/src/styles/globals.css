@@ -134,6 +134,21 @@ body,
   background: transparent;
 }
 
+/* 编辑器标签页栏专用横向滚动条（设计 2026-12-25 §5.14：高 4px / thumb border-strong /
+   圆角 2px / 轨道透明 / 溢出时常驻可见）。只作用于 .editor-tab-scroll，不改全局滚动条；
+   刻意不写标准 scrollbar-width / scrollbar-color——Chromium 下二者一旦非 auto 会整组
+   禁用 ::-webkit-scrollbar 规则，4px 定值即失效 */
+.editor-tab-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.editor-tab-scroll::-webkit-scrollbar-thumb {
+  background: rgb(var(--border-strong));
+  border-radius: 2px;
+}
+.editor-tab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 /* Markdown 渲染（消息正文；P2 会话域迁移时接线到 .md-body） */
 .md-body pre {
   background: rgb(var(--surface-2));
