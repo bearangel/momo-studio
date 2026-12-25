@@ -6,12 +6,27 @@
 //   - 字段名 camelCase（SQLite 是 snake_case），用 rowToCamel 做映射
 //   - id 默认 randomUUID()；调用方可显式传入（A7 多段消息需要可预测 id）
 //   - status 默认 'done'（user 消息、最终态消息）；agent 流式消息插入时显式传 'streaming'
-//   - source 默认 'local'（'lan'/'hub' P2P 镜像值已随子系统移除，2026-10-20）
+//   - source 默认 'local'（'lan' P2P 镜像值已随子系统移除，2026-10-20；'hub' 自远端会话
+//     镜像起重新启用——镜像行的写入与对齐见 hub 会话同步模块）
 //   - rowid 是 SQLite 隐含列（不在 SELECT * 里）：凡经 rowToCamel 的行查询一律
 //     `SELECT *, rowid` 显式补列，MessageRow.rowId 才不缺（2026-12-13 时间线
 //     虚拟化 Task 3——翻页复合游标的次序分量）
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
+import { logger } from '../../logger';
+
+/** 消息来源：本地落盘 / Matrix 时代遗留 / hub 远端会话镜像（2026-12-25 远端会话步 1）。 */
+export type MessageRowSource = 'local' | 'matrix' | 'hub';
+
+/** insertMessage 插入后挂钩：拿到落库读回的那一行（供镜像投影等旁路消费）。 */
+export type InsertMessageSink = (msg: MessageRow) => void;
+
+let insertMessageSink: InsertMessageSink | null = null;
+
+/** 注册 / 清除 insertMessage 的插入后挂钩（传 null 清除）。 */
+export function setInsertMessageSink(sink: InsertMessageSink | null): void {
+  insertMessageSink = sink;
+}
 
 export interface MessageRow {
   id: string;
@@ -24,7 +39,7 @@ export interface MessageRow {
   segmentOf: string | null;
   segmentIndex: number | null;
   status: 'streaming' | 'done' | 'failed' | 'aborted';
-  source: 'local' | 'matrix';
+  source: MessageRowSource;
   workspaceId: string | null;
   taskId: string | null;
   /**
@@ -79,7 +94,7 @@ function rowToCamel(r: SqlRow): MessageRow {
     segmentOf: r.segment_of,
     segmentIndex: r.segment_index,
     status: r.status as MessageRow['status'],
-    source: r.source as MessageRow['source'],
+    source: r.source as MessageRowSource,
     workspaceId: r.workspace_id,
     taskId: r.task_id,
     contextJson: r.context_json,
@@ -102,6 +117,8 @@ export function insertMessage(
 ): MessageRow {
   const db = getDb();
   const now = Date.now();
+  // 显式 createdAt（远端镜像按对端时间落库）；不传时零变化，created_at 与 updated_at 同值
+  const createdAt = input.createdAt ?? now;
   const id = input.id ?? randomUUID();
   const status = input.status ?? 'done';
   const source = input.source ?? 'local';
@@ -128,10 +145,22 @@ export function insertMessage(
     input.workspaceId ?? null,
     input.taskId ?? null,
     input.contextJson ?? null,
-    now,
-    now,
+    createdAt,
+    createdAt,
   );
-  return getMessage(id)!;
+  // 先取好返回行，再调挂钩——挂钩抛错绝不影响返回（只留 warn）
+  const row = getMessage(id)!;
+  if (insertMessageSink) {
+    try {
+      insertMessageSink(row);
+    } catch (err) {
+      logger.warn('insertMessage 插入后挂钩抛错（已忽略，不影响插入结果）', {
+        messageId: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return row;
 }
 
 export function updateMessageStatus(id: string, status: MessageRow['status'], body?: string): void {
