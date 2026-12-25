@@ -715,17 +715,29 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
   it('快路径：序号递增的批次只把新事件推进折叠，每批之后等于全量', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
     expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2 });
+    const eventsBefore = useStreamStore.getState().streams.get('m')!.events;
     useStreamStore.getState().applyEventBatch([text(2, '丙')]);
     expect(__aggregatorStatsForTest('m')).toEqual({ size: 3, processed: 3 });
+    // 无合成标记且到达序递增时，快照直接返回折叠内部的时间线数组（设计 §4.3）；
+    // 从头重建会换一个新数组——所以引用相同就证明没有重建
+    expect(useStreamStore.getState().streams.get('m')!.events).toBe(eventsBefore);
     expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
   });
 
   it('纯重复批：结果不变，折叠不被重建（processed 不变）', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
-    const before = structuredClone(pick(useStreamStore.getState().streams.get('m')!));
+    const prevStream = useStreamStore.getState().streams.get('m')!;
+    const before = structuredClone(pick(prevStream));
+    const eventsBefore = prevStream.events;
     useStreamStore.getState().applyEventBatch([text(1, '乙')]);
-    expect(pick(useStreamStore.getState().streams.get('m')!)).toEqual(before);
+    const afterStream = useStreamStore.getState().streams.get('m')!;
+    expect(pick(afterStream)).toEqual(before);
     expect(__aggregatorStatsForTest('m')!.processed).toBe(2);
+    // 无合成标记且到达序递增时，快照直接返回折叠内部的时间线数组（设计 §4.3）；
+    // 从头重建会换一个新数组——所以引用相同就证明没有重建
+    expect(afterStream.events).toBe(eventsBefore);
+    // 每批仍产出新的 StreamState 对象（设计 §4.7 I5）
+    expect(afterStream).not.toBe(prevStream);
   });
 
   it('乱序批（序号回退）：走回退路径，三条都在，等于全量', () => {
