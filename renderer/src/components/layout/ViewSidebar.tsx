@@ -55,7 +55,8 @@ export function ViewSidebar() {
     async (filePath: string) => {
       if (!workspace) return;
       const result = await ipc.file.readForEditor(workspace.id, filePath);
-      if (result.kind === 'binary') {
+      // image：Task 7 统一打开入口接管前，先与 binary 同走占位卡（不读内容）
+      if (result.kind === 'binary' || result.kind === 'image') {
         showFileNotice({ kind: 'binary', filePath });
         return;
       }
