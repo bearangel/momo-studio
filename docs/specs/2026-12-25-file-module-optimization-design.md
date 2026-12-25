@@ -1,7 +1,7 @@
 # 文件模块优化：预览（md / html / svg / 图片）+ 标签页与右键菜单——设计
 
 - 日期：2026-12-25
-- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准）；静态预览两轮确认完毕（2026-12-25，定值清单见 §5.14）；**已实施**（2026-12-25，Task 2–14 产品代码完成；实施期修订见文末附录 C 与计划文末「执行期修订」；真机验收 Task 16 待执行）
+- 状态：已获负责人确认（2026-12-25；§9 全部 13 条裁定照准）；静态预览两轮确认完毕（2026-12-25，定值清单见 §5.14）；**已实施并验收**（2026-12-25，Task 2–14 产品代码完成、Task 16 隔离真机验收 pass 41/45 → D1–D4 修复与定点复验 → 整分支终审 0 Critical / 2 Important → 终审修复波；实施期修订、验收与终审记录见文末附录 C 与计划文末「执行期修订」）
 - 取舍一句话：**四种文件在应用内直接看——预览做成真正的 tab，内容经一个只通向工作空间目录的 `momo-file://` 协议送到界面，HTML 放在沙箱 iframe 里跑；顺带补齐文件树空白处菜单与标签页滚动、右键菜单**
 - 需求来源：负责人 2026-12-25 四条原始诉求：① 右击文件列表空白菜单添加「打开所在目录」「复制路径」；② 打开文件的 tab 支持滚动（多文件溢出后看不到）；③ tab 右键菜单加「关闭」「关闭所有」；④ 支持 md、html、svg、图片文件预览。
 - 消费面矩阵：`.omo/feature-matrices/2026-12-25-file-module-optimization.md`（`.omo` gitignored）
@@ -50,7 +50,7 @@
 - 不做预览内编辑（md / html / svg 的修改仍走 Monaco 源码视图 + ⌘S）；不做分屏并排、导图、图片缩放 / 旋转 / 编辑。
 - 不改 `pendingFileNotice` 语义：非预览类型的二进制（pdf / zip / exe…）与超限文件仍落 `FilePreviewNotice` 占位卡，不建 tab。
 - 不改远程查看（hub `RemoteViewPane` 的 `FilePreviewCard`）与 `asset:readDataUrl`（`.momo/assets` 缩略图通道）。
-- 协议不支持音视频（mp4 / webm / mp3…）、Range 请求、写入、目录列举、CORS / fetch。
+- 协议不支持音视频（mp4 / webm / mp3…）、Range 请求、写入、目录列举、`fetch` / XHR（不开 `supportFetchAPI`，`fetch` / XHR 对 `momo-file:` 在 scheme 层即被拒）；CORS 只为 ES 模块脚本与本地字体服务（§5.7）。
 - 不改 `browser-shot://` / `momo-plugin://` 协议与插件面板 iframe 行为。
 - 不新增 Monaco 语言包（svg 源码映射到已在预载集的 `xml`）。
 
@@ -60,7 +60,7 @@
 - 在 renderer 里写第二套「扩展名 → 打开方式」判断（单源 `previewKindOf`，主进程只认图片分支）。
 - HTML iframe 写 `allow-same-origin`（哪怕同时有 `allow-scripts`）——等于把应用 origin 交给页面。
 - 协议接受 `..` / 反斜杠 / 绝对路径 / 任意扩展名 / 非 GET；或能读到工作空间之外（绕过 `WorkspaceFS.assertInWorkspace`）。
-- 给 `momo-file:` 开 `corsEnabled` / `supportFetchAPI`；或把 `momo-file:` 加进 CSP 的 `script-src` / `connect-src` / `default-src`。
+- 给 `momo-file:` 开 `supportFetchAPI`；或把 `momo-file:` 加进 CSP 的 `script-src` / `connect-src` / `default-src`（`corsEnabled` 只按 §5.7 / 裁定 12 的 ACAO 作用域开，不为 `fetch` 开）。
 - 在子 frame 导航闸里干预非预览 frame（插件面板 iframe）或主 frame 的既有导航逻辑。
 - 图片 tab 上按 ⌘S 把空 `content` 写回磁盘（保存守卫必须挡住）。
 - 把「关闭所有」做成静默丢弃未保存修改（有 dirty 必须先确认）。
@@ -191,7 +191,7 @@ export type OpenFileResult =
 **常量与注册**
 
 - `MOMO_FILE_SCHEME = 'momo-file'`（主进程导出；renderer 侧 `renderer/src/lib/momo-file-url.ts` 同值常量 + URL 构造器，契约锁比对）。
-- `registerSchemesAsPrivileged`（`main/index.ts`，与另两个 scheme 同址）：`{ scheme: MOMO_FILE_SCHEME, privileges: { standard: true, stream: true, corsEnabled: true } }`。`corsEnabled` 只为让 CORS 模式资源（ES 模块脚本、`@font-face` 本地字体）能加载——响应里的 CORS 头只给 `.js` / `.mjs` 与字体扩展名（见下）；实施期探针若发现模块脚本另需 `supportFetchAPI` 再补开（不改变 ACAO 作用域结论）。**不开** `bypassCSP`、`allowServiceWorkers`。
+- `registerSchemesAsPrivileged`（`main/index.ts`，与另两个 scheme 同址）：`{ scheme: MOMO_FILE_SCHEME, privileges: { standard: true, stream: true, corsEnabled: true } }`。`corsEnabled` 只为让 CORS 模式资源（ES 模块脚本、`@font-face` 本地字体）能加载——响应里的 CORS 头只给 `.js` / `.mjs` 与字体扩展名（见下）；实施期真机验证 ES 模块脚本与本地字体无需 `supportFetchAPI` 即可加载，**不开** `supportFetchAPI`（也正因不开，沙箱页面的 `fetch` / XHR 对 `momo-file:` 在 scheme 层即被拒——`fetch('./app.js')` 同样抛，比 CORS 头更严）。**不开** `bypassCSP`、`allowServiceWorkers`。
 - handler 注册：`main/index.ts` boot 内与 `registerPluginPanelProtocol(protocol)` 同区域调 `registerFilePreviewProtocol(protocol)`（`ProtocolLike` 结构性注入，单测零 Electron import——照 `plugin/protocol.ts`）。
 
 **URL 形态**
@@ -214,7 +214,7 @@ export type OpenFileResult =
 9. HEAD 无 body；GET 读文件返回 Response。
 10. 响应头：`Content-Type`（白名单值）、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`；`.js` / `.mjs` 与 `.woff2` `.woff` `.ttf` `.otf` 另带 `Access-Control-Allow-Origin: *`（CORS 模式资源需要），其余类型不带 CORS 头。不加响应 CSP。
 
-**MIME 白名单**
+**MIME 白名单**（16 行 / 20 个扩展名）
 
 | 扩展名 | Content-Type |
 |---|---|
@@ -237,7 +237,7 @@ export type OpenFileResult =
 
 不在表内（含 `.mp4/.webm/.mp3/.wav` 音视频、`.md`、`.txt`）→ 415；不提供 Range、目录、写入。
 
-**CORS 作用域**：只有 `.js` / `.mjs`（ES 模块脚本与模块内相对 `import`）与四个字体扩展名带 `Access-Control-Allow-Origin: *`；`.json` / `.css` / 图片等不带——沙箱页面的 `fetch` / XHR / JSON 模块导入照旧被 CORS 挡，读不到工作空间其它文件内容（`.js` 经 CORS 可读可执行，等价于 `<script src>` 能做的事，不构成新的读取面）。
+**CORS 作用域**：只有 `.js` / `.mjs`（ES 模块脚本与模块内相对 `import`）与四个字体扩展名带 `Access-Control-Allow-Origin: *`（只为这两类 CORS 模式资源服务，让 ES 模块脚本与本地字体可加载）；`.json` / `.css` / 图片等不带。**`fetch` / XHR 对 `momo-file:` 在 scheme 层即被拒**（`supportFetchAPI` 不开——连 ACAO 作用域内的 `.js` 也 `fetch('./app.js')` 抛 `TypeError`，读不到任何本地文件内容）；JSON 模块导入照旧缺 ACAO 被挡（`.js` 经协议可执行，等价于 `<script src>` 能做的事，不构成新的读取面）。
 
 **子 frame 导航闸（`window.ts`）**
 
@@ -247,7 +247,7 @@ export type OpenFileResult =
 ### 5.8 HTML 预览（`HtmlPreview`）
 
 - `<iframe sandbox="allow-scripts" src={momoFileUrl(workspaceId, tab.filePath)} title={tab.filePath} />`：sandbox 属性恒为写死字符串 `allow-scripts`（回归锁断言）；**无** `allow-same-origin` / `allow-popups` / `allow-forms` / `allow-modals` / `allow-downloads` / `allow-top-navigation`。
-- 可见区域吃满编辑器主区；iframe 内容里相对路径的 CSS / 经典脚本 / ES 模块脚本 / 图片 / 本地字体经协议加载（ES 模块与字体的 CORS 要求由 §5.7 的 ACAO 作用域满足；`fetch` 读本地 JSON 等照旧被 CORS 挡，见 §8）。
+- 可见区域吃满编辑器主区；iframe 内容里相对路径的 CSS / 经典脚本 / ES 模块脚本 / 图片 / 本地字体经协议加载（ES 模块与字体的 CORS 要求由 §5.7 的 ACAO 作用域满足；`fetch` / XHR 对 `momo-file:` 在 scheme 层被拒——`supportFetchAPI` 不开，`fetch('./app.js')` 同样抛；JSON 模块导入缺 ACAO 被挡，见 §8）。
 - 重载：React `key` 计数（点「刷新」或保存后 → key+1 重建）；工具栏见 §5.11。
 - 页面导航：工作空间内 `.html` 相对链接可在 iframe 内跳转（tab 的 `filePath` 不变；切「源码」仍显示该 tab 的文件）；外链与其它 scheme 静默被挡（§5.7 导航闸）。
 - 无 postMessage 桥、无注入脚本——页面与父应用零通信。
@@ -257,8 +257,8 @@ export type OpenFileResult =
 - **渲染管线复用 `MarkdownBody`**（react-markdown + remark-gfm + 既有 `CodeBlock` / `SafeAnchor` / `table` 覆写；raw HTML 不渲染——现状不变），不新建第二套 markdown 管线。给它加两个**可选** prop（缺省逐字走现状，30 个既有调用方零变化）：
   - `variant?: 'chat' | 'document'`（缺省 `'chat'`）：`'document'` 时外层加 `md-document` 类（文档排版：段落间距、标题层级、列表 / 引用 / 表格留白；样式定值进预览门禁），不套聊天用的 `[&_p]:my-0` 紧凑规则。
   - `fileContext?: { workspaceId: string; filePath: string; onOpenFile: (workspaceId: string, relPath: string) => void }`：
-    - `img`：`src` 为 `data:` / `blob:` → 原样；相对路径 → 相对 `filePath` 所在目录解析并做 `..` 归一，落回工作空间内 → `momoFileUrl(workspaceId, resolved)`；越出工作空间 → 不渲染该图；`http(s):` 远程图片 → 不改应用 CSP（`img-src` 不含 http(s)，与聊天正文现状一致）→ 浏览器按 CSP 拦截，本轮不加载（见 §8 与裁定 11）。
-    - `a`：`#…` → 页内锚点滚动（不走 `SafeAnchor` 的 `window.open`）；`http:` / `https:` / `mailto:` → 既有 `SafeAnchor`（系统浏览器）；相对路径 → 解析到工作空间内 → `openFileAtPath` 打开（与文件树同一入口；存在性由打开流程判定）；其它 scheme / 越界 → `preventDefault` 不动作。
+    - `img`：`src` 为 `data:` / `blob:` → 原样；相对路径 → 路径部分解码一次（作者手写的 `%XX` 与上游 `mdast-util-to-hast` 的 `normalizeUri` percent-encode 一并还原）后相对 `filePath` 所在目录解析并做 `..` 归一，落回工作空间内 → `momoFileUrl(workspaceId, resolved)` 单次编码；越出工作空间 / 绝对路径 → 不渲染该图；`http(s):` 远程图片 → 不改应用 CSP（`img-src` 不含 http(s)，与聊天正文现状一致）→ 浏览器按 CSP 拦截，本轮不加载（见 §8 与裁定 11）。
+    - `a`：`#…` → 页内锚点滚动（不走 `SafeAnchor` 的 `window.open`；fragment 解码后与标题 slug id 同字面）；标题由 remark 插件生成唯一 slug id（trim → 小写 → 去标点 → 空格转 `-`，同文档重复按 `-1` / `-2` 递增）；`http:` / `https:` / `mailto:` → 既有 `SafeAnchor`（系统浏览器）；相对路径 → 路径部分解码一次（同 img）后解析到工作空间内 → `openFileAtPath` 打开（与文件树同一入口；存在性由打开流程判定）；其它 scheme / 越界 → `preventDefault` 不动作。**解码后命中 scheme / 以 `//` 开头 / 空路径时不渲染解码后的 `href`**（省略 `href`、`resolved = null`）——`defaultUrlTransform` 只在原始串上做 scheme 检查，解码会把 `javascript%3Aalert(1)` 这类已清掉的危险 scheme 重新带回 DOM；该 `href` 会被非主键点击经 Electron 的 `setWindowOpenHandler` 转给 `shell.openExternal`（终审 Important #1，`87b402e9`）。
 - 内容来源：`tab.content`（含未保存修改，切到预览即时反映）；预览主区自身可滚动。
 
 ### 5.10 SVG / 图片预览
@@ -285,7 +285,7 @@ export type OpenFileResult =
 |---|---|
 | 协议可读范围 | 只读、仅工作空间目录内（`WorkspaceFS.assertInWorkspace`：字符串边界 + 符号链接锚点 + `.git` 保护）；逐段解码拒绝 `..` / 反斜杠 / NUL / 空段；未知 workspace 404 |
 | 协议资源类型 | 静态资源白名单（§5.7 表），未命中 415；仅 GET / HEAD；单文件 ≤ 50 MiB；`nosniff` + `no-store` |
-| 沙箱页面读其它本地文件 | HTML 文档在 `sandbox="allow-scripts"` iframe 里 = opaque origin：不能读父 DOM、拿不到 preload / IPC、不能弹窗 / 表单提交 / 下载 / 导航顶层 / 弹模态；CORS 头只给 `.js` / `.mjs` 与字体（§5.7）→ `fetch` / XHR / `import` JSON 照旧被 CORS 挡；经典脚本 / CSS / 图片 / 本地字体 / ES 模块脚本（CORS 作用域内）可加载，跨源内容无法被页面读出（`.js` 可执行 = 等价于 `<script src>`，不构成新读取面） |
+| 沙箱页面读其它本地文件 | HTML 文档在 `sandbox="allow-scripts"` iframe 里 = opaque origin：不能读父 DOM、拿不到 preload / IPC、不能弹窗 / 表单提交 / 下载 / 导航顶层 / 弹模态；`supportFetchAPI` 不开 → `fetch` / XHR 对 `momo-file:` 在 scheme 层被拒（`fetch('./app.js')` 同样抛）；CORS 头只给 `.js` / `.mjs` 与字体（§5.7，只为 ES 模块与本地字体服务），`import` JSON 缺 ACAO 仍被挡；经典脚本 / CSS / 图片 / 本地字体 / ES 模块脚本（CORS 作用域内）可加载，跨源内容无法被页面读出（`.js` 可执行 = 等价于 `<script src>`，不构成新读取面） |
 | 页面导航 | 子 frame 导航闸（§5.7）：预览上下文（被导航 frame 或其父链含预览 frame，含页面自建的嵌套 iframe）只能跳到工作空间内 `.html` / `.htm`；外链、其它 scheme、meta refresh、嵌套 iframe 指外网都被 `preventDefault`；不干预插件面板 iframe 与主 frame |
 | 应用自身 | CSP 只加 `frame-src` / `img-src` 的 `momo-file:`（md 图片与协议 iframe 用）；`script-src` / `connect-src` / `default-src` 不变——应用不能把它当脚本执行或 `fetch`；应用读文件正文仍只走既有 IPC |
 | 已有面不变 | 顶层 `will-navigate` / `setWindowOpenHandler`、`momo-plugin://`（origin = `momo-plugin://<id>` 隔离）、`browser-shot://`、`asset:readDataUrl` 路径白名单全部原样 |
@@ -340,7 +340,7 @@ export type OpenFileResult =
 - 四种预览：md（GFM 表格 / 代码块高亮 / 相对图片 / 锚点 / 相对链接打开）、html（页内脚本运行、相对 css / js / img 加载、外链点击无反应、页内 .html 链接跳转、改源码未保存切预览见 dirty 提示、保存后重载、源码切换）、svg（预览 ↔ 源码、改源码未保存预览实时变）、图片（预览、中文文件名、> 20 MiB 占位卡）。
 - 消息 chip：图片预览、md 预览、普通文本源码。
 - 存量锚：工作空间里已存在的旧 md / 嵌套目录图片 / 中文文件名均可预览；存量 tab 上再点同一文件只激活不改视图。
-- 安全冒烟：HTML 里 `fetch` 工作空间其它文件被 CORS 挡；`<script src>` 越界路径 403；`<a target="_top">` 改不了应用地址；`window.parent.document` 访问被拒。
+- 安全冒烟：HTML 里 `fetch` 读不到工作空间其它文件（`supportFetchAPI` 不开 → `fetch` 在 scheme 层被拒）；`<script src>` 越界路径 403；`<a target="_top">` 改不了应用地址；`window.parent.document` 访问被拒。
 - 门禁：build / typecheck / lint 退 0；两个 workspace 全量测试数字回填。
 
 ## 7. 实施面（文件清单）
@@ -377,7 +377,7 @@ export type OpenFileResult =
 - **HTML 页引用本地音视频不播**（协议白名单不含 mp4 / webm / mp3 / wav，也不支持 Range）；要看看用「用外部应用打开」。
 - **预览页面可访问外网**（CDN 字体 / 脚本 / 远程图片）——与浏览器打开该文件一致。
 - **md 预览里的远程图片（http / https）不加载**：应用 CSP `img-src` 不含 http(s)（与聊天正文现状一致）；放开需要改全局 CSP（聊天正文也会开始显示远程图），本轮不改（裁定 11）。
-- **HTML 页里 `fetch` / XHR 读本地文件不工作**（含 `fetch('./data.json')`、JSON 模块导入）——CORS 头只给 `.js` / `.mjs` 与字体（裁定 12）。
+- **HTML 页里 `fetch` / XHR 读本地文件不工作**（含 `fetch('./data.json')`、`fetch('./app.js')`、JSON 模块导入）——`supportFetchAPI` 不开 → `fetch` / XHR 对 `momo-file:` 在 scheme 层即被拒（`TypeError`）；ACAO 只为 `.js` / `.mjs`（ES 模块脚本）与四个字体扩展名服务，JSON 模块导入缺 ACAO 仍被挡（裁定 12）。
 - **协议无请求方绑定**：知道另一工作空间 id 的预览页面可加载它的白名单静态资源（随机 UUID、无从枚举；内容跨源读不出）——已接受的取舍（裁定 13）。
 - **无文件监听**：磁盘上的外部改动不会自动刷新已打开的预览（HTML 有「刷新」按钮；md / svg 需重开 tab）。
 - **无缩放 / 旋转 / 平移**（图片只做适配显示）；无分屏、无导图。
@@ -393,14 +393,14 @@ export type OpenFileResult =
 2. 有未保存修改时「关闭所有」先确认；单个关闭维持现状不确认。
 3. 图片预览上限 20 MiB（超过走现有占位卡）；协议单文件上限 50 MiB；文本 2 MiB 闸门不变（现在对 md / html / svg 的源码与预览同样生效）。
 4. HTML 预览渲染磁盘版本 + dirty 提示 + 保存后重载；md / svg 预览渲染 tab 内容（实时含未保存修改）。
-5. 协议只服务静态资源白名单、只 GET / HEAD、无 Range、无 CORS、无音视频。
+5. 协议只服务静态资源白名单（16 行 / 20 个扩展名）、只 GET / HEAD、无 Range、无 `fetch`（不开 `supportFetchAPI`）、无音视频。
 6. HTML 页面外链一律挡（不自动拉起系统浏览器）；工作空间内 `.html` 链接可在预览 iframe 内跳转。
 7. Markdown 复用 `MarkdownBody`（加可选 `variant` / `fileContext`）；`#` 锚点页内滚、外链系统浏览器、相对链接用统一入口打开、越界图片不渲染；远程图片（http/https）不加载（应用 CSP 现状，与聊天正文一致）。
 8. 消息气泡文件 chip 并入统一打开入口（修掉图片乱码文本）。
 9. 预览页面可加载外网资源（与浏览器一致）。
 10. `closeAllTabs` 同时清 `pendingFileNotice`（回到空态）。
 11. **md 预览的远程图片保持不加载**（应用 CSP `img-src` 不放 http(s)，与聊天正文现状一致）；要放开需改全局 CSP（聊天正文也会开始显示远程图）——**这一条最可能需要你否决**。
-12. 协议开 `corsEnabled` + 对 `.js` / `.mjs` 与字体扩展名给 `Access-Control-Allow-Origin: *`（ES 模块脚本与本地字体可加载）；其它类型不带 CORS 头（`fetch` 读 JSON 仍被挡）。
+12. 协议开 `corsEnabled` + 对 `.js` / `.mjs` 与字体扩展名给 `Access-Control-Allow-Origin: *`（ES 模块脚本与本地字体可加载）；其它类型不带 CORS 头；`supportFetchAPI` 不开 → `fetch` / XHR 对 `momo-file:` 在 scheme 层被拒（`fetch('./app.js')` 同样抛），JSON 模块导入缺 ACAO 仍被挡。
 13. 协议不做每预览令牌绑定（按 URL 里的 workspaceId 取，无请求方绑定）——跨工作空间静态资源加载记为已知限制；子 frame 导航闸改用「父链含预览 frame」的预览上下文判定（覆盖页面自建的嵌套 iframe）。
 
 ## 附录 A：负责人裁定记录
@@ -416,7 +416,7 @@ export type OpenFileResult =
 | # | 评审的问题 | 处置 |
 |---|---|---|
 | 1 | 预览页面要不要限定只能取自己工作空间的资源？协议无请求方绑定（知道别的工作空间 id 就能取）；新嵌套 iframe 当前文档还不是 `momo-file:`，导航闸盖不住 | 协议不做请求方绑定——跨工作空间静态资源加载记为已知限制并改准 §5.13 措辞（裁定 13）；导航闸改为「被导航 frame 或其父链含预览 frame 即预览上下文」判定，嵌套 iframe 一并受约束（§5.7） |
-| 2 | HTML 预览要不要支持本地字体与 ES 模块脚本？（opaque origin + 无 CORS 头 → CORS 模式资源被挡） | 支持：`corsEnabled: true` + ACAO `*` 只给 `.js` / `.mjs` 与四个字体扩展名（§5.7）；`fetch` / JSON 模块导入仍被 CORS 挡（裁定 12、§8） |
+| 2 | HTML 预览要不要支持本地字体与 ES 模块脚本？（opaque origin + 无 CORS 头 → CORS 模式资源被挡） | 支持：`corsEnabled: true` + ACAO `*` 只给 `.js` / `.mjs` 与四个字体扩展名（§5.7）；`supportFetchAPI` 不开 → `fetch` / XHR 在 scheme 层被拒、JSON 模块导入缺 ACAO 被挡（裁定 12、§8） |
 | 3 | md 预览的 `http(s)` 远程图片要不要渲染？（应用 `img-src` 不含 http(s)，放开是全局 CSP / 隐私变更，会同时影响聊天正文） | 不渲染：保持全局 CSP 不动（与聊天正文一致），记为已知限制（裁定 11）；要放开需负责人另行裁定 |
 | 4 | §9 十条裁定未获负责人确认 | 并入待负责人确认的裁定清单（§9，现 13 条）；附录 A 待回填 |
 
@@ -430,3 +430,15 @@ export type OpenFileResult =
 - **`PreviewToolbar`** 按 §5.14 定值落位（`h-10` / `px-3` / `justify-end` / `gap-2`；dirty 提示 `text-xs leading-4 text-status-warning`；刷新 `IconButton` `size="sm"` + `h-7 w-7 shrink-0` 即 28×28）。
 - **`CodeEditor`** 的 ResizeObserver / 滚轮 effect 依赖含 `isEmptyEditor`（空态 ↔ 占位态切换时滚动容器挂载 / 卸载，防旧箭头残留）；`.editor-tab-scroll` 不写标准 `scrollbar-width`（避免整组禁用 4px WebKit 滚动条定值）。
 - 其余偏离（Task 2 过渡收窄被 Task 7 替换、Task 5 契约锁路径、Task 9 示例数值更正）见计划「执行期修订」。
+
+### 实施后验收、缺陷修复与终审修复波（2026-12-25）
+
+- **Task 16 隔离真机验收**（`momo-acceptance`，隔离实例 + mock 模型 + build 产物直启，报告 `.omo/qa-reports/2026-12-25-file-module-optimization/report.md`，gitignored）：**45 个测试点 pass 41 / fail 4 / blocked 0 / n-a 0**——主流程与交付项逐项成立（空白区菜单 / tab 右键与确认框 / html / svg / 图片 / 工具栏 / 消息 chip / 存量锚 / 安全冒烟 / 隔离与真实库只读一致），查出本分支 3 条真实缺陷：
+  - **D1（P1）**：多 tab 溢出滚动不生效——`CodeEditor` / 外层 flex 祖先缺 `min-w-0`，`shrink-0` tab 把 min-content 撑到 2501px，`scrollWidth === clientWidth` 判不溢出、箭头不渲染、整页左移。修复 **`7bd77385`**（`CodeEditor.tsx` 三处与 `MiddlePanel.tsx` files 包装层补 `min-w-0` + `CodeEditor.test.tsx` / `MiddlePanel.test.tsx` 祖先链类名契约锁）。
+  - **D2（P1）**：md 预览中文相对图片 / 相对链接失效——`react-markdown` 先 percent-encode、img 侧 `momoFileUrl` 二次编码；链接侧按编码串查盘 ENOENT。修复 **`fd246905`**（路径部分解码一次再解析 / 单次编码 + 中文名回归锁）。
+  - **D3（P2）**：md `#` 锚点不滚动——标题无 slug id。修复 **`fd246905`**（remark 插件生成唯一 slug id、`#` fragment 解码还原 + 回归锁）。
+- **定点复验**（报告 `.omo/qa-reports/2026-12-25-file-module-optimization/report-recheck.md`，gitignored）：**23 个测试点 pass 22 / fail 1 / blocked 0 / n-a 0**——D1 / D2 / D3 全部闭环（R1–R13）、冒烟（R14–R21）与隔离收尾（R22）无回退；唯一 fail 是 **D4（P1，门禁回归）**：`fd246905` 的 `MarkdownBody.test.tsx` 取 `getByRole('link').href` 报 TS2339，`pnpm build` / `pnpm typecheck` 退 2。修复 **`12d2a638`**（测试锚点 href 断言类型；根 typecheck / build 复核退 0、目标测试绿）。验收修复环内运行时代码自 `fd246905` 起未变（终审 Important #1 另动 `MarkdownBody.tsx`，见下）。
+- **整分支终审**（`8b057c5b..12d2a638`）：**With fixes——0 Critical / 2 Important**（8 Minor 与 deferred-minor 分诊：仅解码后 scheme href 这条升格必修，其余留后续）。**终审修复波**（`87b402e9` + 文档回填提交）：
+  - Important #1：`MarkdownBody` 的 `FileContextAnchor` 解码后命中危险 scheme / `//` / 空路径时不再渲染解码后的 `href`（省略 `href`、`resolved = null`），并在 `MarkdownBody.test.tsx` 加回归锁（`javascript%3Aalert(1)` / `file%3A%2F%2F%2Fetc%2Fpasswd` / `some-registered-scheme%3Ax` / `%2F%2Fevil.example`）。
+  - Important #2：本文档与 AGENTS / CHANGELOG / 计划 / 矩阵的验收与终审回填（含 `fetch` 机制措辞与 MIME 扩展名数改准——`supportFetchAPI` 不开 → `fetch` / XHR 在 scheme 层被拒，ACAO 只为 ES 模块脚本与本地字体；16 行 / 20 个扩展名）。
+- **终审修复波后门禁**（2026-12-25 在 `87b402e9` 上取数，先重建 `electron/dist` / `renderer/dist`；原始输出 `.superpowers/sdd/2026-12-25-file-module-optimization/final-review-fix-gate/`，gitignored）：build / typecheck / lint 退 0；renderer **332 文件 / 5495 用例全绿**（较 Task 15 的 5479 多 16 条：D1 / D2 / D3 修复回归锁 + Important #1 1 条）；electron 全量**沿用 Task 15 记录**（821 文件 / 10122 用例，1 文件 / 1 用例环境级既有失败 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起`，3 文件 / 20 用例平台条件跳过）——electron 生产代码自 `ace21df6` 后无改动；3 个改动 electron 测试文件手工 eslint 0 errors / 0 warnings；真实库只读核对前后均 1 个工作空间。
