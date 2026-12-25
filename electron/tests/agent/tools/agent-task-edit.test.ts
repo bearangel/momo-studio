@@ -1,0 +1,513 @@
+// electron/tests/agent/tools/agent-task-edit.test.ts
+//
+// agentUpdateTask 的单测（计划 2026-12-24 agent 修改与取消看板任务 Task 3）：
+// 守卫 / 白名单 / 分档闸 / 六个基础字段。
+// 隔离夹具照 tests/agent/tools/task-tools.test.ts：临时 AP_USER_DATA_DIR +
+// runMigrations() + closeDb()；绝不写真实用户库。
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
+import {
+  insertTask,
+  getTask,
+  updateTask,
+  type TaskRow,
+} from '../../../src/main/storage/tasks/repo';
+import { createGroup } from '../../../src/main/storage/task-groups/repo';
+import { agentUpdateTask } from '../../../src/main/agent/tools/agent-task-edit';
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-agent-task-edit-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+let groupId = '';
+
+/** 种一个任务（缺省 ws1 / draft，其余按 over 展开） */
+function seedTask(over: Partial<Parameters<typeof insertTask>[0]> = {}): TaskRow {
+  return insertTask({
+    workspaceId: 'ws1',
+    title: '原标题',
+    description: '原描述',
+    creatorUserId: '@owner:home',
+    ...over,
+  });
+}
+
+/** 取一次调用的错误文案（没抛返回「未抛错」哨兵字符串，便于 toBe 全等断言） */
+async function errorMessageOf(call: Promise<unknown>): Promise<string> {
+  try {
+    await call;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return '__NO_ERROR__';
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`).run(
+    'ws1',
+    'Test1',
+    '/tmp/ws1',
+    '@owner:home',
+  );
+  db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`).run(
+    'ws2',
+    'Test2',
+    '/tmp/ws2',
+    '@owner:home',
+  );
+  // 成员 / 分组照 brief 夹具种上：本任务不改指派与分组，但后续任务沿用这份夹具
+  db.prepare(
+    `INSERT INTO agent_definitions (id, slug, name, version, system_prompt, model_name)
+     VALUES (?, ?, ?, '1', 'p', 'm')`,
+  ).run('def1', 'def1', 'def1');
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, ?, ?, ?)`,
+  ).run('inst1', 'ws1', 'def1', '@inst1:s');
+  groupId = createGroup({ workspaceId: 'ws1', name: '开发组' }).id;
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('agentUpdateTask：守卫与白名单', () => {
+  it('任务不存在 → 抛「任务 T-999 不存在——先用 list_tasks 查真实 ID」', async () => {
+    const msg = await errorMessageOf(
+      agentUpdateTask({ taskId: 'T-999', workspaceId: 'ws1', patch: { title: '新标题' } }),
+    );
+    expect(msg).toBe('任务 T-999 不存在——先用 list_tasks 查真实 ID');
+  });
+
+  it('任务属于别的工作空间 → 抛「该任务不属于当前工作空间，不能修改」', async () => {
+    const t = seedTask({ workspaceId: 'ws2' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+    );
+    expect(msg).toBe('该任务不属于当前工作空间，不能修改');
+    expect(getTask(t.id)!.title).toBe('原标题');
+  });
+
+  it('派发链簿记行（origin=dispatch）→ 沿用 assertNotDispatchRow 的文案，零写入', async () => {
+    const t = seedTask({ origin: 'dispatch' });
+    const msg = await errorMessageOf(
+      agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+    );
+    expect(msg).toBe('派发链由会话链管理，不可从任务接口编辑/移动/置顶');
+    expect(getTask(t.id)!.title).toBe('原标题');
+  });
+
+  it('已归档任务 → 抛「任务已归档，请先在看板恢复」', async () => {
+    const t = seedTask({ archivedAt: Date.now() });
+    const msg = await errorMessageOf(
+      agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+    );
+    expect(msg).toBe('任务已归档，请先在看板恢复');
+    expect(getTask(t.id)!.title).toBe('原标题');
+  });
+
+  it('跨节点行（routing 非本机 / delegationId 非空 / delegationRole 非空 / status=pending）→ 抛「跨节点任务不支持修改，请到看板处理」', async () => {
+    const copy = '跨节点任务不支持修改，请到看板处理';
+    const routed = seedTask({ routing: { mode: 'group', groupId: 'wg1' } });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({ taskId: routed.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+      ),
+    ).toBe(copy);
+    expect(getTask(routed.id)!.title).toBe('原标题');
+
+    const delegated = seedTask({ delegationId: 'del-1' });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({ taskId: delegated.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+      ),
+    ).toBe(copy);
+    expect(getTask(delegated.id)!.title).toBe('原标题');
+
+    const role = seedTask();
+    updateTask(role.id, { delegationRole: 'in' });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({ taskId: role.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+      ),
+    ).toBe(copy);
+    expect(getTask(role.id)!.title).toBe('原标题');
+
+    const pending = seedTask({ status: 'pending' });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({ taskId: pending.id, workspaceId: 'ws1', patch: { title: '新标题' } }),
+      ),
+    ).toBe(copy);
+    expect(getTask(pending.id)!.title).toBe('原标题');
+  });
+
+  it('status / acceptancePolicy / autoAccept / routing / 未知键 → 各自人话拒绝，整笔零写入', async () => {
+    const t = seedTask();
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [
+        { status: 'cancelled', title: '不该落' },
+        '状态不能直接改：给草稿指派对象即入队，撤回请用 cancel_task',
+      ],
+      [{ acceptancePolicy: 'auto', title: '不该落' }, '验收方式创建后不可改'],
+      [{ autoAccept: true, title: '不该落' }, '验收方式创建后不可改'],
+      [{ routing: { mode: 'local' }, title: '不该落' }, '执行位置不可改'],
+      [{ foo: 1, bar: 2, title: '不该落' }, '不支持修改字段：foo、bar'],
+    ];
+    for (const [patch, expected] of cases) {
+      const msg = await errorMessageOf(agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch }));
+      expect(msg).toBe(expected);
+      const row = getTask(t.id)!;
+      expect(row.title).toBe('原标题');
+      expect(row.status).toBe('draft');
+    }
+  });
+});
+
+describe('agentUpdateTask：分档闸（Q-1：排队中全字段可改）', () => {
+  it('draft / assigned：六个基础字段都能改', async () => {
+    for (const status of ['draft', 'assigned'] as const) {
+      const t = seedTask({ status });
+      const res = await agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: {
+          title: `${status} 新标题`,
+          description: `${status} 新描述`,
+          priority: 10,
+          deadlineAt: 1_800_000_000_000,
+          scheduledAt: 1_800_000_100_000,
+          recurrenceRule: '0 9 * * *',
+        },
+      });
+      const row = getTask(t.id)!;
+      expect(row.title).toBe(`${status} 新标题`);
+      expect(row.description).toBe(`${status} 新描述`);
+      expect(row.priority).toBe(10);
+      expect(row.deadlineAt).toBe(1_800_000_000_000);
+      expect(row.scheduledAt).toBe(1_800_000_100_000);
+      expect(row.recurrenceRule).toBe('cron:0 9 * * *');
+      expect(row.status).toBe(status);
+      expect(res).toEqual({
+        id: t.id,
+        title: `${status} 新标题`,
+        status,
+        assigneeAgentId: null,
+        targetTeamId: null,
+        targetSessionId: null,
+        priority: 10,
+        scheduledAt: 1_800_000_100_000,
+        deadlineAt: 1_800_000_000_000,
+        recurrenceRule: 'cron:0 9 * * *',
+        groupId: null,
+        queued: false,
+      });
+    }
+  });
+
+  it('in_progress：改 title / priority / deadlineAt 成功；改 description → 拒且文案含「只能改标题、优先级、截止时间」与出路（插话 / 先取消）', async () => {
+    const t = seedTask({ status: 'in_progress' });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { title: '进行中的新标题', priority: 7, deadlineAt: null },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('进行中的新标题');
+    expect(row.priority).toBe(7);
+    expect(row.deadlineAt).toBeNull();
+    expect(res.status).toBe('in_progress');
+
+    const msg = await errorMessageOf(
+      agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { description: '不该落' },
+      }),
+    );
+    expect(msg).toBe(
+      '任务已开工（in_progress），只能改标题、优先级、截止时间；description 改不了。' +
+        '补充要求请在会话里直接说（插话）；要换人先取消再新建',
+    );
+    expect(getTask(t.id)!.description).toBe('原描述');
+    expect(getTask(t.id)!.title).toBe('进行中的新标题');
+  });
+
+  it('session_queued / waiting_human / paused：同 in_progress（各一条）', async () => {
+    for (const status of ['session_queued', 'waiting_human', 'paused'] as const) {
+      const t = seedTask({ status });
+      await agentUpdateTask({
+        taskId: t.id,
+        workspaceId: 'ws1',
+        patch: { title: `${status} 新标题`, priority: 4, deadlineAt: 1_800_000_200_000 },
+      });
+      const row = getTask(t.id)!;
+      expect(row.title).toBe(`${status} 新标题`);
+      expect(row.priority).toBe(4);
+      expect(row.deadlineAt).toBe(1_800_000_200_000);
+
+      const msg = await errorMessageOf(
+        agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { description: '不该落' } }),
+      );
+      expect(msg).toBe(
+        `任务已开工（${status}），只能改标题、优先级、截止时间；description 改不了。` +
+          '补充要求请在会话里直接说（插话）；要换人先取消再新建',
+      );
+      expect(getTask(t.id)!.description).toBe('原描述');
+    }
+  });
+
+  it('submitted：任何键都拒「任务待验收，修改由用户在看板上处理」', async () => {
+    const t = seedTask({ status: 'submitted' });
+    for (const patch of [{ title: '不该落' }, { priority: 1 }, { deadlineAt: null }]) {
+      const msg = await errorMessageOf(agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch }));
+      expect(msg).toBe('任务待验收，修改由用户在看板上处理');
+    }
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('原标题');
+    expect(row.priority).toBe(0);
+  });
+
+  it('completed / failed / cancelled：任何键都拒「任务已结束（…），不能再修改」', async () => {
+    for (const status of ['completed', 'failed', 'cancelled'] as const) {
+      const t = seedTask({ status });
+      const msg = await errorMessageOf(
+        agentUpdateTask({ taskId: t.id, workspaceId: 'ws1', patch: { title: '不该落' } }),
+      );
+      expect(msg).toBe(`任务已结束（${status}），不能再修改`);
+      expect(getTask(t.id)!.title).toBe('原标题');
+    }
+  });
+});
+
+describe('agentUpdateTask：基础字段', () => {
+  it('改 title / description / priority(10 也通过) / deadlineAt(null 清空) / scheduledAt → 行上生效、返回体字段一致', async () => {
+    const t = seedTask({
+      priority: 3,
+      deadlineAt: 1_700_000_000_000,
+      scheduledAt: 1_700_000_100_000,
+    });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: {
+        title: '新标题',
+        description: '新描述',
+        priority: 10,
+        deadlineAt: null,
+        scheduledAt: 1_900_000_000_000,
+      },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('新标题');
+    expect(row.description).toBe('新描述');
+    expect(row.priority).toBe(10);
+    expect(row.deadlineAt).toBeNull();
+    expect(row.scheduledAt).toBe(1_900_000_000_000);
+    expect(res).toEqual({
+      id: t.id,
+      title: '新标题',
+      status: 'draft',
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      priority: 10,
+      scheduledAt: 1_900_000_000_000,
+      deadlineAt: null,
+      recurrenceRule: null,
+      groupId: null,
+      queued: false,
+    });
+  });
+
+  it('只带出现过的键：未传字段保持原值', async () => {
+    const t = seedTask({
+      description: '保留描述',
+      priority: 5,
+      deadlineAt: 123,
+      scheduledAt: 456,
+    });
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { title: '只改标题' },
+    });
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('只改标题');
+    expect(row.description).toBe('保留描述');
+    expect(row.priority).toBe(5);
+    expect(row.deadlineAt).toBe(123);
+    expect(row.scheduledAt).toBe(456);
+    expect(res.title).toBe('只改标题');
+    expect(res.priority).toBe(5);
+  });
+
+  it('title 空白 → 「标题不能为空」；priority 非整数 → 拒；整笔零写入', async () => {
+    const t = seedTask({ title: '原标题', description: '原描述', priority: 2 });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '   ', description: '不该落' },
+        }),
+      ),
+    ).toBe('标题不能为空');
+    expect(getTask(t.id)!.title).toBe('原标题');
+    expect(getTask(t.id)!.description).toBe('原描述');
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: 123, description: '不该落' },
+        }),
+      ),
+    ).toBe('标题不能为空');
+    expect(getTask(t.id)!.title).toBe('原标题');
+    expect(getTask(t.id)!.description).toBe('原描述');
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', priority: 1.5 },
+        }),
+      ),
+    ).toBe('priority 必须是整数');
+    expect(getTask(t.id)!.title).toBe('原标题');
+    expect(getTask(t.id)!.priority).toBe(2);
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', priority: '5' },
+        }),
+      ),
+    ).toBe('priority 必须是整数');
+    expect(getTask(t.id)!.title).toBe('原标题');
+  });
+
+  it('description 非字符串 / deadlineAt / scheduledAt 既非 null 也非有限数字 → 拒，整笔零写入', async () => {
+    const t = seedTask({ title: '原标题', description: '原描述' });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', description: 123 },
+        }),
+      ),
+    ).toBe('description 必须是字符串');
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', deadlineAt: 'tomorrow' },
+        }),
+      ),
+    ).toBe('deadlineAt 必须是 null 或有限数字');
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', scheduledAt: Number.NaN },
+        }),
+      ),
+    ).toBe('scheduledAt 必须是 null 或有限数字');
+
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', scheduledAt: Number.POSITIVE_INFINITY },
+        }),
+      ),
+    ).toBe('scheduledAt 必须是 null 或有限数字');
+
+    const row = getTask(t.id)!;
+    expect(row.title).toBe('原标题');
+    expect(row.description).toBe('原描述');
+    expect(row.deadlineAt).toBeNull();
+    expect(row.scheduledAt).toBeNull();
+  });
+
+  it('recurrenceRule 非法 → 拒「循环规则无效：…」零写入；合法裸 cron 归一成 cron: 串入库', async () => {
+    const t = seedTask({ title: '原标题', recurrenceRule: null });
+    expect(
+      await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { title: '不该落', recurrenceRule: '0 25 * * *' },
+        }),
+      ),
+    ).toBe('循环规则无效：小时 25 超出 0–23');
+    expect(getTask(t.id)!.title).toBe('原标题');
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();
+
+    const res = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { recurrenceRule: '0 9 * * *' },
+    });
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:0 9 * * *');
+    expect(res.recurrenceRule).toBe('cron:0 9 * * *');
+
+    const cleared = await agentUpdateTask({
+      taskId: t.id,
+      workspaceId: 'ws1',
+      patch: { recurrenceRule: null },
+    });
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();
+    expect(cleared.recurrenceRule).toBeNull();
+  });
+
+  it('白名单内尚未接入的键（groupId / 指派三键 / dependsOn / parentTaskId）→ 抛「该字段尚未接入」、零写入', async () => {
+    const t = seedTask({ title: '原标题' });
+    const patches: Array<Record<string, unknown>> = [
+      { groupId },
+      { assigneeAgentId: 'inst1' },
+      { targetTeamId: 'team-1' },
+      { targetSessionId: 'sess-1' },
+      { dependsOn: [] },
+      { parentTaskId: null },
+    ];
+    for (const patch of patches) {
+      const msg = await errorMessageOf(
+        agentUpdateTask({
+          taskId: t.id,
+          workspaceId: 'ws1',
+          patch: { ...patch, title: '不该落' },
+        }),
+      );
+      expect(msg).toBe('该字段尚未接入');
+      const row = getTask(t.id)!;
+      expect(row.title).toBe('原标题');
+      expect(row.groupId).toBeNull();
+      expect(row.assigneeAgentId).toBeNull();
+      expect(row.targetTeamId).toBeNull();
+      expect(row.targetSessionId).toBeNull();
+      expect(row.parentTaskId).toBeNull();
+    }
+  });
+});
