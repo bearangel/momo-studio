@@ -42,4 +42,26 @@ describe('ImagePreview', () => {
     expect(wrapper!.className).toContain('p-6');
     expect(wrapper!.querySelector('svg')).not.toBeNull();
   });
+
+  it('换 filePath / workspaceId 后失败态复位并显示新图', () => {
+    const { rerender, container } = render(
+      <ImagePreview workspaceId="ws-1" filePath="assets/坏图.png" />,
+    );
+    fireEvent.error(screen.getByRole('img'));
+    expect(screen.getByText('图片无法加载')).toBeInTheDocument();
+
+    rerender(<ImagePreview workspaceId="ws-1" filePath="assets/好图.png" />);
+    expect(screen.queryByText('图片无法加载')).toBeNull();
+    const img = screen.getByRole('img');
+    expect(img.getAttribute('src')).toBe('momo-file://workspace/ws-1/assets/%E5%A5%BD%E5%9B%BE.png');
+    expect(img.getAttribute('alt')).toBe('assets/好图.png');
+
+    fireEvent.error(img);
+    expect(screen.getByText('图片无法加载')).toBeInTheDocument();
+    rerender(<ImagePreview workspaceId="ws-2" filePath="assets/好图.png" />);
+    expect(screen.queryByText('图片无法加载')).toBeNull();
+    expect(container.querySelector('img')!.getAttribute('src')).toBe(
+      'momo-file://workspace/ws-2/assets/%E5%A5%BD%E5%9B%BE.png',
+    );
+  });
 });

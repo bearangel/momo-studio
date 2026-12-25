@@ -3,7 +3,7 @@
 // 预览分发测试（设计 2026-12-25 文件模块优化 §5.10）：
 // 按 tab.previewKind 分发 markdown / html / svg / image；无 previewKind 返回 null。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { PreviewPane } from './PreviewPane';
 import type { EditorTab } from '../../stores/editor.store';
 
@@ -17,6 +17,8 @@ beforeEach(() => {
   origRevoke = URL.revokeObjectURL;
   URL.createObjectURL = createObjectURL as unknown as typeof URL.createObjectURL;
   URL.revokeObjectURL = revokeObjectURL as unknown as typeof URL.revokeObjectURL;
+  createObjectURL.mockClear();
+  revokeObjectURL.mockClear();
 });
 
 afterEach(() => {
@@ -113,5 +115,53 @@ describe('PreviewPane', () => {
     );
     expect(container.firstChild).toBeNull();
     expect(container.innerHTML).toBe('');
+  });
+
+  it('image：失败态在切换到另一图片 tab 后复位（实例不复用）', () => {
+    const { rerender, container } = render(
+      <PreviewPane
+        {...shared}
+        tab={tabOf({ filePath: 'assets/坏图.png', previewKind: 'image' })}
+      />,
+    );
+    fireEvent.error(screen.getByRole('img'));
+    expect(screen.getByText('图片无法加载')).toBeInTheDocument();
+
+    rerender(
+      <PreviewPane
+        {...shared}
+        tab={tabOf({ filePath: 'assets/好图.png', previewKind: 'image' })}
+      />,
+    );
+    expect(screen.queryByText('图片无法加载')).toBeNull();
+    const img = container.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute('src')).toBe(
+      'momo-file://workspace/ws-1/assets/%E5%A5%BD%E5%9B%BE.png',
+    );
+    expect(img!.getAttribute('alt')).toBe('assets/好图.png');
+  });
+
+  it('svg：失败态在切换到另一同内容 svg tab 后复位（key 重建实例）', () => {
+    const { rerender, container } = render(
+      <PreviewPane
+        {...shared}
+        tab={tabOf({ filePath: 'a.svg', content: '<svg></svg>', previewKind: 'svg' })}
+      />,
+    );
+    fireEvent.error(screen.getByRole('img'));
+    expect(screen.getByText('SVG 无法显示')).toBeInTheDocument();
+
+    rerender(
+      <PreviewPane
+        {...shared}
+        tab={tabOf({ filePath: 'b.svg', content: '<svg></svg>', previewKind: 'svg' })}
+      />,
+    );
+    expect(screen.queryByText('SVG 无法显示')).toBeNull();
+    const img = container.querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute('alt')).toBe('b.svg');
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
   });
 });

@@ -31,10 +31,12 @@ export function PreviewPane(props: {
       body = <HtmlPreview workspaceId={workspaceId} filePath={tab.filePath} reloadKey={reloadKey} />;
       break;
     case 'svg':
-      body = <SvgPreview content={tab.content} filePath={tab.filePath} />;
+      // key=filePath：换文件即换实例，兜住 SvgPreview 同内容 / 失败态不复位的边角
+      body = <SvgPreview key={tab.filePath} content={tab.content} filePath={tab.filePath} />;
       break;
     case 'image':
-      body = <ImagePreview workspaceId={workspaceId} filePath={tab.filePath} />;
+      // key=filePath：换文件即换实例，失败态不带到下一张图片
+      body = <ImagePreview key={tab.filePath} workspaceId={workspaceId} filePath={tab.filePath} />;
       break;
     default:
       return null;

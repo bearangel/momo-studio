@@ -39,4 +39,17 @@ describe('HtmlPreview', () => {
     const iframe = container.querySelector('iframe')!;
     expect(iframe.getAttribute('data-reload-key')).toBe('1');
   });
+
+  it('reloadKey 变化时 iframe 重建为新节点，不变时复用同一节点', () => {
+    const { rerender, container } = render(
+      <HtmlPreview workspaceId="ws-1" filePath="docs/页面.html" reloadKey={0} />,
+    );
+    const first = container.querySelector('iframe')!;
+    rerender(<HtmlPreview workspaceId="ws-1" filePath="docs/页面.html" reloadKey={0} />);
+    expect(container.querySelector('iframe')).toBe(first);
+    rerender(<HtmlPreview workspaceId="ws-1" filePath="docs/页面.html" reloadKey={1} />);
+    const second = container.querySelector('iframe')!;
+    expect(second).not.toBe(first);
+    expect(second.getAttribute('data-reload-key')).toBe('1');
+  });
 });
