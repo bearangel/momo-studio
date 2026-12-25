@@ -15,16 +15,29 @@ import {
   type TabScrollState,
 } from '../../lib/tab-scroll';
 import { EmptyState } from '../ui/EmptyState';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { SidebarRestoreButton } from '../layout/SidebarRestoreButton';
 import { FilePreviewNotice } from './FilePreviewNotice';
+import { TabContextMenu } from './TabContextMenu';
 
 export function CodeEditor() {
-  const { tabs, activeTab, pendingFileNotice, updateContent, markSaved, setActive, closeTab } =
-    useEditorStore();
+  const {
+    tabs,
+    activeTab,
+    pendingFileNotice,
+    updateContent,
+    markSaved,
+    setActive,
+    closeTab,
+    closeAllTabs,
+  } = useEditorStore();
   const workspace = useWorkspaceStore((s) => s.getActive());
   const resolved = useThemeStore((s) => s.resolved);
   const [themeFallback, setThemeFallback] = useState(false);
   const activeTabData = tabs.find((t) => t.filePath === activeTab);
+  // 标签页右键菜单（设计 2026-12-25 §5.3）：记被右击的 tab，不改激活 tab
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; filePath: string } | null>(null);
+  const [confirmCloseAll, setConfirmCloseAll] = useState(false);
 
   // 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14）：无 tab 且无占位时渲染空态行，无滚动容器
   const isEmptyEditor = tabs.length === 0 && pendingFileNotice === null;
@@ -117,6 +130,15 @@ export function CodeEditor() {
     [setActive],
   );
 
+  // 「关闭所有」：有未保存修改先弹确认，无 dirty 直接清空当前分片
+  const requestCloseAll = (): void => {
+    if (tabs.some((t) => t.dirty)) {
+      setConfirmCloseAll(true);
+    } else {
+      closeAllTabs();
+    }
+  };
+
   // 无 tab 且无不可预览占位时显示空状态（v2.2：顶部补恢复按钮行，收起时侧边栏入口不丢失）
   if (isEmptyEditor) {
     return (
@@ -168,6 +190,10 @@ export function CodeEditor() {
                 aria-selected={isActive}
                 onClick={() => setActive(tab.filePath)}
                 onKeyDown={(e) => handleTabKeyDown(e, tab.filePath)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabMenu({ x: e.clientX, y: e.clientY, filePath: tab.filePath });
+                }}
                 className={cn(
                   'px-3 py-1.5 text-sm border-r border-subtle flex items-center gap-2 whitespace-nowrap cursor-pointer shrink-0',
                   isActive ? 'bg-surface-2 text-primary' : 'hover:bg-surface-3',
@@ -270,6 +296,28 @@ export function CodeEditor() {
             scrollBeyondLastLine: false,
             automaticLayout: true,
           }}
+        />
+      )}
+
+      {/* 标签页右键菜单：作用对象 = 被右击的 tab */}
+      {tabMenu && (
+        <TabContextMenu
+          x={tabMenu.x}
+          y={tabMenu.y}
+          onClose={() => setTabMenu(null)}
+          onCloseTab={() => closeTab(tabMenu.filePath)}
+          onCloseAll={requestCloseAll}
+        />
+      )}
+
+      {/* 关闭所有 + 未保存确认：onConfirm 先于 onClose 执行（closeAllTabs 直接传） */}
+      {confirmCloseAll && (
+        <ConfirmDialog
+          title="关闭所有标签页"
+          message={`有 ${tabs.filter((t) => t.dirty).length} 个文件有未保存的修改，关闭后将丢失。`}
+          confirmLabel="全部关闭"
+          onConfirm={closeAllTabs}
+          onClose={() => setConfirmCloseAll(false)}
         />
       )}
     </div>

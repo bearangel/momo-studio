@@ -1,6 +1,7 @@
 // renderer/src/components/editor/CodeEditor.test.tsx
 // CodeEditor 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14）：
 // 箭头仅溢出时出现 / 到端禁用 / 点击滚可视宽 80% / 滚轮转横向 / 活动 tab 自动进视野 / tab shrink-0。
+// 标签页右键菜单（设计 2026-12-25 §5.3）：右击不改激活 tab / 关闭 / 关闭所有 + 未保存确认。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { CodeEditor } from './CodeEditor';
@@ -15,6 +16,7 @@ vi.mock('@monaco-editor/react', () => ({
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 
+// 真实分片夹具：经 store 动作建 tab，byWorkspace['ws-1'] 与顶层镜像同步（closeTab / closeAllTabs 操作分片）
 function resetEditorState(): void {
   useEditorStore.setState({
     tabs: [],
@@ -24,13 +26,28 @@ function resetEditorState(): void {
     currentWorkspaceId: null,
   });
   useEditorStore.getState().setWorkspace('ws-1');
-  useEditorStore.setState({
-    tabs: [
-      { filePath: 'a.ts', content: 'const a = 1;', dirty: false },
-      { filePath: 'b.ts', content: 'const b = 2;', dirty: false },
-    ],
-    activeTab: 'a.ts',
-  });
+  const store = useEditorStore.getState();
+  store.openFile('a.ts', 'const a = 1;');
+  store.openFile('b.ts', 'const b = 2;');
+  store.setActive('a.ts');
+}
+
+// 三个 tab：a.ts（激活）/ b.md（dirty，markdown 预览视图）/ c.txt
+function openThreeTabs(): void {
+  const store = useEditorStore.getState();
+  store.closeAllTabs();
+  store.openFile('a.ts', 'const a = 1;');
+  store.openFile('b.md', '# b', undefined, { previewKind: 'markdown', view: 'preview' });
+  store.updateContent('b.md', '# b edited');
+  store.openFile('c.txt', 'c');
+  store.setActive('a.ts');
+}
+
+function rightClickTab(name: string): HTMLElement {
+  const tab = screen.getAllByRole('tab').find((el) => el.textContent?.includes(name));
+  expect(tab).toBeDefined();
+  fireEvent.contextMenu(tab!);
+  return tab!;
 }
 
 describe('CodeEditor 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14）', () => {
@@ -175,5 +192,100 @@ describe('CodeEditor 标签页栏溢出滚动（设计 2026-12-25 §5.2 / §5.14
     for (const tabEl of tabEls) {
       expect(tabEl).toHaveClass('shrink-0');
     }
+  });
+});
+
+describe('CodeEditor 标签页右键菜单（设计 2026-12-25 §5.3）', () => {
+  beforeEach(() => {
+    (globalThis as unknown as { window: { api: unknown } }).window.api = {
+      file: { write: vi.fn() },
+    };
+    useThemeStore.setState({ mode: 'light', resolved: 'light' });
+    resetEditorState();
+  });
+
+  afterEach(() => {
+    if (originalScrollIntoView === undefined) {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    } else {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('右击非激活 tab：菜单出现且不改激活 tab；点「关闭」关掉被右击的 tab（不弹确认）', () => {
+    openThreeTabs();
+    render(<CodeEditor />);
+
+    const tab = rightClickTab('b.md');
+    expect(screen.getByText('关闭')).toBeInTheDocument();
+    expect(screen.getByText('关闭所有')).toBeInTheDocument();
+    // 右击不改激活 tab（仍是 a.ts）
+    expect(useEditorStore.getState().activeTab).toBe('a.ts');
+    expect(tab).toHaveAttribute('aria-selected', 'false');
+    const activeEl = screen
+      .getAllByRole('tab')
+      .find((el) => el.getAttribute('aria-selected') === 'true');
+    expect(activeEl?.textContent).toContain('a.ts');
+
+    fireEvent.click(screen.getByText('关闭'));
+    // 菜单关闭、无确认弹窗
+    expect(screen.queryByText('关闭所有')).not.toBeInTheDocument();
+    expect(screen.queryByText('关闭所有标签页')).not.toBeInTheDocument();
+    // b.md 被移除（即使 dirty 也不确认，与 tab 上的 × 一致），a.ts 仍 active
+    expect(useEditorStore.getState().tabs.map((t) => t.filePath)).toEqual(['a.ts', 'c.txt']);
+    expect(useEditorStore.getState().byWorkspace['ws-1']?.tabs.map((t) => t.filePath)).toEqual([
+      'a.ts',
+      'c.txt',
+    ]);
+    expect(useEditorStore.getState().activeTab).toBe('a.ts');
+    expect(screen.getAllByRole('tab')).toHaveLength(2);
+  });
+
+  it('有未保存修改时「关闭所有」→ 弹 ConfirmDialog，取消不关任何 tab', () => {
+    openThreeTabs();
+    render(<CodeEditor />);
+
+    rightClickTab('c.txt');
+    fireEvent.click(screen.getByText('关闭所有'));
+
+    expect(screen.getByText('关闭所有标签页')).toBeInTheDocument();
+    expect(screen.getByText('有 1 个文件有未保存的修改，关闭后将丢失。')).toBeInTheDocument();
+    expect(screen.getByText('全部关闭')).toBeInTheDocument();
+    // 确认前 tabs 未动
+    expect(useEditorStore.getState().tabs.map((t) => t.filePath)).toEqual(['a.ts', 'b.md', 'c.txt']);
+    expect(useEditorStore.getState().activeTab).toBe('a.ts');
+
+    fireEvent.click(screen.getByText('取消'));
+    expect(screen.queryByText('关闭所有标签页')).not.toBeInTheDocument();
+    expect(useEditorStore.getState().tabs.map((t) => t.filePath)).toEqual(['a.ts', 'b.md', 'c.txt']);
+    expect(useEditorStore.getState().activeTab).toBe('a.ts');
+  });
+
+  it('有未保存修改时「关闭所有」→ 全部关闭 → tabs 全空、activeTab null、进空态', () => {
+    openThreeTabs();
+    render(<CodeEditor />);
+
+    rightClickTab('c.txt');
+    fireEvent.click(screen.getByText('关闭所有'));
+    fireEvent.click(screen.getByText('全部关闭'));
+
+    expect(screen.queryByText('关闭所有标签页')).not.toBeInTheDocument();
+    expect(useEditorStore.getState().tabs).toEqual([]);
+    expect(useEditorStore.getState().activeTab).toBeNull();
+    expect(useEditorStore.getState().byWorkspace['ws-1']?.tabs).toEqual([]);
+    expect(screen.getByText('双击文件打开编辑器')).toBeInTheDocument();
+  });
+
+  it('无未保存修改时「关闭所有」→ 直接清空、不弹 ConfirmDialog', () => {
+    render(<CodeEditor />);
+
+    rightClickTab('b.ts');
+    fireEvent.click(screen.getByText('关闭所有'));
+
+    expect(screen.queryByText('关闭所有标签页')).not.toBeInTheDocument();
+    expect(useEditorStore.getState().tabs).toEqual([]);
+    expect(useEditorStore.getState().activeTab).toBeNull();
+    expect(screen.getByText('双击文件打开编辑器')).toBeInTheDocument();
   });
 });
