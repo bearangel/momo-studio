@@ -69,6 +69,15 @@ function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason 
  */
 let pendingDispatchSeq = 0;
 
+/**
+ * 流式事件序号索引（spec 2026-12-25 §4.6）：事件数组 → 该数组里已有的 seq 集合。
+ * 以**数组对象**为键而非 messageId：`eventsByMessage` 有五处写点会把数组或整张表换掉
+ * （loadSessions 切工作空间、selectSession 首载、loadOlder 翻页、reloadMessages 重载、
+ * reset 登出），旧数组被丢弃时 WeakMap 条目随之释放，无需任何清理；按 messageId 建键
+ * 会一直强引用旧数组（单条可达几十 MB）。`onIncomingEventBatch` 原地追加数组，键保持稳定。
+ */
+const eventSeqIndex = new WeakMap<MessageEventRow[], Set<number>>();
+
 interface SessionState {
   sessions: SessionSummary[];
   activeSessionId: string | null;
@@ -689,11 +698,23 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set((state) => {
       const evMap = new Map(state.eventsByMessage);
       for (const e of batch) {
-        const list = evMap.get(e.messageId) ?? [];
+        let list = evMap.get(e.messageId);
+        if (list === undefined) {
+          list = [];
+          evMap.set(e.messageId, list);
+        }
         // 同 event 不重复（flush 边界回放保护）。按 seq 判重（桶内唯一）——
-        // 按 id 判重在 id 占位/缺失时会误杀后续批次（P0-5，与 stream.store 同因）
-        if (list.some((x) => x.seq === e.seq)) continue;
-        evMap.set(e.messageId, [...list, e]);
+        // 按 id 判重在 id 占位/缺失时会误杀后续批次（P0-5，与 stream.store 同因）。
+        // 序号集合走 WeakMap 缓存，避免每个事件对整条数组做线性去重；
+        // 数组被别的写点换成新数组时缓存未命中，按新数组内容重建一次。
+        let seqs = eventSeqIndex.get(list);
+        if (seqs === undefined) {
+          seqs = new Set(list.map((x) => x.seq));
+          eventSeqIndex.set(list, seqs);
+        }
+        if (seqs.has(e.seq)) continue;
+        list.push(e);
+        seqs.add(e.seq);
       }
       return { eventsByMessage: evMap };
     });

@@ -11,6 +11,9 @@
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定
 //     （成员全部不可用 → 只读）+ 只读原因与只读态同处算出（切会话窗口不漂）；
 //     session:listChanged → 重拉当前会话成员与当前工作空间的 agent 成员
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS } from './session.store';
 import { useAgentStore } from './agent.store';
@@ -1337,6 +1340,45 @@ describe('session.store — onIncomingEventBatch', () => {
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]); // 同 id
     expect(useSessionStore.getState().eventsByMessage.get('m1')).toHaveLength(1);
+  });
+
+  it('数组原地增长：第二批后还是同一个数组对象，容器（Map）每批换新', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1');
+    const mapBefore = useSessionStore.getState().eventsByMessage;
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e2', 'm1', 1)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')).toBe(arr);
+    expect(arr).toHaveLength(2);
+    expect(useSessionStore.getState().eventsByMessage).not.toBe(mapBefore);
+  });
+
+  it('同 seq 不同 id 不追加（去重按 seq）', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1-dup', 'm1', 0)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')).toHaveLength(1);
+  });
+
+  it('数组被别的写点换成新数组后：去重按新数组来，不丢新事件', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e0', 'm1', 0), mkEvent('e1', 'm1', 1)]);
+    // 模拟 selectSession / loadOlder / reloadMessages 把该消息的数组整个换掉
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', [mkEvent('x5', 'm1', 5)]]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('dup5', 'm1', 5), mkEvent('e6', 'm1', 6)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1')!;
+    expect(arr.map((e) => e.seq)).toEqual([5, 6]);
+  });
+
+  it('reset（登出）之后同一个 messageId 重新出现：从空开始，不串味', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    useSessionStore.getState().reset();
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e0', 'm1', 0)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')!.map((e) => e.id)).toEqual(['e0']);
+  });
+
+  it('序号索引以数组对象为键（WeakMap），函数体不再逐事件复制数组（源码锁）', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(path.join(here, 'session.store.ts'), 'utf-8');
+    expect(src).toContain('new WeakMap<MessageEventRow[], Set<number>>()');
+    expect(src).not.toContain('[...list, e]');
   });
 });
 
