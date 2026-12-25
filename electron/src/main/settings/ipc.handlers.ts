@@ -12,6 +12,9 @@ import {
   updateSessionSettings,
 } from './crud';
 import { notifyExecutor } from '../task/executor';
+// 预置团队运行期就绪触发（设计 2026-12-25-preset-team-auto-provision §「触发点」4）：写入默认模型
+// 后对全部尚未预置的工作空间补位（永不上抛，失败只 warn、不改变 handler 应答语义）
+import { ensureShanhaiTeamsForReadyWorkspaces } from '../agent/preset-team-bootstrap';
 
 /** 注册 settings 命名空间 IPC handlers */
 export function registerSettingsIpc(): void {
@@ -19,11 +22,21 @@ export function registerSettingsIpc(): void {
     return getGlobalSettings();
   });
 
-  ipcMain.handle('settings:updateGlobal', (_event, patch) => {
+  ipcMain.handle('settings:updateGlobal', async (_event, patch) => {
     updateGlobalSettings(patch);
     // 并发上限变更 → 立即评估补充放行（spec §9 边界表）
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'maxConcurrentTasks')) {
       notifyExecutor();
+    }
+    // 默认模型写入（非空）→ 对全部尚未预置的工作空间补位；补位完成后才返回（入口永不上抛，
+    // 引导 pending / 无绑定来源由入口跳过，应答形状与失败语义不变）
+    const patchHasDefaultModel =
+      patch !== null &&
+      typeof patch === 'object' &&
+      'defaultChatModel' in patch &&
+      Boolean((patch as { defaultChatModel?: unknown }).defaultChatModel);
+    if (patchHasDefaultModel) {
+      await ensureShanhaiTeamsForReadyWorkspaces('model-ready');
     }
     return getGlobalSettings();
   });
