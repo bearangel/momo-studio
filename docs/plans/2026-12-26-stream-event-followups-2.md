@@ -350,3 +350,4 @@ git commit -m "docs: 流式事件批次增量聚合——第二批合入后小�
 执行方式：subagent-driven-development，三个任务逐个实现、评审。与计划的出入：
 
 - Task 2 Step A4：计划让到构建产物里搜 `toSpliced`、预期 0——这个标记不唯一（Monaco 的 TypeScript worker 里自带 ES2023 标准库表，必然命中 1 处）。实现者如实报告后改用只属于新模块的四个字符串核对（`bigArrayCallsDuring`、`BIG_ARRAY_METHODS`、`big-array-calls`、`工作量锁`，全部 0）；控制者在最终分支头上重新构建复核，同样全部 0。计划原文未改。
+- Task 1 Step 4 (a)：任务书字面是让把 `log.with(0, log[0]!)` 加在 `for (const e of events) {` 之前，实现者加在了循环体内（`log.push(e);` 之前）——实际结果 5 条用例变红、失败信息里有 `'with'`；Task 1 的审稿人按代码核过两种放法等价（五处用例的监控窗口里都有走快路径的批次，那一行放在循环前同样会命中），循环前的放法没有另跑一次。实际放法记在执行台账；计划原文未改。
