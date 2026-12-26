@@ -639,7 +639,8 @@ export interface SessionEventWire   { seq: number; messageId: string; eventType:
 export interface SessionMessageHead { id: string; sender: string; senderSlug?: string; senderName?: string;
                                       source: 'local' | 'matrix' | 'hub'; status: 'streaming' | 'done' | 'failed' | 'aborted';
                                       body: string; createdAt: number }
-export interface SessionEventsRes   { events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean }
+export interface SessionEventsRes   { events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean;
+                                      pageMaxSeq: number }   // 本页返回的原始行（截断之后、清洗之前）的最大序号，空页为 0
 ```
 
 - **「序号」是 `message_events.rowid`**（跨消息的全序）——线协议的 `seq` / `afterSeq` 与主节点的 `remoteSeq` 都是它；表里的 `seq` 列是单消息内序号（`UNIQUE(message_id, seq)`，主键是 TEXT `id`），不能拿来分页。
@@ -650,6 +651,7 @@ export interface SessionEventsRes   { events: SessionEventWire[]; messages: Sess
 - **子节点发送前的清洗**（子节点是正本，清洗只发生在出口）：`thinking_delta` / `thinking` 的载荷整体替换为空对象——思考内容永远不出子节点；`thinking_truncated` 整行不发；`steer` 只留 `body / respond / receipt`，剥掉 `context`（展开后的文件全文）；`tool_call_start` 剥掉 `isDispatch / subStreamSessionId / subAgentName / subAgentAvatar`，`tool_call_result` 剥掉 `subStatus`（主节点没有子 agent 的嵌套行，不能走嵌套渲染）；其余事件原样。
 - **直落行**（owner / system 行，§7.1.2 的 `direct_body` 事件）照旧靠事件取得 rowid 位置；主节点不落 `direct_body` 事件本身，行由消息头建。
 - **`groupId` 可选**：节点直连路由（绑定行 `group_id` 为空串）不带它——hub 的定向转发与子节点应答器都以 `targetNodeId` 为准，应答器不消费 `groupId`。
+- **`pageMaxSeq`**：本页返回的原始行（字节上限截断之后、清洗之前）的最大序号，空页为 0——主节点按它推进游标与决定续拉（`pageMaxSeq` 不前进即停）。清洗会丢事件（`thinking_truncated` 等），若按线上事件的最大序号推进，「整页都是被清洗掉的事件」时主节点会卡死在同一个窗口。旧子节点不带该字段时主节点用页内事件最大 `seq` 补齐。
 - **校验**：hub 侧同 `session.send`（组长 → 组员、在线）；子节点侧要求会话存在且登记在 `session_remote_owners`，且「允许本组查看」开着（读走的是与 `view.*` 同一份同意）。
 - **没有推送**：主节点在会话「热」的时候（界面上正看着，或本机刚发过消息、回合可能在途）每 500ms 拉一次，不另做订阅与推送——子节点无状态，hub 不需要为它保存任何订阅。
 
@@ -682,7 +684,7 @@ export interface SessionEventsRes   { events: SessionEventWire[]; messages: Sess
 **引擎**（§7.5 的替换口径）：
 
 - **定位**（§7.5 的两个来源保留）：进度拍 `hub:taskProgress` 的 `sessionId` 绑到任务的执行会话上；没赶上的（主节点离线期间）在 `prepare` / hub 上线 / 对端上线时到对端 `view.sessions` 里找——`delegationId` 精确匹配优先，没有则标题相同的那行，取 `lastSeq` 最大的。对端会话 id 换了（打回后的新一轮执行）→ `last_remote_seq` 归零、从头同步，对话在同一个本地会话里继续。
-- **向前同步** `syncForward`：在线时循环 `session.events { afterSeq: last_remote_seq, limit: 500 }` → 复制 → 推进 `last_remote_seq`（同一页里顺带更新 `agents_json`），直到 `hasMore: false`；本轮是首次同步且追平 → `history_exhausted = 1`。热的时候每 500ms 一轮；上一轮未完成不叠加。`replicate` 抛错或应答不成形 → 序号不推进。
+- **向前同步** `syncForward`：在线时循环 `session.events { afterSeq: last_remote_seq, limit: 500 }` → 复制 → 推进 `last_remote_seq` 到应答的 `pageMaxSeq`（同一页里顺带更新 `agents_json`），直到 `hasMore: false` 或 `pageMaxSeq` 不前进；每一页的请求返回后重读绑定行，对端会话 id 已变则中止本轮；本轮是首次同步且追平 → `history_exhausted = 1`。热的时候每 500ms 一轮；上一轮未完成不叠加。`replicate` 抛错或应答不成形 → 序号不推进。
 - **热**：被看着（`session:setRemoteViewed`），或本机刚发过消息且 2 分钟内还有新事件到达。对端离线、hub 断开、`gone` 时不拉。
 - **`not_found`** → `gone = 1`；`forbidden` / `node_offline` → 本轮静默返回、不重试。
 

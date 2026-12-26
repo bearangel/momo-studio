@@ -287,7 +287,7 @@
 **Interfaces:**
 - Consumes: Task 1 的 `remote-owners` 仓库；Task 2 的 `SESSION_RPC`、`SESSION_SEND_BODY_MAX`、`setInsertMessageSink`、`isRemoteBoundSession`；Task 3 的 `direct_body` 事件类型。
 
-> **实施期修订（2026-12-26，修复轮 1）：** ① 启动期的两个调用（装直落行挂钩、登记回填）收进 `hub/session-server-ports.ts` 的 `bootRemoteSessionChildSide()`，三步各自 try/catch + warn，任何失败都不挡 `startClient`；② 登记回填只补缺（已登记的跳过，绝不覆盖 `group_id`——委派账本在正常路径上不带 `groupId`），并对「会话已删、账本还在」的记录逐条容错；③ 启动时给已登记会话里**零事件**的 owner / system 行各补一条 `direct_body`（升级前的直落行没有事件，否则永远到不了主节点）；④ 协议包的 `RequestEnvelope` 不带请求方节点 id，应答器无法核对请求方归属——鉴权依赖 hub（step 4 评估由 hub 在载荷里填请求方）；⑤ 正文上限按 UTF-8 字节计。下文与这五点相关的条目以此为准。
+> **实施期修订（2026-12-26，修复轮 1）：** ① 启动期的两个调用（装直落行挂钩、登记回填）收进 `hub/session-server-ports.ts` 的 `bootRemoteSessionChildSide()`，三步各自 try/catch + warn，任何失败都不挡 `startClient`；② 登记回填只补缺（已登记的跳过，绝不覆盖 `group_id`——委派账本在正常路径上不带 `groupId`），并对「会话已删、账本还在」的记录逐条容错；③ 启动时给已登记会话里**零事件**的 owner / system 行各补一条 `direct_body`（升级前的直落行没有事件，否则永远到不了主节点）；④ 协议包的 `RequestEnvelope` 不带请求方节点 id，应答器无法核对请求方归属——鉴权依赖 hub（step 4 评估由 hub 在载荷里填请求方）；⑤ 正文上限按 UTF-8 字节计；⑥ 应答带 `pageMaxSeq`（本页返回的原始行——字节上限截断之后、清洗之前——的最大序号，空页为 0；主节点按它推进游标，见 Task 8 的注记）。下文与这六点相关的条目以此为准。
 - Produces:
   ```ts
   // hub/session-wire.ts（新增；主节点与子节点共用这一份镜像）
@@ -429,6 +429,8 @@
 
 ### Task 7: 协议镜像增补与复制器（原始事件 → 本地行）
 
+> **实施期修订（2026-12-26，Task 8 修复轮）：** `SessionEventsRes` 加必填 `pageMaxSeq: number`；解析器在该字段缺省（旧子节点不带）时用页内事件最大 `seq` 补齐、没有事件则 0，非法值按不成形。
+
 **Files:**
 - Modify: `electron/src/main/storage/messages/repo.ts`（两个只读查询）、`electron/src/main/storage/messages/events-repo.ts`（一个只读查询；从 `eventType` 并集删掉无人使用的 `'remote_thinking'`）与 `renderer/src/ipc/types.d.ts` 的镜像并集（两端同提交）
 - Modify: `electron/src/main/hub/session-wire.ts`（加 `parseSessionEventsResponse`——`parseSessionSendResponse` 属 Task 9；`RemoteViewFrame` 系列是聚合器的输出类型，**保留**；删除已无引用的 `VIEW_FRAME_EXT_REQUIRED_MINOR`；`SessionEventsReq` / `SessionSendReq` / `SessionStopReq` 的 `groupId` 改为可选——绑定行 `group_id` 为空串的节点直连路由不带该键，应答器与 hub 的定向转发都以 `targetNodeId` 为准）
@@ -502,6 +504,8 @@
 ---
 
 ### Task 8: 引擎核心（定位 / 拉取同步 / 轮询）——纯逻辑
+
+n> **实施期修订（2026-12-26，修复轮 1）：** ① 游标推进与续拉判定改用 `page.pageMaxSeq`（`pageMaxSeq <= afterSeq` 即无进展、停）——下文「`hasMore:true` 但 `events` 为空 → 本轮到此为止」一条以「线上页为空但 `pageMaxSeq` 推进 → 继续拉；不推进 → 停」为准（子节点清洗会丢事件，按线上事件推进会卡死在同一个窗口）；② `await hubRequest` 之后重读绑定行，对端会话 id 与开轮时不同即中止本轮（不复制、不写绑定、不标 `gone`）；③ 日志走 `logger`（`console` 在打包后不落 `main.log`）；④ 引擎记住在途轮次的 Promise，`prepare` 等它（`syncForward` 的不叠加不变）；⑤ 空闲轮询不写绑定行、`gone` 会话不挂计时器、`prepare` 的 3 秒上限盖住 `locate`、失败日志按（会话, code）去重。
 
 **Files:**
 - Create: `electron/src/main/hub/remote-session-engine.ts`
