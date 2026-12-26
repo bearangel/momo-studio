@@ -159,12 +159,20 @@ const eventLogByMessage = new Map<string, MessageEventRow[]>();
  */
 const aggregators = new Map<string, StreamAggregator>();
 
-/** 测试钩子：读某条消息折叠的计数（没有折叠时返回 undefined）。 */
+/** 折叠的「重建代数」：每次 rebuildAggregator 加一；只增不减，reset() 不归零（跨 reset 仍有区分度）。 */
+let aggregatorEpoch = 0;
+/** 折叠对象 → 它被重建时的代数。以对象为键，所以不需要随 aggregators.delete 清理。 */
+const builtEpochs = new WeakMap<StreamAggregator, number>();
+
+/** 测试钩子：读某条消息折叠的计数与重建代数（没有折叠时返回 undefined）。 */
 export function __aggregatorStatsForTest(
   messageId: string,
-): { size: number; processed: number } | undefined {
+): { size: number; processed: number; epoch: number } | undefined {
   const agg = aggregators.get(messageId);
-  return agg === undefined ? undefined : { size: agg.size, processed: agg.processed };
+  // 折叠只经 rebuildAggregator 进表，所以必有代数
+  return agg === undefined
+    ? undefined
+    : { size: agg.size, processed: agg.processed, epoch: builtEpochs.get(agg)! };
 }
 
 /**
@@ -207,6 +215,8 @@ function canAppendIncrementally(
 function rebuildAggregator(msgId: string, log: MessageEventRow[]): StreamAggregator {
   const rebuilt = createStreamAggregator();
   for (const e of log) rebuilt.push(e);
+  aggregatorEpoch += 1;
+  builtEpochs.set(rebuilt, aggregatorEpoch);
   aggregators.set(msgId, rebuilt);
   return rebuilt;
 }

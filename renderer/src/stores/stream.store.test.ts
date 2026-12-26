@@ -698,13 +698,12 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
 
   it('快路径：序号递增的批次只把新事件推进折叠，每批之后等于全量', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
-    expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2 });
-    const eventsBefore = useStreamStore.getState().streams.get('m')!.events;
+    expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2, epoch: expect.any(Number) });
+    const epochBefore = __aggregatorStatsForTest('m')!.epoch;
     useStreamStore.getState().applyEventBatch([text(2, '丙')]);
-    expect(__aggregatorStatsForTest('m')).toEqual({ size: 3, processed: 3 });
-    // 无合成标记且到达序递增时，快照直接返回折叠内部的时间线数组（设计 §4.3）；
-    // 从头重建会换一个新数组——所以引用相同就证明没有重建
-    expect(useStreamStore.getState().streams.get('m')!.events).toBe(eventsBefore);
+    expect(__aggregatorStatsForTest('m')).toEqual({ size: 3, processed: 3, epoch: expect.any(Number) });
+    // 从头重建会换一个新的折叠、代数加一——代数相同就证明没有重建
+    expect(__aggregatorStatsForTest('m')!.epoch).toBe(epochBefore);
     expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
   });
 
@@ -712,21 +711,23 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
     const prevStream = useStreamStore.getState().streams.get('m')!;
     const before = structuredClone(pick(prevStream));
-    const eventsBefore = prevStream.events;
+    const epochBefore = __aggregatorStatsForTest('m')!.epoch;
     useStreamStore.getState().applyEventBatch([text(1, '乙')]);
     const afterStream = useStreamStore.getState().streams.get('m')!;
     expect(pick(afterStream)).toEqual(before);
     expect(__aggregatorStatsForTest('m')!.processed).toBe(2);
-    // 无合成标记且到达序递增时，快照直接返回折叠内部的时间线数组（设计 §4.3）；
-    // 从头重建会换一个新数组——所以引用相同就证明没有重建
-    expect(afterStream.events).toBe(eventsBefore);
+    // 从头重建会换一个新的折叠、代数加一——代数相同就证明没有重建
+    expect(__aggregatorStatsForTest('m')!.epoch).toBe(epochBefore);
     // 每批仍产出新的 StreamState 对象（设计 §4.7 I5）
     expect(afterStream).not.toBe(prevStream);
   });
 
   it('乱序批（序号回退）：走回退路径，三条都在，等于全量', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(2, '丙')]);
+    const epochBefore = __aggregatorStatsForTest('m')!.epoch;
     useStreamStore.getState().applyEventBatch([text(1, '乙')]);
+    // 回退且日志变了，从头重建
+    expect(__aggregatorStatsForTest('m')!.epoch).toBe(epochBefore + 1);
     expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
   });
 
@@ -741,8 +742,11 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
       mkEvent('m', 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
       mkEvent('m', 1, 'tool_call_result', { callId: 'c1', result: '预览', success: true, truncated: true, fullLength: 900 }),
     ]);
+    const epochBefore = __aggregatorStatsForTest('m')!.epoch;
     useStreamStore.getState().expandToolResults('m', [{ seq: 1, callId: 'c1', result: '全量结果' }]);
     useStreamStore.getState().applyEventBatch([text(2, '后续')]);
+    // 中间只有这一批、恰好一次从头重建
+    expect(__aggregatorStatsForTest('m')!.epoch).toBe(epochBefore + 1);
     expect(useStreamStore.getState().streams.get('m')!.toolCalls[0]!.result).toBe('全量结果');
     expectEqualsFull('m', [
       mkEvent('m', 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
@@ -833,6 +837,15 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
     useStreamStore.getState().applyEventBatch([text(5, '新')]);
     expect(useStreamStore.getState().streams.get('m')!.text).toBe('新');
     expect(useStreamStore.getState().streams.get('m')!.events).toEqual([{ seq: 5, type: 'text_delta' }]);
+  });
+
+  it('reset 之后重建代数只增不减（代数是模块级计数器，不随 reset 归零）', () => {
+    useStreamStore.getState().applyEventBatch([text(0, '甲')]);
+    const epochBefore = __aggregatorStatsForTest('m')!.epoch;
+    useStreamStore.getState().reset();
+    expect(__aggregatorStatsForTest('m')).toBeUndefined();
+    useStreamStore.getState().applyEventBatch([text(0, '甲')]);
+    expect(__aggregatorStatsForTest('m')!.epoch).toBeGreaterThan(epochBefore);
   });
 });
 
