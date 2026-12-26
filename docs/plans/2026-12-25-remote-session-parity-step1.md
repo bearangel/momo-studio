@@ -711,6 +711,8 @@
 ### Task 10: 渲染层基础——远端判定单源、只读豁免、思考占位、断网检测豁免
 
 > **实施期修订（2026-12-26，修复轮 1）：** ① 计划缺口补齐——`MessageBubble` / `AgentReplyGroup` 是否走流式气泡按「有没有思考正文」门控，占位段不写正文、远端回合一结束占位整行消失；`AggregatedStream` 加 `hasThinkingPlaceholder`，并进两处门控与 `AgentReplyGroup` 的 memo 键串（Files 相应多这两个文件与它们的测试）；② 聚合器加 `case 'thinking'`，与 `thinking_delta` 共用 `mirror === true` 分支（主进程出口清洗对两者同一分支处理——两端契约对齐）；③ 降级（`task.steer`）路径带引用时抛「远端会话暂不支持引用，请只发文字」；④ hub 离线且无降级通道时抛「节点离线，恢复后可继续发送」；⑤ `ThinkingSection` 的空占位渲染成 `<div>`、非空占位给箭头；⑥ `shortNodeId` 迁入新模块后旧 store 改为 re-export（单一来源）。
+>
+> **修复轮 2（同日）：** `sendMessage` 的远端分支在发送时**现取快照**（`ipc.hub.getStatus()` / `getNodes()` / `groupList()`），不再读 `hub.store` / `hub-group.store`——那两份 store 只由工作组 / 设置 / 看板视图初始化，会话视图下 `nodes` 恒空、`status` 可能为 null，读它们会把在线误判成离线、挡死降级通道（生效性 ≠ 可见性）。
 
 **Files:**
 - Create: `renderer/src/lib/remote-session.ts`（含从 `stores/remote-session.view.ts` 迁来的 `shortNodeId`）
@@ -757,6 +759,8 @@
 ---
 
 ### Task 11: 输入框与头部——远端模式，旧远端面板下线
+
+> **实施期补入（2026-12-26）：** ① **前置小项**（单独一个 commit）：`renderer/src/lib/timeline-height-estimate.ts` 的行高估算门控跟上 `hasThinkingPlaceholder`（它自述与 `AgentReplyGroup` / `MessageBubble` 的分流口径一致，是第三份拷贝）——回复组行与独立行两处 + 一条「只有占位、正文为空」行的估算用例。② **数据新鲜度**：输入框远端模式挂载时保证 `useHubStore.getState().init()`（未初始化才调）并拉一次在线节点表与组清单（`useHubGroupStore` 的加载函数），`online` / `sendCapable` 从 store 现算——Task 10 评审查出这两份 store 只由工作组 / 设置 / 看板视图初始化，会话视图下不新鲜。
 
 **Files:**
 - Modify: `renderer/src/components/im/MentionInput.tsx:318-335`、`:362-370`、`:1283`、`:1560-1660`
