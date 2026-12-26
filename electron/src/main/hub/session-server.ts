@@ -174,6 +174,11 @@ function err(code: RpcErrorPayload['code'], message: string): HubResponderResult
 export function createSessionServer(ports: SessionServerPorts): {
   handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult>;
 } {
+  /**
+   * 请求方鉴权依赖 hub：RequestEnvelope 不带请求方节点 id，子节点无法核对
+   * session_remote_owners.owner_node_id——三个方法只校验会话已登记，
+   * 请求方身份与组长 → 组员权限信任 hub 的授权。
+   */
   async function handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult> {
     const p = (req.payload ?? {}) as Record<string, unknown>;
     const sessionId = typeof p.sessionId === 'string' ? p.sessionId : '';
@@ -189,7 +194,7 @@ export function createSessionServer(ports: SessionServerPorts): {
         if (body.trim() === '') {
           return err('bad_request', SESSION_ERROR_TEXT.bodyInvalid);
         }
-        if (body.length > SESSION_SEND_BODY_MAX) {
+        if (Buffer.byteLength(body, 'utf8') > SESSION_SEND_BODY_MAX) {
           return err('bad_request', SESSION_ERROR_TEXT.bodyTooLarge);
         }
         const rawClientId = typeof p.clientMessageId === 'string' ? p.clientMessageId : '';
@@ -263,14 +268,20 @@ export function createDirectRowSink(deps: {
   };
 }
 
-/** 启动回填：把既有委派记录（sessionId 非空）登记为远端归属会话；返回写入条数 */
+/**
+ * 启动回填：把既有委派记录（sessionId 非空）登记为远端归属会话；返回写入条数。
+ * 只补缺不覆盖：已登记的会话（isRegistered 为真）直接跳过、不计入返回值——
+ * 否则无 groupId 的账本记录会把 live 路径写对的 group_id 覆写成 NULL。
+ */
 export function backfillRemoteOwnersFromDelegations(
   records: ReadonlyArray<{ sessionId: string; byNode: string; groupId?: string }>,
   upsert: (input: { sessionId: string; ownerNodeId: string; groupId: string | null }) => void,
+  isRegistered?: (sessionId: string) => boolean,
 ): number {
   let count = 0;
   for (const record of records) {
     if (!record.sessionId) continue;
+    if (isRegistered?.(record.sessionId)) continue;
     upsert({
       sessionId: record.sessionId,
       ownerNodeId: record.byNode,

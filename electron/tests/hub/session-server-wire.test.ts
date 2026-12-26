@@ -250,4 +250,23 @@ describe('backfillRemoteOwnersFromDelegations', () => {
       groupId: 'grp-9',
     });
   });
+
+  it('已登记的会话跳过：不再 upsert、也不计入返回值', () => {
+    const upsert = vi.fn();
+    const count = backfillRemoteOwnersFromDelegations(
+      [
+        { sessionId: 's-1', byNode: 'node-a' },
+        { sessionId: 's-2', byNode: 'node-b', groupId: 'grp-2' },
+      ],
+      upsert,
+      (sessionId) => sessionId === 's-1',
+    );
+    expect(count).toBe(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledWith({
+      sessionId: 's-2',
+      ownerNodeId: 'node-b',
+      groupId: 'grp-2',
+    });
+  });
 });

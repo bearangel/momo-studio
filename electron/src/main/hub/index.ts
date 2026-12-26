@@ -68,7 +68,7 @@ import { VIEW_WIRE } from './view-wire';
 import { VIEW_RPC } from './protocol';
 import { SESSION_RPC } from './session-wire';
 import { createSessionServer } from './session-server';
-import { sessionServerPorts, wireDirectRowSink, backfillRemoteOwners } from './session-server-ports';
+import { sessionServerPorts, bootRemoteSessionChildSide } from './session-server-ports';
 import { isPermissionTier } from './run-policy';
 import { backfillTrackingSessions } from './tracking-session';
 
@@ -891,10 +891,9 @@ export async function initHub(): Promise<void> {
       });
     });
 
-  // 远端会话 · 步 1：直落行事件化挂钩（登记会话的 owner / system 行落库即追加
-  // direct_body 事件）+ 既有委派记录回填远端归属登记。
-  wireDirectRowSink();
-  backfillRemoteOwners();
+  // 远端会话 · 步 1：装直落行挂钩 + 归属回填 + 存量直落行补 direct_body。
+  // 内部各自 try/catch + warn，失败不挡 startClient（与上方跟踪会话回填同纪律）。
+  bootRemoteSessionChildSide();
 
   const cfg = configStore().read();
   if (!cfg) return;

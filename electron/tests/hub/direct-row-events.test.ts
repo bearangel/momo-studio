@@ -19,11 +19,12 @@ vi.mock('../../src/main/logger', () => ({
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { insertMessage, getMessage, setInsertMessageSink } from '../../src/main/storage/messages/repo';
+import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import { createDirectRowSink } from '../../src/main/hub/session-server';
-import { wireDirectRowSink } from '../../src/main/hub/session-server-ports';
+import { backfillDirectBodyEvents, wireDirectRowSink } from '../../src/main/hub/session-server-ports';
 
 let tmpRoot = '';
 let tearDownWireSink: (() => void) | null = null;
@@ -139,5 +140,74 @@ describe('直落行事件化', () => {
     });
     expect(msg.id).toBeTruthy();
     expect(getMessage(msg.id)?.body).toBe('照常落库');
+  });
+});
+
+describe('存量直落行补 direct_body', () => {
+  it('只补已登记会话里零事件的 owner / system 行；agent 行与未登记会话不碰；跑两次不重复', () => {
+    seedWorkspace('ws-1');
+    const registered = insertSession({ workspaceId: 'ws-1', title: '登记会话' });
+    const unregistered = insertSession({ workspaceId: 'ws-1', title: '未登记会话' });
+    upsertRemoteOwner({ sessionId: registered.id, ownerNodeId: 'node-1', groupId: null });
+
+    const ownerMsg = insertMessage({
+      sessionId: registered.id,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '存量用户直落行',
+    });
+    const systemMsg = insertMessage({
+      sessionId: registered.id,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '存量系统直落行',
+    });
+    const agentMsg = insertMessage({
+      sessionId: registered.id,
+      sender: 'agent-coder',
+      eventType: 'text_delta',
+      body: '存量 agent 行',
+    });
+    const unregisteredOwner = insertMessage({
+      sessionId: unregistered.id,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '未登记会话存量行',
+    });
+    // 已有事件的 owner 行不算「零事件」，不补
+    const ownerWithEvent = insertMessage({
+      sessionId: registered.id,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '已有事件的行',
+    });
+    insertEvent({ messageId: ownerWithEvent.id, seq: 0, eventType: 'text_delta', payload: { delta: 'x' } });
+
+    const eventsOf = (messageId: string) =>
+      getDb()
+        .prepare('SELECT event_type, seq, payload_json FROM message_events WHERE message_id = ? ORDER BY seq ASC')
+        .all(messageId) as Array<{ event_type: string; seq: number; payload_json: string }>;
+
+    expect(backfillDirectBodyEvents()).toBe(2);
+
+    const ownerEvents = eventsOf(ownerMsg.id);
+    expect(ownerEvents).toEqual([
+      { event_type: 'direct_body', seq: 0, payload_json: JSON.stringify({ body: '存量用户直落行' }) },
+    ]);
+    const systemEvents = eventsOf(systemMsg.id);
+    expect(systemEvents).toEqual([
+      { event_type: 'direct_body', seq: 0, payload_json: JSON.stringify({ body: '存量系统直落行' }) },
+    ]);
+    expect(eventsOf(agentMsg.id)).toEqual([]);
+    expect(eventsOf(unregisteredOwner.id)).toEqual([]);
+    expect(eventsOf(ownerWithEvent.id).map((e) => e.event_type)).toEqual(['text_delta']);
+
+    // 幂等：再跑一次不新增
+    expect(backfillDirectBodyEvents()).toBe(0);
+    expect(eventsOf(ownerMsg.id)).toHaveLength(1);
+    expect(eventsOf(systemMsg.id)).toHaveLength(1);
+    expect(eventsOf(agentMsg.id)).toEqual([]);
+    expect(eventsOf(unregisteredOwner.id)).toEqual([]);
+    expect(eventsOf(ownerWithEvent.id)).toHaveLength(1);
   });
 });

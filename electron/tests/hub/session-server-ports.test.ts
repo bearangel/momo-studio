@@ -20,12 +20,19 @@ vi.mock('../../src/main/logger', () => ({
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
-import { insertMessage } from '../../src/main/storage/messages/repo';
+import { getRemoteOwner, upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
+import { insertMessage, setInsertMessageSink } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { createHubDelegationSettingsStore } from '../../src/main/hub/delegation-settings';
 import { createHubViewSettingsStore } from '../../src/main/hub/view-settings';
-import { sessionServerPorts } from '../../src/main/hub/session-server-ports';
+import { createHubDelegationStore } from '../../src/main/hub/delegation-store';
+import {
+  backfillRemoteOwners,
+  bootRemoteSessionChildSide,
+  sessionServerPorts,
+} from '../../src/main/hub/session-server-ports';
 import { SESSION_EVENTS_PAGE_BYTES_MAX } from '../../src/main/hub/session-wire';
+import { logger } from '../../src/main/logger';
 
 let tmpRoot = '';
 const memStore = new Map<string, string>();
@@ -75,6 +82,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setInsertMessageSink(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   memStore.clear();
@@ -199,5 +207,101 @@ describe('sessionServerPorts — 成员解析与设置', () => {
     createHubViewSettingsStore(getDb()).write({ allowGroupView: false });
     expect(ports.acceptTasks()).toBe(false);
     expect(ports.allowGroupView()).toBe(false);
+  });
+});
+
+function upsertDelegationRecord(
+  taskId: string,
+  sessionId: string,
+  byNode = 'node-a',
+): void {
+  createHubDelegationStore(getDb()).upsert({
+    taskId,
+    sessionId,
+    workspaceId: 'ws-1',
+    workspaceName: 'w',
+    title: 'x',
+    byNode,
+    state: 'done',
+    createdAt: 1,
+    updatedAt: 1,
+  });
+}
+
+describe('backfillRemoteOwners（启动回填容错与只补缺）', () => {
+  it('委派记录指向已删会话 → 不抛、返回 0（外键错不再打断启动）', () => {
+    const s = insertSession({ workspaceId: 'ws-1', title: '将被删会话' });
+    upsertDelegationRecord('t1', s.id, 'node-a');
+    getDb().prepare('DELETE FROM sessions WHERE id = ?').run(s.id);
+
+    let count = -1;
+    expect(() => {
+      count = backfillRemoteOwners();
+    }).not.toThrow();
+    expect(count).toBe(0);
+    expect(getRemoteOwner(s.id)).toBeNull();
+  });
+
+  it('三条记录里中间那条的会话已删 → 另两条照常登记', () => {
+    const s1 = insertSession({ workspaceId: 'ws-1', title: 'S1' });
+    const s2 = insertSession({ workspaceId: 'ws-1', title: 'S2' });
+    const s3 = insertSession({ workspaceId: 'ws-1', title: 'S3' });
+    upsertDelegationRecord('t1', s1.id, 'node-a');
+    upsertDelegationRecord('t2', s2.id, 'node-b');
+    upsertDelegationRecord('t3', s3.id, 'node-c');
+    getDb().prepare('DELETE FROM sessions WHERE id = ?').run(s2.id);
+
+    const count = backfillRemoteOwners();
+    expect(count).toBe(2);
+    expect(getRemoteOwner(s1.id)).toEqual({ ownerNodeId: 'node-a', groupId: null });
+    expect(getRemoteOwner(s2.id)).toBeNull();
+    expect(getRemoteOwner(s3.id)).toEqual({ ownerNodeId: 'node-c', groupId: null });
+  });
+
+  it('只补缺不覆盖：已登记行的 group_id 不被无 groupId 的委派记录覆写成 NULL', () => {
+    const s = insertSession({ workspaceId: 'ws-1', title: '已登记会话' });
+    upsertRemoteOwner({ sessionId: s.id, ownerNodeId: 'node-live', groupId: 'g1' });
+    // 账本记录不带 groupId（parseAll 对非草稿记录也会剥掉 groupId）
+    upsertDelegationRecord('t1', s.id, 'node-a');
+
+    const count = backfillRemoteOwners();
+    expect(count).toBe(0);
+    expect(getRemoteOwner(s.id)).toEqual({ ownerNodeId: 'node-live', groupId: 'g1' });
+  });
+});
+
+describe('bootRemoteSessionChildSide（启动子节点远端会话侧）', () => {
+  it('回填会抛错的库上调用不抛，失败被吞成 warn', () => {
+    vi.mocked(logger.warn).mockClear();
+    // 删掉 kv_store：backfillRemoteOwners 读委派账本必抛
+    getDb().exec('DROP TABLE kv_store');
+
+    expect(() => bootRemoteSessionChildSide()).not.toThrow();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('远端归属回填'),
+      expect.anything(),
+    );
+  });
+});
+
+describe('sessionServerPorts — 脏载荷', () => {
+  it('payload_json 损坏 → 记 warn（带 messageId 与 seq）并回落空对象', () => {
+    const session = insertSession({ workspaceId: 'ws-1', title: '会话' });
+    const m = insertMessage({ sessionId: session.id, sender: 'agent-coder', eventType: 'text', body: '' });
+    const evt = insertEvent({ messageId: m.id, seq: 1, eventType: 'text_delta', payload: { delta: 'x' } });
+    const rowid = (
+      getDb().prepare('SELECT rowid AS rid FROM message_events WHERE id = ?').get(evt.id) as { rid: number }
+    ).rid;
+    getDb().prepare('UPDATE message_events SET payload_json = ? WHERE id = ?').run('{bad json', evt.id);
+    vi.mocked(logger.warn).mockClear();
+
+    const page = sessionServerPorts().readEvents({ sessionId: session.id, afterSeq: 0, limit: 200 });
+    expect(page).not.toBeNull();
+    expect(page!.events).toHaveLength(1);
+    expect(page!.events[0]!.payload).toEqual({});
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('载荷'),
+      expect.objectContaining({ messageId: m.id, seq: rowid }),
+    );
   });
 });

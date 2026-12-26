@@ -107,6 +107,34 @@ describe('session.send', () => {
     expect(ports.sendRemoteMessage).not.toHaveBeenCalled();
   });
 
+  it('正文上限按 UTF-8 字节：10923 个汉字（32769 字节）→ bodyTooLarge；32768 个 ASCII 字符 → 通过', async () => {
+    const sendRemoteMessage = vi.fn<SessionServerPorts['sendRemoteMessage']>(async () => {});
+    const { server } = await createServer({ sendRemoteMessage });
+
+    const tooLarge = await server.handleSessionRequest(
+      req(SESSION_RPC.send, {
+        sessionId: 's-1',
+        body: '汉'.repeat(10923), // 10923 × 3 = 32769 字节
+        clientMessageId: VALID_UUID,
+      }),
+    );
+    expect(tooLarge).toEqual({
+      ok: false,
+      payload: { code: 'bad_request', message: SESSION_ERROR_TEXT.bodyTooLarge },
+    });
+    expect(sendRemoteMessage).not.toHaveBeenCalled();
+
+    const atMax = await server.handleSessionRequest(
+      req(SESSION_RPC.send, {
+        sessionId: 's-1',
+        body: 'a'.repeat(32768),
+        clientMessageId: VALID_UUID,
+      }),
+    );
+    expect(atMax.ok).toBe(true);
+    expect(sendRemoteMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('合法请求：isTurnInFlight 真 → mode=steer；模式在调用 sendRemoteMessage 之前算出', async () => {
     let inFlight = true;
     const sendRemoteMessage = vi.fn<SessionServerPorts['sendRemoteMessage']>(async () => {
@@ -330,7 +358,12 @@ describe('session.events', () => {
         createdAt: 90,
       },
     ];
-    const agents: SessionRemoteAgent[] = [
+    // fake 多带一个键：应答里的每项必须恰为四键（投影剥离多余键）
+    const agentsWithExtra: Array<SessionRemoteAgent & { extra: string }> = [
+      { slug: 'leader', name: '队长', isLeader: true, modelName: 'gpt-5', extra: '不应上线' },
+      { slug: 'coder', name: 'Coder', isLeader: false, modelName: null, extra: '不应上线' },
+    ];
+    const expectedAgents: SessionRemoteAgent[] = [
       { slug: 'leader', name: '队长', isLeader: true, modelName: 'gpt-5' },
       { slug: 'coder', name: 'Coder', isLeader: false, modelName: null },
     ];
@@ -342,7 +375,7 @@ describe('session.events', () => {
     const agentLabel = vi.fn<SessionServerPorts['agentLabel']>((sender: string) =>
       sender === 'agent-coder' ? { slug: 'coder', name: 'Coder' } : null,
     );
-    const sessionAgents = vi.fn<SessionServerPorts['sessionAgents']>(() => agents);
+    const sessionAgents = vi.fn<SessionServerPorts['sessionAgents']>(() => agentsWithExtra);
     const { server } = await createServer({
       readEvents,
       agentLabel,
@@ -405,7 +438,10 @@ describe('session.events', () => {
         senderName: 'Coder',
       },
     ]);
-    expect(payload.agents).toEqual(agents);
+    expect(payload.agents).toEqual(expectedAgents);
+    for (const agent of payload.agents as Array<Record<string, unknown>>) {
+      expect(Object.keys(agent).sort()).toEqual(['isLeader', 'modelName', 'name', 'slug']);
+    }
     expect(payload.hasMore).toBe(true);
   });
 

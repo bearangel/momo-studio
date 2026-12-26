@@ -15,6 +15,7 @@ import {
 } from '../storage/sessions/remote-owners';
 import { listSessionMembers } from '../storage/sessions/repo';
 import { setInsertMessageSink } from '../storage/messages/repo';
+import { insertEvent, nextSeqForMessage } from '../storage/messages/events-repo';
 import { getEventBuffer } from '../agent/stream-relay';
 import { isLaneOccupied } from '../agent/session-lane';
 import { resolveMemberModel } from '../agent/member-model';
@@ -181,7 +182,11 @@ function readEventsFromDb(input: {
         payload = parsed as Record<string, unknown>;
       }
     } catch {
-      // 脏载荷按空对象（故障数据不炸分页）
+      // 脏载荷按空对象回落（故障数据不炸分页），留 warn 痕
+      logger.warn('远端会话事件载荷解析失败（按空对象回落）', {
+        messageId: row.message_id,
+        seq: row.seq,
+      });
     }
     return {
       seq: row.seq,
@@ -253,8 +258,102 @@ export function wireDirectRowSink(): () => void {
 /**
  * 启动回填：既有委派记录里 sessionId 非空的登记为远端归属会话
  * （ownerNodeId = byNode，groupId = 记录上的组归属 ?? null）。返回写入条数。
+ *
+ * 只补缺不覆盖、逐条容错：已登记的跳过（不覆写 live 路径写对的 group_id）；
+ * 会话已删的记录跳过（否则外键失败会打断启动）；单条失败 warn 后继续。
  */
 export function backfillRemoteOwners(): number {
-  const records = createHubDelegationStore(getDb()).list();
-  return backfillRemoteOwnersFromDelegations(records, upsertRemoteOwner);
+  const db = getDb();
+  const records = createHubDelegationStore(db).list();
+  const sessionExists = db.prepare('SELECT 1 AS hit FROM sessions WHERE id = ?');
+  const liveRecords = records.filter((record) => {
+    if (!record.sessionId) return true;
+    if (isRemoteOwnedSession(record.sessionId)) return true; // 纯函数按已登记跳过
+    if (sessionExists.get(record.sessionId) !== undefined) return true;
+    logger.warn('远端归属回填跳过已删会话', {
+      taskId: record.taskId,
+      sessionId: record.sessionId,
+    });
+    return false;
+  });
+  let written = 0;
+  backfillRemoteOwnersFromDelegations(
+    liveRecords,
+    (input) => {
+      try {
+        upsertRemoteOwner(input);
+        written += 1;
+      } catch (err) {
+        logger.warn('远端归属回填失败（跳过该条继续）', {
+          sessionId: input.sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    isRemoteOwnedSession,
+  );
+  return written;
+}
+
+/**
+ * 存量直落行补事件：已登记会话里没有任何事件的 owner / system 行各补一条
+ * direct_body（payload.body = 行正文，seq 按该消息算 = 0）。幂等：只处理零事件的行。
+ */
+export function backfillDirectBodyEvents(): number {
+  const rows = getDb()
+    .prepare(
+      `SELECT m.id AS id, m.body AS body
+         FROM messages m
+         JOIN session_remote_owners o ON o.session_id = m.session_id
+        WHERE m.sender IN ('owner', 'system')
+          AND NOT EXISTS (SELECT 1 FROM message_events e WHERE e.message_id = m.id)
+        ORDER BY m.rowid ASC`,
+    )
+    .all() as Array<{ id: string; body: string }>;
+  let inserted = 0;
+  for (const row of rows) {
+    try {
+      insertEvent({
+        messageId: row.id,
+        seq: nextSeqForMessage(row.id),
+        eventType: 'direct_body',
+        payload: { body: row.body },
+      });
+      inserted += 1;
+    } catch (err) {
+      logger.warn('存量直落行补 direct_body 失败（跳过该行继续）', {
+        messageId: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return inserted;
+}
+
+/**
+ * 启动子节点远端会话侧（initHub 调用的单点）：装直落行挂钩 → 登记回填 →
+ * 存量直落行补 direct_body。各自 try/catch + warn，任何失败都不挡 hub 连接启动。
+ */
+export function bootRemoteSessionChildSide(): void {
+  try {
+    wireDirectRowSink();
+  } catch (err) {
+    logger.warn('远端会话直落行挂钩安装失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  try {
+    backfillRemoteOwners();
+  } catch (err) {
+    logger.warn('远端归属回填失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  try {
+    backfillDirectBodyEvents();
+  } catch (err) {
+    logger.warn('存量直落行补 direct_body 失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
