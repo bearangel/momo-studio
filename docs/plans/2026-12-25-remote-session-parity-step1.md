@@ -436,7 +436,8 @@
   ```ts
   // hub/session-wire.ts
   export type ParsedSessionEvents = { ok: true; page: SessionEventsRes } | { ok: false; code: string; message: string };
-  /** 接受三种输入：{ ok:true, payload:<页> }、页对象本身、{ ok:false, code, message }；形状不成形 → { ok:false, code:'malformed' } */
+  /** 输入是应答器的 payload（hubRequest 成功时直接解析出它，hub/client.ts:232），兼容 { ok:true, payload:<页> }；
+   *  形状不成形 → { ok:false, code:'malformed' }。RPC 失败不会走到这里——hubRequest 以 RpcRemoteError 拒绝 */
   export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents;
   // storage/messages/repo.ts
   export function maxMessageCreatedAt(sessionId: string): number | null;
@@ -475,7 +476,7 @@
   - 首次同步旧指令去重：本地有 `sender:'system'`、`body:'【发起方指令】先别动'` 的行；`firstSync:true` 时投 `owner` + `source:'hub'`、正文 `'先别动'` 的头（带 `direct_body` 事件）→ 不建行、事件不落、`touchedMessageIds` 不含它；`firstSync:false` 时同样输入 → 建行。
   - 防御：页里有事件、但 `messages` 里没有它的头、本地也没有该行 → 事件跳过、不抛。
   - `maxSeq` 等于页内事件的最大 `seq`（没有事件 → 0）。
-  - `session-events-parse.test.ts`：三种合法输入各解析成一页（字段逐一保留）；`events` 不是数组、单个事件缺 `seq` / `messageId` / `eventType` 或 `payload` 不是对象、`messages` / `agents` 不是数组 → `{ ok:false, code:'malformed' }`；`{ ok:false, code:'not_found', message:'…' }` 原样透出。
+  - `session-events-parse.test.ts`：页对象本身与 `{ ok:true, payload:<页> }` 两种合法输入各解析成一页（字段逐一保留）；`events` 不是数组、单个事件缺 `seq` / `messageId` / `eventType` 或 `payload` 不是对象、`messages` / `agents` 不是数组 → `{ ok:false, code:'malformed' }`。
   - 仓库查询（增补到 `insert-message-remote.test.ts`）：`lastRemoteSeqOf` / `maxMessageCreatedAt` / `hasSystemRowEndingWith` 各一正一反。
 
 - [ ] **Step 2: 跑测试确认失败。**
@@ -508,7 +509,7 @@
   export interface PeerSessionRow { sessionId: string; delegationId: string | null; title: string; lastSeq: number }
   export interface RemoteSessionEnginePorts {
     clientState(): string;                                   // 生产 = hubGetStatus().state；只有 'online' 才工作
-    hubRequest(method: string, payload: unknown): Promise<unknown>;   // 原样返回，由解析函数判形
+    hubRequest(method: string, payload: unknown): Promise<unknown>;   // 生产 = hub/index.ts 的 hubRequest：成功解析出应答 payload，失败以 RpcRemoteError 拒绝
     getBinding(sessionId: string): RemoteBindingRow | null;
     listBindings(): RemoteBindingRow[];
     updateBinding(sessionId: string, patch: RemoteBindingPatch): void;
@@ -550,7 +551,7 @@
   - **`syncForward` 基本形状**：绑定行已定位、在线 → `hubRequest` 被调 `'session.events'`，载荷 `{ groupId, targetNodeId: nodeId, sessionId: remoteSessionId, afterSeq: last_remote_seq, limit: 500 }`；应答一页 → `replicate(binding, page, { firstSync })` 被调，`firstSync` 等于「绑定行 `historyExhausted` 为假」；成功后 `updateBinding` 带 `lastRemoteSeq` 等于页内最大 `seq`；`hasMore:false` 且本轮是首次 → `updateBinding` 带 `historyExhausted: true`；返回值等于页内最大 `seq`。
   - **多页**：`hasMore:true` → 以后一页最大 `seq` 作 `afterSeq` 再拉，直到 `hasMore:false`；三页里 `replicate` 每次的 `firstSync` 都是本轮开始时定下的同一个值（不随页变）；`afterRound` 在整轮结束时被调一次、`touchedMessageIds` 是三页的并集。
   - **失败不推进**：`replicate` 抛错 → `updateBinding` 不被调、不外抛、返回 0。
-  - **错误应答**：`{ ok:false, code:'not_found' }` → `updateBinding` 带 `gone: true`、返回 0；`forbidden` / `node_offline` / 其它 `ok:false` → 不改绑定、返回 0；应答形状不成形 → 不推进、返回 0；`hubRequest` reject → 不改绑定、返回 0、不抛。
+  - **错误应答**（`hubRequest` 以 `RpcRemoteError(code, message)` 拒绝，`hub/client.ts:24-34`；用例里让 fake 以 `new RpcRemoteError(code, message)` 拒绝）：`code === 'not_found'` → `updateBinding` 带 `gone: true`、返回 0；`forbidden` / `node_offline` / 其它 code → 不改绑定、返回 0；普通 `Error`（超时 / 连接重置 / 未连接）→ 不改绑定、返回 0；应答形状不成形 → 不推进、返回 0。四种都不外抛。
   - **不发请求的情形**：`clientState()` 非 `online`、对端不在线、绑定行 `gone === true`、`remoteSessionId` 为空、没有绑定行 → `hubRequest` 不被调、返回 0。
   - **成员快照**：应答里的 `agents` 序列化后与绑定行 `agentsJson` 不同 → `updateBinding` 带 `agentsJson`；相同 → 不带。
   - **防死循环**：`hasMore:true` 但 `events` 为空 → 本轮到此为止（不再发第二个请求）。
@@ -648,7 +649,7 @@
     gone: '对端会话已不存在',
   } as const;
   // hub/session-wire.ts
-  export function parseSessionSendResponse(raw: unknown): { ok: true; mode?: 'turn' | 'steer' } | { ok: false; code: string; message: string };
+  export function parseSessionSendResponse(raw: unknown): { ok: true; mode?: 'turn' | 'steer' } | { ok: false; code: 'malformed'; message: string };   // 输入是应答 payload；失败应答以 RpcRemoteError 拒绝，不走到这里
   // im/session.ipc.handlers.ts
   export interface RemoteSessionHooks {
     prepare(sessionId: string): Promise<void>;
@@ -665,10 +666,10 @@
 - [ ] **Step 1: 写失败测试**：
   - 引擎增补（`tests/hub/remote-session-engine.test.ts`）：
     - `send` 预检逐条：绑定行不存在或未定位 → 抛 `notReady`；hub 不在线或对端不在线 → 抛 `offline`；`gone === true` → 抛 `gone`；hub 或对端协议 < 1.15（端口注入两个版本串；任一为 `null` 也算不足）→ 抛 `oldVersion`。四种情形下 `hubRequest` 都未被调、没有任何落库。
-    - 预检通过：`hubRequest` 被调 `'session.send'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId, body, clientMessageId: <合法 UUID> }`；应答 `{ ok:true, payload:{ accepted:true, mode:'steer' } }` → 返回 `{ mode:'steer' }`；随后本地多一条 `sender:'owner'`、`id === clientMessageId` 的行，`touchSession` 与 `applyTitle` 各被调一次，该行被 `pushMessageRow` 推送；`mode` 缺省 → 返回 `{}`。发送成功后即使没被看着也挂上了轮询计时器。
+    - 预检通过：`hubRequest` 被调 `'session.send'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId, body, clientMessageId: <合法 UUID> }`；应答（解析出的 payload）`{ accepted:true, mode:'steer' }` → 返回 `{ mode:'steer' }`；随后本地多一条 `sender:'owner'`、`id === clientMessageId` 的行，`touchSession` 与 `applyTitle` 各被调一次，该行被 `pushMessageRow` 推送；`mode` 缺省 → 返回 `{}`。发送成功后即使没被看着也挂上了轮询计时器。
     - **不重复落行**：`hubRequest` 悬停期间并发的同步已把这条消息的头复制成本地行（`getMessage(clientMessageId)` 已存在）→ `send` 收尾时不再插入、不抛、不推送第二次。
-    - `hubRequest` 回 `{ ok:false, code:'node_offline', message:'对端节点不在线' }` → 抛出的错误文案是 `'对端节点不在线'`，且**不落**本地行、不调 `touchSession` / `applyTitle`；应答不成形同样不落行。
-    - `stop`：`hubRequest` 被调 `'session.stop'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId }`；预检失败同 `send`；对端回 `ok:false` → 抛出其 `message`。
+    - `hubRequest` 以 `new RpcRemoteError('node_offline', '对端节点不在线')` 拒绝 → `send` 抛出的错误文案是 `'对端节点不在线'`，且**不落**本地行、不调 `touchSession` / `applyTitle`；应答不成形同样不落行。
+    - `stop`：`hubRequest` 被调 `'session.stop'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId }`；预检失败同 `send`；以 `RpcRemoteError` 拒绝 → 抛出其 `message`。
   - IPC 增补（`tests/im/session.ipc.handlers.test.ts`，注入 fake hooks；`isRemoteBoundSession` 用 `vi.mock` 控制）：
     - 绑定会话 `session:send` → 不调 `sendUserMessage`，调 `hooks.send`，返回 `{ readOnly: false }`；`body` 带 `context`（任意非空对象）→ 抛 `远端会话暂不支持引用，请只发文字`，`hooks.send` 未被调。未绑定会话 → 行为与改前相同。
     - 绑定会话 `session:getMessages` → 先 `await hooks.prepare` 再读本地；未绑定会话不调 hooks。
@@ -825,7 +826,7 @@
 **Interfaces:**
 - Consumes: Task 5 的 `createSessionServer` 与生产 `sessionServerPorts()`（`readEvents` / `agentLabel` / `sessionAgents` 部分）、Task 7 的 `replicateEvents`、Task 8 / 8b / 9 的引擎与生产端口。
 
-- [ ] **Step 1: 写回环集成测试**。同一个测试库里模拟两个节点：「主节点」会话 `s-master` 带绑定行（`nodeId:'n-child'`、`remoteSessionId:'s-child'`、`workspaceName` 同名），「子节点」会话 `s-child` 登记在 `session_remote_owners`。fake 的 `hubRequest` 把引擎发出的 `session.events` / `session.send` / `session.stop` 请求就地转给本进程的应答器 `createSessionServer(生产 ports 的读事件 / 成员解析 / 发送落库，其余按用例需要替换).handleSessionRequest`。用例：
+- [ ] **Step 1: 写回环集成测试**。同一个测试库里模拟两个节点：「主节点」会话 `s-master` 带绑定行（`nodeId:'n-child'`、`remoteSessionId:'s-child'`、`workspaceName` 同名），「子节点」会话 `s-child` 登记在 `session_remote_owners`。fake 的 `hubRequest` 把引擎发出的 `session.events` / `session.send` / `session.stop` 请求就地转给本进程的应答器 `createSessionServer(生产 ports 的读事件 / 成员解析 / 发送落库，其余按用例需要替换).handleSessionRequest`（照 `client.request` 的语义：`ok` 时以 `result.payload` 兑现，否则以 `new RpcRemoteError(result.payload.code, result.payload.message)` 拒绝）。用例：
   - 子节点 `s-child` 里已有 3 条消息（owner 直落行、agent 的 `thinking_delta + text_delta + tool_call_start/result + final`、system 直落行）。主节点 `prepare('s-master')` 后：`s-master` 里按顺序有 owner 行、`sender:'remote-agent:…'` 的行（事件含 `text_delta`、`tool_call_start`、`tool_call_result`、`final` 各至少一条且都带 `mirror:true`；思考事件的载荷里**没有**思考正文）、system 行；agent 行 `status` 已终态；绑定行 `lastRemoteSeq` 等于子节点该会话 `message_events` 的最大 `seq`，`historyExhausted` 为真；`agentsJson` 等于子节点成员快照。
   - 引擎 `send('s-master', '接着说')` → `s-child` 里多一条 `sender:'owner'`、`source:'hub'` 的行，其 `id` 等于主节点本地那条 owner 行的 `id`；随后一轮 `syncForward('s-master')` 之后 `s-master` 里该 id 的行**只有一条**、正文仍是主节点发出的原文。
   - 子节点再跑一轮新回复后 `syncForward('s-master')` → 新行出现、旧行事件数不变。
