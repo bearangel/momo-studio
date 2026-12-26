@@ -6,6 +6,32 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 沙箱自启动保护清单扩充（fish 函数 / 补全、curlrc、inputrc；2026-12-26）
+
+依据 `docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md`（七项待定事项第 2 项「自启动清单是否扩」的 2026-12-26 负责人裁定）与 `docs/plans/2026-12-26-sandbox-autostart-list-expand.md`。
+
+### 改动
+
+- **清单扩充**（`electron/src/main/sandbox/policy.ts` 的 `autostartProtectedPaths`）：18 → 22 条，新增 `~/.config/fish/functions`、`~/.config/fish/completions`（fish 启动自动加载 / 补全执行）、`~/.curlrc`、`~/.inputrc`（沙箱外后续 curl / readline 读取）。三种消费方（`renderSeatbeltProfile` 的 `(deny file-write* (subpath …))`、`splitProtectedWrite` 的 bash / `run_js` 提示剔除、`WorkspaceFS` 写模式的 `isProtectedWritePath`）都从同一函数动态读取——零逻辑改动；两种写域下都拒写、无授权出口、不做磁盘存在性过滤；祖先目录仍由 `autostartProtectedAncestorDirs` 派生为 `~`、`~/Library`、`~/.config`、`~/.config/fish` 四条（新条目都在既有祖先下）。
+- **有意不补**：`~/.gitconfig`（agent 常改全局 git 配置）、`~/.docker/config.json`（研发常操作 Docker）、PATH 目录（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`，与全盘写域初衷冲突）；工作空间 `.git/hooks` 另行立项；Linux 侧（`~/.config/autostart` / `systemd/user` / `.xprofile` / `.xinitrc`）待 Linux 对齐。
+
+### 防线
+
+- **清单锁**（`tests/sandbox/policy.test.ts`）：`autostartProtectedPaths` 22 条固定超集、顺序锁定（期望值用 `path.join` 构造）；祖先目录仍为 4 条；与 `splitProtectedPaths` 的同步锁补新条目的等于 / 之下 / 邻居形态。
+- **真实内核行为锁**（`tests/sandbox/seatbelt-behavior.darwin.test.ts`）：零误伤对照改用非受保护 fish 子目录 `~/.config/fish/momo-newdir` 并断言 `~/.gitconfig` / `~/.docker/config.json` 仍可写；新增 full-disk 下 `.curlrc` / `.inputrc` / fish functions / completions 写入被拒（4 条 `Operation not permitted`、目标不出现）。
+- **文件写侧 / 提示侧回归锁**（`tests/files/workspace-fs.test.ts`、`tests/agent/tools/sandbox-write-hint.test.ts`）：extra 根 = HOME 时新条目抛 `AutostartWriteError`、fish 其它子目录可写；`splitProtectedPaths` 新条目命中、邻居不命中，`decideWriteBlock` 判 `protectedOnly` 不弹卡。变异自证：分别临时去掉 fish 两条 / `.curlrc` + `.inputrc` 两条，四个测试文件各恰好 1 条新用例变红，还原后全绿。
+
+### 验证
+
+- 定向门禁（2026-12-26，隔离 worktree）：`typecheck` / `lint` 退 0；`tests/sandbox/policy.test.ts` 24 用例、`tests/sandbox/seatbelt-behavior.darwin.test.ts` 26 用例、`tests/sandbox/macos.test.ts` 26 用例、`tests/files/workspace-fs.test.ts` 37 用例、`tests/agent/tools/sandbox-write-hint.test.ts` 41 用例全过（本机此轮 seatbelt 探针无既有环境失败）。
+- 消费面矩阵 `.omo/feature-matrices/2026-12-26-sandbox-autostart-list-expand.md`（gitignored；W1–W5 已回填）。
+
+### 已知限制与待负责人
+
+- 沙箱内经 agent 往 fish functions/completions、`~/.curlrc`、`~/.inputrc` 写入会被拒且无授权出口（例如生成 shell 补全文件），需要时在沙箱外改。
+- `.gitconfig`、`.docker/config.json`、PATH 目录、工作空间 `.git/hooks` 不在本轮保护内（前两项按负责人裁定有意保留可写，`.git/hooks` 另行立项，PATH 目录与全盘写域初衷冲突）。
+- Linux 侧仍没有自启动保护（`buildBwrapArgs` 不消费 `protectedWritePaths`，既有不对齐）。
+
 ## [未发布] — 会话底部悬浮输入框 + 时间线底部弹跳修复 + 预置团队自动补齐（alpha.106 打包）
 
 `2.1.0-alpha.106`。12-25 文件模块优化之后合入四笔新特性 / 修复（上游均未再动版本号：alpha.105 于 12-25 标记打包，其后代码继续合入），本次打包升 alpha.106 并补齐这三笔的研发账本。

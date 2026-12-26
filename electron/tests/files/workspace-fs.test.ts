@@ -358,6 +358,31 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     }
     expect(fs.existsSync(path.join(conf, 'evil.fish'))).toBe(false);
   });
+
+  // 2026-12-26 清单扩充：四个新条目在文件写侧同样走 AutostartWriteError；fish 的其它子目录照常可写
+  //（防「扩清单顺带误伤」——祖先 literal 只命中目录本身，普通子目录不受影响）。
+  it('新增自启动条目：extra 根 = HOME 时 ~/.curlrc、~/.inputrc、fish functions/completions 拒绝；fish 其它子目录照常', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const fish = path.join(home, '.config', 'fish');
+    fs.mkdirSync(fish, { recursive: true });
+    fs.rmSync(path.join(fish, 'functions'), { recursive: true, force: true });
+    fs.rmSync(path.join(fish, 'completions'), { recursive: true, force: true });
+    for (const rel of [['.curlrc'], ['.inputrc']]) {
+      await expect(extraWs.writeFile(path.join(home, ...rel), 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    }
+    for (const name of ['functions', 'completions']) {
+      await expect(extraWs.createDir(path.join(fish, name))).rejects.toThrow(/^自启动位置禁止写入: /);
+    }
+    const okDir = path.join(fish, 'momo-ok');
+    await extraWs.createDir(okDir);
+    await extraWs.writeFile(path.join(okDir, 'ok.txt'), 'ok');
+    expect(fs.readFileSync(path.join(okDir, 'ok.txt'), 'utf-8')).toBe('ok');
+    for (const rel of ['.curlrc', '.inputrc']) expect(fs.existsSync(path.join(home, rel)), rel).toBe(false);
+    for (const name of ['functions', 'completions']) expect(fs.existsSync(path.join(fish, name)), name).toBe(false);
+    fs.rmSync(okDir, { recursive: true, force: true });
+    fs.rmSync(path.join(home, '.curlrc'), { force: true });
+    fs.rmSync(path.join(home, '.inputrc'), { force: true });
+  });
 });
 
 // === 整分支评审 I2（2026-12-22）：悬空符号链接与指向已存在目标的链接同一判法 ===
