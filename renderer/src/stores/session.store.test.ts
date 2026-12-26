@@ -130,17 +130,38 @@ function hubStatus(hubProtoVer: string | null): HubStatus {
 }
 
 /**
- * armHub：置 hub 状态 + 在线节点清单（远端分支 remoteOnline 的数据源）。
- * state 缺省 online；onlineNodeIds 是 hub 在线节点表（缺省空 = 对端不在线）。
+ * armHubRpc：mock 远端分支现取的三份 hub 快照 IPC（getStatus / getNodes / groupList）。
+ * state / hubProtoVer 缺省 online / null；onlineNodeIds 是 getNodes 应答的在线节点表
+ * （缺省空 = 对端不在线）；groups 是 groupList 应答（缺省空 = 对端版本未知）。
+ * getStatusError 置位时 getStatus 以该错误 reject（原话抛出路径的夹具）。
  */
-function armHub(
-  hubProtoVer: string | null,
-  opts: { state?: HubStatus['state']; onlineNodeIds?: string[] } = {},
+function armHubRpc(
+  opts: {
+    state?: HubStatus['state'];
+    hubProtoVer?: string | null;
+    onlineNodeIds?: string[];
+    groups?: Array<{
+      groupId: string;
+      groupName: string;
+      leaderNodeId: string;
+      members: Array<{ nodeId: string; name: string; online: boolean; protoVer?: string }>;
+    }>;
+    getStatusError?: Error;
+  } = {},
 ): void {
-  useHubStore.setState({
-    status: { ...hubStatus(hubProtoVer), ...(opts.state !== undefined ? { state: opts.state } : {}) },
-    nodes: (opts.onlineNodeIds ?? []).map((nodeId) => ({ nodeId, nodeName: nodeId })),
-  });
+  const status: HubStatus = {
+    ...hubStatus(opts.hubProtoVer ?? null),
+    ...(opts.state !== undefined ? { state: opts.state } : {}),
+  };
+  if (opts.getStatusError !== undefined) {
+    mockApi.hub.getStatus.mockRejectedValue(opts.getStatusError);
+  } else {
+    mockApi.hub.getStatus.mockResolvedValue(status);
+  }
+  mockApi.hub.getNodes.mockResolvedValue(
+    (opts.onlineNodeIds ?? []).map((nodeId) => ({ nodeId, nodeName: nodeId })),
+  );
+  mockApi.hub.groupList.mockResolvedValue({ groups: opts.groups ?? [] });
 }
 
 /** 远端摘要的对端节点 id（与 mkRemoteSummary 的 remote.nodeId 同值） */
@@ -221,6 +242,13 @@ const mockApi = {
   task: {
     steer: vi.fn(),
   },
+  // 远端会话发送时的 hub 快照三通道（修复轮 2：发送时现取快照，不读 store——
+  // nodes/status/groups 只有工作组 / 设置 / 看板视图挂载时才有人维护）
+  hub: {
+    getStatus: vi.fn(),
+    getNodes: vi.fn(),
+    groupList: vi.fn(),
+  },
 };
 
 /** 构造一条 ImMessage（默认 m.room.message，createdAt 单调递增由调用方指定；
@@ -290,9 +318,14 @@ beforeEach(() => {
   mockApi.agent.listMembers.mockResolvedValue([]);
   mockApi.team.list.mockReset();
   mockApi.team.list.mockResolvedValue([]);
-  // 远端会话降级通道（步 1 任务 10）：steer 桩复位 + hub / 组清单 store 归零
+  // 远端会话降级通道（步 1 任务 10）：steer 桩复位 + hub / 组清单 store 归零。
+  // store 归零 = 每条远端发送用例的基线都是「hub store 从未初始化」——远端分支
+  // 现取 IPC 快照（修复轮 2），store 里有没有数据都不该影响判定
   mockApi.task.steer.mockReset();
   mockApi.task.steer.mockResolvedValue({ ok: true as const });
+  mockApi.hub.getStatus.mockReset();
+  mockApi.hub.getNodes.mockReset();
+  mockApi.hub.groupList.mockReset();
   useHubStore.setState({ status: null, nodes: [], loadError: null });
   useHubGroupStore.setState({ groups: [], loading: false, error: null, inviteCodes: {}, selectedGroupId: null });
   useAgentStore.setState({ members: [], teams: [], loading: false, error: null });
@@ -2746,7 +2779,7 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('远端会话 sendMessage 回包 readOnly=true → 只读布尔仍保持 false（回包按本地成员口径，不适用）', async () => {
     armRemoteSession();
-    useHubStore.setState({ status: hubStatus('1.15.0') });
+    armHubRpc({ hubProtoVer: '1.15.0', onlineNodeIds: [REMOTE_NODE_ID] });
     mockApi.session.send.mockResolvedValueOnce({ readOnly: true });
     const result = await useSessionStore.getState().sendMessage('你好');
     expect(result).toEqual({ readOnly: true });
@@ -2755,7 +2788,7 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('远端会话正文 /compact 与 //foo → 不走命令通道，正文原样 ipc.session.send（不做拦截与转义）', async () => {
     armRemoteSession();
-    useHubStore.setState({ status: hubStatus('1.15.0') });
+    armHubRpc({ hubProtoVer: '1.15.0', onlineNodeIds: [REMOTE_NODE_ID] });
     mockApi.session.command.mockClear();
     await useSessionStore.getState().sendMessage('/compact');
     expect(mockApi.session.command).not.toHaveBeenCalled();
@@ -2768,7 +2801,7 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
   it('不可直发 + 关联非终态 out 任务 + hub ≥ 1.12 → 降级调 ipc.task.steer(taskId, body)，不调 session.send', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
     // 对端在 hub 在线表里（离线短路不触发——steer 路径只对「在线 + 不可直发」开放）
-    armHub('1.12.0', { onlineNodeIds: [REMOTE_NODE_ID] });
+    armHubRpc({ hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
     await useSessionStore.getState().sendMessage('补充一点');
     expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '补充一点');
     expect(mockApi.session.send).not.toHaveBeenCalled();
@@ -2776,7 +2809,7 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('不可直发且没有关联非终态任务（任务已终态）→ 人话抛错，不调 send / steer', async () => {
     armRemoteSession();
-    armHub('1.12.0', { onlineNodeIds: [REMOTE_NODE_ID] });
+    armHubRpc({ hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
     await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
       '对方节点或 hub 版本过旧，升级后可对话',
     );
@@ -2786,17 +2819,18 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('out 任务在但 hub < 1.12（steer 通道不可用）→ 同样人话抛错', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-    armHub('1.11.0', { onlineNodeIds: [REMOTE_NODE_ID] });
+    armHubRpc({ hubProtoVer: '1.11.0', onlineNodeIds: [REMOTE_NODE_ID] });
     await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
       '对方节点或 hub 版本过旧，升级后可对话',
     );
     expect(mockApi.task.steer).not.toHaveBeenCalled();
   });
 
-  it('store 接线锁：hub 1.15 + 组里对端 protoVer 1.14（已知 < 1.15）→ 降级 steer（sendMessage 真读 groups）', async () => {
+  it('接线锁：组清单 IPC 回对端 protoVer 1.14（已知 < 1.15）→ 降级 steer（sendMessage 真读 groupList 应答）', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-    armHub('1.15.0', { onlineNodeIds: [REMOTE_NODE_ID] });
-    useHubGroupStore.setState({
+    armHubRpc({
+      hubProtoVer: '1.15.0',
+      onlineNodeIds: [REMOTE_NODE_ID],
       groups: [
         {
           groupId: 'g-1',
@@ -2813,7 +2847,7 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('降级 steer 路径带引用上下文 → 人话拒绝「远端会话暂不支持引用，请只发文字」，不调 steer', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-    armHub('1.12.0', { onlineNodeIds: [REMOTE_NODE_ID] });
+    armHubRpc({ hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
     await expect(
       useSessionStore.getState().sendMessage('看一下', undefined, {
         skills: [{ slug: 'code-review', name: '代码审查' }],
@@ -2825,16 +2859,16 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
 
   it('降级 steer 路径 context 为 keys>0 但全空数组的对象（与主进程 hasNonEmptyContext 同口径）→ 同样拒绝', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-    armHub('1.12.0', { onlineNodeIds: [REMOTE_NODE_ID] });
+    armHubRpc({ hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
     await expect(
       useSessionStore.getState().sendMessage('看一下', undefined, { skills: [], files: [] }),
     ).rejects.toThrow('远端会话暂不支持引用，请只发文字');
     expect(mockApi.task.steer).not.toHaveBeenCalled();
   });
 
-  it('不可直发 + hub 断连（状态未就绪）→ 抛「节点离线，恢复后可继续发送」，不调 send / steer', async () => {
+  it('不可直发 + hub 断连（getStatus 回 disconnected）→ 抛「节点离线，恢复后可继续发送」，不调 send / steer', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-    // beforeEach 已把 hub 状态归零（status null = 未连接）——离线优先于版本与降级判定
+    armHubRpc({ state: 'disconnected', hubProtoVer: null, onlineNodeIds: [] });
     await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
       '节点离线，恢复后可继续发送',
     );
@@ -2842,13 +2876,47 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
     expect(mockApi.task.steer).not.toHaveBeenCalled();
   });
 
-  it('不可直发 + hub 在线但对端不在在线节点表 → 同样离线文案', async () => {
+  it('不可直发 + hub 在线但对端不在在线节点表（getNodes 应答）→ 同样离线文案', async () => {
     armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
     // hub 在线、但在线表里没有对端——对端节点离线
-    armHub('1.12.0', { onlineNodeIds: ['node-other'] });
+    armHubRpc({ hubProtoVer: '1.12.0', onlineNodeIds: ['node-other'] });
     await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
       '节点离线，恢复后可继续发送',
     );
+    expect(mockApi.session.send).not.toHaveBeenCalled();
+    expect(mockApi.task.steer).not.toHaveBeenCalled();
+  });
+
+  it('hub store 从未初始化（status null / nodes 空 / groups 空）+ IPC 回「在线、对端在线、hub 1.14」→ 照常降级 steer、不抛离线', async () => {
+    // 修复轮 2 的根因锁：会话（IM）视图不挂 useHubStore.init()——没开过工作组 /
+    // 设置 / 看板的运行里 store 恒空（beforeEach 基线即此态）；远端分支必须读
+    // IPC 快照而不是 store，否则在线对端被误判离线、steer 降级成死路。
+    // 上一轮实现（读 store）上本用例红：status null → 抛「节点离线…」不调 steer。
+    armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+    armHubRpc({ hubProtoVer: '1.14.0', onlineNodeIds: [REMOTE_NODE_ID] });
+    // 前置自证：store 确实从未初始化
+    expect(useHubStore.getState().status).toBeNull();
+    expect(useHubStore.getState().nodes).toHaveLength(0);
+    expect(useHubGroupStore.getState().groups).toHaveLength(0);
+    await useSessionStore.getState().sendMessage('补充');
+    expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '补充');
+    expect(mockApi.session.send).not.toHaveBeenCalled();
+  });
+
+  it('三个 IPC 回「hub 在线、对端不在线、hub 1.14」→ 抛离线文案、不调 steer / send', async () => {
+    armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+    armHubRpc({ hubProtoVer: '1.14.0', onlineNodeIds: ['node-other'] });
+    await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
+      '节点离线，恢复后可继续发送',
+    );
+    expect(mockApi.session.send).not.toHaveBeenCalled();
+    expect(mockApi.task.steer).not.toHaveBeenCalled();
+  });
+
+  it('getStatus() reject → 原话抛出（不吞、不回落 store），不调任何发送通道', async () => {
+    armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+    armHubRpc({ getStatusError: new Error('连接已断开') });
+    await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow('连接已断开');
     expect(mockApi.session.send).not.toHaveBeenCalled();
     expect(mockApi.task.steer).not.toHaveBeenCalled();
   });

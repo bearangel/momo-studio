@@ -738,24 +738,28 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 回包 readOnly 按本地成员口径算出，不写只读布尔（见下方本地路径的对称豁免）。
     if (summary !== undefined && isRemoteSession(summary)) {
       const remote = summary.remote ?? null;
-      // 惰性取 hub 版本与组清单（函数体内动态 import，防模块顶层成环）
-      const [{ useHubStore }, { useHubGroupStore }] = await Promise.all([
-        import('./hub.store'),
-        import('./hub-group.store'),
+      // 远端分支不读 hub store：nodes / status / groups 只有工作组、设置、看板等视图
+      // 挂载时才有人维护（useHubStore.init 的调用方），会话视图不碰——没开过那些页的
+      // 运行里 store 恒空，会把在线对端误判离线、steer 降级成死路（先例：DelegatedTaskCard
+      // 的「不 init 则 hubProtoVer 恒 null」——生效性 ≠ 可见性）。发送时现取三份快照，
+      // 任一 IPC 失败原话抛出（MentionInput 既有「失败原话显示在输入框上方」路径）。
+      const [status, nodes, groupList] = await Promise.all([
+        ipc.hub.getStatus(),
+        ipc.hub.getNodes(),
+        ipc.hub.groupList(),
       ]);
-      const hubState = useHubStore.getState();
-      const status = hubState.status;
-      const hubProtoVer = status?.hubProtoVer ?? null;
-      const peerProtoVer = peerProtoVerOf(remote, useHubGroupStore.getState().groups);
-      if (remoteSendCapable(hubProtoVer, peerProtoVer)) {
+      const peerProtoVer = peerProtoVerOf(remote, groupList.groups);
+      if (remoteSendCapable(status.hubProtoVer, peerProtoVer)) {
+        // 可直发不做离线判定——主进程预检会抛同一句离线文案
         return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
       }
       // 不可直发：hub 或对端节点不在线 → 离线文案（真实原因优先——离线时 steer 通道
-      // 同样不可达，不再落到版本文案；remoteOnline 为假覆盖 hub 断连与对端离线两态）
+      // 同样不可达，不再落到版本文案）。online = hub 连接在线 且 对端在 getNodes 应答里
+      //（remoteOnline 内含 remote 为空 / nodeId 为 null → 假）
       if (
         !remoteOnline(summary, {
-          online: status?.state === 'online',
-          nodeIds: new Set(hubState.nodes.map((n) => n.nodeId)),
+          online: status.state === 'online',
+          nodeIds: new Set(nodes.map((n) => n.nodeId)),
         })
       ) {
         throw new Error(REMOTE_SESSION_OFFLINE_ERROR);
@@ -763,7 +767,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (
         summary.delegationRole === 'out' &&
         summary.taskId !== null &&
-        hubSupportsMinor(hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
+        hubSupportsMinor(status.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
       ) {
         // steer 通道只带正文：引用上下文不会到达对端（直发路径由主进程 session:send
         // 拒，steer 路径主进程不校验）——带引用时人话拒绝、不调 steer；@ 提及同样不随
