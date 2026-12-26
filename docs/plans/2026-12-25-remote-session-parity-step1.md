@@ -845,6 +845,8 @@
 
 ### Task 13: 回环集成测试、全量门禁、文档
 
+> **实施期补入（2026-12-26 / 27）：** ① **全量门禁前先重建 `electron/dist`**（`cd electron && npx pnpm@9.0.0 build`）——fork / dist 级用例读的是它，本检出的 dist 停在 2026-12-25 23:59，没有 `hub/session-server-ports.js` 与 `im/session-title.js`；renderer 也重建。② 主进程 `eventType` 并集（`electron/src/main/storage/messages/events-repo.ts`）补 `'thinking'`，与渲染层并集对齐（Task 10 修复轮只补了渲染层那份；两端无同步锁——要么补齐、要么加一把同步锁，二选一，报告注明）。③ 导入环扫描脚本入库（见 Step 4）。④ 文档里单列「待真机验证」：远端会话把文件拖到输入框上什么都不发生；hub 1.15 真机联调（步 4 之后）；Windows 实机。⑤ **并入 main 是单独的一步**（Task 13 之后、整分支终审之前）：主检出 `main` 自基点 `93843245` 后有与本分支重叠的改动（`stream.store` / `stream-aggregator` / `session.store` 及其测试、`types.d.ts`），并入后重取全量门禁。
+
 **Files:**
 - Create: `electron/tests/hub/remote-session-loopback.test.ts`
 - Modify: `AGENTS.md`（项目概述加一条；「常见陷阱」如有新坑各加一行）、`docs/specs/2026-12-25-remote-session-parity-design.md`（状态行改「步 1 已实施」，附录 B 补记执行台账里的每条 Ruling）、`.omo/feature-matrices/2026-12-25-remote-session-parity.md`（W5 回填步 1 的证据）
