@@ -912,6 +912,8 @@ describe('wire v2 协商与帧投影', () => {
     expect(p.frames[1]!.frameId).toBe(m3);
     expect(p.frames[1]!.streaming).toBe(true);
     expect(p.frames[0]!.kind).toBe('text');
+    // 键集回归锁：firstRowid 是开窗旁路、不上线（旧 hub 对未知字段整批拒收）
+    for (const f of p.frames) expect(Object.keys(f)).not.toContain('firstRowid');
   });
 
   it('T-069 实测锁：未终态帧超 TAIL_BATCH_MAX（200）→ tick 仍能读到帧尾 final 并闭合整帧', async () => {

@@ -695,11 +695,12 @@ export class ViewServer {
   /**
    * 向后开窗（fromSeq / 最新页）：读 rowid ≤ fromSeq（含头——恰以 fromSeq 为末行的帧
    * 必须带齐末行，否则 computed seq < fromSeq 会以半帧混入下一页）的最近行窗，降序取数
-   * 后升序聚合。窗口首行不在会话开头时，丢 firstRowid ≤ 窗口首行 rowid 的帧
-   * （firstRowid 是窗口相对的——恰在窗口首行开始的帧分不清整帧还是被截了头）；续读更早
-   * 窗口（累加聚合）直到窗口首行所在帧的帧首落在窗口之内或读到会话开头为止；不足 limit
-   * 帧继续续读。每窗至多 rowWindowRows 行、单次请求至多扫 FRAME_PAGE_SCAN_WINDOWS 窗，
-   * 到上界仍不足则返回已有整帧并 hasMore: true。
+   * 后升序聚合。窗口首行不在会话开头时，按下文「底边整消息规则」判定未解决消息：只要还有
+   * 未解决消息就续读更早窗口（累加聚合），直到没有未解决消息、或读到会话开头、或预算
+   * 用尽；没有未解决消息时才按 limit 切页。每窗至多 rowWindowRows 行、单次请求至多扫
+   * FRAME_PAGE_SCAN_WINDOWS 窗。到上界仍不足时：有整帧返回已有整帧 + hasMore: true；
+   * 连整帧都凑不出（预算用尽）返回空帧 + hasMore: false（如实表示到不了，调用方按
+   * 「空页 = 到头」收口）。
    *
    * 向后页的前探（fromSeq > 0）：聚合窗口在上沿向后再多读一段（至少 TAIL_BATCH_MAX 行，
    * 取 max(rowWindowRows, TAIL_BATCH_MAX)）——挡的是「横跨 fromSeq 的帧」：一条帧在

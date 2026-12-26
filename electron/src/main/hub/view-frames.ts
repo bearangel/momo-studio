@@ -6,11 +6,11 @@
 // 配对成结构化帧、steer 事件投影为带 kind='steer' 标记的 user 帧。
 // 纯函数无 DB / 无副作用——全部可测性在此文件。
 //
-// 帧增量（设计 2026-12-25 §6.3，仅 ext 打开时启用）：ext 由 view-server 按
-// hub 协议 ≥ 1.15 传入——旧 hub 对未知 kind / 字段整批拒收，门关着时输出必须
-// 与改前逐字相同。ext 打开额外产出 message（生命周期）与 thinking（占位）两类
-// 不带正文的帧，以及 messageId / senderSlug / senderName / origin / system /
-// status / error 字段；firstRowid 走旁路（aggregateFramesDetailed /
+// 帧增量（设计 2026-12-25 §6.3，仅 ext 打开时启用）：ext 是默认关闭、当前没有
+// 任何调用方的可选能力（view-server 目前也不传 ext：旧 hub 对未知 kind / 字段整批
+// 拒收，默认输出必须与改前逐字相同）。打开 ext 时额外产出 message（生命周期）与
+// thinking（占位）两类不带正文的帧，以及 messageId / senderSlug / senderName /
+// origin / system / status / error 字段；firstRowid 走旁路（aggregateFramesDetailed /
 // TailAggregate.firstRowids，帧页开窗用），线上帧不带。
 import type { ViewFrame } from './protocol';
 import type { RemoteViewFrame } from './session-wire';
