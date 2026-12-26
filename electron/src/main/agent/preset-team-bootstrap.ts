@@ -3,14 +3,19 @@
 // 预置团队启动自动预置（spec 2026-11-30-builtin-shanhai-team §7.2，修订 2026-12-01）。
 //
 // 取舍一句话：不加任何创建入口，团队以预置方式自动就位——renderer 团队面零改动，
-// 团队卡片经 listTeams 原生出现。触发面两处（2026-12-01 用户裁定选 B 后定型），共用同一个
-// 单工作空间入口 ensureShanhaiTeamForWorkspace：
+// 团队卡片经 listTeams 原生出现。触发面分两类（2026-12-01 用户裁定选 B 后定型；2026-12-25
+// 补齐运行期就绪触发），全部共用同一个单工作空间入口 ensureShanhaiTeamForWorkspace：
 //   ① 启动序列在 DB / 迁移就绪后（syncBuiltinPresetVersions 旁）调 ensureShanhaiTeamsBootstrapped()，
 //      对每个工作空间跑一遍；
 //   ② onboarding:applyPlan 落库成功后对**该工作空间**补跑一次、应答前 await 完成（Task 10，
 //      新装首会话就位：首启时引导未完成、无绑定来源，①跳过；引导落库把选中的 agent 设为默认
 //      后由 ②立即补上；await 而非 fire-and-forget——编排层逐成员 await 会让出事件循环，
-//      renderer 应答后立刻 listTeams 不得扑空）。
+//      renderer 应答后立刻 listTeams 不得扑空）；
+//   ③ 运行期就绪触发（workspace-created / model-ready / default-agent / preset-enabled）：
+//      经 ensureShanhaiTeamWhenReady / ensureShanhaiTeamsForReadyWorkspaces 包装调用。
+//      门禁：onboarding pending 时直接跳过（引导步骤也会建空间，不能让预置提前打架）；
+//      串行与单飞：模块级全局队列串行执行补位任务 + 同工作空间进行中任务复用；
+//      刷新：outcome 为 created（确实建队 / 加成员）后广播 resource:changed。
 // 对目标工作空间：
 //   1. 一次性 flag（kv_store，键 shanhaiPreset:<wsId>）已置 → 跳过
 //   2. 模型绑定来源回退链：工作空间默认 agent 成员的配置模型（成员配置 ?? 定义，经解析链
@@ -41,6 +46,8 @@ import { getDb } from '../storage/db';
 import { getGlobalSettings } from '../settings/crud';
 import { getWorkspace, listWorkspaces } from '../workspace/crud';
 import type { Workspace } from '../workspace/types';
+import { readOnboardingStatus } from '../onboarding/status';
+import { broadcastResourceChanged } from '../resource/changed-emit';
 import { getMemberByInstanceId } from './agent-queries';
 import { getProvider } from './provider-crud';
 import { resolveMemberModel } from './member-model';
@@ -133,8 +140,15 @@ function resolvePresetBindingSource(workspace: Workspace): BindingSource | null 
  */
 type WorkspaceOutcome = 'created' | 'existing' | 'alreadyDone' | 'noBinding';
 
+/** 运行期就绪触发来源（仅在引导完成 / 跳过之后生效） */
+export type ShanhaiReadyTrigger =
+  | 'workspace-created'
+  | 'model-ready'
+  | 'default-agent'
+  | 'preset-enabled';
+
 /** 触发来源（只进日志语境，不影响步骤本体） */
-export type ShanhaiEnsureTrigger = 'startup' | 'onboarding';
+export type ShanhaiEnsureTrigger = 'startup' | 'onboarding' | ShanhaiReadyTrigger;
 
 /**
  * 单工作空间入口的处置结果（启动循环按它分类汇总）：
@@ -147,6 +161,10 @@ export type ShanhaiEnsureOutcome = WorkspaceOutcome | 'failed' | null;
 const TRIGGER_LABEL: Record<ShanhaiEnsureTrigger, string> = {
   startup: '启动预置',
   onboarding: '引导后补跑',
+  'workspace-created': '建空间预置',
+  'model-ready': '默认模型就绪预置',
+  'default-agent': '默认智能体就绪预置',
+  'preset-enabled': '预设启用后就位',
 };
 
 /** 一次启动预置的汇总（值为工作空间 id；返回给调用方，便于日志与单测断言） */
@@ -290,4 +308,107 @@ export async function ensureShanhaiTeamsBootstrapped(): Promise<ShanhaiBootstrap
     });
   }
   return summary;
+}
+
+/**
+ * 运行期就绪触发的全局串行队列：同一时刻只跑一个补位任务，避免不同工作空间并发写同一批
+ * 全局 builtin-* 定义互相覆盖模型绑定。队列链上吞掉拒绝，保证队列不断。
+ */
+let readyQueue: Promise<void> = Promise.resolve();
+
+/** 同一工作空间的进行中任务（单飞复用）：后来者等待并拿到同一个结果，避免队列里排两次无谓任务 */
+const readyInFlight = new Map<string, Promise<ShanhaiEnsureOutcome | null>>();
+
+/** 运行期触发门禁：引导未完成（pending）直接跳过；读取异常只 warn、按不通过处理（永不上抛） */
+function isReadyGateOpen(workspaceId: string, trigger: ShanhaiReadyTrigger): boolean {
+  try {
+    return readOnboardingStatus() !== 'pending';
+  } catch (err) {
+    logger.warn(`预置团队${TRIGGER_LABEL[trigger]}：引导状态读取失败，本次跳过`, {
+      name: SHANHAI_ROSTER.name,
+      workspaceId,
+      error: errorMessage(err),
+    });
+    return false;
+  }
+}
+
+/** 就位（created）后广播 resource:changed 通知界面刷新；广播失败只 warn，不影响处置结果 */
+function broadcastCreated(workspaceId: string, trigger: ShanhaiReadyTrigger): void {
+  try {
+    broadcastResourceChanged();
+  } catch (err) {
+    logger.warn(`预置团队${TRIGGER_LABEL[trigger]}：资源刷新广播失败`, {
+      name: SHANHAI_ROSTER.name,
+      workspaceId,
+      error: errorMessage(err),
+    });
+  }
+}
+
+/**
+ * 运行期就绪触发的单工作空间入口：引导未完成跳过 → 同 ws 单飞 → 全局串行队列 → 补位；
+ * outcome 为 created 时广播 resource:changed。永不上抛（任何异常只 warn、返回 null）。
+ */
+export async function ensureShanhaiTeamWhenReady(
+  workspaceId: string,
+  trigger: ShanhaiReadyTrigger,
+): Promise<ShanhaiEnsureOutcome | null> {
+  if (!isReadyGateOpen(workspaceId, trigger)) return null;
+  const inFlight = readyInFlight.get(workspaceId);
+  if (inFlight) return inFlight;
+
+  const task: Promise<ShanhaiEnsureOutcome | null> = readyQueue.then(
+    async (): Promise<ShanhaiEnsureOutcome | null> => {
+      try {
+        const outcome = await ensureShanhaiTeamForWorkspace(workspaceId, trigger);
+        if (outcome === 'created') broadcastCreated(workspaceId, trigger);
+        return outcome;
+      } catch (err) {
+        logger.warn(`预置团队${TRIGGER_LABEL[trigger]}：运行期就绪预置异常`, {
+          name: SHANHAI_ROSTER.name,
+          workspaceId,
+          error: errorMessage(err),
+        });
+        return null;
+      } finally {
+        // 仅当映射仍指向本次任务时才清理（防清理掉同 ws 后续任务）
+        if (readyInFlight.get(workspaceId) === task) readyInFlight.delete(workspaceId);
+      }
+    },
+  );
+  readyInFlight.set(workspaceId, task);
+  readyQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
+}
+
+/**
+ * 运行期就绪触发的全量入口：先过引导门禁，再按 listWorkspaces() 顺序对每个工作空间
+ * 逐个就位（经单工作空间入口，复用门禁 / 串行 / 单飞 / 广播）。永不上抛。
+ */
+export async function ensureShanhaiTeamsForReadyWorkspaces(trigger: ShanhaiReadyTrigger): Promise<void> {
+  try {
+    if (readOnboardingStatus() === 'pending') return;
+  } catch (err) {
+    logger.warn(`预置团队${TRIGGER_LABEL[trigger]}：引导状态读取失败，本次跳过`, {
+      name: SHANHAI_ROSTER.name,
+      error: errorMessage(err),
+    });
+    return;
+  }
+  let workspaces: Workspace[];
+  try {
+    workspaces = listWorkspaces();
+  } catch (err) {
+    logger.warn(`预置团队${TRIGGER_LABEL[trigger]}：工作空间列表读取失败`, {
+      error: errorMessage(err),
+    });
+    return;
+  }
+  for (const workspace of workspaces) {
+    await ensureShanhaiTeamWhenReady(workspace.id, trigger);
+  }
 }

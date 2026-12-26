@@ -283,6 +283,8 @@ token 账（对比 dev-team）：
 ### 7.2 预置团队自动就位（启动自动预置）
 
 > 修订 2026-12-01（用户裁定）：原「TeamsPanel 一键按钮 + PresetTeamDialog」方案废弃——**不加任何创建入口，团队以预置方式自动就位**。原 Task 4 的 `agent:enablePresetTeam` IPC 三侧随之删除（无调用方的表面是死路）；Task 3 编排层保留并按下文泛化。
+>
+> 加注 2026-12-25：触发面自本日起扩展为「既有两处（启动 / onboarding）+ 四个运行期就绪入口」——`workspace:create`（建空间）、`settings:updateGlobal` 写入非空 `defaultChatModel`（默认模型）、`workspace:setDefaultAgent` 设为非空成员（默认 agent）、`agent:enablePreset` 手动启用预置（新加入成员时）。新增运行期触发统一经 `ensureShanhaiTeamWhenReady` / `ensureShanhaiTeamsForReadyWorkspaces`：引导 `onboarding.status === 'pending'` 时跳过（不提前落位）、模块级全局串行队列 + 同工作空间单飞（不会产生第二支「山海小队」）、`outcome === 'created'` 后广播 `resource:changed`（renderer 零改动，复用既有 `agent.store` / `resource.store` 订阅）；一次性 flag、编排层与既有两处触发的行为不变。设计与实施见 `docs/specs/2026-12-25-preset-team-auto-provision-design.md`。
 
 - **启动自动预置**：触发面两处（2026-12-01 用户裁定选 B 后定型）——①应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）对每个工作空间；②`onboarding:applyPlan` 落库成功后对**该工作空间**补跑一次，**应答前 await 完成**（新装用户首会话内即就位，补首启引导未完成、无绑定来源的缺口；本地 SQLite 操作约几十毫秒，applyPlan 本身就跑在同一 DB 上——边际延迟与挂起风险≈零。裁定 2026-12-01：内部容错保证入口**永不上抛**，应答形状与失败语义零变化；不用 fire-and-forget——它与 renderer 应答后立即 listTeams 存在竞态〔团队行在 await 让出后才建〕，确定性消灭竞态优先，且不需要 renderer 侧任何改动）。步骤本体：对目标工作空间——
   1. 一次性 flag（kv_store，键 `shanhaiPreset:<wsId>`）已置 → 跳过
@@ -360,7 +362,7 @@ function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: P
 ### 11.1 遗留与移交（终审 + 真机验收收口，2026-12-01）
 
 - **M-1 幂等匹配不 trim**（`preset-team.ts` 同名查找用原文比对，`createTeam` 落库前 trim）：`SHANHAI_ROSTER` 不可达；`TeamRoster` 泛化到插件递送后必达——**移交插件团队 spec**，修法为匹配两侧 `.trim()` 或 `assertRosterShape` 拒绝首尾空白
-- **M-2 `teams(workspace_id, name)` 无 UNIQUE**：当前双触发面时序上不可能重叠（①在 IPC 注册前跑完、②是单次调用）；多触发源（插件）后重新暴露——**移交插件团队 spec**（部分唯一索引需先处理存量同名行）
+- **M-2 `teams(workspace_id, name)` 无 UNIQUE**：当前双触发面时序上不可能重叠（①在 IPC 注册前跑完、②是单次调用）；多触发源（插件）后重新暴露——**移交插件团队 spec**（部分唯一索引需先处理存量同名行）（2026-12-25 加注：新增的四个运行期触发已在 bootstrap 模块内由全局串行队列 + 同工作空间单飞合并，进程内不会并发建第二支；部分唯一索引仍留待插件团队 spec）
 - **catalog 版本元数据漂移（P3，验收发现）**：`catalog.json` 的 general-assistant 条目 version 停在 2.1.0，与 YAML/DB 2.5.0 不一致（既有漂移，非本分支引入）——资源库详情「状态」列显示 catalog 版本；随 catalog 维护节奏统一
 - catalog↔YAML name/description/icon 漂移锁（终审判「留」的好增量）、逐字锁升级为整块 toContain——均为测试增强项，无行为面
 - 真机验收报告：`.omo/qa-reports/2026-12-01-shanhai-team/`（gitignored，随 worktree 存活；核心结论已录台账与本文）

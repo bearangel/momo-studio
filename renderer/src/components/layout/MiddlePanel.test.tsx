@@ -22,7 +22,6 @@ vi.mock('../editor/CodeEditor', () => ({ CodeEditor: () => <div data-testid="cod
 vi.mock('../im/MessageList', () => ({ MessageList: () => <div /> }));
 vi.mock('../im/MentionInput', () => ({ MentionInput: () => <div data-testid="mention-input-stub" /> }));
 vi.mock('../im/MembersPanel', () => ({ MembersPanel: () => <div /> }));
-vi.mock('../im/InputToolbar', () => ({ InputToolbar: () => <div /> }));
 vi.mock('../im/RoomToolBudgetBadge', () => ({ RoomToolBudgetBadge: () => <div /> }));
 vi.mock('../im/ExportChatButton', () => ({ ExportChatButton: () => <div /> }));
 vi.mock('../im/TaskProgressButton', () => ({ TaskProgressButton: () => <div /> }));
@@ -336,6 +335,32 @@ describe('MiddlePanel 空会话对象胶囊与团队徽标去重（spec 2026-12-
     expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
   });
 
+  it('成员浮层可关闭：Escape 关闭（键盘路径）；遮罩点击关闭（鼠标路径）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-used', workspaceId: 'w1', title: '已聊会话', kind: 'chat',
+        titleAuto: false, lastMessageAt: 1700000000000, pinnedAt: null, groupId: null, groupName: null,
+        sessionType: 'quick', teamId: null, teamName: null,
+        delegationRole: null, readOnly: false, taskId: null,
+        members: [{ instanceId: 'inst-1', agentName: '通用助手', iconEmoji: '🤖', lastRunning: true, isLeader: true }],
+      }],
+      activeSessionId: 'sess-used',
+      messagesBySession: new Map([['sess-used', [{ id: 'm1' } as never]]]),
+    });
+    render(ui());
+    const capsule = screen.getByTestId('session-target-capsule');
+    fireEvent.click(capsule);
+    expect(screen.getByTestId('members-backdrop')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('members-backdrop')).not.toBeInTheDocument();
+    // 鼠标路径：重新打开后点透明遮罩关闭
+    fireEvent.click(capsule);
+    expect(screen.getByTestId('members-backdrop')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('members-backdrop'));
+    expect(screen.queryByTestId('members-backdrop')).not.toBeInTheDocument();
+  });
+
   it('task_execution 挂团会话由不可切换的对象胶囊承载团队标签（点击开成员浮层），无重复团队徽标', () => {
     seedImWorkspace();
     useSessionStore.setState({
@@ -416,7 +441,7 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     useHubStore.setState({ status: null });
   }
 
-  it('本机任务（routing local）→ 形态①原样：MessageList + 工具条 + 完整输入框，不渲染远端面板', async () => {
+  it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不渲染远端面板', async () => {
     setupTaskSession(mkExecTask('T-901', 'sess-local-1', { mode: 'local' }));
     render(ui());
     // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构

@@ -75,6 +75,9 @@ import { writeMemberModelOverride } from './member-model-store';
 import { getMemberByInstanceId } from './agent-queries';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
+// 预置团队运行期就绪触发（设计 2026-12-25-preset-team-auto-provision）：手动启用预置新加入成员后
+// 就绪即补位——永不上抛，引导 pending / 无绑定来源由入口自己跳过
+import { ensureShanhaiTeamWhenReady } from './preset-team-bootstrap';
 import { broadcastRuntimeChanged, broadcastSessionListChanged } from '../im/session-service';
 import {
   getAssignmentDeltas,
@@ -303,6 +306,11 @@ export function registerAgentHandlers(): void {
           llmApiKey: apiKey,
         }),
       );
+    }
+    // 手动启用预置作为模型来源的兜底触发（设计 §「触发点」6）：仅本次新加入成员时触发；
+    // 已加入（joinedNow=false）不触发。入口永不上抛，补位失败不影响启用应答
+    if (outcome.joinedNow && input.joinWorkspaceId) {
+      await ensureShanhaiTeamWhenReady(input.joinWorkspaceId, 'preset-enabled');
     }
     logger.info('预设 agent 已启用', {
       slug: input.slug,

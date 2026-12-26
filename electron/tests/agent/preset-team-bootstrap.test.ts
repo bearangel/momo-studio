@@ -55,10 +55,16 @@ vi.mock('../../src/main/agent/preset-team', async (importOriginal) => {
   return { ...actual, assemblePresetTeam: vi.fn(actual.assemblePresetTeam) };
 });
 
+vi.mock('../../src/main/resource/changed-emit', () => ({ broadcastResourceChanged: vi.fn() }));
+
 import { assemblePresetTeam, SHANHAI_ROSTER } from '../../src/main/agent/preset-team';
+import { broadcastResourceChanged } from '../../src/main/resource/changed-emit';
+import { markOnboardingDone } from '../../src/main/onboarding/status';
 import {
   ensureShanhaiTeamForWorkspace,
   ensureShanhaiTeamsBootstrapped,
+  ensureShanhaiTeamWhenReady,
+  ensureShanhaiTeamsForReadyWorkspaces,
   isShanhaiPresetDone,
   SHANHAI_PRESET_FLAG_PREFIX,
 } from '../../src/main/agent/preset-team-bootstrap';
@@ -174,6 +180,7 @@ beforeEach(() => {
   seedProvider('prov-a');
   seedWorkspace(WS_ID, '预置测试空间');
   assembleSpy.mockClear();
+  vi.mocked(broadcastResourceChanged).mockClear();
 });
 
 afterEach(() => {
@@ -652,5 +659,132 @@ describe('结构锁', () => {
     expect(calls).toHaveLength(1);
     const single = src.slice(ensureAt, bootAt);
     expect(single).toContain('await bootstrapWorkspace(');
+  });
+});
+
+describe('ensureShanhaiTeamWhenReady — 运行期触发', () => {
+  it('门禁：onboarding pending（无 status 行 / 畸形值）→ 跳过、零调用、不置 flag、不广播', async () => {
+    await seedDefaultAgent(WS_ID, 'def-gate', 'gate', { providerId: 'prov-a', modelName: 'm' });
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created')).resolves.toBeNull();
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(broadcastResourceChanged).not.toHaveBeenCalled();
+    // 畸形值同样按 pending（readOnboardingStatus 容错口径）→ 仍然跳过
+    getDb().prepare(
+      `INSERT INTO kv_store (key, value, updated_at) VALUES ('onboarding.status', 'not-json{', datetime('now'))`,
+    ).run();
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created')).resolves.toBeNull();
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(broadcastResourceChanged).not.toHaveBeenCalled();
+  });
+
+  it('就绪 + 有绑定来源 → 就位、置 flag、广播一次；再触发 alreadyDone 不广播', async () => {
+    markOnboardingDone(true);
+    await seedDefaultAgent(WS_ID, 'def-ready', 'ready', { providerId: 'prov-a', modelName: 'm' });
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created')).resolves.toBe('created');
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    expect(listMembers(WS_ID)).toHaveLength(5);
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+    expect(broadcastResourceChanged).toHaveBeenCalledTimes(1);
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'model-ready')).resolves.toBe('alreadyDone');
+    expect(broadcastResourceChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('无绑定来源 → noBinding、不置 flag、不广播', async () => {
+    markOnboardingDone(true);
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'model-ready')).resolves.toBe('noBinding');
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(broadcastResourceChanged).not.toHaveBeenCalled();
+  });
+
+  it('同名团队已存在（existing）→ 只置 flag、不广播', async () => {
+    markOnboardingDone(true);
+    const picked = await seedDefaultAgent(WS_ID, 'def-exist', 'exist', { providerId: 'prov-a', modelName: 'm' });
+    seedCustomDef('def-other', 'other');
+    const other = await addMember(WS_ID, 'def-other', 'agent-other-x');
+    createTeam(WS_ID, '山海小队', '🚀', [picked, other.instanceId], picked);
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created')).resolves.toBe('existing');
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+    expect(broadcastResourceChanged).not.toHaveBeenCalled();
+  });
+
+  it('同 ws 并发两次 → 单飞合并：assemble 恰一次、一支团队、广播一次', async () => {
+    markOnboardingDone(true);
+    await seedDefaultAgent(WS_ID, 'def-sf', 'sf', { providerId: 'prov-a', modelName: 'm' });
+    const [a, b] = await Promise.all([
+      ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created'),
+      ensureShanhaiTeamWhenReady(WS_ID, 'model-ready'),
+    ]);
+    expect([a, b]).toEqual(['created', 'created']);
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    expect(broadcastResourceChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('跨 ws 全局串行：第二个工作空间必须等第一个补位任务结束才开始', async () => {
+    markOnboardingDone(true);
+    await seedDefaultAgent(WS_ID, 'def-s1', 's1', { providerId: 'prov-a', modelName: 'm' });
+    seedWorkspace('ws-boot-2', '预置测试空间2');
+    await seedDefaultAgent('ws-boot-2', 'def-s2', 's2', { providerId: 'prov-a', modelName: 'm' });
+    const original = assembleSpy.getMockImplementation()!;
+    let active = 0;
+    let maxActive = 0;
+    let started = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    try {
+      assembleSpy.mockImplementation(async (...args) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        started += 1;
+        try {
+          if (started === 1) await gate;
+          return await original(...args);
+        } finally {
+          active -= 1;
+        }
+      });
+      const p1 = ensureShanhaiTeamWhenReady(WS_ID, 'workspace-created');
+      const p2 = ensureShanhaiTeamWhenReady('ws-boot-2', 'workspace-created');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(started).toBe(1);
+      release();
+      await Promise.all([p1, p2]);
+      expect(maxActive).toBe(1);
+      expect(listTeams(WS_ID)).toHaveLength(1);
+      expect(listTeams('ws-boot-2')).toHaveLength(1);
+    } finally {
+      // 兜底释放闸门（Promise resolver 幂等）：release 前的断言失败时不得把全局 readyQueue
+      // 永久挂起、拖死本文件后续用例（整分支终审 Minor）
+      release();
+      assembleSpy.mockImplementation(original);
+    }
+  });
+
+  it('补位失败 → 返回 failed、不置 flag、不广播、不上抛', async () => {
+    markOnboardingDone(true);
+    await seedDefaultAgent(WS_ID, 'def-fail', 'fail', { providerId: 'prov-a', modelName: 'm' });
+    assembleSpy.mockImplementationOnce(async () => {
+      throw new Error('boom');
+    });
+    await expect(ensureShanhaiTeamWhenReady(WS_ID, 'preset-enabled')).resolves.toBe('failed');
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(broadcastResourceChanged).not.toHaveBeenCalled();
+  });
+});
+
+describe('ensureShanhaiTeamsForReadyWorkspaces — 全量补位', () => {
+  it('引导已结束 + 全局默认模型 → 所有未预置工作空间逐个就位；pending 时零调用', async () => {
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-a', modelId: 'm' } });
+    seedWorkspace('ws-boot-2', '预置测试空间2');
+    await ensureShanhaiTeamsForReadyWorkspaces('model-ready');
+    expect(assembleSpy).not.toHaveBeenCalled(); // 默认 status 仍是 pending
+
+    markOnboardingDone(true);
+    await ensureShanhaiTeamsForReadyWorkspaces('model-ready');
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    expect(listTeams('ws-boot-2')).toHaveLength(1);
+    expect(broadcastResourceChanged).toHaveBeenCalledTimes(2);
   });
 });
