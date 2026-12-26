@@ -133,7 +133,7 @@ function evt(
 }
 
 function page(extra: Partial<SessionEventsRes> = {}): SessionEventsRes {
-  return { events: [], messages: [], agents: [], hasMore: false, ...extra };
+  return { events: [], messages: [], agents: [], hasMore: false, pageMaxSeq: 0, ...extra };
 }
 
 describe('remoteSenderOf 发送者映射（设计附录 B3）', () => {

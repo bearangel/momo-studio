@@ -4,7 +4,13 @@
 // 假计时器 + 可控时钟。覆盖定位（进度拍 / 对端清单补查）、向前同步（多页 / 错误分支 /
 // 成员快照 / 防死循环 / 不叠加）、轮询（热与会话计时器清理）、prepare（首屏等待与上限）、
 // hub 上线 / 对端上线触发与 destroy。
-import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { logger } from '../../src/main/logger';
 import {
   createRemoteSessionEngine,
   REMOTE_EVENTS_LIMIT,
@@ -60,13 +66,20 @@ function makePage(
     hasMore?: boolean;
     agents?: SessionRemoteAgent[];
     events?: SessionEventWire[];
+    pageMaxSeq?: number;
   } = {},
 ): SessionEventsRes {
+  const events = opts.events ?? seqs.map((seq) => wireEvent(seq));
+  let maxSeq = 0;
+  for (const evt of events) {
+    if (evt.seq > maxSeq) maxSeq = evt.seq;
+  }
   return {
-    events: opts.events ?? seqs.map((seq) => wireEvent(seq)),
+    events,
     messages: [],
     agents: opts.agents ?? [],
     hasMore: opts.hasMore ?? false,
+    pageMaxSeq: opts.pageMaxSeq ?? maxSeq,
   };
 }
 
@@ -222,14 +235,11 @@ function lastTimer(h: Harness): TimerEntry {
   return h.timers[h.timers.length - 1]!;
 }
 
-let warnSpy: ReturnType<typeof vi.spyOn>;
-
 beforeEach(() => {
-  warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-});
-
-afterEach(() => {
-  warnSpy.mockRestore();
+  vi.mocked(logger.warn).mockClear();
+  vi.mocked(logger.debug).mockClear();
+  vi.mocked(logger.info).mockClear();
+  vi.mocked(logger.error).mockClear();
 });
 
 describe('常量', () => {
@@ -372,10 +382,22 @@ describe('定位（对端清单补查）', () => {
     h.listPeerSessions.mockRejectedValueOnce(new Error('连接被重置'));
     await expect(h.engine.locate('s-1')).resolves.toBe(false);
     expect(h.updateBinding).not.toHaveBeenCalled();
-    expect(warnSpy).toHaveBeenCalled();
-    const text = warnSpy.mock.calls.map((c) => JSON.stringify(c)).join(' ');
-    expect(text).toContain('s-1');
-    expect(text).toContain('node-a');
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('清单'),
+      expect.objectContaining({ sessionId: 's-1', nodeId: 'node-a' }),
+    );
+  });
+
+  it('任务标题为空串 → 不按标题兜底', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-empty-title', delegationId: 'd-other', title: '', lastSeq: 99 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -563,6 +585,123 @@ describe('syncForward 失败不推进', () => {
     expect(h.afterRound).toHaveBeenCalledTimes(1);
     expect(h.afterRound).toHaveBeenCalledWith('s-1', []);
   });
+
+  it('三页：第二页 replicate 抛错 → 第一页推进保留、第二页不推进、返回值是第一页推进到的序号', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: false })],
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([1], { hasMore: true }))
+      .mockResolvedValueOnce(makePage([2], { hasMore: true }))
+      .mockResolvedValueOnce(makePage([3], { hasMore: false }));
+    h.replicate
+      .mockImplementationOnce((_binding, page) => ({
+        maxSeq: 1,
+        touchedMessageIds: page.events.map((evt) => evt.messageId),
+      }))
+      .mockImplementationOnce(() => {
+        throw new Error('第二页写库失败');
+      });
+
+    await expect(h.engine.syncForward('s-1')).resolves.toBe(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.replicate).toHaveBeenCalledTimes(2);
+    expect(h.updateBinding).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { lastRemoteSeq: 1 });
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(1);
+    expect(h.afterRound).toHaveBeenCalledTimes(1);
+    expect(h.afterRound).toHaveBeenCalledWith('s-1', ['m-1']);
+  });
+});
+
+describe('syncForward 在途轮次核对绑定身份', () => {
+  it('请求悬着期间对端会话 id 换了 → 旧会话的一页兑现后不复制、不写绑定（归零补丁保留）', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({
+          remoteSessionId: 'rs-1',
+          lastRemoteSeq: 5,
+          historyExhausted: true,
+        }),
+      ],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+    const round = h.engine.syncForward('s-1');
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    h.updateBinding.mockClear();
+
+    request.resolve(makePage([6], { hasMore: false }));
+    await expect(round).resolves.toBe(0);
+    expect(h.replicate).not.toHaveBeenCalled();
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(h.bindings.get('s-1')?.remoteSessionId).toBe('rs-9');
+    expect(h.bindings.get('s-1')?.gone).toBe(false);
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(0);
+    expect(h.bindings.get('s-1')?.historyExhausted).toBe(false);
+    expect(h.afterRound).toHaveBeenCalledTimes(1);
+  });
+
+  it('请求悬着期间对端会话 id 换了 → 旧会话回 not_found 不把新会话标 gone', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({
+          remoteSessionId: 'rs-1',
+          lastRemoteSeq: 5,
+          historyExhausted: true,
+        }),
+      ],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+    const round = h.engine.syncForward('s-1');
+    await h.engine.onProgress('T-1', 'rs-9');
+    h.updateBinding.mockClear();
+
+    request.reject(new RpcRemoteError('not_found', '会话不存在'));
+    await expect(round).resolves.toBe(0);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(h.bindings.get('s-1')?.remoteSessionId).toBe('rs-9');
+    expect(h.bindings.get('s-1')?.gone).toBe(false);
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(0);
+    expect(h.afterRound).toHaveBeenCalledTimes(1);
+  });
+
+  it('多页中途对端会话 id 换了 → 已落库的第一页保留、afterRound 照常、不写第二页', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({
+          remoteSessionId: 'rs-1',
+          lastRemoteSeq: 0,
+          historyExhausted: true,
+        }),
+      ],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    const second = deferred<unknown>();
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([1], { hasMore: true }))
+      .mockReturnValueOnce(second.promise);
+    const round = h.engine.syncForward('s-1');
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    h.updateBinding.mockClear();
+
+    second.resolve(makePage([2], { hasMore: false }));
+    await expect(round).resolves.toBe(1);
+    expect(h.replicate).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(h.bindings.get('s-1')?.remoteSessionId).toBe('rs-9');
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(0);
+    expect(h.afterRound).toHaveBeenCalledTimes(1);
+    expect(h.afterRound).toHaveBeenCalledWith('s-1', ['m-1']);
+  });
 });
 
 describe('syncForward 错误应答', () => {
@@ -659,17 +798,67 @@ describe('syncForward 成员快照', () => {
 });
 
 describe('syncForward 防死循环与不叠加', () => {
-  it('hasMore:true 但 events 为空 → 本轮到此为止、不再发第二个请求', async () => {
+  it('线上页为空但 pageMaxSeq 推进 → 游标推进并继续拉下一页', async () => {
     const h = createHarness({
-      bindings: [makeBinding({ lastRemoteSeq: 3, historyExhausted: false })],
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: false })],
     });
-    h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: true }));
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([], { hasMore: true, pageMaxSeq: 5 }))
+      .mockResolvedValueOnce(makePage([6], { hasMore: false }));
+    const result = await h.engine.syncForward('s-1');
+    expect(result).toBe(6);
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(
+      h.hubRequest.mock.calls.map(
+        (call) => (call[1] as { afterSeq: number }).afterSeq,
+      ),
+    ).toEqual([0, 5]);
+    expect(h.replicate).toHaveBeenCalledTimes(2);
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(6);
+    expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+  });
+
+  it('pageMaxSeq 不推进（=== afterSeq）→ 停、不再发请求、不写绑定', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({ lastRemoteSeq: 3, historyExhausted: true, agentsJson: '[]' }),
+      ],
+    });
+    h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: true, pageMaxSeq: 3 }));
     const result = await h.engine.syncForward('s-1');
     expect(result).toBe(0);
     expect(h.hubRequest).toHaveBeenCalledTimes(1);
     expect(h.replicate).toHaveBeenCalledTimes(1);
-    expect(h.bindings.get('s-1')?.historyExhausted).toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
     expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(3);
+  });
+
+  it('空闲轮询（pageMaxSeq === afterSeq 且无可选键变化）→ 跳过 updateBinding', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({ lastRemoteSeq: 5, historyExhausted: true, agentsJson: '[]' }),
+      ],
+    });
+    h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false, pageMaxSeq: 5 }));
+    await expect(h.engine.syncForward('s-1')).resolves.toBe(0);
+    expect(h.replicate).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+  });
+
+  it('失败日志去重：同（会话, code）只记一次，code 变了才再记', async () => {
+    const h = createHarness({ bindings: [makeBinding()] });
+    h.hubRequest
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'))
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'))
+      .mockRejectedValueOnce(new RpcRemoteError('forbidden', '对端拒绝'))
+      .mockRejectedValueOnce(new RpcRemoteError('forbidden', '对端拒绝'));
+    await h.engine.syncForward('s-1');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
   });
 
   it('同一会话上一轮 hubRequest 悬着时再调 → 第二次立即返回 0，整轮只有一个请求序列', async () => {
@@ -724,6 +913,14 @@ describe('轮询', () => {
     lastTimer(h).fn();
     expect(h.hubRequest).toHaveBeenCalledTimes(2);
     await drain();
+  });
+
+  it('onViewed(true) 时绑定行 gone → 不挂计时器、不发请求', async () => {
+    const h = createHarness({ bindings: [makeBinding({ gone: true })] });
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
   });
 
   it('onViewed(false) 且没发过消息 → 计时器被清（有流式行也清）', async () => {
@@ -888,6 +1085,52 @@ describe('prepare', () => {
     expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
   });
 
+  it('已有轮次在途（先 onViewed 再 prepare）→ prepare 等在途那一轮，不在兑现前返回', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+
+    h.engine.onViewed('s-1', true);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    expect(prepared).toBe(false);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+
+    request.resolve(makePage([2], { hasMore: false }));
+    await p;
+    expect(prepared).toBe(true);
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(2);
+    expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+  });
+
+  it('3 秒上限盖住 locate：listPeerSessions 悬着时按时返回', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null, historyExhausted: false })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.listPeerSessions.mockReturnValueOnce(new Promise<PeerSessionRow[]>(() => {}));
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(prepared).toBe(false);
+    const timeoutTimer = h.timers.find(
+      (t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS,
+    );
+    expect(timeoutTimer).toBeDefined();
+    timeoutTimer?.fn();
+    await p;
+    expect(prepared).toBe(true);
+  });
+
   it('已定位、historyExhausted 真 → 发起一次同步不等待', async () => {
     const h = createHarness({
       bindings: [makeBinding({ historyExhausted: true })],
@@ -962,6 +1205,22 @@ describe('onHubOnline / onNodeOnline', () => {
     expect(h.hubRequest).toHaveBeenCalledTimes(1);
     const payload = h.hubRequest.mock.calls[0]![1] as { sessionId: string };
     expect(payload.sessionId).toBe('rs-v');
+  });
+
+  it('handleUnlocated 的拒绝分支记 warn，不再静默吞掉', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ sessionId: 's-1', remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.taskOfSession.mockImplementation(() => {
+      throw new Error('任务表损坏');
+    });
+    h.engine.onHubOnline();
+    await drain();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('定位'),
+      expect.objectContaining({ sessionId: 's-1', nodeId: 'node-a' }),
+    );
   });
 
   it('onNodeOnline：只处理 nodeId 名下的（被看着的同步、未定位的补查）', async () => {

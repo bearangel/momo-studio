@@ -393,8 +393,15 @@ describe('session.events', () => {
       messages: unknown[];
       agents: unknown[];
       hasMore: boolean;
+      pageMaxSeq: number;
     };
-    expect(Object.keys(payload).sort()).toEqual(['agents', 'events', 'hasMore', 'messages']);
+    expect(Object.keys(payload).sort()).toEqual([
+      'agents',
+      'events',
+      'hasMore',
+      'messages',
+      'pageMaxSeq',
+    ]);
     expect(payload.events).toEqual([
       {
         seq: 1,
@@ -443,6 +450,38 @@ describe('session.events', () => {
       expect(Object.keys(agent).sort()).toEqual(['isLeader', 'modelName', 'name', 'slug']);
     }
     expect(payload.hasMore).toBe(true);
+    expect(payload.pageMaxSeq).toBe(4);
+  });
+
+  it('原始事件全被清洗掉 → events 为空、hasMore 原样、pageMaxSeq 等于原始最大 seq', async () => {
+    const rawEvents: SessionRawEvent[] = [
+      {
+        seq: 5,
+        messageId: 'm-agent',
+        eventType: 'thinking_truncated',
+        payload: { delta: 'x' },
+        createdAt: 105,
+      },
+      {
+        seq: 7,
+        messageId: 'm-agent',
+        eventType: 'thinking_truncated',
+        payload: { delta: 'y' },
+        createdAt: 107,
+      },
+    ];
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(() => ({
+      events: rawEvents,
+      messages: [],
+      hasMore: true,
+    }));
+    const { server } = await createServer({ readEvents });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.events, { sessionId: 's-1', afterSeq: 4, limit: 100 }),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.payload).toMatchObject({ events: [], hasMore: true, pageMaxSeq: 7 });
   });
 
   it('未知方法 → unknown_method', async () => {

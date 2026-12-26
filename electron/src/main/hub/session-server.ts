@@ -229,7 +229,9 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         const events: SessionEventWire[] = [];
+        let pageMaxSeq = 0;
         for (const raw of page.events) {
+          if (raw.seq > pageMaxSeq) pageMaxSeq = raw.seq;
           const cleaned = sanitizeEventForWire(raw);
           if (cleaned !== null) events.push(cleaned);
         }
@@ -240,7 +242,10 @@ export function createSessionServer(ports: SessionServerPorts): {
           isLeader: a.isLeader,
           modelName: a.modelName,
         }));
-        return { ok: true, payload: { events, messages, agents, hasMore: page.hasMore } };
+        return {
+          ok: true,
+          payload: { events, messages, agents, hasMore: page.hasMore, pageMaxSeq },
+        };
       }
       default:
         return err('unknown_method', `节点不支持的会话方法: ${req.method}`);

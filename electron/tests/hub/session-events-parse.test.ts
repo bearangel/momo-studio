@@ -51,6 +51,7 @@ function validPage(): SessionEventsRes {
     ],
     agents: [{ slug: 'coder', name: 'Coder', isLeader: false, modelName: 'gpt-5' }],
     hasMore: true,
+    pageMaxSeq: 12,
   };
 }
 
@@ -70,6 +71,30 @@ describe('parseSessionEventsResponse 合法输入', () => {
     const parsed = parseSessionEventsResponse(page);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.page.events[1]?.eventType).toBe('future_event_type');
+  });
+
+  it('缺省 pageMaxSeq（旧子节点不带）→ 用页内事件最大 seq 补齐', () => {
+    const { pageMaxSeq: _omitted, ...withoutField } = validPage();
+    const parsed = parseSessionEventsResponse(withoutField);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.pageMaxSeq).toBe(12);
+  });
+
+  it('缺省 pageMaxSeq 且页内无事件 → 补齐为 0', () => {
+    const parsed = parseSessionEventsResponse({
+      events: [],
+      messages: [],
+      agents: [],
+      hasMore: false,
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.pageMaxSeq).toBe(0);
+  });
+
+  it('pageMaxSeq 为 0 合法（原样保留）', () => {
+    const parsed = parseSessionEventsResponse({ ...validPage(), pageMaxSeq: 0 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.pageMaxSeq).toBe(0);
   });
 
   it('消息头 source 缺键或非法值 → 归一为 local（非 hub）', () => {
@@ -102,6 +127,15 @@ describe('parseSessionEventsResponse 不成形', () => {
     { name: 'messages 不是数组', input: { ...page(), messages: 'x' } },
     { name: 'agents 不是数组', input: { ...page(), agents: {} } },
     { name: 'hasMore 不是布尔值', input: { ...page(), hasMore: 'yes' } },
+    { name: 'pageMaxSeq 为负', input: { ...page(), pageMaxSeq: -1 } },
+    { name: 'pageMaxSeq 不是整数', input: { ...page(), pageMaxSeq: 1.5 } },
+    { name: 'pageMaxSeq 不是数字', input: { ...page(), pageMaxSeq: '12' } },
+    { name: 'pageMaxSeq 为 null', input: { ...page(), pageMaxSeq: null } },
+    { name: 'pageMaxSeq 存在但 undefined', input: { ...page(), pageMaxSeq: undefined } },
+    {
+      name: 'pageMaxSeq 不是安全整数',
+      input: { ...page(), pageMaxSeq: Number.MAX_SAFE_INTEGER + 1 },
+    },
     {
       name: '单个事件缺 seq',
       input: {

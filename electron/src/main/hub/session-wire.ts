@@ -99,6 +99,8 @@ export interface SessionEventsRes {
   messages: SessionMessageHead[];
   agents: SessionRemoteAgent[];
   hasMore: boolean;
+  /** 本页返回给主节点的原始行（字节上限截断之后、清洗之前）的最大序号；空页为 0 */
+  pageMaxSeq: number;
 }
 
 /** session.events 应答解析结果：形状不成形 → code 恒为 'malformed'（RPC 失败不走这里）。 */
@@ -137,13 +139,24 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
   if (!Array.isArray(candidate.agents)) return malformed('session.events 应答的 agents 不是数组');
   if (typeof candidate.hasMore !== 'boolean') return malformed('session.events 应答的 hasMore 不是布尔值');
 
+  let declaredPageMaxSeq: number | null = null;
+  if (Object.prototype.hasOwnProperty.call(candidate, 'pageMaxSeq')) {
+    const rawMax = candidate.pageMaxSeq;
+    if (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax < 0) {
+      return malformed('session.events 应答的 pageMaxSeq 不是非负的安全整数');
+    }
+    declaredPageMaxSeq = rawMax;
+  }
+
   const events: SessionEventWire[] = [];
+  let eventsMaxSeq = 0;
   for (const item of candidate.events) {
     if (!isPlainObject(item)) return malformed('session.events 事件不是对象');
     const { seq, messageId, eventType, payload, createdAt } = item;
     if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= 0) {
       return malformed('session.events 事件的 seq 不是正的安全整数');
     }
+    if (seq > eventsMaxSeq) eventsMaxSeq = seq;
     if (typeof messageId !== 'string' || messageId === '') {
       return malformed('session.events 事件的 messageId 为空');
     }
@@ -199,7 +212,16 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
     agents.push({ slug, name, isLeader, modelName });
   }
 
-  return { ok: true, page: { events, messages, agents, hasMore: candidate.hasMore } };
+  return {
+    ok: true,
+    page: {
+      events,
+      messages,
+      agents,
+      hasMore: candidate.hasMore,
+      pageMaxSeq: declaredPageMaxSeq ?? eventsMaxSeq,
+    },
+  };
 }
 
 /** 远端扩展 view 帧的 kind 集合（协议 1.15 在 ViewFrame 基础之上扩展）。 */
