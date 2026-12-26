@@ -604,7 +604,7 @@
 
 - [ ] **Step 3: 实现**。
   - `replicate` = `replicateEvents(binding, page, opts, { …仓库直连, appendEvent: (evt) => mirrorBuffer.append(evt) })` 然后 `mirrorBuffer.flush()`。镜像缓冲是模块级单例：`new MessageEventBuffer({ onFlush })`，`onFlush` 收到已落盘的事件行 → 广播 `session:message_event_batch`（载荷过 `projectEventsForWire`）——**不调** `inspectEventBatch`（缓冲自己落盘，照生产缓冲的落盘方式，读 `storage/messages/event-buffer.ts` 核对构造项）。
-  - `afterRound`：被触碰的 id 各推一次 `session:message`（去重）；非空时调一次 `touchSessionLastMessage(sessionId, <被触碰行里最大的 created_at>)`（读码核对签名）。
+  - `afterRound`：被触碰的 id 各推一次 `session:message`（去重）；非空时调一次 `touchSessionLastMessage(sessionId)`（`storage/sessions/repo.ts:162`，只收会话 id、写当前时刻）——会话列表的排序与摘要在下次加载时是对的。
   - `getTaskSession` = 任务的 `executionSessionId`；`taskOfSession` = 按 `execution_session_id = ?` 且 `delegation_role = 'out'` 取最近一条任务的 `{ delegationId, title }`。
   - `setTimer` = `setInterval(fn, ms)`，句柄 `unref()`，返回清计时器的函数；`now` = `Date.now`。
   - `hub/index.ts`：`remoteSessionEngine()` 模块级懒构造（`createRemoteSessionEngine(createRemoteSessionEnginePorts({ clientState: hubGetStatus().state, hubRequest, nodeOnline }))`）；`onEvent` 的 `EVT.taskProgress` 分支在 `handleProgress` 之后 `void remoteSessionEngine().onProgress(p.taskId, p.sessionId)`（带 `.catch(warn)`）；`EVT.nodeOnline` 分支调 `onNodeOnline`；`onStateChange` 的 `state === 'online'` 分支末尾调 `onHubOnline()`；`stopHub` 里 `destroy()`。`EVT.viewAppended` 的既有 `broadcast('hub:viewAppended', …)` 原样保留（「查看节点工作空间」功能仍在用）。
@@ -640,8 +640,8 @@
   getMessage(id: string): MessageRow | null;
   insertOwnMessage(input: { sessionId: string; id: string; body: string }): MessageRow;   // 调用方先查过 getMessage
   pushMessageRow(msg: MessageRow): void;
-  touchSession(sessionId: string, at: number): void;
-  applyTitle(sessionId: string): void;
+  touchSession(sessionId: string): void;               // 生产 = touchSessionLastMessage(sessionId)
+  applyTitle(sessionId: string, body: string): void;    // 生产 = applyFirstMessageTitle(sessionId, body)——只改仍是占位标题的会话，跟踪会话的标题不受影响
   export const REMOTE_SESSION_ERROR_TEXT = {
     notReady: '远端会话还没定位到对端会话，请稍后再试',
     offline: '节点离线，恢复后可继续发送',
@@ -682,7 +682,7 @@
 - [ ] **Step 2: 跑测试确认失败。**
 
 - [ ] **Step 3: 实现**。
-  - 引擎 `send` 的顺序：预检 → 生成 `clientMessageId`（`randomUUID`）→ RPC → 解析（失败即抛，不落行）→ `if (!ports.getMessage(clientMessageId)) { row = ports.insertOwnMessage(...); ports.pushMessageRow(row); ports.touchSession(sessionId, row.createdAt); ports.applyTitle(sessionId); }` → `markSent` → 返回 `{ mode }`。
+  - 引擎 `send` 的顺序：预检 → 生成 `clientMessageId`（`randomUUID`）→ RPC → 解析（失败即抛，不落行）→ `if (!ports.getMessage(clientMessageId)) { row = ports.insertOwnMessage(...); ports.pushMessageRow(row); ports.touchSession(sessionId); ports.applyTitle(sessionId, body); }` → `markSent` → 返回 `{ mode }`。
   - `stop`：预检（同 `send`）→ RPC → 解析（失败即抛）。
   - `ipc/index.ts`：`setRemoteSessionHooks({ prepare, send, stop, setViewed })`（绑到 `remoteSessionEngine()` 的方法）、`setRemoteNodeNameProvider`（Task 6）都在这里装；`agent/interrupt-ipc.ts` 的 `deps.stopAll` 之前先判 `isRemoteBoundSession` → 调 `hooks.stop`。
   - preload：`setRemoteViewed: (sessionId: string, viewed: boolean) => invoke('session:setRemoteViewed', sessionId, viewed)`；`types.d.ts` 的 `SessionApiSurface` 同步。
