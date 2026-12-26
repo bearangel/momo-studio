@@ -22,7 +22,7 @@
 - 计划里的文件行号是写计划时的位置，以实际代码为准，按符号名定位。
 - 镜像写入**不得**经过 `getEventBuffer()` 的生产缓冲（它的 `onFlush` 会跑写拦截检测 `inspectEventBatch`，镜像来的工具结果会在主节点误弹授权卡）——用镜像专用的 `MessageEventBuffer` 实例，`onFlush` 只推 `session:message_event_batch`。镜像事件载荷一律带 `mirror: true`。
 - 新模块不在 `hub/remote-session-*.ts` 里静态 import `agent/*`、`im/session-service`——经端口注入，生产装配在 `hub/index.ts` 与 `ipc/index.ts`。`im/` 与 `task/` 不 import `hub/index`、`agent/router-bootstrap`（既有纪律）。
-- **不得引入静态导入环**（执行期补入，Task 9 评审 Important 1）：源码口径（静态值导入 + 值 re-export、跳过 `import type` 与 `import()`）四个既有环，成员**只减不增**、新增环内边 0 条；本分支新增的模块不得出现在任何环里。会闭合到 `hub/index` 的重依赖（`agent/*`、`im/session-service` 等）要么抽成只依赖 `storage/*` 的叶子（如 `im/session-title.ts`），要么启动期动态 import 预加载（如 `hub/session-server-ports.ts`）——不要经装配根注入（`hub/index` 与 `agent/*` 同在大环里，注入会新增环内边）。复核脚本：`.superpowers/sdd/2026-12-25-remote-session-parity-step1/import-cycle-scan.mjs`（gitignored）。
+- **不得引入静态导入环**（执行期补入，Task 9 评审 Important 1）：源码口径（静态值导入 + 值 re-export、跳过 `import type` 与 `import()`）四个既有环，成员**只减不增**、新增环内边 0 条；本分支新增的模块不得出现在任何环里。会闭合到 `hub/index` 的重依赖（`agent/*`、`im/session-service` 等）要么抽成只依赖 `storage/*` 的叶子（如 `im/session-title.ts`），要么启动期动态 import 预加载（如 `hub/session-server-ports.ts`）——不要经装配根注入（`hub/index` 与 `agent/*` 同在大环里，注入会新增环内边）。复核脚本：`.superpowers/sdd/2026-12-25-remote-session-parity-step1/import-cycle-scan.mjs`（gitignored；Task 13 把它作为 `electron/scripts/import-cycle-scan.mjs` 入库，届时改指仓库内路径）。
 - 帧聚合器的 `ext` 能力（Task 3）保留为**默认关闭、无消费者**的可选能力：`ext` 关闭时聚合器的输出与改前逐字相同，既有 `view-frames` / `view-server` 用例一个不改；`view-server` 不传 `ext`（Task 4 修复轮 2 已删接线）。远端会话的数据通道是 `session.events`（原始事件分页），与帧协议无关。
 - **子节点出口清洗只在一处**：`sanitizeEventForWire`（思考内容不出子节点、`steer.context` 与派发嵌套标记剥掉、载荷加 `mirror: true`）；子节点自己的库一行不动。**主节点入口无条件覆盖** `mirror: true` 与 `remoteSeq`（不信任线上载荷）；`last_remote_seq` 只在一页全部落库之后推进。
 - **「事件序号」指子节点 `message_events.rowid`**（跨消息的全序）：线协议的 `seq` / `afterSeq`、主节点载荷里的 `remoteSeq`、绑定行的 `last_remote_seq`、引擎与复制器里的「seq」一律是它。表里的 `seq` 列是**单消息内**序号（`UNIQUE(message_id, seq)`，主键是 TEXT `id`），不要拿来排序或比较——分页、取最大、比较一律 `rowid`。（`AGENTS.md`「架构关键点」里「`message_events.seq` 自增主键」一句与真实 schema 不符，Task 13 改准。）
@@ -862,7 +862,8 @@
   - `electron/dist/main` 的静态导入环：成员与合并基 `93843245` 逐字相同（4 个环 61 / 8 / 3 / 2），新增的边无一落在环里；新增模块不 import `electron` 运行期依赖。
   - 真实库只读核对（`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT name FROM workspaces"`）前后一致、无夹具名；无孤儿 vitest worker。
 
-- [ ] **Step 4: 文档**：
+- [ ] **Step 4: 文档与脚本入库**：
+  - 把导入环扫描脚本入库为 `electron/scripts/import-cycle-scan.mjs`（文件头写明口径与用法；在仓库根 `node electron/scripts/import-cycle-scan.mjs` 运行），计划全局约束里的路径改指仓库内路径；在本分支 HEAD 上跑一遍，把四个环的规模与「本分支新模块零入环」的结论写进矩阵 W5。
   - `AGENTS.md`：项目概述加「远端会话（步 1）」一条（要点：子节点是正本、主节点按事件序号复制原始事件、`session.*` 通道、旧远端面板下线、hub 1.15 前置、步 2 / 3 待做），「关键文档」加设计与本计划两行，关键命令不变；顺手改准「架构关键点 · sessions 内核」里「`message_events.seq` 自增主键 = 时间线性显示的天然全序」一句（`seq` 是单消息内序号、`UNIQUE(message_id, seq)`，主键是 TEXT `id`，全序是 `rowid`）。
   - 设计稿：状态行改「步 1 已实施（分支 `feat/remote-session-parity`）」；把执行台账（`.superpowers/sdd/2026-12-25-remote-session-parity-step1/progress.md`）里的每条 Ruling 抄成附录 B 的「执行期裁定」一节。
   - 矩阵 W5：给 A、B 两组每格填测试名（文件 + 用例名）或显式「待验证：需 hub 1.15 真机」。
