@@ -22,6 +22,7 @@
 - 计划里的文件行号是写计划时的位置，以实际代码为准，按符号名定位。
 - 镜像写入**不得**经过 `getEventBuffer()` 的生产缓冲（它的 `onFlush` 会跑写拦截检测 `inspectEventBatch`，镜像来的工具结果会在主节点误弹授权卡）——用镜像专用的 `MessageEventBuffer` 实例，`onFlush` 只推 `session:message_event_batch`。镜像事件载荷一律带 `mirror: true`。
 - 新模块不在 `hub/remote-session-*.ts` 里静态 import `agent/*`、`im/session-service`——经端口注入，生产装配在 `hub/index.ts` 与 `ipc/index.ts`。`im/` 与 `task/` 不 import `hub/index`、`agent/router-bootstrap`（既有纪律）。
+- **不得引入静态导入环**（执行期补入，Task 9 评审 Important 1）：源码口径（静态值导入 + 值 re-export、跳过 `import type` 与 `import()`）四个既有环，成员**只减不增**、新增环内边 0 条；本分支新增的模块不得出现在任何环里。会闭合到 `hub/index` 的重依赖（`agent/*`、`im/session-service` 等）要么抽成只依赖 `storage/*` 的叶子（如 `im/session-title.ts`），要么启动期动态 import 预加载（如 `hub/session-server-ports.ts`）——不要经装配根注入（`hub/index` 与 `agent/*` 同在大环里，注入会新增环内边）。复核脚本：`.superpowers/sdd/2026-12-25-remote-session-parity-step1/import-cycle-scan.mjs`（gitignored）。
 - 帧聚合器的 `ext` 能力（Task 3）保留为**默认关闭、无消费者**的可选能力：`ext` 关闭时聚合器的输出与改前逐字相同，既有 `view-frames` / `view-server` 用例一个不改；`view-server` 不传 `ext`（Task 4 修复轮 2 已删接线）。远端会话的数据通道是 `session.events`（原始事件分页），与帧协议无关。
 - **子节点出口清洗只在一处**：`sanitizeEventForWire`（思考内容不出子节点、`steer.context` 与派发嵌套标记剥掉、载荷加 `mirror: true`）；子节点自己的库一行不动。**主节点入口无条件覆盖** `mirror: true` 与 `remoteSeq`（不信任线上载荷）；`last_remote_seq` 只在一页全部落库之后推进。
 - **「事件序号」指子节点 `message_events.rowid`**（跨消息的全序）：线协议的 `seq` / `afterSeq`、主节点载荷里的 `remoteSeq`、绑定行的 `last_remote_seq`、引擎与复制器里的「seq」一律是它。表里的 `seq` 列是**单消息内**序号（`UNIQUE(message_id, seq)`，主键是 TEXT `id`），不要拿来排序或比较——分页、取最大、比较一律 `rowid`。（`AGENTS.md`「架构关键点」里「`message_events.seq` 自增主键」一句与真实 schema 不符，Task 13 改准。）
