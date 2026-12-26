@@ -710,6 +710,8 @@
 
 ### Task 10: 渲染层基础——远端判定单源、只读豁免、思考占位、断网检测豁免
 
+> **实施期修订（2026-12-26，修复轮 1）：** ① 计划缺口补齐——`MessageBubble` / `AgentReplyGroup` 是否走流式气泡按「有没有思考正文」门控，占位段不写正文、远端回合一结束占位整行消失；`AggregatedStream` 加 `hasThinkingPlaceholder`，并进两处门控与 `AgentReplyGroup` 的 memo 键串（Files 相应多这两个文件与它们的测试）；② 聚合器加 `case 'thinking'`，与 `thinking_delta` 共用 `mirror === true` 分支（主进程出口清洗对两者同一分支处理——两端契约对齐）；③ 降级（`task.steer`）路径带引用时抛「远端会话暂不支持引用，请只发文字」；④ hub 离线且无降级通道时抛「节点离线，恢复后可继续发送」；⑤ `ThinkingSection` 的空占位渲染成 `<div>`、非空占位给箭头；⑥ `shortNodeId` 迁入新模块后旧 store 改为 re-export（单一来源）。
+
 **Files:**
 - Create: `renderer/src/lib/remote-session.ts`（含从 `stores/remote-session.view.ts` 迁来的 `shortNodeId`）
 - Modify: `renderer/src/stores/session.store.ts:58-60`、`:434-435`、`:579-580`、`:711-760`、`:825`、`:853`
