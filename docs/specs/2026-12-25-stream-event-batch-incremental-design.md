@@ -101,11 +101,11 @@ N 为这条消息已累积的事件数时，每批是 O(N)，整条消息累计�
 export interface StreamAggregator {
   /** 按到达顺序处理一个事件 */
   push(event: MessageEventRow): void;
-  /** 当前聚合结果；纯投影，不改内部状态，可重复调用 */
+  /** 当前聚合结果；对聚合语义是纯投影（终态收敛与隐藏上下文剥离都输出新对象，不写回段与聚合状态——只写剥离缓存与「已暴露」标记），可重复调用 */
   snapshot(): AggregatedStream;
   /** 已处理的事件数（含合成标记） */
   readonly size: number;
-  /** 累计 push 次数（回归锁用） */
+  /** 累计 push 次数（回归锁用）；当前与 size 是同一个计数，只为回归锁保留 */
   readonly processed: number;
 }
 export function createStreamAggregator(): StreamAggregator;

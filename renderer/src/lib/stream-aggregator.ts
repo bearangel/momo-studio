@@ -1,10 +1,11 @@
 // renderer/src/lib/stream-aggregator.ts
 //
-// message_events → AggregatedStream 共用聚合函数。
+// message_events → AggregatedStream 的可续算折叠与它的薄包装。
 //
 // 这是 A 子系统的核心不变量：
 //   实时显示（增量 events 推送）和重启显示（一次性 loadAll events）
-//   都用同一份 events 数组 + 这个函数，保证 UI 完全一致。
+//   共用同一个折叠——实时走 push + snapshot()，重启经 aggregateEvents 从头折叠——保证 UI 完全一致。
+//   改聚合逻辑要改折叠的 push / snapshot()，不要只改 aggregateEvents 这个薄包装（那样两路会分叉）。
 //
 // 输入约定：events 必须按 seq 升序（DB 层 ORDER BY seq ASC 已保证）。
 // 输出：聚合后的 StreamState-like 结构（与 stream.store 的 StreamState 兼容字段）。
