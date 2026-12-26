@@ -13,6 +13,11 @@ export interface MessageEventRow {
   seq: number;
   eventType:
     | 'thinking_delta'
+    // 步 1 线协议携带的 legacy 思考事件（子节点出口清洗对 thinking 与 thinking_delta
+    // 走同一分支、整体替换成 { mirror: true }——hub/session-server.ts 的
+    // sanitizeEventForWire）：镜像复制可带来旧 schema 的 event_type='thinking' 行。
+    // 与渲染层 types.d.ts 的并集对齐（同步锁 tests/storage/messages/event-type-sync.test.ts）
+    | 'thinking'
     | 'text_delta'
     | 'tool_call_start'
     | 'tool_call_result'
