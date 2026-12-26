@@ -343,3 +343,32 @@ applyEventBatch(batch):
 ### C.4 门禁
 
 typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器的四个测试文件与全量各一遍（本批不改主进程，但 `ipc/types.d.ts` 是两个 workspace 共用的类型文件）。数字回填到 §8 与 `AGENTS.md`。
+
+## 附录 D：第二批合入后小项（2026-12-26）
+
+分支 `fix/stream-event-followups-2`（基线 `main@bb7ee7a9`）。上一批终审与分诊留下的两类事项：① `session.store` 的 `onIncomingEventBatch` 没有方法级监控——工作量锁只包着 `applyEventBatch`；② 上一批评审留下的四条可选的断言加固。产品行为零变化：唯一的产品文件改动是一个只供测试的计数器与钩子。
+
+### D.1 目标 / 非目标 / 反目标
+
+- 目标：给 `onIncomingEventBatch` 补上与 `applyEventBatch` 对等的回归锁——「序号索引只按数组内容重建一次」有直接判据，「一批推送里没有对大数组的全数组调用」有方法级监控；把上一批的四条可选加固做掉。
+- 非目标：不改 `onIncomingEventBatch` 的行为；不监控靠迭代器的遍历（同附录 C ③ 的已知盲区）；不改耗时比锁。
+- 反目标：靠耗时比锁兜底「每批重建一次序号集合」（6 万事件时实测每批约 +0.1 ms、比值约 2 倍，它放得过）；在两个测试文件里各抄一份 spy；改黄金参照。
+
+### D.2 设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① 四条断言加固 | `stream.store.test.ts`：「纯重复批」用例开头补一句 `epoch` 是数字的断言（它比代数的那一句自身不防 `undefined`），标题里的「processed 不变」改成「代数不变」；「reset 之后」用例由「变大」改成精确的「加一」，标题一起改；`with` 补做一次变异自证（只产证据，不改代码） | 无 |
+| ② 行为锁：序号索引的重建计数 | `session.store.ts` 加模块级计数器 `eventSeqIndexBuilds`，只在「按数组内容建集合」的那个分支里加一；导出测试钩子 `__eventSeqIndexBuildsForTest(): number`（只增不减，`reset()` 不归零——与折叠的重建代数同一口径）。用例：两条新消息的第一批各建一次；同一数组的后续批次不建；数组被换掉后的第一批只给那条消息重建一次 | 只用方法监控——「每批重建」最常见的两种写法是 `new Set(list.map(...))` 与 `new Set(list)`，后者走迭代器，任何方法清单都看不到；计数才是直接判据 |
+| ③ 方法锁：共用一个 spy | 把 `BIG_ARRAY_METHODS` 与 `bigArrayCallsDuring` 从 `stream.store.test.ts` 抽到测试辅助模块 `renderer/src/stores/big-array-calls.ts`（只被 `*.test.ts` 引用，应用打包够不着它——计划里有一步核对构建产物）；加一份「严清单」`BIG_ARRAY_METHODS_STRICT`（二十个方法加 `map` / `filter`）与可选的第三个参数 `methods`。`onIncomingEventBatch` 的窗口用严清单——这个窗口里没有快照，不存在「段数组的 `map` 是合法成本」 | 在 `session.store.test.ts` 里另抄一份 spy——方法清单两处会漂；把这条用例放进 `stream.store.test.ts`——被测的行为属于 `session.store`，放错文件 |
+| 窗口的安排 | 数组第一次被遇到时必然要建一次索引（那里合法地用了 `map`），所以窗口排在这一次之后：先让索引建好，窗口里只监控「同一数组的后续一批」；阈值取 1，历史 40 条 | 无 |
+
+### D.3 不变项
+
+- `onIncomingEventBatch` 的行为不变：按 seq 去重、保持首次出现顺序、原地追加、每批换容器、空批不 `set`。
+- `applyEventBatch` 的工作量锁口径不变：仍用二十个方法的清单，不含 `map` / `filter`。
+- 四条加固只收紧断言，不改被测行为。
+
+### D.4 门禁
+
+同附录 C 的 C.4；另加一步：renderer 构建产物里不含 `big-array-calls`（测试辅助不进应用打包）。
