@@ -118,6 +118,8 @@ export class MessageEventBuffer {
     // thinking_delta pending 游程合并为单行（delta 拼接全文）——逐 token 落行
     // 曾占 message_events 97.8%（4.3h 会话 186MB）。结构事件断游程、跨 message
     // 不合并、text_delta 不参与（已有 body 终态聚合先例，scope 仅 thinking）。
+    // 远端镜像事件（payload.mirror === true）不参与合并：每条镜像事件都带对端
+    // remoteSeq，合并会把两条对端事件压成一条、丢掉 mirror / remoteSeq。
     // 读路径全部 seq-append 语义（三态等价契约锁，见 event-compaction.test.ts）。
     const coalesced: PendingItem[] = [];
     for (const item of this.pending) {
@@ -126,6 +128,8 @@ export class MessageEventBuffer {
         item.eventType === 'thinking_delta' &&
         prev?.messageId === item.messageId &&
         prev?.eventType === 'thinking_delta' &&
+        prev.payload.mirror !== true &&
+        item.payload.mirror !== true &&
         typeof prev.payload.delta === 'string' &&
         typeof item.payload.delta === 'string'
       ) {

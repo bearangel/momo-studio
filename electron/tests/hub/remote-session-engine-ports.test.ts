@@ -8,6 +8,8 @@
 //   - listPeerSessions：参数映射成一次 view.sessions 请求（groupId 为 null 不带键）
 //     并把应答行映射成 PeerSessionRow
 //   - 推送逐窗口 try/catch（坏窗口不妨碍其它窗口）
+//   - 镜像缓冲落盘失败（flush 返回 false）→ replicate 抛错（先冲积压 / 页后各一次）
+//   - 镜像 thinking_delta 经镜像缓冲不被相邻合并吞掉 mirror / remoteSeq
 // 环境注：真实 DB（AP_USER_DATA_DIR 临时库 + runMigrations）；electron API 用
 // __setElectronApisForTest 注入假窗口（进程边界 DI）。
 import fs from 'node:fs';
@@ -29,7 +31,11 @@ import {
 import { listEventsByMessage } from '../../src/main/storage/messages/events-repo';
 import { insertRemoteBinding } from '../../src/main/storage/sessions/remote-bindings';
 import { insertTask, taskOfSession, updateTask } from '../../src/main/storage/tasks/repo';
-import { createRemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine-ports';
+import {
+  __resetMirrorBufferForTest,
+  createRemoteSessionEnginePorts,
+} from '../../src/main/hub/remote-session-engine-ports';
+import { MessageEventBuffer } from '../../src/main/storage/messages/event-buffer';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { VIEW_RPC } from '../../src/main/hub/protocol';
@@ -118,6 +124,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   __setElectronApisForTest(null);
   __resetEventBufferForTest();
+  __resetMirrorBufferForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -408,5 +415,99 @@ describe('listPeerSessions', () => {
     await expect(
       broken.listPeerSessions({ nodeId: 'node-a', workspaceName: 'WS', groupId: null }),
     ).rejects.toThrow('sessions');
+  });
+});
+
+describe('replicate：镜像缓冲落盘失败不推进', () => {
+  function toolPage(): SessionEventsRes {
+    return {
+      messages: [agentHead()],
+      events: [
+        wireEvent(5, 'm-agent', 'tool_call_result', {
+          callId: 'c1',
+          toolName: 'bash',
+          result: '输出',
+          success: true,
+        }),
+      ],
+      agents: [],
+      hasMore: false,
+      pageMaxSeq: 5,
+    };
+  }
+
+  it('先冲积压的 flush 返回 false → 抛错且不执行复制（消息行未落库、无推送）', () => {
+    const flushSpy = vi.spyOn(MessageEventBuffer.prototype, 'flush').mockReturnValue(false);
+    const ports = makePorts();
+
+    expect(() => ports.replicate(binding, toolPage(), { firstSync: false })).toThrow(
+      '镜像事件缓冲落盘失败，本轮不推进',
+    );
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    // replicateEvents 未被调用：消息头没建行
+    expect(getMessage('m-agent')).toBeNull();
+    expect(sent).toEqual([]);
+  });
+
+  it('复制后 flush 返回 false → 抛错（引擎按复制失败不推进游标）；消息行已建、事件留在缓冲未推送', () => {
+    const flushSpy = vi
+      .spyOn(MessageEventBuffer.prototype, 'flush')
+      .mockImplementationOnce(() => true)
+      .mockReturnValueOnce(false);
+    const ports = makePorts();
+
+    expect(() => ports.replicate(binding, toolPage(), { firstSync: false })).toThrow(
+      '镜像事件缓冲落盘失败，本轮不推进',
+    );
+    expect(flushSpy).toHaveBeenCalledTimes(2);
+    // replicateEvents 已跑：消息行落了；事件只在缓冲 pending（未落库、未推送）
+    expect(getMessage('m-agent')).not.toBeNull();
+    expect(listEventsByMessage('m-agent')).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('镜像 thinking_delta 经镜像缓冲不被相邻合并吞掉镜像标记', () => {
+  function thinkingPage(payloads: Array<Record<string, unknown>>): SessionEventsRes {
+    return {
+      messages: [agentHead()],
+      events: payloads.map((payload, i) =>
+        wireEvent(10 + i, 'm-agent', 'thinking_delta', payload),
+      ),
+      agents: [],
+      hasMore: false,
+      pageMaxSeq: 10 + payloads.length - 1,
+    };
+  }
+
+  function expectTwoMirrorThinking(): void {
+    const rows = listEventsByMessage('m-agent');
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.eventType)).toEqual(['thinking_delta', 'thinking_delta']);
+    const batches = sent.filter((f) => f.channel === 'session:message_event_batch');
+    expect(batches).toHaveLength(1);
+    const pushed = batches[0]!.payload as MessageEventRow[];
+    expect(pushed).toHaveLength(2);
+    expect(pushed.map((e) => e.payload)).toEqual(rows.map((r) => r.payload));
+  }
+
+  it('两条镜像 thinking_delta（载荷无 delta）→ 落库与推送各两条，载荷都完整带 mirror / remoteSeq', () => {
+    makePorts().replicate(binding, thinkingPage([{}, {}]), { firstSync: false });
+    expectTwoMirrorThinking();
+    expect(listEventsByMessage('m-agent').map((r) => r.payload)).toEqual([
+      { mirror: true, remoteSeq: 10 },
+      { mirror: true, remoteSeq: 11 },
+    ]);
+  });
+
+  it('两条镜像 thinking_delta 带 delta（线上旧形态）→ 不参与相邻合并，各自保留 mirror / remoteSeq', () => {
+    makePorts().replicate(binding, thinkingPage([{ delta: '想' }, { delta: '再想' }]), {
+      firstSync: false,
+    });
+    expectTwoMirrorThinking();
+    expect(listEventsByMessage('m-agent').map((r) => r.payload)).toEqual([
+      { delta: '想', mirror: true, remoteSeq: 10 },
+      { delta: '再想', mirror: true, remoteSeq: 11 },
+    ]);
   });
 });

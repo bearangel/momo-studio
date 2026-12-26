@@ -39,6 +39,9 @@ import type { PeerSessionRow, RemoteSessionEnginePorts } from './remote-session-
  */
 export const PEER_SESSIONS_LIMIT = 50;
 
+/** 镜像事件缓冲落盘失败（flush 返回 false）时的抛错文案（引擎按复制失败处理、游标不推进） */
+export const MIRROR_FLUSH_ERROR = '镜像事件缓冲落盘失败，本轮不推进';
+
 /** 逐窗口推送（坏窗口只警告、不阻塞其它窗口，也不让推送方抛出） */
 function broadcast(channel: string, payload: unknown): void {
   const { BrowserWindow } = loadElectronApis();
@@ -69,6 +72,12 @@ function getMirrorBuffer(): MessageEventBuffer {
     });
   }
   return mirrorBuffer;
+}
+
+/** 测试用：销毁并重置镜像缓冲单例（清 pending 与计时器） */
+export function __resetMirrorBufferForTest(): void {
+  mirrorBuffer?.destroy();
+  mirrorBuffer = null;
 }
 
 /** view.sessions 应答 → PeerSessionRow[]（形状不成形抛错，由引擎捕获记日志） */
@@ -130,18 +139,24 @@ export function createRemoteSessionEnginePorts(hub: {
       return mapPeerSessions(raw);
     },
     replicate: (binding, page, opts) => {
+      const buffer = getMirrorBuffer();
+      // 先冲掉可能的积压（上一批落盘失败的残留）：库里要已反映之前落过的事件，
+      // 否则这一页重拉会重复落；冲不掉就不能继续复制（抛错让游标不推进）。
+      if (!buffer.flush()) throw new Error(MIRROR_FLUSH_ERROR);
       const result = replicateEvents(binding, page, opts, {
         getMessage,
         insertMessage,
         updateMessageStatus,
-        appendEvent: (evt) => getMirrorBuffer().append(evt),
+        appendEvent: (evt) => buffer.append(evt),
         lastRemoteSeqOf,
         maxMessageCreatedAt,
         hasSystemRowEndingWith,
         workspaceIdOfSession: (sessionId) => getSession(sessionId)?.workspaceId ?? null,
       });
-      // 每页落完刷一次：已落盘的事件行即时推给 renderer
-      getMirrorBuffer().flush();
+      // 每页落完刷一次：已落盘的事件行即时推给 renderer；落盘失败（false = pending
+      // 留在缓冲等重试）必须抛错——引擎按「复制一页失败」处理、last_remote_seq 不推进，
+      // 这批事件不会被跳过（重拉同一页幂等重放）。
+      if (!buffer.flush()) throw new Error(MIRROR_FLUSH_ERROR);
       return result;
     },
     afterRound: (sessionId, touchedMessageIds) => {

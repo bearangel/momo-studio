@@ -166,12 +166,27 @@ describe('hub/index.ts 事件接线', () => {
     expect(block.indexOf('.onNodeOnline(')).toBeGreaterThan(upsertAt);
   });
 
-  it('onStateChange 的 online 分支末尾调 onHubOnline()', () => {
+  it('onHelloSnapshot 回调体：在 presenceSeed 写入与 broadcastPresenceSeed 之后调 onHubOnline()', () => {
+    // client 先 setState('online') 再回调 onHelloSnapshot——快照到达才是对端在线
+    // 集合就绪的时刻（onStateChange 的 online 分支里 nodeOnline(对端) 恒假）。
+    const block = blockAfter(code, 'onHelloSnapshot(nodes)');
+    expect(block).not.toBe('');
+    const seedAt = block.indexOf('presenceSeed = ');
+    const broadcastAt = block.indexOf('broadcastPresenceSeed(presenceSeed)');
+    expect(seedAt).toBeGreaterThanOrEqual(0);
+    expect(broadcastAt).toBeGreaterThan(seedAt);
+    expect(block).toMatch(/remoteSessionEngine\(\)\.onHubOnline\(\)/);
+    expect(block.indexOf('.onHubOnline(')).toBeGreaterThan(broadcastAt);
+    // 仍包在同步异常守卫里（hub 事件分发不因引擎失败而中断）
+    expect(block).toMatch(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onHubOnline\(\)/);
+  });
+
+  it("onStateChange 的 online 分支不再调 onHubOnline()（那时在线节点快照还没到)", () => {
     const stateAt = code.indexOf('onStateChange(state');
     expect(stateAt).toBeGreaterThanOrEqual(0);
     const onlineBlock = blockAfter(code, "if (state === 'online')", stateAt);
     expect(onlineBlock).not.toBe('');
-    expect(onlineBlock).toMatch(/remoteSessionEngine\(\)\.onHubOnline\(\)/);
+    expect(onlineBlock).not.toMatch(/onHubOnline/);
   });
 
   it('stopHub 里 destroy 引擎', () => {

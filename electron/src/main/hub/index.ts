@@ -619,8 +619,6 @@ function startClient(
         // 查看开关重报（T13 交接——RM2-9：hub 断线清除 consent 回默认 true，
         // 重连必须重报本地设置，否则关闭态节点重连后即恢复可查看）
         void reportViewConsent();
-        // 远端会话 · 步 1：hub 上线 → 未定位的绑定行补查、被看的会话各补同步一轮
-        safelyRunRemoteSessionHook('hub 上线', () => remoteSessionEngine().onHubOnline());
       }
       // 掉线 → 快照过期（断连期间收不到 peer 上下线事件）
       else presenceSeed = null;
@@ -871,6 +869,11 @@ function startClient(
     onHelloSnapshot(nodes) {
       presenceSeed = nodes.filter((n) => n.nodeId !== nodeId);
       broadcastPresenceSeed(presenceSeed);
+      // 远端会话 · 步 1：对端在线集合到这里才就绪（client 先 setState('online') 再调
+      // 本回调；在线节点快照只在这里写入）——onHubOnline 必须放在这里：放在 online
+      // 分支时 nodeOnline(对端) 恒假，未定位绑定行的补查永不发生（对端开机时已在线
+      // 不会再发 node.online 事件）。hubProtoVer 在 client 内先于 online 落值。
+      safelyRunRemoteSessionHook('hub 上线', () => remoteSessionEngine().onHubOnline());
     },
     // 目标节点侧被动应答（M2c 镜像链）：mirror.apply → 应用器 → mirror.receipt
     onRequest: handleHubRequest,

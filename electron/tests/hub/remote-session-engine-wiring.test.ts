@@ -1,0 +1,183 @@
+// electron/tests/hub/remote-session-engine-wiring.test.ts
+//
+// hub 上线 → 远端会话引擎未定位绑定行补查 的行为锁（远端会话 · 步 1 任务 8b 修复轮）：
+// client 先 setState('online')（触发 onStateChange）再回调 onHelloSnapshot（写入
+// presenceSeed）——只有快照到达之后的 onHubOnline() 才能让 nodeOnline(对端) 为真、
+// 发出 view.sessions。本文件用真库（AP_USER_DATA_DIR 临时库 + runMigrations）+
+// 假 client（只替身网络边界）+ 真实 hub/index 装配驱动 initHub。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+
+interface CapturedOpts {
+  onStateChange(state: string, err?: string, errCode?: string): void;
+  onEvent(evt: unknown): void;
+  onHelloSnapshot?: (nodes: Array<{ nodeId: string; nodeName: string }>) => void;
+}
+
+interface FakeClientRecord {
+  opts: CapturedOpts;
+  state: string;
+  protoVer: string | null;
+  requests: Array<{ method: string; payload: unknown }>;
+}
+
+const m = vi.hoisted(() => ({
+  clients: [] as FakeClientRecord[],
+  viewSessionsResponse: { sessions: [] as Array<Record<string, unknown>> },
+}));
+
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+vi.mock('../../src/main/hub/creds', () => ({
+  getDeviceToken: vi.fn(async () => 'tok'),
+  setDeviceToken: vi.fn(async () => undefined),
+  clearDeviceToken: vi.fn(async () => undefined),
+}));
+
+// 假 client：只替身网络边界；onHelloSnapshot / view.sessions 应答由用例驱动。
+vi.mock('../../src/main/hub/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/hub/client')>();
+  return {
+    ...actual,
+    createHubClient: (opts: CapturedOpts) => {
+      const rec: FakeClientRecord = {
+        opts,
+        state: 'disconnected',
+        protoVer: '1.15.0',
+        requests: [],
+      };
+      m.clients.push(rec);
+      return {
+        start: (): void => {
+          rec.state = 'connecting';
+        },
+        stop: (): void => {
+          rec.state = 'disconnected';
+        },
+        state: (): string => rec.state,
+        hubProtoVer: (): string | null => rec.protoVer,
+        request: async (method: string, payload: unknown): Promise<unknown> => {
+          rec.requests.push({ method, payload });
+          if (method === 'view.sessions') return m.viewSessionsResponse;
+          return { ok: true };
+        },
+      };
+    },
+    enrollOverHttp: vi.fn(async () => ({
+      nodeId: 'self-node',
+      deviceToken: 'tok',
+    })),
+  };
+});
+
+import * as manager from '../../src/main/hub/index';
+import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
+import { insertSession } from '../../src/main/storage/sessions/repo';
+import {
+  getRemoteBinding,
+  insertRemoteBinding,
+} from '../../src/main/storage/sessions/remote-bindings';
+import { insertTask, updateTask } from '../../src/main/storage/tasks/repo';
+import { setInsertMessageSink } from '../../src/main/storage/messages/repo';
+import { createHubConfigStore } from '../../src/main/hub/config-store';
+import { VIEW_RPC } from '../../src/main/hub/protocol';
+
+let tmpRoot = '';
+let sessionId = '';
+
+beforeEach(async () => {
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-remote-engine-wiring-'));
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [] } });
+  // 复位模块级单例（client / presenceSeed）/ 清配置（DB 已就绪）
+  await manager.hubForget();
+  m.clients.length = 0;
+  getDb()
+    .prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
+    .run('ws-1', 'WS', path.join(tmpRoot, 'ws'), '@owner:home');
+  sessionId = insertSession({
+    workspaceId: 'ws-1',
+    title: '跟踪会话',
+    kind: 'task_execution',
+  }).id;
+  // 未定位的绑定行（remote_session_id 为空），nodeId 指向对端
+  insertRemoteBinding({
+    sessionId,
+    origin: 'delegation',
+    nodeId: 'node-peer',
+    groupId: 'g-1',
+    workspaceName: 'WS',
+  });
+  // 外派任务行（定位补查按 execution_session_id + delegation_role='out' 取）
+  const task = insertTask({
+    workspaceId: 'ws-1',
+    title: '外派任务',
+    creatorUserId: '@owner:home',
+    delegationId: 'D-1',
+    executionSessionId: sessionId,
+  });
+  updateTask(task.id, { delegationRole: 'out' });
+  createHubConfigStore(getDb()).write({
+    hubUrl: 'https://h:8787',
+    nodeName: '主节点',
+    nodeId: 'self-node',
+  });
+  m.viewSessionsResponse = {
+    sessions: [
+      {
+        sessionId: 'rs-peer-1',
+        title: '对端会话',
+        lastSeq: 9,
+        delegationId: 'D-1',
+        updatedAt: 1,
+      },
+    ],
+  };
+});
+
+afterEach(() => {
+  manager.stopHub();
+  setInsertMessageSink(null);
+  __setElectronApisForTest(null);
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('hub 上线：hello 快照就绪后才补查未定位绑定行', () => {
+  it('只触发 onStateChange(online) 不发 view.sessions；onHelloSnapshot([对端]) 后发一次且 targetNodeId 为对端', async () => {
+    await manager.initHub();
+    expect(m.clients).toHaveLength(1);
+    const rec = m.clients[0]!;
+    const viewCalls = () => rec.requests.filter((r) => r.method === VIEW_RPC.sessions);
+
+    // 真实 client 的 hello 成功顺序：先 setState('online')（触发 onStateChange），
+    // 快照回调 onHelloSnapshot 还没来。
+    rec.state = 'online';
+    rec.opts.onStateChange('online');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(viewCalls()).toHaveLength(0);
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBeNull();
+
+    // 快照到达（对端开机时已在线——之后不会再有 node.online 事件）
+    rec.opts.onHelloSnapshot!([{ nodeId: 'node-peer', nodeName: '对端' }]);
+    await vi.waitFor(() => {
+      expect(viewCalls()).toHaveLength(1);
+    });
+    expect(viewCalls()[0]!.payload).toEqual({
+      targetNodeId: 'node-peer',
+      workspaceName: 'WS',
+      limit: 50,
+      groupId: 'g-1',
+    });
+    await vi.waitFor(() => {
+      expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-peer-1');
+    });
+  });
+});
