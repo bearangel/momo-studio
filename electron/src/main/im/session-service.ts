@@ -40,6 +40,8 @@ import type { LLMMessage } from '../agent/llm-provider';
 import { detectConflict } from '../task/conflict-detector';
 import { activateMentionedTasks } from '../task/activation';
 import { listTasks, getTask, hasActiveOutboundTask } from '../storage/tasks/repo';
+// 远端会话 · 步 1 任务 6：远端绑定会话的发送闸（主节点副本不能在本机发消息）
+import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
 import { applyFirstMessageTitle } from './session-naming';
 import {
   getSessionMembersInfo,
@@ -381,6 +383,12 @@ export async function sendUserMessage(input: {
    */
   remoteOrigin?: boolean;
 }): Promise<SendUserMessageResult> {
+  // 远端会话 · 步 1 §7.3：闸的判据是「远端绑定会话（任意状态）」——主节点副本
+  // 不能本机路由（没有本地成员），消息经远端会话引擎的 session.send 走。
+  // remoteOrigin（子节点应答器注入）不拦：那是登记会话的本机落库路径。
+  if (!input.remoteOrigin && isRemoteBoundSession(input.sessionId)) {
+    throw new Error('远端会话不能在本机发送');
+  }
   const session = getSession(input.sessionId);
   if (!session) throw new Error(`会话不存在: ${input.sessionId}`);
 

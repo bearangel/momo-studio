@@ -2141,8 +2141,8 @@ export interface SessionSummary {
    */
   delegationRole: 'in' | 'out' | null;
   /**
-   * 只读态（P1 唯一只读源）：= delegationRole === 'out'——委派跟踪会话
-   * 输入框禁用，用户操作收敛到任务详情/验收流。
+   * 只读态（P1 唯一只读源）：= delegationRole === 'out' 且不是远端绑定会话——
+   * 未绑定的委派跟踪会话输入框禁用；已绑定的远端会话由对端承载对话。
    */
   readOnly: boolean;
   /**
@@ -2150,7 +2150,27 @@ export interface SessionSummary {
    * 同会话多任务时取 created_at 最大的非终态行（任务详情跳转消费）。
    */
   taskId: string | null;
+  /**
+   * 远端会话投影（远端会话 · 步 1，spec 2026-12-25-remote-session-parity §7.3）：
+   * 主节点上绑定到子节点会话的本地会话带一份；本地会话为 null / 缺省。
+   */
+  remote?: SessionRemoteInfo | null;
   members: SessionMemberInfo[];
+}
+
+/**
+ * 远端会话摘要投影（主进程 im/remote-session-summary.ts 的 SessionRemoteInfo 镜像）。
+ */
+export interface SessionRemoteInfo {
+  origin: 'delegation' | 'direct';
+  /** 对端组 id（节点直连路由为空串） */
+  groupId: string;
+  nodeId: string | null;
+  nodeName: string | null;
+  workspaceName: string;
+  /** pending = 还没定位到对端会话；live = 已定位；gone = 对端会话已不存在 */
+  state: 'pending' | 'live' | 'gone';
+  agents: Array<{ slug: string; name: string; isLeader: boolean; modelName: string | null }>;
 }
 
 /**

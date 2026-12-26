@@ -38,6 +38,9 @@ import {
 import { SESSION_COMMANDS } from './commands';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
 import { assertSessionDeletable } from '../storage/tasks/repo';
+// 远端会话 · 步 1 任务 6：摘要 remote 投影 + 远端绑定会话的本机闸（换对象 / 斜杠命令）
+import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
+import { remoteInfoOf } from './remote-session-summary';
 import {
   listRecentMessagesBySession,
   listMessagesBySession,
@@ -167,6 +170,10 @@ export function sanitizeMessageContext(v: unknown): MessageContext | undefined {
 
 /** SessionRow → SessionSummary（createQuick/createCollab 返回形状；members 现查） */
 function toSummary(row: SessionRow): SessionSummary {
+  // 远端会话 · 步 1 §7.3：与 getSessionsForWorkspace 同口径的 remote 投影；
+  // 只读推导 `delegationRole === 'out' && remote == null` 在建会路径恒 false
+  // （新会话不可能已有活跃任务），远端会话同样 false。
+  const remote = remoteInfoOf(row.id);
   return {
     id: row.id,
     workspaceId: row.workspaceId,
@@ -188,6 +195,7 @@ function toSummary(row: SessionRow): SessionSummary {
     // 团队归属：建会路径已定型（挂团会话 row.teamId 非空；lookupTeamName 点查名）
     teamId: row.teamId,
     teamName: lookupTeamName(row.teamId),
+    remote,
     members: getSessionMembersInfo(row.id),
   };
 }
@@ -292,6 +300,8 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   ipcMain.handle(
     'session:updateTarget',
     async (_evt, sessionId: string, target: CollabTarget) => {
+      // 远端会话 · 步 1 §7.3：对端会话的对象不能在主节点更换
+      if (isRemoteBoundSession(sessionId)) throw new Error('远端会话不能更换对象');
       const row = updateEmptySessionTarget(sessionId, target);
       logger.info('空会话目标已更新', { sessionId: row.id, targetType: target.type });
       const summary = toSummary(row);
@@ -570,6 +580,8 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   ipcMain.handle(
     'session:command',
     async (_evt, sessionId: string, command: string) => {
+      // 远端会话 · 步 1 §7.3：斜杠命令是本机操作（/compact 等），不能落在远端会话上
+      if (isRemoteBoundSession(sessionId)) throw new Error('远端会话不支持斜杠命令');
       return handleSessionCommand({ sessionId, command });
     },
   );

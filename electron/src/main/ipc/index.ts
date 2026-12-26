@@ -17,6 +17,7 @@ import { getRouterService } from '../agent/router-bootstrap';
 // P2-D Task D1：listInFlight 数据面（registry 在途链 → 视图 + 子 agent 名解析）
 import { listInFlightViews } from '../agent/inflight-view';
 import { registerSessionIpcHandlers } from '../im/session.ipc.handlers';
+import { setRemoteNodeNameProvider } from '../im/remote-session-summary';
 // 会话分组/置顶七通道（spec 2026-10-22 §7）：sessionGroup CRUD +
 // session:setPinned / session:moveToGroup（后者与分组校验同址）
 import { registerSessionGroupIpcHandlers } from '../im/session-group.ipc.handlers';
@@ -171,6 +172,10 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   });
   // A3/F3：presence 快照注入（originNodeName 名解析数据源——hub 域单点）
   setPresenceNodesProvider(hubGetPresenceNodes);
+  // 远端会话 · 步 1 任务 6：会话摘要 remote 投影的节点名 provider（im/ 不 import hub/index）
+  setRemoteNodeNameProvider(
+    (nodeId) => hubGetPresenceNodes().find((n) => n.nodeId === nodeId)?.nodeName ?? null,
+  );
   setRemoteTerminalForwarder(async ({ delegationId, outcome, reason }) => {
     await hubRequest(
       outcome === 'accepted' ? TASK_RPC.accept : TASK_RPC.reject,

@@ -25,9 +25,16 @@ import { retryDispatch } from '../../src/main/hub/delegation-sync';
 import {
   ensureTrackingSession,
   backfillTrackingSessions,
+  backfillRemoteBindings,
   trackingSessionTitle,
   type TrackingSessionPorts,
 } from '../../src/main/hub/tracking-session';
+import { outRowWorkerNodeId } from '../../src/main/hub/remote-intervene-bridge';
+import {
+  getRemoteBinding,
+  insertRemoteBinding,
+  listRemoteBindings,
+} from '../../src/main/storage/sessions/remote-bindings';
 import { sendUserMessage } from '../../src/main/im/session-service';
 
 const WORKER_NODE = 'node-worker';
@@ -261,5 +268,160 @@ describe('新建跟踪会话 → broadcastSessionListChanged（K10 通道接线�
     await ensureTrackingSession({ taskId: task.id, targetNodeId: WORKER_NODE }, makePorts());
     expect(calls).toHaveLength(1);
     spy.mockRestore();
+  });
+});
+
+// ── 7) 远端会话绑定（远端会话 · 步 1 任务 6） ──────────────────────────────────
+
+describe('7) ensureTrackingSession × 远端绑定行', () => {
+  it('新建会话后绑定行存在：origin=delegation / nodeId=入参 / remoteSessionId=null / workspaceName / groupId', async () => {
+    const nodeTask = seedOutTask(); // node 路由 groupId='g-1'，工作空间名 'Test'
+    const sid = await ensureTrackingSession(
+      { taskId: nodeTask.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    expect(getRemoteBinding(sid!)).toMatchObject({
+      origin: 'delegation',
+      nodeId: WORKER_NODE,
+      groupId: 'g-1',
+      workspaceName: 'Test',
+      remoteSessionId: null,
+      gone: false,
+    });
+
+    // group 路由：groupId 取 routing 的组 id
+    const groupTask = seedOutTask({ routing: { mode: 'group', groupId: 'g-2' } });
+    const groupSid = await ensureTrackingSession(
+      { taskId: groupTask.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    expect(getRemoteBinding(groupSid!)?.groupId).toBe('g-2');
+
+    // local 路由（非 group/node）：groupId 为空串
+    const localTask = seedOutTask({ routing: { mode: 'local' } });
+    const localSid = await ensureTrackingSession(
+      { taskId: localTask.id, targetNodeId: null },
+      makePorts(),
+    );
+    expect(getRemoteBinding(localSid!)).toMatchObject({ nodeId: null, groupId: '' });
+  });
+
+  it('幂等复用既有会话：不重复写，已有绑定行原样不动', async () => {
+    const task = seedOutTask();
+    const first = await ensureTrackingSession(
+      { taskId: task.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    const before = getRemoteBinding(first!);
+    expect(before).not.toBeNull();
+
+    const second = await ensureTrackingSession(
+      { taskId: task.id, targetNodeId: 'node-other' },
+      makePorts(),
+    );
+    expect(second).toBe(first);
+    expect(getRemoteBinding(first!)).toEqual(before);
+    expect(listRemoteBindings()).toHaveLength(1);
+  });
+
+  it('复用升级前建的既有会话（无绑定）→ 补写绑定行', async () => {
+    const legacy = insertSession({ workspaceId: 'ws1', title: '旧跟踪', kind: 'task_execution' });
+    const task = seedOutTask({ sessionId: legacy.id });
+
+    const sid = await ensureTrackingSession(
+      { taskId: task.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    expect(sid).toBe(legacy.id);
+    expect(getRemoteBinding(legacy.id)).toMatchObject({
+      origin: 'delegation',
+      nodeId: WORKER_NODE,
+      groupId: 'g-1',
+      workspaceName: 'Test',
+      remoteSessionId: null,
+    });
+    await ensureTrackingSession({ taskId: task.id, targetNodeId: WORKER_NODE }, makePorts());
+    expect(listRemoteBindings()).toHaveLength(1);
+  });
+});
+
+describe('8) backfillRemoteBindings', () => {
+  it('给升级前的终态 out 任务（已有执行会话、无绑定）补绑定；已有绑定的不重复', () => {
+    // 升级前的终态 out 任务：已有执行会话、无绑定
+    const doneTask = seedOutTask({ status: 'completed' });
+    const doneSession = insertSession({
+      workspaceId: 'ws1',
+      title: '旧跟踪终态',
+      kind: 'task_execution',
+    });
+    updateTask(doneTask.id, { executionSessionId: doneSession.id });
+
+    // 已有绑定行的 out 任务：不重复、不改写
+    const boundSession = insertSession({
+      workspaceId: 'ws1',
+      title: '已绑定',
+      kind: 'task_execution',
+    });
+    insertRemoteBinding({
+      sessionId: boundSession.id,
+      origin: 'delegation',
+      nodeId: 'node-keep',
+      groupId: 'g-keep',
+      workspaceName: 'Test',
+    });
+    seedOutTask({ sessionId: boundSession.id, status: 'pending' });
+
+    // 无执行会话 / local 路由（outRowWorkerNodeId 为 null）/ 非 out 角色 → 跳过
+    seedOutTask({ status: 'completed' });
+    const localTask = seedOutTask({ status: 'completed', routing: { mode: 'local' } });
+    const localSession = insertSession({
+      workspaceId: 'ws1',
+      title: '本地跟踪',
+      kind: 'task_execution',
+    });
+    updateTask(localTask.id, { executionSessionId: localSession.id });
+    const inTask = seedOutTask({ role: 'in', status: 'completed' });
+    const inSession = insertSession({
+      workspaceId: 'ws1',
+      title: '承接会话',
+      kind: 'task_execution',
+    });
+    updateTask(inTask.id, { executionSessionId: inSession.id });
+
+    const n = backfillRemoteBindings();
+    expect(n).toBe(1);
+    expect(getRemoteBinding(doneSession.id)).toMatchObject({
+      origin: 'delegation',
+      nodeId: outRowWorkerNodeId(getTask(doneTask.id)!),
+      groupId: 'g-1',
+      workspaceName: 'Test',
+      remoteSessionId: null,
+    });
+    expect(getRemoteBinding(doneSession.id)?.nodeId).toBe(WORKER_NODE);
+    // 已有绑定不动
+    expect(getRemoteBinding(boundSession.id)?.nodeId).toBe('node-keep');
+    // 跳过的没写
+    expect(getRemoteBinding(localSession.id)).toBeNull();
+    expect(getRemoteBinding(inSession.id)).toBeNull();
+    expect(listRemoteBindings()).toHaveLength(2);
+
+    // 幂等：再跑不重复写
+    expect(backfillRemoteBindings()).toBe(0);
+  });
+
+  it('initHub 装配：backfillRemoteBindings 在 backfillTrackingSessions 之后调用，且包在 try/catch 中', () => {
+    const hubSrc = fs.readFileSync(
+      path.join(__dirname, '../../src/main/hub/index.ts'),
+      'utf-8',
+    );
+    const callAt = hubSrc.indexOf('backfillRemoteBindings()');
+    expect(callAt).toBeGreaterThan(-1);
+    expect(callAt).toBeGreaterThan(hubSrc.indexOf('backfillTrackingSessions({'));
+    // 调用前最近一段能见到 try {，调用后不远处有 catch 兜底（不挡 startClient）
+    const before = hubSrc.slice(Math.max(0, callAt - 200), callAt);
+    expect(before).toContain('try {');
+    const after = hubSrc.slice(callAt, callAt + 400);
+    expect(after).toMatch(/catch\s*\(/);
+    expect(after).toContain('logger.warn');
   });
 });

@@ -70,7 +70,7 @@ import { SESSION_RPC } from './session-wire';
 import { createSessionServer } from './session-server';
 import { sessionServerPorts, bootRemoteSessionChildSide } from './session-server-ports';
 import { isPermissionTier } from './run-policy';
-import { backfillTrackingSessions } from './tracking-session';
+import { backfillTrackingSessions, backfillRemoteBindings } from './tracking-session';
 
 export interface HubStatus {
   configured: boolean;
@@ -890,6 +890,17 @@ export async function initHub(): Promise<void> {
         error: err instanceof Error ? err.message : String(err),
       });
     });
+
+  // 远端会话 · 步 1 任务 6：给升级前就有的外派行执行会话补绑定行（已有绑定不动）。
+  // 启动期回填的失败绝不挡后面的 startClient——与上方跟踪会话回填同纪律。
+  try {
+    const bindCount = backfillRemoteBindings();
+    if (bindCount > 0) logger.info('远端会话绑定回填完成', { count: bindCount });
+  } catch (err: unknown) {
+    logger.warn('远端会话绑定回填失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 
   // 远端会话 · 步 1：装直落行挂钩 + 归属回填 + 存量直落行补 direct_body。
   // 内部各自 try/catch + warn，失败不挡 startClient（与上方跟踪会话回填同纪律）。
