@@ -286,6 +286,8 @@
 
 **Interfaces:**
 - Consumes: Task 1 的 `remote-owners` 仓库；Task 2 的 `SESSION_RPC`、`SESSION_SEND_BODY_MAX`、`setInsertMessageSink`、`isRemoteBoundSession`；Task 3 的 `direct_body` 事件类型。
+
+> **实施期修订（2026-12-26，修复轮 1）：** ① 启动期的两个调用（装直落行挂钩、登记回填）收进 `hub/session-server-ports.ts` 的 `bootRemoteSessionChildSide()`，三步各自 try/catch + warn，任何失败都不挡 `startClient`；② 登记回填只补缺（已登记的跳过，绝不覆盖 `group_id`——委派账本在正常路径上不带 `groupId`），并对「会话已删、账本还在」的记录逐条容错；③ 启动时给已登记会话里**零事件**的 owner / system 行各补一条 `direct_body`（升级前的直落行没有事件，否则永远到不了主节点）；④ 协议包的 `RequestEnvelope` 不带请求方节点 id，应答器无法核对请求方归属——鉴权依赖 hub（step 4 评估由 hub 在载荷里填请求方）；⑤ 正文上限按 UTF-8 字节计。下文与这五点相关的条目以此为准。
 - Produces:
   ```ts
   // hub/session-wire.ts（新增；主节点与子节点共用这一份镜像）
