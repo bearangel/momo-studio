@@ -1414,7 +1414,7 @@ describe('session.store — onIncomingEventBatch', () => {
     expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(3);
   });
 
-  it('一批推送里不对任何大数组做全数组调用（严清单，含 map / filter——这个窗口里没有快照）', () => {
+  it('索引已建之后的批次里不对任何大数组做全数组调用（严清单，含 map / filter——这个窗口里没有快照；首次建索引的那一批由下一条用例盖住）', () => {
     // 先遇到这个数组一次：建索引的那一批合法地用了 map，不进监控窗口
     const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
     useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
@@ -1426,6 +1426,19 @@ describe('session.store — onIncomingEventBatch', () => {
       },
       BIG_ARRAY_METHODS_STRICT,
     );
+    expect(hits).toEqual([]);
+  });
+
+  it('首次遇到数组（建索引）的那一批：除合法的一次 map 外没有别的全数组调用（非严清单）', () => {
+    const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
+    // 非严清单不含 map / filter——建索引那一次 map 合法，其余全数组调用都会被记下
+    const buildsBefore = __eventSeqIndexBuildsForTest();
+    const hits = bigArrayCallsDuring(1, () => {
+      useSessionStore.getState().onIncomingEventBatch([mkEvent('n0', 'm1', 100)]);
+    });
+    // 自证窗口确实盖住了建索引那一批：窗口里索引未命中、恰好建了一次
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(1);
     expect(hits).toEqual([]);
   });
 });
