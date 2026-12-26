@@ -24,8 +24,9 @@
 //         覆盖）/ hasStreamingRows（生产查 messages 表，主节点行在内存——引擎 isHot
 //         的 streaming 探测必须走内存，「子节点回合在途 → 主节点热轮询」才可达）；
 //       · 生产实现（真库）：getBinding / updateBinding / listBindings / taskOfSession /
-//         touchSession / applyTitle / now / setTimer / hubProtoVer / peerProtoVer /
-//         nodeOnline / clientState / listPeerSessions。
+//         touchSession / applyTitle / setTimer / hubProtoVer / peerProtoVer /
+//         nodeOnline / clientState / listPeerSessions（now 在 makeLoopback 里换成用例可控
+//         的时钟，不走生产实现）。
 //   - 假 hub 传输层：hubRequest 把 session.* 请求就地转给本进程应答器
 //     handleSessionRequest，并照 client.request 的语义兑现 / 拒绝（ok → 兑现
 //     result.payload；否则 → new RpcRemoteError(result.payload.code, result.payload.message)）。
@@ -120,8 +121,6 @@ const memKeychain: KeychainImpl = {
 
 let disposeSink: (() => void) | null = null;
 const activeEngines: RemoteSessionEngine[] = [];
-/** 轮询用例的可控时钟偏移（其余用例恒 0——makeLoopback 的 now = Date.now() + offset） */
-const clockOffset = { ms: 0 };
 
 beforeAll(async () => {
   // 生产端口的重依赖（agent/* 与 im/session-service）启动期动态预加载——
@@ -134,7 +133,6 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   setKeychainImpl(memKeychain);
   runMigrations();
-  clockOffset.ms = 0;
   const db = getDb();
   db.prepare(
     `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji, default_agent_instance_id)
@@ -180,22 +178,27 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const engine of activeEngines) engine.destroy();
-  activeEngines.length = 0;
-  disposeSink?.();
-  disposeSink = null;
-  // 引擎吞掉的失败（replicate 抛错 / 拉取失败等走 logFailureOnce → warn）在这里现形：
-  // 零 warn 是本文件所有用例的公共不变量（用例 ④ 的预期 not_found 标记 warn 已在用例内清零）
-  expect(logger.warn).not.toHaveBeenCalled();
-  setSessionRouter(null);
-  __resetPendingDispatchesForTest();
-  __resetEventBufferForTest();
-  __resetMirrorBufferForTest();
-  vi.restoreAllMocks();
-  closeDb();
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
-  delete process.env.AP_USER_DATA_DIR;
-  memStore.clear();
+  // 清理放在 finally：零 warn 断言一抛也要把句柄、tmp 目录与模块级状态收干净——
+  // 否则同文件其后的用例在 beforeEach 里级联红（AP_USER_DATA_DIR 已指向不存在的目录）
+  try {
+    // 引擎吞掉的失败（replicate 抛错 / 拉取失败等走 logFailureOnce → warn）在这里现形：
+    // 零 warn 是本文件所有用例的公共不变量（用例 ④ 的预期 not_found 标记 warn 已在用例内清零）
+    expect(logger.warn).not.toHaveBeenCalled();
+  } finally {
+    for (const engine of activeEngines) engine.destroy();
+    activeEngines.length = 0;
+    disposeSink?.();
+    disposeSink = null;
+    setSessionRouter(null);
+    __resetPendingDispatchesForTest();
+    __resetEventBufferForTest();
+    __resetMirrorBufferForTest();
+    vi.restoreAllMocks();
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+    memStore.clear();
+  }
 });
 
 // ─── 子节点夹具（真库） ──────────────────────────────────────────────────────
@@ -639,6 +642,8 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     const beforeCreatedAt = memOwner!.createdAt;
     const beforeUpdatedAt = memOwner!.updatedAt;
     flushChildBuffer();
+    // 游标断言的鉴别力：子节点此刻确有事件行（否则 lastRemoteSeq 与 maxRowid 同为 0 也能相等）
+    expect(childEventStats().maxRowid).toBeGreaterThan(0);
     await engine.syncForward(masterId);
     expect(getRemoteBinding(masterId)!.lastRemoteSeq).toBe(childEventStats().maxRowid);
     const sameId = mem.rows().filter((r) => r.id === memOwner!.id);
