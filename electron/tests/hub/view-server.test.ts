@@ -1067,7 +1067,15 @@ describe('wire v2 协商与帧投影', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 interface FramePagePayload {
-  frames: Array<{ frameId: string; seq: number; at: number; kind: string; content?: string }>;
+  frames: Array<{
+    frameId: string;
+    seq: number;
+    at: number;
+    kind: string;
+    content?: string;
+    streaming?: boolean;
+    status?: string;
+  }>;
   hasMore: boolean;
 }
 
@@ -1150,16 +1158,116 @@ describe('帧页按序号开窗', () => {
     expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
   });
 
-  it('向后页不返回横跨 fromSeq 的生命周期帧与正文半帧（ext 开）', async () => {
+  it('向后页不返回横跨 fromSeq 的正文半帧；生命周期帧照常返回且为终态（ext 开）', async () => {
     const wsId = await seedWorkspace('frame-boundary-a2');
     const session = insertSession({ workspaceId: wsId, title: '穿插会话 ext' });
     const { mA, mC, b1 } = seedInterleaved(session.id);
     const { client } = fakeClient({ protoVer: '1.15.0' });
     const server = viewServerWith(client);
     const p2 = await framePageOf(server, session.id, { fromSeq: b1, limit: 10 });
-    expect(p2.frames.some((f) => f.frameId === `msg:${mA}`)).toBe(false);
+    const msgA = p2.frames.find((f) => f.frameId === `msg:${mA}`);
+    expect(msgA).toBeDefined();
+    expect(msgA!.status).toBe('done');
     expect(p2.frames.some((f) => f.frameId === mA)).toBe(false);
     expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
+  });
+
+  it('向后页切口落在同消息帧组中间时，生命周期帧不因前探被误删（ext 开）', async () => {
+    const wsId = await seedWorkspace('frame-boundary-msg');
+    const session = insertSession({ workspaceId: wsId, title: '生命周期帧切口' });
+    const msgIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const m = insertMessage(session.id, 'agent');
+      msgIds.push(m);
+      insertEvent(m, 'status_change', { status: 'streaming' });
+      insertEvent(m, 'text_delta', { delta: 'd1' });
+      insertEvent(m, 'text_delta', { delta: 'd2' });
+      insertEvent(m, 'final', { body: 'd1d2', status: 'done' });
+    }
+    const { client } = fakeClient({ protoVer: '1.15.0' });
+    const server = viewServerWith(client);
+    const p1 = await framePageOf(server, session.id, { fromSeq: 0, limit: 3 });
+    expect(p1.frames.map((f) => f.frameId)).toEqual([
+      msgIds[1]!,
+      `msg:${msgIds[2]!}`,
+      msgIds[2]!,
+    ]);
+    const fromSeq = Math.min(...p1.frames.map((f) => f.seq));
+    const p2 = await framePageOf(server, session.id, { fromSeq, limit: 10 });
+    const pMsg = p2.frames.find((f) => f.frameId === `msg:${msgIds[1]!}`);
+    expect(pMsg).toBeDefined();
+    expect(pMsg!.status).toBe('done');
+  });
+
+  it('向后页底边在穿插消息下不返回尾部半帧（续读到会话开头时整帧）', async () => {
+    const wsId = await seedWorkspace('frame-bottom-edge');
+    const session = insertSession({ workspaceId: wsId, title: '底边穿插' });
+    const mA = insertMessage(session.id, 'agent');
+    insertEvent(mA, 'text_delta', { delta: 'a1' });
+    insertEvent(mA, 'final', { body: 'a1', status: 'done' });
+    const mB = insertMessage(session.id, 'agent');
+    insertEvent(mB, 'text_delta', { delta: 'b1' });
+    const mC = insertMessage(session.id, 'agent');
+    insertEvent(mC, 'text_delta', { delta: 'c1' });
+    insertEvent(mC, 'final', { body: 'c1', status: 'done' });
+    const mD = insertMessage(session.id, 'agent');
+    insertEvent(mD, 'text_delta', { delta: 'd1' });
+    insertEvent(mD, 'final', { body: 'd1', status: 'done' });
+    insertEvent(mB, 'text_delta', { delta: 'b2' });
+
+    const server = viewServerWith(null, { rowWindowRows: 4 });
+    const p2 = await framePageOf(server, session.id, { fromSeq: 0, limit: 2 });
+    expect(p2.frames.some((f) => f.frameId === mB && f.content === 'b2')).toBe(false);
+    const bHalf = p2.frames.find((f) => f.frameId === mB);
+    if (bHalf) expect(bHalf.content).toBe('b1b2');
+
+    const all = await framePageOf(server, session.id, { fromSeq: 0, limit: 10 });
+    const b = all.frames.find((f) => f.frameId === mB);
+    expect(b).toBeDefined();
+    expect(b!.content).toBe('b1b2');
+    expect(b!.streaming).toBe(true);
+    expect(all.frames.some((f) => f.frameId === mB && f.content === 'b2')).toBe(false);
+  });
+
+  it('向前页首窗补齐所有在 afterSeq 之前有事件的消息（穿插消息整帧）', async () => {
+    const wsId = await seedWorkspace('frame-top-backfill');
+    const session = insertSession({ workspaceId: wsId, title: '向前补齐' });
+    const mB = insertMessage(session.id, 'agent');
+    insertEvent(mB, 'text_delta', { delta: 'b1' });
+    const mA = insertMessage(session.id, 'agent');
+    insertEvent(mA, 'text_delta', { delta: 'a1' });
+    insertEvent(mA, 'final', { body: 'a1', status: 'done' });
+    insertEvent(mB, 'text_delta', { delta: 'b2' });
+    const server = viewServerOf(null);
+    const page = await framePageOf(server, session.id, { fromSeq: 0, afterSeq: 2, limit: 10 });
+    const b = page.frames.find((f) => f.frameId === mB);
+    expect(b).toBeDefined();
+    expect(b!.content).toBe('b1b2');
+    expect(b!.streaming).toBe(true);
+  });
+
+  it('向前页预算内补不齐的消息整条不返回（首行消息之外的消息）', async () => {
+    const wsId = await seedWorkspace('frame-top-incomplete');
+    const session = insertSession({ workspaceId: wsId, title: '向前补齐超预算' });
+    const mB = insertMessage(session.id, 'agent');
+    insertEventsBulk(
+      mB,
+      Array.from({ length: 30 }, (_, i) => ({ eventType: 'text_delta', payload: { delta: `b${i};` } })),
+    );
+    const mA = insertMessage(session.id, 'agent');
+    const aIds = insertEventsBulk(mA, [
+      { eventType: 'text_delta', payload: { delta: 'a1' } },
+      { eventType: 'final', payload: { body: 'a1', status: 'done' } },
+    ]);
+    insertEventsBulk(mB, [
+      { eventType: 'text_delta', payload: { delta: 'b30;' } },
+      { eventType: 'text_delta', payload: { delta: 'b31;' } },
+    ]);
+    const server = viewServerWith(null, { rowWindowRows: 4 });
+    const page = await framePageOf(server, session.id, {
+      fromSeq: 0, afterSeq: aIds[1]!, limit: 10,
+    });
+    expect(page.frames.some((f) => f.frameId === mB)).toBe(false);
   });
 
   it('向后页不返回横跨 fromSeq 的无结果工具帧', async () => {
@@ -1236,13 +1344,13 @@ describe('帧页按序号开窗', () => {
     }
   });
 
-  it('窗口边缘：单条消息事件数超过单窗行数 → 向后翻页要么整帧返回、要么不返回，绝不返回半个', async () => {
+  it('窗口边缘（预算内）：单条消息事件数超过单窗行数 → 整帧返回，下一页能拿到更早帧', async () => {
     const wsId = await seedWorkspace('frame-ws');
     const session = insertSession({ workspaceId: wsId, title: '窗口边缘' });
-    const m0 = insertMessage(session.id, 'agent');
-    insertEventsBulk(m0, [
-      { eventType: 'text_delta', payload: { delta: '前' } },
-      { eventType: 'final', payload: { body: '前', status: 'done' } },
+    const tiny = insertMessage(session.id, 'agent');
+    insertEventsBulk(tiny, [
+      { eventType: 'text_delta', payload: { delta: '小' } },
+      { eventType: 'final', payload: { body: '小', status: 'done' } },
     ]);
     const longMsg = insertMessage(session.id, 'agent');
     const items: Array<{ eventType: string; payload: Record<string, unknown> }> = [];
@@ -1254,35 +1362,35 @@ describe('帧页按序号开窗', () => {
     }
     items.push({ eventType: 'final', payload: { body: longFull, status: 'done' } });
     insertEventsBulk(longMsg, items);
-    const m2 = insertMessage(session.id, 'agent');
-    insertEventsBulk(m2, [
-      { eventType: 'text_delta', payload: { delta: '后' } },
-      { eventType: 'final', payload: { body: '后', status: 'done' } },
+    const tailMsg = insertMessage(session.id, 'agent');
+    insertEventsBulk(tailMsg, [
+      { eventType: 'text_delta', payload: { delta: '尾' } },
+      { eventType: 'final', payload: { body: '尾', status: 'done' } },
     ]);
 
     // 单窗 4 行（总预算 8 窗 = 32 行 > 本条消息 21 行）→ 跨窗续读后整帧返回
     const server = viewServerWith(null, { rowWindowRows: 4 });
-    const r = await server.handleViewRequest(req(VIEW_RPC.messages, {
-      workspaceName: 'frame-ws', sessionId: session.id, fromSeq: 0, limit: 10, wire: 2,
-    }));
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    const page = r.payload as FramePagePayload;
-    const hit = page.frames.find((f) => f.frameId === longMsg);
+    const p1 = await framePageOf(server, session.id, { fromSeq: 0, limit: 2 });
+    const hit = p1.frames.find((f) => f.frameId === longMsg);
     expect(hit).toBeDefined();
     expect(hit!.content).toBe(longFull);
-    expect(page.frames.map((f) => f.frameId)).toEqual([m0, longMsg, m2]);
-    expect(page.hasMore).toBe(false);
+    expect(p1.hasMore).toBe(true);
+    const p2 = await framePageOf(server, session.id, {
+      fromSeq: Math.min(...p1.frames.map((f) => f.seq)), limit: 2,
+    });
+    expect(p2.frames.map((f) => f.frameId)).toEqual([tiny]);
+    expect(p2.hasMore).toBe(false);
+  });
 
-    // 单窗 4 行 + 超总预算的长消息（46 行）：向后翻页可以跳过它，但绝不返回半个
-    const wsB = await seedWorkspace('frame-ws-2');
-    const sessionB = insertSession({ workspaceId: wsB, title: '超预算' });
-    const tiny = insertMessage(sessionB.id, 'agent');
+  it('窗口边缘（超预算）：预算用尽且凑不出整帧 → 精确 { frames: [], hasMore: false }；更早历史按到头处理', async () => {
+    const wsId = await seedWorkspace('frame-ws-2');
+    const session = insertSession({ workspaceId: wsId, title: '超预算' });
+    const tiny = insertMessage(session.id, 'agent');
     insertEventsBulk(tiny, [
       { eventType: 'text_delta', payload: { delta: '小' } },
       { eventType: 'final', payload: { body: '小', status: 'done' } },
     ]);
-    const hugeMsg = insertMessage(sessionB.id, 'agent');
+    const hugeMsg = insertMessage(session.id, 'agent');
     const hugeItems: Array<{ eventType: string; payload: Record<string, unknown> }> = [];
     let hugeFull = '';
     for (let i = 0; i < 45; i++) {
@@ -1292,32 +1400,52 @@ describe('帧页按序号开窗', () => {
     }
     hugeItems.push({ eventType: 'final', payload: { body: hugeFull, status: 'done' } });
     insertEventsBulk(hugeMsg, hugeItems);
-    const tailMsg = insertMessage(sessionB.id, 'agent');
+    const tailMsg = insertMessage(session.id, 'agent');
     insertEventsBulk(tailMsg, [
       { eventType: 'text_delta', payload: { delta: '尾' } },
       { eventType: 'final', payload: { body: '尾', status: 'done' } },
     ]);
 
-    const serverB = viewServerWith(null, { rowWindowRows: 4 });
+    const server = viewServerWith(null, { rowWindowRows: 4 });
     const collected: FramePagePayload['frames'] = [];
     let fromSeq = 0;
+    let pages = 0;
     for (let guard = 0; guard < 10; guard++) {
-      const rB = await serverB.handleViewRequest(req(VIEW_RPC.messages, {
-        workspaceName: 'frame-ws-2', sessionId: sessionB.id, fromSeq, limit: 10, wire: 2,
-      }));
-      expect(rB.ok).toBe(true);
-      if (!rB.ok) return;
-      const pB = rB.payload as FramePagePayload;
-      collected.push(...pB.frames);
-      if (!pB.hasMore || pB.frames.length === 0) break;
-      fromSeq = Math.min(...pB.frames.map((f) => f.seq));
+      const p = await framePageOf(server, session.id, { fromSeq, limit: 2 });
+      pages += 1;
+      collected.push(...p.frames);
+      if (!p.hasMore) break;
+      expect(p.frames.length).toBeGreaterThan(0);
+      fromSeq = Math.min(...p.frames.map((f) => f.seq));
     }
-    const huge = collected.find((f) => f.frameId === hugeMsg);
-    if (huge) expect(huge.content).toBe(hugeFull);
-    for (const f of collected) {
-      if (f.frameId === tiny) expect(f.content).toBe('小');
-      if (f.frameId === tailMsg) expect(f.content).toBe('尾');
-    }
+    expect(pages).toBe(2);
+    const last = await framePageOf(server, session.id, {
+      fromSeq: Math.min(...collected.filter((f) => f.frameId === tailMsg).map((f) => f.seq)),
+      limit: 2,
+    });
+    expect(last).toEqual({ frames: [], hasMore: false });
+    expect(collected.some((f) => f.frameId === tiny)).toBe(false);
+    expect(collected.some((f) => f.frameId === hugeMsg && f.content !== hugeFull)).toBe(false);
+  });
+
+  it('向前页预算用尽且凑不出整帧 → 精确 { frames: [], hasMore: false }', async () => {
+    const wsId = await seedWorkspace('frame-forward-budget');
+    const session = insertSession({ workspaceId: wsId, title: '向前超预算' });
+    const head = insertMessage(session.id, 'agent');
+    const headIds = insertEventsBulk(head, [
+      { eventType: 'text_delta', payload: { delta: '头' } },
+      { eventType: 'final', payload: { body: '头', status: 'done' } },
+    ]);
+    const huge = insertMessage(session.id, 'agent');
+    const hugeItems: Array<{ eventType: string; payload: Record<string, unknown> }> = [];
+    for (let i = 0; i < 45; i++) hugeItems.push({ eventType: 'text_delta', payload: { delta: `巨${i};` } });
+    hugeItems.push({ eventType: 'final', payload: { body: 'x', status: 'done' } });
+    insertEventsBulk(huge, hugeItems);
+    const server = viewServerWith(null, { rowWindowRows: 4 });
+    const page = await framePageOf(server, session.id, {
+      fromSeq: 0, afterSeq: headIds[1]!, limit: 10,
+    });
+    expect(page).toEqual({ frames: [], hasMore: false });
   });
 });
 
@@ -1496,5 +1624,41 @@ describe('帧增量版本门', () => {
     const allFrameCalls = calls.filter((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall[];
     const laterFrames = allFrameCalls.slice(frameCalls.length).flatMap((c) => c.payload.frames ?? []);
     expect(laterFrames.some((f) => f.frameId === nextMsg && f.content === '新消息')).toBe(true);
+  });
+
+  it('守卫只在有在途帧时抬窗：无在途帧离线积压超一窗，恢复后整段帧全部上行不跳过', async () => {
+    const wsId = await seedWorkspace('gate-backlog');
+    const session = insertSession({ workspaceId: wsId, title: '积压恢复' });
+    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
+    const holder: { client: HubClient | null } = { client };
+    const server = new ViewServer({
+      clientGetter: () => holder.client,
+      settings: () => ({ allowGroupView: true }),
+      tailTickMs: 20,
+      rowWindowRows: 4,
+    });
+    liveServers.push(server);
+    const sub = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId: session.id, wire: 2 }));
+    expect(sub.ok && sub.payload).toEqual({ ok: true, wire: 2 });
+
+    holder.client = null; // 离线积压
+    const msgIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const m = insertMessage(session.id, 'agent');
+      msgIds.push(m);
+      insertEvent(m, 'text_delta', { delta: `m${i}` });
+      insertEvent(m, 'final', { body: `m${i}`, status: 'done' });
+    }
+    await vi.advanceTimersByTimeAsync(40);
+    expect(calls).toHaveLength(0);
+
+    holder.client = client; // 恢复：连跑若干拍
+    await vi.advanceTimersByTimeAsync(200);
+    const frames = calls
+      .filter((c) => 'frames' in (c.payload as TailFramesCall['payload']))
+      .flatMap((c) => (c as unknown as TailFramesCall).payload.frames ?? []);
+    for (const id of msgIds) {
+      expect(frames.some((f) => f.frameId === id && f.content === `m${msgIds.indexOf(id)}`)).toBe(true);
+    }
   });
 });
