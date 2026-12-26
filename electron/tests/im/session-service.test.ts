@@ -526,6 +526,62 @@ describe('sendUserMessage 全链', () => {
     expect(rows[1]?.task_id).toBeNull();
   });
 
+  it('messageId 给定 → 落库行 id 等于它', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedAgentDef(db, 'def-a', 'A');
+    seedMember(db, 'inst-a', 'def-a');
+    const s = insertSession({ workspaceId: 'ws1', title: '快速会话' });
+    addSessionMember(s.id, 'inst-a', true);
+    setSessionRouter(makeSpyRouter().router);
+
+    const messageId = '11111111-2222-4333-8444-555555555555';
+    await sendUserMessage({ sessionId: s.id, body: '带指定 id', messageId });
+
+    const row = db
+      .prepare('SELECT id, body FROM messages WHERE session_id = ?')
+      .get(s.id) as { id: string; body: string } | undefined;
+    expect(row).toEqual({ id: messageId, body: '带指定 id' });
+  });
+
+  it('remoteOrigin:true 且正文含 #T-001：跳过冲突检测与 #T 激活、行 source=hub、路由照常发生', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedAgentDef(db, 'def-a', 'A');
+    seedMember(db, 'inst-a', 'def-a');
+    const s = insertSession({ workspaceId: 'ws1', title: '快速会话' });
+    addSessionMember(s.id, 'inst-a', true);
+
+    insertTask({ id: 'T-900', workspaceId: 'ws1', title: '运行中', creatorUserId: '@owner:s', status: 'in_progress', executionSessionId: s.id });
+    insertTask({ id: 'T-001', workspaceId: 'ws1', title: '被提及', creatorUserId: '@owner:s', status: 'pending' });
+
+    const { win, send } = makeFakeWindow();
+    installFakeWindows([win]);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    const body = '请继续处理 #T-001 的收尾';
+    await expect(
+      sendUserMessage({ sessionId: s.id, body, remoteOrigin: true }),
+    ).resolves.toEqual({ readOnly: false });
+
+    // 冲突检测未命中：不推 im:conflict
+    expect(send).not.toHaveBeenCalledWith('im:conflict', expect.anything());
+    // #T 激活未执行：被提及任务原样留在 pending、未绑定到本会话
+    expect(getTask('T-001')!.status).toBe('pending');
+    expect(getTask('T-001')!.targetSessionId).toBeNull();
+    // 行 source='hub'、正文原样
+    const row = db
+      .prepare('SELECT sender, source, body FROM messages WHERE session_id = ?')
+      .get(s.id) as { sender: string; source: string; body: string } | undefined;
+    expect(row).toEqual({ sender: 'owner', source: 'hub', body });
+    // 路由照常
+    expect(routeUserChat).toHaveBeenCalledTimes(1);
+    expect(routeUserChat).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: s.id, assignmentId: 'inst-a', body }),
+    );
+  });
+
   // 对照组（同一 seed 不带 systemKickoff）：冲突推送与激活钩子正常生效——
   // 锁死 systemKickoff 只关掉两个钩子，而非全局副作用
   it('对照组：同消息不带 systemKickoff → 冲突推送 + 两任务被激活到本会话', async () => {

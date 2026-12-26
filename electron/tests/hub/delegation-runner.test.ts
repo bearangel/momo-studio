@@ -45,6 +45,8 @@ interface CallLog {
   /** T11 超时 steer 注入记录（调用序锁：applyRunPolicy(readonly) → injectSteer） */
   injectedSteers: Array<{ sessionId: string; body: string }>;
   continuations: number;
+  /** 远端归属登记记录（远端会话 · 步 1） */
+  remoteOwners: Array<{ sessionId: string; ownerNodeId: string; groupId: string | null }>;
 }
 
 /** T11 sessionWaiting 端口返回形状（与生产端口契约一致） */
@@ -83,6 +85,7 @@ function makeHarness(overrides?: Partial<DelegationRunPorts>): {
   const log: CallLog = {
     order: [], createdSessions: [], startedTurns: [], stoppedSessions: [],
     reports: [], resolvedAgents: [], resolvedAgentsByName: [], appliedPolicies: [], injectedSteers: [], continuations: 0,
+    remoteOwners: [],
   };
 
   // 可变测试台状态
@@ -119,6 +122,9 @@ function makeHarness(overrides?: Partial<DelegationRunPorts>): {
       log.createdSessions.push(input);
       log.order.push(`createSession:${input.title}`);
       return `sess-${log.createdSessions.length}`;
+    },
+    registerRemoteOwner: (input) => {
+      log.remoteOwners.push(input);
     },
     applyRunPolicy: (sessionId, tier) => {
       log.appliedPolicies.push({ sessionId, tier });
@@ -361,6 +367,32 @@ describe('团队外派接收（team 段）', () => {
     expect(h.log.reports.some((r) => r.taskId === 't1' && r.payload.status === 'running')).toBe(true);
   });
 
+  it('团队分支建会后登记远端归属（ownerNodeId === byNode、groupId 透传 / 缺省 → null）', async () => {
+    const h = makeHarness();
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgentByName('PM', 'inst-pm');
+    h.setAgentByName('Coder', 'inst-coder');
+
+    await h.runner.handleAssigned(teamEvt('t1', [
+      { name: 'PM', isLeader: true },
+      { name: 'Coder', isLeader: false },
+    ], { byNode: 'node-team', groupId: 'grp-7' }));
+    expect(h.log.remoteOwners).toEqual([
+      { sessionId: 'sess-1', ownerNodeId: 'node-team', groupId: 'grp-7' },
+    ]);
+
+    await h.runner.handleAssigned(teamEvt('t2', [
+      { name: 'PM', isLeader: true },
+      { name: 'Coder', isLeader: false },
+    ], { byNode: 'node-team-2' }));
+    expect(h.log.remoteOwners).toHaveLength(2);
+    expect(h.log.remoteOwners[1]).toEqual({
+      sessionId: 'sess-2',
+      ownerNodeId: 'node-team-2',
+      groupId: null,
+    });
+  });
+
   it('缺一名 → decline 人话名单（缺失者入列、在场者不列）+ 不建会不落账', async () => {
     const h = makeHarness();
     h.setWorkspace('ws-a', 'ws-id-1');
@@ -517,6 +549,31 @@ describe('委派会话与首拍上报', () => {
     await h.runner.handleAssigned(assignedEvt('t1'));
     expect(h.log.createdSessions).toHaveLength(1);
     expect(h.log.reports).toHaveLength(reportsBefore);
+  });
+
+  it('单 agent 分支建会后登记远端归属（ownerNodeId === byNode、groupId 缺省 → null）', async () => {
+    const h = makeHarness();
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgent('coder', 'inst-coder');
+
+    await h.runner.handleAssigned(assignedEvt('t1', {
+      byNode: 'node-leader',
+      task: { title: '修复登录超时', prompt: '请排查。', agentSlug: 'coder' },
+    }));
+
+    expect(h.log.remoteOwners).toEqual([
+      { sessionId: 'sess-1', ownerNodeId: 'node-leader', groupId: null },
+    ]);
+  });
+
+  it('端口缺省（未提供 registerRemoteOwner）→ 照常接收不抛', async () => {
+    const h = makeHarness({ registerRemoteOwner: undefined });
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgent(undefined, 'inst-default');
+
+    await expect(h.runner.handleAssigned(assignedEvt('t1'))).resolves.toBeUndefined();
+    expect(h.log.createdSessions).toHaveLength(1);
+    expect(h.store.get('t1')?.state).toBe('running');
   });
 });
 

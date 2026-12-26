@@ -66,6 +66,9 @@ import { ViewServer } from './view-server';
 import { createHubViewSettingsStore, type HubViewSettings } from './view-settings';
 import { VIEW_WIRE } from './view-wire';
 import { VIEW_RPC } from './protocol';
+import { SESSION_RPC } from './session-wire';
+import { createSessionServer } from './session-server';
+import { sessionServerPorts, wireDirectRowSink, backfillRemoteOwners } from './session-server-ports';
 import { isPermissionTier } from './run-policy';
 import { backfillTrackingSessions } from './tracking-session';
 
@@ -295,6 +298,15 @@ function ensureViewServer(): ViewServer {
   return viewServer;
 }
 
+// 远端会话应答器模块级单例（session.* 三方法）：无内存态，ports 每次取用现读设置。
+let sessionServer: ReturnType<typeof createSessionServer> | null = null;
+
+function ensureSessionServer(): ReturnType<typeof createSessionServer> {
+  if (sessionServer) return sessionServer;
+  sessionServer = createSessionServer(sessionServerPorts());
+  return sessionServer;
+}
+
 /** view.consent 上行（hello 后/重连/开关变更三入口共用）——非 online 静默跳过。 */
 function reportViewConsent(): Promise<void> {
   if (!client || client.state() !== 'online') return Promise.resolve();
@@ -486,6 +498,10 @@ async function handleHubRequest(req: RequestEnvelope): Promise<HubResponderResul
   // view.* 六方法（M2e T14 查看服务端）：目标节点只读组装/尾部订阅
   if ((Object.values(VIEW_RPC) as readonly string[]).includes(req.method)) {
     return ensureViewServer().handleViewRequest(req);
+  }
+  // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器
+  if ((Object.values(SESSION_RPC) as readonly string[]).includes(req.method)) {
+    return ensureSessionServer().handleSessionRequest(req);
   }
   // task.answer 转发（M3.1 HITL L2 远程代答）：worker 侧应答——复用本机代答原语
   // 解除写授权等待（delegation-answer.ts 纯处理器 + taskAnswerPorts 生产装配）
@@ -874,6 +890,11 @@ export async function initHub(): Promise<void> {
         error: err instanceof Error ? err.message : String(err),
       });
     });
+
+  // 远端会话 · 步 1：直落行事件化挂钩（登记会话的 owner / system 行落库即追加
+  // direct_body 事件）+ 既有委派记录回填远端归属登记。
+  wireDirectRowSink();
+  backfillRemoteOwners();
 
   const cfg = configStore().read();
   if (!cfg) return;

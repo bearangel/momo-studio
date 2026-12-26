@@ -15,6 +15,7 @@ import { createCollabSession } from '../im/session-ops';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
 import { getSession } from '../storage/sessions/repo';
+import { upsertRemoteOwner } from '../storage/sessions/remote-owners';
 import { insertTask, updateTask } from '../storage/tasks/repo';
 import { countPendingNonAcceptanceByTask } from '../storage/tasks/human-requests-repo';
 import { startRun } from '../task/lifecycle-runs';
@@ -375,6 +376,9 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       // 不可删：与 executor K10 同口径——外派建会不广播则 IM 视图看不到新会话（用户实测报障）
       broadcastSessionListChanged();
       return sessionId;
+    },
+    registerRemoteOwner(input) {
+      upsertRemoteOwner(input);
     },
     startTurn: async (input) => {
       // D6 boot 竞态守卫：RouterService lazy 启动前 sendUserMessage 会「路由目标已解析
