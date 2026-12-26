@@ -806,6 +806,8 @@
 
 ### Task 12: 渲染层收尾——成员浮层只读、名字解析、撤回与克隆隐藏、本机工具不渲染
 
+> **实施期补入（2026-12-26）：** ① **前置小项**（单独一个 commit，Task 11 复审残留）：卡片级 `drop` 一律 `preventDefault`（main 既有——`window.ts` 的 `will-navigate` 对 `file:` 放行，落在卡片非编辑面的文件会让主窗口导航走）+ `defaultPrevented` 锁；hook 的 `loaded` 对 online 事件保持 `prev.loaded`（免首帧闪动）；`MiddlePanel` 及其测试的三处陈旧注释改准；两条「pending 窗口仍渲染列表」的同步断言挪到 `waitFor` 之前使其有牙；两处注释 / 用例标题的措辞。② **镜像行不挂 `ChangesChip`**（Task 10 复审残留）：`source === 'hub'` 的行在 `AgentReplyGroup.tsx` / `AgentStreamBubble.tsx` 两处挂载点不渲染变更芯片（镜像行恒空，省一次 `journal.list` 懒查）。③ **会话列表「执行中」脉冲的数据源**：远端会话行只在 hub 在线且对端在线时显示——列表层用一次 `lib/use-remote-session-hub.ts`（按需扩展它暴露 `hubOnline` / 在线节点集合，供逐行判定），不要每行一个 hook。
+
 **Files:**
 - Modify: `renderer/src/components/im/MembersPanel.tsx`
 - Modify: `renderer/src/lib/useBotNames.ts`、`renderer/src/components/im/MessageList.tsx:247`、`renderer/src/components/im/MessageFrame.tsx:83`、`renderer/src/components/im/avatars.ts`
