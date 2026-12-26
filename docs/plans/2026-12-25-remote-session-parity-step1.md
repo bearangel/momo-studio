@@ -431,7 +431,7 @@
 
 **Files:**
 - Modify: `electron/src/main/storage/messages/repo.ts`（两个只读查询）、`electron/src/main/storage/messages/events-repo.ts`（一个只读查询；从 `eventType` 并集删掉无人使用的 `'remote_thinking'`）与 `renderer/src/ipc/types.d.ts` 的镜像并集（两端同提交）
-- Modify: `electron/src/main/hub/session-wire.ts`（加两个应答解析函数；`RemoteViewFrame` 系列是聚合器的输出类型，**保留**；删除已无引用的 `VIEW_FRAME_EXT_REQUIRED_MINOR`；`SessionEventsReq` / `SessionSendReq` / `SessionStopReq` 的 `groupId` 改为可选——绑定行 `group_id` 为空串的节点直连路由不带该键，应答器与 hub 的定向转发都以 `targetNodeId` 为准）
+- Modify: `electron/src/main/hub/session-wire.ts`（加 `parseSessionEventsResponse`——`parseSessionSendResponse` 属 Task 9；`RemoteViewFrame` 系列是聚合器的输出类型，**保留**；删除已无引用的 `VIEW_FRAME_EXT_REQUIRED_MINOR`；`SessionEventsReq` / `SessionSendReq` / `SessionStopReq` 的 `groupId` 改为可选——绑定行 `group_id` 为空串的节点直连路由不带该键，应答器与 hub 的定向转发都以 `targetNodeId` 为准）
 - Create: `electron/src/main/hub/remote-session-replicator.ts`
 - Test: `electron/tests/hub/remote-session-replicator.test.ts`、`electron/tests/hub/session-events-parse.test.ts`、`electron/tests/storage/messages/insert-message-remote.test.ts`（增补）
 
