@@ -629,7 +629,7 @@ remote?: {
 
 | 方向 | 名称 | 载荷 | 应答 |
 |---|---|---|---|
-| 组长 → 组员（经 hub 定向转发，应答透传） | `session.events` | `{ groupId, targetNodeId, sessionId, afterSeq?, limit }` | `{ events, messages, agents, hasMore }`（形状见下） |
+| 组长 → 组员（经 hub 定向转发，应答透传） | `session.events` | `{ groupId?, targetNodeId, sessionId, afterSeq?, limit }` | `{ events, messages, agents, hasMore }`（形状见下） |
 
 ```ts
 export const SESSION_EVENTS_PAGE_MAX = 500;                     // limit 的上界
@@ -648,6 +648,7 @@ export interface SessionEventsRes   { events: SessionEventWire[]; messages: Sess
 - **成员快照** `agents`：该会话成员各一条 `{ slug, name, isLeader, modelName }`（模型名经解析链 `resolveMemberModel`），主节点发现与绑定行 `agents_json` 不同才写——头部胶囊、成员浮层与名字解析的数据源。
 - **子节点发送前的清洗**（子节点是正本，清洗只发生在出口）：`thinking_delta` / `thinking` 的载荷整体替换为空对象——思考内容永远不出子节点；`thinking_truncated` 整行不发；`steer` 只留 `body / respond / receipt`，剥掉 `context`（展开后的文件全文）；`tool_call_start` 剥掉 `isDispatch / subStreamSessionId / subAgentName / subAgentAvatar`，`tool_call_result` 剥掉 `subStatus`（主节点没有子 agent 的嵌套行，不能走嵌套渲染）；其余事件原样。
 - **直落行**（owner / system 行，§7.1.2 的 `direct_body` 事件）照旧靠事件取得 rowid 位置；主节点不落 `direct_body` 事件本身，行由消息头建。
+- **`groupId` 可选**：节点直连路由（绑定行 `group_id` 为空串）不带它——hub 的定向转发与子节点应答器都以 `targetNodeId` 为准，应答器不消费 `groupId`。
 - **校验**：hub 侧同 `session.send`（组长 → 组员、在线）；子节点侧要求会话存在且登记在 `session_remote_owners`，且「允许本组查看」开着（读走的是与 `view.*` 同一份同意）。
 - **没有推送**：主节点在会话「热」的时候（界面上正看着，或本机刚发过消息、回合可能在途）每 500ms 拉一次，不另做订阅与推送——子节点无状态，hub 不需要为它保存任何订阅。
 
@@ -691,4 +692,4 @@ export interface SessionEventsRes   { events: SessionEventWire[]; messages: Sess
 - **§7.7 思考占位**：数据来源从 `remote_thinking` 事件改为「载荷为空、带 `mirror: true` 的 `thinking_delta`」——聚合器对这类事件产出占位思考段。
 - **§8**：投影器的帧用例整体改为复制器的事件用例（B3 两张表逐行）；帧聚合器与帧页的用例作为既有查看器的回归保留。
 - **§11**：「工具芯片只有参数摘要与截断的结果」一条作废；新增「同步靠主节点每 500ms 拉取，界面上正看着的远端会话每秒两个请求」「主节点不看、也没刚发消息的远端会话不后台同步，重新打开时追平」「首次打开超长会话要按页顺序追平（每页 500 条事件），3 秒之后的部分边落边推」「镜像工具结果的『展开拉全量』若读本地 `tool_calls` 表则拉不到（镜像调用不在该表）」。
-- **§7.10 版本门**：读与写都要求 hub 与对端 ≥ 1.15；任一侧 < 1.15 时远端会话只读——只显示升级前已同步到本地的行与升级提示，**不回退到旧帧面板**（旧面板随本特性删除；升级 hub 前委派跟踪会话看不到实时画面，记入 §11 的过渡期限制）。
+- **§7.10 版本门**：读与写都要求 hub 与对端 ≥ 1.15；任一侧 < 1.15 时远端会话只读——只显示升级前已同步到本地的行与升级提示；对端协议版本取自组成员清单（`remote.groupId` 的组里该节点的 `protoVer`），**未知时不拦发送**（节点直连路由的会话没有组、对端版本无从得知）——交给 RPC，hub 拒绝时原话显示在输入框上方；**不回退到旧帧面板**（旧面板随本特性删除；升级 hub 前委派跟踪会话看不到实时画面，记入 §11 的过渡期限制）。

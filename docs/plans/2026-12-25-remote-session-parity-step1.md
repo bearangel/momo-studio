@@ -391,7 +391,7 @@
   // im/remote-session-summary.ts
   import type { SessionRemoteAgent } from '../hub/session-wire';
   export interface SessionRemoteInfo {
-    origin: 'delegation' | 'direct'; nodeId: string | null; nodeName: string | null;
+    origin: 'delegation' | 'direct'; groupId: string; nodeId: string | null; nodeName: string | null;
     workspaceName: string; state: 'pending' | 'live' | 'gone'; agents: SessionRemoteAgent[];
   }
   export type RemoteNodeNameProvider = (nodeId: string) => string | null;
@@ -406,7 +406,7 @@
   ```
 
 - [ ] **Step 1: 写失败测试**：
-  - `tests/im/remote-session-summary.test.ts`：无绑定 → `remoteInfoOf` 为 `null`；绑定行 `remoteSessionId` 为空 → `state === 'pending'`；有值 → `'live'`；`gone === true` → `'gone'`；`agentsJson` 为 `'[]'` 或损坏 JSON → `agents` 为 `[]`，合法 → 逐字段还原；`nodeName` 取自注入的 provider，provider 为 `null` 或返回 `null` → `nodeName === null`。
+  - `tests/im/remote-session-summary.test.ts`：无绑定 → `remoteInfoOf` 为 `null`；绑定行 `remoteSessionId` 为空 → `state === 'pending'`；有值 → `'live'`；`gone === true` → `'gone'`；`agentsJson` 为 `'[]'` 或损坏 JSON → `agents` 为 `[]`，合法 → 逐字段还原；`nodeName` 取自注入的 provider，provider 为 `null` 或返回 `null` → `nodeName === null`；`groupId` 等于绑定行的 `group_id`（节点直连路由为空串）。
   - 同一文件的契约用例：`getSessionsForWorkspace(wsId)` 与 `session:createCollab` IPC 的返回对同一个远端会话给出的 `remote` 与 `readOnly` 逐字段相同。
   - `readOnly`：绑定会话即使关联非终态 `out` 任务也为 `false`；未绑定的 `out` 会话仍为 `true`。
   - 闸（`sendUserMessage` / `setSessionModelOverride` / `session:updateTarget` / `session:command`）：对绑定会话分别抛 `远端会话不能在本机发送` / `远端会话的模型由对端配置决定，不能切换` / `远端会话不能更换对象` / `远端会话不支持斜杠命令`，且零写入；对未绑定会话行为与改前相同。
@@ -427,7 +427,7 @@
 
 **Files:**
 - Modify: `electron/src/main/storage/messages/repo.ts`（两个只读查询）、`electron/src/main/storage/messages/events-repo.ts`（一个只读查询；从 `eventType` 并集删掉无人使用的 `'remote_thinking'`）与 `renderer/src/ipc/types.d.ts` 的镜像并集（两端同提交）
-- Modify: `electron/src/main/hub/session-wire.ts`（加两个应答解析函数；`RemoteViewFrame` 系列是聚合器的输出类型，**保留**；删除已无引用的 `VIEW_FRAME_EXT_REQUIRED_MINOR`）
+- Modify: `electron/src/main/hub/session-wire.ts`（加两个应答解析函数；`RemoteViewFrame` 系列是聚合器的输出类型，**保留**；删除已无引用的 `VIEW_FRAME_EXT_REQUIRED_MINOR`；`SessionEventsReq` / `SessionSendReq` / `SessionStopReq` 的 `groupId` 改为可选——绑定行 `group_id` 为空串的节点直连路由不带该键，应答器与 hub 的定向转发都以 `targetNodeId` 为准）
 - Create: `electron/src/main/hub/remote-session-replicator.ts`
 - Test: `electron/tests/hub/remote-session-replicator.test.ts`、`electron/tests/hub/session-events-parse.test.ts`、`electron/tests/storage/messages/insert-message-remote.test.ts`（增补）
 
@@ -549,7 +549,7 @@
 - [ ] **Step 1: 写失败测试**（ports 全部用 fake：`hubRequest` 用 `vi.fn` 按方法名返回；`setTimer` 用 `vi.fn` 收集回调与清理函数，由用例手动触发；`now` 用可控时钟）。逐条：
   - **定位（进度拍）**：`getTaskSession('T-1') === 's-1'`，`onProgress('T-1', 'rs-9')` → `updateBinding('s-1', { remoteSessionId: 'rs-9' })`；绑定行已是 `rs-9` → `updateBinding` 不被调；绑定行是别的对端会话（`rs-1`）→ `updateBinding('s-1', { remoteSessionId: 'rs-9', lastRemoteSeq: 0, gone: false, historyExhausted: false })`（新一轮执行换了对端会话——从头同步）；任务的执行会话没有绑定行、或任务不存在 → 什么都不做、不抛。
   - **定位（补查）**：绑定行 `remoteSessionId === null`、hub 在线、对端在线 → `listPeerSessions` 被调 `{ nodeId, workspaceName, groupId }`；`delegationId` 精确匹配的那行被绑上；没有精确匹配、有标题等于任务标题的那行 → 绑它；多条候选 → 取 `lastSeq` 最大的；都没有 → 仍为空、返回 `false`；`listPeerSessions` 抛错 → 记 warn、不抛、返回 `false`；hub 或对端离线 → 不发请求。
-  - **`syncForward` 基本形状**：绑定行已定位、在线 → `hubRequest` 被调 `'session.events'`，载荷 `{ groupId, targetNodeId: nodeId, sessionId: remoteSessionId, afterSeq: last_remote_seq, limit: 500 }`；应答一页 → `replicate(binding, page, { firstSync })` 被调，`firstSync` 等于「绑定行 `historyExhausted` 为假」；成功后 `updateBinding` 带 `lastRemoteSeq` 等于页内最大 `seq`；`hasMore:false` 且本轮是首次 → `updateBinding` 带 `historyExhausted: true`；返回值等于页内最大 `seq`。
+  - **`syncForward` 基本形状**：绑定行已定位、在线 → `hubRequest` 被调 `'session.events'`，载荷 `{ groupId, targetNodeId: nodeId, sessionId: remoteSessionId, afterSeq: last_remote_seq, limit: 500 }`（绑定行 `groupId` 为空串 → 不带 `groupId` 键）；应答一页 → `replicate(binding, page, { firstSync })` 被调，`firstSync` 等于「绑定行 `historyExhausted` 为假」；成功后 `updateBinding` 带 `lastRemoteSeq` 等于页内最大 `seq`；`hasMore:false` 且本轮是首次 → `updateBinding` 带 `historyExhausted: true`；返回值等于页内最大 `seq`。
   - **多页**：`hasMore:true` → 以后一页最大 `seq` 作 `afterSeq` 再拉，直到 `hasMore:false`；三页里 `replicate` 每次的 `firstSync` 都是本轮开始时定下的同一个值（不随页变）；`afterRound` 在整轮结束时被调一次、`touchedMessageIds` 是三页的并集。
   - **失败不推进**：`replicate` 抛错 → `updateBinding` 不被调、不外抛、返回 0。
   - **错误应答**（`hubRequest` 以 `RpcRemoteError(code, message)` 拒绝，`hub/client.ts:24-34`；用例里让 fake 以 `new RpcRemoteError(code, message)` 拒绝）：`code === 'not_found'` → `updateBinding` 带 `gone: true`、返回 0；`forbidden` / `node_offline` / 其它 code → 不改绑定、返回 0；普通 `Error`（超时 / 连接重置 / 未连接）→ 不改绑定、返回 0；应答形状不成形 → 不推进、返回 0。四种都不外抛。
@@ -637,7 +637,7 @@
   stop(sessionId: string): Promise<void>;
   // 引擎端口新增
   hubProtoVer(): string | null;
-  peerProtoVer(nodeId: string): string | null;
+  peerProtoVer(nodeId: string): Promise<string | null>;   // 生产 = hub/dispatch-submit.ts 的 memberProtoVerOf(groupId, nodeId, ports)（异步，每次问一次组清单）；取不到 → null
   getMessage(id: string): MessageRow | null;
   insertOwnMessage(input: { sessionId: string; id: string; body: string }): MessageRow;   // 调用方先查过 getMessage
   pushMessageRow(msg: MessageRow): void;
@@ -666,11 +666,11 @@
 
 - [ ] **Step 1: 写失败测试**：
   - 引擎增补（`tests/hub/remote-session-engine.test.ts`）：
-    - `send` 预检逐条：绑定行不存在或未定位 → 抛 `notReady`；hub 不在线或对端不在线 → 抛 `offline`；`gone === true` → 抛 `gone`；hub 或对端协议 < 1.15（端口注入两个版本串；任一为 `null` 也算不足）→ 抛 `oldVersion`。四种情形下 `hubRequest` 都未被调、没有任何落库。
-    - 预检通过：`hubRequest` 被调 `'session.send'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId, body, clientMessageId: <合法 UUID> }`；应答（解析出的 payload）`{ accepted:true, mode:'steer' }` → 返回 `{ mode:'steer' }`；随后本地多一条 `sender:'owner'`、`id === clientMessageId` 的行，`touchSession` 与 `applyTitle` 各被调一次，该行被 `pushMessageRow` 推送；`mode` 缺省 → 返回 `{}`。发送成功后即使没被看着也挂上了轮询计时器。
+    - `send` 预检逐条：绑定行不存在或未定位 → 抛 `notReady`；hub 不在线或对端不在线 → 抛 `offline`；`gone === true` → 抛 `gone`；hub 协议 < 1.15（含 `null`）→ 抛 `oldVersion`；对端协议**已知且** < 1.15 → 抛 `oldVersion`；对端协议未知（端口回 `null`——不在任何组 / 组清单不可达）→ 不拦，照常发 RPC（hub 拒绝时原话抛出）。四种情形下 `hubRequest` 都未被调、没有任何落库。
+    - 预检通过：`hubRequest` 被调 `'session.send'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId, body, clientMessageId: <合法 UUID> }`（绑定行 `groupId` 为空串时不带该键）；应答（解析出的 payload）`{ accepted:true, mode:'steer' }` → 返回 `{ mode:'steer' }`；随后本地多一条 `sender:'owner'`、`id === clientMessageId` 的行，`touchSession` 与 `applyTitle` 各被调一次，该行被 `pushMessageRow` 推送；`mode` 缺省 → 返回 `{}`。发送成功后即使没被看着也挂上了轮询计时器。
     - **不重复落行**：`hubRequest` 悬停期间并发的同步已把这条消息的头复制成本地行（`getMessage(clientMessageId)` 已存在）→ `send` 收尾时不再插入、不抛、不推送第二次。
     - `hubRequest` 以 `new RpcRemoteError('node_offline', '对端节点不在线')` 拒绝 → `send` 抛出的错误文案是 `'对端节点不在线'`，且**不落**本地行、不调 `touchSession` / `applyTitle`；应答不成形同样不落行。
-    - `stop`：`hubRequest` 被调 `'session.stop'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId }`；预检失败同 `send`；以 `RpcRemoteError` 拒绝 → 抛出其 `message`。
+    - `stop`：`hubRequest` 被调 `'session.stop'`，载荷 `{ groupId, targetNodeId, sessionId: remoteSessionId }`（`groupId` 为空串时同样不带该键）；预检失败同 `send`；以 `RpcRemoteError` 拒绝 → 抛出其 `message`。
   - IPC 增补（`tests/im/session.ipc.handlers.test.ts`，注入 fake hooks；`isRemoteBoundSession` 用 `vi.mock` 控制）：
     - 绑定会话 `session:send` → 不调 `sendUserMessage`，调 `hooks.send`，返回 `{ readOnly: false }`；`body` 带 `context`（任意非空对象）→ 抛 `远端会话暂不支持引用，请只发文字`，`hooks.send` 未被调。未绑定会话 → 行为与改前相同。
     - 绑定会话 `session:getMessages` → 先 `await hooks.prepare` 再读本地；未绑定会话不调 hooks。
@@ -678,7 +678,7 @@
     - 绑定会话 `session:delete` → 先调 `hooks.setViewed(sessionId, false)`、`opts.stopSessionStreams`（若给了）、再删行。未绑定会话不调 hooks。
     - `session:stopAll` 对绑定会话 → 调 `hooks.stop`，返回 `{ stoppedStreams: 0, cancelledChains: 0 }`。
     - `session:setRemoteViewed('s1', true)` → `hooks.setViewed('s1', true)`。
-  - 生产端口增补（`tests/hub/remote-session-engine-ports.test.ts`）：`insertOwnMessage` 落出 `sender:'owner'`、`status:'done'`、`source:'local'`、`id` 等于入参、`createdAt` 为当前时刻的行，**不经过镜像缓冲**；`peerProtoVer` 取 hub 成员 hello 上报的协议版本（`memberProtoVerOf`，读码核对函数名与参数），取不到 → `null`。
+  - 生产端口增补（`tests/hub/remote-session-engine-ports.test.ts`）：`insertOwnMessage` 落出 `sender:'owner'`、`status:'done'`、`source:'local'`、`id` 等于入参、`createdAt` 为当前时刻的行，**不经过镜像缓冲**；`peerProtoVer` 取 hub 成员 hello 上报的协议版本（`hub/dispatch-submit.ts` 的 `memberProtoVerOf(groupId, nodeId, ports)`，异步），取不到 → `null`；`hubProtoVer` 取 `hubGetStatus().hubProtoVer`。
 
 - [ ] **Step 2: 跑测试确认失败。**
 
@@ -712,8 +712,11 @@
   export function shortNodeId(nodeId: string): string;                     // 从 remote-session.view.ts 原样迁入
   export function isRemoteSession(s: Pick<SessionSummary, 'remote'> | null | undefined): boolean;
   export function remoteOnline(s: SessionSummary | null | undefined, hub: { online: boolean; nodeIds: ReadonlySet<string> }): boolean;
-  /** 能否经 session.* 发送：hub 与对端都 ≥ 1.15（版本由调用方从 hub store 取） */
+  /** 能否经 session.* 发送：hub ≥ 1.15，且对端版本不是「已知且 < 1.15」——对端版本未知不拦（交给 RPC，hub 拒绝时主进程原话显示在输入框上方） */
   export function remoteSendCapable(hubProtoVer: string | null, peerProtoVer: string | null | undefined): boolean;
+  /** 对端协议版本：`remote.groupId` 对应的组里 `remote.nodeId` 那位成员的 `protoVer`；不在组里 / 组清单没拉到 / `groupId` 为空串 → null（未知） */
+  export function peerProtoVerOf(remote: SessionSummary['remote'] | null | undefined,
+    groups: ReadonlyArray<{ groupId: string; members: ReadonlyArray<{ nodeId: string; protoVer?: string }> }>): string | null;
   // SessionSummary.remote（types.d.ts，与主进程 SessionRemoteInfo 同形，可选）
   // StreamSegment
   | { kind: 'thinking'; text: string; placeholder?: boolean }
@@ -721,7 +724,7 @@
   ```
 
 - [ ] **Step 1: 写失败测试**：
-  - `remote-session.test.ts`：`remote` 为 `null` / `undefined` / 缺键 → `isRemoteSession` 假；有值 → 真。`remoteOnline`：hub 不在线 → 假；在线但 `nodeIds` 不含 `remote.nodeId` → 假；都满足 → 真；`nodeId` 为 `null` → 假。`remoteSendCapable('1.15.0','1.15.0')` 真；`('1.14.0','1.15.0')`、`('1.15.0',null)`、`(null,'1.15.0')` 假。`shortNodeId('abcd1234wxyz') === 'abcd…wxyz'`、`shortNodeId('ab') === 'ab'`。
+  - `remote-session.test.ts`：`remote` 为 `null` / `undefined` / 缺键 → `isRemoteSession` 假；有值 → 真。`remoteOnline`：hub 不在线 → 假；在线但 `nodeIds` 不含 `remote.nodeId` → 假；都满足 → 真；`nodeId` 为 `null` → 假。`remoteSendCapable('1.15.0','1.15.0')` 真；`('1.14.0','1.15.0')`、`('1.15.0','1.14.0')`、`(null,'1.15.0')` 假；`('1.15.0', null)` 与 `('1.15.0', undefined)` 真（对端版本未知不拦）。`peerProtoVerOf`：在 `remote.groupId` 的组里找到 `remote.nodeId` → 它的 `protoVer`；组不存在、成员不在组里、成员没有 `protoVer`、`groupId` 为空串、`remote` 为 `null` → `null`。`shortNodeId('abcd1234wxyz') === 'abcd…wxyz'`、`shortNodeId('ab') === 'ab'`。
   - `session.store.test.ts` 增补：远端会话（`members: []`、`remote` 有值）`selectSession` 后 `activeSessionReadOnly === false`；`loadMembers` 后仍为假；`sendMessage` 回包 `{ readOnly: true }` 时仍保持假。`sendMessage`：远端会话正文 `'/compact'` 或 `'//foo'` 不调 `ipc.session.command`、照常调 `ipc.session.send`；远端会话且不可直发、关联非终态 `out` 任务、hub ≥ 1.12 → 调 `ipc.task.steer(taskId, body)` 且不调 `ipc.session.send`；不可直发且任务已终态 → 抛 `对方节点或 hub 版本过旧，升级后可对话`。
   - `stream-aggregator.test.ts` 增补：`thinking_delta { mirror: true, remoteSeq: 12 }`（没有 `delta`）→ 一段 `{ kind:'thinking', text:'', placeholder:true }`；其后再来一条同形事件不增段；其后一条 `text_delta { delta:'a', mirror:true, remoteSeq: 13 }` → 新增文本段 `text === 'a'`（`mirror` / `remoteSeq` 键不进段）；两条真正的 `thinking_delta { delta:'想' }`（本地事件）→ 现有行为不变（`text === '想'`、没有 `placeholder`）；占位段之后紧跟一条本地思考事件 → 并入同一占位段、保持 `placeholder`。
   - `stream.store.test.ts` 增补：批次里只有 `tool_call_result { result:'<命中断网签名的文本>', mirror:true }` → `netBlockedSeen` 不被置位；同一批次去掉 `mirror` → 置位（反向对照）。
@@ -772,7 +775,7 @@
 - [ ] **Step 3: 实现**。
   - `MiddlePanel`：删除 `RemoteSessionPanel` 与 `RemoteSessionStatusInline` 的 import 和分支；`activeSession.kind === 'task_execution' && !localExecution` 这个条件若仍被 `HumanRequestPanel` / `MentionInput` 的挂载判断用到，改成 `isRemoteSession(activeSession) ? false : 原条件` 之外的**新单值** `legacyTracking = activeSession.kind === 'task_execution' && !localExecution && !isRemoteSession(activeSession)`：未绑定的 `out` 会话（hub 离线补不了绑定、或 `backfillRemoteBindings` 之前建的）仍要有东西可看——给它们渲染一条居中提示「此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联」（`data-testid="remote-session-unbound"`）+ `MentionInput`（只读占位）。`HumanRequestPanel` 与 `MentionInput` 对远端会话照常挂载。
   - 头部顺序：标题 → `SessionTargetCapsule` → `RemoteSessionPill` → `SessionModelChip`。`SessionModelChip` 的渲染闸 `!activeSession.readOnly` 不变（远端会话 `readOnly` 为假）。
-  - `MentionInput`：`trackingReadOnly` 分支不变（未绑定的 `out` 会话仍走它）；远端模式 = `isRemoteSession(activeSession)`，此时不挂 `InputToolbar`、不挂 hidden file input、不解析 `/` 与 `@` 的菜单触发、`stopVisible` 加 `remoteOnline(...)` 条件；三种远端占位按优先级 `gone` → `!online` → `!sendCapable && 任务终态` 渲染在编辑面位置，`disabled`。`useEffect` 里按 `activeSessionId` 调 `setRemoteViewed`（依赖变化时先对旧会话传 `false`）。
+  - `MentionInput`：`trackingReadOnly` 分支不变（未绑定的 `out` 会话仍走它）；远端模式 = `isRemoteSession(activeSession)`，此时不挂 `InputToolbar`、不挂 hidden file input、不解析 `/` 与 `@` 的菜单触发、`stopVisible` 加 `remoteOnline(...)` 条件；三种远端占位按优先级 `gone` → `!online` → `!sendCapable && 任务终态` 渲染在编辑面位置，`disabled`（`sendCapable = remoteSendCapable(hub store 的 hubProtoVer, peerProtoVerOf(activeSession.remote, hub-group store 的 groups))`）。`useEffect` 里按 `activeSessionId` 调 `setRemoteViewed`（依赖变化时先对旧会话传 `false`）。
   - 删除四个旧文件及其测试；`TaskDetailPanel` 改 import。
 
 - [ ] **Step 4: 跑测试确认通过**；`cd renderer && npx pnpm@9.0.0 vitest run src/components src/stores`；`grep -rn "RemoteSessionPanel\|RemoteSteerComposer\|RemoteSessionStatusInline\|remote-session\.view" src --include=*.ts --include=*.tsx | wc -l` 输出 `0`。
