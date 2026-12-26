@@ -1508,6 +1508,120 @@ describe('onHubOnline / onNodeOnline', () => {
   });
 });
 
+describe('收尾回归锁：去重清桶、gone 只摘计时器、prepare 负向分支、同步调用兜底', () => {
+  it('afterRound 每轮都抛：同类失败只记一次，直到 afterRound 恢复成功才清桶', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: true })],
+    });
+    h.hubRequest.mockResolvedValue(makePage([1], { hasMore: false }));
+    h.afterRound.mockImplementation(() => {
+      throw new Error('推送失败');
+    });
+
+    await h.engine.syncForward('s-1');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // afterRound 恢复成功 → 清桶；之后再次抛错 → 再记一次
+    h.afterRound.mockImplementation(() => {});
+    await h.engine.syncForward('s-1');
+    h.afterRound.mockImplementation(() => {
+      throw new Error('推送失败');
+    });
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('markSent 后计时器回调遇 not_found 只摘计时器（热状态保留）；onProgress 换会话后重挂', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0 })],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([], { hasMore: false }))
+      .mockRejectedValueOnce(new RpcRemoteError('not_found', '会话不存在'));
+
+    h.engine.markSent('s-1');
+    expect(h.timers).toHaveLength(1);
+    const first = lastTimer(h);
+
+    first.fn(); // 第一拍：页成功，计时器保留
+    await drain();
+    expect(first.cleared).toBe(false);
+
+    first.fn(); // 第二拍：not_found → gone，只摘计时器
+    await drain();
+    expect(h.bindings.get('s-1')?.gone).toBe(true);
+    expect(first.cleared).toBe(true);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    expect(h.bindings.get('s-1')?.gone).toBe(false);
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+  });
+
+  it('等在途轮次已追平 → prepare 不发第二个请求（hubRequest 恰一次）', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+
+    h.engine.onViewed('s-1', true);
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(prepared).toBe(false);
+
+    request.resolve(makePage([2], { hasMore: false }));
+    await p;
+    expect(prepared).toBe(true);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('await existing 路径上 destroy 之后不再发请求', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+
+    h.engine.onViewed('s-1', true);
+    const p = h.engine.prepare('s-1');
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+
+    h.engine.destroy();
+    await p;
+    request.resolve(makePage([2], { hasMore: true }));
+    await drain();
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('hasStreamingRows 抛错 → 计时器回调不抛、记 warn', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 5 })],
+    });
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.markSent('s-1');
+    const timer = lastTimer(h);
+
+    h.hasStreamingRows.mockImplementation(() => {
+      throw new Error('库读失败');
+    });
+    expect(() => timer.fn()).not.toThrow();
+    await drain();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ sessionId: 's-1', error: '库读失败' }),
+    );
+  });
+});
+
 describe('destroy', () => {
   it('清掉所有计时器；之后各入口都是 no-op（旧计时器回调也不发请求）', async () => {
     const h = createHarness({

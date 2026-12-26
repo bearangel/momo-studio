@@ -66,7 +66,7 @@ export interface RemoteSessionEngine {
   onProgress(taskId: string, remoteSessionId: string): Promise<void>;
   /** 未定位的绑定行：到对端的会话清单里按 delegationId / 标题找；返回是否绑上 */
   locate(sessionId: string): Promise<boolean>;
-  /** 一轮向前同步（从 last_remote_seq 拉到 hasMore:false 或无进展）；返回本轮游标推进到的序号。离线 / 未定位 / gone / 失败 → 0 */
+  /** 一轮向前同步（从 last_remote_seq 拉到 hasMore:false 或无进展）；返回本轮游标推进到的序号。离线 / 未定位 / gone → 0；中途失败返回此前已推进到的序号（未推进为 0） */
   syncForward(sessionId: string): Promise<number>;
   /** 首页 / 首同步：定位 + 必要时同步一轮；上限 3 秒返回。永不拒绝：内部失败只记日志 */
   prepare(sessionId: string): Promise<void>;
@@ -101,7 +101,9 @@ export function createRemoteSessionEngine(
   const timers = new Map<string, () => void>();
   const prepareWaiters = new Set<() => void>();
   const inflight = new Map<string, Promise<number>>();
-  // 失败日志去重：同一会话同一 code 只记一次，直到 code 变了
+  // 失败日志去重：按桶去重（RPC 按 code、非 RPC 按错误摘要、after_round 等阶段各一桶），
+  // 同一会话同一桶只记一次直到桶变了；成功落库一页且 afterRound 没抛之后清桶，
+  // 换对端会话（onProgress）时也清
   const lastFailureCode = new Map<string, string>();
   let destroyed = false;
 
@@ -137,12 +139,17 @@ export function createRemoteSessionEngine(
     return ports.now() - last < REMOTE_SENT_HOT_MS;
   }
 
-  function stopPolling(sessionId: string): void {
+  /** 只摘计时器、不动热状态（gone 时用：换会话后「发过消息」的热状态要能重挂） */
+  function detachTimer(sessionId: string): void {
     const cleanup = timers.get(sessionId);
     if (cleanup !== undefined) {
       timers.delete(sessionId);
       cleanup();
     }
+  }
+
+  function stopPolling(sessionId: string): void {
+    detachTimer(sessionId);
     sentAt.delete(sessionId);
     lastActivity.delete(sessionId);
     lastRoundSeq.delete(sessionId);
@@ -150,20 +157,31 @@ export function createRemoteSessionEngine(
 
   function armPollingIfHot(sessionId: string): void {
     if (destroyed || timers.has(sessionId)) return;
-    if (!isHot(sessionId)) return;
-    const binding = ports.getBinding(sessionId);
-    if (binding === null || binding.gone || !isLocated(binding)) return;
-    const cleanup = ports.setTimer(() => {
-      tick(sessionId);
-    }, REMOTE_POLL_MS);
-    timers.set(sessionId, cleanup);
+    try {
+      if (!isHot(sessionId)) return;
+      const binding = ports.getBinding(sessionId);
+      if (binding === null || binding.gone || !isLocated(binding)) return;
+      const cleanup = ports.setTimer(() => {
+        tick(sessionId);
+      }, REMOTE_POLL_MS);
+      timers.set(sessionId, cleanup);
+    } catch (err) {
+      warnLog('挂轮询失败（忽略）', { sessionId, error: errorSummary(err) });
+    }
   }
 
   function fireSync(sessionId: string): void {
     void syncForward(sessionId).then(
       () => {
         if (destroyed) return;
-        if (!isHot(sessionId)) stopPolling(sessionId);
+        try {
+          if (!isHot(sessionId)) stopPolling(sessionId);
+        } catch (err) {
+          warnLog('热状态判断失败（忽略）', {
+            sessionId,
+            error: errorSummary(err),
+          });
+        }
       },
       (err: unknown) => {
         if (!destroyed) {
@@ -177,30 +195,42 @@ export function createRemoteSessionEngine(
 
   function tick(sessionId: string): void {
     if (destroyed) return;
-    if (!isHot(sessionId)) {
-      stopPolling(sessionId);
-      return;
+    try {
+      if (!isHot(sessionId)) {
+        stopPolling(sessionId);
+        return;
+      }
+      // 上一轮未完成 → 跳过这一次
+      if (syncing.has(sessionId)) return;
+      fireSync(sessionId);
+    } catch (err) {
+      // 计时器回调 / 同步入口不得把端口异常抛到事件循环（本仓没有 uncaughtException 处理器）
+      warnLog('轮询回调异常（忽略）', { sessionId, error: errorSummary(err) });
     }
-    // 上一轮未完成 → 跳过这一次
-    if (syncing.has(sessionId)) return;
-    fireSync(sessionId);
   }
 
   function onViewed(sessionId: string, viewedFlag: boolean): void {
     if (destroyed) return;
-    if (viewedFlag) {
-      const binding = ports.getBinding(sessionId);
-      // 绑定行不存在时不记 viewed：绑定稍后才建出来的会话不会自动变热
-      if (binding === null) return;
-      viewed.add(sessionId);
-      if (!binding.gone && isLocated(binding)) {
-        fireSync(sessionId);
-        armPollingIfHot(sessionId);
+    try {
+      if (viewedFlag) {
+        const binding = ports.getBinding(sessionId);
+        // 绑定行不存在时不记 viewed：绑定稍后才建出来的会话不会自动变热
+        if (binding === null) return;
+        viewed.add(sessionId);
+        if (!binding.gone && isLocated(binding)) {
+          fireSync(sessionId);
+          armPollingIfHot(sessionId);
+        }
+        return;
       }
-      return;
+      viewed.delete(sessionId);
+      if (!isHot(sessionId)) stopPolling(sessionId);
+    } catch (err) {
+      warnLog('查看状态处理失败（忽略）', {
+        sessionId,
+        error: errorSummary(err),
+      });
     }
-    viewed.delete(sessionId);
-    if (!isHot(sessionId)) stopPolling(sessionId);
   }
 
   function markSent(sessionId: string): void {
@@ -319,6 +349,7 @@ export function createRemoteSessionEngine(
     let afterSeq = initial.lastRemoteSeq;
     let roundMax = 0;
     let aborted = false;
+    let pageSucceeded = false;
     const touched: string[] = [];
     const touchedSeen = new Set<string>();
 
@@ -351,7 +382,8 @@ export function createRemoteSessionEngine(
           }
           if (err instanceof RpcRemoteError && err.code === 'not_found') {
             ports.updateBinding(sessionId, { gone: true });
-            stopPolling(sessionId);
+            // 只摘计时器、不动热状态：打回后换会话时「发过消息」的热会话要能重挂
+            detachTimer(sessionId);
             logFailureOnce(sessionId, 'not_found', '对端会话不存在（not_found），标记 gone', {
               nodeId,
               remoteSessionId,
@@ -435,8 +467,9 @@ export function createRemoteSessionEngine(
               : {}),
           };
         }
-        // 成功落库一页后清掉失败去重状态，失败 → 恢复 → 同类失败仍会再记
-        lastFailureCode.delete(sessionId);
+        // 成功落库一页：记下来，整轮 afterRound 也没抛之后才清失败去重桶
+        //（afterRound 抛错时不能提前清，否则每轮都会重记同一条 after_round）
+        pageSucceeded = true;
         if (progressed) afterSeq = pageMaxSeq;
 
         // hasMore:false → 追平；pageMaxSeq 不推进（含线上页为空）→ 无进展保护，停
@@ -447,6 +480,8 @@ export function createRemoteSessionEngine(
       if (!destroyed && !aborted) {
         try {
           ports.afterRound(sessionId, touched);
+          // 成功落库一页且 afterRound 没抛：清掉失败去重桶，失败 → 恢复 → 同类失败仍会再记
+          if (pageSucceeded) lastFailureCode.delete(sessionId);
         } catch (err) {
           logFailureOnce(sessionId, 'after_round', 'afterRound 抛错（忽略）', {
             nodeId,

@@ -3,8 +3,9 @@
 // hub 接线源码读取型锁（远端会话 · 步 1 任务 8b；先例 tests/agent/runner-lookup-lock.test.ts）：
 //   - hub/index.ts：onEvent 的 EVT.taskProgress 分支先回写投影再调引擎 onProgress
 //     （fire-and-forget 挂 catch）；EVT.nodeOnline 分支调 onNodeOnline（在 presenceSeed
-//     upsert 之后——nodeOnline 端口读的就是它）；onStateChange 的 online 分支调
-//     onHubOnline；stopHub 里 destroy 引擎；EVT.viewAppended 既有广播保留
+//     upsert 之后——nodeOnline 端口读的就是它）；onHelloSnapshot 里调 onHubOnline
+//     （整个 onStateChange 回调块都不调它——那时在线节点快照还没到）；stopHub 里
+//     destroy 引擎；EVT.viewAppended 既有广播保留
 //   - hub/index.ts 导出 remoteSessionEngine()（Task 9 的 IPC 装配取用）
 //   - remote-session-engine-ports.ts 与 remote-session-engine.ts 都不 import
 //     hub/index、electron（防静态导入环 / 子进程静态图混入 electron）
@@ -181,12 +182,12 @@ describe('hub/index.ts 事件接线', () => {
     expect(block).toMatch(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onHubOnline\(\)/);
   });
 
-  it("onStateChange 的 online 分支不再调 onHubOnline()（那时在线节点快照还没到)", () => {
+  it('整个 onStateChange 回调块都不调 onHubOnline()（那时在线节点快照还没到）', () => {
     const stateAt = code.indexOf('onStateChange(state');
     expect(stateAt).toBeGreaterThanOrEqual(0);
-    const onlineBlock = blockAfter(code, "if (state === 'online')", stateAt);
-    expect(onlineBlock).not.toBe('');
-    expect(onlineBlock).not.toMatch(/onHubOnline/);
+    const callbackBlock = blockAfter(code, 'onStateChange(state');
+    expect(callbackBlock).not.toBe('');
+    expect(callbackBlock).not.toMatch(/onHubOnline/);
   });
 
   it('stopHub 里 destroy 引擎', () => {

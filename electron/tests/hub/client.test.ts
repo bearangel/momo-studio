@@ -286,6 +286,31 @@ describe('HubClient hello 快照透出（OBS-1）', () => {
     client.stop();
   });
 
+  it('hello 成功 → onStateChange("online") 先于 onHelloSnapshot 被调用', async () => {
+    const { factory, server } = makeFactory();
+    server.helloPayload = {
+      hubId: 'hub',
+      protoVer: PROTOCOL_VERSION,
+      serverTime: 0,
+      onlineNodes: [{ nodeId: 'n2', nodeName: '客厅小主机' }],
+    };
+    server.replyHello();
+    const order: string[] = [];
+    const client = createHubClient({
+      url: 'ws://x/ws', nodeName: 'a', deviceToken: 't',
+      onStateChange: (s) => {
+        if (s === 'online') order.push('onStateChange:online');
+      },
+      onHelloSnapshot: () => order.push('onHelloSnapshot'),
+      onEvent: () => undefined,
+      ws: factory,
+    });
+    client.start();
+    await flushMicrotasks();
+    expect(order).toEqual(['onStateChange:online', 'onHelloSnapshot']);
+    client.stop();
+  });
+
   it('hello 被拒 → 不回调 onHelloSnapshot（快照只在成功分支透出）', async () => {
     const { factory, server } = makeFactory();
     server.replyHello(true);
