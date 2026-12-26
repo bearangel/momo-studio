@@ -212,6 +212,18 @@ function editor(): HTMLElement {
   return screen.getByRole('textbox', { name: '消息输入框' }) as HTMLElement;
 }
 
+/**
+ * 捕获原生 drop 事件，派发后读 defaultPrevented（React 合成 preventDefault
+ * 在根容器派发时才落回原生——须延迟读取；先例 MentionInput.remote.test.tsx captureNative）
+ */
+function captureNativeDrop(el: HTMLElement): () => boolean {
+  let evt: Event | null = null;
+  el.addEventListener('drop', (e) => {
+    evt = e;
+  });
+  return () => evt?.defaultPrevented ?? false;
+}
+
 /** 设光标到指定节点 offset（jsdom 手动建 Range——与 RichComposer.test 既有辅助同法） */
 function setCaret(node: Node, offset: number): void {
   const sel = window.getSelection();
@@ -2320,6 +2332,19 @@ describe('MentionInput 文件导入（importFile 管线）', () => {
     await waitFor(() => {
       expect(editor().querySelector('[data-kind="image"]')).not.toBeNull();
     });
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
+  });
+
+  it('卡片级拖放（落在卡片非编辑面）→ drop 事件被取消，不落浏览器默认导航（will-navigate 对 file: 放行的第一道闸）', () => {
+    render(<MentionInput />);
+    // 目标是卡片本身（编辑面的父容器）——编辑面自己的 onDropFiles 管线不经手
+    const card = editor().closest('.rounded-xl') as HTMLElement;
+    const defaultPrevented = captureNativeDrop(card);
+    fireEvent.drop(card, {
+      dataTransfer: { files: [new File([new Uint8Array([9])], '报表.xlsx', { type: 'application/octet-stream' })] },
+    });
+    expect(defaultPrevented()).toBe(true);
+    // 导入管线零调用——落在卡片上的 drop 不触发导入
     expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 

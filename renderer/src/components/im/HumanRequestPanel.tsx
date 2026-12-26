@@ -1114,7 +1114,7 @@ export function HumanRequestPanel({ sessionId, excludeKinds }: {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   // S6 远端验收/打回通知失败人话（面板级——卡片随重拉消失，警示条跨重拉存活）
   const [remoteWarning, setRemoteWarning] = useState<string | null>(null);
-  // 验收卡满屏态（卡片自身的展开态——「满屏查看 / 还原」按钮 + Esc 退出）；不持久化，换卡即还原
+  // 验收卡满屏态（面板持有、经 prop 传给卡片的展开态——「满屏查看 / 还原」按钮 + Esc 退出）；不持久化，换卡即还原
   const [fullscreen, setFullscreen] = useState(false);
 
   // 订阅只装一次（幂等）；会话切换重拉 pending

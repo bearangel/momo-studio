@@ -371,7 +371,24 @@ describe('MentionInput 远端模式：本地同款输入框（任务 11）', () 
     expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 
-  it('远端模式粘贴图片：paste 事件被取消，编辑面不落 <img>（评审修复 N-1）', async () => {
+  it('卡片级拖放（落在卡片非编辑面）→ drop 事件被取消，不落浏览器默认导航（远端与非远端同闸；will-navigate 对 file: 放行的第一道闸）', async () => {
+    seedSession(makeRemoteSummary());
+    armHubOnline();
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+    // 目标是卡片本身（编辑面的父容器）——编辑面自己的 onDropFiles 管线不经手
+    const card = editor().parentElement as HTMLElement;
+    const defaultPrevented = captureNative(card, 'drop');
+    fireEvent.drop(card, {
+      dataTransfer: { files: [new File([new Uint8Array([9])], '报表.xlsx', { type: 'application/octet-stream' })] },
+    });
+    expect(defaultPrevented()).toBe(true);
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
+  });
+
+  it('远端模式粘贴图片：paste 事件被取消，saveImage 管线零调用（评审修复 N-1）', async () => {
     seedSession(makeRemoteSummary());
     armHubOnline();
     render(<MentionInput />);

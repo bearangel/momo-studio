@@ -276,7 +276,8 @@ describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远�
     seedImWorkspace();
     useSessionStore.setState({ sessions: [trackSession, chatSession], activeSessionId: 'sess-track' });
     render(ui());
-    // 关联反查落定（返回无关联任务）后才渲染过渡提示——反查窗口内是中性占位（评审小项 ⑦）
+    // 关联反查落定（返回无关联任务）后才渲染过渡提示——反查窗口内 MessageList
+    // 照常渲染、只压住提示（评审修复 N-5；中性占位形态已不存在）
     const hint = await screen.findByTestId('remote-session-unbound');
     expect(hint).toHaveTextContent('此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联');
     expect(screen.queryByTestId('message-list-stub')).not.toBeInTheDocument();
@@ -545,12 +546,14 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
   it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不走过渡分支', async () => {
     setupTaskSession(mkExecTask('T-901', 'sess-local-1', { mode: 'local' }));
     render(ui());
-    // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构；MessageList 从
-    // 首帧就在（关联反查窗口照常渲染列表——评审修复 N-5，同步断言防窗口回归）
+    // MessageList 从首帧就在：同步断言落在关联反查（task.list 在途）窗口内——
+    // 反查未返回时列表照常渲染、只压住「未绑定」提示（评审修复 N-5）。
+    // 排在 waitFor 之后断言时反查已落定，对 pending 窗口没有牙
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     // 本机执行不走「未绑定」过渡提示（判定键是 remote 投影，不是路由）
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
     // 本机执行 → 验收卡排除（裁决归看板）
@@ -681,11 +684,12 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     mockApi.hub.getStatus.mockResolvedValueOnce({ configured: true, state: 'online', hubUrl: 'http://x', nodeName: '本机', nodeId: 'node-self', lastError: null, lastErrorCode: null });
     setupTaskSession(mkExecTask('T-903', 'sess-self-1', { mode: 'group', groupId: 'g', targetNodeId: 'node-self' }));
     render(ui());
+    // MessageList 从首帧就在：同步断言落在关联反查窗口内（评审修复 N-5——
+    // 排在 waitFor 之后对 pending 窗口没有牙）
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    // MessageList 从首帧就在（关联反查窗口照常渲染列表——评审修复 N-5）
-    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
   });
 });

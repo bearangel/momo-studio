@@ -1687,7 +1687,15 @@ export function MentionInput() {
           if (dragDepthRef.current === 0) setDragOver(false);
         }}
         onDragOver={(e) => e.preventDefault()}
-        onDrop={endDragVisual}
+        onDrop={(e) => {
+          // 卡片级 drop 一律拦截（任务 12 前置小项 A；main 既有问题）：主进程
+          // will-navigate 对 file: 协议放行，落在卡片非编辑面的文件会让主窗口
+          // 导航到那个文件。编辑面自己的 drop 处理（RichComposer onDropFiles →
+          // preventDefault + 导入）在冒泡到卡片之前已完成，这里再拦一次不影响它；
+          // 远端与非远端会话都拦（远端模式无文件入口，拖放同样不允许导航走）。
+          e.preventDefault();
+          endDragVisual();
+        }}
         onDragEnd={endDragVisual}
       >
         {/* Kimi 式单一容器（v3）：RichComposer 编辑面无边框置顶，pill 内联取代

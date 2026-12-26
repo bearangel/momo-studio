@@ -190,6 +190,48 @@ describe('useRemoteSessionHub · 本地读先到先应用（Important 1）', () 
     expect(result.current.hubProtoVer).toBeNull();
   });
 
+  it('首份本地读在途时收到 online 事件 → loaded 保持未知（在线节点集合还没重取，先渲染会闪「已断开」），重取的权威快照到达后一并翻真', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    // 首份本地读悬停（online 事件会作废它并触发重取）；重取的读由测试手动放行——
+    // act 会冲刷微任务，悬着的重取才能让「loaded 仍未知」的中间态可观测
+    let resolveRefreshedStatus!: (v: HubStatus) => void;
+    let resolveRefreshedNodes!: (v: Array<{ nodeId: string; nodeName: string }>) => void;
+    mockApi.hub.getStatus.mockImplementationOnce(() => new Promise<never>(() => {}));
+    mockApi.hub.getNodes.mockImplementationOnce(() => new Promise<never>(() => {}));
+    mockApi.hub.getStatus.mockImplementation(
+      () => new Promise<HubStatus>((resolve) => { resolveRefreshedStatus = resolve; }),
+    );
+    mockApi.hub.getNodes.mockImplementation(
+      () => new Promise((resolve: (v: Array<{ nodeId: string; nodeName: string }>) => void) => {
+        resolveRefreshedNodes = resolve;
+      }),
+    );
+    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    expect(result.current.loaded).toBe(false);
+
+    await act(async () => {
+      stateCb?.({ state: 'online', hubProtoVer: '1.15.0' });
+    });
+    // online 事件不翻 loaded：此刻 hubOnline 已真、但在线节点集合是旧快照（空）——
+    // 若此刻渲染状态胶囊会先显「已断开」再翻「实时」。保持未知态，等重取落地
+    expect(result.current.loaded).toBe(false);
+
+    // 重取的本地读到达：loaded 与 online 一同落地（不经过「已断开」中间态）
+    await act(async () => {
+      resolveRefreshedStatus(onlineStatus('1.15.0'));
+      resolveRefreshedNodes([{ nodeId: PEER_NODE_ID, nodeName: PEER_NODE_ID }]);
+    });
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.online).toBe(true);
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+  });
+
   it('getStatus reject → 收敛为离线（loaded 为真），不抛未处理拒绝', async () => {
     mockApi.hub.getStatus.mockRejectedValue(new Error('连接已断开'));
     mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: 'x' }]);

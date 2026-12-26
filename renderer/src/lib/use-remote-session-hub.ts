@@ -126,7 +126,10 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
       generationRef.current += 1;
       setSnapshot((prev) => ({
         ...prev,
-        loaded: true,
+        // online 事件例外（任务 12 前置小项 B）：它落下时在线节点集合还没重取
+        // （快照里是旧集合），此刻渲染状态胶囊会先显「已断开」再翻「实时」——
+        // 保持未知态（prev.loaded），等重取的权威快照把 loaded 与节点集合一并落地
+        loaded: evt.state === 'online' ? prev.loaded : true,
         hubOnline: evt.state === 'online',
         hubProtoVer: evt.hubProtoVer,
       }));

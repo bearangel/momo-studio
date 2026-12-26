@@ -98,8 +98,9 @@ export function MiddlePanel() {
   // 任务行按 executionSessionId 精确直查（archived:'all'）——不依赖 task.store
   // 看板数据源（含来源过滤/归档排除；循环实例验收即归档，看板 store 里没有，
   // 2026-11-19 实测：依赖它会让归档实例会话全部误走远端面板）。
-  // undefined = 反查未返回（评审小项 ⑦）：判定落定前渲染中性占位，防本机任务
-  // 会话一帧误闪「未绑定」提示（旧实现在同一窗口就是中性的）
+  // undefined = 反查未返回（评审小项 ⑦）：判定落定前不判「未绑定」——
+  // MessageList 照常渲染、只压住未绑定提示（评审修复 N-5：中性占位形态已删，
+  // 防本机任务会话互切把列表卸载重挂）
   const [executionTask, setExecutionTask] = useState<TaskRow | null | undefined>(undefined);
   useEffect(() => {
     // 不以会话 kind 为前提（2026-11-19 实机）：任务可绑「指定会话」执行，会话
@@ -222,8 +223,8 @@ export function MiddlePanel() {
     // 未绑定的委派跟踪会话（out 但 remote 投影缺——hub 离线补不了绑定等）：旧面板
     // 下线后仍要有东西可看——居中过渡提示 + 只读输入框（MentionInput 的
     // trackingReadOnly 分支按 summary.readOnly 承担）。
-    // 关联反查落定前不判「未绑定」（评审小项 ⑦）——本机任务会话在反查窗口内
-    // 渲染中性占位，不误闪提示
+    // 关联反查落定前不判「未绑定」（评审小项 ⑦）——反查窗口内 MessageList
+    // 照常渲染，只压住提示（评审修复 N-5：不再有中性占位形态）
     const legacyTracking =
       activeSession !== undefined &&
       activeSession.kind === 'task_execution' &&
