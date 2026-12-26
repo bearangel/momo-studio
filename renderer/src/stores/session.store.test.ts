@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS } from './session.store';
+import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS, __eventSeqIndexBuildsForTest } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
 import type {
@@ -1390,6 +1390,22 @@ describe('session.store — onIncomingEventBatch', () => {
     expect(arr.map((e) => e.id)).toEqual(['e1']);
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1-dup', 'm1', 0), mkEvent('e2', 'm1', 1)]);
     expect(arr.map((e) => e.id)).toEqual(['e1', 'e2']);
+  });
+
+  it('序号索引只按数组内容重建一次：同一数组的后续批次与空批不重建，数组被换掉才给那一条重建', () => {
+    const buildsBefore = __eventSeqIndexBuildsForTest();
+    // 两条消息各是第一次出现 → 各建一次
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0), mkEvent('e2', 'm2', 0)]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
+    // 数组没被换掉：后续批次与空批都不重建
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e3', 'm1', 1), mkEvent('e4', 'm2', 1)]);
+    useSessionStore.getState().onIncomingEventBatch([]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
+    // 模拟别的写点把 m1 的数组整个换掉（m2 的数组原样保留）→ 只有 m1 重建一次
+    const m2List = useSessionStore.getState().eventsByMessage.get('m2')!;
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', [mkEvent('x5', 'm1', 5)]], ['m2', m2List]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e6', 'm1', 6), mkEvent('e5', 'm2', 2)]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(3);
   });
 });
 
