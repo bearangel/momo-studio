@@ -39,7 +39,7 @@ describe('buildPolicy', () => {
     expect(list).toContain(path.join(home, '.netrc'));
   });
 
-  it('autostartProtectedPaths：固定超集 18 条、顺序锁定', () => {
+  it('autostartProtectedPaths：固定超集 22 条、顺序锁定', () => {
     const home = '/home/t';
     // 期望值同样用 path.join 构造：被测函数走 path.join，写死的正斜杠字面量在
     // win32 上必红（CI 的 windows job 跑本套件）。条目与顺序即锁，逐条写死、不多不少。
@@ -50,6 +50,8 @@ describe('buildPolicy', () => {
       ['.kshrc'],
       ['.tcshrc'], ['.cshrc'], ['.login'],
       ['.config', 'fish', 'config.fish'], ['.config', 'fish', 'conf.d'],
+      ['.config', 'fish', 'functions'], ['.config', 'fish', 'completions'],
+      ['.curlrc'], ['.inputrc'],
       ['.xonshrc'],
       ['.config', 'nushell'],
     ].map((seg) => path.join(home, ...seg));
@@ -240,9 +242,12 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
         '.zshrc',
         '.config/nushell',
         'Library/LaunchAgents',
+        // 等于条目——2026-12-26 扩充
+        '.curlrc', '.inputrc', '.config/fish/functions', '.config/fish/completions',
         // 在条目之下
         'Library/LaunchAgents/x.plist',
         '.config/fish/conf.d/01.fish',
+        '.config/fish/functions/x.fish', '.config/fish/completions/x.fish',
         // 条目的真祖先（残留修复 R2）：~、~/Library、~/.config、~/.config/fish
         '',
         'Library',
@@ -252,6 +257,7 @@ describe('isProtectedWritePath（文件写侧的自启动位置判定，Task 4b�
         '.zshrc.bak',
         'Library/Caches',
         '.config/foo/x.conf',
+        '.curlrc.bak', '.inputrc.bak', '.config/fish/momo-newdir',
         'dev',
       ];
       for (const r of rel) {
