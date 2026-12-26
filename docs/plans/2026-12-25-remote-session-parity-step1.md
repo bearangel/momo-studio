@@ -24,6 +24,7 @@
 - 新模块不在 `hub/remote-session-*.ts` 里静态 import `agent/*`、`im/session-service`——经端口注入，生产装配在 `hub/index.ts` 与 `ipc/index.ts`。`im/` 与 `task/` 不 import `hub/index`、`agent/router-bootstrap`（既有纪律）。
 - 帧聚合器的 `ext` 能力（Task 3）保留为**默认关闭、无消费者**的可选能力：`ext` 关闭时聚合器的输出与改前逐字相同，既有 `view-frames` / `view-server` 用例一个不改；`view-server` 不传 `ext`（Task 4 修复轮 2 已删接线）。远端会话的数据通道是 `session.events`（原始事件分页），与帧协议无关。
 - **子节点出口清洗只在一处**：`sanitizeEventForWire`（思考内容不出子节点、`steer.context` 与派发嵌套标记剥掉、载荷加 `mirror: true`）；子节点自己的库一行不动。**主节点入口无条件覆盖** `mirror: true` 与 `remoteSeq`（不信任线上载荷）；`last_remote_seq` 只在一页全部落库之后推进。
+- **「事件序号」指子节点 `message_events.rowid`**（跨消息的全序）：线协议的 `seq` / `afterSeq`、主节点载荷里的 `remoteSeq`、绑定行的 `last_remote_seq`、引擎与复制器里的「seq」一律是它。表里的 `seq` 列是**单消息内**序号（`UNIQUE(message_id, seq)`，主键是 TEXT `id`），不要拿来排序或比较——分页、取最大、比较一律 `rowid`。（`AGENTS.md`「架构关键点」里「`message_events.seq` 自增主键」一句与真实 schema 不符，Task 13 改准。）
 - 远端会话的首次同步从序号 0 按页追平全部历史（没有「向前翻历史」方向）；主节点在会话被看着或本机刚发过消息时才轮询，不看着的远端会话不后台同步。
 - 不改任务生命周期 / 派发链 / 两段式验收；`task.*` 协议语义不变。
 - 界面定值以 `.omo/previews/2026-12-25-remote-session-parity.html` 为准（设计 §9）。
@@ -845,7 +846,7 @@
   - 真实库只读核对（`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT name FROM workspaces"`）前后一致、无夹具名；无孤儿 vitest worker。
 
 - [ ] **Step 4: 文档**：
-  - `AGENTS.md`：项目概述加「远端会话（步 1）」一条（要点：子节点是正本、主节点按事件序号复制原始事件、`session.*` 通道、旧远端面板下线、hub 1.15 前置、步 2 / 3 待做），「关键文档」加设计与本计划两行，关键命令不变。
+  - `AGENTS.md`：项目概述加「远端会话（步 1）」一条（要点：子节点是正本、主节点按事件序号复制原始事件、`session.*` 通道、旧远端面板下线、hub 1.15 前置、步 2 / 3 待做），「关键文档」加设计与本计划两行，关键命令不变；顺手改准「架构关键点 · sessions 内核」里「`message_events.seq` 自增主键 = 时间线性显示的天然全序」一句（`seq` 是单消息内序号、`UNIQUE(message_id, seq)`，主键是 TEXT `id`，全序是 `rowid`）。
   - 设计稿：状态行改「步 1 已实施（分支 `feat/remote-session-parity`）」；把执行台账（`.superpowers/sdd/2026-12-25-remote-session-parity-step1/progress.md`）里的每条 Ruling 抄成附录 B 的「执行期裁定」一节。
   - 矩阵 W5：给 A、B 两组每格填测试名（文件 + 用例名）或显式「待验证：需 hub 1.15 真机」。
 

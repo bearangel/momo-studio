@@ -634,14 +634,15 @@ remote?: {
 ```ts
 export const SESSION_EVENTS_PAGE_MAX = 500;                     // limit 的上界
 export const SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024;   // 一页事件载荷的累计上界
-export interface SessionEventWire   { seq: number; messageId: string; eventType: string; payload: Record<string, unknown>; createdAt: number }
+export interface SessionEventWire   { seq: number; messageId: string; eventType: string; payload: Record<string, unknown>; createdAt: number }   // seq = 子节点 message_events.rowid
 export interface SessionMessageHead { id: string; sender: string; senderSlug?: string; senderName?: string;
                                       source: 'local' | 'matrix' | 'hub'; status: 'streaming' | 'done' | 'failed' | 'aborted';
                                       body: string; createdAt: number }
 export interface SessionEventsRes   { events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean }
 ```
 
-- **只有一个方向**：`afterSeq`（缺省 0）取 `seq > afterSeq` 升序前 `limit` 行，`hasMore` = 之后还有行；`limit` 钳到 `[1, 500]`。没有「向更早翻」的方向——主节点的首次同步从 0 追平全部历史，游标之前永远是完整的（定稿时取消：跨边界消息的早段事件若后到，本地 `seq` 会排在其晚段之后）。
+- **「序号」是 `message_events.rowid`**（跨消息的全序）——线协议的 `seq` / `afterSeq` 与主节点的 `remoteSeq` 都是它；表里的 `seq` 列是单消息内序号（`UNIQUE(message_id, seq)`，主键是 TEXT `id`），不能拿来分页。
+- **只有一个方向**：`afterSeq`（缺省 0）取 `rowid > afterSeq`（`rowid` 升序）的前 `limit` 行，`hasMore` = 之后还有行；`limit` 钳到 `[1, 500]`。没有「向更早翻」的方向——主节点的首次同步从 0 追平全部历史，游标之前永远是完整的（定稿时取消：跨边界消息的早段事件若后到，本地 `seq` 会排在其晚段之后）。
 - **字节上限**：一页事件载荷按 `payload_json` 长度累计不超过 `SESSION_EVENTS_PAGE_BYTES_MAX`（2 MiB），超限在下一条之前截断（页内一条都没有时不截断，保证每次至少前进一条）。
 - **消息头**：返回的事件所属的全部消息各一条（`messages` 表的 `id / sender / source / status / body / created_at`；agent 发送者另带 `senderSlug / senderName`，按本机成员表解析，解析不出不带）。
 - **成员快照** `agents`：该会话成员各一条 `{ slug, name, isLeader, modelName }`（模型名经解析链 `resolveMemberModel`），主节点发现与绑定行 `agents_json` 不同才写——头部胶囊、成员浮层与名字解析的数据源。
