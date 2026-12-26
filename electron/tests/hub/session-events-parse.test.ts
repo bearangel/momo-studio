@@ -1,0 +1,223 @@
+// electron/tests/hub/session-events-parse.test.ts
+//
+// session.events 应答解析（远端会话 · 步 1 任务 7）纯函数锁：
+//   - 页对象本身与 { ok:true, payload:<页> } 两种合法输入各解析成一页、字段逐一保留
+//   - 结构不成形 → { ok:false, code:'malformed', message }
+//   - eventType 任意非空字符串都接受（未知类型向前兼容）
+//   - 消息头 source 缺键或不在并集里 → 归一为非 hub（local）
+import { describe, expect, it } from 'vitest';
+import {
+  parseSessionEventsResponse,
+  type SessionEventsRes,
+} from '../../src/main/hub/session-wire';
+
+function validPage(): SessionEventsRes {
+  return {
+    events: [
+      {
+        seq: 11,
+        messageId: 'm-1',
+        eventType: 'text_delta',
+        payload: { delta: '你好', n: 1 },
+        createdAt: 1700000000000,
+      },
+      {
+        seq: 12,
+        messageId: 'm-1',
+        eventType: 'future_event_type',
+        payload: {},
+        createdAt: 1700000000001,
+      },
+    ],
+    messages: [
+      {
+        id: 'm-1',
+        sender: 'agent-x',
+        senderSlug: 'coder',
+        senderName: 'Coder',
+        source: 'local',
+        status: 'streaming',
+        body: '',
+        createdAt: 1700000000000,
+      },
+      {
+        id: 'm-2',
+        sender: 'owner',
+        source: 'hub',
+        status: 'done',
+        body: '在',
+        createdAt: 1700000000002,
+      },
+    ],
+    agents: [{ slug: 'coder', name: 'Coder', isLeader: false, modelName: 'gpt-5' }],
+    hasMore: true,
+  };
+}
+
+describe('parseSessionEventsResponse 合法输入', () => {
+  it('页对象本身解析成一页，字段逐一保留', () => {
+    const page = validPage();
+    expect(parseSessionEventsResponse(page)).toEqual({ ok: true, page });
+  });
+
+  it('{ ok:true, payload:<页> } 解析成同一页', () => {
+    const page = validPage();
+    expect(parseSessionEventsResponse({ ok: true, payload: page })).toEqual({ ok: true, page });
+  });
+
+  it('未知 eventType 原样通过（向前兼容）', () => {
+    const page = validPage();
+    const parsed = parseSessionEventsResponse(page);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.events[1]?.eventType).toBe('future_event_type');
+  });
+
+  it('消息头 source 缺键或非法值 → 归一为 local（非 hub）', () => {
+    const parsed = parseSessionEventsResponse({
+      events: [],
+      messages: [
+        { id: 'm-a', sender: 'owner', status: 'done', body: 'x', createdAt: 1 },
+        { id: 'm-b', sender: 'owner', source: 'weird', status: 'done', body: 'y', createdAt: 2 },
+      ],
+      agents: [],
+      hasMore: false,
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.page.messages[0]?.source).toBe('local');
+      expect(parsed.page.messages[1]?.source).toBe('local');
+    }
+  });
+});
+
+describe('parseSessionEventsResponse 不成形', () => {
+  const page = validPage;
+
+  const cases: Array<{ name: string; input: unknown }> = [
+    { name: '原始值 null', input: null },
+    { name: '原始值不是对象', input: 'not a page' },
+    { name: '包装 ok:true 但 payload 不是对象', input: { ok: true, payload: null } },
+    { name: '包装 ok:false', input: { ok: false, code: 'not_found', message: 'x' } },
+    { name: 'events 不是数组', input: { ...page(), events: {} } },
+    { name: 'messages 不是数组', input: { ...page(), messages: 'x' } },
+    { name: 'agents 不是数组', input: { ...page(), agents: {} } },
+    { name: 'hasMore 不是布尔值', input: { ...page(), hasMore: 'yes' } },
+    {
+      name: '单个事件缺 seq',
+      input: {
+        ...page(),
+        events: [{ messageId: 'm-1', eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 seq 为 0',
+      input: {
+        ...page(),
+        events: [{ seq: 0, messageId: 'm-1', eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 seq 为负',
+      input: {
+        ...page(),
+        events: [{ seq: -1, messageId: 'm-1', eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 seq 不是安全整数',
+      input: {
+        ...page(),
+        events: [{ seq: 1.5, messageId: 'm-1', eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 messageId 为空串',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: '', eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件缺 messageId',
+      input: {
+        ...page(),
+        events: [{ seq: 1, eventType: 'text_delta', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 eventType 为空串',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: 'm-1', eventType: '', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件缺 eventType',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: 'm-1', payload: {}, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 payload 为数组',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: 'm-1', eventType: 'text_delta', payload: [], createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 payload 为 null',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: 'm-1', eventType: 'text_delta', payload: null, createdAt: 1 }],
+      },
+    },
+    {
+      name: '事件 payload 为字符串',
+      input: {
+        ...page(),
+        events: [{ seq: 1, messageId: 'm-1', eventType: 'text_delta', payload: 'x', createdAt: 1 }],
+      },
+    },
+    {
+      name: '消息头 id 为空串',
+      input: {
+        ...page(),
+        messages: [
+          { id: '', sender: 'owner', source: 'local', status: 'done', body: '', createdAt: 1 },
+        ],
+      },
+    },
+    {
+      name: '消息头 status 不在四值之内',
+      input: {
+        ...page(),
+        messages: [
+          { id: 'm-1', sender: 'owner', source: 'local', status: 'unknown', body: '', createdAt: 1 },
+        ],
+      },
+    },
+    {
+      name: '消息头缺 status',
+      input: {
+        ...page(),
+        messages: [{ id: 'm-1', sender: 'owner', source: 'local', body: '', createdAt: 1 }],
+      },
+    },
+    {
+      name: '成员项形状不成形',
+      input: { ...page(), agents: [{ slug: 'coder', name: 'Coder', isLeader: 'yes', modelName: null }] },
+    },
+  ];
+
+  for (const c of cases) {
+    it(c.name + ' → malformed', () => {
+      const parsed = parseSessionEventsResponse(c.input);
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.code).toBe('malformed');
+        expect(parsed.message.length).toBeGreaterThan(0);
+      }
+    });
+  }
+});

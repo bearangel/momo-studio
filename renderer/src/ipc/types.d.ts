@@ -2026,9 +2026,7 @@ export interface MessageEventRow {
     // 消息 thinking 超预算被截，展开经 session:getMessageThinking 按需取全量
     | 'thinking_truncated'
     // 直落行事件化（登记会话 owner / system 行；载荷 { body }）
-    | 'direct_body'
-    // 镜像思考占位事件（主节点投影器写入；载荷 { state, mirror }）
-    | 'remote_thinking';
+    | 'direct_body';
   payload: Record<string, unknown>;
   createdAt: number;
 }

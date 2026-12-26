@@ -10,8 +10,6 @@ import type { ViewFrame } from './protocol';
 
 /** session.* 通道所需最低协议 minor（握手版本门四象限判定用）。 */
 export const SESSION_RPC_REQUIRED_MINOR = 15;
-/** 扩展 view 帧（message / thinking / system 等）所需最低协议 minor。 */
-export const VIEW_FRAME_EXT_REQUIRED_MINOR = 15;
 /** 会话发言正文字节上限（32 KiB）；超出由发送侧拒绝。 */
 export const SESSION_SEND_BODY_MAX = 32 * 1024;
 /** session.events 单页事件条数上界（limit 钳制上限）。 */
@@ -36,9 +34,9 @@ export interface SessionRemoteAgent {
   modelName: string | null;
 }
 
-/** session.send 请求载荷。 */
+/** session.send 请求载荷（groupId 可选：节点直连路由的绑定行 group_id 为空串、不带该键）。 */
 export interface SessionSendReq {
-  groupId: string;
+  groupId?: string;
   targetNodeId: string;
   sessionId: string;
   body: string;
@@ -53,9 +51,9 @@ export interface SessionSendRes {
   agents?: SessionRemoteAgent[];
 }
 
-/** session.stop 请求载荷。 */
+/** session.stop 请求载荷（groupId 可选，同 session.send）。 */
 export interface SessionStopReq {
-  groupId: string;
+  groupId?: string;
   targetNodeId: string;
   sessionId: string;
 }
@@ -65,9 +63,9 @@ export interface SessionStopRes {
   ok: true;
 }
 
-/** session.events 请求载荷（afterSeq 缺省 0，limit 钳到 [1, 500]）。 */
+/** session.events 请求载荷（afterSeq 缺省 0，limit 钳到 [1, 500]；groupId 可选，同 session.send）。 */
 export interface SessionEventsReq {
-  groupId: string;
+  groupId?: string;
   targetNodeId: string;
   sessionId: string;
   afterSeq?: number;
@@ -101,6 +99,107 @@ export interface SessionEventsRes {
   messages: SessionMessageHead[];
   agents: SessionRemoteAgent[];
   hasMore: boolean;
+}
+
+/** session.events 应答解析结果：形状不成形 → code 恒为 'malformed'（RPC 失败不走这里）。 */
+export type ParsedSessionEvents =
+  | { ok: true; page: SessionEventsRes }
+  | { ok: false; code: string; message: string };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function malformed(message: string): ParsedSessionEvents {
+  return { ok: false, code: 'malformed', message };
+}
+
+const HEAD_STATUSES: ReadonlySet<string> = new Set(['streaming', 'done', 'failed', 'aborted']);
+const HEAD_SOURCES: ReadonlySet<string> = new Set(['local', 'matrix', 'hub']);
+
+/**
+ * 解析 session.events 应答载荷（hubRequest 兑现出来的是应答器 payload——页对象本身；
+ * 兼容 { ok:true, payload:<页> } 形态只为防御与测试）。RPC 失败不会走到这里——
+ * hubRequest 以 RpcRemoteError 拒绝。
+ *
+ * 纪律：只有结构不成形才判 malformed；未知 eventType 原样通过（向前兼容）；
+ * 消息头 source 缺键或不在并集里按非 hub 归一为 'local'。
+ */
+export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
+  let candidate: unknown = raw;
+  if (isPlainObject(raw) && Object.prototype.hasOwnProperty.call(raw, 'ok')) {
+    if (raw.ok !== true) return malformed('session.events 应答不是成功结果');
+    candidate = raw.payload;
+  }
+  if (!isPlainObject(candidate)) return malformed('session.events 应答不是对象');
+  if (!Array.isArray(candidate.events)) return malformed('session.events 应答的 events 不是数组');
+  if (!Array.isArray(candidate.messages)) return malformed('session.events 应答的 messages 不是数组');
+  if (!Array.isArray(candidate.agents)) return malformed('session.events 应答的 agents 不是数组');
+  if (typeof candidate.hasMore !== 'boolean') return malformed('session.events 应答的 hasMore 不是布尔值');
+
+  const events: SessionEventWire[] = [];
+  for (const item of candidate.events) {
+    if (!isPlainObject(item)) return malformed('session.events 事件不是对象');
+    const { seq, messageId, eventType, payload, createdAt } = item;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= 0) {
+      return malformed('session.events 事件的 seq 不是正的安全整数');
+    }
+    if (typeof messageId !== 'string' || messageId === '') {
+      return malformed('session.events 事件的 messageId 为空');
+    }
+    if (typeof eventType !== 'string' || eventType === '') {
+      return malformed('session.events 事件的 eventType 为空');
+    }
+    if (!isPlainObject(payload)) return malformed('session.events 事件的 payload 不是普通对象');
+    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
+      return malformed('session.events 事件的 createdAt 不是数字');
+    }
+    events.push({ seq, messageId, eventType, payload, createdAt });
+  }
+
+  const messages: SessionMessageHead[] = [];
+  for (const item of candidate.messages) {
+    if (!isPlainObject(item)) return malformed('session.events 消息头不是对象');
+    const { id, sender, senderSlug, senderName, source, status, body, createdAt } = item;
+    if (typeof id !== 'string' || id === '') return malformed('session.events 消息头 id 为空');
+    if (typeof sender !== 'string') return malformed('session.events 消息头 sender 不是字符串');
+    if (typeof status !== 'string' || !HEAD_STATUSES.has(status)) {
+      return malformed('session.events 消息头 status 非法');
+    }
+    if (typeof body !== 'string') return malformed('session.events 消息头 body 不是字符串');
+    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
+      return malformed('session.events 消息头 createdAt 不是数字');
+    }
+    const head: SessionMessageHead = {
+      id,
+      sender,
+      source:
+        typeof source === 'string' && HEAD_SOURCES.has(source)
+          ? (source as SessionMessageHead['source'])
+          : 'local',
+      status: status as SessionMessageHead['status'],
+      body,
+      createdAt,
+    };
+    if (typeof senderSlug === 'string') head.senderSlug = senderSlug;
+    if (typeof senderName === 'string') head.senderName = senderName;
+    messages.push(head);
+  }
+
+  const agents: SessionRemoteAgent[] = [];
+  for (const item of candidate.agents) {
+    if (!isPlainObject(item)) return malformed('session.events 成员项不是对象');
+    const { slug, name, isLeader, modelName } = item;
+    if (typeof slug !== 'string' || slug === '') return malformed('session.events 成员 slug 为空');
+    if (typeof name !== 'string') return malformed('session.events 成员 name 不是字符串');
+    if (typeof isLeader !== 'boolean') return malformed('session.events 成员 isLeader 不是布尔值');
+    if (modelName !== null && typeof modelName !== 'string') {
+      return malformed('session.events 成员 modelName 非法');
+    }
+    agents.push({ slug, name, isLeader, modelName });
+  }
+
+  return { ok: true, page: { events, messages, agents, hasMore: candidate.hasMore } };
 }
 
 /** 远端扩展 view 帧的 kind 集合（协议 1.15 在 ViewFrame 基础之上扩展）。 */

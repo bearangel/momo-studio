@@ -497,6 +497,36 @@ export function getFirstUserMessage(sessionId: string): MessageRow | null {
   return row ? rowToCamel(row) : null;
 }
 
+/**
+ * 会话内消息的最大 created_at（远端事件复制器的时间单调钳制游标）；
+ * 会话没有任何消息 → null。
+ */
+export function maxMessageCreatedAt(sessionId: string): number | null {
+  const row = getDb()
+    .prepare('SELECT MAX(created_at) AS max_created FROM messages WHERE session_id = ?')
+    .get(sessionId) as { max_created: unknown } | undefined;
+  return typeof row?.max_created === 'number' ? row.max_created : null;
+}
+
+/**
+ * 会话里是否存在一条 sender='system' 且正文以 suffix 结尾的消息行
+ * （首次同步旧指令去重：本地「【发起方指令】…」系统行与对端回来的 owner 行同文）。
+ * 用 substr 比较而非 LIKE——suffix 里的 % / _ 必须按字面比较。
+ */
+export function hasSystemRowEndingWith(sessionId: string, suffix: string): boolean {
+  if (suffix === '') return false;
+  const row = getDb()
+    .prepare(
+      `SELECT 1 AS hit FROM messages
+        WHERE session_id = ? AND sender = 'system'
+          AND length(body) >= length(?)
+          AND substr(body, length(body) - length(?) + 1) = ?
+        LIMIT 1`,
+    )
+    .get(sessionId, suffix, suffix, suffix) as { hit: number } | undefined;
+  return row !== undefined;
+}
+
 /** IN 查询分块上限（同 `events-repo.ts` 的 `IN_CHUNK` 先例：SQLite 变量数安全边界，远低于 32766 上限） */
 const IN_CHUNK = 500;
 

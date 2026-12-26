@@ -23,25 +23,30 @@ import {
   insertMessage,
   setInsertMessageSink,
   getMessage,
+  maxMessageCreatedAt,
+  hasSystemRowEndingWith,
   type MessageRow,
 } from '../../../src/main/storage/messages/repo';
 import {
   insertEvent,
   listEventsByMessage,
   deleteEventsByMessage,
+  lastRemoteSeqOf,
 } from '../../../src/main/storage/messages/events-repo';
 import { sweepStaleStreaming, STALE_STREAM_ERROR } from '../../../src/main/task/resume';
 import { __resetEventBufferForTest } from '../../../src/main/agent/stream-relay';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-msg-remote-${Date.now()}-${process.pid}`);
 let sessionId = '';
+let wsId = '';
 
 beforeEach(async () => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
   const ws = await createWorkspace({ name: 'WS', directoryPath: path.join(tmpRoot, 'ws') }, 'owner');
-  sessionId = insertSession({ workspaceId: ws.id, title: 't' }).id;
+  wsId = ws.id;
+  sessionId = insertSession({ workspaceId: wsId, title: 't' }).id;
   setInsertMessageSink(null);
   __resetEventBufferForTest();
 });
@@ -155,5 +160,87 @@ describe('sweepStaleStreaming 跳过镜像行', () => {
     const mirrorAfter = getMessage(mirror.id)!;
     expect(mirrorAfter.status).toBe('streaming');
     expect(listEventsByMessage(mirror.id)).toHaveLength(1);
+  });
+});
+
+describe('lastRemoteSeqOf（镜像事件 payload 里的 remoteSeq 最大值）', () => {
+  it('多条带 remoteSeq 的事件取最大；无事件 / 无 remoteSeq → null', () => {
+    const row = insertBase({ source: 'hub' });
+    expect(lastRemoteSeqOf(row.id)).toBeNull();
+
+    insertEvent({ messageId: row.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a', remoteSeq: 3 } });
+    insertEvent({ messageId: row.id, seq: 1, eventType: 'text_delta', payload: { delta: 'b', remoteSeq: 7 } });
+    // 不带 remoteSeq 的事件不参与取最大
+    insertEvent({ messageId: row.id, seq: 2, eventType: 'text_delta', payload: { delta: 'c' } });
+    expect(lastRemoteSeqOf(row.id)).toBe(7);
+
+    const plain = insertBase();
+    insertEvent({ messageId: plain.id, seq: 0, eventType: 'text_delta', payload: { delta: 'x' } });
+    expect(lastRemoteSeqOf(plain.id)).toBeNull();
+  });
+
+  it('只认本消息的事件（别的消息的 remoteSeq 不串）', () => {
+    const a = insertBase();
+    const b = insertBase();
+    insertEvent({ messageId: a.id, seq: 0, eventType: 'text_delta', payload: { remoteSeq: 2 } });
+    insertEvent({ messageId: b.id, seq: 0, eventType: 'text_delta', payload: { remoteSeq: 9 } });
+    expect(lastRemoteSeqOf(a.id)).toBe(2);
+  });
+});
+
+describe('maxMessageCreatedAt（会话内最大 created_at）', () => {
+  it('多条消息取最大；空会话 → null；别的会话不串', () => {
+    expect(maxMessageCreatedAt(sessionId)).toBeNull();
+    insertBase({ createdAt: 1000 });
+    insertBase({ createdAt: 3000 });
+    insertBase({ createdAt: 2000 });
+    const other = insertSession({ workspaceId: wsId, title: 'other' });
+    insertMessage({
+      sessionId: other.id,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '别的会话',
+      createdAt: 9000,
+    });
+    expect(maxMessageCreatedAt(sessionId)).toBe(3000);
+    expect(maxMessageCreatedAt(other.id)).toBe(9000);
+  });
+});
+
+describe('hasSystemRowEndingWith（system 行正文以 suffix 结尾）', () => {
+  it('命中结尾的 system 行；正文只是包含 / 发送者不是 system / 别的会话 / 通配符字符都不误判', () => {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【发起方指令】先别动',
+    });
+    expect(hasSystemRowEndingWith(sessionId, '【发起方指令】先别动')).toBe(true);
+    expect(hasSystemRowEndingWith(sessionId, '先别动')).toBe(true);
+    expect(hasSystemRowEndingWith(sessionId, '【发起方指令】别动')).toBe(false);
+
+    // 不是 system 发送者不算
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '【发起方指令】别的',
+    });
+    expect(hasSystemRowEndingWith(sessionId, '【发起方指令】别的')).toBe(false);
+
+    // 别的会话不串
+    const other = insertSession({ workspaceId: wsId, title: 'other' });
+    expect(hasSystemRowEndingWith(other.id, '先别动')).toBe(false);
+
+    // 通配符按字面比较（不能被 LIKE 的 % 当通配）
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '100%',
+    });
+    expect(hasSystemRowEndingWith(sessionId, '%')).toBe(true);
+    expect(hasSystemRowEndingWith(sessionId, '0%')).toBe(true);
+    expect(hasSystemRowEndingWith(sessionId, '1_0')).toBe(false);
   });
 });
