@@ -44,7 +44,10 @@ import { deriveCloneTarget } from '../lib/session-launcher-model';
 import {
   isRemoteSession,
   peerProtoVerOf,
+  remoteOnline,
   remoteSendCapable,
+  REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR,
+  REMOTE_SESSION_OFFLINE_ERROR,
   REMOTE_SESSION_TOO_OLD_ERROR,
   REMOTE_STEER_REQUIRED_MINOR,
 } from '../lib/remote-session';
@@ -67,6 +70,16 @@ export type SessionReadOnlyReason = 'empty' | 'unavailable';
  */
 function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason {
   return members.length === 0 ? 'empty' : 'unavailable';
+}
+
+/**
+ * 任意非空对象（远端会话的「引用上下文」判定）：与主进程 session.ipc.handlers.ts 的
+ * hasNonEmptyContext 同一表达式（跨进程无共享模块，两端各自成对——改这里要同步那边）。
+ * 数组不算（context 是对象形状）、null / undefined / 空对象不算。
+ */
+function hasNonEmptyContext(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
+  return Object.keys(raw).length > 0;
 }
 
 /**
@@ -730,16 +743,34 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         import('./hub.store'),
         import('./hub-group.store'),
       ]);
-      const hubProtoVer = useHubStore.getState().status?.hubProtoVer ?? null;
+      const hubState = useHubStore.getState();
+      const status = hubState.status;
+      const hubProtoVer = status?.hubProtoVer ?? null;
       const peerProtoVer = peerProtoVerOf(remote, useHubGroupStore.getState().groups);
       if (remoteSendCapable(hubProtoVer, peerProtoVer)) {
         return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
+      }
+      // 不可直发：hub 或对端节点不在线 → 离线文案（真实原因优先——离线时 steer 通道
+      // 同样不可达，不再落到版本文案；remoteOnline 为假覆盖 hub 断连与对端离线两态）
+      if (
+        !remoteOnline(summary, {
+          online: status?.state === 'online',
+          nodeIds: new Set(hubState.nodes.map((n) => n.nodeId)),
+        })
+      ) {
+        throw new Error(REMOTE_SESSION_OFFLINE_ERROR);
       }
       if (
         summary.delegationRole === 'out' &&
         summary.taskId !== null &&
         hubSupportsMinor(hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
       ) {
+        // steer 通道只带正文：引用上下文不会到达对端（直发路径由主进程 session:send
+        // 拒，steer 路径主进程不校验）——带引用时人话拒绝、不调 steer；@ 提及同样不随
+        // steer 到达对端（Task 11 的远端输入框不渲染 @ 按钮）
+        if (hasNonEmptyContext(context)) {
+          throw new Error(REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR);
+        }
         await ipc.task.steer(summary.taskId, body);
         return { readOnly: false };
       }

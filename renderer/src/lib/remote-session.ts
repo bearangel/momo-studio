@@ -18,6 +18,12 @@ export const REMOTE_STEER_REQUIRED_MINOR = 12;
 /** 直发能力不足且无降级通道时的用户文案（MentionInput 失败原话显示在输入框上方） */
 export const REMOTE_SESSION_TOO_OLD_ERROR = '对方节点或 hub 版本过旧，升级后可对话';
 
+/** hub 或对端节点不在线（不可直发）时的用户文案（spec §11 定值表第 7 行同文） */
+export const REMOTE_SESSION_OFFLINE_ERROR = '节点离线，恢复后可继续发送';
+
+/** 降级 steer 通道带引用上下文时的用户文案（与主进程 session:send 远端分支同文） */
+export const REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR = '远端会话暂不支持引用，请只发文字';
+
 /**
  * 节点短 id（>8 位掐头去尾）。自 stores/remote-session.view.ts 原样迁入——本模块为
  * 单源，旧 store re-export 兼容既有调用（该 store 由后续任务退役）。

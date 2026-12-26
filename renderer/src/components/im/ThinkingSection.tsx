@@ -22,9 +22,10 @@ interface Props {
   /** 正文回退（与 expandThinking 契约一致，零 text_delta 终态消息防洗白） */
   fallbackBody?: string;
   /**
-   * 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）：思考正文不出子节点，
-   * 占位段正文恒空——流式中显示「思考中…」（复用既有流式标签）、结束后显示
-   * 「思考过程」+ 右侧「远端未传输」，两种形态都不给展开箭头（无可展开正文）。
+   * 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）：思考正文不出子节点。
+   * 空占位（正文未并入本地思考）是纯标记——div 形态、无展开箭头，流式中显示
+   * 「思考中…」（复用既有流式标签）、结束后显示「思考过程」+ 右侧「远端未传输」；
+   * 正文被本地思考事件并入后回到 button 形态、展开箭头照常（远端未传输标记保留）。
    */
   placeholder?: boolean;
 }
@@ -43,6 +44,20 @@ export function ThinkingSection({
 
   // 占位段正文恒空（本地思考事件并入后才有字）——空正文只有非占位段才整体不渲染
   if (!content && placeholder !== true) return null;
+
+  // 空占位：无可展开正文——渲染成 div（无 button 语义、无展开箭头、点不动）；
+  // 正文被本地思考事件并入后落到下方 button 形态（箭头照常）
+  if (placeholder === true && content === '') {
+    return (
+      <div className="mb-2">
+        <div className="flex w-full items-center gap-1.5 rounded bg-status-violet-tint px-2 py-1 text-xs text-status-violet">
+          <Brain size={12} strokeWidth={1.75} aria-hidden className={isStreaming ? 'animate-pulse' : undefined} />
+          <span>{isStreaming ? '思考中…' : '思考过程'}</span>
+          {!isStreaming && <span className="ml-auto text-[11px] text-tertiary">远端未传输</span>}
+        </div>
+      </div>
+    );
+  }
 
   async function loadFullThinking(): Promise<void> {
     if (!messageId || fetching) return;
@@ -63,27 +78,19 @@ export function ThinkingSection({
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={() => {
-          // 占位段无可展开正文（远端未传输）——空正文时点击不展开
-          if (content === '') return;
-          setExpanded(!expanded);
-        }}
+        onClick={() => setExpanded(!expanded)}
         className="flex w-full items-center gap-1.5 rounded bg-status-violet-tint px-2 py-1 text-xs text-status-violet cursor-pointer"
       >
         <Brain size={12} strokeWidth={1.75} aria-hidden className={isStreaming ? 'animate-pulse' : undefined} />
         <span>{isStreaming ? '思考中…' : '思考过程'}</span>
         {truncated && <span className="text-[10px] text-tertiary">预览</span>}
-        {placeholder === true ? (
-          // 占位段：流式中不给右侧文字（呼吸图标已示意进行中）；结束后给「远端未传输」
-          //（spec 定值 11px text-tertiary）；两种形态都没有展开箭头
-          !isStreaming ? (
-            <span className="ml-auto text-[11px] text-tertiary">远端未传输</span>
-          ) : null
-        ) : (
-          <span className="ml-auto" aria-hidden>
-            {expanded ? <ChevronDown size={12} strokeWidth={1.75} /> : <ChevronRight size={12} strokeWidth={1.75} />}
-          </span>
+        {placeholder === true && !isStreaming && (
+          // 占位段（正文已被本地思考并入——空占位走上方 div 形态）的来源标记
+          <span className="ml-auto text-[11px] text-tertiary">远端未传输</span>
         )}
+        <span className="ml-auto" aria-hidden>
+          {expanded ? <ChevronDown size={12} strokeWidth={1.75} /> : <ChevronRight size={12} strokeWidth={1.75} />}
+        </span>
       </button>
       {expanded && (
         <div className="mt-1 max-h-[220px] overflow-auto rounded bg-surface-2 p-2 text-xs text-secondary">

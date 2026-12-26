@@ -700,4 +700,28 @@ describe('aggregateEvents：远端镜像思考占位（mirror）', () => {
     expect(result.thinking).toBe('想');
     expect(result.segments).toEqual([{ kind: 'thinking', text: '想', placeholder: true }]);
   });
+
+  it("镜像 'thinking' 事件（步 1 线协议形态：出口清洗对 thinking 与 thinking_delta 同分支）→ 同款占位段", () => {
+    const result = aggregateEvents([ev(1, 'thinking', { mirror: true, remoteSeq: 1 })]);
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it("legacy 'thinking'（非 mirror）维持现状：不产段、不进正文（不处理）", () => {
+    const result = aggregateEvents([ev(1, 'thinking', { delta: '旧形态' })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([]);
+  });
+
+  it('hasThinkingPlaceholder：占位段在场 → true；本地 thinking 回合（无占位段）→ false', () => {
+    const remote = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 1 }),
+      ev(2, 'text_delta', { delta: 'a', mirror: true, remoteSeq: 2 }),
+    ]);
+    expect(remote.hasThinkingPlaceholder).toBe(true);
+    const local = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'text_delta', { delta: 'a' }),
+    ]);
+    expect(local.hasThinkingPlaceholder).toBe(false);
+  });
 });

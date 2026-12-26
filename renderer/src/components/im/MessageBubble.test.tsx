@@ -19,8 +19,9 @@
 //   - 无图消息零变化（回归锁）+ 模块级缓存去重（同 path 只发一次 IPC）
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import type { ImMessage } from '../../ipc/types';
+import type { ImMessage, MessageEventRow } from '../../ipc/types';
 import type { StreamState } from '../../stores/stream.store';
+import { aggregateEvents } from '../../lib/stream-aggregator';
 import { __resetAssetDataUrlCacheForTests } from '../../lib/asset-data-url';
 
 // 可控 mock streams（测试注入 streaming entry）
@@ -213,6 +214,44 @@ describe('MessageBubble 已完成带富信息分支（A9：done 显示富信息�
     const msg = makeMsg('m1', { body: '已完成正文' });
     render(<MessageBubble message={msg} isSelf={false} senderName="协调员" />);
     expect(screen.getByTestId('agent-stream')).toBeInTheDocument();
+  });
+});
+
+// ── 远端镜像思考占位（远端会话 · 步 1 任务 10 修复波）──
+// 占位段不写 stream.thinking（mirror 思考事件无 delta 载荷）——done 后若只按
+// 平铺字段门控，气泡切到静态正文、ThinkingSection 整个不挂（「远端未传输」只在
+// 流式期间可见）。hasThinkingPlaceholder 并入门控：有占位段的远端回合在 done 后
+// 仍走 AgentStreamBubble。流按真实 aggregateEvents 产出（不用手搓形状）。
+describe('MessageBubble 远端镜像思考占位（done 后占位仍可见）', () => {
+  function mkAggEvent(seq: number, eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
+    return { id: `ev-${seq}`, messageId: 'm1', seq, eventType, payload, createdAt: seq };
+  }
+  function streamFromEvents(events: MessageEventRow[]): StreamState {
+    return { ...aggregateEvents(events), messageId: 'm1', startedAt: 1 };
+  }
+
+  it('远端回合（mirror thinking_delta + text_delta + final done）→ done 后仍走 AgentStreamBubble', () => {
+    mockStreams.clear();
+    mockStreams.set('m1', streamFromEvents([
+      mkAggEvent(1, 'thinking_delta', { mirror: true, remoteSeq: 1 }),
+      mkAggEvent(2, 'text_delta', { delta: '远端正文', mirror: true, remoteSeq: 2 }),
+      mkAggEvent(3, 'final', { status: 'done' }),
+    ]));
+    const msg = makeMsg('m1', { body: '远端正文', status: 'done' });
+    render(<MessageBubble message={msg} isSelf={false} senderName="子节点甲" />);
+    expect(screen.getByTestId('agent-stream')).toBeInTheDocument();
+  });
+
+  it('反向锁：本地纯文本回合（无占位段）done → 走静态正文（改前相同）', () => {
+    mockStreams.clear();
+    mockStreams.set('m1', streamFromEvents([
+      mkAggEvent(1, 'text_delta', { delta: '本地正文' }),
+      mkAggEvent(2, 'final', { status: 'done' }),
+    ]));
+    const msg = makeMsg('m1', { body: '本地正文', status: 'done' });
+    render(<MessageBubble message={msg} isSelf={false} senderName="协调员" />);
+    expect(screen.queryByTestId('agent-stream')).not.toBeInTheDocument();
+    expect(screen.getByText('本地正文')).toBeInTheDocument();
   });
 });
 

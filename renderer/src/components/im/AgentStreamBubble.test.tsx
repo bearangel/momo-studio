@@ -1448,3 +1448,41 @@ describe('AgentStreamBubble — 流状态不变量告警（诊断）', () => {
     expect(spy.mock.calls.filter((c) => String(c[0]).includes('[diag]'))).toHaveLength(0);
   });
 });
+
+// ── 远端镜像思考占位透传（远端会话 · 步 1 任务 10 修复波）──
+// renderSeg 必须把 seg.placeholder 透传给 ThinkingSection——删掉透传，空占位段
+// 因 content='' 被提前返回吞掉，以下两例都会红（透传回归锁）。
+describe('AgentStreamBubble：占位思考段透传', () => {
+  it('done 流的占位思考段 → 渲染「思考过程」+「远端未传输」', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'done',
+          text: '远端正文',
+          segments: [
+            { kind: 'thinking', text: '', placeholder: true },
+            { kind: 'text', text: '远端正文' },
+          ],
+        })}
+        message={makeMessage({ status: 'done', body: '远端正文' })}
+        senderName="子节点甲"
+      />,
+    );
+    expect(screen.getByText('思考过程')).toBeInTheDocument();
+    expect(screen.getByText('远端未传输')).toBeInTheDocument();
+  });
+
+  it('流式中的占位思考段（末段）→ 渲染「思考中…」', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'streaming',
+          segments: [{ kind: 'thinking', text: '', placeholder: true }],
+        })}
+        message={makeMessage()}
+        senderName="子节点甲"
+      />,
+    );
+    expect(screen.getByText('思考中…')).toBeInTheDocument();
+  });
+});
