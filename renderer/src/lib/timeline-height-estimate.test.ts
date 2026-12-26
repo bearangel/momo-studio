@@ -195,6 +195,34 @@ describe('estimateFlatRowHeight（对齐 2026-12-25 隔离夹具真机实测）'
     expect(h2).toBeGreaterThan(0);
   });
 
+  it('远端思考占位行（只有占位段、正文为空）不算空白行：按占位思考条 + 状态行估算（前置小项 D）', () => {
+    // 门控与 AgentReplyGroup / MessageBubble 的 hasStreamContent 同口径——
+    // hasThinkingPlaceholder 并入后，只有占位、正文为空的远端回合行仍走流渲染
+    //（ThinkingSection 占位行），估算不得把它当空白行算成 0 / 纯空气泡。
+    // 事件形状：mirror thinking（载荷 { mirror: true }）+ final done——聚合产物
+    // hasThinkingPlaceholder = true、segments = [thinking 占位]。
+    const id = 'ph-1';
+    const events = [
+      ev(id, 0, 'segment_boundary', {}),
+      ev(id, 1, 'thinking', { mirror: true }),
+      ev(id, 2, 'final', { status: 'done' }),
+    ];
+    const msg = makeMsg({ id, sender: 'perf-agent', body: '' });
+    const streams = streamFor(id, events);
+    // 自证聚合产物：占位段在场、thinking 平铺正文为空
+    const agg = streams.get(id);
+    expect(agg?.hasThinkingPlaceholder).toBe(true);
+    expect(agg?.thinking).toBe('');
+
+    // 回复组行（单行组）：组框 chrome 44 + 占位思考条 24 + 折叠边距 8 + 状态行 35（mt 8 + 27）
+    const [groupH] = estimateTimelineHeights(groupRows([msg]), { streams, viewportWidth: VIEWPORT_W });
+    expect(groupH).toBe(103);
+
+    // 独立行（同名分支）：名字行 + 气泡 chrome + 占位思考条 + 状态行
+    const [standaloneH] = estimateTimelineHeights(singleRow(msg), { streams, viewportWidth: VIEWPORT_W });
+    expect(standaloneH).toBe(103);
+  });
+
   it('系统事件卡 / 回执行 / 里程碑行：返回合理正数', () => {
     const sys = makeMsg({
       id: 'sys-1',

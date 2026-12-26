@@ -51,6 +51,7 @@ import {
   REMOTE_SESSION_TOO_OLD_ERROR,
   REMOTE_STEER_REQUIRED_MINOR,
 } from '../lib/remote-session';
+import { groupListWithTimeout } from '../lib/use-remote-session-hub';
 import { hubSupportsMinor } from '../lib/hub-capability';
 
 /**
@@ -741,14 +742,19 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // 远端分支不读 hub store：nodes / status / groups 只有工作组、设置、看板等视图
       // 挂载时才有人维护（useHubStore.init 的调用方），会话视图不碰——没开过那些页的
       // 运行里 store 恒空，会把在线对端误判离线、steer 降级成死路（先例：DelegatedTaskCard
-      // 的「不 init 则 hubProtoVer 恒 null」——生效性 ≠ 可见性）。发送时现取三份快照，
-      // 任一 IPC 失败原话抛出（MentionInput 既有「失败原话显示在输入框上方」路径）。
+      // 的「不 init 则 hubProtoVer 恒 null」——生效性 ≠ 可见性）。发送时现取三份快照。
+      // groupList 是 hub WS 往返（主进程默认 10 秒超时）：hub 在线但组清单失败 / 超时
+      // 不挡本来能直发的消息——2 秒短超时 + 失败兜底（lib/use-remote-session-hub 的
+      // groupListWithTimeout，输入框远端模式与状态胶囊共用同一份语义）。
+      // getStatus / getNodes 是本地读，失败照旧原话抛出。
       const [status, nodes, groupList] = await Promise.all([
         ipc.hub.getStatus(),
         ipc.hub.getNodes(),
-        ipc.hub.groupList(),
+        groupListWithTimeout(),
       ]);
-      const peerProtoVer = peerProtoVerOf(remote, groupList.groups);
+      // 组清单不可得（失败 / 超时）→ 对端版本未知，不调 peerProtoVerOf（未知不拦直发，
+      // 交给 RPC；hub 真离线时下方离线分支兜住）
+      const peerProtoVer = groupList === null ? null : peerProtoVerOf(remote, groupList.groups);
       if (remoteSendCapable(status.hubProtoVer, peerProtoVer)) {
         // 可直发不做离线判定——主进程预检会抛同一句离线文案
         return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
