@@ -377,6 +377,8 @@
 
 ### Task 6: 主节点会话摘要 `remote` 投影与三处闸
 
+> **实施期修订（2026-12-26，修复轮 1）：** ① 发送闸只看 `isRemoteBoundSession`（登记会话不在绑定表里，子节点应答器路径不受影响——不要加 `remoteOrigin` 旁路）；② `ensureRemoteBinding` 与启动回填**只给 `kind === 'task_execution'` 的会话写绑定、且永不抛**（会话行不存在或种类不符 → warn 跳过；回填 SQL 带 `EXISTS (sessions)` 与种类过滤）——`#T` 激活会把聊天会话写成任务的 `execution_session_id`，悬空链接是既有行为；③ 会话列表的远端投影走一次 `listRemoteBindings()` 的批量投影（`remoteInfoFromBinding(row)`），`remoteInfoOf(sessionId)` 只留给单会话调用方；`getRemoteBinding` 用按连接实例失效的预编译语句缓存。
+
 **Files:**
 - Create: `electron/src/main/im/remote-session-summary.ts`
 - Modify: `electron/src/main/im/session-ops.ts:138-178`（`SessionSummary`）、`:552-600`（`getSessionsForWorkspace`）、`:768-779`（切模型守卫）
