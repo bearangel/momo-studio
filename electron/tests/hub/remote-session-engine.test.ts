@@ -881,6 +881,85 @@ describe('syncForward 防死循环与不叠加', () => {
   });
 });
 
+describe('修复复审回归锁：日志去重、pageMaxSeq 下限与 gone 计时器', () => {
+  it('失败 → 成功落库一页 → 同类失败：第二次失败仍记一次', async () => {
+    const h = createHarness({ bindings: [makeBinding()] });
+    h.hubRequest
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'))
+      .mockResolvedValueOnce(makePage([1], { hasMore: false }))
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'));
+
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('非 RPC 错误按错误摘要分桶：不同摘要各记一次，同摘要不重复', async () => {
+    const h = createHarness({ bindings: [makeBinding()] });
+    h.hubRequest
+      .mockRejectedValueOnce(new Error('请求超时'))
+      .mockRejectedValueOnce(new Error('连接被重置'))
+      .mockRejectedValueOnce(new Error('连接被重置'));
+
+    await h.engine.syncForward('s-1');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('onProgress 换对端会话 → 清掉失败去重状态（同类失败再记一次）', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: 'rs-1' })],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', '对端拒绝'));
+    await h.engine.syncForward('s-1');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('pageMaxSeq 小于页内事件最大 seq（0 与 12）→ 游标推进到 12 并按 hasMore 续拉', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: false })],
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([12], { hasMore: true, pageMaxSeq: 0 }))
+      .mockResolvedValueOnce(makePage([13], { hasMore: false, pageMaxSeq: 13 }));
+
+    const result = await h.engine.syncForward('s-1');
+    expect(result).toBe(13);
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(
+      (h.hubRequest.mock.calls[1]![1] as { afterSeq: number }).afterSeq,
+    ).toBe(12);
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(13);
+    expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+  });
+
+  it('轮内置 gone → 摘掉已挂的计时器；onProgress 清掉 gone 后重挂', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('not_found', '会话不存在'));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.bindings.get('s-1')?.gone).toBe(true);
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(true);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    expect(h.bindings.get('s-1')?.gone).toBe(false);
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+  });
+});
+
 describe('轮询', () => {
   it('onViewed(true)：立刻同步一轮并按 REMOTE_POLL_MS 挂计时器；每触发一次同步一轮', async () => {
     const h = createHarness();
@@ -895,6 +974,24 @@ describe('轮询', () => {
     lastTimer(h).fn();
     expect(h.hubRequest).toHaveBeenCalledTimes(2);
     await drain();
+  });
+
+  it('被看着的会话计时器回调里端口同步抛错 → 不抛、记「同步轮异常」warn', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    const timer = lastTimer(h);
+
+    h.getBinding.mockImplementation(() => {
+      throw new Error('库读失败');
+    });
+    expect(() => timer.fn()).not.toThrow();
+    await drain();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('同步轮异常'),
+      expect.objectContaining({ sessionId: 's-1', error: '库读失败' }),
+    );
   });
 
   it('上一轮未完成时计时器到点 → 不再发请求', async () => {
@@ -1107,6 +1204,158 @@ describe('prepare', () => {
     expect(prepared).toBe(true);
     expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(2);
     expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+  });
+
+  it('等在途轮次那一路受 3 秒上限', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+    h.engine.onViewed('s-1', true);
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    expect(prepared).toBe(false);
+    const timeoutTimer = h.timers.find(
+      (t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS,
+    );
+    expect(timeoutTimer).toBeDefined();
+    timeoutTimer?.fn();
+    await p;
+    expect(prepared).toBe(true);
+
+    request.resolve(makePage([2], { hasMore: false }));
+    await drain();
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(2);
+  });
+
+  it('等在途轮次时对端会话换了 → 旧轮中止后为新会话再同步一轮', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({
+          remoteSessionId: 'rs-1',
+          lastRemoteSeq: 5,
+          historyExhausted: false,
+        }),
+      ],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    h.hubRequest
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+
+    const oldRound = h.engine.syncForward('s-1');
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(prepared).toBe(false);
+
+    await h.engine.onProgress('T-1', 'rs-9');
+    first.resolve(makePage([6], { hasMore: false }));
+    await oldRound;
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.hubRequest.mock.calls[1]![1]).toMatchObject({
+      sessionId: 'rs-9',
+      afterSeq: 0,
+    });
+    expect(prepared).toBe(false);
+
+    second.resolve(makePage([1], { hasMore: false }));
+    await p;
+    expect(prepared).toBe(true);
+    expect(h.bindings.get('s-1')?.remoteSessionId).toBe('rs-9');
+    expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(1);
+    expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+  });
+
+  it('预备内部抛错（getBinding 抛）→ prepare 不拒绝、记 prepare_rejected warn', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    h.getBinding.mockImplementation(() => {
+      throw new Error('库读失败');
+    });
+    await expect(h.engine.prepare('s-1')).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        sessionId: 's-1',
+        code: 'prepare_rejected',
+        error: '库读失败',
+      }),
+    );
+  });
+
+  it('hubRequest 以普通 Error 拒绝 → prepare 正常 resolve', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    h.hubRequest.mockRejectedValueOnce(new Error('连接被重置'));
+    await expect(h.engine.prepare('s-1')).resolves.toBeUndefined();
+  });
+
+  it('超时之后底层才拒绝 → prepare 不上抛也不重复处理', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+    const p = h.engine.prepare('s-1');
+    await drain();
+    const timeoutTimer = h.timers.find(
+      (t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS,
+    );
+    timeoutTimer?.fn();
+    await expect(p).resolves.toBeUndefined();
+
+    h.updateBinding.mockImplementation(() => {
+      throw new Error('写绑定失败');
+    });
+    request.resolve(makePage([1], { hasMore: false }));
+    await drain();
+    await drain();
+    const prepareRejected = vi
+      .mocked(logger.warn)
+      .mock.calls.filter(
+        (call) => (call[1] as { code?: string } | undefined)?.code === 'prepare_rejected',
+      );
+    expect(prepareRejected).toHaveLength(0);
+  });
+
+  it('prepare 悬着时 destroy 放走等待者并清 3 秒计时器', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ historyExhausted: false })],
+    });
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+    let prepared = false;
+    const p = h.engine.prepare('s-1').then(() => {
+      prepared = true;
+    });
+    await drain();
+    const timeoutTimer = h.timers.find(
+      (t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS,
+    );
+    expect(timeoutTimer).toBeDefined();
+    expect(timeoutTimer?.cleared).toBe(false);
+
+    h.engine.destroy();
+    await p;
+    expect(prepared).toBe(true);
+    expect(timeoutTimer?.cleared).toBe(true);
+
+    request.resolve(makePage([1], { hasMore: false }));
+    await drain();
+    expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
   it('3 秒上限盖住 locate：listPeerSessions 悬着时按时返回', async () => {

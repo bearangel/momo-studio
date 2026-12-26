@@ -2,9 +2,10 @@
 //
 // 远端会话引擎（远端会话 · 步 1，设计 2026-12-25 附录 B3）——纯逻辑、端口注入：
 // 定位（进度拍 / 对端会话清单补查）、一轮向前同步（循环拉 session.events 页直到
-// hasMore:false）、热时的轮询计时器与首屏 prepare。
-// 不 import electron / storage / agent / im / hub/index 的运行期模块（类型可用 import type）；
-// 所有读写经 RemoteSessionEnginePorts。日志只记会话 id、节点 id、序号与错误摘要，不记正文。
+// hasMore:false 或无进展）、热时的轮询计时器与首屏 prepare。
+// 除经 logger 引到 electron-log / paths 外，不 import electron / storage / agent / im /
+// hub/index 的运行期模块（类型可用 import type）；所有读写经 RemoteSessionEnginePorts。
+// 日志只记会话 id、节点 id、序号与错误摘要，不记正文。
 import type {
   RemoteBindingPatch,
   RemoteBindingRow,
@@ -55,7 +56,8 @@ export interface RemoteSessionEnginePorts {
 export interface RemoteSessionEngine {
   /**
    * 会话被看 / 不再被看。绑定行不存在时不记 viewed——绑定行稍后才建出来的会话不会自动变热，
-   * 接线方需要在绑定出现后再调一次。
+   * 接线方需要在绑定出现后再调一次。绑定行 gone 时记 viewed，但不同步、不挂计时器；
+   * gone 被清掉后（onProgress 换对端会话）由 onProgress 补挂。
    */
   onViewed(sessionId: string, viewed: boolean): void;
   onHubOnline(): void;
@@ -64,9 +66,9 @@ export interface RemoteSessionEngine {
   onProgress(taskId: string, remoteSessionId: string): Promise<void>;
   /** 未定位的绑定行：到对端的会话清单里按 delegationId / 标题找；返回是否绑上 */
   locate(sessionId: string): Promise<boolean>;
-  /** 一轮向前同步（从 last_remote_seq 拉到 hasMore:false）；返回本轮落库的最大 seq。离线 / 未定位 / gone / 失败 → 0 */
+  /** 一轮向前同步（从 last_remote_seq 拉到 hasMore:false 或无进展）；返回本轮游标推进到的序号。离线 / 未定位 / gone / 失败 → 0 */
   syncForward(sessionId: string): Promise<number>;
-  /** 首页 / 首同步：定位 + 必要时同步一轮；上限 3 秒返回 */
+  /** 首页 / 首同步：定位 + 必要时同步一轮；上限 3 秒返回。永不拒绝：内部失败只记日志 */
   prepare(sessionId: string): Promise<void>;
   markSent(sessionId: string): void; // 发送成功后调用：保持轮询
   destroy(): void;
@@ -108,9 +110,10 @@ export function createRemoteSessionEngine(
     code: string,
     message: string,
     meta: Record<string, unknown>,
+    bucketKey: string = code,
   ): void {
-    if (lastFailureCode.get(sessionId) === code) return;
-    lastFailureCode.set(sessionId, code);
+    if (lastFailureCode.get(sessionId) === bucketKey) return;
+    lastFailureCode.set(sessionId, bucketKey);
     warnLog(message, { sessionId, code, ...meta });
   }
 
@@ -227,6 +230,7 @@ export function createRemoteSessionEngine(
         historyExhausted: false,
       });
       lastRoundSeq.delete(sessionId);
+      lastFailureCode.delete(sessionId);
     }
     armPollingIfHot(sessionId);
   }
@@ -281,15 +285,15 @@ export function createRemoteSessionEngine(
     return true;
   }
 
-  function syncForward(sessionId: string): Promise<number> {
-    if (destroyed) return Promise.resolve(0);
-    if (ports.clientState() !== 'online') return Promise.resolve(0);
+  async function syncForward(sessionId: string): Promise<number> {
+    if (destroyed) return 0;
+    if (ports.clientState() !== 'online') return 0;
     const initial = ports.getBinding(sessionId);
-    if (initial === null || initial.gone) return Promise.resolve(0);
-    if (!isLocated(initial)) return Promise.resolve(0);
+    if (initial === null || initial.gone) return 0;
+    if (!isLocated(initial)) return 0;
     const nodeId = onlineNodeId(initial);
-    if (nodeId === null) return Promise.resolve(0);
-    if (syncing.has(sessionId)) return Promise.resolve(0);
+    if (nodeId === null) return 0;
+    if (syncing.has(sessionId)) return 0;
 
     syncing.add(sessionId);
     let roundRef: Promise<number> | null = null;
@@ -347,18 +351,22 @@ export function createRemoteSessionEngine(
           }
           if (err instanceof RpcRemoteError && err.code === 'not_found') {
             ports.updateBinding(sessionId, { gone: true });
+            stopPolling(sessionId);
             logFailureOnce(sessionId, 'not_found', '对端会话不存在（not_found），标记 gone', {
               nodeId,
               remoteSessionId,
             });
           } else {
-            const code = err instanceof RpcRemoteError ? err.code : 'error';
-            logFailureOnce(sessionId, code, '拉取事件失败', {
-              nodeId,
-              remoteSessionId,
-              afterSeq,
-              error: errorSummary(err),
-            });
+            const summary = errorSummary(err);
+            const isRpc = err instanceof RpcRemoteError;
+            const code = isRpc ? err.code : 'error';
+            logFailureOnce(
+              sessionId,
+              code,
+              '拉取事件失败',
+              { nodeId, remoteSessionId, afterSeq, error: summary },
+              isRpc ? code : `error:${summary}`,
+            );
           }
           break;
         }
@@ -396,7 +404,8 @@ export function createRemoteSessionEngine(
           break;
         }
 
-        const pageMaxSeq = page.pageMaxSeq;
+        // 不信任过小的 pageMaxSeq：游标取报告值与复制器口径（页内全部事件的最大 seq）的较大者
+        const pageMaxSeq = Math.max(page.pageMaxSeq, replicated.maxSeq);
         const progressed = pageMaxSeq > afterSeq;
         for (const id of replicated.touchedMessageIds) {
           if (!touchedSeen.has(id)) {
@@ -426,6 +435,8 @@ export function createRemoteSessionEngine(
               : {}),
           };
         }
+        // 成功落库一页后清掉失败去重状态，失败 → 恢复 → 同类失败仍会再记
+        lastFailureCode.delete(sessionId);
         if (progressed) afterSeq = pageMaxSeq;
 
         // hasMore:false → 追平；pageMaxSeq 不推进（含线上页为空）→ 无进展保护，停
@@ -509,6 +520,15 @@ export function createRemoteSessionEngine(
     const existing = inflight.get(sessionId);
     if (existing !== undefined) {
       await existing;
+      if (destroyed) return;
+      const afterWait = ports.getBinding(sessionId);
+      if (afterWait === null || afterWait.gone) return;
+      if (ports.clientState() !== 'online') return;
+      if (onlineNodeId(afterWait) === null) return;
+      if (!isLocated(afterWait)) return;
+      if (!afterWait.historyExhausted && !inflight.has(sessionId)) {
+        await syncForward(sessionId);
+      }
       return;
     }
     await syncForward(sessionId);
@@ -516,8 +536,14 @@ export function createRemoteSessionEngine(
 
   async function prepare(sessionId: string): Promise<void> {
     if (destroyed) return;
-    // 3 秒上限盖住整个首屏准备（含 locate）
-    await waitWithTimeout(prepareInner(sessionId));
+    try {
+      // 3 秒上限盖住整个首屏准备（含 locate）
+      await waitWithTimeout(prepareInner(sessionId));
+    } catch (err) {
+      logFailureOnce(sessionId, 'prepare_rejected', '首屏准备失败（忽略）', {
+        error: errorSummary(err),
+      });
+    }
   }
 
   function handleUnlocated(binding: RemoteBindingRow): void {
