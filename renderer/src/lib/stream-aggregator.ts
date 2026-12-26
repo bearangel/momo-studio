@@ -167,6 +167,15 @@ export interface StreamAggregator {
   readonly processed: number;
 }
 
+/**
+ * 流终态时仍未落定的派发段收敛成什么（F2）：`dispatch_bg:` 的后台委派走 gather 旁路，
+ * 仍未收割的收敛为 delegated（已派出）；同步 dispatch 才收敛 aborted。
+ * 「是否处于终态且未落定」由调用处判断——两处的状态来源不同（段上的状态 / Map 里的状态或缺省）。
+ */
+function convergeStaleDispatch(toolName: string): 'delegated' | 'aborted' {
+  return toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted';
+}
+
 /** 可续算折叠的内部实现（设计 2026-12-25 §4.1–§4.3）。 */
 class StreamAggregatorImpl implements StreamAggregator {
   // 折叠的内部状态：原 aggregateEvents 的局部变量
@@ -478,7 +487,7 @@ class StreamAggregatorImpl implements StreamAggregator {
         return { ...seg, result: pendingToolResult, success: false };
       }
       if (seg.kind === 'dispatch' && (seg.status === 'executing' || seg.status === 'queued')) {
-        return { ...seg, status: seg.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted' };
+        return { ...seg, status: convergeStaleDispatch(seg.toolName) };
       }
     }
     // F3：实时 UI 是用户可见面——正文剥离 <secrecy> 隐藏上下文（事件库原文保真不动）；
@@ -537,7 +546,7 @@ class StreamAggregatorImpl implements StreamAggregator {
       const raw = this.dispatchStatuses.get(start.callId);
       let status: AggregatedDispatch['status'] = raw ?? 'queued';
       if (pendingToolResult !== null && (raw === 'executing' || raw === 'queued')) {
-        status = start.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted';
+        status = convergeStaleDispatch(start.toolName);
       }
       return { ...start, status };
     });
