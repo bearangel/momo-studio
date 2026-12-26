@@ -697,3 +697,195 @@ export interface SessionEventsRes   { events: SessionEventWire[]; messages: Sess
 - **§8**：投影器的帧用例整体改为复制器的事件用例（B3 两张表逐行）；帧聚合器与帧页的用例作为既有查看器的回归保留。
 - **§11**：「工具芯片只有参数摘要与截断的结果」一条作废；新增「同步靠主节点每 500ms 拉取，界面上正看着的远端会话每秒两个请求」「主节点不看、也没刚发消息的远端会话不后台同步，重新打开时追平」「首次打开超长会话要按页顺序追平（每页 500 条事件），3 秒之后的部分边落边推」「镜像工具结果的『展开拉全量』若读本地 `tool_calls` 表则拉不到（镜像调用不在该表）」。
 - **§7.10 版本门**：读与写都要求 hub 与对端 ≥ 1.15；任一侧 < 1.15 时远端会话只读——只显示升级前已同步到本地的行与升级提示；对端协议版本取自组成员清单（`remote.groupId` 的组里该节点的 `protoVer`），**未知时不拦发送**（节点直连路由的会话没有组、对端版本无从得知）——交给 RPC，hub 拒绝时原话显示在输入框上方；**不回退到旧帧面板**（旧面板随本特性删除；升级 hub 前委派跟踪会话看不到实时画面，记入 §11 的过渡期限制）。
+
+### B5 执行期裁定（台账摘录，2026-12-26 / 27）
+
+步 1 按计划 `.docs/plans/2026-12-25-remote-session-parity-step1.md` 以子代理驱动的方式执行（每任务：实现者 → 评审 → 修复环），执行中控制者做的每条裁定都记在执行台账 `.superpowers/sdd/2026-12-25-remote-session-parity-step1/progress.md`（gitignored）。下面是其中全部 **Ruling** 的逐条摘录（按所在任务分组、全文顺序编号；格式「裁定了什么 — 为什么 — 代价」），供整分支评审与后续步 2 / 3 / hub 侧参考。纯过程性的事项（工作区、模型配额）只保留与代码相关的部分。
+
+**任务 前置**
+
+1. 基线里那一条 seatbelt 探针失败按已知环境失败处理、照常开工 — AGENTS.md 已登记为环境级既有失败、与本分支零相关 — 代价：若它其实是新回归，会被终门禁的「失败清单」比对漏掉一次（终门禁会逐条点名失败项，可兜住）。
+
+2. hub < 1.13 不做纯文本降级投影，远端会话只读并提示升级 hub（设计 §7.10 原表第三行在本计划内不实现） — 当前 pin 已是 1.14.0，兼容两版之前的 hub 不值得它的复杂度 — 代价：极老 hub 的用户升级前看不到远端会话历史；终门禁后写进设计稿附录 B。
+
+3. `session.open` 不在本计划（`SESSION_RPC` 只含 `send / stop`） — 它只服务步 3「直接新建」 — 代价：无（步 3 计划再加）。
+
+
+**任务 1**
+
+4. 末位迁移哨兵移交并入 Task 1（11 处哨兵改 100 + 099 用例 E 改 `toContain(99)` + 新测试补「100 是末位迁移」锁） — 计划漏写了本仓惯例（`099_momo_task_edit_tools.ts:10-11` 明文），属计划缺陷；哨兵是机械活、与迁移同提交最自然 — 代价：Task 1 的 diff 多出 11 个测试文件；后续若再加迁移照此办理。
+
+5. Important 2 照评审修（假计时器 + `toBeGreaterThan`） — 计划原文的 `updatedAt ≥ createdAt` 是我写错的断言，规格（Interfaces「同时 bump updated_at」）才是准绳 — 代价：无。
+
+6. `updateRemoteBinding` 对不存在的行保持静默 no-op（void） — 后续任务里「会话已被解散、绑定行随之级联」时引擎的回填更新不该抛错；调用方需要「行还在不在」时用 `getRemoteBinding` 先判 — 代价：调用方漏判时更新无声丢失（Task 8 的派单里带上这条）。
+
+
+**任务 2**
+
+7. worktree 建出来是游离 HEAD、分支 `feat/remote-session-parity` 并不存在（原生 worktree 工具的行为；任务 2 实现者回报时才发现） — 在当前 HEAD `87357fda` 处 `git branch feat/remote-session-parity HEAD && git switch`，此前六个提交全部锚到分支上，内容零改动；主检出仍在 `main@93843245` — 代价：无（若未发现，收尾时分支会缺失）。
+
+8. 任务 3 计划里「去掉 final 后思考帧 `streaming === true`」与设计 §6.3 矛盾，按设计订正（`streaming` 为真当且仅当最近事件是思考增量且消息未终态），并补「未终态的思考帧恒进 `openStarts`」 — 否则正文开始后思考事件滑出尾部重读窗口，主节点永远收不到「思考结束」 — 代价：无。
+
+9. `aggregateFrames / aggregateTail` 的线上输出保持不变（既有二十余条精确 `toEqual` 用例不改），`firstRowid` 改走 `aggregateFramesDetailed` 与 `TailAggregate.firstRowids` 两条旁路；`FrameEventRow.source` 在任务 3 可选、任务 4 填实 — 计划原文让两个既有函数直接返回带 `firstRowid` 的帧，会迫使既有用例全部改写 — 代价：多一个导出函数与一个映射字段。
+
+10. 设计 §8「旧断言『thinking 整族丢弃』改写为新语义」不执行——`ext` 关闭时思考事件照旧丢弃，该既有断言仍成立。
+
+
+**任务 3**
+
+11. 顾虑 1 接受——`MessageEventRow.eventType` 是主进程与渲染层的镜像契约，两端必须同提交修改（momo-boundary-rules 第 4 条），任务书的文件清单漏了它 — 代价：无。
+
+12. Task 3 的 Important（`think:` 锚点把整段思考行纳入 tick 重读跨度；未终态帧首距游标超过 `FRAME_ROWS_CAP = 2000` 时 `tickFrames` 把游标钉回 `readFrom + 1999`、该订阅的实时尾流冻结）不在任务 3 返工，并入任务 4 的窗口策略——每拍先取会话最大 rowid，读取窗起点取 `max(原 readFrom, maxSeq - rowWindowRows + 2)`，游标只朝前推进；窗口被裁掉头部的帧是截断视图，由任务 7 的尾缀规则跳过 — 既有机制本来就只对正文 + 工具行有此隐患，思考锚点让它从极端变成常态可达 — 代价：超过窗口上限的单个正文段在流式期间显示滞后到 final（终态全文权威）；计划已补入两条用例与一条规则（`a2404cae`）。
+
+13. 流式 `message` 帧登记进 `openStarts` 保留（评审评估：相对 `think:` 锚点只多锚 1 行，且让 `seq` 等于设计 §6.3 的「该消息首事件的 rowid」）。
+
+
+**任务 4**
+
+14. A（Important，数据安全）进任务 4 修复轮——向后页的聚合窗口上沿向后再读一段前探（至少 `TAIL_BATCH_MAX`），横跨 `fromSeq` 的帧因此聚整、被 `seq < fromSeq` 滤掉；探针改写成正式回归用例（A1 / A2 / A3）后删除 — 调用方投影器还会加三道守卫（收缩保护、按 callId 去重、向前翻历史时已有帧不缩），前探之外的续帧（一条帧静默超过前探长度后再继续）仍可能是半帧，由投影器兜底 — 代价：向后页每次多读一截。
+
+15. G 记为已知局限、不在本计划修 — 未终态帧首距游标超过窗口上限时被裁出的在途工具帧不上行（ext 关闭时改前同样如此：在途工具不进 openStarts、超过单拍余量即丢）；流式正文不受影响（新段在窗口内），历史翻页可完整取回；彻底修法是把尾部推送改成增量聚合（内存里保存未终态帧的状态、每拍只读新行），另行立项 — 代价：团队会话里一条在途工具前若积压超过 2000 行别的事件，该工具帧在实时流里缺失，直到翻历史才补回。
+
+16. Important 1 照评审修——删掉那道额外的生命周期帧剔除（调用方按行 id 幂等、`status` 只朝终态走，重复无害）；A2 改为断言 `msg:A` 存在且 `status === 'done'`；页边界拆开同消息帧组不在服务端处理（投影器幂等消化） — 那道剔除是修复轮里实现者自加的，与补充要求 7 的字面相反 — 代价：无。
+
+17. Important 2 照评审方向修——底边按「该帧归属消息在窗口首行之前的最后一个事件是不是 `text_delta`」判跨边（是则该段从窗口之前续过来、丢掉），归属消息从 frameId 推导（`<messageId>` 或 `<messageId>#n`；工具帧有 start 才成帧、天然整帧，不丢）；向前页首窗对所有「窗口内有行、`afterSeq` 之前也有行」的消息补齐，预算内补不齐的整条丢 — 窗口相对 `firstRowid` 只认得出窗口首行那一条跨边帧 — 代价：每页多一条按消息分组的存在性查询。
+
+18. Important 3——预算用尽且窗口全落在跨边帧内、凑不出整帧时回 `{ frames: [], hasMore: false }`（如实表示「到不了」，调用方按设计 §7.5「对端回空页则置 history_exhausted」收口），不再回 `hasMore: true` — 空页加 `hasMore:true` 是一个无法被满足的应答；默认预算 8 × 2000 行，触发面是单条消息超过 16000 个事件 — 代价：这种巨型帧之前的更早历史被标为翻尽（已知局限，记入设计附录 B）；计划原文「到上界仍不足则返回已有的整帧并 hasMore: true」订正为「有整帧则返回并 `hasMore: true`；一个整帧都没有则 `{[], hasMore: false}`」。
+
+19. Important 4——守卫只在 `openStarts` 非空（确有未终态帧钉住读窗）时抬窗；为空时沿旧公式每拍推进、不查 `MAX(rowid)` — 冻结只在有帧把读窗钉在游标之前时才发生，纯积压场景旧公式本就不冻 — 代价：无。
+
+20. **数据通道改为「原始事件复制」**——主节点不再消费帧；子节点新增一个按序号分页的只读方法 `session.events`（请求 / 应答，hub 透传，主节点在会话被看着或回合在途时每 500ms 拉一次，不另做推送），返回原始 `message_events` 行（思考事件只留类型与镜像标记、不带内容；steer 的 context 与派发嵌套标记剥掉）与消息头；主节点把事件原样落进本地 `message_events`（载荷加 `mirror: true` 与 `remoteSeq`），渲染由本机既有管线接管 — 帧协议是给只读查看器设计的显示投影：段号窗口相对、T-070 退化单帧、尾部每拍重读整窗，三轮修复每修一刀冒出下一处（半帧 / 冻结 / 生命周期帧丢失 / 段号错位），而设计 §4 不变量 1 的字面就是「副本按对端事件序号对齐」；换道后这些问题整类消失，工具参数与结果从「摘要 200 字 / 结果 800 字」变成全量 — 代价：任务 3 的帧增量与任务 4 的 ext 接线失去消费者（聚合器 ext 能力保留为默认关闭的可选能力，`view-server` 的 ext / agentLabel 接线删除）；任务 7（投影器）与任务 8（引擎）按新通道重写；hub 契约改为「一个透传方法」而不是「帧白名单放行」。
+
+21. 任务 4 继续收口（它对既有「查看节点工作空间」功能是净改进：历史可翻到头、深帧不再冻结），fix round 2 = N1 / N2 用「归属消息首事件进窗口」规则修（底边消息在窗口之前还有事件 ⇒ 续读到该消息首事件进窗或预算用尽，期间不因 `limit` 退出；预算用尽时该消息的正文帧整条不返回）+ 删除 `view-server` 的 ext / agentLabel 接线（换道后无消费者，旧查看器不该收到新帧种）+ 相应用例调整 — F1 夹具在 main 上四帧齐全、新代码下两段正文消失，是必须修的回归 — 代价：再一轮实现与复审。
+
+22. 本检出没有可用的 AOCI 索引（worktree 无 `aoci.txt` / `.aoci`；主检出的 `aoci.txt` 只有 1.4KB 骨架）——压缩恢复后的 Whole-Index 重载没有可加载的对象，建立索引不在本次任务范围，未调用任何 aoci 写入类工具 — 代价：无（收尾的 `aoci_maintain` 同样不适用，最终汇报时告知负责人）。
+
+23. 计划定稿时补四处换道后暴露的缺口——(1) `agents_json` 旧计划无人写值 → `session.events` 应答带对端成员快照 `agents`，引擎发现不同才写；(2) 步 1 取消「向前翻历史」（`beforeSeq` / `pullEarlier`）：首次同步从序号 0 按页追平，否则跨边界消息的早段事件后到会排在其晚段之后；`history_exhausted` 改记「首轮是否已追平」并按轮持久化（不按每页现算 `last_remote_seq === 0`）；(3) 定位保留设计 §7.5 的两个来源：进度拍 + 对端 `view.sessions` 补查（delegationId 精确匹配 → 标题相同 → lastSeq 最大），对端会话 id 变化时序号归零；(4) `session.events` 页加 2 MiB 字节上限 — 代价：引擎任务拆成 8（纯逻辑）与 8b（生产端口 + 接线），多一轮评审。
+
+
+**任务 5**
+
+24. **「事件序号」= 子节点 `message_events.rowid`**——真实 schema 里 `message_events` 的主键是 TEXT `id`，`seq` 列是单消息内序号（`UNIQUE(message_id, seq)`），跨消息全序只能是 `rowid`；线协议 `seq` / `afterSeq`、主节点 `remoteSeq`、绑定列 `last_remote_seq`、引擎与复制器里的「seq」一律指它（Task 4 的帧页按序号开窗本就用的 rowid）— AGENTS.md「架构关键点」里「`message_events.seq` 自增主键」一句与真实 schema 不符（既有文档漂移，Task 13 改准）— 代价：名字沿用 `seq`（迁移 100 的列名与 Task 5 已落地），靠注释与计划里的术语约束防混用。
+
+25. 实现者额外新增的 `tests/hub/session-server-ports.test.ts` 保留——生产端口的读取 / 字节上限 / 成员解析是本任务最容易出错的一段，任务书的测试清单漏列了它 — 代价：无。
+
+26. `SessionRemoteInfo` 加 `groupId`，渲染层经新增的 `peerProtoVerOf(remote, groups)` 从组成员清单取对端协议版本 — 摘要里原本没有组 id，而对端版本只存在于组成员清单（`HubGroupMember.protoVer`），输入框的「版本过低」占位无从判定 — 代价：摘要多一个字段。
+
+27. 对端协议版本**未知时不拦发送**（hub ≥ 1.15 即可发；对端版本已知且 < 1.15 才拦）— 节点直连路由（无组）的会话对端版本无从得知，按「未知即拦」会永远只读；hub 拒绝时原话显示在输入框上方 — 代价：对端确实过旧时用户看到的是一次失败的发送，而不是事前禁用。
+
+28. `session.*` 请求的 `groupId` 改为可选（绑定行 `group_id` 为空串的节点直连路由不带该键；应答器与 hub 的定向转发以 `targetNodeId` 为准）— Task 5 已按必填落地，类型改动并入 Task 7（它本就改 `session-wire.ts`）；Task 8 / 9 的引擎在空串时不带该键 — 代价：无。
+
+29. Task 6 的 `ensureRemoteBinding` 在「新建会话」与「复用既有会话」两条路径上都调（幂等：已有行不动）— 重试派发会复用升级前建的跟踪会话，只在新建路径写绑定会让这类会话永远绑不上 — 代价：无。
+
+30. 应答器核对请求方——`RequestEnvelope` 若带请求方节点 id，三个方法都在登记校验里核对它等于登记的 `owner_node_id`，不等按「未登记」应答（`not_found`，不暴露会话是否存在）；信封不带请求方则记入报告与代码注释（依赖 hub 侧鉴权）— `session_remote_owners.owner_node_id` 这列本就是为此而设，同组的其它成员不该读写别人的会话 — 代价：回环测试的 fake 要把 `from` 填对。
+
+31. 启动回填顺手给「登记会话里没有任何事件的 owner / system 行」各补一条 `direct_body`（幂等）— 否则升级时已在途 / 已完结的委派会话，升级前的用户指令与系统卡永远到不了主节点（`messages` 只随本页事件返回，无事件的行没有序号位置）；渲染层聚合器对 `direct_body` 无分支、原样忽略 — 代价：升级后首次启动多一次扫描。
+
+32. Critical / Important 的修法——回填只补缺（已登记的跳过，绝不覆盖 `group_id`）、逐条容错；两个启动调用收进一个可测的函数（各自 try/catch + warn），任何失败都不挡 `startClient` — 代价：无。
+
+33. 修复轮一并收三条小项——正文上限改按 UTF-8 字节（`SESSION_SEND_BODY_MAX` 的口径是字节，任务书用例也写「32769 字节」）；`agents` 四键投影的用例让 fake 多带一个键；脏 `payload_json` 不再静默成 `{}`（记 warn）— 代价：无。
+
+34. 对端的嵌套子 agent 行在主节点**平铺**复制（`parent_stream_session_id` 恒空、发送者按该行自己的实例解析）— 消息头不带嵌套信息，工具事件的派发嵌套标记已在子节点出口剥掉（设计 B2），主节点无从嵌套；平铺后按时间顺序各自成组，不丢数据 — 代价：对端团队会话的子 agent 回复在主节点不嵌套在派发它的工具芯片下（设计 §11 已知限制）。
+
+35. Task 6 的 `backfillRemoteBindings()` 在 `initHub` 里的调用同样包 try/catch + warn — 启动期任何回填都不得挡 `startClient`（Task 5 Critical 1 的同类）— 代价：无。
+
+
+**任务 6**
+
+36. Important 1 照评审修——删掉 `!input.remoteOrigin &&`，回到任务书的写法（闸只看 `isRemoteBoundSession`），并补一条有鉴别力的用例：绑定会话 + `remoteOrigin:true` → 抛「远端会话不能在本机发送」、零写入 — 子节点应答器只会对登记会话带 `remoteOrigin`，登记与绑定互斥，旁路是多余的一条写入通路 — 代价：无。
+
+37. `ensureRemoteBinding` 与启动回填**只给 `kind === 'task_execution'` 的会话写绑定、且永不抛**（会话行不存在 → warn 跳过；复用路径遇悬空的 `execution_session_id` 照旧静默返回 id，与改前一致）；回填 SQL 加 `EXISTS (sessions)` 与种类过滤 — `#T` 激活会把聊天会话写成任务的 `execution_session_id`（`task/activation.ts`），绑上一个带本地历史的聊天会话会被四道闸整体闸死；悬空链接是既有行为（解散跟踪会话不置空） — 代价：无。
+
+38. 摘要路径不引入新的 N+1——`getRemoteBinding` 用缓存的预编译语句，`getSessionsForWorkspace` 用一次 `listRemoteBindings()` 建 Map 做批量投影（`remoteInfoOf(sessionId)` 保留给单会话调用方）— 负责人的库里几千条会话是常态，逐会话 `prepare + get` 是可感知的列表加载成本 — 代价：无。
+
+39. 实现者自加的两条源码读取型锁收紧——`initHub` 锁改匹配「远端会话绑定回填失败」原文与其所在的 try / catch（不再用魔数窗口），名称改成「调用存在且包在 try/catch 里」；provider 装配锁断言数据源是 `hubGetPresenceNodes` 且取 `nodeName` — 原断言弱且对排版脆弱 — 代价：无。
+
+
+**任务 7**
+
+40. 评审 ⚠️「首次同步落到已有 legacy 投影行的会话时原始事件会重复落一遍」——前提不成立：旧远端面板（`RemoteSessionPanel`）只在内存里渲染帧、从未往主节点库写过镜像行，「hub < 1.13 纯文本降级投影」已裁定不做；主节点的跟踪会话里只有本地系统行（【发起方指令】/ 验收卡）与本地 owner 行，消息 id 与子节点的 UUID 不会相撞 — 代价：若日后发现有历史镜像行，补一次清理迁移。
+
+41. 评审 ⚠️「任务书写加两个应答解析函数、diff 只交付一个」——第二个 `parseSessionSendResponse` 属 Task 9（其 Files 行已列），Task 7 交付一个是正确的；任务书措辞勘误。
+
+
+**任务 8**
+
+42. 协议补一个字段 `SessionEventsRes.pageMaxSeq`——应答器给出**本页返回的原始行**（字节上限截断之后、清洗之前）的最大序号，空页为 0；解析器缺省时用页内事件最大 `seq` 补齐（旧子节点不带该字段）、非法值按不成形处理；引擎按 `pageMaxSeq` 推进游标与决定是否续拉（`pageMaxSeq <= afterSeq` 即无进展、停）— 否则「整页都是被清洗掉的事件」会让主节点卡死在同一个窗口；同时给循环补上无进展保护 — 代价：协议多一个字段（hub 透传应答、不校验形状，step 4 同步契约）。
+
+43. Important 1 照评审修——`await ports.hubRequest` 之后（成功与 catch 两条路）重读绑定行，`remoteSessionId` 与开轮时不同即中止本轮：不复制、不写绑定、不标 `gone`；`afterRound` 照常（前几页已落库）— 代价：每页多一次绑定行点查（已缓存预编译语句）。
+
+44. Important 3——引擎记住在途轮次的 Promise（`Map<sessionId, Promise<number>>`，`finally` 摘除），`prepare` 等它（仍受 3 秒上限）；`syncForward` 的「不叠加」不变 — 代价：无。
+
+45. Important 2——引擎直接 `import { logger } from '../logger'`（同目录 `delegation-runner` / `mirror-applier` / `tracking-session` 的惯例），测试 `vi.mock` 掉 logger；「纯逻辑」约束不排除 logger（它只是 electron-log 的 scope 与传输配置）— 代价：无。
+
+46. 修复轮一并收的小项——多页中途失败的锁用例（已落库页推进、失败页不推进、返回已落库最大 seq）；空闲轮询不写绑定行（三个可选键都没有且游标不动时跳过，免得被看着的会话每秒两次 `UPDATE`）；`gone` 会话不挂计时器；`prepare` 的 3 秒上限盖住 `locate`；`handleUnlocated` 的拒绝分支记 warn；失败日志按（会话, code）去重；`onViewed(true)` 遇无绑定行的行为写进接口注释；标题匹配对空标题设防 — 代价：无。
+
+47. 第 2 轮一并收六条小项——恢复 `async` 并补锁（被看着的会话挂着计时器时让 `getBinding` 抛，计时器回调不抛、`logger.warn` 收到「同步轮异常」）；失败去重在成功落库一页后清、换对端会话时一并清、非 RPC 桶把错误摘要并进 key；`prepare` 永不拒绝（`fail` 分支记一条 warn 后正常返回，接口注释写明）；游标取 `max(page.pageMaxSeq, 页内事件最大 seq)`（用 `replicated.maxSeq`——对端报小不卡死，正确对端下逐值相同）；`gone` 时摘计时器；`prepare` 等完在途轮次后重读绑定、未追平且无在途时在同一个 3 秒上限内再同步一轮；补两条锁（`prepare` 悬着时 `destroy`、等在途轮次那一路的 3 秒上限）；四处注释改准 — 代价：再一轮实现与复审。
+
+
+**任务 8b**
+
+48. Important 1 照评审修——`onHubOnline()` 的调用挪进 `onHelloSnapshot`（`presenceSeed = …` 与 `broadcastPresenceSeed` 之后；每次连接的 hello 都会回调）；源码锁改断言它落在 `onHelloSnapshot` 里快照写入之后；补一条行为锁（假 client：先 `onStateChange('online')` 再 `onHelloSnapshot([对端])`，库里有未定位绑定 → `view.sessions` 被请求）— 设计把「hub 上线」列为补查的三个时机之一，接到快照之前等于没接 — 代价：无。
+
+49. 修复轮一并收三条小项——① `tests/hub/manager.test.ts` 文件级 `vi.mock` 掉引擎端口模块（或绑定仓库），11 例既有用例不再靠被吞的异常通过，`safelyRunRemoteSessionHook` 作为「hub 事件分发不因引擎失败而中断」的边界保留；② `replicate` 端口处理 `flush()` 的返回值：先冲掉积压（失败即抛、不复制——否则重拉会重复落事件），复制后再冲（失败即抛）——引擎按「复制失败」处理、游标不推进；③ 补一条锁：镜像的 `thinking_delta { mirror:true }`（没有 `delta`）不会被事件缓冲的相邻合并重建载荷、`mirror` / `remoteSeq` 完整保留 — 代价：无。
+
+50. 接受 `event-buffer.ts` 合并条件的 `mirror !== true` 守卫 — 镜像事件载荷带 `mirror` / `remoteSeq`，D5 相邻合并会重建载荷；守卫只排除 `payload.mirror === true` 的事件、本地事件不带该键、行为逐字不变（`tests/agent` 371 文件口径下全绿）— 代价：共享缓冲多一个条件（复审核实本地合并用例未变）。
+
+51. 转入 Task 9 的前置小项（单独一个 commit，随其评审包核）——① 任务 8 残留：`after_round` 的失败去重清桶挪到 finally 里 afterRound 没抛之后；`gone` 时只摘计时器、不动 `sentAt`；(e) 的负向分支补锁（在途轮次已追平 → 不发第二个请求；`await existing` 路径上 `destroy` 后不再发请求）；两处注释残留；`tick` / `armPollingIfHot` / `onViewed` 里同步端口调用的兜底（try/catch → logger.warn）+ 一条锁；② `tests/hub/client.test.ts` 补「成功 hello 时 `onStateChange('online')` 先于 `onHelloSnapshot`」的次序锁（新接线两次依赖这个次序，现在没有任何测试锁住）；③ 任务 8b 残留：源码锁改为断言整个 `onStateChange` 回调块不含 `onHubOnline`、锁文件头注释改准 — 代价：无。
+
+
+**任务 9**
+
+52. Important 1 照评审的方向修——把 `PLACEHOLDER_TITLE` 与 `applyFirstMessageTitle`（含标题截断）抽成只依赖 `storage/db` 的叶子 `im/session-title.ts`；`session-ops.ts` / `session-naming.ts` 改为从叶子 re-export（`session-service.ts` 等调用点不动）；端口模块 import 叶子 — 比「端口闭包内调用期动态 import」结构更干净，且不留一条运行期才暴露的依赖 — 代价：多一个小文件与两处 re-export。
+
+53. 修复轮一并收八条小项——`send` 预检在 `await peerProtoVer` 之后重读绑定行（对端会话 id / 节点变了抛 `notReady`——与同步轮「在途核对绑定身份」同口径）；急停的 `isRemoteSession` 为真而 `remoteStop` 未装时抛「未装配」（不静默返回 0/0）；`tick` 兜底的 warn 走 `logFailureOnce`；同轮「页 1 成功、页 2 失败」时失败桶不被清（本轮有过失败就不清）；`gone` 只摘计时器的用例补一条时钟拨过 `REMOTE_SENT_HOT_MS` 的反向锁；`session:setRemoteViewed` 校验参数、hooks 未装配时与其它远端分支抛同一句、`RemoteSessionHooks` 删掉无人读的 `stop`；`manager.test.ts` 的端口替身加 `satisfies RemoteSessionEnginePorts`；引擎文件头补「发送与停止」— 代价：无。
+
+54. 实现者改用 `opencode/deepseek-v4.1-flash-free`（同一个模型、免费通道，不占 GLM 额度）续做任务 9 修复轮与后续任务，直至阿里配额重置；该通道不可用时回落 `zhipuai-coding-plan/glm-5.3-flash`；评审仍用 GLM-5.4 — 负责人定的分工是「按模型」而不是「按提供方」，换通道不改变写代码的模型 — 代价：免费通道的限流未知。
+
+55. `session-server-ports.ts` 出环的修法——重依赖改为**启动期动态 import 预加载**（`bootRemoteSessionChildSide` 异步化：先 `Promise.all` 动态 import 五个模块存进模块级引用，再装挂钩与回填；`hub/index.ts` 的 `session.*` 路由在分发前 `await` 这次预加载；未加载时端口抛明确错误）— `SessionServerPorts` 的同步接口与纯应答器的测试不动；经 `hub/index.ts` 注入会给大环新增环内边（`hub/index` 与 `agent/*` 同在环里），同口径仍不过 — 代价：启动多一次预加载（模块此时多已加载，微秒级）。
+
+56. 导入环门禁的口径自此写明——源码口径（静态值导入 + 值 re-export、跳过 `import type` 与 `import()`）四个既有环，成员**只减不增**、新增环内边 0 条；本分支新增的模块不得出现在任何环里；用 `.superpowers/sdd/2026-12-25-remote-session-parity-step1/import-cycle-scan.mjs` 复核（Task 4–8b 的新模块已核：除 `session-server-ports.ts` 外都不在环里）
+
+57. 接受预加载串行 await 的偏差（模块在启动期多已加载、串行各 < 1 秒；并行形态在测试运行器下死锁无解）与「加载失败后允许重试」— 代价：启动多几次微秒级的 await。
+
+58. 导入环扫描脚本入库——Task 13 把它作为 `electron/scripts/import-cycle-scan.mjs` 提交（带文件头说明与用法），计划全局约束里的路径随之改指仓库内路径 — 这条门禁此前只靠人记得去算，这次的缺口正源于此；gitignored 的一次性脚本在别的检出里找不到 — 代价：多一个 150 行左右的脚本。
+
+
+**任务 10**
+
+59. Important 1 照评审修——`AggregatedStream` 加 `hasThinkingPlaceholder`（`segments.some(s => s.kind === 'thinking' && s.placeholder === true)`），并进两处门控与 `AgentReplyGroup` 的 memo 键串；补 `MessageBubble` / `AgentReplyGroup` 级行为锁（`thinking_delta{mirror}` + `text_delta{mirror}` + `final{done}` → 渲染出「远端未传输」）— 任务书的 Files 没列这两个文件，是计划缺口 — 代价：本地流逐字不变的前提下多一个派生布尔。
+
+60. Important 2——聚合器加 `case 'thinking'`，与 `thinking_delta` 共用 `mirror === true` 分支（非 mirror 的 legacy `thinking` 维持现状）；补用例。
+
+61. 修复轮一并收五条小项——降级（`task.steer`）路径带引用时抛「远端会话暂不支持引用，请只发文字」（与直发路径主进程的人话拒绝对称，不静默丢 `context`）；hub 离线且无降级通道时抛「节点离线，恢复后可继续发送」而不是「版本过旧」；store 层补一条对端版本路径的行为锁（groups 里对端 `protoVer '1.14.0'`、hub `1.15.0`、out 任务 → 调 `steer`）；`AgentStreamBubble` 的 `placeholder` 透传补回归锁；`ThinkingSection` 的空占位渲染成 `<div>`（不是点不动的 `<button>`）、非空占位给箭头；RED 证据贴原始输出不摘录 — 代价：再一轮实现与复审。
+
+62. Task 10 第 2 轮——`sendMessage` 的远端分支在发送时**现取快照**：`Promise.all([ipc.hub.getStatus(), ipc.hub.getNodes(), ipc.hub.groupList()])`，`online` = hub 状态为 online 且在线节点表含对端，`sendCapable` 由快照现算；任一 IPC 失败则原话抛出（显示在输入框上方）；不再读 `hub.store` / `hub-group.store` — 「生效性 ≠ 可见性」的既有教训（2026-12-06 / 12-14 两次实录）：判定用的数据源必须是新鲜的，不能依赖「恰好有别的视图初始化过 store」— 代价：发送时多三个轻量 IPC。
+
+63. Task 11 的输入框远端模式沿用同一原则——挂载时保证 hub store 已 `init()`（状态 + 在线节点订阅）并拉一次组清单，`online` / `sendCapable` 从 store 现算；打开会话 / 聚焦时刷新。
+
+64. 转入后续任务的小项——Task 11 前置：`timeline-height-estimate.ts` 的门控跟上 `hasThinkingPlaceholder`（回复组行与独立行两处 + 一条占位行用例）；Task 12：镜像行（`source === 'hub'`）不挂 `ChangesChip`；Task 13：主进程 `eventType` 并集补 `'thinking'` 与两端对齐（或加同步锁）、跨端文案 / 谓词的同步锁候选交整分支终审。
+
+
+**任务 11**
+
+65. Important 1 照评审修——本地读（`getStatus` + `getNodes`，决定 `online`）先到先应用，`groups` 单独到达再合并；首份本地快照到达前胶囊不渲染那两句文案、输入框不按离线禁用（`loaded` 三态）— 这与前置小项 (A) 是同一类问题换到了首帧 — 代价：hook 多一个状态位。
+
+66. Important 2——夹具给一条命令与一个可用成员，键入 `/` `@` `#` 断言三个组头都不出现；以变异自证（去掉 `MentionInput.tsx` 的远端短路 → 必红），原始输出贴进报告。
+
+67. 修复轮一并收十条小项——① 补 `lib/use-remote-session-hub.test.ts`（presence 增删、断线→重连、快照 reject 至少三条）；② hook 改调单源 `remoteOnline`、不手抄；③ 快照加世代号（事件之后丢弃旧世代的 `refresh` 结果）；④ `groupListWithTimeout` 清定时器、并从 hook 模块挪到 `lib/` 叶子（`session.store.ts` 在反向 import 一个 hook 模块）；⑤ 远端模式关掉粘贴图片 / 拖入文件 / 拖拽遮罩（设计 §7.5：输入框不提供引用入口是第一道、主进程拒绝是兜底）；⑥ 删除留下的僵尸——`lib/resolve-tracking-task.ts` 整个模块、`composer-drafts.ts` 的 `saveSteerDraft` / `loadSteerDraft` 与 `steerDrafts` 仓、`globals.css` 的 `.remote-stream-cursor` / `remote-cursor-blink`、`HumanRequestPanel` 的 `onAcceptanceFullscreenChange` 孤儿 prop（逐项 grep 证零消费者再删）；⑦ 未绑定提示对本机任务会话有一帧误闪（`executionTask` 异步反查未返回时）——判定落定前渲染中性的「正在定位执行会话…」而不是未绑定提示；⑧ 芯片的空串模型名按「没有」处理（分支既定口径）；⑨ 头部顺序补「状态胶囊在模型芯片之前」的断言、「页面文本不含补充指令」那条恒真断言改成有效的；⑩ 行高估算用例的推导注释改准 — 代价：再一轮实现与复审。deferred：两个 hook 实例各取一份快照（量级可忽略）。
+
+68. Task 11 第 2 轮——N-1 远端下传空函数（`onDropFiles={() => {}}` / `onPasteImage={() => {}}`）让 `RichComposer` 走到 `preventDefault`，补 `defaultPrevented` 锁（拖放与粘贴各一条）；N-2 `#` 键入后先 `await act`、按 `#T-9 · 委派任务甲` 断言，并补一条非远端会话的正向对照；N-3 状态事件的 `setSnapshot` 带 `loaded: true`；N-4 `getStatus` 悬停时同步断言无状态胶囊、编辑面可写、无离线占位；N-5 pending 窗口照常渲染 `<MessageList />`、只压住未绑定提示（任务会话互切不再重挂）；N-6 超时用例改成「推进 2.1 秒后 groupList 才返回 → peerProtoVer 仍 null」+ `vi.getTimerCount() === 0`；N-8 两处文档改准 — 代价：再一轮实现与复审。
+
+
+**任务 12**
+
+69. 转入 Task 13 的前置小项（renderer，单独一个 commit）——① 卡片级 `drop` 收窄为「`dataTransfer` 带文件时才 `preventDefault`」（Task 12 前置小项的「一律拦截」把往编辑面拖入文字 / URL 的原生插入也禁掉了——main 既有的可用行为，按回归处理；补一条「文字拖入不被拦截」的锁）；② 远端成员浮层的行与时间线同名同头像（名字经 `remoteDisplayName` 本地优先、头像取本地同 slug 成员 emoji 回落 Bot）；③ `MessageList.test.tsx` 的远端名字断言让本地名与对端名不同以获得鉴别力；④ `remote-operator:unknown` / `remote-agent:unknown` 登记进名字 Map；⑤ 测试夹具里的 `as never[]` / `as never` 改成显式 `Partial<AgentDefinition>` 工厂 — 代价：无。
+
+70. Task 13 拆成三步——13a（实现者）：前置小项 + 回环集成测试 + 事件类型并集两端对齐 + 导入环扫描脚本入库 + 定向测试；**并入 main**（实现者解冲突）；13c：在并入后的代码上跑一遍全量门禁（先重建 dist）；13b（控制者）：文档回填 — 全量门禁在并入 main 之后只跑一遍，省掉一次 10 分钟级的全量 — 代价：无。
+
+
+**任务 13a**
+
+71. 回环采用第三种做法——**子节点一侧真库、主节点一侧内存仓库**：同一个测试库里放子节点会话 `s-child`（消息与事件）与主节点会话行 `s-master`（空）+ 它的绑定行；主节点一侧用**真引擎 + 真解析器 + 真复制器**，但把主节点写消息 / 事件的仓库端口换成测试内的内存实现（`replicate` = `replicateEvents(…, 内存 ports)`；`getMessage` / `insertOwnMessage` / `pushMessageRow` / `afterRound` 同样换成内存版）— 主节点自己的 owner 行 id 也等于 `clientMessageId`、与子节点同库必撞主键；实现者的甲（进程内切换两个库连接）会踩到仓库模块的模块级预编译语句缓存与事件缓冲单例（本仓测试套件从来是一个文件一个库，切换连接这条路径没人走过）；乙丢掉的恰是回环独有的价值（主节点行与事件的端到端断言）— 代价：主节点一侧的 SQL 落库不在回环里（已由 Task 7 / 8b 的真库单测覆盖），内存仓库需忠实实现八个仓库端口的语义（约 60 行）。
+
+72. 回环用例 ⑥（开机清扫）取消——主节点行不在库里，测不到；`sweepStaleStreaming` 跳过 `source='hub'` 已由 Task 2 的变异自证锁住。其余五个用例的行 / 事件断言落在内存仓库上；用例 ② 在 `syncForward` 之前先 `getEventBuffer().flush()`（子节点的 `direct_body` 事件经生产事件缓冲落库）。
