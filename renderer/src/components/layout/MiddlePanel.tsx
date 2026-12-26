@@ -19,11 +19,11 @@ import { TaskProgressButton } from '../im/TaskProgressButton';
 import { InFlightPanel } from '../im/InFlightPanel';
 import { SessionTargetCapsule } from '../im/SessionTargetCapsule';
 import { SessionModelChip } from '../im/SessionModelChip';
+import { RemoteSessionPill } from '../im/RemoteSessionPill';
 import { RightDock } from './RightDock';
-import { RemoteSessionPanel } from '../hub/RemoteSessionPanel';
-import { RemoteSessionStatusInline } from '../hub/RemoteSessionStatusInline';
 import { boardOrigins } from '../../lib/board';
 import { isLocalExecution } from '../../lib/is-local-execution';
+import { isRemoteSession } from '../../lib/remote-session';
 import { useHubStore } from '../../stores/hub.store';
 import { useHumanStore } from '../../stores/human.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -88,12 +88,11 @@ export function MiddlePanel() {
   const [showMembers, setShowMembers] = useState(false);
   // 0-ws 兜底引导的新建对话框开关（T2：Dialog 形态取代嵌入表单）
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
-  // 验收卡满屏（V1）：切会话即还原
-  const [acceptanceFullscreen, setAcceptanceFullscreen] = useState(false);
-  // 2026-11-19 任务会话形态分流：执行节点==本节点 → 本地形态（MessageList +
-  // 待验收轻提示 + 底部输入框；本机执行会话不渲染验收卡——裁决归看板，见下方
-  // LOCAL_TASK_EXCLUDED_KINDS）；目标为其它节点 → RemoteSessionPanel（跨节点跟踪）。
-  // 判定键 = 委派目标 vs 本节点 id（hub status 快照；快照未拉取时兜底拉一次）
+  // 2026-11-19 任务会话形态分流 + 2026-12-26 远端会话统一（任务 11）：远端绑定会话
+  //（remote 投影在场）与普通会话同构（MessageList + 输入框）；未绑定的 out 会话
+  //（hub 离线补不了绑定、或绑定回填之前建的）渲染居中过渡提示——旧远端面板
+  // 已随旧帧面板下线。判定键 = remote 投影（不再看委派路由）。
+  // 判定 needs 本节点 id（localExecution）→ hub status 快照缺时兜底拉一次
   const hubStatus = useHubStore((s) => s.status);
   const activeSessionKind = useSessionStore((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.kind ?? null);
   // 任务行按 executionSessionId 精确直查（archived:'all'）——不依赖 task.store
@@ -211,11 +210,19 @@ export function MiddlePanel() {
   // im 视图：会话列表在 ViewSidebar，主区 = 消息流 + 工具条 + 输入框 + 成员浮层（按需）
   if (activeView === 'im') {
     const activeSession = sessions.find((s) => s.id === activeSessionId);
+    // 未绑定的委派跟踪会话（out 但 remote 投影缺——hub 离线补不了绑定等）：旧面板
+    // 下线后仍要有东西可看——居中过渡提示 + 只读输入框（MentionInput 的
+    // trackingReadOnly 分支按 summary.readOnly 承担）
+    const legacyTracking =
+      activeSession !== undefined &&
+      activeSession.kind === 'task_execution' &&
+      !localExecution &&
+      !isRemoteSession(activeSession);
     return (
       // relative：RunPanel 窄屏底部抽屉（absolute inset-x-0 bottom-0）的定位祖先
       <div className="relative flex-1 flex min-w-0">
         <div className="flex-1 flex flex-col min-w-0 relative">
-          {/* 会话头部：会话名 + 对象胶囊/团队徽标 + 模型芯片 + 工具上限徽标（收起时首位停靠恢复按钮） */}
+          {/* 会话头部：会话名 + 对象胶囊/团队徽标 + 状态胶囊 + 模型芯片 + 工具上限徽标（收起时首位停靠恢复按钮） */}
           <div className="flex items-center gap-2 px-4 py-2 border-b border-subtle bg-surface-1">
             <SidebarRestoreButton />
             <span className="min-w-0 max-w-[46%] truncate text-sm text-primary">
@@ -223,7 +230,8 @@ export function MiddlePanel() {
             </span>
             {/* 空会话对象快切 / 有消息只读胶囊（spec 2026-12-14 §3.3；2026-12-24 起任务执行会话也由胶囊
                 承载对象与所属团队——恒只读态，点击打开成员浮层：委派生成的执行会话里标题旁的标签可点）。
-                只读跟踪等无成员无团队的会话由胶囊自身返回 null，不占位 */}
+                只读跟踪等无成员无团队的会话由胶囊自身返回 null，不占位；远端绑定会话由胶囊渲染
+                只读「节点 · 工作空间」形态（任务 11，设计 §9 第 1 项） */}
             {activeSession && (
               <SessionTargetCapsule
                 session={activeSession}
@@ -232,14 +240,15 @@ export function MiddlePanel() {
                 onOpenMembers={() => setShowMembers(true)}
               />
             )}
+            {/* 远端连接状态胶囊（任务 11，设计 §9 第 2 项；前身旧状态内联已下线）：
+                仅远端绑定会话渲染——在线「实时」/ 离线「已断开 · 重连后恢复」 */}
+            {activeSession && isRemoteSession(activeSession) && <RemoteSessionPill session={activeSession} />}
             {/* 会话临时模型入口（spec 2026-12-15 §9.3；2026-12-24 负责人反馈起本地任务执行会话同样渲染）：
-                对象胶囊右侧的带边框芯片——普通会话与本地任务执行会话都出，只读（委派跟踪）会话不出；
+                对象胶囊右侧的带边框芯片——普通会话与本地任务执行会话都出；远端绑定会话出只读芯片
+                （显示对端主智能体的模型，SessionModelChip 自身的远端分支，任务 11）；
                 没有成员时芯片自身返回 null。胶囊在空会话才能换对象（仅普通会话），芯片任何时候可用 */}
             {activeSession && !activeSession.readOnly && (
               <SessionModelChip session={activeSession} />
-            )}
-            {activeSession?.kind === 'task_execution' && !localExecution && activeSessionId && (
-              <RemoteSessionStatusInline sessionId={activeSessionId} />
             )}
             <span className="flex-1" />
             {activeSessionId && <RoomToolBudgetBadge sessionId={activeSessionId} />}
@@ -251,29 +260,23 @@ export function MiddlePanel() {
           {localExecution && executionTask !== null && activeSessionId ? (
             <LocalAcceptanceNotice sessionId={activeSessionId} taskId={executionTask.id} />
           ) : null}
-          {activeSession?.kind === 'task_execution' && !localExecution ? (
-            <RemoteSessionPanel
-              sessionId={activeSession.id}
-              workspaceId={activeSession.workspaceId}
-              footerExpanded={acceptanceFullscreen}
-              footerSlot={
-                activeSessionId ? (
-                  <HumanRequestPanel
-                    sessionId={activeSessionId}
-                    onAcceptanceFullscreenChange={setAcceptanceFullscreen}
-                  />
-                ) : null
-              }
-            />
+          {/* 未绑定的 out 会话（remote 投影缺）：过渡提示——绑定自动补齐后即转本地同款 */}
+          {legacyTracking && activeSession ? (
+            <div
+              data-testid="remote-session-unbound"
+              className="flex min-h-0 flex-1 items-center justify-center px-6"
+            >
+              <p className="max-w-md text-center text-sm text-tertiary">
+                此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联
+              </p>
+            </div>
           ) : (
-            <>
-              <MessageList />
-            </>
+            <MessageList />
           )}
           {/* 会话请求面板（任务生命周期 v2 T22）：composer 上方唯一人工行动入口，
-              未决时出现；普通会话在此挂载；任务执行会话经 RemoteSessionPanel 的
-              footerSlot 承载（流域 → 动作区 → 指令输入框，spec §12.3） */}
-          {activeSessionId && !(activeSession?.kind === 'task_execution' && !localExecution) && (
+              未决时出现。普通会话、本地任务执行会话、远端绑定会话与未绑定跟踪会话
+              一律挂载（旧远端面板的 footerSlot 承载已随面板下线） */}
+          {activeSessionId && (
             <HumanRequestPanel
               sessionId={activeSessionId}
               // 本机执行会话（2026-11-19）：验收卡不出现——本地执行无跨节点交付
@@ -284,10 +287,10 @@ export function MiddlePanel() {
               excludeKinds={localExecution ? LOCAL_TASK_EXCLUDED_KINDS : undefined}
             />
           )}
-          {/* 输入面：普通会话与本机任务会话同构（消息即与执行 agent 对话——执行中
-              车道被占时 RouterService 自动走 steer 注入）；远端跟踪会话的输入面
-              是面板内 steer composer */}
-          {!(activeSession?.kind === 'task_execution' && !localExecution) && <MentionInput />}
+          {/* 输入面：普通会话、本地任务会话与远端绑定会话同构（远端会话进入 MentionInput
+              的远端模式——无工具按钮、占位按连接状态收敛，任务 11）；未绑定跟踪会话
+              走 trackingReadOnly 只读占位 */}
+          <MentionInput />
           {showMembers && activeSessionId && (
             <>
               {/* 透明 backdrop：点击关闭浮层（仅覆盖 chat 列，不影响 RoomList） */}

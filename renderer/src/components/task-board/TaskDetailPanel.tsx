@@ -74,7 +74,7 @@ import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { showToast } from '../ui/Toast';
 import { UnavailableMemberTag } from '../agent/UnavailableMemberTag';
-import { shortNodeId } from '../../stores/remote-session.view';
+import { shortNodeId } from '../../lib/remote-session';
 import { EditTaskDialog } from './EditTaskDialog';
 import { RejectReasonDialog } from './RejectReasonDialog';
 import { TaskChangesView } from './TaskChangesView';

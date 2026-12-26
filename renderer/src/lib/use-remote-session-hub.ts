@@ -8,7 +8,7 @@
 // store 恒空，会把在线对端误判离线（Task 10 评审查出的「生效性 ≠ 可见性」，
 // 先例：DelegatedTaskCard 的「不 init 则 hubProtoVer 恒 null」）。本模块挂载时
 // 现取快照、自己订阅 hub:stateChanged 与节点上下线推送、窗口聚焦时刷新
-// （先例：已下线的旧 store remote-session.view.ts 就是这么拿在线状态的）。
+// （先例：已下线的旧远端视图 store 就是这么拿在线状态的）。
 //
 // groupList 是 hub WS 往返（主进程默认 10 秒超时）：带 2 秒短超时与失败兜底——
 // 失败 / 超时按对端版本未知处理（remoteSendCapable 对未知不拦，交给 RPC 拒绝时

@@ -19,7 +19,7 @@ import type { SessionSummary, TaskRow } from '../../ipc/types';
 import type { Workspace } from '../../ipc/types';
 
 vi.mock('../editor/CodeEditor', () => ({ CodeEditor: () => <div data-testid="code-editor-stub" /> }));
-vi.mock('../im/MessageList', () => ({ MessageList: () => <div /> }));
+vi.mock('../im/MessageList', () => ({ MessageList: () => <div data-testid="message-list-stub" /> }));
 vi.mock('../im/MentionInput', () => ({ MentionInput: () => <div data-testid="mention-input-stub" /> }));
 vi.mock('../im/MembersPanel', () => ({ MembersPanel: () => <div /> }));
 vi.mock('../im/RoomToolBudgetBadge', () => ({ RoomToolBudgetBadge: () => <div /> }));
@@ -44,14 +44,10 @@ vi.mock('../workgroup/WorkgroupView', () => ({
 }));
 vi.mock('./RightDock', () => ({ RightDock: () => <div data-testid="right-dock-stub" /> }));
 vi.mock('../plugins/PanelPageView', () => ({ PanelPageView: () => <div /> }));
-vi.mock('../hub/RemoteSessionPanel', () => ({
-  RemoteSessionPanel: ({ sessionId, footerSlot }: { sessionId: string; footerSlot?: React.ReactNode }) => (
-    <div data-testid="remote-session-panel-stub" data-session={sessionId}>{footerSlot}</div>
-  ),
-}));
-vi.mock('../hub/RemoteSteerComposer', () => ({
-  RemoteSteerComposer: ({ sessionId }: { sessionId: string }) => (
-    <div data-testid="local-steer-stub" data-session={sessionId} />
+// 远端连接状态胶囊（任务 11 新增）：头部位置断言用桩——组件本体由 RemoteSessionPill.test.tsx 覆盖
+vi.mock('../im/RemoteSessionPill', () => ({
+  RemoteSessionPill: ({ session }: { session: { id: string } }) => (
+    <div data-testid="remote-session-pill-stub" data-session={session.id} />
   ),
 }));
 
@@ -195,7 +191,10 @@ describe('MiddlePanel settings 视图独立于工作空间（M2.2 P2-8）', () =
 });
 
 
-// ── spec §12.1：跟踪会话直连 RemoteSessionPanel ─────────────────────────────
+// ── 远端会话与未绑定的委派跟踪会话（任务 11：旧远端面板下线）──────
+// 远端绑定会话（remote 投影在场）与普通会话同构：MessageList + MentionInput + 验收卡
+//（旧面板的「补充指令」框随面板下线）；未绑定的 out 会话（hub 离线补不了绑定等）
+// 渲染居中过渡提示 + 只读输入框（MentionInput 的 trackingReadOnly 分支）。
 
 function seedImWorkspace(): void {
   const ws = mkWs('w1');
@@ -203,9 +202,21 @@ function seedImWorkspace(): void {
   useUiStore.setState({ activeView: 'im', remoteSessionView: undefined } as never);
 }
 
+/** 未绑定的委派跟踪会话（out、remote 投影缺——hub 离线补不了绑定 / backfill 之前建的） */
 const trackSession = {
   id: 'sess-track', workspaceId: 'w1', title: '#T-009 · → node-b', kind: 'task_execution',
   createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: 'out', taskId: 'T-009',
+} as never;
+
+/** 远端绑定会话（remote 投影在场——委派链落定后主进程回填） */
+const remoteSession = {
+  id: 'sess-remote', workspaceId: 'w1', title: '#T-009 · → 办公机', kind: 'task_execution',
+  createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: 'out', taskId: 'T-009',
+  readOnly: false,
+  remote: {
+    origin: 'delegation', groupId: 'g-1', nodeId: 'node-abcd1234', nodeName: '办公机',
+    workspaceName: '投标项目部', state: 'live', agents: [],
+  },
 } as never;
 
 const chatSession = {
@@ -216,35 +227,65 @@ const chatSession = {
   sessionType: 'quick', members: [],
 } as never;
 
-describe('MiddlePanel 跟踪会话直连（spec §12.1）', () => {
-  it('选中 task_execution 会话 → 面板在场；聊天输入框不渲染；验收卡在面板内（footerSlot）', () => {
+describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远端面板下线）', () => {
+  it('远端绑定会话 → MessageList + 输入框在场，页面文本不含「补充指令」（旧面板与 steer composer 已删）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({ sessions: [remoteSession, chatSession], activeSessionId: 'sess-remote' });
+    render(ui());
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
+    // 旧面板的只读 steer 输入框不复存在
+    expect(screen.queryByText('补充指令')).not.toBeInTheDocument();
+    // 未绑定过渡提示不在场
+    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
+  });
+
+  it('远端绑定会话 → 头部渲染状态胶囊（RemoteSessionPill）与对象胶囊（只读「办公机 · 投标项目部」）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({ sessions: [remoteSession], activeSessionId: 'sess-remote' });
+    render(ui());
+    const pill = screen.getByTestId('remote-session-pill-stub');
+    expect(pill.dataset.session).toBe('sess-remote');
+    // 头部顺序：对象胶囊 → 状态胶囊 → 模型芯片（远端 members 为空时芯片自身不渲染）
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveTextContent('办公机 · 投标项目部');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(capsule.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('未绑定的 out 会话（remote 为 null）→ 居中过渡提示 + 输入框（只读占位），无 MessageList', () => {
     seedImWorkspace();
     useSessionStore.setState({ sessions: [trackSession, chatSession], activeSessionId: 'sess-track' });
     render(ui());
-    const panel = screen.getByTestId('remote-session-panel-stub');
-    expect(panel.dataset.session).toBe('sess-track');
-    expect(screen.queryByTestId('mention-input-stub')).not.toBeInTheDocument();
-    expect(panel.contains(screen.getByTestId('human-request-stub'))).toBe(true);
-    expect(document.querySelector('textarea')).toBeNull();
+    const hint = screen.getByTestId('remote-session-unbound');
+    expect(hint).toHaveTextContent('此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联');
+    expect(screen.queryByTestId('message-list-stub')).not.toBeInTheDocument();
+    // 输入框照常挂载（trackingReadOnly 只读占位由 MentionInput 自身承担）
+    expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
+    // 验收卡照常挂载且不排除（发起方裁决语义与旧面板 footerSlot 相同）
+    expect(screen.getByTestId('human-request-stub').getAttribute('data-exclude')).toBe('');
   });
 
-  it('普通会话 → 原样渲染（无面板；聊天输入框与验收卡照常、验收卡不在面板内）', () => {
+  it('普通会话 → MessageList + 输入框 + 验收卡照常（无过渡提示、无状态胶囊）', () => {
     seedImWorkspace();
-    useSessionStore.setState({ sessions: [trackSession, chatSession], activeSessionId: 'sess-chat' });
+    useSessionStore.setState({ sessions: [remoteSession, chatSession], activeSessionId: 'sess-chat' });
     render(ui());
-    expect(screen.queryByTestId('remote-session-panel-stub')).not.toBeInTheDocument();
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     expect(screen.getByTestId('human-request-stub')).toBeInTheDocument();
+    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('remote-session-pill-stub')).not.toBeInTheDocument();
   });
 
-  it('StrictMode 双挂载：卸载重挂同会话 → 面板仍在（close 后可重开）', () => {
+  it('StrictMode 双挂载：卸载重挂同会话 → 远端会话仍渲染 MessageList + 输入框', () => {
     seedImWorkspace();
-    useSessionStore.setState({ sessions: [trackSession], activeSessionId: 'sess-track' });
+    useSessionStore.setState({ sessions: [remoteSession], activeSessionId: 'sess-remote' });
     const { unmount } = render(ui());
-    expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     unmount();
     render(ui());
-    expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
   });
 });
 
@@ -441,16 +482,16 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     useHubStore.setState({ status: null });
   }
 
-  it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不渲染远端面板', async () => {
+  it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不走过渡分支', async () => {
     setupTaskSession(mkExecTask('T-901', 'sess-local-1', { mode: 'local' }));
     render(ui());
     // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    expect(screen.queryByTestId('remote-session-panel-stub')).not.toBeInTheDocument();
-    // 2026-11-19：本机会话不再渲染 steer 简框（输入面=完整输入框）
-    expect(screen.queryByTestId('local-steer-stub')).not.toBeInTheDocument();
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    // 本机执行不走「未绑定」过渡提示（判定键是 remote 投影，不是路由）
+    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
     // 本机执行 → 验收卡排除（裁决归看板）
     expect(screen.getByTestId('human-request-stub').getAttribute('data-exclude')).toBe('acceptance');
     // 分流判定需要本节点 id → hub status 兜底拉取被触发；任务行按会话精确直查（含归档）
@@ -460,18 +501,46 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     );
   });
 
-  it('远端任务（node 目标 ≠ 本节点）→ RemoteSessionPanel + 面板内 steer（输入框不渲染）', async () => {
+  it('远端绑定会话（remote 投影在场）→ MessageList + 输入框；验收卡不排除（发起方在会话里裁决）', async () => {
+    mockApi.hub.getStatus.mockResolvedValueOnce({ configured: true, state: 'online', hubUrl: 'http://x', nodeName: '本机', nodeId: 'node-self', lastError: null, lastErrorCode: null });
+    const session = {
+      ...mkSession('sess-remote-1'),
+      delegationRole: 'out',
+      taskId: 'T-902',
+      readOnly: false,
+      remote: {
+        origin: 'delegation', groupId: 'g', nodeId: 'node-b', nodeName: '办公机',
+        workspaceName: 'peer-ws', state: 'live', agents: [],
+      },
+    } as unknown as SessionSummary;
+    useWorkspaceStore.setState({ workspaces: [mkWs('ws-1')], activeWorkspaceId: 'ws-1', closedIds: [] });
+    useSessionStore.setState({ sessions: [session], activeSessionId: 'sess-remote-1' });
+    mockApi.task.list.mockReset().mockResolvedValue(
+      [mkExecTask('T-902', 'sess-remote-1', { mode: 'node', groupId: 'g', targetNodeId: 'node-b' })],
+    );
+    useHubStore.setState({ status: null });
+    render(ui());
+    await waitFor(() => {
+      expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    });
+    // 远端会话与普通会话同构：完整输入框挂载；验收卡不排除
+    expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('human-request-stub').getAttribute('data-exclude')).toBe('');
+    // 未绑定过渡提示不在场
+    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
+  });
+
+  it('远端路由但未绑定（remote 为 null）→ 居中过渡提示（绑定由 remote 投影决定，不再看路由）', async () => {
     mockApi.hub.getStatus.mockResolvedValueOnce({ configured: true, state: 'online', hubUrl: 'http://x', nodeName: '本机', nodeId: 'node-self', lastError: null, lastErrorCode: null });
     setupTaskSession(mkExecTask('T-902', 'sess-remote-1', { mode: 'node', groupId: 'g', targetNodeId: 'node-b' }));
     render(ui());
     await waitFor(() => {
-      expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
+      expect(screen.getByTestId('remote-session-unbound')).toBeInTheDocument();
     });
-    // 远端跟踪会话：输入面是面板内 steer composer，完整输入框不挂；
-    // footerSlot 的验收卡不排除（发起方在会话里裁决）
-    expect(screen.queryByTestId('mention-input-stub')).not.toBeInTheDocument();
-    const footerPanel = screen.getByTestId('human-request-stub');
-    expect(footerPanel.getAttribute('data-exclude')).toBe('');
+    expect(screen.queryByTestId('message-list-stub')).not.toBeInTheDocument();
+    // 输入框照常挂载（trackingReadOnly 只读占位）；验收卡不排除
+    expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('human-request-stub').getAttribute('data-exclude')).toBe('');
   });
 
   it('指定会话模式（执行会话 kind=chat）+ 本机任务 → 验收卡仍排除（判定看任务不看会话 kind）', async () => {
@@ -554,7 +623,8 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    expect(screen.queryByTestId('remote-session-panel-stub')).not.toBeInTheDocument();
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
+    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
   });
 });
 
@@ -613,11 +683,37 @@ describe('MiddlePanel 会话头部模型芯片（spec 2026-12-15 §9.3；2026-12
     expect(chip.compareDocumentPosition(screen.getByTestId('right-dock-stub')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('委派跟踪的只读任务执行会话（readOnly）→ 不渲染芯片（远端面板）', () => {
+  it('委派跟踪的只读任务执行会话（readOnly）→ 不渲染芯片；未绑定时渲染过渡提示', () => {
     seedModelSession({ kind: 'task_execution', delegationRole: 'out', readOnly: true, taskId: 'T-1' });
     render(ui());
-    expect(screen.getByTestId('remote-session-panel-stub')).toBeInTheDocument();
     expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+    // 未绑定的 out 会话（remote 投影缺）走过渡分支
+    expect(screen.getByTestId('remote-session-unbound')).toBeInTheDocument();
+  });
+
+  it('远端绑定会话 → 状态胶囊与只读模型芯片渲染（readOnly 为假，芯片闸放行；芯片本体由组件测试覆盖）', () => {
+    seedModelSession({
+      kind: 'task_execution',
+      delegationRole: 'out',
+      readOnly: false,
+      taskId: 'T-1',
+      members: [],
+      remote: {
+        origin: 'delegation',
+        groupId: 'g-1',
+        nodeId: 'node-abcd1234',
+        nodeName: '办公机',
+        workspaceName: '投标项目部',
+        state: 'live',
+        agents: [{ slug: 'lead', name: '主理人', isLeader: true, modelName: 'gpt-5.2' }],
+      },
+    } as Partial<SessionSummary>);
+    render(ui());
+    expect(screen.getByTestId('remote-session-pill-stub')).toBeInTheDocument();
+    // 对端只读芯片：文案 = remote.agents 里 isLeader 的 modelName
+    expect(screen.getByTestId('session-model-chip')).toBeInTheDocument();
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('gpt-5.2');
+    expect(screen.queryByTestId('session-model-chip-main')).not.toBeInTheDocument();
   });
 
   it('本地任务执行会话（挂团、非只读）→ 渲染芯片；标题旁团队标签由可点开的对象胶囊承载（点击开成员浮层）', () => {

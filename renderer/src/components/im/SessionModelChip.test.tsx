@@ -853,3 +853,74 @@ describe('SessionModelChip · 组件自身的闸（渲染位置的闸在 MiddleP
     expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
   });
 });
+
+// ── 远端绑定会话的只读芯片（远端会话 · 步 1 任务 11，设计 §9 第 3 项）──────────
+// 文案取 remote.agents 里 isLeader 那位的 modelName；无按钮无下拉箭头（不可切换）；
+// agents 为空或主智能体 modelName 为 null → 不渲染。渲染在既有 readOnly / leader
+// 早退之前——远端会话 members 是本地镜像（通常为空），leaderOf 落空。
+describe('SessionModelChip · 远端绑定会话的只读芯片（任务 11，设计 §9 第 3 项）', () => {
+  type RemoteAgent = { slug: string; name: string; isLeader: boolean; modelName: string | null };
+
+  function makeRemoteSession(agents: RemoteAgent[]): SessionSummary {
+    return mkSession('sess-remote', [], {
+      kind: 'task_execution',
+      delegationRole: 'out',
+      readOnly: false,
+      taskId: 'T-9',
+      remote: {
+        origin: 'delegation',
+        groupId: 'g-1',
+        nodeId: 'node-abcd1234',
+        nodeName: '办公机',
+        workspaceName: '投标项目部',
+        state: 'live',
+        agents,
+      },
+    });
+  }
+
+  it('渲染只读芯片：文案 = 对端主智能体的 modelName，无 session-model-chip-main 按钮、无下拉箭头', () => {
+    useSessionStore.setState({
+      sessions: [
+        makeRemoteSession([
+          { slug: 'pm-agent', name: '项目经理', isLeader: false, modelName: 'glm-4.7' },
+          { slug: 'lead-agent', name: '主理人', isLeader: true, modelName: 'gpt-5.2' },
+        ]),
+      ],
+      activeSessionId: 'sess-remote',
+    });
+    render(<Harness />);
+    expect(chip()).toHaveTextContent('gpt-5.2');
+    expect(screen.getByTestId('session-model-chip-name')).toHaveTextContent('gpt-5.2');
+    // 只读：无主体按钮（下拉箭头只存在于主体按钮内）、无临时标记与 ✕
+    expect(screen.queryByTestId('session-model-chip-main')).not.toBeInTheDocument();
+    expect(chip().querySelectorAll('button')).toHaveLength(0);
+    expect(screen.queryByLabelText('恢复默认模型')).not.toBeInTheDocument();
+    // 定值：高 24 / max-w 220 / 圆角 6 / border-subtle / bg-surface-2（与本地芯片同源）
+    expect(chip().className).toContain('h-6');
+    expect(chip().className).toContain('max-w-[220px]');
+    expect(chip().className).toContain('rounded-md');
+    expect(chip().className).toContain('border-subtle');
+    expect(chip().className).toContain('bg-surface-2');
+  });
+
+  it('agents 为空 → 不渲染', () => {
+    useSessionStore.setState({
+      sessions: [makeRemoteSession([])],
+      activeSessionId: 'sess-remote',
+    });
+    render(<Harness />);
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
+
+  it('主智能体 modelName 为 null → 不渲染', () => {
+    useSessionStore.setState({
+      sessions: [
+        makeRemoteSession([{ slug: 'lead-agent', name: '主理人', isLeader: true, modelName: null }]),
+      ],
+      activeSessionId: 'sess-remote',
+    });
+    render(<Harness />);
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
+});

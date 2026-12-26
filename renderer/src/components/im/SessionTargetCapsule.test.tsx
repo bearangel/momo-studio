@@ -581,3 +581,107 @@ describe('SessionTargetCapsule（spec 2026-12-14 §3.3）', () => {
     expect(useSessionStore.getState().inputFocusTick).toBe(0);
   });
 });
+
+// ── 远端绑定会话的只读胶囊（远端会话 · 步 1 任务 11，设计 §9 第 1 项）──────────
+// 「{节点名} · {工作空间名}」+ Monitor 12；无下拉箭头；点击打开成员浮层。
+// 必须渲染在「无团队且无成员」的早退之前——远端会话正是这个形态（members 为空）。
+describe('SessionTargetCapsule · 远端绑定会话的只读胶囊（任务 11，设计 §9 第 1 项）', () => {
+  function makeRemoteSession(extra: Partial<SessionSummary> = {}): SessionSummary {
+    return {
+      id: 'sess-remote',
+      workspaceId: 'ws-1',
+      title: '#T-009 · → 办公机',
+      titleAuto: false,
+      kind: 'task_execution',
+      lastMessageAt: 1700000000000,
+      pinnedAt: null,
+      groupId: null,
+      groupName: null,
+      sessionType: null,
+      teamId: null,
+      teamName: null,
+      delegationRole: 'out',
+      readOnly: false,
+      taskId: 'T-9',
+      members: [],
+      remote: {
+        origin: 'delegation',
+        groupId: 'g-1',
+        nodeId: 'node-abcd1234',
+        nodeName: '办公机',
+        workspaceName: '投标项目部',
+        state: 'live',
+        agents: [],
+      },
+      ...extra,
+    };
+  }
+
+  it('远端会话渲染只读胶囊「办公机 · 投标项目部」，无下拉箭头，点击调 onOpenMembers、不调 updateSessionTarget', () => {
+    const onOpenMembers = vi.fn();
+    render(
+      <SessionTargetCapsule
+        session={makeRemoteSession()}
+        loadedMessageCount={2}
+        onOpenMembers={onOpenMembers}
+      />,
+    );
+
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveTextContent('办公机 · 投标项目部');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    // 定值（§9 第 1 项）：Monitor 12 图标在场、无下拉箭头、高 24 / 圆角 6 / px 8
+    expect(within(capsule).queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+    const icon = capsule.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute('width', '12');
+    expect(capsule.className).toContain('h-6');
+    expect(capsule.className).toContain('rounded-md');
+    expect(capsule.className).toContain('border-subtle');
+    expect(capsule.className).toContain('bg-surface-2');
+    expect(capsule.className).toContain('text-secondary');
+
+    fireEvent.click(capsule);
+    expect(onOpenMembers).toHaveBeenCalledTimes(1);
+    expect(updateSessionTarget).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+  });
+
+  it('nodeName 缺省 → 回落节点短 id（shortNodeId 掐头去尾）', () => {
+    render(
+      <SessionTargetCapsule
+        session={makeRemoteSession({
+          remote: {
+            origin: 'delegation',
+            groupId: 'g-1',
+            nodeId: 'node-abcd1234wxyz',
+            nodeName: null,
+            workspaceName: '投标项目部',
+            state: 'live',
+            agents: [],
+          },
+        })}
+        loadedMessageCount={2}
+        onOpenMembers={vi.fn()}
+      />,
+    );
+    // shortNodeId('node-abcd1234wxyz') = 前 4 位 + … + 后 4 位
+    expect(screen.getByTestId('session-target-capsule')).toHaveTextContent('node…wxyz · 投标项目部');
+  });
+
+  it('kind=chat 的空远端会话（直接新建）同样只读：不可切换、无下拉箭头', () => {
+    render(
+      <SessionTargetCapsule
+        session={makeRemoteSession({ kind: 'chat', lastMessageAt: null })}
+        loadedMessageCount={0}
+        onOpenMembers={vi.fn()}
+      />,
+    );
+    const capsule = screen.getByTestId('session-target-capsule');
+    expect(capsule).toHaveAttribute('data-switchable', 'false');
+    expect(within(capsule).queryByTestId('capsule-chevron')).not.toBeInTheDocument();
+    // 点击打开成员浮层（不弹快切菜单）
+    fireEvent.click(capsule);
+    expect(screen.queryByRole('dialog', { name: '切换会话对象' })).not.toBeInTheDocument();
+  });
+});
