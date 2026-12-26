@@ -155,6 +155,8 @@
 | `~/.kshrc` | ksh 启动文件 |
 | `~/.tcshrc`、`~/.cshrc`、`~/.login` | tcsh 与 csh 启动文件，系统自带 |
 | `~/.config/fish/config.fish`、`~/.config/fish/conf.d` | fish 启动文件与启动片段目录 |
+| `~/.config/fish/functions`、`~/.config/fish/completions` | fish 函数与补全目录（启动自动加载 / 补全时执行；2026-12-26 扩充） |
+| `~/.curlrc`、`~/.inputrc` | curl 与 readline 配置（沙箱外后续命令读取；2026-12-26 扩充） |
 | `~/.xonshrc`、`~/.config/nushell` | xonsh 与 nushell 的启动配置 |
 
 - 该清单不做磁盘存在性过滤。目录不存在时也要挡住「创建它」这个动作。
@@ -468,8 +470,8 @@ Builder Check 提出三个问题与一处更正。
 
 **B13 待负责人定与待办。**
 
-- **自启动清单没有盖住的位置（待负责人定）**：清单里没有 `~/.config/autostart`（XDG 自启动）、`~/.config/systemd/user`（Linux 用户级单元）、`~/.config/fish/functions` 与 `~/.config/fish/completions`（fish 按需自动加载）、`~/.xprofile` / `~/.xinitrc`；修复环的两条修订（B3）只改判定方式，清单没盖住的位置照样写得起。清单是负责人批准的 §5.3 的表，补条目等于扩限制——不由实施方自行加。
-- **清单之外的 PATH 目录（2026-12-22 整分支评审补进待定清单，放下不判 4）**：`/usr/local/bin`（full-disk 下是显式 re-allow 的）、`~/.cargo/bin`、`~/.local/bin`——写进去的木马在用户下一次开 shell 时就在沙箱外执行，与自启动文件是同一个威胁模型，只是不在负责人批准的那张表上；是否纳入**待负责人定**。
+- **自启动清单没有盖住的位置（2026-12-26 负责人已定）**：第一层 `~/.config/fish/functions` 与 `~/.config/fish/completions`、第二层 `~/.curlrc` 与 `~/.inputrc` 已补进清单（22 条，见 `docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md`）；`~/.gitconfig`（agent 常改全局 git 配置）与 `~/.docker/config.json`（研发常操作 Docker）有意不补；工作空间 `.git/hooks` 另行立项；PATH 目录（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`）不补（与全盘写域初衷冲突）；Linux 侧 `~/.config/autostart`、`~/.config/systemd/user`、`~/.xprofile` / `~/.xinitrc` 仍待 Linux 对齐（`buildBwrapArgs` 不消费 `protectedWritePaths`）。清单是负责人批准的 §5.3 表，补条目等于扩限制——不由实施方自行加。
+- **清单之外的 PATH 目录（2026-12-26 负责人已定：不补）**：`/opt/homebrew/bin`、`/usr/local/bin`（full-disk 下是显式 re-allow 的）、`~/.local/bin`、`~/.cargo/bin`——与全盘写域「工具链目录刻意不在清单（开关核心价值）」的初衷冲突，不纳入（见 `docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md`）。
 - **`(allow default)` 本轮新开的三项能力（§12 已逐项标「待负责人知悉」）**：`iokit-open` 全类放行、`sysctl-write` 放行、`mach-priv-task-port` 放行——没有记录在案的裁定，请负责人逐项表态（接受，或要求收窄——例如把 `iokit-open` 收成按类的白名单；收窄等于回到逐项放行，需要逐类真机验证）。
 - 设计与计划里已记的留后续项（不是缺口）：Linux 三处与 macOS 不对齐（§7）——设备节点用的是 `--dev /dev` 的最小集、full-disk 下没有自启动位置保护、`buildBwrapArgs` 忽略 `protectedWritePaths`，须在 Linux 实机或 CI 上验证后才做；`open` 与 LaunchServices（§8.1 第 2 条）——验收证实沙箱内 `open -a` 能启动应用、应用由 LaunchServices 在沙箱外拉起（B12 第 10 条），`open x.command` 同理可一步到位（未实测），是沙箱外执行的一条现成通路，是否拦截**待负责人定**（另行立项）。已由 `docs/specs/2026-12-24-sandbox-open-external-consent-design.md` 裁定并实施（默认关、设置开关与申请卡整体放行）；钥匙串经 securityd 可查（`mach-lookup` 全放行，§12）——既有已知边界，另行立项。
 - 隔离真机验收（计划 Task 7，2026-12-21）之后仍待负责人或没有证据的：锚点 6「被拒时弹不弹系统授权框」的一次肉眼确认（T14，按日志旁证没有弹）；真实模型会不会照新描述选对做法（mock 下不可验）；Linux 与 Windows；main 上的并排对照（锚点 5 的一致性依据是「相关文件零改动 + 运行时行为与既有实现吻合」）；验收查出的两条既有缺陷 D1 / D2 是否立项（B12 第 12、13 条）；存量场景是在隔离实例的新建工作空间上验的，负责人真实的「视频生成测试」工作空间没有重跑。

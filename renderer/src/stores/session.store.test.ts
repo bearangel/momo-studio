@@ -11,12 +11,16 @@
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定
 //     （成员全部不可用 → 只读）+ 只读原因与只读态同处算出（切会话窗口不漂）；
 //     session:listChanged → 重拉当前会话成员与当前工作空间的 agent 成员
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS } from './session.store';
+import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS, __eventSeqIndexBuildsForTest } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
 import { useHubStore } from './hub.store';
 import { useHubGroupStore } from './hub-group.store';
+import { BIG_ARRAY_METHODS_STRICT, bigArrayCallsDuring } from './big-array-calls.testing';
 import type {
   HubStatus,
   ImMessage,
@@ -1420,10 +1424,15 @@ describe('session.store — workspace 隔离', () => {
 });
 
 describe('session.store — onIncomingEventBatch', () => {
-  it('空 batch 是 no-op', () => {
-    const before = useSessionStore.getState().eventsByMessage.size;
+  it('空 batch 是 no-op：不换容器、不触发 set，条数不变', () => {
+    const stateBefore = useSessionStore.getState();
+    const mapBefore = stateBefore.eventsByMessage;
     useSessionStore.getState().onIncomingEventBatch([]);
-    expect(useSessionStore.getState().eventsByMessage.size).toBe(before);
+    // 早退被删掉的话，容器会被换成一个内容相同的新 Map、zustand 照常通知订阅者——条数比不出来，身份比得出来；
+    // 即便写成「空批时 set(() => ({}))」，state 对象也会换一个新的——空批连 set 都不该发生
+    expect(useSessionStore.getState()).toBe(stateBefore);
+    expect(useSessionStore.getState().eventsByMessage).toBe(mapBefore);
+    expect(useSessionStore.getState().eventsByMessage.size).toBe(mapBefore.size);
   });
 
   it('批量 events 按 messageId 累积到 eventsByMessage', () => {
@@ -1440,6 +1449,103 @@ describe('session.store — onIncomingEventBatch', () => {
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]); // 同 id
     expect(useSessionStore.getState().eventsByMessage.get('m1')).toHaveLength(1);
+  });
+
+  it('数组原地增长：第二批后还是同一个数组对象，容器（Map）每批换新', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1');
+    const mapBefore = useSessionStore.getState().eventsByMessage;
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e2', 'm1', 1)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')).toBe(arr);
+    expect(arr).toHaveLength(2);
+    expect(useSessionStore.getState().eventsByMessage).not.toBe(mapBefore);
+  });
+
+  it('同 seq 不同 id 不追加（去重按 seq）', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1-dup', 'm1', 0)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')).toHaveLength(1);
+  });
+
+  it('数组被别的写点换成新数组后：去重按新数组来，不丢新事件', () => {
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e0', 'm1', 0), mkEvent('e1', 'm1', 1)]);
+    // 模拟 selectSession / loadOlder / reloadMessages 把该消息的数组整个换掉
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', [mkEvent('x5', 'm1', 5)]]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('dup5', 'm1', 5), mkEvent('e6', 'm1', 6)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1')!;
+    expect(arr.map((e) => e.seq)).toEqual([5, 6]);
+  });
+
+  it('reset（登出）之后同一个 messageId 重新出现：从空开始，不串味；重建计数跨 reset 不归零', () => {
+    const buildsBefore = __eventSeqIndexBuildsForTest();
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    useSessionStore.getState().reset();
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e0', 'm1', 0)]);
+    expect(useSessionStore.getState().eventsByMessage.get('m1')!.map((e) => e.id)).toEqual(['e0']);
+    // reset 前建一次、reset 后新数组再建一次——恰好加二；reset() 若把计数归零，差值会是 1
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
+  });
+
+  it('序号索引以数组对象为键（WeakMap），函数体不再逐事件复制数组（源码锁）', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(path.join(here, 'session.store.ts'), 'utf-8');
+    expect(src).toContain('new WeakMap<MessageEventRow[], Set<number>>()');
+    expect(src).not.toContain('[...list, e]');
+  });
+
+  it('表里的值是 null（类型契约被违反）时：换成新数组，不抛错，去重按新数组来', () => {
+    useSessionStore.setState({
+      eventsByMessage: new Map([['m1', null as unknown as MessageEventRow[]]]),
+    });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1')!;
+    expect(arr.map((e) => e.id)).toEqual(['e1']);
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1-dup', 'm1', 0), mkEvent('e2', 'm1', 1)]);
+    expect(arr.map((e) => e.id)).toEqual(['e1', 'e2']);
+  });
+
+  it('序号索引只按数组内容重建一次：同一数组的后续批次与空批不重建，数组被换掉才给那一条重建', () => {
+    const buildsBefore = __eventSeqIndexBuildsForTest();
+    // 两条消息各是第一次出现 → 各建一次
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0), mkEvent('e2', 'm2', 0)]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
+    // 数组没被换掉：后续批次与空批都不重建
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e3', 'm1', 1), mkEvent('e4', 'm2', 1)]);
+    useSessionStore.getState().onIncomingEventBatch([]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
+    // 模拟别的写点把 m1 的数组整个换掉（m2 的数组原样保留）→ 只有 m1 重建一次
+    const m2List = useSessionStore.getState().eventsByMessage.get('m2')!;
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', [mkEvent('x5', 'm1', 5)]], ['m2', m2List]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e6', 'm1', 6), mkEvent('e5', 'm2', 2)]);
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(3);
+  });
+
+  it('索引已建之后的批次里不对任何大数组做全数组调用（严清单，含 map / filter——这个窗口里没有快照；首次建索引的那一批由下一条用例盖住）', () => {
+    // 先遇到这个数组一次：建索引的那一批合法地用了 map，不进监控窗口
+    const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('n0', 'm1', 100)]);
+    const hits = bigArrayCallsDuring(
+      1,
+      () => {
+        useSessionStore.getState().onIncomingEventBatch([mkEvent('n1', 'm1', 101)]);
+      },
+      BIG_ARRAY_METHODS_STRICT,
+    );
+    expect(hits).toEqual([]);
+  });
+
+  it('首次遇到数组（建索引）的那一批：清单内的全数组方法零调用（非严清单——map / filter 与迭代器遍历不在监控内）', () => {
+    const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
+    // 非严清单不含 map / filter，迭代器遍历也不监控——这里只挡 slice / sort 之类的整段调用
+    const buildsBefore = __eventSeqIndexBuildsForTest();
+    const hits = bigArrayCallsDuring(1, () => {
+      useSessionStore.getState().onIncomingEventBatch([mkEvent('n0', 'm1', 100)]);
+    });
+    // 自证窗口确实盖住了建索引那一批：窗口里索引未命中、恰好建了一次
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(1);
+    expect(hits).toEqual([]);
   });
 });
 

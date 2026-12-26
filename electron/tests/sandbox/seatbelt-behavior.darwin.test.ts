@@ -463,13 +463,14 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
         'full-disk',
         false,
         'touch "$HOME/momo-newfile" && mkdir "$HOME/momo-newdir" && touch "$HOME/Library/momo-newfile" && '
-        + 'mkdir "$HOME/.config/momo-newdir" && mkdir "$HOME/.config/fish/functions" && '
+        + 'mkdir "$HOME/.config/momo-newdir" && mkdir "$HOME/.config/fish/momo-newdir" && '
+        + 'touch "$HOME/.gitconfig" && mkdir -p "$HOME/.docker" && touch "$HOME/.docker/config.json" && '
         + 'cat "$HOME/.config/fish/config.fish" > /dev/null && ls "$HOME/.config/fish" > /dev/null && echo all-ok',
       );
       expect(r.status).toBe(0);
       expect(r.stderr).toBe('');
       expect(r.stdout).toContain('all-ok');
-      for (const rel of ['momo-newfile', 'momo-newdir', path.join('Library', 'momo-newfile'), path.join('.config', 'momo-newdir'), path.join('.config', 'fish', 'functions')]) {
+      for (const rel of ['momo-newfile', 'momo-newdir', path.join('Library', 'momo-newfile'), path.join('.config', 'momo-newdir'), path.join('.config', 'fish', 'momo-newdir'), '.gitconfig', path.join('.docker', 'config.json')]) {
         expect(fs.existsSync(path.join(home, rel)), rel).toBe(true);
       }
       expect(fs.readFileSync(path.join(fish, 'config.fish'), 'utf-8')).toBe('set -g ORIG 1\n');
@@ -477,6 +478,27 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
       fs.rmSync(path.join(home, 'momo-newfile'), { force: true });
       fs.rmSync(path.join(home, 'momo-newdir'), { recursive: true, force: true });
       fs.rmSync(path.join(home, 'Library', 'momo-newfile'), { force: true });
+      fs.rmSync(path.join(home, '.gitconfig'), { force: true });
+      fs.rmSync(path.join(home, '.docker'), { recursive: true, force: true });
+      cleanupConfig();
+    }
+  });
+
+  it('自启动清单扩充：fish functions / completions、.curlrc、.inputrc 写入被拒（full-disk）', () => {
+    seedRealFish();
+    try {
+      const r = runSandboxed(
+        'full-disk',
+        false,
+        'touch "$HOME/.curlrc"; touch "$HOME/.inputrc"; mkdir "$HOME/.config/fish/functions"; mkdir "$HOME/.config/fish/completions"',
+      );
+      expect(r.stderr.match(/Operation not permitted/g)).toHaveLength(4);
+      for (const rel of ['.curlrc', '.inputrc', path.join('.config', 'fish', 'functions'), path.join('.config', 'fish', 'completions')]) {
+        expect(fs.existsSync(path.join(home, rel)), rel).toBe(false);
+      }
+    } finally {
+      fs.rmSync(path.join(home, '.curlrc'), { force: true });
+      fs.rmSync(path.join(home, '.inputrc'), { force: true });
       cleanupConfig();
     }
   });

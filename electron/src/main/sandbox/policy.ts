@@ -65,6 +65,9 @@ export function sensitiveCandidates(home: string): string[] {
  * 自启动位置清单（2026-12-19 设计 §5.3）：两种写域下都拒写、没有授权出口。
  * 固定超集、不按 $SHELL 分支——PATH 探测在沙箱外执行 `$SHELL -l -c` 会加载
  * 启动文件，agent 能写它就等于能在沙箱外执行代码。顺序锁定，单测逐条断言。
+ * 2026-12-26 扩充 fish functions / completions 与 ~/.curlrc、~/.inputrc（22 条）；
+ * ~/.gitconfig、~/.docker/config.json、PATH 目录与 .git/hooks 有意不在清单里
+ * （见 docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md）。
  * 导出供单测直接断言清单形态（sensitiveCandidates 先例）。
  */
 export function autostartProtectedPaths(home: string): string[] {
@@ -85,6 +88,10 @@ export function autostartProtectedPaths(home: string): string[] {
     path.join(home, '.login'),
     path.join(home, '.config', 'fish', 'config.fish'),
     path.join(home, '.config', 'fish', 'conf.d'),
+    path.join(home, '.config', 'fish', 'functions'),
+    path.join(home, '.config', 'fish', 'completions'),
+    path.join(home, '.curlrc'),
+    path.join(home, '.inputrc'),
     path.join(home, '.xonshrc'),
     path.join(home, '.config', 'nushell'),
   ];

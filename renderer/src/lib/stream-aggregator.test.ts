@@ -4,9 +4,26 @@
 // 回归锁（2.0.0 主机验收 P0-3）：final 事件的 payload.status 必须被尊重——
 // 此前硬编码 status='done'，失败流的错误状态与 error 文本被整个丢弃，
 // agent 失败时 UI 只剩一个空的"流式中"气泡，真实错误不可见。
-import { describe, it, expect } from 'vitest';
-import { aggregateEvents } from './stream-aggregator';
-import type { MessageEventRow } from '../ipc/types';
+import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { aggregateEvents, createStreamAggregator, THINKING_TRUNCATED_SEQ, isSyntheticMarkerSeq } from './stream-aggregator';
+import type {
+  AggregatedDispatch,
+  AggregatedStream,
+  AggregatedToolCall,
+  StreamSegment,
+} from './stream-aggregator';
+import type { MessageEventRow, TodoItem } from '../ipc/types';
+import { stripHiddenContext } from './text-hygiene';
+
+// 给依赖包一层可计数的替身（包装真实实现）——用于断言「没有开标签时不调用剥离」，
+// 不是 mock 被测对象（聚合器本身直接驱动）。
+vi.mock('./text-hygiene', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./text-hygiene')>();
+  return { ...actual, stripHiddenContext: vi.fn(actual.stripHiddenContext) };
+});
 
 function ev(seq: number, eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
   return { id: `e${seq}`, messageId: 'm1', seq, eventType, payload, createdAt: seq * 1000 };
@@ -723,5 +740,841 @@ describe('aggregateEvents：远端镜像思考占位（mirror）', () => {
       ev(2, 'text_delta', { delta: 'a' }),
     ]);
     expect(local.hasThinkingPlaceholder).toBe(false);
+  });
+
+  // ── 与流式事件增量聚合（main，2026-12-25）的交互锁：占位逻辑搬进 push 之后 ──
+  // 新结构里段可能已被快照对外暴露（对象身份规则：暴露过的段不就地修改）；增量标志
+  // hasThinkingPlaceholder 取自私有布尔而不是每次扫段——下面几条把等价性钉住。
+
+  it('本地思考段之后来一条镜像思考事件 → 取当前思考段标占位、已累积的文字保留', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+    ]);
+    expect(result.thinking).toBe('想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想', placeholder: true }]);
+    expect(result.hasThinkingPlaceholder).toBe(true);
+  });
+
+  it('增量路径：快照已暴露的本地思考段再被镜像事件标占位 → 写时复制，旧快照不变、新快照标占位', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'thinking_delta', { delta: '想' }));
+    const s1 = agg.snapshot();
+    expect(s1.hasThinkingPlaceholder).toBe(false);
+    agg.push(ev(1, 'thinking_delta', { mirror: true, remoteSeq: 5 }));
+    const s2 = agg.snapshot();
+    // 旧快照未被就地修改（与「折叠快照的对象身份」同一规则）
+    expect(s1.segments[0]).toEqual({ kind: 'thinking', text: '想' });
+    expect(s1.hasThinkingPlaceholder).toBe(false);
+    // 走了克隆：新快照的段是新对象，带占位标记、文字保留
+    expect(s2.segments[0]).not.toBe(s1.segments[0]);
+    expect(s2.segments[0]).toEqual({ kind: 'thinking', text: '想', placeholder: true });
+    expect(s2.hasThinkingPlaceholder).toBe(true);
+  });
+
+  it('增量路径与全量路径对镜像序列一致（逐事件 push + 快照 == aggregateEvents）', () => {
+    const events = [
+      ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 }),
+      ev(1, 'text_delta', { delta: '甲', mirror: true, remoteSeq: 2 }),
+      ev(2, 'thinking', { mirror: true, remoteSeq: 3 }),
+      ev(3, 'text_delta', { delta: '乙', mirror: true, remoteSeq: 4 }),
+      ev(4, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {}, mirror: true, remoteSeq: 5 }),
+      ev(5, 'tool_call_result', { callId: 'c1', result: '出', success: true, mirror: true, remoteSeq: 6 }),
+      ev(6, 'final', { status: 'done', mirror: true, remoteSeq: 7 }),
+    ];
+    const full = aggregateEvents(events);
+    expect(full.hasThinkingPlaceholder).toBe(true);
+    expect(full.segments.map((s) => s.kind)).toEqual(['thinking', 'text', 'thinking', 'text', 'tool_call']);
+    // 每条事件单独一块（每次 push 之间都有快照——走的是「已暴露的段再被改」的路径）
+    expect(foldOf(events.map((e) => [e]))).toEqual(full);
+  });
+
+  it('hasThinkingPlaceholder 与「段里有 placeholder 思考段」恒等（增量标志的等价锁，含 false 一侧）', () => {
+    const sequences: MessageEventRow[][] = [
+      [],
+      [ev(0, 'text_delta', { delta: '甲' })],
+      [ev(0, 'thinking_delta', { delta: '想' })],
+      [ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 })],
+      [ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 }), ev(1, 'text_delta', { delta: '甲' })],
+      [ev(0, 'text_delta', { delta: '甲' }), ev(1, 'thinking', { mirror: true, remoteSeq: 2 })],
+    ];
+    for (const events of sequences) {
+      const stream = aggregateEvents(events);
+      const anyPlaceholder = stream.segments.some((s) => s.kind === 'thinking' && s.placeholder === true);
+      expect(stream.hasThinkingPlaceholder, JSON.stringify(events)).toBe(anyPlaceholder);
+      // 恒产出：字段总在（不是 undefined）
+      expect(typeof stream.hasThinkingPlaceholder, JSON.stringify(events)).toBe('boolean');
+    }
+  });
+
+  it('镜像思考事件即使带了 delta 也不进正文（占位分支先行——思考正文不出子节点）', () => {
+    const result = aggregateEvents([ev(1, 'thinking_delta', { delta: '不该出现', mirror: true, remoteSeq: 1 })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+});
+
+// 这里读主进程源码而不 import 主进程模块：主进程依赖原生模块（better-sqlite3 / keytar 等），
+// 渲染层测试环境加载不了；同步锁只比对常量声明行本身（理由同 member-status.test.ts 文件头）。
+describe('合成标记阈值（镜像主进程 event-projection.ts）', () => {
+  it('THINKING_TRUNCATED_SEQ 与主进程同名常量数值相等（同步锁——两侧必须同一次提交一起改）', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(
+      path.join(here, '../../..', 'electron/src/main/storage/messages/event-projection.ts'),
+      'utf-8',
+    );
+    // 锚到声明行（^ 与 m 标志）——注释里提到同名常量不算数
+    const m = /^export const THINKING_TRUNCATED_SEQ = ([\d_]+);/m.exec(src);
+    expect(m).not.toBeNull();
+    expect(THINKING_TRUNCATED_SEQ).toBe(Number(m![1]!.replace(/_/g, '')));
+  });
+
+  it('isSyntheticMarkerSeq：小于阈值为 false，大于等于阈值为 true', () => {
+    expect(isSyntheticMarkerSeq(THINKING_TRUNCATED_SEQ - 1)).toBe(false);
+    expect(isSyntheticMarkerSeq(THINKING_TRUNCATED_SEQ)).toBe(true);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 改前实现的黄金参照，原样取自 52a67d1f，不得修改
+// （它是有意为之的原样拷贝——不重构、不调用生产函数、不复用新代码，
+//  否则就失去了与改前实现逐字比对的鉴别力）
+// ══════════════════════════════════════════════════════════════════════════
+
+function legacyAggregateEvents(events: MessageEventRow[]): AggregatedStream {
+  let thinking = '';
+  let text = '';
+  let status: AggregatedStream['status'] = 'streaming';
+  let streamError: string | undefined;
+  let thinkingTruncated = false;
+  let thinkingFullChars: number | undefined;
+  let todos: TodoItem[] = [];
+
+  // tool_call / dispatch 按 callId 暂存 start payload，再被 result 配对
+  const toolStarts = new Map<string, { toolName: string; args: Record<string, unknown> }>();
+  const toolResults = new Map<
+    string,
+    { result: string; success: boolean; resultTruncated?: boolean; resultFullLength?: number }
+  >();
+  const dispatchStarts = new Map<string, Omit<AggregatedDispatch, 'status'>>();
+  const dispatchStatuses = new Map<string, AggregatedDispatch['status']>();
+
+  // 时间线分段（UI 线性渲染的数据源）
+  const segments: StreamSegment[] = [];
+  const appendTextSegment = (kind: 'thinking' | 'text', delta: string): void => {
+    const last = segments[segments.length - 1];
+    if (last !== undefined && last.kind === kind) {
+      last.text += delta;
+    } else {
+      segments.push({ kind, text: delta });
+    }
+  };
+
+  const timeline: AggregatedStream['events'] = [];
+
+  for (const e of events) {
+    timeline.push({ seq: e.seq, type: e.eventType });
+    const p = e.payload;
+    switch (e.eventType) {
+      case 'thinking_delta':
+        if (typeof p.delta === 'string') {
+          thinking += p.delta;
+          appendTextSegment('thinking', p.delta);
+        }
+        break;
+      case 'text_delta':
+        if (typeof p.delta === 'string') {
+          text += p.delta;
+          appendTextSegment('text', p.delta);
+        }
+        break;
+      case 'tool_call_start': {
+        if (typeof p.callId === 'string' && typeof p.toolName === 'string') {
+          // P0-6：dispatch 委派在 v2 生产链路以 tool_call_start(isDispatch) 落库
+          //（dispatch_start 事件类型从不产生）——按 isDispatch 分流为 dispatch 段，
+          // 否则委派被渲染成普通工具卡片，chip/子流嵌套永远不出现。
+          if (p.isDispatch === true && typeof p.subStreamSessionId === 'string') {
+            const args = (p.args as Record<string, unknown>) ?? {};
+            const start = {
+              callId: p.callId,
+              toolName: typeof p.toolName === 'string' ? p.toolName : '',
+              subStreamSessionId: p.subStreamSessionId,
+              subAgentName: typeof p.subAgentName === 'string' ? p.subAgentName : '',
+              ...(typeof p.subAgentAvatar === 'string' ? { subAgentAvatar: p.subAgentAvatar } : {}),
+              task: typeof args.task === 'string' ? args.task : '',
+            };
+            dispatchStarts.set(p.callId, start);
+            dispatchStatuses.set(p.callId, 'executing');
+            segments.push({ kind: 'dispatch', ...start, status: 'executing' });
+            break;
+          }
+          toolStarts.set(p.callId, {
+            toolName: p.toolName,
+            args: (p.args as Record<string, unknown>) ?? {},
+          });
+          segments.push({
+            kind: 'tool_call',
+            callId: p.callId,
+            toolName: p.toolName,
+            args: (p.args as Record<string, unknown>) ?? {},
+            result: null,
+            success: null,
+          });
+        }
+        break;
+      }
+      case 'tool_call_result': {
+        if (typeof p.callId === 'string') {
+          // dispatch 回执：subStatus 携带完成/失败/超时/已派出——更新 dispatch 段状态，
+          // 不进普通 toolResults（避免 dispatch 出现在平铺 toolCalls 造成双重渲染）
+          if (
+            p.subStatus === 'completed' ||
+            p.subStatus === 'failed' ||
+            p.subStatus === 'timeout' ||
+            p.subStatus === 'dispatched'
+          ) {
+            dispatchStatuses.set(p.callId, p.subStatus);
+            for (let i = segments.length - 1; i >= 0; i--) {
+              const seg = segments[i]!;
+              if (seg.kind === 'dispatch' && seg.callId === p.callId) {
+                seg.status = p.subStatus;
+                break;
+              }
+            }
+            break;
+          }
+          toolResults.set(p.callId, {
+            result: typeof p.result === 'string' ? p.result : '',
+            success: p.success === true,
+            // wire 截断标志透传（未截断事件无 truncated 键 → undefined）
+            ...(p.truncated === true
+              ? { resultTruncated: true, ...(typeof p.fullLength === 'number' ? { resultFullLength: p.fullLength } : {}) }
+              : {}),
+          });
+          // 从尾部找最近的未配对同 callId tool 段（result 总在 start 之后）
+          for (let i = segments.length - 1; i >= 0; i--) {
+            const seg = segments[i]!;
+            if (seg.kind === 'tool_call' && seg.callId === p.callId) {
+              if (seg.result === null) {
+                seg.result = typeof p.result === 'string' ? p.result : '';
+                seg.success = p.success === true;
+                if (p.truncated === true) {
+                  seg.resultTruncated = true;
+                  if (typeof p.fullLength === 'number') seg.resultFullLength = p.fullLength;
+                }
+              }
+              break;
+            }
+          }
+        }
+        break;
+      }
+      case 'todo_update':
+        if (Array.isArray(p.todos)) {
+          todos = p.todos as TodoItem[];
+        }
+        break;
+      case 'dispatch_start':
+        if (typeof p.callId === 'string' && typeof p.subStreamSessionId === 'string') {
+          dispatchStarts.set(p.callId, {
+            callId: p.callId,
+            toolName: '',
+            subStreamSessionId: p.subStreamSessionId,
+            subAgentName: typeof p.subAgentName === 'string' ? p.subAgentName : '',
+            ...(typeof p.subAgentAvatar === 'string' ? { subAgentAvatar: p.subAgentAvatar } : {}),
+            task: typeof p.task === 'string' ? p.task : '',
+          });
+          dispatchStatuses.set(p.callId, 'executing');
+          segments.push({
+            kind: 'dispatch',
+            callId: p.callId,
+            toolName: '',
+            subStreamSessionId: p.subStreamSessionId,
+            subAgentName: typeof p.subAgentName === 'string' ? p.subAgentName : '',
+            ...(typeof p.subAgentAvatar === 'string' ? { subAgentAvatar: p.subAgentAvatar } : {}),
+            task: typeof p.task === 'string' ? p.task : '',
+            status: 'executing',
+          });
+        }
+        break;
+      case 'dispatch_result':
+        if (
+          typeof p.callId === 'string' &&
+          (p.status === 'completed' ||
+            p.status === 'failed' ||
+            p.status === 'timeout' ||
+            p.status === 'dispatched')
+        ) {
+          dispatchStatuses.set(p.callId, p.status);
+          for (let i = segments.length - 1; i >= 0; i--) {
+            const seg = segments[i]!;
+            if (seg.kind === 'dispatch' && seg.callId === p.callId) {
+              seg.status = p.status;
+              break;
+            }
+          }
+        }
+        break;
+      case 'segment_boundary':
+        // 仅时间线记录，不参与聚合
+        break;
+      case 'thinking_truncated':
+        thinkingTruncated = true;
+        if (typeof p.fullChars === 'number') thinkingFullChars = p.fullChars;
+        break;
+      case 'status_change':
+        if (
+          p.status === 'streaming' ||
+          p.status === 'done' ||
+          p.status === 'failed' ||
+          p.status === 'aborted'
+        ) {
+          status = p.status;
+        }
+        break;
+      case 'final':
+        if (
+          p.status === 'streaming' ||
+          p.status === 'done' ||
+          p.status === 'failed' ||
+          p.status === 'aborted'
+        ) {
+          status = p.status;
+        } else if (p.status === undefined) {
+          // 旧形状 final（segment_boundary 落的 final{body}）无 status 字段——保持 done 兜底
+          status = 'done';
+        }
+        // 软续期（2026-10-10）：预算耗尽的 final 带 reason——呈现层覆盖为待续期
+        // （DB status 是 failed，此处仅改前端聚合态；旧事件无 reason 不受影响）
+        if (p.reason === 'budget_exhausted') status = 'awaiting_renewal';
+        if (typeof p.error === 'string') streamError = p.error;
+        break;
+    }
+  }
+
+  // 终态收敛：流到达 done/failed/aborted 后，runtime 因「防中断-重试死循环」
+  // 刻意不回填的 tool_result / dispatch result 必须在此收敛为终态展示，
+  // 否则 UI 永久显示「执行中」、dispatch chip 计时器持续跳动
+  // （实时与重启两路径共用本函数，收敛在这里做一次即两路一致）。
+  // F2：dispatch_bg 的后台完成走 gather 旁路（已被 gather 回链 patch 的段已是终态），
+  // 仍未收割的 bg 委派收敛为 delegated（已派出），只有同步 dispatch 才收敛 aborted。
+  if (status !== 'streaming') {
+    const pendingToolResult =
+      status === 'aborted' ? '(已中断)' : '(未返回结果)';
+    for (const seg of segments) {
+      if (seg.kind === 'tool_call' && seg.result === null) {
+        seg.result = pendingToolResult;
+        seg.success = false;
+      } else if (seg.kind === 'dispatch' && (seg.status === 'executing' || seg.status === 'queued')) {
+        seg.status = seg.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted';
+      }
+    }
+    // 平铺字段（toolCalls / dispatches）与 segments 保持一致
+    for (const callId of toolStarts.keys()) {
+      if (!toolResults.has(callId)) {
+        toolResults.set(callId, { result: pendingToolResult, success: false });
+      }
+    }
+    for (const [callId, start] of dispatchStarts) {
+      const s = dispatchStatuses.get(callId);
+      if (s === 'executing' || s === 'queued') {
+        dispatchStatuses.set(callId, start.toolName.startsWith('dispatch_bg:') ? 'delegated' : 'aborted');
+      }
+    }
+  }
+
+  // F3：实时 UI 是用户可见面——正文剥离 <secrecy> 隐藏上下文（事件库原文保真不动）；
+  // thinking 不剥离（折叠区本就是模型私有推理展示位）
+  text = stripHiddenContext(text);
+  for (const seg of segments) {
+    if (seg.kind === 'text') seg.text = stripHiddenContext(seg.text);
+  }
+
+  // 配对 tool calls
+  const toolCalls: AggregatedToolCall[] = Array.from(toolStarts.entries()).map(
+    ([callId, start]) => {
+      const result = toolResults.get(callId);
+      return {
+        callId,
+        toolName: start.toolName,
+        args: start.args,
+        result: result?.result ?? null,
+        success: result?.success ?? null,
+        ...(result?.resultTruncated === true
+          ? { resultTruncated: true, ...(result.resultFullLength !== undefined ? { resultFullLength: result.resultFullLength } : {}) }
+          : {}),
+      };
+    },
+  );
+
+  // 配对 dispatches
+  const dispatches: AggregatedDispatch[] = Array.from(dispatchStarts.values()).map((start) => ({
+    ...start,
+    status: dispatchStatuses.get(start.callId) ?? 'queued',
+  }));
+
+  // 时间线按 seq 升序输出（即使调用方传入乱序 events 也保证稳定顺序，
+  // 便于 UI 渲染和调试时间线对比）。DB 层 ORDER BY seq ASC 通常已保证，
+  // 这里做防御性排序以容忍批量回填或合并场景。
+  // D14：原地排序替代 [...timeline] 防御拷贝——timeline 为本函数局部数组无别名，
+  // 大回合桶（数万事件）下每次聚合省一次全量拷贝
+  timeline.sort((a, b) => a.seq - b.seq);
+
+  return {
+    thinking,
+    text,
+    toolCalls,
+    todos,
+    dispatches,
+    status,
+    ...(streamError !== undefined ? { error: streamError } : {}),
+    ...(thinkingTruncated ? { thinkingTruncated: true, thinkingFullChars } : {}),
+    events: timeline,
+    segments,
+  };
+}
+
+function foldOf(chunks: MessageEventRow[][]): AggregatedStream {
+  const agg = createStreamAggregator();
+  for (const chunk of chunks) for (const e of chunk) agg.push(e);
+  return agg.snapshot();
+}
+
+/**
+ * 黄金参照 + 现行折叠恒产出的 `hasThinkingPlaceholder`（远端会话 · 步 1 任务 10）。
+ *
+ * 黄金参照取自 52a67d1f——远端镜像思考占位落地之前的实现，不产出该字段；黄金参照函数
+ * 本身按约定不改。本文件的黄金参照用例（含随机差分）都不含镜像思考事件——镜像事件是
+ * 有意偏离黄金参照的新行为（见上方「远端镜像思考占位」块），所以对这些输入
+ * 现行折叠 = 黄金参照 + `hasThinkingPlaceholder: false`。写成包装而不是在各比对点散写：
+ * 比对仍是逐字段的精确相等（不放宽任何既有字段），并且把新字段钉死为 false（不是忽略）。
+ */
+function golden(events: MessageEventRow[]): AggregatedStream {
+  return { ...legacyAggregateEvents(events), hasThinkingPlaceholder: false };
+}
+
+describe('折叠与全量等价（黄金参照）', () => {
+  it('空序列：折叠与全量都等于黄金参照', () => {
+    expect(foldOf([])).toEqual(golden([]));
+    expect(aggregateEvents([])).toEqual(golden([]));
+  });
+
+  it('交错序列分三块推进，等于黄金参照', () => {
+    const events = [
+      ev(0, 'thinking_delta', { delta: '先想' }),
+      ev(1, 'tool_call_start', { callId: 'c1', toolName: 'read_file', args: { path: 'a.ts' } }),
+      ev(2, 'tool_call_result', { callId: 'c1', result: '内容', success: true }),
+      ev(3, 'text_delta', { delta: '正文' }),
+      ev(4, 'final', { status: 'done' }),
+    ];
+    expect(foldOf([events.slice(0, 2), events.slice(2, 4), events.slice(4)])).toEqual(golden(events));
+    expect(aggregateEvents(events)).toEqual(golden(events));
+  });
+
+  it('终态收敛：aborted 终态带未配对工具与派发，等于黄金参照', () => {
+    const events = [
+      ev(0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      ev(1, 'tool_call_start', { callId: 'c2', toolName: 'dispatch:bg', args: { task: 'x' }, isDispatch: true, subStreamSessionId: 's1', subAgentName: '甲' }),
+      ev(2, 'final', { status: 'aborted' }),
+    ];
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
+  });
+
+  it('终态后翻回 streaming 再来事件：收敛不得写回内部状态（每次快照都等于黄金参照）', () => {
+    const events = [
+      ev(0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      ev(1, 'final', { status: 'failed', error: '出错' }),
+      ev(2, 'status_change', { status: 'streaming' }),
+      ev(3, 'tool_call_result', { callId: 'c1', result: '迟到的真实结果', success: true }),
+      ev(4, 'final', { status: 'done' }),
+    ];
+    const agg = createStreamAggregator();
+    agg.push(events[0]!);
+    agg.push(events[1]!);
+    expect(agg.snapshot()).toEqual(golden(events.slice(0, 2)));
+    agg.push(events[2]!);
+    agg.push(events[3]!);
+    expect(agg.snapshot()).toEqual(golden(events.slice(0, 4)));
+    agg.push(events[4]!);
+    expect(agg.snapshot()).toEqual(golden(events));
+    expect(agg.size).toBe(5);
+    expect(agg.processed).toBe(5);
+  });
+
+  it('乱序到达：折叠输出与全量对同一到达序的输出一致（防御性排序）', () => {
+    const events = [ev(2, 'text_delta', { delta: '丙' }), ev(0, 'text_delta', { delta: '甲' }), ev(1, 'text_delta', { delta: '乙' })];
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
+    expect(aggregateEvents(events)).toEqual(golden(events));
+  });
+
+  it('合成标记夹在两批真实事件之间：时间线上标记在末尾，等于黄金参照', () => {
+    const events = [
+      ev(0, 'thinking_delta', { delta: '思考' }),
+      ev(1, 'text_delta', { delta: '正文' }),
+      ev(THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 }),
+      ev(2, 'text_delta', { delta: '续写' }),
+    ];
+    const out = foldOf([events.slice(0, 2), events.slice(2, 3), events.slice(3)]);
+    expect(out).toEqual(golden(events));
+    expect(out.events.map((e) => e.seq)).toEqual([0, 1, 2, THINKING_TRUNCATED_SEQ]);
+  });
+
+  it('含 <secrecy> 的正文（完整块与未闭合尾段）分块推进，等于黄金参照', () => {
+    const events = [
+      ev(0, 'text_delta', { delta: '可见<secrecy>隐藏</secrecy>后续' }),
+      ev(1, 'text_delta', { delta: '结尾<secrecy>未闭合' }),
+    ];
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
+  });
+});
+
+/** 确定性伪随机数发生器（同一种子产生同一串数），随机差分测试用。 */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 正文增量片段池：混有完整的 <secrecy> / </secrecy> 与被切开的两半，覆盖增量边界切分。 */
+const DELTA_PIECES = [
+  '甲',
+  '乙',
+  '丙',
+  '可见',
+  '续写',
+  'a',
+  ' ',
+  '<secrecy>',
+  '</secrecy>',
+  '<sec',
+  'cy>',
+  '<secrecy>x</secrecy>',
+];
+
+function randomDelta(rnd: () => number): string {
+  const n = 1 + Math.floor(rnd() * 3);
+  let s = '';
+  for (let i = 0; i < n; i++) s += DELTA_PIECES[Math.floor(rnd() * DELTA_PIECES.length)]!;
+  return s;
+}
+
+/**
+ * 随机事件序列生成器：覆盖 11 种真实事件类型 + 合成标记、序号回退乱序、
+ * 多个（含同序号的）合成标记、畸形 delta、isDispatch / subStatus / 截断标志、
+ * 终态后再翻回 streaming 等形态。
+ */
+function randomEvents(rnd: () => number, count: number): MessageEventRow[] {
+  const events: MessageEventRow[] = [];
+  let maxRealSeq = -1;
+  const seenCallIds: string[] = [];
+  const dispatchCallIds: string[] = [];
+  const dispatchStatuses: Array<'completed' | 'failed' | 'timeout' | 'dispatched'> = [
+    'completed',
+    'failed',
+    'timeout',
+    'dispatched',
+  ];
+  for (let i = 0; i < count; i++) {
+    const r = rnd();
+    if (r < 0.05) {
+      // 合成标记：序号取阈值，不推进真实序号
+      events.push({
+        id: `r${THINKING_TRUNCATED_SEQ}`,
+        messageId: 'm1',
+        seq: THINKING_TRUNCATED_SEQ,
+        eventType: 'thinking_truncated',
+        payload: { fullChars: Math.floor(rnd() * 100000) },
+        createdAt: THINKING_TRUNCATED_SEQ,
+      });
+      continue;
+    }
+    let seq: number;
+    if (r < 0.1 && maxRealSeq > 0) {
+      // 乱序：序号回退到已有区间（不推进最大真实序号）
+      seq = Math.floor(rnd() * maxRealSeq);
+    } else {
+      seq = maxRealSeq + 1;
+      maxRealSeq = seq;
+    }
+    const payload: Record<string, unknown> = {};
+    const t = rnd();
+    let eventType: MessageEventRow['eventType'];
+    if (t < 0.26) {
+      eventType = 'thinking_delta';
+      if (rnd() < 0.05) {
+        if (rnd() < 0.5) payload.delta = 42;
+      } else {
+        payload.delta = randomDelta(rnd);
+      }
+    } else if (t < 0.56) {
+      eventType = 'text_delta';
+      // 约 5% 畸形载荷：delta 是数字或缺失
+      if (rnd() < 0.05) {
+        if (rnd() < 0.5) payload.delta = 42;
+      } else {
+        payload.delta = randomDelta(rnd);
+      }
+    } else if (t < 0.66) {
+      eventType = 'tool_call_start';
+      const callId = `c${Math.floor(rnd() * 5)}`;
+      if (!seenCallIds.includes(callId)) seenCallIds.push(callId);
+      const isDispatch = rnd() < 0.3;
+      payload.callId = callId;
+      payload.args = isDispatch ? { task: '写代码' } : { cmd: 'ls' };
+      if (isDispatch) {
+        payload.toolName = rnd() < 0.5 ? 'dispatch:coder' : 'dispatch_bg:coder';
+        payload.isDispatch = true;
+        payload.subStreamSessionId = `ss-${callId}`;
+        payload.subAgentName = '码农';
+      } else {
+        payload.toolName = rnd() < 0.5 ? 'bash' : 'read_file';
+      }
+    } else if (t < 0.78) {
+      eventType = 'tool_call_result';
+      // callId 取已有的或没出现过的
+      const callId =
+        seenCallIds.length > 0 && rnd() < 0.7
+          ? seenCallIds[Math.floor(rnd() * seenCallIds.length)]!
+          : `c${Math.floor(rnd() * 5)}`;
+      payload.callId = callId;
+      payload.result = rnd() < 0.5 ? '输出' : randomDelta(rnd);
+      payload.success = rnd() < 0.8;
+      if (rnd() < 0.1) {
+        payload.truncated = true;
+        if (rnd() < 0.8) payload.fullLength = Math.floor(rnd() * 20000);
+      }
+      if (rnd() < 0.2) {
+        payload.subStatus = dispatchStatuses[Math.floor(rnd() * dispatchStatuses.length)]!;
+      }
+    } else if (t < 0.84) {
+      eventType = 'dispatch_start';
+      const callId = `d${Math.floor(rnd() * 3)}`;
+      if (!dispatchCallIds.includes(callId)) dispatchCallIds.push(callId);
+      payload.callId = callId;
+      payload.subStreamSessionId = `ssd-${callId}`;
+      payload.subAgentName = '码农';
+      payload.task = '委派任务';
+      if (rnd() < 0.2) payload.subAgentAvatar = 'avatar.png';
+    } else if (t < 0.89) {
+      eventType = 'dispatch_result';
+      const callId =
+        dispatchCallIds.length > 0 && rnd() < 0.8
+          ? dispatchCallIds[Math.floor(rnd() * dispatchCallIds.length)]!
+          : `d${Math.floor(rnd() * 3)}`;
+      payload.callId = callId;
+      payload.status = dispatchStatuses[Math.floor(rnd() * dispatchStatuses.length)]!;
+    } else if (t < 0.92) {
+      eventType = 'todo_update';
+      const todoStatuses: Array<TodoItem['status']> = ['pending', 'in_progress', 'completed'];
+      const n = Math.floor(rnd() * 3);
+      const todos: TodoItem[] = [];
+      for (let j = 0; j < n; j++) {
+        todos.push({
+          id: `t${j}`,
+          subject: '步骤',
+          status: todoStatuses[Math.floor(rnd() * todoStatuses.length)]!,
+        });
+      }
+      payload.todos = todos;
+    } else if (t < 0.95) {
+      eventType = 'status_change';
+      const statuses: Array<'streaming' | 'done' | 'failed' | 'aborted'> = [
+        'streaming',
+        'done',
+        'failed',
+        'aborted',
+      ];
+      payload.status = statuses[Math.floor(rnd() * statuses.length)]!;
+    } else if (t < 0.98) {
+      eventType = 'final';
+      const f = rnd();
+      if (f < 0.25) {
+        payload.status = 'weird-status';
+      } else if (f < 0.5) {
+        payload.status = 'failed';
+      } else if (f < 0.7) {
+        payload.status = 'failed';
+        payload.reason = 'budget_exhausted';
+      } else if (f < 0.85) {
+        payload.status = 'done';
+      }
+      if (rnd() < 0.3) payload.error = '出错了';
+      if (rnd() < 0.15) payload.reason = 'budget_exhausted';
+    } else if (t < 0.99) {
+      eventType = 'segment_boundary';
+      payload.body = '分段';
+    } else {
+      eventType = 'steer';
+      payload.delta = '补充指令';
+    }
+    events.push({ id: `r${seq}`, messageId: 'm1', seq, eventType, payload, createdAt: seq });
+  }
+  return events;
+}
+
+/** 保持顺序随机分块，每块 1 到 6 条。 */
+function randomChunks(rnd: () => number, events: MessageEventRow[]): MessageEventRow[][] {
+  const chunks: MessageEventRow[][] = [];
+  let i = 0;
+  while (i < events.length) {
+    const size = 1 + Math.floor(rnd() * 6);
+    chunks.push(events.slice(i, i + size));
+    i += size;
+  }
+  return chunks;
+}
+
+describe('隐藏上下文标志（没有开标签就不扫描）', () => {
+  it('正文从没出现 <secrecy>：追加多批后快照不调用 stripHiddenContext', () => {
+    vi.mocked(stripHiddenContext).mockClear();
+    const agg = createStreamAggregator();
+    for (let i = 0; i < 50; i++) agg.push(ev(i, 'text_delta', { delta: `第${i}段` }));
+    agg.snapshot();
+    expect(stripHiddenContext).not.toHaveBeenCalled();
+  });
+
+  it('开标签被增量边界切开（<sec | re | cy>）：仍然被识别并剥离，等于黄金参照', () => {
+    const events = ['可见<sec', 're', 'cy>隐藏</secrecy>续写'].map((delta, i) => ev(i, 'text_delta', { delta }));
+    const out = foldOf(events.map((e) => [e]));
+    expect(out.text).toBe('可见续写');
+    expect(out).toEqual(golden(events));
+  });
+
+  it('payload.delta 不是字符串（畸形载荷）：忽略、不抛错、尾部串不被污染', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '甲<sec' }));
+    agg.push(ev(1, 'text_delta', { delta: 42 }));
+    agg.push(ev(2, 'text_delta', {}));
+    agg.push(ev(3, 'text_delta', { delta: 're' }));
+    agg.push(ev(4, 'text_delta', { delta: 'cy>隐藏' }));
+    const out = agg.snapshot();
+    expect(out.text).toBe('甲');
+    expect(out).toEqual(golden([
+      ev(0, 'text_delta', { delta: '甲<sec' }),
+      ev(1, 'text_delta', { delta: 42 }),
+      ev(2, 'text_delta', {}),
+      ev(3, 'text_delta', { delta: 're' }),
+      ev(4, 'text_delta', { delta: 'cy>隐藏' }),
+    ]));
+  });
+
+  it('快照之后继续追加：剥离副本对外输出、内部原文继续追加仍被剥离，等于黄金参照', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }));
+    const s1 = agg.snapshot();
+    // 首次快照返回剥离后的副本（内部段未暴露）；下一次追加直接续在内部原文上，旧快照副本不受影响
+    expect(s1.segments[0]).toEqual({ kind: 'text', text: '可见' });
+    agg.push(ev(1, 'text_delta', { delta: '更多</secrecy>后续' }));
+    const out = agg.snapshot();
+    expect(out.text).toBe('可见后续');
+    expect(out).toEqual(golden([
+      ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }),
+      ev(1, 'text_delta', { delta: '更多</secrecy>后续' }),
+    ]));
+  });
+
+  it('已暴露的正文段后续才出现开标签（跨增量边界）：写时复制保留尾部短串并剥离，等于黄金参照', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '可见<sec' }));     // 开标签未完成，快照原样暴露该段
+    const s1 = agg.snapshot();
+    agg.push(ev(1, 'text_delta', { delta: 're' }));
+    agg.push(ev(2, 'text_delta', { delta: 'cy>隐藏</secrecy>续写' }));
+    const s2 = agg.snapshot();
+    expect(s2.segments[0]).not.toBe(s1.segments[0]);          // 确实走了克隆
+    expect(s1.segments[0]).toEqual({ kind: 'text', text: '可见<sec' }); // 旧快照不被后续 push 改写
+    expect(s2.segments[0]).toEqual({ kind: 'text', text: '可见续写' });
+    expect(s2.text).toBe('可见续写');
+    expect(s1.text).toBe('可见<sec');
+    expect(s2).toEqual(golden([
+      ev(0, 'text_delta', { delta: '可见<sec' }),
+      ev(1, 'text_delta', { delta: 're' }),
+      ev(2, 'text_delta', { delta: 'cy>隐藏</secrecy>续写' }),
+    ]));
+  });
+});
+
+describe('折叠快照的对象身份', () => {
+  it('segments 每次是新数组；被追加的段是新对象，未变的段是同一对象，旧快照不被后续 push 改动', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'thinking_delta', { delta: '思考' }));
+    agg.push(ev(1, 'text_delta', { delta: '甲' }));
+    const s1 = agg.snapshot();
+    agg.push(ev(2, 'text_delta', { delta: '乙' }));
+    const s2 = agg.snapshot();
+    expect(s2.segments).not.toBe(s1.segments);
+    expect(s2.segments[0]).toBe(s1.segments[0]);
+    expect(s2.segments[1]).not.toBe(s1.segments[1]);
+    expect(s1.segments[1]).toEqual({ kind: 'text', text: '甲' });
+    expect(s2.segments[1]).toEqual({ kind: 'text', text: '甲乙' });
+  });
+
+  it('工具结果到达：对应工具段换成新对象，旧快照里的仍是执行中', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }));
+    const s1 = agg.snapshot();
+    agg.push(ev(1, 'tool_call_result', { callId: 'c1', result: '输出', success: true }));
+    const s2 = agg.snapshot();
+    expect(s2.segments[0]).not.toBe(s1.segments[0]);
+    expect(s1.segments[0]).toEqual({ kind: 'tool_call', callId: 'c1', toolName: 'bash', args: {}, result: null, success: null });
+    expect(s2.toolCalls[0]).toEqual({ callId: 'c1', toolName: 'bash', args: {}, result: '输出', success: true });
+  });
+
+  it('events：没有合成标记时是同一个活数组；有合成标记时每次是新数组且标记在末尾', () => {
+    const plain = createStreamAggregator();
+    plain.push(ev(0, 'text_delta', { delta: 'a' }));
+    const p1 = plain.snapshot();
+    plain.push(ev(1, 'text_delta', { delta: 'b' }));
+    const p2 = plain.snapshot();
+    expect(p2.events).toBe(p1.events);
+    expect(p2.events).toEqual([{ seq: 0, type: 'text_delta' }, { seq: 1, type: 'text_delta' }]);
+
+    const marked = createStreamAggregator();
+    marked.push(ev(0, 'text_delta', { delta: 'a' }));
+    marked.push(ev(THINKING_TRUNCATED_SEQ, 'thinking_truncated', { fullChars: 8000 }));
+    marked.push(ev(1, 'text_delta', { delta: 'b' }));
+    const m1 = marked.snapshot();
+    const m2 = marked.snapshot();
+    expect(m1.events).not.toBe(m2.events);
+    expect(m1.events.map((e) => e.seq)).toEqual([0, 1, THINKING_TRUNCATED_SEQ]);
+  });
+});
+
+/** 回查旧快照用：`events` 按设计是共享的活数组（后续 push 会往里追加），不参与「旧快照不随之改变」的比对 */
+function withoutEvents(stream: AggregatedStream): Omit<AggregatedStream, 'events'> {
+  const { events: _events, ...rest } = stream;
+  return rest;
+}
+
+describe('折叠与全量等价（随机差分，固定种子）', () => {
+  it('200 个随机序列 × 随机分块：每推一块快照一次，旧快照不随后续 push 改变，折叠与全量都等于黄金参照', () => {
+    for (let seed = 1; seed <= 200; seed++) {
+      const rnd = mulberry32(seed);
+      const events = randomEvents(rnd, 4 + Math.floor(rnd() * 60));
+      const chunks = randomChunks(rnd, events);
+      const agg = createStreamAggregator();
+      let n = 0;
+      let prev: AggregatedStream | null = null;
+      let prevN = 0;
+      for (const chunk of chunks) {
+        for (const e of chunk) agg.push(e);
+        n += chunk.length;
+        // 之后的 push 不得改动已对外暴露的段对象（写时复制）——先回查上一份快照
+        if (prev !== null) {
+          expect(withoutEvents(prev), `seed=${seed} 前缀 ${prevN} 在推入 ${n} 个事件之后`).toEqual(
+            withoutEvents(golden(events.slice(0, prevN))),
+          );
+        }
+        prev = agg.snapshot();
+        prevN = n;
+        // 每块之后快照：之后的 push 会走到「已暴露的段被修改 → 先克隆」这条分支
+        expect(prev, `seed=${seed} 前缀 ${n}`).toEqual(golden(events.slice(0, n)));
+      }
+      expect(aggregateEvents(events), `seed=${seed}`).toEqual(golden(events));
+    }
   });
 });

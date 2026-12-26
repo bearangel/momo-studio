@@ -2000,8 +2000,8 @@ export interface TodoItem {
  * A 子系统：事件溯源——单条 stream chunk 落盘一行（MessageEventRow 是持久化的 DB 行，
  * A 子系统重启后从 message_events 表重建流状态）。
  *
- * 两路用同一份 events 数组 + 同一个 aggregateEvents 函数聚合，
- * 保证实时显示和重启显示完全一致（A 子系统核心不变量）。
+ * 两路共用同一个折叠（lib/stream-aggregator.ts）——实时走增量的 push + snapshot()，
+ * 重启经 aggregateEvents 从头折叠——保证实时显示和重启显示完全一致（A 子系统核心不变量）。
  */
 export interface MessageEventRow {
   id: string;
