@@ -347,4 +347,6 @@ git commit -m "docs: 流式事件批次增量聚合——第二批合入后小�
 
 ## 执行期核对（执行时填写）
 
-（执行中与计划有出入时在这里逐条记录：做了什么、为什么、影响哪些任务。）
+执行方式：subagent-driven-development，三个任务逐个实现、评审。与计划的出入：
+
+- Task 2 Step A4：计划让到构建产物里搜 `toSpliced`、预期 0——这个标记不唯一（Monaco 的 TypeScript worker 里自带 ES2023 标准库表，必然命中 1 处）。实现者如实报告后改用只属于新模块的四个字符串核对（`bigArrayCallsDuring`、`BIG_ARRAY_METHODS`、`big-array-calls`、`工作量锁`，全部 0）；控制者在最终分支头上重新构建复核，同样全部 0。计划原文未改。
