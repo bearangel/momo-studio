@@ -282,7 +282,7 @@
 - Modify: `electron/src/main/hub/delegation-runner.ts`（`DelegationRunPorts` 增可选端口；两处 `createDelegatedSession` 之后各调一次）、`electron/src/main/hub/delegation-ports.ts`（生产实现该端口）
 - Modify: `electron/src/main/im/session-service.ts`（`sendUserMessage` 增 `messageId?`、`remoteOrigin?`）
 - Modify: `electron/src/main/hub/index.ts`（`handleHubRequest` 增 `session.*` 路由；`initHub` 装直落行挂钩与登记回填）
-- Test: `electron/tests/hub/session-server.test.ts`、`electron/tests/hub/session-server-wire.test.ts`、`electron/tests/hub/direct-row-events.test.ts`、`electron/tests/agent/delegation-runner.test.ts`（增补）、既有 `sendUserMessage` 测试文件（增补）
+- Test: `electron/tests/hub/session-server.test.ts`、`electron/tests/hub/session-server-wire.test.ts`、`electron/tests/hub/direct-row-events.test.ts`、`electron/tests/hub/delegation-runner.test.ts`（增补）、既有 `sendUserMessage` 测试文件（增补）
 
 **Interfaces:**
 - Consumes: Task 1 的 `remote-owners` 仓库；Task 2 的 `SESSION_RPC`、`SESSION_SEND_BODY_MAX`、`setInsertMessageSink`、`isRemoteBoundSession`；Task 3 的 `direct_body` 事件类型。
