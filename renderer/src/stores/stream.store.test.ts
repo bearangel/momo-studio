@@ -707,8 +707,10 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
     expectEqualsFull('m', [text(0, '甲'), text(1, '乙'), text(2, '丙')]);
   });
 
-  it('纯重复批：结果不变，折叠不被重建（processed 不变）', () => {
+  it('纯重复批：结果不变，折叠不被重建（代数不变）', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
+    // 先钉住 epoch 是数字——否则下面对「代数相同」的比较在两边都是 undefined 时会空转
+    expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2, epoch: expect.any(Number) });
     const prevStream = useStreamStore.getState().streams.get('m')!;
     const before = structuredClone(pick(prevStream));
     const epochBefore = __aggregatorStatsForTest('m')!.epoch;
@@ -839,13 +841,13 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
     expect(useStreamStore.getState().streams.get('m')!.events).toEqual([{ seq: 5, type: 'text_delta' }]);
   });
 
-  it('reset 之后重建代数只增不减（代数是模块级计数器，不随 reset 归零）', () => {
+  it('reset 之后代数不归零，重新出现的消息恰好重建一次（代数加一）', () => {
     useStreamStore.getState().applyEventBatch([text(0, '甲')]);
     const epochBefore = __aggregatorStatsForTest('m')!.epoch;
     useStreamStore.getState().reset();
     expect(__aggregatorStatsForTest('m')).toBeUndefined();
     useStreamStore.getState().applyEventBatch([text(0, '甲')]);
-    expect(__aggregatorStatsForTest('m')!.epoch).toBeGreaterThan(epochBefore);
+    expect(__aggregatorStatsForTest('m')!.epoch).toBe(epochBefore + 1);
   });
 });
 
