@@ -16,7 +16,8 @@
 // 先到先应用；groupList 是 hub WS 往返（走 lib/hub-snapshot 的 2 秒短超时），
 // 单独到达再合并（peerProtoVer / sendCapable 随之更新）。首份本地快照到达前
 // 状态未知（loaded 为假）：状态胶囊不渲染、输入框不按离线禁用——不把「还不知道」
-// 渲染成「已断开」。
+// 渲染成「已断开」。对端切换（nodeKey 变化）同理：快照先重置回未知态，不为新对端沿用
+// 旧对端的 loaded 与在线集合（整分支终审修复波 F7）。
 //
 // 世代号（评审小项 ③）：状态事件（断线 / 重连）使在途 refresh 作废——事件更新
 // 之后丢弃更早发出、更晚返回的快照结果（否则断线事件落在一次聚焦刷新的在途
@@ -71,6 +72,8 @@ export interface RemoteSessionHubState {
  * 断线使在途刷新作废）与 hub:nodePresence（节点上下线就地增删在线集合），窗口聚焦时刷新。
  * nodeKey 为 null 时不取数、不订阅（本地会话消费方的既有契约，useRemoteSessionHub 的
  * 本地会话用例锁住）——useHubPresence 传常量键走「无会话语境」的常驻快照。
+ * nodeKey 变化时先把快照重置回 IDLE_SNAPSHOT（未知态），再为新对端现取——旧对端的
+ * loaded / 在线集合不沿用到新对端（整分支终审修复波 F7）。
  */
 function useHubLiveSnapshot(nodeKey: string | null, fetchGroups: boolean): HubSnapshot {
   const [snapshot, setSnapshot] = useState<HubSnapshot>(IDLE_SNAPSHOT);
@@ -79,6 +82,12 @@ function useHubLiveSnapshot(nodeKey: string | null, fetchGroups: boolean): HubSn
   const generationRef = useRef(0);
 
   useEffect(() => {
+    // nodeKey 变化（从一个对端的远端会话切到另一个对端，或切回本地会话）时把快照重置回
+    // 未知态（终审修复波 F7）：旧对端的 loaded 与在线集合不能沿用到新对端——否则新对端
+    // 不在旧集合里，切换后先显一帧「节点离线」并禁用编辑面（与首帧不误显离线同类）。
+    // 首挂载时状态本就是 IDLE_SNAPSHOT（Object.is 相等，不触发重渲染）；旧对端的订阅与
+    // 在途刷新照旧由 cleanup 的 cancelled / 世代号作废。
+    setSnapshot(IDLE_SNAPSHOT);
     if (nodeKey === null) return undefined;
     let cancelled = false;
 

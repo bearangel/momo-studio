@@ -2060,6 +2060,87 @@ describe('receiveMessage 同 id 原位替换', () => {
   });
 });
 
+// === receiveMessage 新行按 (createdAt, rowId) 就位（远端会话 · 步 1 整分支终审修复波 F2）===
+// 背景：远端会话的 session:getMessages 先 await hooks.prepare（上限 3 秒）再取最近 50 行；首同步
+// 超过 3 秒时这一轮在应答之后才结束，afterRound 一次推送整轮被触碰的**全部**行（含比那 50 行
+// 更早的）。此前 receiveMessage 对 store 里没有的行无条件追加到末尾——更早的行夹在最近 50 行
+// 之后，时间线 [t(k-49)…tk, t1…t(k-50), t(k+1)…tM]；loadOlder 的游标（全数组取最小）仍是 t1，
+// 再翻只会得到空页，乱序位置就此固定；切走再切回不重拉（hasMessages 短路），直到重启才恢复。
+// 契约：新行按 (createdAt, rowId) 找插入点——插在最后一个不大于它的行之后（排序键与 loadOlder
+// 的游标推导同一把）；本地会话的新行时间最大、插入点恒在末尾，仍走 [...existing, msg]。
+describe('receiveMessage 新行按 (createdAt, rowId) 就位（终审修复波 F2）', () => {
+  /** 第 n 行：createdAt = n × 100、rowId = n（行序与 n 一致） */
+  const row = (n: number, sessionId = 'sess-r'): ImMessage => mk(`t${n}`, `第 ${n} 行`, n * 100, sessionId, n);
+
+  it('store 里是最近 5 行（t3…t7）时按升序推送更早的 t1、t2 与更新的 t8 → 数组严格等于 [t1 … t8]', () => {
+    // 模拟 getMessages 应答先到：store 里只有最近 5 行
+    useSessionStore.setState({
+      messagesBySession: new Map([['sess-r', [row(3), row(4), row(5), row(6), row(7)]]]),
+    });
+    // 轮末推送整轮被触碰的行（升序，含比那 5 行更早的）
+    for (const n of [1, 2, 8]) useSessionStore.getState().receiveMessage(row(n));
+
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r') ?? [];
+    expect(msgs.map((m) => m.id)).toEqual(['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8']);
+  });
+
+  it('更早的行就位后时间线首行是真正最早的 t1，loadOlder 的游标由它推出（改前 t1 夹在中间：游标虽然也是 t1，但乱序位置就此固定）', async () => {
+    useSessionStore.setState({
+      messagesBySession: new Map([['sess-r', [row(3), row(4), row(5), row(6), row(7)]]]),
+    });
+    for (const n of [1, 2]) useSessionStore.getState().receiveMessage(row(n));
+
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r') ?? [];
+    expect(msgs.map((m) => m.id)).toEqual(['t1', 't2', 't3', 't4', 't5', 't6', 't7']);
+
+    mockApi.session.loadOlder.mockResolvedValueOnce({ messages: [], eventsByMessage: {}, hasMore: false });
+    await useSessionStore.getState().loadOlder('sess-r');
+    // 复合游标 = 已载入行的最小 (createdAt, rowId) = t1
+    expect(mockApi.session.loadOlder).toHaveBeenCalledWith('sess-r', { createdAt: 100, rowId: 1 }, 50);
+  });
+
+  it('同毫秒并列按 rowId 分序：与末行同 createdAt 的新行，rowId 更大排末尾、rowId 更小排在它前面', () => {
+    const base = row(5);
+    const sameMsLarge = mk('same-large', '同毫秒·rowId 更大', base.createdAt, 'sess-r', base.rowId + 7);
+    const sameMsSmall = mk('same-small', '同毫秒·rowId 更小', base.createdAt, 'sess-r', base.rowId - 7);
+    useSessionStore.setState({ messagesBySession: new Map([['sess-r', [row(3), base]]]) });
+
+    useSessionStore.getState().receiveMessage(sameMsLarge);
+    useSessionStore.getState().receiveMessage(sameMsSmall);
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r') ?? [];
+    expect(msgs.map((m) => m.id)).toEqual(['t3', 'same-small', 't5', 'same-large']);
+  });
+
+  it('乱序到达也收敛到行序：先推 t8 再推 t1，数组仍严格按 (createdAt, rowId) 升序', () => {
+    useSessionStore.setState({ messagesBySession: new Map([['sess-r', [row(4), row(6)]]]) });
+    for (const n of [8, 1, 5, 2]) useSessionStore.getState().receiveMessage(row(n));
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r') ?? [];
+    expect(msgs.map((m) => m.id)).toEqual(['t1', 't2', 't4', 't5', 't6', 't8']);
+  });
+
+  it('本地行为锁：对有序数组追加时间最大的新行 → 结果与 [...existing, msg] 逐项同一引用（插入点在末尾仍走原路径）', () => {
+    const existing = [mk('a', 'a', 10, 'sess-r', 1), mk('b', 'b', 20, 'sess-r', 2), mk('c', 'c', 30, 'sess-r', 3)];
+    useSessionStore.setState({ messagesBySession: new Map([['sess-r', existing]]) });
+    const msg = mk('d', 'd', 40, 'sess-r', 4);
+
+    useSessionStore.getState().receiveMessage(msg);
+
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r')!;
+    const expected = [...existing, msg];
+    expect(msgs).toHaveLength(expected.length);
+    for (let i = 0; i < expected.length; i += 1) {
+      expect(msgs[i], `第 ${i} 项`).toBe(expected[i]);
+    }
+    // 同毫秒追加（createdAt 相等、rowId 更大）同样落在末尾
+    const sameMs = mk('e', 'e', 40, 'sess-r', 5);
+    useSessionStore.getState().receiveMessage(sameMs);
+    const after = useSessionStore.getState().messagesBySession.get('sess-r')!;
+    expect(after.map((m) => m.id)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(after[0]).toBe(existing[0]);
+    expect(after[4]).toBe(sameMs);
+  });
+});
+
 // === receiveMessage 桶内上浮（spec 2026-10-22 §4.2）===
 // 语义：置顶会话来消息原地更新（置顶区顺序=置顶时间，不动）；非置顶会话
 // 上浮至「同分组桶」顶部——不越置顶区、不越组。Task 7 RoomList 渲染依赖

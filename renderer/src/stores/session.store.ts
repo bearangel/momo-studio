@@ -84,6 +84,19 @@ function hasNonEmptyContext(raw: unknown): boolean {
 }
 
 /**
+ * 时间线行序键比较：(createdAt, rowId) 复合序（createdAt 升序、同值按 rowId 升序；与主进程
+ * 列消息的排序键同口径）。a 在 b 之前 → 负数、相等 → 0、之后 → 正数。
+ * loadOlder 的游标推导与 receiveMessage 新行的插入点共用这一把——不另立排序规则
+ * （时间线虚拟化 Task 3 的复合游标口径；远端会话终审修复波 F2 起插入点也走它）。
+ */
+function compareTimelineOrder(
+  a: Pick<ImMessage, 'createdAt' | 'rowId'>,
+  b: Pick<ImMessage, 'createdAt' | 'rowId'>,
+): number {
+  return a.createdAt - b.createdAt || a.rowId - b.rowId;
+}
+
+/**
  * pendingDispatch 代数守卫（模块级，单调自增）：invoke 回包
  * （session:pendingDispatches 快照拉取）与 event 通道推送
  * （session:pendingDispatch）是两条独立 IPC 通道，Electron 不保证跨通道有序——
@@ -526,13 +539,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 已载入行的最小 (createdAt, rowId)——同毫秒并列行靠 rowId 分出次序，
     // 严格按 createdAt 翻页会漏掉与边界行同毫秒、rowId 更小的行。
     // 渲染层游标推导单源（Task 6 的游标推导消费同款口径）；wire 只送游标
-    // 本体两个字段，不带整行。
-    const cursorRow = existing.reduce(
-      (min, m) =>
-        m.createdAt < min.createdAt || (m.createdAt === min.createdAt && m.rowId < min.rowId)
-          ? m
-          : min,
-    );
+    // 本体两个字段，不带整行。比较函数与 receiveMessage 的插入点同一把
+    // （compareTimelineOrder）。
+    const cursorRow = existing.reduce((min, m) => (compareTimelineOrder(m, min) < 0 ? m : min));
     const before = { createdAt: cursorRow.createdAt, rowId: cursorRow.rowId };
 
     // 触发重试前清空旧错误——避免前一次失败提示在成功后仍然残留
@@ -691,7 +700,23 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         map.set(msg.sessionId, next);
         return { messagesBySession: map, streamingSessions, readSeqMap };
       }
-      map.set(msg.sessionId, [...existing, msg]);
+      // 新行按 (createdAt, rowId) 就位（远端会话终审修复波 F2）：插在最后一个不大于它的
+      // 行之后。store 里的数组由 getMessages / loadOlder / 本地推送维持行序——本地会话的
+      // 新行时间最大、插入点恒在末尾，仍走 [...existing, msg]（行为逐字不变）。远端会话的
+      // 首同步超过 prepare 上限（3 秒）时，整轮被触碰的行（含比 getMessages 最近 50 行更早
+      // 的）在应答之后一次推送：此前无条件追加到末尾，更早的行夹在最近 50 行之后、乱序
+      // 位置就此固定（loadOlder 的游标已是 t1，再翻只会得到空页），直到重启才恢复。
+      // 从末尾往前找插入点：本地会话第一次比较即停，成本 O(1)。
+      let rowInsertAt = existing.length;
+      while (rowInsertAt > 0 && compareTimelineOrder(existing[rowInsertAt - 1]!, msg) > 0) {
+        rowInsertAt -= 1;
+      }
+      map.set(
+        msg.sessionId,
+        rowInsertAt === existing.length
+          ? [...existing, msg]
+          : [...existing.slice(0, rowInsertAt), msg, ...existing.slice(rowInsertAt)],
+      );
       // 列表实时性（2026-09-08 主机 bug）：非当前打开会话来消息（如任务在
       // 其他会话执行）时列表毫无动静——切走切回重拉才更新。顺带同步目标
       // 会话的 lastMessageAt 并上浮置顶。sessionId 不在列表（未加载会话）

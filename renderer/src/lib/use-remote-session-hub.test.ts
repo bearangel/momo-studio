@@ -8,6 +8,8 @@
 //   - 节点上下线推送（onNodePresence）就地翻转 online
 //   - 断线 → 重连（onStateChanged）→ 触发重取快照
 //   - 世代号：事件更新之后丢弃更早发出、更晚返回的 refresh() 结果
+//   - 对端切换（整分支终审修复波 F7）：nodeKey 变化时快照重置为未知态——不沿用旧对端的
+//     loaded 与在线集合；旧对端的在途刷新不写进新对端；远端 → 本地同样回到未知态
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import type { HubStatus } from '../ipc/types';
@@ -356,6 +358,124 @@ describe('useRemoteSessionHub · 本地会话（remote 为 null）', () => {
     expect(result.current.sendCapable).toBe(false);
     expect(mockApi.hub.getStatus).not.toHaveBeenCalled();
     expect(mockApi.hub.onStateChanged).not.toHaveBeenCalled();
+  });
+});
+
+// ── 对端切换（整分支终审修复波 F7）──────────────────────────────────────────────
+// 从一个对端的远端会话切到另一个对端时 effect 随 nodeKey 重跑，但快照状态此前不重置：
+// 切换的瞬间 loaded 仍是 true、在线集合还是上一个对端的——新对端不在其中，先显一帧
+// 「节点离线 · 恢复后可继续发送」并禁用编辑面（与 Task 11 修的 Important 1 同类）。
+describe('useRemoteSessionHub · 对端切换（终审修复波 F7）', () => {
+  const PEER_B = 'node-ef012345';
+
+  /** 挂起后续的本地读（由测试手动放行） */
+  function hangLocalReads(): {
+    resolveStatus: (v: HubStatus) => void;
+    resolveNodes: (v: Array<{ nodeId: string; nodeName: string }>) => void;
+  } {
+    const handles = {
+      resolveStatus: (_v: HubStatus) => {},
+      resolveNodes: (_v: Array<{ nodeId: string; nodeName: string }>) => {},
+    };
+    mockApi.hub.getStatus.mockImplementation(
+      () => new Promise<HubStatus>((resolve) => { handles.resolveStatus = resolve; }),
+    );
+    mockApi.hub.getNodes.mockImplementation(
+      () => new Promise((resolve: (v: Array<{ nodeId: string; nodeName: string }>) => void) => { handles.resolveNodes = resolve; }),
+    );
+    return handles;
+  }
+
+  it('nodeKey 变化（对端 A → 对端 B）→ 快照重置为未知态：切换后第一帧 loaded 为假，不沿用 A 的 loaded 与在线集合；B 的本地读到达后才落地', async () => {
+    // 对端 A 在线：首份快照 loaded / online 为真
+    armLocalReads({ onlineNodeIds: [PEER_NODE_ID] });
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+    const { result, rerender } = renderHook(
+      ({ remote }) => useRemoteSessionHub(remote),
+      { initialProps: { remote: remoteInfo as typeof remoteInfo | null } },
+    );
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(true);
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+
+    // 切到对端 B：B 的本地读悬着
+    const b = hangLocalReads();
+    rerender({ remote: { ...remoteInfo, nodeId: PEER_B } });
+
+    // 第一帧：状态未知——不是 A 的 loaded: true + A 的在线集合（B 不在其中 → 会误显「节点离线」）
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.online).toBe(false);
+    expect(result.current.hubProtoVer).toBeNull();
+    expect(result.current.peerProtoVer).toBeNull();
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      b.resolveStatus(onlineStatus('1.15.0'));
+      b.resolveNodes([{ nodeId: PEER_B, nodeName: PEER_B }]);
+    });
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.online).toBe(true);
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+  });
+
+  it('切换后旧对端的在途刷新不写进新对端的快照（旧 effect 的 cancelled 作废）', async () => {
+    armLocalReads({ onlineNodeIds: [PEER_NODE_ID] });
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+    const { result, rerender } = renderHook(
+      ({ remote }) => useRemoteSessionHub(remote),
+      { initialProps: { remote: remoteInfo as typeof remoteInfo | null } },
+    );
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+
+    // A 的一次聚焦刷新在途（悬着）
+    const aSlow = hangLocalReads();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockApi.hub.getStatus).toHaveBeenCalledTimes(2);
+
+    // 切到 B（B 的本地读也悬着）
+    const b = hangLocalReads();
+    rerender({ remote: { ...remoteInfo, nodeId: PEER_B } });
+    expect(result.current.loaded).toBe(false);
+
+    // A 的在途刷新此时才返回「在线」——不得落进 B 的快照
+    await act(async () => {
+      aSlow.resolveStatus(onlineStatus('1.15.0'));
+      aSlow.resolveNodes([{ nodeId: PEER_NODE_ID, nodeName: PEER_NODE_ID }]);
+    });
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.online).toBe(false);
+
+    // B 的本地读到达才落地
+    await act(async () => {
+      b.resolveStatus(onlineStatus('1.15.0'));
+      b.resolveNodes([{ nodeId: PEER_B, nodeName: PEER_B }]);
+    });
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.online).toBe(true);
+  });
+
+  it('远端 → 本地（remote 变 null）→ 快照回到未知态，不残留旧对端的 loaded 与协议版本', async () => {
+    armLocalReads({ onlineNodeIds: [PEER_NODE_ID] });
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+    const { result, rerender } = renderHook(
+      ({ remote }) => useRemoteSessionHub(remote),
+      { initialProps: { remote: remoteInfo as typeof remoteInfo | null } },
+    );
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+
+    rerender({ remote: null });
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.online).toBe(false);
+    expect(result.current.hubProtoVer).toBeNull();
   });
 });
 
