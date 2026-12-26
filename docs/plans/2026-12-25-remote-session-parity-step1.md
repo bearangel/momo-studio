@@ -585,6 +585,8 @@
 
 ### Task 8b: 引擎的生产端口与 hub 接线
 
+> **实施期修订（2026-12-26，修复轮 1）：** `onHubOnline()` 接在 `onHelloSnapshot` 里 `presenceSeed` 写入与广播之后，**不是** `onStateChange('online')`——client 先置 online、下一行才回调 hello 快照写入在线节点集合，接在前者会在空集合上空跑（下文 Step 3 与源码锁的相应表述以此为准）。同轮修订：`replicate` 端口处理 `flush()` 的返回值（先冲积压、失败即抛、游标不推进）；`tests/hub/manager.test.ts` 文件级 `vi.mock` 掉引擎端口模块；同步钩子经 `safelyRunRemoteSessionHook`（hub 事件分发不因引擎失败而中断）；`PEER_SESSIONS_LIMIT = 50`（与渲染层 `VIEW_PAGE_SIZE` 同值，对端工作空间第 50 位之后的闲置会话定位不到——已知限制）。
+
 **Files:**
 - Create: `electron/src/main/hub/remote-session-engine-ports.ts`
 - Modify: `electron/src/main/storage/messages/repo.ts`（`hasStreamingRows`）、`electron/src/main/storage/tasks/repo.ts`（`taskOfSession` 的查询；`listRemoteBindings` 若绑定仓库还没有清单函数则加在 `remote-bindings.ts`）
