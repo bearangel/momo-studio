@@ -674,6 +674,8 @@ describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4�
     useStreamStore.getState().applyEventBatch([text(0, '甲'), text(1, '乙')]);
     // 先钉住 epoch 是数字——否则下面对「代数相同」的比较在两边都是 undefined 时会空转
     expect(__aggregatorStatsForTest('m')).toEqual({ size: 2, processed: 2, epoch: expect.any(Number) });
+    // expect.any(Number) 也接受 NaN——再钉一句是有限数
+    expect(Number.isFinite(__aggregatorStatsForTest('m')!.epoch)).toBe(true);
     const prevStream = useStreamStore.getState().streams.get('m')!;
     const before = structuredClone(pick(prevStream));
     const epochBefore = __aggregatorStatsForTest('m')!.epoch;
