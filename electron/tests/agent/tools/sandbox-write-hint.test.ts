@@ -307,7 +307,8 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
       const p = `${home}/${rel}`;
       expect(splitProtectedPaths([p], autostartProtectedPaths(home)), p).toEqual({ others: [p], protectedHit: false });
     }
-    for (const [rel, cmd] of [['.curlrc', 'echo x >> ~/.curlrc'], ['.config/fish/functions/evil.fish', 'echo x > ~/.config/fish/functions/evil.fish']]) {
+    const cases: Array<[string, string]> = [['.curlrc', 'echo x >> ~/.curlrc'], ['.config/fish/functions/evil.fish', 'echo x > ~/.config/fish/functions/evil.fish']];
+    for (const [rel, cmd] of cases) {
       const err = `/bin/bash: /h/${rel}: Operation not permitted`;
       expect(decideWriteBlock('seatbelt/net-on', cmd, err, '', '/ws', '/h')).toEqual({ blocked: false, dirs: [], protectedOnly: true });
     }
