@@ -183,6 +183,22 @@ const msgRow: MessageRow = {
   rowId: 7,
 };
 
+/** 截出从 `name(` 起按圆括号计数到闭合的整段调用文本；找不到 → 空串 */
+function extractCallExpression(src: string, name: string): string {
+  const at = src.indexOf(`${name}(`);
+  if (at < 0) return '';
+  const open = at + name.length;
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '(') depth += 1;
+    else if (src[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return src.slice(at, i + 1);
+    }
+  }
+  return '';
+}
+
 beforeEach(() => {
   ipcHandlers.clear();
   Object.values(sessionOpsMocks).forEach((m) => m.mockClear());
@@ -1224,16 +1240,16 @@ describe('远端会话：updateTarget / command 闸与 toSummary.remote', () => 
     expect(res).toMatchObject({ remote });
   });
 
-  it('nodeName provider 装配锁：ipc/index.ts 经 setRemoteNodeNameProvider 注入 hubGetPresenceNodes 查找', () => {
+  it('nodeName provider 装配锁：数据源是 hubGetPresenceNodes()，按 nodeId 找、取 nodeName', () => {
     const ipcSrc = fsSync.readFileSync(
       path.join(__dirname, '../../src/main/ipc/index.ts'),
       'utf-8',
     );
-    const at = ipcSrc.indexOf('setRemoteNodeNameProvider(');
-    expect(at).toBeGreaterThan(-1);
-    const call = ipcSrc.slice(at, ipcSrc.indexOf(');', at));
+    const call = extractCallExpression(ipcSrc, 'setRemoteNodeNameProvider');
+    expect(call).not.toBe('');
     expect(call).toContain('hubGetPresenceNodes()');
+    expect(call).toContain('.find(');
     expect(call).toContain('nodeId');
-    expect(call).toContain('nodeName');
+    expect(call).toContain('.nodeName');
   });
 });

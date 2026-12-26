@@ -90,10 +90,26 @@ export function insertRemoteBinding(input: {
   return getRemoteBinding(input.sessionId)!;
 }
 
+// getRemoteBinding 是摘要 / 闸的高频单行查询：模块级惰性预编译一次（closeDb 后
+// 下一次 getDb 是新实例，按实例身份失效重编——见 db.ts 的 closeDb）。
+type Db = ReturnType<typeof getDb>;
+type Stmt = ReturnType<Db['prepare']>;
+let cachedStmtDb: Db | null = null;
+let cachedGetRemoteBindingStmt: Stmt | null = null;
+
+function getRemoteBindingStmt(): Stmt {
+  const db = getDb();
+  if (cachedStmtDb !== db || cachedGetRemoteBindingStmt === null) {
+    cachedStmtDb = db;
+    cachedGetRemoteBindingStmt = db.prepare(
+      'SELECT * FROM session_remote_bindings WHERE session_id = ?',
+    );
+  }
+  return cachedGetRemoteBindingStmt;
+}
+
 export function getRemoteBinding(sessionId: string): RemoteBindingRow | null {
-  const row = getDb()
-    .prepare('SELECT * FROM session_remote_bindings WHERE session_id = ?')
-    .get(sessionId) as SqlRow | undefined;
+  const row = getRemoteBindingStmt().get(sessionId) as SqlRow | undefined;
   return row ? rowToCamel(row) : null;
 }
 

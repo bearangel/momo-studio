@@ -23,10 +23,10 @@ import type { TaskRow } from '../storage/tasks/repo';
 // 远端会话 · 步 1 任务 6：建跟踪会话时写绑定行；启动回填补升级前的绑定
 import { getDb } from '../storage/db';
 import { getWorkspace } from '../workspace/crud';
+import { getSession } from '../storage/sessions/repo';
 import {
   getRemoteBinding,
   insertRemoteBinding,
-  isRemoteBoundSession,
 } from '../storage/sessions/remote-bindings';
 
 /** 网络边界端口（唯一 mock 面）：组清单（目标节点名解析；不可达 → 标题降级） */
@@ -56,14 +56,29 @@ function workspaceNameOf(task: TaskRow): string {
  * 写一条委派来源的远端绑定行（幂等：已有行不动）。新建跟踪会话与复用既有
  * （升级前建的）会话两条路径都调——重试派发会复用升级前的跟踪会话，只在新建
  * 路径写会让这类会话永远绑不上。
+ *
+ * 只给仍存在且 kind === 'task_execution' 的会话写：`#T` 激活会把聊天会话写成
+ * 任务的 execution_session_id，绑上带本地历史的聊天会话会被四道本机闸整体闸死；
+ * 复用路径遇悬空的 execution_session_id（跟踪会话已解散但任务未置空，既有行为）
+ * 不能因为写绑定而抛错。不满足 → 记 warn、返回 false。
+ * 返回值 = 本次是否真正写入（回填按它计数，不重复查绑定行）。
  */
 export function ensureRemoteBinding(input: {
   sessionId: string;
   nodeId: string | null;
   groupId: string;
   workspaceName: string;
-}): void {
-  if (getRemoteBinding(input.sessionId) !== null) return;
+}): boolean {
+  if (getRemoteBinding(input.sessionId) !== null) return false;
+  const session = getSession(input.sessionId);
+  if (session === null || session.kind !== 'task_execution') {
+    logger.warn('远端绑定未写入：会话不存在或不是任务执行会话', {
+      sessionId: input.sessionId,
+      reason: session === null ? 'session_missing' : 'not_task_execution',
+      ...(session !== null ? { kind: session.kind } : {}),
+    });
+    return false;
+  }
   insertRemoteBinding({
     sessionId: input.sessionId,
     origin: 'delegation',
@@ -71,6 +86,7 @@ export function ensureRemoteBinding(input: {
     groupId: input.groupId,
     workspaceName: input.workspaceName,
   });
+  return true;
 }
 
 /**
@@ -153,18 +169,23 @@ export async function backfillTrackingSessions(ports: TrackingSessionPorts): Pro
 
 /**
  * 启动对账回填（hub init）：给升级前就有的外派行执行会话补绑定行——范围是
- * delegation_role='out'、execution_session_id 非空、没有绑定行、且执行节点能定
- * （outRowWorkerNodeId 非 null）的任务（含终态行：对端会话仍可继续对话）。
- * 已有绑定行不动；单行失败不断链（warn 继续）。返回补写行数。
+ * delegation_role='out'、execution_session_id 仍存在且 kind === 'task_execution'
+ * （悬空链接 / 聊天会话不进入，免得每次启动都撞外键各记一条 warn）、没有绑定行、
+ * 且执行节点能定（outRowWorkerNodeId 非 null）的任务（含终态行：对端会话仍可
+ * 继续对话）。已有绑定行不动；单行失败不断链（warn 继续）。返回实际补写行数。
  */
 export function backfillRemoteBindings(): number {
   const rows = getDb()
     .prepare(
-      `SELECT id FROM tasks
-        WHERE delegation_role = 'out'
-          AND execution_session_id IS NOT NULL
-          AND execution_session_id <> ''
-        ORDER BY created_at ASC`,
+      `SELECT t.id FROM tasks t
+        WHERE t.delegation_role = 'out'
+          AND t.execution_session_id IS NOT NULL
+          AND t.execution_session_id <> ''
+          AND EXISTS (
+            SELECT 1 FROM sessions s
+             WHERE s.id = t.execution_session_id AND s.kind = 'task_execution'
+          )
+        ORDER BY t.created_at ASC`,
     )
     .all() as Array<{ id: string }>;
   let created = 0;
@@ -175,15 +196,17 @@ export function backfillRemoteBindings(): number {
     if (sessionId === null || sessionId === '') continue;
     const nodeId = outRowWorkerNodeId(task);
     if (nodeId === null) continue;
-    if (isRemoteBoundSession(sessionId)) continue;
     try {
-      ensureRemoteBinding({
-        sessionId,
-        nodeId,
-        groupId: routingGroupIdOf(task),
-        workspaceName: workspaceNameOf(task),
-      });
-      created += 1;
+      if (
+        ensureRemoteBinding({
+          sessionId,
+          nodeId,
+          groupId: routingGroupIdOf(task),
+          workspaceName: workspaceNameOf(task),
+        })
+      ) {
+        created += 1;
+      }
     } catch (err) {
       logger.warn('远端会话绑定回填单任务失败（继续）', {
         taskId: task.id,

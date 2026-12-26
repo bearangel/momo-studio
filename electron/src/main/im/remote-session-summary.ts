@@ -6,7 +6,7 @@
 //
 // 纪律：im/ 下的叶子——只读绑定仓库，节点名只经注入的 provider（生产装配在
 // ipc/index.ts，数据源是 hub/index.ts 的 hubGetPresenceNodes），不 import hub/index。
-import { getRemoteBinding } from '../storage/sessions/remote-bindings';
+import { getRemoteBinding, type RemoteBindingRow } from '../storage/sessions/remote-bindings';
 import type { SessionRemoteAgent } from '../hub/session-wire';
 
 /** 主节点会话摘要上的远端投影（与 renderer/src/ipc/types.d.ts 的 SessionRemoteInfo 对齐） */
@@ -63,12 +63,11 @@ function parseAgents(raw: string | null): SessionRemoteAgent[] {
 }
 
 /**
- * 会话 id → 远端投影；不是远端绑定会话 → null。
+ * 绑定行 → 远端投影（纯投影，不做查询）。会话列表批量路径一次取全量绑定行后
+ * 逐会话调本函数；单会话路径（remoteInfoOf）也复用它。
  * state 优先级：gone > 有 remoteSessionId（live）> pending（还没定位到对端会话）。
  */
-export function remoteInfoOf(sessionId: string): SessionRemoteInfo | null {
-  const row = getRemoteBinding(sessionId);
-  if (row === null) return null;
+export function remoteInfoFromBinding(row: RemoteBindingRow): SessionRemoteInfo {
   const state: SessionRemoteInfo['state'] = row.gone
     ? 'gone'
     : row.remoteSessionId !== null && row.remoteSessionId !== ''
@@ -87,4 +86,12 @@ export function remoteInfoOf(sessionId: string): SessionRemoteInfo | null {
     state,
     agents: parseAgents(row.agentsJson),
   };
+}
+
+/**
+ * 会话 id → 远端投影；不是远端绑定会话 → null（单会话调用方：toSummary 等）。
+ */
+export function remoteInfoOf(sessionId: string): SessionRemoteInfo | null {
+  const row = getRemoteBinding(sessionId);
+  return row === null ? null : remoteInfoFromBinding(row);
 }

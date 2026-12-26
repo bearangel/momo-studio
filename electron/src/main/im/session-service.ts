@@ -385,8 +385,8 @@ export async function sendUserMessage(input: {
 }): Promise<SendUserMessageResult> {
   // 远端会话 · 步 1 §7.3：闸的判据是「远端绑定会话（任意状态）」——主节点副本
   // 不能本机路由（没有本地成员），消息经远端会话引擎的 session.send 走。
-  // remoteOrigin（子节点应答器注入）不拦：那是登记会话的本机落库路径。
-  if (!input.remoteOrigin && isRemoteBoundSession(input.sessionId)) {
+  // 登记会话不在绑定表里，子节点应答器路径（remoteOrigin:true）不受此闸影响。
+  if (isRemoteBoundSession(input.sessionId)) {
     throw new Error('远端会话不能在本机发送');
   }
   const session = getSession(input.sessionId);

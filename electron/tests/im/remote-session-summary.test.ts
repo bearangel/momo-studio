@@ -395,6 +395,55 @@ describe('会话摘要的 remote 与 readOnly', () => {
     expect(summary.remote).toBeNull();
     expect(summary.readOnly).toBe(false);
   });
+
+  it('getSessionsForWorkspace 批量投影：绑定清单恰调一次、单行查询零次，三条摘要的 remote 逐字段正确', async () => {
+    const boundA = newSession('绑定 A');
+    const boundB = newSession('绑定 B');
+    const plain = newSession('未绑定');
+    bind(boundA, { origin: 'delegation', groupId: 'g-a', nodeId: 'node-a', workspaceName: '空间 A' });
+    updateRemoteBinding(boundA, {
+      remoteSessionId: 'remote-a',
+      agentsJson: JSON.stringify([
+        { slug: 'leader', name: '队长', isLeader: true, modelName: 'gpt-5.2' },
+      ]),
+    });
+    bind(boundB, { origin: 'direct', groupId: '', nodeId: null, workspaceName: '空间 B' });
+    updateRemoteBinding(boundB, { gone: true });
+    setRemoteNodeNameProvider((nodeId) => (nodeId === 'node-a' ? '节点 A' : null));
+
+    const bindingsRepo = await import('../../src/main/storage/sessions/remote-bindings');
+    const listSpy = vi.spyOn(bindingsRepo, 'listRemoteBindings');
+    const getSpy = vi.spyOn(bindingsRepo, 'getRemoteBinding');
+    try {
+      const summaries = getSessionsForWorkspace(WS);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(getSpy).not.toHaveBeenCalled();
+
+      const byId = new Map(summaries.map((s) => [s.id, s]));
+      expect(byId.get(boundA)!.remote).toEqual({
+        origin: 'delegation',
+        groupId: 'g-a',
+        nodeId: 'node-a',
+        nodeName: '节点 A',
+        workspaceName: '空间 A',
+        state: 'live',
+        agents: [{ slug: 'leader', name: '队长', isLeader: true, modelName: 'gpt-5.2' }],
+      });
+      expect(byId.get(boundB)!.remote).toEqual({
+        origin: 'direct',
+        groupId: '',
+        nodeId: null,
+        nodeName: null,
+        workspaceName: '空间 B',
+        state: 'gone',
+        agents: [],
+      });
+      expect(byId.get(plain)!.remote).toBeNull();
+    } finally {
+      listSpy.mockRestore();
+      getSpy.mockRestore();
+    }
+  });
 });
 
 // ─── 四处本机闸 ──────────────────────────────────────────────────────────────
@@ -542,5 +591,21 @@ describe('远端绑定会话的本机闸', () => {
       source: 'hub',
       body: '远端来的消息',
     });
+  });
+
+  it('remoteOrigin:true 不能绕过绑定会话的发送闸：抛「远端会话不能在本机发送」，消息零落库', async () => {
+    const sid = newChatWithMember('绑定会话');
+    bind(sid);
+
+    await expect(
+      sendUserMessage({
+        sessionId: sid,
+        body: '伪造远端来源',
+        messageId: 'msg-bound-remote-origin',
+        remoteOrigin: true,
+      }),
+    ).rejects.toThrow('远端会话不能在本机发送');
+    expect(messageCount(sid)).toBe(0);
+    expect(pushed).toEqual([]);
   });
 });

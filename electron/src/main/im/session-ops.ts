@@ -78,8 +78,8 @@ import {
 } from '../agent/stream-relay';
 import { listSessionMessageIds, purgeSessionRows } from '../storage/workspace-teardown';
 // 远端会话 · 步 1：绑定表判定 + 会话摘要的 remote 投影（叶子模块，无回边）
-import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
-import { remoteInfoOf, type SessionRemoteInfo } from './remote-session-summary';
+import { isRemoteBoundSession, listRemoteBindings } from '../storage/sessions/remote-bindings';
+import { remoteInfoFromBinding, type SessionRemoteInfo } from './remote-session-summary';
 
 /** 协作会话目标（spec §4.4 + 2026-10-22 §5.1）：
  *  单 agent / 团队快照展开 / 建会临时组队（members 多选 + 主 agent） */
@@ -589,9 +589,15 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
     }
   }
 
+  // 远端投影批量取：一次读全量绑定行建 Map，避免逐会话 N+1（几千条会话是常态）
+  const bindingsBySession = new Map(
+    listRemoteBindings().map((row) => [row.sessionId, row] as const),
+  );
+
   return sessions.map((s) => {
     const task = latestTask.get(s.id);
-    const remote = remoteInfoOf(s.id);
+    const binding = bindingsBySession.get(s.id);
+    const remote = binding === undefined ? null : remoteInfoFromBinding(binding);
     return {
       id: s.id,
       workspaceId: s.workspaceId,

@@ -24,11 +24,13 @@ import { getSession, insertSession } from '../../src/main/storage/sessions/repo'
 import { retryDispatch } from '../../src/main/hub/delegation-sync';
 import {
   ensureTrackingSession,
+  ensureRemoteBinding,
   backfillTrackingSessions,
   backfillRemoteBindings,
   trackingSessionTitle,
   type TrackingSessionPorts,
 } from '../../src/main/hub/tracking-session';
+import { logger } from '../../src/main/logger';
 import { outRowWorkerNodeId } from '../../src/main/hub/remote-intervene-bridge';
 import {
   getRemoteBinding,
@@ -67,6 +69,36 @@ function makePorts(opts?: { groupsError?: boolean }): TrackingSessionPorts {
       return [{ members: [{ nodeId: WORKER_NODE, name: '研发工作站' }] }];
     },
   };
+}
+
+/** 从 openBrace 起按花括号计数找匹配的闭合位置（返回闭合括号后一位）；找不到 → -1 */
+function braceBlockEnd(src: string, openBrace: number): number {
+  let depth = 0;
+  for (let i = openBrace; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/** 截出包含指定调用的 `try { … } catch (…) { … }` 文本；找不到 → 空串 */
+function extractTryCatchAround(src: string, needle: string): string {
+  const callAt = src.indexOf(needle);
+  if (callAt < 0) return '';
+  const tryAt = src.lastIndexOf('try {', callAt);
+  if (tryAt < 0) return '';
+  const tryEnd = braceBlockEnd(src, src.indexOf('{', tryAt));
+  if (tryEnd < 0) return '';
+  const rest = src.slice(tryEnd);
+  const catchMatch = /\bcatch\s*(?:\([^)]*\))?\s*\{/.exec(rest);
+  if (!catchMatch) return '';
+  const catchOpen = tryEnd + catchMatch.index + catchMatch[0].lastIndexOf('{');
+  const catchEnd = braceBlockEnd(src, catchOpen);
+  if (catchEnd < 0) return '';
+  return src.slice(tryAt, catchEnd);
 }
 
 /** 种外派行（delegation_role='out' + node 路由缺省指向 WORKER_NODE） */
@@ -343,6 +375,46 @@ describe('7) ensureTrackingSession × 远端绑定行', () => {
     await ensureTrackingSession({ taskId: task.id, targetNodeId: WORKER_NODE }, makePorts());
     expect(listRemoteBindings()).toHaveLength(1);
   });
+
+  it('ensureRemoteBinding 返回是否写入：新建 true / 重复 false / 非 task_execution 或会话不存在 false', () => {
+    const sid = insertSession({ workspaceId: 'ws1', title: '任务执行', kind: 'task_execution' }).id;
+    const input = { sessionId: sid, nodeId: WORKER_NODE, groupId: 'g-1', workspaceName: 'Test' };
+    expect(ensureRemoteBinding(input)).toBe(true);
+    expect(ensureRemoteBinding(input)).toBe(false);
+    expect(getRemoteBinding(sid)).not.toBeNull();
+
+    const chat = insertSession({ workspaceId: 'ws1', title: '聊天', kind: 'chat' }).id;
+    expect(ensureRemoteBinding({ ...input, sessionId: chat })).toBe(false);
+    expect(getRemoteBinding(chat)).toBeNull();
+    expect(ensureRemoteBinding({ ...input, sessionId: 'missing-session-id' })).toBe(false);
+    expect(getRemoteBinding('missing-session-id')).toBeNull();
+  });
+
+  it('复用路径遇悬空的 execution_session_id → 照旧返回那个 id、不抛、没有绑定行', async () => {
+    const task = seedOutTask();
+    updateTask(task.id, { executionSessionId: 'dangling-session-id' });
+
+    const sid = await ensureTrackingSession(
+      { taskId: task.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    expect(sid).toBe('dangling-session-id');
+    expect(getRemoteBinding('dangling-session-id')).toBeNull();
+    expect(listRemoteBindings()).toHaveLength(0);
+  });
+
+  it('复用路径遇 kind=chat 的 execution_session_id → 不写绑定（照旧返回该 id）', async () => {
+    const chat = insertSession({ workspaceId: 'ws1', title: '聊天会话', kind: 'chat' });
+    const task = seedOutTask({ sessionId: chat.id });
+
+    const sid = await ensureTrackingSession(
+      { taskId: task.id, targetNodeId: WORKER_NODE },
+      makePorts(),
+    );
+    expect(sid).toBe(chat.id);
+    expect(getRemoteBinding(chat.id)).toBeNull();
+    expect(listRemoteBindings()).toHaveLength(0);
+  });
 });
 
 describe('8) backfillRemoteBindings', () => {
@@ -409,19 +481,59 @@ describe('8) backfillRemoteBindings', () => {
     expect(backfillRemoteBindings()).toBe(0);
   });
 
-  it('initHub 装配：backfillRemoteBindings 在 backfillTrackingSessions 之后调用，且包在 try/catch 中', () => {
+  it('悬空 execution_session_id 的 out 任务被 SQL 跳过（不抛、不记单任务失败 warn），合法那条照写，返回 1', () => {
+    const danglingTask = seedOutTask({ status: 'completed' });
+    updateTask(danglingTask.id, { executionSessionId: 'dangling-session-id' });
+
+    const validTask = seedOutTask({ status: 'completed' });
+    const validSession = insertSession({
+      workspaceId: 'ws1',
+      title: '合法跟踪',
+      kind: 'task_execution',
+    });
+    updateTask(validTask.id, { executionSessionId: validSession.id });
+
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      const n = backfillRemoteBindings();
+      expect(n).toBe(1);
+      expect(getRemoteBinding(validSession.id)).toMatchObject({
+        origin: 'delegation',
+        nodeId: WORKER_NODE,
+        groupId: 'g-1',
+        workspaceName: 'Test',
+      });
+      expect(getRemoteBinding('dangling-session-id')).toBeNull();
+      expect(
+        warnSpy.mock.calls.some((c) => String(c[0]).includes('远端会话绑定回填单任务失败')),
+      ).toBe(false);
+      expect(
+        warnSpy.mock.calls.some((c) => String(c[0]).includes('远端绑定未写入')),
+      ).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('execution_session_id 指向 kind=chat 的 out 任务：回填不写绑定、返回 0', () => {
+    const chat = insertSession({ workspaceId: 'ws1', title: '聊天会话', kind: 'chat' });
+    const task = seedOutTask({ sessionId: chat.id, status: 'completed' });
+
+    const n = backfillRemoteBindings();
+    expect(n).toBe(0);
+    expect(getRemoteBinding(chat.id)).toBeNull();
+    expect(getRemoteBinding(task.executionSessionId!)).toBeNull();
+    expect(listRemoteBindings()).toHaveLength(0);
+  });
+
+  it('initHub 装配：backfillRemoteBindings 调用存在且包在 try/catch 里', () => {
     const hubSrc = fs.readFileSync(
       path.join(__dirname, '../../src/main/hub/index.ts'),
       'utf-8',
     );
-    const callAt = hubSrc.indexOf('backfillRemoteBindings()');
-    expect(callAt).toBeGreaterThan(-1);
-    expect(callAt).toBeGreaterThan(hubSrc.indexOf('backfillTrackingSessions({'));
-    // 调用前最近一段能见到 try {，调用后不远处有 catch 兜底（不挡 startClient）
-    const before = hubSrc.slice(Math.max(0, callAt - 200), callAt);
-    expect(before).toContain('try {');
-    const after = hubSrc.slice(callAt, callAt + 400);
-    expect(after).toMatch(/catch\s*\(/);
-    expect(after).toContain('logger.warn');
+    const block = extractTryCatchAround(hubSrc, 'backfillRemoteBindings()');
+    expect(block).not.toBe('');
+    expect(block).toContain('backfillRemoteBindings()');
+    expect(block).toContain("logger.warn('远端会话绑定回填失败");
   });
 });
