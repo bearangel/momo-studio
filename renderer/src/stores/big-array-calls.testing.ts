@@ -1,6 +1,6 @@
-// renderer/src/stores/big-array-calls.ts
+// renderer/src/stores/big-array-calls.testing.ts
 //
-// 测试辅助：只被 *.test.ts 引用，不进应用打包。工作量锁用的全数组方法清单与 spy，
+// 测试专用辅助模块（文件名以 .testing.ts 结尾——见 AGENTS.md「单元测试文件存放规范」）：只被 *.test.ts 引用，不进应用打包。工作量锁用的全数组方法清单与 spy，
 // session.store 与 stream.store 两个 store 的测试共用——方法清单只写一处，免得两边漂
 //（设计 2026-12-25 附录 D）。
 import { vi } from 'vitest';

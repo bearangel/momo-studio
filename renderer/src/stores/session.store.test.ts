@@ -18,7 +18,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS, __eventSeqIndexBuildsForTest } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
-import { BIG_ARRAY_METHODS_STRICT, bigArrayCallsDuring } from './big-array-calls';
+import { BIG_ARRAY_METHODS_STRICT, bigArrayCallsDuring } from './big-array-calls.testing';
 import type {
   ImMessage,
   MessageEventRow,

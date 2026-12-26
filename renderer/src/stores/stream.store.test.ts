@@ -7,7 +7,7 @@
 // 渲染成空的"流式中"气泡，用户消息文本完全不显示。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useStreamStore, __aggregatorStatsForTest } from './stream.store';
-import { bigArrayCallsDuring } from './big-array-calls';
+import { bigArrayCallsDuring } from './big-array-calls.testing';
 import {
   aggregateEvents,
   THINKING_TRUNCATED_SEQ,
