@@ -373,3 +373,36 @@ typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器�
 ### D.4 门禁
 
 同附录 C 的 C.4；另加一步：renderer 构建产物里不含 `big-array-calls`（测试辅助不进应用打包）。
+
+## 附录 E：第三批合入后小项——锁的补全与测试辅助模块的约定（2026-12-26）
+
+分支 `fix/stream-event-followups-3`（基线 `main@8c6c3621`——第二批合入、并把 `origin/main` 上的 alpha.106 打包提交并进来之后）。第二批终审与分诊留下的三类事项：① 三处可选的测试加固——行为锁的另一种变异没有实跑留证、「空批不换容器」没有锁、建索引那一批不在任何方法级窗口里（方法锁的标题也因此偏宽）；② 「测试辅助模块只被测试引用」只有注释与一次人工核对在守，而且这类文件（不是测试文件、只给测试用）在渲染层没有存放约定——此前只有 vitest `setupFiles` 引用的 `test-setup.ts` 一个；③ 终审分诊留下的两条一行加固（M1、M3）。**产品代码零改动**：全部是测试文件、一个测试辅助模块的改名与文档。
+
+### E.1 目标 / 非目标 / 反目标
+
+- 目标：把上列六项做掉；给「测试专用辅助模块」立一条可机械执行的约定——文件名后缀 `.testing.ts(x)` 加一道通用的源码读取型锁——写进 `AGENTS.md`「单元测试文件存放规范」。
+- 非目标：不改产品代码；不改 vitest / tsconfig / ESLint 配置；不动 `test-setup.ts`（它是测试装置，不是辅助模块）；不做主进程侧与第三组候选（`<secrecy>` 剥离的增量维护、`isTerminal`、`detectNetBlocked`）。
+- 反目标：为了过锁放宽既有断言；把 `*.testing.*` 加进 vitest 的 include（会被当成测试跑）或从 tsconfig 里排除（会失去类型检查）；给 `*.testing.*` 开 ESLint 豁免；把辅助模块搬进专门的目录（与「贴源」的既有规范相悖，且放在别处的辅助模块躲过按后缀的锁）；写死文件名的锁。
+
+### E.2 设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① 行为锁的另一种变异留证 | 临时把建索引的分支改成每批都重建、且走迭代器（`if (seqs === undefined \|\| true) { seqs = new Set(Array.from(list, (x) => x.seq));`），跑 `session.store.test.ts`：预期行为锁红（期望 2、实际 4）、方法锁绿。只产证据（记进执行台账），不改代码 | 无 |
+| ② 「空批不换容器」的锁 | `session.store.test.ts`「空 batch 是 no-op」用例：调用前记下 `eventsByMessage` 这个对象，调用后断言还是同一个对象（`.toBe`）；原有的条数断言保留。变异自证：删掉 `onIncomingEventBatch` 开头的早退 → 红 | 维持只比条数——早退删掉后容器被换成一个内容相同的新 Map，条数不变、zustand 照常通知订阅者，测试却绿 |
+| ③ 建索引那一批的方法级监控 | `session.store.test.ts` 新增一条用例：让一个 40 条的数组第一次被遇到（建索引的那一批），用非严清单 `BIG_ARRAY_METHODS`（不含 `map` / `filter`）、阈值 1 监控，期望 `[]`；再换一个新数组、用严清单跑同一批，期望恰好 `['map']`——自证窗口确实盖住了建索引那一批、那一次 `map` 是唯一的合法命中。原方法锁的标题改成「索引已建之后的批次里……」并注明首次建索引的那一批由另一条用例盖住（监控窗口与期望不动）。变异自证：建索引分支里加一行 `list.slice();` → 新用例红 | 用严清单盖这一批——建索引合法地用一次 `map`，会误报；维持现状——在建索引分支里夹带 `sort` 之类的整段调用没人抓。仍盖不住的：走迭代器的遍历（同 D.1 的已知盲区），由 ① 那把重建计数与耗时比锁兜底 |
+| ④ 约定：测试专用辅助模块 | 定义：只被测试引用、自己不是测试文件的模块。规则：(a) 与使用它的代码同目录；(b) 文件名以 `.testing.ts` / `.testing.tsx` 结尾；(c) 不得被产品代码引用；(d) 文件头注明「测试专用」。`test-setup.ts` 不在此列。现有 `big-array-calls.ts` 改名为 `big-array-calls.testing.ts`（两处测试导入跟着改；模块内容不变，只改头注释里的路径） | 不加后缀——名字上看不出用途，锁只能写死文件名，每加一个辅助模块都要改锁；专门的目录 `renderer/src/testing/`——与贴源规范相悖，且放在别处的辅助模块躲过按后缀的锁；别的后缀候选（`.test-helper.ts` 容易被当成 `*.test.*`；`-testing-utils.ts` 没有现成惯例）。`.testing.ts` 是 Angular 生态的现成惯例，且不与 vitest 的 `*.test.{ts,tsx}` 收集规则相撞 |
+| ⑤ 锁：只被测试引用 | 新用例文件 `renderer/src/testing-modules-lock.test.ts`（与 `retirement.test.ts` 同形）：扫 `renderer/src/**/*.{ts,tsx}`——(a) 任何非测试文件（既不是 `*.test.*` 也不是 `*.testing.*`）里不得有指向 `.testing` 模块的引用：静态 `import … from`、副作用 `import '…'`、`export … from`、动态 `import(…)`，说明符以 `.testing` 结尾（可带 `.ts` / `.tsx` / `.js` 扩展名）；(b) 匹配器的正反样本各一组（防扫描器空转）；(c) 至少扫到一个 `*.testing.*` 模块、且至少有两个测试文件引用这类模块（防后缀规则没人用而悄然失效）。变异自证：在 `session.store.ts` 里临时加一行 `import './big-array-calls.testing';` → 红 | ESLint `no-restricted-imports`——要动根配置，且 lint 不在测试门禁里；只靠构建产物核对——只能证明当下这一次，不防回归（保留为门禁里的一次性核对） |
+| ⑥ 顺手两条 | M1：`stream.store.test.ts`「纯重复批」用例在「代数是数字」那句后面加一句 `Number.isFinite`（`expect.any(Number)` 也接受 `NaN`）。M3：`session.store.test.ts`「reset（登出）之后…」用例读两次重建计数、断言跨 `reset()` 恰好加二（`reset` 前建一次、`reset` 后新数组再建一次）——`reset()` 若把计数归零，差值会是 1。各自变异自证 | 无 |
+| 文档 | `AGENTS.md`「单元测试文件存放规范」表加一行（`renderer/src/**/*.testing.ts(x)`），裁定依据补一句；`docs/dev/testing.md`「新写测试要遵守的规则」加一条；指向现状的 `big-array-calls.ts` 引用改成新名字（`AGENTS.md` 架构关键点、本稿 §5 的 T6 行），历史记录（附录 C / D、前两批的计划与台账）不动 | 无 |
+
+### E.3 不变项
+
+- 产品代码零改动：`electron/` 与 `renderer/src` 下除测试文件、`*.testing.*` 模块外一行不动。
+- 既有断言只增不减：② 保留条数断言；③ 原方法锁的监控窗口与期望不变，只改标题。
+- `big-array-calls` 模块的内容不变（导出、清单、函数体），两个 store 测试对它的调用不变——只改导入说明符。
+- vitest 收集到的测试文件只多一把锁（新文件），不因改名多出「被当成测试的辅助模块」。
+
+### E.4 门禁
+
+typecheck、lint（新文件与改名后的模块都在扫描面内）、renderer 全量——文件数 334 → 335（多一把锁，改名不改数），用例数按实际新增回填；electron 只跑直接引用渲染层聚合器的四个测试文件（本批不改主进程，也不改两个 workspace 共用的类型文件；全量沿用 `8c6c3621` 上的取数）。另加两步核对：renderer 构建产物里不含 `bigArrayCallsDuring`（改名后辅助模块仍不进应用打包）；`vitest run src/stores/big-array-calls.testing.ts` 找不到测试文件（后缀不被当成测试收集）。数字回填到 §8 与 `AGENTS.md`。
