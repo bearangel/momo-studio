@@ -651,10 +651,13 @@ function expectEqualsFull(messageId: string, events: MessageEventRow[]): void {
   expect(pick(useStreamStore.getState().streams.get(messageId)!)).toEqual(pick(fullOf(events)));
 }
 /** 工作量锁监控的全数组方法。不含 map / filter：快照对段数组的 map（stream-aggregator.ts 的 snapshot）是设计
- *  G1 允许的 O(段数) 成本，加进来会在段数随事件数增长的形态里误报。 */
+ *  G1 允许的 O(段数) 成本，加进来会在段数随事件数增长的形态里误报。
+ *  整体复制类（slice / concat / flat / flatMap / toSorted / toReversed）自 2026-12-26 起也在监控内；靠迭代器的展开语法 /
+ *  Array.from / for…of 不监控——带合成标记的消息每批快照有一次时间线的展开复制（设计 D1），监控了会误报。 */
 const BIG_ARRAY_METHODS = [
   'some', 'sort', 'indexOf', 'lastIndexOf', 'includes', 'find', 'findIndex',
   'forEach', 'every', 'reduce', 'findLast', 'findLastIndex',
+  'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed',
 ] as const;
 
 type BigArrayMethod = (typeof BIG_ARRAY_METHODS)[number];

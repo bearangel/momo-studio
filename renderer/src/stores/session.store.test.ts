@@ -1380,6 +1380,17 @@ describe('session.store — onIncomingEventBatch', () => {
     expect(src).toContain('new WeakMap<MessageEventRow[], Set<number>>()');
     expect(src).not.toContain('[...list, e]');
   });
+
+  it('表里的值是 null（类型契约被违反）时：换成新数组，不抛错，去重按新数组来', () => {
+    useSessionStore.setState({
+      eventsByMessage: new Map([['m1', null as unknown as MessageEventRow[]]]),
+    });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
+    const arr = useSessionStore.getState().eventsByMessage.get('m1')!;
+    expect(arr.map((e) => e.id)).toEqual(['e1']);
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('e1-dup', 'm1', 0), mkEvent('e2', 'm1', 1)]);
+    expect(arr.map((e) => e.id)).toEqual(['e1', 'e2']);
+  });
 });
 
 describe('session.store loadOlder', () => {
