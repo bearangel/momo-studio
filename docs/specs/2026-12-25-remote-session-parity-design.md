@@ -1,7 +1,7 @@
 # 远端会话「像本地一样操作」——设计
 
 - 日期：2026-12-25
-- 状态：已批准（负责人 2026-12-25 深夜授权「后续所有任务都按推荐方式走」——§12 的待定项与附录 A 的修订均按设计者推荐裁定）；未实施
+- 状态：已批准（负责人 2026-12-25 深夜授权「后续所有任务都按推荐方式走」——§12 的待定项与附录 A 的修订均按设计者推荐裁定）；步 1 实施中。**实施期修订 B1（2026-12-26）：主节点的数据通道从「帧」改为「原始事件复制」，§6.3 / §6.4 / §7.4 的帧路径不再是同步通道，以附录 B 为准**
 - 取舍一句话：**「主节点对子节点的会话不再是一个只读监控面板——子节点是正本、主节点留一份按事件序号对齐的副本，界面直接用本地的消息列表和输入框；控制通道是新开的一组 `session.*` 方法，不是把任务做成永不结束」**
 - 上游：负责人 2026-12-25 头脑风暴（主从模式下主节点要能直接向子节点发起会话；委派任务结束后会话要能继续；「跟本地会话一样……无感操作」）。静态预览 `.omo/previews/2026-12-25-remote-session-parity.html` 已获负责人确认（「没有问题」），定值见 §9。消费面矩阵 `.omo/feature-matrices/2026-12-25-remote-session-parity.md`。
 - 前置依赖：momo-hub 发一版（协议 1.14.0 → 1.15.0），契约见 §6。hub 是另一个仓（本机 `~/dev/AiProject/momo-hub`，`packages/hub` 为服务端、根 `src` 为协议）；studio 三步先行，hub 侧在本地分支实现，推送与发版由负责人决定（§10）。
@@ -83,6 +83,8 @@ session:message / session:message_event_batch（既有推送，形状不变）
 MessageList + 悬浮输入框（本地组件，零新渲染路径）
 ```
 
+> 实施期修订 B1：上图「view.appended（帧）→ 投影器」一段已被「`session.events`（原始事件分页，主节点拉取）→ 复制器」取代，见附录 B。
+
 三个不变量：
 
 1. **子节点是正本**。主节点上的行是副本，只增不删（对端删消息不传播）；副本按对端事件序号（`seq`）对齐，落后多少都能从 `last_remote_seq` 续上。
@@ -129,6 +131,8 @@ MessageList + 悬浮输入框（本地组件，零新渲染路径）
 
 ### 6.3 帧增量（全部可选，旧节点不带）
 
+> **已被附录 B1 取代**（2026-12-26）：同步通道不再走帧，hub 1.15 不需要放行这些帧种与字段。聚合器侧的能力已实现为默认关闭的可选能力（`view-frames.ts` 的 `ext`），当前没有消费者；本节保留作该能力的定义。
+
 ```ts
 interface ViewFrame {
   frameId: string;
@@ -168,6 +172,8 @@ interface ViewFrame {
 - `view.messages` 的帧页应答是透传的（`viewHandler`），不需要改校验。
 
 ### 6.4 帧页契约（子节点 `view.messages`，`wire: 2`）
+
+> **与同步通道无关**（附录 B1）：帧页按序号开窗仍已实施，它是给既有「查看节点工作空间」查看器的修复（历史可翻到头、深帧不再冻结），不在远端会话的数据通道上。hub 侧不需要改帧页校验（应答透传）。
 
 现状：帧页永远从「该会话最新 2000 个事件行」的尾窗里过滤（`ViewServer.assembleFramePage`）。向后翻到窗口尽头回空页、向前补拉缺口超过 2000 行时中间静默缺失——两条都让「历史翻到头」与「落后多少都能续上」落空。
 
@@ -292,6 +298,8 @@ remote?: {
 - 主进程两处闸的判据从「非终态 `out` 行」换成「远端绑定会话（任意状态）」：`sendUserMessage` 的发送闸（`session-service.ts:385-396`）、切会话模型的守卫（`session-ops.ts:778`）。
 
 ### 7.4 主节点：投影器（帧 → 本地行）
+
+> **已被附录 B1 取代**（2026-12-26）：主节点改走「原始事件复制」，本节的帧投影规则不再实施；其中仍然有效的约定（`created_at` 单调钳制与首次同步例外、旧指令去重、流 id、`source='hub'`、`last_remote_seq` 落库后才推进、不触发本机断网检测）已并入附录 B 的复制器规则。
 
 纯逻辑住 `hub/remote-session-projector.ts`，写入经既有原语（`insertMessage`、`MessageEventBuffer.append`），不另开落盘路径。`insertMessage` 增一个可选入参 `createdAt`（缺省 `now`，既有调用方零变化）——它今天恒写当前时刻（`repo.ts:104, 131-132`），而镜像行要落对端时间。
 
@@ -546,7 +554,7 @@ remote?: {
 
 - 正文按拍出现（约 500ms 一拍），不是逐字。
 - 第一版没有工具按钮、换对象、切模型、运行面板、思考正文（非目标，§2）。
-- 工具芯片只有参数摘要（≤200 字）与截断的结果（≤800 字），不能展开拉全量——帧的边界。
+- （作废，附录 B1）工具芯片只有参数摘要与截断的结果——改走原始事件后与对端事件同量；镜像调用的「展开拉全量」拉不到本地 `tool_calls` 表里的记录。
 - 主节点重启后「回合在途」不恢复；重新打开会话靠补拉追上。
 - 对端删消息、改消息不传播；副本只增不删。
 - 两个人同时在一个会话里说话（主节点与子节点的所有者）：子节点本机输入的消息在主节点显示为左侧气泡并以节点名标注，不做更细的身份区分。
@@ -555,6 +563,9 @@ remote?: {
 - 解散远端会话不通知对端；对端的会话会一直留在子节点的列表里。
 - `session.send` 正文上限 32 KiB；引用上下文、斜杠命令一律不支持。
 - 「运行在」每次打开都重置为「本机」。
+- **过渡期**：hub 或对端 < 1.15 时远端会话只读、看不到实时画面（旧帧面板已随本特性删除），hub 升到 1.15 后恢复。
+- **同步靠主节点拉取**：界面上正看着的远端会话每 500ms 一次 `session.events` 请求；不看着、也没刚发消息的远端会话不后台同步，重新打开时追平。
+- **思考内容不出子节点**：子节点在出口把思考事件的载荷清空，主节点只有占位。
 
 ## 12. 待负责人
 
@@ -605,3 +616,78 @@ remote?: {
 | R12 | 矩阵漏点：`/compact` 这类斜杠命令在远端会话仍被本机拦截；撤回 / 重试这类本机操作需要隐藏 | 属实 | 远端模式不解析斜杠命令与 `@`；「撤回」不出现（§7.7） |
 | R13 | `sessionMembersReadOnly` 是 4 处，矩阵写 3 处 | 属实 | 矩阵 B4 更正 |
 | R14 | §12 的两项（步序范围、hub 发版）直接卡计划 | — | 按授权裁定（§10、§12） |
+
+## 附录 B：实施期修订——数据通道改为「原始事件复制」（2026-12-26）
+
+### B1 起因
+
+步 1 的任务 3、任务 4 按 §6.3 / §6.4 / §7.4 把帧协议改造成同步通道，三轮实现与评审暴露出一类问题：帧协议是给**只读查看器**设计的显示投影——段号是窗口相对的（窗口切掉前面的工具边界时后面的段被标成段 0）、`final.body` 与分段拼接不一致时退化成单帧、尾部推送每拍从「最早的未终态帧首」重读整窗。把它当复制日志用时，每修一刀就冒出下一处：尾部重读窗口超过 2000 行时游标被钉回去、实时流冻结；翻页边界上的半帧让主节点可能用截断内容覆盖完整数据；多段消息在底边被误丢；生命周期帧在页切割时丢失；段号错位让同一个 `frameId` 在不同页里指向不同的段。
+
+而 §4 的不变量 1 写的本就是「副本按对端事件序号（`seq`）对齐，落后多少都能从 `last_remote_seq` 续上」——它的字面实现就是复制原始事件，不需要帧。换道后上述问题整类消失，另有一项用户可见的收益：工具参数与结果从「摘要 200 字 / 结果 800 字」变成与对端事件同量（对端事件自身的上限之内；原 §11 的第一条限制作废）。
+
+### B2 协议增量（取代 §6.3；§6.2 的 `session.send / stop` 不变）
+
+| 方向 | 名称 | 载荷 | 应答 |
+|---|---|---|---|
+| 组长 → 组员（经 hub 定向转发，应答透传） | `session.events` | `{ groupId, targetNodeId, sessionId, afterSeq?, limit }` | `{ events, messages, agents, hasMore }`（形状见下） |
+
+```ts
+export const SESSION_EVENTS_PAGE_MAX = 500;                     // limit 的上界
+export const SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024;   // 一页事件载荷的累计上界
+export interface SessionEventWire   { seq: number; messageId: string; eventType: string; payload: Record<string, unknown>; createdAt: number }
+export interface SessionMessageHead { id: string; sender: string; senderSlug?: string; senderName?: string;
+                                      source: 'local' | 'matrix' | 'hub'; status: 'streaming' | 'done' | 'failed' | 'aborted';
+                                      body: string; createdAt: number }
+export interface SessionEventsRes   { events: SessionEventWire[]; messages: SessionMessageHead[]; agents: SessionRemoteAgent[]; hasMore: boolean }
+```
+
+- **只有一个方向**：`afterSeq`（缺省 0）取 `seq > afterSeq` 升序前 `limit` 行，`hasMore` = 之后还有行；`limit` 钳到 `[1, 500]`。没有「向更早翻」的方向——主节点的首次同步从 0 追平全部历史，游标之前永远是完整的（定稿时取消：跨边界消息的早段事件若后到，本地 `seq` 会排在其晚段之后）。
+- **字节上限**：一页事件载荷按 `payload_json` 长度累计不超过 `SESSION_EVENTS_PAGE_BYTES_MAX`（2 MiB），超限在下一条之前截断（页内一条都没有时不截断，保证每次至少前进一条）。
+- **消息头**：返回的事件所属的全部消息各一条（`messages` 表的 `id / sender / source / status / body / created_at`；agent 发送者另带 `senderSlug / senderName`，按本机成员表解析，解析不出不带）。
+- **成员快照** `agents`：该会话成员各一条 `{ slug, name, isLeader, modelName }`（模型名经解析链 `resolveMemberModel`），主节点发现与绑定行 `agents_json` 不同才写——头部胶囊、成员浮层与名字解析的数据源。
+- **子节点发送前的清洗**（子节点是正本，清洗只发生在出口）：`thinking_delta` / `thinking` 的载荷整体替换为空对象——思考内容永远不出子节点；`thinking_truncated` 整行不发；`steer` 只留 `body / respond / receipt`，剥掉 `context`（展开后的文件全文）；`tool_call_start` 剥掉 `isDispatch / subStreamSessionId / subAgentName / subAgentAvatar`，`tool_call_result` 剥掉 `subStatus`（主节点没有子 agent 的嵌套行，不能走嵌套渲染）；其余事件原样。
+- **直落行**（owner / system 行，§7.1.2 的 `direct_body` 事件）照旧靠事件取得 rowid 位置；主节点不落 `direct_body` 事件本身，行由消息头建。
+- **校验**：hub 侧同 `session.send`（组长 → 组员、在线）；子节点侧要求会话存在且登记在 `session_remote_owners`，且「允许本组查看」开着（读走的是与 `view.*` 同一份同意）。
+- **没有推送**：主节点在会话「热」的时候（界面上正看着，或本机刚发过消息、回合可能在途）每 500ms 拉一次，不另做订阅与推送——子节点无状态，hub 不需要为它保存任何订阅。
+
+### B3 主节点：复制器与引擎（取代 §7.4、改写 §7.5 的「补拉」）
+
+**复制器**（`hub/remote-session-replicator.ts`，事件 → 本地行）：
+
+| 到达的东西 | 本地落点 | 幂等规则 |
+|---|---|---|
+| 消息头 | `messages` 行：`id` = 对端消息 id、`sender` 见下表、`body` = 终态时的 `body`（流式中为空串）、`status` = 头里的状态、`source='hub'`、`stream_session_id='s-remote-<id>'` | 按行 id 幂等；`status` 只朝终态走；终态时把 `body` 写上 |
+| 事件 | 该行的 `message_events`：类型与载荷原样，载荷加 `mirror: true` 与 `remoteSeq`（= 对端 `seq`） | 同一条消息只落 `remoteSeq` 大于本地已有最大值的事件；`direct_body` 事件不落 |
+
+发送者映射：
+
+| 头里的 `sender` / `source` | 本地 `sender` |
+|---|---|
+| 不是 `owner` 也不是 `system`（agent） | `'remote-agent:' + (senderSlug ?? senderName ?? 'unknown')` |
+| `'owner'` 且 `source === 'hub'`（经 `session.send` 发来，含主节点自己发的） | `'owner'` |
+| `'owner'` 且其它来源（子节点本机输入） | `'remote-operator:<节点 id>'` |
+| `'system'` | `'system'` |
+
+沿用的约定（原 §7.4）：
+
+- **`created_at`**：非首次同步取对端时间并做会话内单调钳制——不晚于该会话本地最大 `created_at` 的行落成「本地最大值 + 1」，同一轮连续被钳的行严格递增（时间线按 `(created_at, rowId)` 排序，钳成同一时刻会让先后变成随机）。
+- **首次同步例外**：绑定行 `history_exhausted` 为假的整轮（这个会话从没追平过）都用对端真实时间、不钳到本地最末行——否则存量跟踪会话拉回的镜像行会被钳到本地系统卡之后，且落库后不可恢复。标志按「首轮是否追平」持久化、不按每页现算：首轮中途断线，恢复后的页若被当成非首次，同样会钳错。首次同步的每一页都做**旧指令去重**（对端 owner 行的正文拼上前缀后与本地某条「【发起方指令】…」系统行相同 → 不建行、它的事件也不落）。每页落完即推送；`session:getMessages` 的 3 秒等待让常见情形下首读到的已是完整副本。
+- **主节点自己写的 owner 行不被头改写**（`id = clientMessageId`，正文与时间都是本机的）；并发的同步抢先把这条的头复制过来时，`send` 收尾不再插入。
+- **写入**经镜像专用的 `MessageEventBuffer`（不过生产缓冲的写拦截检测）；`mirror: true` 与 `remoteSeq` 由复制器**无条件写入**，不信任线上载荷；`last_remote_seq` 在一页全部落库之后才推进，重投同一页幂等。
+
+**引擎**（§7.5 的替换口径）：
+
+- **定位**（§7.5 的两个来源保留）：进度拍 `hub:taskProgress` 的 `sessionId` 绑到任务的执行会话上；没赶上的（主节点离线期间）在 `prepare` / hub 上线 / 对端上线时到对端 `view.sessions` 里找——`delegationId` 精确匹配优先，没有则标题相同的那行，取 `lastSeq` 最大的。对端会话 id 换了（打回后的新一轮执行）→ `last_remote_seq` 归零、从头同步，对话在同一个本地会话里继续。
+- **向前同步** `syncForward`：在线时循环 `session.events { afterSeq: last_remote_seq, limit: 500 }` → 复制 → 推进 `last_remote_seq`（同一页里顺带更新 `agents_json`），直到 `hasMore: false`；本轮是首次同步且追平 → `history_exhausted = 1`。热的时候每 500ms 一轮；上一轮未完成不叠加。`replicate` 抛错或应答不成形 → 序号不推进。
+- **热**：被看着（`session:setRemoteViewed`），或本机刚发过消息且 2 分钟内还有新事件到达。对端离线、hub 断开、`gone` 时不拉。
+- **`not_found`** → `gone = 1`；`forbidden` / `node_offline` → 本轮静默返回、不重试。
+
+### B4 对其它章节的影响
+
+- **§6.1 / §6.5 / §10**：hub 1.15 的工作缩为「三个定向方法（`session.send / stop / events`，应答透传）+ 版本门槛登记」，帧白名单放行与按订阅者版本剥除不再需要。
+- **§7.5**：「定位」的两个来源保留（进度拍 + 对端会话清单补查）；「订阅」改为轮询；「补拉」改为首次同步从序号 0 追平（`session:loadOlder` 对远端会话只翻本地行）。
+- **§7.1.2**：直落行事件化**仍然需要**（owner / system 行要有 rowid 位置）；帧页按序号开窗与尾流守卫作为既有查看器的修复保留，不在同步通道上。
+- **§7.7 思考占位**：数据来源从 `remote_thinking` 事件改为「载荷为空、带 `mirror: true` 的 `thinking_delta`」——聚合器对这类事件产出占位思考段。
+- **§8**：投影器的帧用例整体改为复制器的事件用例（B3 两张表逐行）；帧聚合器与帧页的用例作为既有查看器的回归保留。
+- **§11**：「工具芯片只有参数摘要与截断的结果」一条作废；新增「同步靠主节点每 500ms 拉取，界面上正看着的远端会话每秒两个请求」「主节点不看、也没刚发消息的远端会话不后台同步，重新打开时追平」「首次打开超长会话要按页顺序追平（每页 500 条事件），3 秒之后的部分边落边推」「镜像工具结果的『展开拉全量』若读本地 `tool_calls` 表则拉不到（镜像调用不在该表）」。
+- **§7.10 版本门**：读与写都要求 hub 与对端 ≥ 1.15；任一侧 < 1.15 时远端会话只读——只显示升级前已同步到本地的行与升级提示，**不回退到旧帧面板**（旧面板随本特性删除；升级 hub 前委派跟踪会话看不到实时画面，记入 §11 的过渡期限制）。
