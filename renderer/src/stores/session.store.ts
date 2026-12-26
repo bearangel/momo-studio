@@ -78,6 +78,11 @@ let pendingDispatchSeq = 0;
  * `onIncomingEventBatch` 原地追加数组，键保持稳定。
  */
 const eventSeqIndex = new WeakMap<MessageEventRow[], Set<number>>();
+/** 测试钩子：序号索引按数组内容重建的累计次数（模块级、只增不减，reset() 不归零）。 */
+let eventSeqIndexBuilds = 0;
+export function __eventSeqIndexBuildsForTest(): number {
+  return eventSeqIndexBuilds;
+}
 
 interface SessionState {
   sessions: SessionSummary[];
@@ -712,6 +717,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         if (seqs === undefined) {
           seqs = new Set(list.map((x) => x.seq));
           eventSeqIndex.set(list, seqs);
+          eventSeqIndexBuilds += 1;
         }
         if (seqs.has(e.seq)) continue;
         list.push(e);

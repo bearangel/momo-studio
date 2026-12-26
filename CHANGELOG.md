@@ -32,6 +32,36 @@
 - `.gitconfig`、`.docker/config.json`、PATH 目录、工作空间 `.git/hooks` 不在本轮保护内（前两项按负责人裁定有意保留可写，`.git/hooks` 另行立项，PATH 目录与全盘写域初衷冲突）。
 - Linux 侧仍没有自启动保护（`buildBwrapArgs` 不消费 `protectedWritePaths`，既有不对齐）。
 
+## [未发布] — 会话底部悬浮输入框 + 时间线底部弹跳修复 + 预置团队自动补齐（alpha.106 打包）
+
+`2.1.0-alpha.106`。12-25 文件模块优化之后合入四笔新特性 / 修复（上游均未再动版本号：alpha.105 于 12-25 标记打包，其后代码继续合入），本次打包升 alpha.106 并补齐这三笔的研发账本。
+
+### 会话底部悬浮输入框（分支 `feat/session-floating-composer`，合并 `93843245`）
+
+依据 spec `docs/specs/2026-12-25-session-floating-composer-design.md`。取舍：「**去掉通栏灰底 / 分隔线——输入区 + 五个仅图标工具 + 停止按钮同在一张宽 72% 居中的悬浮卡片里；成员入口交标题胶囊、导入入口交文件菜单**」
+
+- `MentionInput` 根透明无 `border-t` / `bg-surface-1`；输入列 `relative mx-auto w-[72%]`；卡片 `rounded-xl border bg-surface-2 shadow-lg`，内边距 `px-3.5 pt-2.5`、`min-h-[3.125rem]`（≥2 行输入），占位文案 `有什么可以帮你的？Enter 发送，Shift+Enter 换行`
+- `InputToolbar` 改为仅图标工具组（`h-7 w-7`、16px 图标、`Tooltip` 悬停 / 聚焦名称：选择 Agent / 选择技能 / 引用文件 / 从电脑导入 / 引用其他会话 / 引用任务；Tooltip 未激活不渲染 + `aria-describedby`）；删除成员按钮（成员浮层仍由 `SessionTargetCapsule.onOpenMembers` 打开，新增 Escape 关闭）与回形针（`从电脑导入…` 保留在文件菜单底部）
+- `@` 菜单与卡片同宽（`left-0 right-0 mb-2`）；发送失败 / 命令提示行去 `border-t`；占位框改 `rounded-xl bg-surface-2`
+- 门禁：renderer 333 文件 / 5517 用例全绿；隔离真机视觉对照 8 点 pass 7 / n-a 1 / fail 0
+
+### 时间线滚动「底部弹跳 / 果冻」修复（renderer 单侧，`e057f294`）
+
+依据 spec `docs/specs/2026-12-25-timeline-scroll-jelly-design.md`。取舍：「**给 Virtuoso 逐行喂 `heightEstimates`，翻页前置时以全量估算重挂并用旧画面快照盖住过渡，Markdown 懒渲染占位按同一估算器预留高度**」
+
+- 根因：未测行高度估算偏低（初始 scrollHeight 266k vs 真实 1.06M）导致向上滚动补偿把 `scrollTop` 拉回底部；`loadOlder` 前置行沿用旧首行单高（每页 ±400–550px 回弹）；`LazyMarkdownBody` 纯文本占位与 markdown 行高差 ~50px
+- `lib/timeline-height-estimate.ts` 纯函数估算（markdown 布局模型 / 组框与独立行常量 / WeakMap 缓存）；`MessageList` 前置重挂（`layoutGeneration` 参与 `key`、rAF 写 `scrollTop`、快照遮罩）；`TimelineEstimateScope` 下发 `listWidth` + `LazyMarkdownBody` 占位预留高度
+- 实测：夹具 A 最大偏差 4px、批量前置 402 行最大偏差 7px、跨 4 次翻页 1400 帧滚轮逐帧位移恒 +60px；回归锁 `timeline-height-estimate.test.ts` 15 条 + `MessageList.scroll-contract` +4 + `LazyMarkdownBody` +1
+- 门禁：renderer 333 文件 / 5515 用例全绿；Windows 实机与真实模型会话体感待负责人复验
+
+### 预置团队「就绪即补位」触发扩展（`f654691d` / `a96d3f02` / `419dd19a` 等，`acdbdbea`）
+
+依据 spec `docs/specs/2026-12-25-preset-team-auto-provision-design.md`。取舍：「**保留一次性 flag 与既有编排层，任何「模型绑定来源变成可用」的现成入口都触发一次补位，不需要重启 App 或手动加入**」
+
+- 触发点：`workspace:create`、`settings:updateGlobal` 写入 `defaultChatModel`、`workspace:setDefaultAgent`、`agent:enablePreset` 手动启用预置（`trigger` 标签扩展为 `workspace-created` / `model-ready` / `default-agent` / `preset-enabled`）；统一走引导未完成门禁 + 串行单飞 + 资源刷新广播；补位失败只 warn、不改变原入口语义
+- `workspace:create` 补位完成后返回工作空间快照（`acdbdbea`），界面激活后直接拉到 4 人 + 山海小队
+- 不改预置启用 / 组队数据库编排、不预启动 runtime、不改 hub 镜像落位路径
+
 ## [未发布] — 文件模块优化：预览（md / html / svg / 图片）+ 标签页与右键菜单（alpha.105 打包；四类文件应用内预览、标签页滚动与右键菜单、文件树空白菜单）
 
 `2.1.0-alpha.105`。本次打包覆盖 12-25 实施的这一批特性（文件模块优化）；账本就是本节。分支以 `--no-ff` 并入 main（合并提交 `5ffd9a28`，代码零冲突；与 main 既有 alpha.104 的 `AGENTS.md` / `CHANGELOG.md` 两处文档冲突已合解——关键文档行并存、本节置顶于 alpha.104 节之上）后在合并结果上重取了全量门禁，数字见下文「验证」的「合并门禁」一条。

@@ -240,7 +240,7 @@ applyEventBatch(batch):
 | **T3 工作量锁** | G1 | `stream.store.test.ts` | 6 万事件分批喂入：每批聚合器的 `processed` 增量等于本批新增数；快路径批次执行期间，`some` / `sort` / `indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex` / `forEach` / `every` / `reduce` / `findLast` / `findLastIndex` / `slice` / `concat` / `flat` / `flatMap` / `toSorted` / `toReversed` / `toSpliced` / `with`（共二十个）对长度大于批大小的数组零调用（spy；不含 `map` / `filter`——快照对段数组的 `map` 是 G1 允许的成本；也不监控靠迭代器的展开语法 / `Array.from` / `for…of`——带合成标记的消息每批快照有一次时间线的展开复制（D1），见 §7。整分支终审后补齐 `forEach` 等五个：带轻回调的 `forEach` 全量遍历只有约 0.04 毫秒，耗时比锁也放得过；2026-12-26 合入后的小项批次再补八个整体复制方法，见附录 C）；200 事件的消息与 2 万事件的消息处理同一批的工作量计数相等。事件形态含「逐事件交替」（段数随事件数增长）——这种形态的工作量也必须只跟本批有关 |
 | **T4 耗时比锁** | G1 | 新文件 `stores/event-batch-cost.test.ts` | 6 万条纯正文增量按 30 一批经 `onIncomingEventBatch` + `applyEventBatch` 喂入——段数与工具调用数都不随喂入增长，只隔离「历史长度」这一个变量；正文占大头。后 20 批耗时的中位数不超过前 20 批中位数的 4 倍（改前约 50 倍）。这条锁同时能抓住「对长字符串取尾部」把字符串拍平的写法。逐事件交替形态（成本按设计允许随段数增长）只记录耗时不设比值断言，它的工作量由 T3 钉住（变异取证见 §4.8） |
 | **T5 路径锁** | I2、G5 | `stream.store.test.ts` | 纯重复批：结果不变、不重建聚合器；乱序批（seq 回退）走回退路径后结果等于全量；展开 thinking / 工具结果后继续实时批次结果等于全量；终态 → `status_change: streaming` → 新工具调用 → 再终态，结果等于全量；**历史加载带合成标记 → 续流：仍走快路径（整批没有全数组方法调用）且结果等于全量**。水合后继续实时批次已有用例覆盖 |
-| **T6 session.store 锁** | I4 | `session.store.test.ts` | 既有用例不改全绿；新增：数组原地增长、容器每批换新、重复序号不追加、数组被换成新数组后去重仍然正确；源码读取型锁——序号索引的类型必须是 `WeakMap` |
+| **T6 session.store 锁** | I4 | `session.store.test.ts` | 既有用例不改全绿；新增：数组原地增长、容器每批换新、重复序号不追加、数组被换成新数组后去重仍然正确；源码读取型锁——序号索引的类型必须是 `WeakMap`；2026-12-26 第二批小项补两把（附录 D）——序号索引只按数组内容重建一次（重建计数钩子 `__eventSeqIndexBuildsForTest`：同一数组的后续批次与空批不重建，数组被换掉才给那一条重建）、一批推送里不对大数组做全数组调用（严清单 `BIG_ARRAY_METHODS_STRICT`，含 `map` / `filter`；监控窗口排在首次建索引之后）；工作量锁的 spy 与两份清单住在 `stores/big-array-calls.ts`，两个 store 的测试共用 |
 | **T7 同步锁** | 合成标记阈值 | `stream-aggregator.test.ts` | 渲染层 `THINKING_TRUNCATED_SEQ` 与主进程 `storage/messages/event-projection.ts` 的同名常量数值相等（测试读主进程源码）——两侧必须同一次提交一起改 |
 
 测试保真度（照 `momo-test-rules`）：直接驱动生产 store 与聚合器，不 mock 被测对象；黄金参照必须是改前源码的原样拷贝，不许手写简化版。
@@ -282,6 +282,7 @@ applyEventBatch(batch):
 - 整分支终审修复波之后的门禁（2026-12-26，在 `d1173e9f` 上取数，只跑受影响的范围）：typecheck / lint 退 0；renderer 333 文件 / 5535 用例全绿；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过。electron 全量沿用上面的取数——修复波不改主进程与原生模块。
 - 合并门禁（2026-12-26，在合并结果 `f462027b` 上取数——先把 main 并入分支〔`AGENTS.md` 两侧条目按时间先后拼接〕、重新构建，两个 workspace 依次各跑一遍；其后只有文档提交）：build / typecheck / lint 退 0；renderer 334 文件 / 5557 用例全绿（较 main 侧 333 / 5517 多 1 个文件、40 条用例）；electron 829 文件 / 10228 用例〔824 文件 / 10206 用例通过、2 文件 / 2 用例失败——两条已知环境失败：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`，与合并前的两次取数相同；3 文件 / 20 用例跳过〕。
 - 合入后小项批次的门禁（2026-12-26，在 `5743139c` 上取数，两个 workspace 依次各跑一遍；本批不改主进程，不重新构建）：typecheck / lint 退 0；renderer 334 文件 / 5559 用例全绿（较 main 侧 334 / 5557 多 2 条用例）；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过；electron 全量 829 文件 / 10228 用例〔824 文件 / 10206 用例通过、2 文件 / 2 用例失败——两条已知环境失败：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（探针返回 1）；3 文件 / 20 用例跳过〕。
+- 第二批合入后小项的门禁（2026-12-26，在 `6c9016fc` 上取数，两个 workspace 依次各跑一遍；不构建 electron）：typecheck / lint 退 0；renderer 334 文件 / 5561 用例全绿（较 main 侧 334 / 5559 多 2 条用例）；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过；electron 全量 829 文件 / 10228 用例〔825 文件 / 10207 用例通过、1 文件 / 1 用例失败——已知环境偶红 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言，主分支合并门禁同样失败）；另一条已知环境偶红 `tests/sandbox/seatbelt-behavior.darwin.test.ts` 的探针用例这次通过；3 文件 / 20 用例跳过〕；renderer 构建产物里不含测试辅助模块 `big-array-calls`——按只属于它的字符串核对（`bigArrayCallsDuring` 等四个都是 0；`toSpliced` 这类标准库方法名不能当标记，Monaco 的 TypeScript worker 里就有）。
 - `electron/src/main/im/export-aggregator.ts` 是 `stream-aggregator.ts` 配对规则的镜像实现（文件头注明：改配对规则时须同步）。本设计不改配对规则，不触发同步。实现时若发现不得不动配对规则，停下来重新评审。
 
 ## 附录 A：设计者裁定
@@ -343,3 +344,32 @@ applyEventBatch(batch):
 ### C.4 门禁
 
 typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器的四个测试文件与全量各一遍（本批不改主进程，但 `ipc/types.d.ts` 是两个 workspace 共用的类型文件）。数字回填到 §8 与 `AGENTS.md`。
+
+## 附录 D：第二批合入后小项（2026-12-26）
+
+分支 `fix/stream-event-followups-2`（基线 `main@bb7ee7a9`）。上一批终审与分诊留下的两类事项：① `session.store` 的 `onIncomingEventBatch` 没有方法级监控——工作量锁只包着 `applyEventBatch`；② 上一批评审留下的四条可选的断言加固。产品行为零变化：唯一的产品文件改动是一个只供测试的计数器与钩子。
+
+### D.1 目标 / 非目标 / 反目标
+
+- 目标：给 `onIncomingEventBatch` 补上与 `applyEventBatch` 对等的回归锁——「序号索引只按数组内容重建一次」有直接判据，「一批推送里没有对大数组的全数组调用」有方法级监控；把上一批的四条可选加固做掉。
+- 非目标：不改 `onIncomingEventBatch` 的行为；不监控靠迭代器的遍历（同附录 C ③ 的已知盲区）；不改耗时比锁。
+- 反目标：靠耗时比锁兜底「每批重建一次序号集合」（6 万事件时实测每批约 +0.1 ms、比值约 2 倍，它放得过）；在两个测试文件里各抄一份 spy；改黄金参照。
+
+### D.2 设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① 四条断言加固 | `stream.store.test.ts`：「纯重复批」用例开头补一句 `epoch` 是数字的断言（它比代数的那一句自身不防 `undefined`），标题里的「processed 不变」改成「代数不变」；「reset 之后」用例由「变大」改成精确的「加一」，标题一起改；`with` 补做一次变异自证（只产证据，不改代码） | 无 |
+| ② 行为锁：序号索引的重建计数 | `session.store.ts` 加模块级计数器 `eventSeqIndexBuilds`，只在「按数组内容建集合」的那个分支里加一；导出测试钩子 `__eventSeqIndexBuildsForTest(): number`（只增不减，`reset()` 不归零——与折叠的重建代数同一口径）。用例：两条新消息的第一批各建一次；同一数组的后续批次不建；数组被换掉后的第一批只给那条消息重建一次 | 只用方法监控——「每批重建」最常见的两种写法是 `new Set(list.map(...))` 与 `new Set(list)`，后者走迭代器，任何方法清单都看不到；计数才是直接判据 |
+| ③ 方法锁：共用一个 spy | 把 `BIG_ARRAY_METHODS` 与 `bigArrayCallsDuring` 从 `stream.store.test.ts` 抽到测试辅助模块 `renderer/src/stores/big-array-calls.ts`（只被 `*.test.ts` 引用，应用打包够不着它——计划里有一步核对构建产物）；加一份「严清单」`BIG_ARRAY_METHODS_STRICT`（二十个方法加 `map` / `filter`）与可选的第三个参数 `methods`。`onIncomingEventBatch` 的窗口用严清单——这个窗口里没有快照，不存在「段数组的 `map` 是合法成本」 | 在 `session.store.test.ts` 里另抄一份 spy——方法清单两处会漂；把这条用例放进 `stream.store.test.ts`——被测的行为属于 `session.store`，放错文件 |
+| 窗口的安排 | 数组第一次被遇到时必然要建一次索引（那里合法地用了 `map`），所以窗口排在这一次之后：先让索引建好，窗口里只监控「同一数组的后续一批」；阈值取 1，历史 40 条 | 无 |
+
+### D.3 不变项
+
+- `onIncomingEventBatch` 的行为不变：按 seq 去重、保持首次出现顺序、原地追加、每批换容器、空批不 `set`。
+- `applyEventBatch` 的工作量锁口径不变：仍用二十个方法的清单，不含 `map` / `filter`。
+- 四条加固只收紧断言，不改被测行为。
+
+### D.4 门禁
+
+同附录 C 的 C.4；另加一步：renderer 构建产物里不含 `big-array-calls`（测试辅助不进应用打包）。
