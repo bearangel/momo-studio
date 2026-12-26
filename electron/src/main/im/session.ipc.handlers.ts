@@ -248,7 +248,6 @@ function maybeReconfigureBaseLeader(summary: SessionSummary): void {
 export interface RemoteSessionHooks {
   prepare(sessionId: string): Promise<void>;
   send(sessionId: string, body: string): Promise<{ mode?: 'turn' | 'steer' }>;
-  stop(sessionId: string): Promise<void>;
   setViewed(sessionId: string, viewed: boolean): void;
 }
 
@@ -643,7 +642,14 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
 
   // 远端会话观看登记（远端会话 · 步 1 任务 9）：界面上正看着这个远端会话 → 引擎知道它是热的
   ipcMain.handle('session:setRemoteViewed', async (_evt, sessionId: string, viewed: boolean) => {
-    remoteSessionHooks?.setViewed(sessionId, viewed);
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof viewed !== 'boolean') {
+      throw new Error(
+        'session:setRemoteViewed 参数非法：需要 (sessionId: string, viewed: boolean)',
+      );
+    }
+    const hooks = remoteSessionHooks;
+    if (hooks === null) throw new Error('远端会话通道未装配');
+    hooks.setViewed(sessionId, viewed);
   });
 
   logger.info('Session IPC handlers 已注册');

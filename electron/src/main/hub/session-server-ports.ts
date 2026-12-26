@@ -7,6 +7,11 @@
 //   - 直落行事件化挂钩与启动回填
 //
 // 纪律：本模块不 import hub/index（避免成环）；hub 层能力一律由 hub/index 在调用点用。
+// 重依赖（agent/stream-relay、agent/session-lane、agent/member-model、
+// agent/router-bootstrap、im/session-service）在主进程静态导入图里与本模块成环——
+// 一律只经 loadRemoteSessionChildDeps() 的动态 import 预加载（initHub fire-and-forget、
+// handleHubRequest 的 session.* 分发前 await），未加载时用它们的端口实现抛明确错误，
+// 不静默。
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import {
@@ -16,11 +21,6 @@ import {
 import { listSessionMembers } from '../storage/sessions/repo';
 import { setInsertMessageSink } from '../storage/messages/repo';
 import { insertEvent, nextSeqForMessage } from '../storage/messages/events-repo';
-import { getEventBuffer } from '../agent/stream-relay';
-import { isLaneOccupied } from '../agent/session-lane';
-import { resolveMemberModel } from '../agent/member-model';
-import { getRouterService } from '../agent/router-bootstrap';
-import { sendUserMessage } from '../im/session-service';
 import { createHubDelegationSettingsStore } from './delegation-settings';
 import { createHubViewSettingsStore } from './view-settings';
 import { createHubDelegationStore } from './delegation-store';
@@ -53,6 +53,65 @@ interface MessageSqlRow {
 interface IdentityRow {
   slug: string;
   name: string;
+}
+
+/** 子节点远端会话的重依赖（启动期动态 import 预加载后填入；类型查询不构成静态导入） */
+interface RemoteSessionChildDeps {
+  getEventBuffer: typeof import('../agent/stream-relay')['getEventBuffer'];
+  isLaneOccupied: typeof import('../agent/session-lane')['isLaneOccupied'];
+  resolveMemberModel: typeof import('../agent/member-model')['resolveMemberModel'];
+  getRouterService: typeof import('../agent/router-bootstrap')['getRouterService'];
+  sendUserMessage: typeof import('../im/session-service')['sendUserMessage'];
+}
+
+let childDeps: RemoteSessionChildDeps | null = null;
+let childDepsLoading: Promise<void> | null = null;
+
+/** 未加载时端口实现抛这个（调用方要能看出预加载时序问题，不静默退化） */
+function requireChildDeps(): RemoteSessionChildDeps {
+  if (childDeps === null) throw new Error('远端会话子节点依赖未加载');
+  return childDeps;
+}
+
+/**
+ * 启动期预加载子节点远端会话的重依赖（幂等：已加载直接返回）。
+ * 这五个模块经静态 import 会闭合主进程大环（hub/index → 本模块 → agent/im 层 → 回
+ * hub/index），只在这里动态 import。失败时清掉在途 Promise 允许下一次调用重试；
+ * 失败本身由调用方（bootRemoteSessionChildSide / handleHubRequest）按各自纪律处置。
+ *
+ * 五个 import 必须串行：vite ESM runner（electron 测试套件）下对共享大循环静态图的
+ * 多个模块并行 Promise.all 动态 import 会死锁（探针实测并行 30s 不返回、串行全部
+ * <1s）；生产主进程是 CJS require 不受影响，串行在这两边语义一致（只是预加载完成
+ * 时刻略晚，幂等保护下无调用方可见差异）。
+ */
+export function loadRemoteSessionChildDeps(): Promise<void> {
+  if (childDeps !== null) return Promise.resolve();
+  if (childDepsLoading === null) {
+    childDepsLoading = (async () => {
+      const streamRelay = await import('../agent/stream-relay');
+      const sessionLane = await import('../agent/session-lane');
+      const memberModel = await import('../agent/member-model');
+      const routerBootstrap = await import('../agent/router-bootstrap');
+      const sessionService = await import('../im/session-service');
+      childDeps = {
+        getEventBuffer: streamRelay.getEventBuffer,
+        isLaneOccupied: sessionLane.isLaneOccupied,
+        resolveMemberModel: memberModel.resolveMemberModel,
+        getRouterService: routerBootstrap.getRouterService,
+        sendUserMessage: sessionService.sendUserMessage,
+      };
+    })().catch((err: unknown) => {
+      childDepsLoading = null; // 允许重试
+      throw err;
+    });
+  }
+  return childDepsLoading;
+}
+
+/** 测试专用：清空已加载的重依赖（未加载态锁用；用完必须重新 load） */
+export function __resetChildDepsForTest(): void {
+  childDeps = null;
+  childDepsLoading = null;
 }
 
 /** 成员实例 → 成员的 slug / name（定义上的展示身份；成员行或定义行不存在 → null） */
@@ -96,6 +155,10 @@ function agentLabelOfSender(sender: string): { slug?: string; name?: string } | 
 
 /** 会话成员快照（队长 + 成员；解析不出的成员跳过；模型名只经 resolveMemberModel） */
 function sessionAgentsOf(sessionId: string): SessionRemoteAgent[] {
+  // 重依赖在入口取：未加载时整个端口抛明确错误——不落进逐成员的
+  // 「模型解析失败（modelName 置空）」兜底（那是给真实解析异常的，吞掉未加载
+  // 会静默退化成空模型名）
+  const { resolveMemberModel } = requireChildDeps();
   const out: SessionRemoteAgent[] = [];
   for (const member of listSessionMembers(sessionId)) {
     let identity: IdentityRow | null;
@@ -227,14 +290,14 @@ export function sessionServerPorts(): SessionServerPorts {
     acceptTasks: () => createHubDelegationSettingsStore(getDb()).read().acceptTasks,
     allowGroupView: () => createHubViewSettingsStore(getDb()).read().allowGroupView,
     isRemoteOwnedSession,
-    isTurnInFlight: isLaneOccupied,
+    isTurnInFlight: (sessionId) => requireChildDeps().isLaneOccupied(sessionId),
     agentLabel: agentLabelOfSender,
     sessionAgents: sessionAgentsOf,
     sendRemoteMessage: async ({ sessionId, body, messageId }) => {
-      await sendUserMessage({ sessionId, body, messageId, remoteOrigin: true });
+      await requireChildDeps().sendUserMessage({ sessionId, body, messageId, remoteOrigin: true });
     },
     stopSession: (sessionId) => {
-      getRouterService()?.stopAll(sessionId);
+      requireChildDeps().getRouterService()?.stopAll(sessionId);
     },
     readEvents: readEventsFromDb,
   };
@@ -248,7 +311,7 @@ export function wireDirectRowSink(): () => void {
   const sink = createDirectRowSink({
     isRemoteOwnedSession,
     appendEvent: (evt) => {
-      getEventBuffer().append(evt);
+      requireChildDeps().getEventBuffer().append(evt);
     },
   });
   setInsertMessageSink(sink);
@@ -331,10 +394,18 @@ export function backfillDirectBodyEvents(): number {
 }
 
 /**
- * 启动子节点远端会话侧（initHub 调用的单点）：装直落行挂钩 → 登记回填 →
- * 存量直落行补 direct_body。各自 try/catch + warn，任何失败都不挡 hub 连接启动。
+ * 启动子节点远端会话侧（initHub 调用的单点，fire-and-forget）：预加载重依赖 →
+ * 装直落行挂钩 → 登记回填 → 存量直落行补 direct_body。各自 try/catch + warn，
+ * 任何失败都不挡 hub 连接启动（预加载失败时后续步骤按「依赖未加载」各自落 warn）。
  */
-export function bootRemoteSessionChildSide(): void {
+export async function bootRemoteSessionChildSide(): Promise<void> {
+  try {
+    await loadRemoteSessionChildDeps();
+  } catch (err) {
+    logger.warn('远端会话子节点依赖预加载失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
   try {
     wireDirectRowSink();
   } catch (err) {

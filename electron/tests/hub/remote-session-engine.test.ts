@@ -1638,6 +1638,72 @@ describe('收尾回归锁：去重清桶、gone 只摘计时器、prepare 负向
     expect(h.timers[1]!.cleared).toBe(false);
   });
 
+  it('gone 只摘计时器反向锁：时钟已过 2 分钟热窗且非 viewed → onProgress 换会话后不重挂', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0 })],
+      taskSessions: { 'T-1': 's-1' },
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([], { hasMore: false }))
+      .mockRejectedValueOnce(new RpcRemoteError('not_found', '会话不存在'));
+
+    h.engine.markSent('s-1');
+    const first = lastTimer(h);
+    first.fn(); // 第一拍：页成功
+    await drain();
+    first.fn(); // 第二拍：not_found → gone
+    await drain();
+    expect(h.bindings.get('s-1')?.gone).toBe(true);
+    expect(first.cleared).toBe(true);
+
+    // 拨到热窗之外：非 viewed 的「发过消息」不再算热 → 换会话也不重挂
+    h.setClock(REMOTE_SENT_HOT_MS);
+    await h.engine.onProgress('T-1', 'rs-9');
+    expect(h.bindings.get('s-1')?.gone).toBe(false);
+    expect(h.timers).toHaveLength(1);
+    expect(first.cleared).toBe(true);
+  });
+
+  it('同轮页 1 成功、页 2 失败 → 连跑两轮只记一条该 code 的 warn，直到某轮全成功', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: true })],
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([1], { hasMore: true }))
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'))
+      .mockResolvedValueOnce(makePage([2], { hasMore: true }))
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'))
+      .mockResolvedValueOnce(makePage([3], { hasMore: true }))
+      .mockResolvedValueOnce(makePage([4], { hasMore: false }))
+      .mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端离线'));
+
+    await h.engine.syncForward('s-1');
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // 某轮全部成功 → 清桶；之后再失败才再记一次
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await h.engine.syncForward('s-1');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('hasStreamingRows 持续抛错 → 计时器回调多次只记一条 warn（去重）', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 5 })],
+    });
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.markSent('s-1');
+    const timer = lastTimer(h);
+
+    h.hasStreamingRows.mockImplementation(() => {
+      throw new Error('库读失败');
+    });
+    expect(() => timer.fn()).not.toThrow();
+    expect(() => timer.fn()).not.toThrow();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
   it('等在途轮次已追平 → prepare 不发第二个请求（hubRequest 恰一次）', async () => {
     const h = createHarness({
       bindings: [makeBinding({ historyExhausted: false })],
@@ -1789,6 +1855,33 @@ describe('send / stop（远端会话发言与停止）', () => {
     expect(h.hubRequest).toHaveBeenCalledTimes(1);
     expect(h.hubRequest.mock.calls[0]![0]).toBe('session.send');
   });
+
+  it.each([
+    ['对端会话换了', { remoteSessionId: 'rs-9' }],
+    ['节点换了', { nodeId: 'node-b' }],
+  ] as Array<[string, Partial<ReturnType<typeof makeBinding>>]>)(
+    '%s（await peerProtoVer 期间）→ 重读绑定行后抛 notReady、不发请求不落库',
+    async (_label, patch) => {
+      const h = createHarness();
+      const peer = deferred<string | null>();
+      h.peerProtoVer.mockReturnValueOnce(peer.promise);
+
+      const sending = h.engine.send('s-1', '你好');
+      await drain();
+      expect(h.hubRequest).not.toHaveBeenCalled();
+
+      h.bindings.set('s-1', makeBinding(patch));
+      peer.resolve('1.15.0');
+
+      await expect(sending).rejects.toThrow(REMOTE_SESSION_ERROR_TEXT.notReady);
+      expect(h.hubRequest).not.toHaveBeenCalled();
+      expect(h.insertOwnMessage).not.toHaveBeenCalled();
+      expect(h.pushMessageRow).not.toHaveBeenCalled();
+      expect(h.touchSession).not.toHaveBeenCalled();
+      expect(h.applyTitle).not.toHaveBeenCalled();
+      expect(h.timers).toHaveLength(0);
+    },
+  );
 
   it('预检通过：发 session.send、返回 mode、落 owner 行并推/touch/命名、挂轮询', async () => {
     const h = createHarness();

@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn() },
@@ -24,11 +24,24 @@ import { insertSession } from '../../src/main/storage/sessions/repo';
 import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import { createDirectRowSink } from '../../src/main/hub/session-server';
-import { backfillDirectBodyEvents, wireDirectRowSink } from '../../src/main/hub/session-server-ports';
+import {
+  backfillDirectBodyEvents,
+  loadRemoteSessionChildDeps,
+  wireDirectRowSink,
+} from '../../src/main/hub/session-server-ports';
 
 let tmpRoot = '';
 let tearDownWireSink: (() => void) | null = null;
 const memStore = new Map<string, string>();
+
+beforeAll(async () => {
+  // 直落行挂钩的 appendEvent 用 getEventBuffer（重依赖，启动期动态预加载）
+  await loadRemoteSessionChildDeps();
+});
+
+afterAll(async () => {
+  await loadRemoteSessionChildDeps();
+});
 const memKeychain: KeychainImpl = {
   async setSecret(k, v) { memStore.set(k, v); },
   async getSecret(k) { return memStore.get(k) ?? null; },

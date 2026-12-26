@@ -184,7 +184,6 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   setRemoteSessionHooks({
     prepare: (sessionId) => remoteSessionEngine().prepare(sessionId),
     send: (sessionId, body) => remoteSessionEngine().send(sessionId, body),
-    stop: (sessionId) => remoteSessionEngine().stop(sessionId),
     setViewed: (sessionId, viewed) => remoteSessionEngine().onViewed(sessionId, viewed),
   });
   setRemoteTerminalForwarder(async ({ delegationId, outcome, reason }) => {

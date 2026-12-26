@@ -30,7 +30,7 @@ import {
 } from '../storage/sessions/remote-bindings';
 import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
 import { getTask, taskOfSession } from '../storage/tasks/repo';
-import { applyFirstMessageTitle } from '../im/session-naming';
+import { applyFirstMessageTitle } from '../im/session-title';
 import { memberProtoVerOf } from './dispatch-submit';
 import { createGroupClient } from './groups';
 import { VIEW_RPC } from './protocol';

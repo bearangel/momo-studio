@@ -22,39 +22,13 @@ import { resolveApiKey } from '../agent/spawn-helpers';
 import { createLLMProvider, type LLMMessage } from '../agent/llm-provider';
 import { logger } from '../logger';
 
-/** 占位标题：与 session-ops 同源 re-export（单一真相，防两处字面量漂移） */
-export { PLACEHOLDER_TITLE } from './session-ops';
-import { PLACEHOLDER_TITLE } from './session-ops';
+// 占位标题与首条消息截断命名抽到叶子模块（session-title.ts 只依赖 storage/db，供
+// 远端会话引擎端口静态引用而不入导入环）；此处 re-export 保持既有调用点路径不变
+export { PLACEHOLDER_TITLE, applyFirstMessageTitle } from './session-title';
+import { PLACEHOLDER_TITLE } from './session-title';
 
-/** 截断占位长度（spec §4.5：首条消息前 20 字符） */
-const TRUNCATE_LIMIT = 20;
 /** 首次回复摘录长度（仅控制 prompt 体积） */
 const REPLY_EXCERPT_LIMIT = 200;
-
-/**
- * 首条用户消息截断占位。守卫语义（AND，缺一不可）：
- *   - title_auto=1：用户未手动改名、LLM 未替换过
- *   - title=占位：截断尚未发生过（首条消息语义，重复调用不覆盖）
- * 两个条件同时满足才更新；title_auto 保持 1（LLM 仍可接管替换）。
- */
-export function applyFirstMessageTitle(sessionId: string, body: string): void {
-  const truncated = truncateForTitle(body);
-  if (!truncated) return; // 空消息保持占位（空串/纯空白/纯换行）
-  getDb()
-    .prepare(
-      `UPDATE sessions SET title = ?, updated_at = ?
-       WHERE id = ? AND title_auto = 1 AND title = ?`,
-    )
-    .run(truncated, Date.now(), sessionId, PLACEHOLDER_TITLE);
-}
-
-/** 去换行后取前 20 字符；首尾空白剔除，结果为空则返回空串（调用方跳过） */
-function truncateForTitle(body: string): string {
-  return body
-    .replace(/[\r\n]/g, '')
-    .slice(0, TRUNCATE_LIMIT)
-    .trim();
-}
 
 /**
  * LLM 异步命名（fire-and-forget）。内部 catch 全部错误静默（logger.warn），

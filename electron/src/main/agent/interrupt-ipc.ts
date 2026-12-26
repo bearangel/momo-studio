@@ -24,7 +24,8 @@ export function registerInterruptIpc(deps: {
     const a = arg as { sessionId?: unknown };
     if (typeof a.sessionId !== 'string' || a.sessionId === '') throw new Error('sessionId 非法');
     if (deps.isRemoteSession?.(a.sessionId) === true) {
-      await deps.remoteStop?.(a.sessionId);
+      if (deps.remoteStop === undefined) throw new Error('远端会话急停通道未装配');
+      await deps.remoteStop(a.sessionId);
       return { stoppedStreams: 0, cancelledChains: 0 };
     }
     return deps.stopAll(a.sessionId);

@@ -1272,7 +1272,6 @@ function makeRemoteHooks() {
     send: vi.fn<
       (sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>
     >(async () => ({})),
-    stop: vi.fn<(sessionId: string) => Promise<void>>(async () => {}),
     setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
   };
 }
@@ -1388,7 +1387,6 @@ describe('远端会话：session:getMessages / loadOlder 远端分支', () => {
     expect(res).toEqual({ messages: [], eventsByMessage: {}, hasMore: false });
     expect(hooks.prepare).not.toHaveBeenCalled();
     expect(hooks.send).not.toHaveBeenCalled();
-    expect(hooks.stop).not.toHaveBeenCalled();
     expect(hooks.setViewed).not.toHaveBeenCalled();
   });
 });
@@ -1457,6 +1455,29 @@ describe('远端会话：session:delete 退订与装配', () => {
     expect(hooks.setViewed).toHaveBeenNthCalledWith(2, 's1', false);
   });
 
+  it('session:setRemoteViewed 参数非法 → 抛错且不调 hooks', async () => {
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, '', true),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 42 as never, true),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', 'yes' as never),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    expect(hooks.setViewed).not.toHaveBeenCalled();
+  });
+
+  it('session:setRemoteViewed 钩子未装配 → 抛「远端会话通道未装配」', async () => {
+    setRemoteSessionHooks(null);
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', true),
+    ).rejects.toThrow('远端会话通道未装配');
+  });
+
   it('装配源码锁：ipc/index.ts 装 setRemoteSessionHooks（绑 remoteSessionEngine 方法）与急停远端依赖', () => {
     const ipcSrc = fsSync.readFileSync(
       path.join(__dirname, '../../src/main/ipc/index.ts'),
@@ -1467,7 +1488,7 @@ describe('远端会话：session:delete 退订与装配', () => {
     expect(hooksCall).toContain('remoteSessionEngine()');
     expect(hooksCall).toContain('.prepare(');
     expect(hooksCall).toContain('.send(');
-    expect(hooksCall).toContain('.stop(');
+    expect(hooksCall).not.toContain('.stop(');
     expect(hooksCall).toContain('.onViewed(');
 
     const interruptCall = extractCallExpression(ipcSrc, 'registerInterruptIpc');

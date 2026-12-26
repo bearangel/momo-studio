@@ -2,7 +2,8 @@
 //
 // 远端会话引擎（远端会话 · 步 1，设计 2026-12-25 附录 B3）——纯逻辑、端口注入：
 // 定位（进度拍 / 对端会话清单补查）、一轮向前同步（循环拉 session.events 页直到
-// hasMore:false 或无进展）、热时的轮询计时器与首屏 prepare。
+// hasMore:false 或无进展）、热时的轮询计时器、首屏 prepare、发送（session.send + 本地落 owner 行）
+// 与停止（session.stop）。
 // 除经 logger 引到 electron-log / paths 外，不 import electron / storage / agent / im /
 // hub/index 的运行期模块（类型可用 import type）；所有读写经 RemoteSessionEnginePorts。
 // 日志只记会话 id、节点 id、序号与错误摘要，不记正文。
@@ -252,8 +253,11 @@ export function createRemoteSessionEngine(
       if (syncing.has(sessionId)) return;
       fireSync(sessionId);
     } catch (err) {
-      // 计时器回调 / 同步入口不得把端口异常抛到事件循环（本仓没有 uncaughtException 处理器）
-      warnLog('轮询回调异常（忽略）', { sessionId, error: errorSummary(err) });
+      // 计时器回调 / 同步入口不得把端口异常抛到事件循环（本仓没有 uncaughtException 处理器）；
+      // 持续抛错按桶去重，不每 500ms 刷一条 warn
+      logFailureOnce(sessionId, 'tick_error', '轮询回调异常（忽略）', {
+        error: errorSummary(err),
+      });
     }
   }
 
@@ -398,6 +402,7 @@ export function createRemoteSessionEngine(
     let roundMax = 0;
     let aborted = false;
     let pageSucceeded = false;
+    let roundFailed = false;
     const touched: string[] = [];
     const touchedSeen = new Set<string>();
 
@@ -423,6 +428,7 @@ export function createRemoteSessionEngine(
             aborted = true;
             break;
           }
+          roundFailed = true;
           // 在途轮次核对绑定身份：对端会话换了 / 绑定行没了 → 中止本轮，不写当前绑定
           const current = ports.getBinding(sessionId);
           if (current === null || current.remoteSessionId !== remoteSessionId) {
@@ -456,11 +462,13 @@ export function createRemoteSessionEngine(
         }
         const currentAfterAck = ports.getBinding(sessionId);
         if (currentAfterAck === null || currentAfterAck.remoteSessionId !== remoteSessionId) {
+          roundFailed = true;
           break;
         }
 
         const parsed = parseSessionEventsResponse(raw);
         if (!parsed.ok) {
+          roundFailed = true;
           logFailureOnce(sessionId, parsed.code, 'session.events 应答不成形（序号不推进）', {
             nodeId,
             remoteSessionId,
@@ -475,6 +483,7 @@ export function createRemoteSessionEngine(
         try {
           replicated = ports.replicate(binding, page, { firstSync });
         } catch (err) {
+          roundFailed = true;
           logFailureOnce(sessionId, 'replicate_failed', '复制一页失败（序号不推进）', {
             nodeId,
             remoteSessionId,
@@ -528,8 +537,9 @@ export function createRemoteSessionEngine(
       if (!destroyed && !aborted) {
         try {
           ports.afterRound(sessionId, touched);
-          // 成功落库一页且 afterRound 没抛：清掉失败去重桶，失败 → 恢复 → 同类失败仍会再记
-          if (pageSucceeded) lastFailureCode.delete(sessionId);
+          // 整轮全部成功（落过一页、本轮没有过失败、afterRound 也没抛）才清失败去重桶：
+          // 失败 → 恢复 → 同类失败仍会再记；同轮「页 1 成功、页 2 失败」不提前清
+          if (pageSucceeded && !roundFailed) lastFailureCode.delete(sessionId);
         } catch (err) {
           logFailureOnce(sessionId, 'after_round', 'afterRound 抛错（忽略）', {
             nodeId,
@@ -652,6 +662,17 @@ export function createRemoteSessionEngine(
       if (peerVer !== null && !protocolSupports(peerVer, SESSION_RPC_REQUIRED_MINOR)) {
         throw new Error(REMOTE_SESSION_ERROR_TEXT.oldVersion);
       }
+    }
+    // await peerProtoVer 是一次组清单往返：期间打回换会话 / 换节点恰好落进来时，
+    // 不能把消息发到旧对端——重读绑定行，对不上就按未就绪拒掉
+    const current = ports.getBinding(sessionId);
+    if (
+      current === null ||
+      !isLocated(current) ||
+      current.remoteSessionId !== binding.remoteSessionId ||
+      current.nodeId !== nodeId
+    ) {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
     }
     return { binding, nodeId, remoteSessionId: binding.remoteSessionId };
   }

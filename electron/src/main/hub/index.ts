@@ -68,7 +68,11 @@ import { VIEW_WIRE } from './view-wire';
 import { VIEW_RPC } from './protocol';
 import { SESSION_RPC } from './session-wire';
 import { createSessionServer } from './session-server';
-import { sessionServerPorts, bootRemoteSessionChildSide } from './session-server-ports';
+import {
+  bootRemoteSessionChildSide,
+  loadRemoteSessionChildDeps,
+  sessionServerPorts,
+} from './session-server-ports';
 import { isPermissionTier } from './run-policy';
 import { backfillTrackingSessions, backfillRemoteBindings } from './tracking-session';
 import {
@@ -533,8 +537,11 @@ async function handleHubRequest(req: RequestEnvelope): Promise<HubResponderResul
   if ((Object.values(VIEW_RPC) as readonly string[]).includes(req.method)) {
     return ensureViewServer().handleViewRequest(req);
   }
-  // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器
+  // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器。
+  // 分发前先等启动期重依赖预加载（幂等；请求早于预加载完成时在此等它——
+  // 预加载失败则端口实现按「依赖未加载」抛明确错误，走应答器的错误路径）
   if ((Object.values(SESSION_RPC) as readonly string[]).includes(req.method)) {
+    await loadRemoteSessionChildDeps();
     return ensureSessionServer().handleSessionRequest(req);
   }
   // task.answer 转发（M3.1 HITL L2 远程代答）：worker 侧应答——复用本机代答原语
@@ -952,9 +959,14 @@ export async function initHub(): Promise<void> {
     });
   }
 
-  // 远端会话 · 步 1：装直落行挂钩 + 归属回填 + 存量直落行补 direct_body。
-  // 内部各自 try/catch + warn，失败不挡 startClient（与上方跟踪会话回填同纪律）。
-  bootRemoteSessionChildSide();
+  // 远端会话 · 步 1：预加载子节点重依赖后装直落行挂钩 + 归属回填 + 存量直落行补
+  // direct_body。启动期动态 import 预加载（这五个模块静态导入会闭合大环）——
+  // fire-and-forget 不挡 startClient（与上方跟踪会话回填同纪律）。
+  void bootRemoteSessionChildSide().catch((err: unknown) => {
+    logger.warn('远端会话子节点侧装配失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
 
   const cfg = configStore().read();
   if (!cfg) return;

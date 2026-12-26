@@ -18,6 +18,7 @@ const HUB_DIR = path.resolve(__dirname, '../../src/main/hub');
 const HUB_INDEX = path.join(HUB_DIR, 'index.ts');
 const PORTS_FILE = path.join(HUB_DIR, 'remote-session-engine-ports.ts');
 const ENGINE_FILE = path.join(HUB_DIR, 'remote-session-engine.ts');
+const SESSION_SERVER_PORTS_FILE = path.join(HUB_DIR, 'session-server-ports.ts');
 
 /**
  * 去注释并保留字符位置（换行保留、注释字符换空格）：只在 code 态里扫
@@ -196,6 +197,25 @@ describe('hub/index.ts 事件接线', () => {
     expect(stopBlock).toMatch(/remoteSessionEngine[\w()]*\s*\??\.destroy\(\)/);
   });
 
+  it('initHub 里 bootRemoteSessionChildSide fire-and-forget（void 调用带 .catch，不挡 startClient）', () => {
+    const at = code.indexOf('void bootRemoteSessionChildSide()');
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(code.slice(at, at + 120)).toMatch(
+      /^void bootRemoteSessionChildSide\(\)\s*\.catch\(/,
+    );
+  });
+
+  it('handleHubRequest 的 session.* 分支：分发前 await loadRemoteSessionChildDeps()', () => {
+    const block = blockAfter(
+      code,
+      '(Object.values(SESSION_RPC) as readonly string[]).includes(req.method)',
+    );
+    expect(block).not.toBe('');
+    const loadAt = block.indexOf('await loadRemoteSessionChildDeps()');
+    expect(loadAt).toBeGreaterThanOrEqual(0);
+    expect(block.indexOf('handleSessionRequest')).toBeGreaterThan(loadAt);
+  });
+
   it('EVT.viewAppended 的既有 hub:viewAppended 广播原样保留', () => {
     expect(code).toMatch(/evt\.method === EVT\.viewAppended/);
     expect(code).toContain("broadcast('hub:viewAppended'");
@@ -228,6 +248,28 @@ describe('依赖边界（防静态导入环 / electron 进子进程静态图）'
     expect(specs.length).toBeGreaterThan(0);
     const bad = specs.filter(isForbiddenSpecifier);
     expect(bad, `禁止的导入：${bad.join(', ')}`).toEqual([]);
+  });
+
+  it('session-server-ports.ts 五条重依赖只经动态 import 预加载（不静态成环）', () => {
+    const portsCode = readCode(SESSION_SERVER_PORTS_FILE);
+    expect(portsCode).toContain('export function loadRemoteSessionChildDeps');
+    for (const spec of [
+      '../agent/stream-relay',
+      '../agent/session-lane',
+      '../agent/member-model',
+      '../agent/router-bootstrap',
+      '../im/session-service',
+    ]) {
+      let at = portsCode.indexOf(`'${spec}'`);
+      expect(at, `缺少重依赖引用：${spec}`).toBeGreaterThanOrEqual(0);
+      while (at >= 0) {
+        const before = portsCode.slice(Math.max(0, at - 12), at);
+        expect(before, `${spec} 只允许动态 import（静态导入会闭合主进程大环）`).toMatch(
+          /import\s*\($/,
+        );
+        at = portsCode.indexOf(`'${spec}'`, at + 1);
+      }
+    }
   });
 
   it('hub/index.ts 装配引擎（导入两模块）', () => {

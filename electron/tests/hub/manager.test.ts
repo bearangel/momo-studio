@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import type { EventEnvelope } from '../../src/main/hub/protocol';
 import type { DelegationRecord } from '../../src/main/hub/delegation-store';
+import type { RemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine';
 import {
   isTrustedDownloadUrl,
   registerTrustedDownloadOrigin,
@@ -162,7 +163,16 @@ vi.mock('../../src/main/hub/remote-session-engine-ports', () => ({
     nodeOnline: () => false,
     now: () => Date.now(),
     setTimer: () => () => {},
-  }),
+    hubProtoVer: () => '1.15.0',
+    peerProtoVer: async () => null,
+    getMessage: () => null,
+    insertOwnMessage: () => {
+      throw new Error('manager 测试端口替身未实现 insertOwnMessage');
+    },
+    pushMessageRow: () => {},
+    touchSession: () => {},
+    applyTitle: () => {},
+  } satisfies RemoteSessionEnginePorts),
 }));
 
 // delegation-store 内存替身（DB 边界——委派账本本质是 kv JSON 映射，内存 Map

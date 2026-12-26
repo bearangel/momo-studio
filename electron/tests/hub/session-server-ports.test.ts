@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -27,9 +27,12 @@ import { createHubDelegationSettingsStore } from '../../src/main/hub/delegation-
 import { createHubViewSettingsStore } from '../../src/main/hub/view-settings';
 import { createHubDelegationStore } from '../../src/main/hub/delegation-store';
 import {
+  __resetChildDepsForTest,
   backfillRemoteOwners,
   bootRemoteSessionChildSide,
+  loadRemoteSessionChildDeps,
   sessionServerPorts,
+  wireDirectRowSink,
 } from '../../src/main/hub/session-server-ports';
 import { SESSION_EVENTS_PAGE_BYTES_MAX } from '../../src/main/hub/session-wire';
 import { logger } from '../../src/main/logger';
@@ -72,6 +75,18 @@ function seedDef(id: string, name: string, slug: string, model: { providerId: st
     )
     .run(id, name, slug, model.providerId, model.name);
 }
+
+beforeAll(async () => {
+  // 生产端口的重依赖（agent/* 与 im/session-service）启动期动态预加载：
+  // 未加载时用它们的端口实现抛「远端会话子节点依赖未加载」——本文件的真库
+  // 回归锁全部走已加载态，先统一预载。
+  await loadRemoteSessionChildDeps();
+});
+
+afterAll(async () => {
+  // 未加载态锁测完恢复已加载态（模块级变量跨用例存活）
+  await loadRemoteSessionChildDeps();
+});
 
 beforeEach(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-session-ports-'));
@@ -271,16 +286,67 @@ describe('backfillRemoteOwners（启动回填容错与只补缺）', () => {
 });
 
 describe('bootRemoteSessionChildSide（启动子节点远端会话侧）', () => {
-  it('回填会抛错的库上调用不抛，失败被吞成 warn', () => {
+  it('回填会抛错的库上调用不抛，失败被吞成 warn', async () => {
     vi.mocked(logger.warn).mockClear();
     // 删掉 kv_store：backfillRemoteOwners 读委派账本必抛
     getDb().exec('DROP TABLE kv_store');
 
-    expect(() => bootRemoteSessionChildSide()).not.toThrow();
+    await expect(bootRemoteSessionChildSide()).resolves.toBeUndefined();
     expect(logger.warn).toHaveBeenCalledWith(
       expect.stringContaining('远端归属回填'),
       expect.anything(),
     );
+  });
+});
+
+describe('端口依赖未加载（启动期预加载合同）', () => {
+  it('未加载时用重依赖的端口实现抛「远端会话子节点依赖未加载」，不静默', async () => {
+    __resetChildDepsForTest();
+    try {
+      // 种一个带成员的会话：sessionAgents 即使有成员要解析，未加载也是整个端口抛错
+      seedDef('def-x', 'X', 'x', { providerId: null, name: 'unused' });
+      seedAgent('inst-x', 'agent-x-aaaaaa', 'def-x');
+      const session = insertSession({ workspaceId: 'ws-1', title: '未加载态会话' });
+      addSessionMember(session.id, 'inst-x', true);
+
+      const ports = sessionServerPorts();
+      expect(() => ports.isTurnInFlight('s-1')).toThrow('远端会话子节点依赖未加载');
+      expect(() => ports.sessionAgents(session.id)).toThrow('远端会话子节点依赖未加载');
+      expect(() => ports.stopSession('s-1')).toThrow('远端会话子节点依赖未加载');
+      await expect(
+        ports.sendRemoteMessage({ sessionId: 's-1', body: '你好', messageId: 'm-1' }),
+      ).rejects.toThrow('远端会话子节点依赖未加载');
+
+      // 直落行挂钩的 appendEvent 同样不静默：抛错被 DB 层接住记 warn（消息行照常落库）。
+      // sink 只对已登记的远端归属会话生效——把上面那个会话登记为远端归属
+      upsertRemoteOwner({ sessionId: session.id, ownerNodeId: 'node-1', groupId: null });
+      vi.mocked(logger.warn).mockClear();
+      const tearDown = wireDirectRowSink();
+      try {
+        insertMessage({
+          sessionId: session.id,
+          sender: 'owner',
+          eventType: 'm.room.message',
+          body: '未加载态的直落行',
+        });
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining('插入后挂钩抛错'),
+          expect.objectContaining({ error: expect.stringContaining('远端会话子节点依赖未加载') }),
+        );
+      } finally {
+        tearDown();
+      }
+    } finally {
+      await loadRemoteSessionChildDeps();
+    }
+  });
+
+  it('重新加载后端口恢复可用（幂等预加载）', async () => {
+    await expect(loadRemoteSessionChildDeps()).resolves.toBeUndefined();
+    const ports = sessionServerPorts();
+    expect(ports.isTurnInFlight('s-1')).toBe(false);
+    expect(ports.sessionAgents('s-1')).toEqual([]);
+    expect(ports.stopSession('s-1')).toBeUndefined(); // 测试环境无 RouterService → no-op
   });
 });
 

@@ -178,6 +178,18 @@ describe('registerInterruptIpc 契约（spec §7.2 三通道）', () => {
       ).rejects.toThrow('远端停止失败');
       expect(deps.stopAll).not.toHaveBeenCalled();
     });
+
+    it('远端绑定会话但 remoteStop 未装配 → 抛「远端会话急停通道未装配」，不静默 0/0', async () => {
+      const deps = {
+        ...mkDeps(),
+        isRemoteSession: vi.fn((_sessionId: string) => true),
+      };
+      registerInterruptIpc(deps);
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-remote' }),
+      ).rejects.toThrow('远端会话急停通道未装配');
+      expect(deps.stopAll).not.toHaveBeenCalled();
+    });
   });
 
   describe('dispatch:cancelChain', () => {

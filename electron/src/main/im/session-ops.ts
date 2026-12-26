@@ -80,6 +80,8 @@ import { listSessionMessageIds, purgeSessionRows } from '../storage/workspace-te
 // 远端会话 · 步 1：绑定表判定 + 会话摘要的 remote 投影（叶子模块，无回边）
 import { isRemoteBoundSession, listRemoteBindings } from '../storage/sessions/remote-bindings';
 import { remoteInfoFromBinding, type SessionRemoteInfo } from './remote-session-summary';
+// 占位标题抽到叶子模块（远端会话引擎端口可静态引用而不入导入环）
+import { PLACEHOLDER_TITLE } from './session-title';
 
 /** 协作会话目标（spec §4.4 + 2026-10-22 §5.1）：
  *  单 agent / 团队快照展开 / 建会临时组队（members 多选 + 主 agent） */
@@ -88,8 +90,7 @@ export type CollabTarget =
   | { type: 'team'; teamId: string }
   | { type: 'members'; instanceIds: string[]; leaderInstanceId: string };
 
-/** 快速/协作会话留空时的占位标题（Task 8 命名服务接管前的默认，spec D4） */
-export const PLACEHOLDER_TITLE = '新会话';
+export { PLACEHOLDER_TITLE } from './session-title';
 
 /**
  * workspace 未设置默认会话 agent（spec §4.4）。
