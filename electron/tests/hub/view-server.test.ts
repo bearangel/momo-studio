@@ -1105,6 +1105,83 @@ describe('帧页按序号开窗', () => {
     return { expected, firstEventSeq };
   }
 
+  /** A 与 B 两条消息事件穿插：C1,C-final | A1 | B1,B-final | A2,A-final；C 是更早的整帧 */
+  function seedInterleaved(sessionId: string): {
+    mA: string;
+    mB: string;
+    mC: string;
+    a1: number;
+    b1: number;
+    a2: number;
+  } {
+    const mC = insertMessage(sessionId, 'agent');
+    insertEvent(mC, 'text_delta', { delta: 'C1' });
+    insertEvent(mC, 'final', { body: 'C1', status: 'done' });
+    const mA = insertMessage(sessionId, 'agent');
+    const a1 = insertEvent(mA, 'text_delta', { delta: 'A1' });
+    const mB = insertMessage(sessionId, 'agent');
+    const b1 = insertEvent(mB, 'text_delta', { delta: 'B1' });
+    insertEvent(mB, 'final', { body: 'B1', status: 'done' });
+    const a2 = insertEvent(mA, 'text_delta', { delta: 'A2' });
+    insertEvent(mA, 'final', { body: 'A1A2', status: 'done' });
+    return { mA, mB, mC, a1, b1, a2 };
+  }
+
+  async function framePageOf(
+    server: ViewServer,
+    sessionId: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<FramePagePayload> {
+    const r = await server.handleViewRequest(req(VIEW_RPC.messages, { sessionId, wire: 2, ...payload }));
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return r.payload as FramePagePayload;
+  }
+
+  it('向后页不返回横跨 fromSeq 的正文半帧', async () => {
+    const wsId = await seedWorkspace('frame-boundary-a1');
+    const session = insertSession({ workspaceId: wsId, title: '穿插会话' });
+    const { mA, mC, b1 } = seedInterleaved(session.id);
+    const server = viewServerOf(null);
+    const p1 = await framePageOf(server, session.id, { fromSeq: 0, limit: 2 });
+    const fromSeq = Math.min(...p1.frames.map((f) => f.seq));
+    expect(fromSeq).toBe(b1);
+    const p2 = await framePageOf(server, session.id, { fromSeq, limit: 10 });
+    expect(p2.frames.some((f) => f.frameId === mA)).toBe(false);
+    expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
+  });
+
+  it('向后页不返回横跨 fromSeq 的生命周期帧与正文半帧（ext 开）', async () => {
+    const wsId = await seedWorkspace('frame-boundary-a2');
+    const session = insertSession({ workspaceId: wsId, title: '穿插会话 ext' });
+    const { mA, mC, b1 } = seedInterleaved(session.id);
+    const { client } = fakeClient({ protoVer: '1.15.0' });
+    const server = viewServerWith(client);
+    const p2 = await framePageOf(server, session.id, { fromSeq: b1, limit: 10 });
+    expect(p2.frames.some((f) => f.frameId === `msg:${mA}`)).toBe(false);
+    expect(p2.frames.some((f) => f.frameId === mA)).toBe(false);
+    expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
+  });
+
+  it('向后页不返回横跨 fromSeq 的无结果工具帧', async () => {
+    const wsId = await seedWorkspace('frame-boundary-a3');
+    const session = insertSession({ workspaceId: wsId, title: '工具横跨' });
+    const mC = insertMessage(session.id, 'agent');
+    insertEvent(mC, 'text_delta', { delta: 'C1' });
+    insertEvent(mC, 'final', { body: 'C1', status: 'done' });
+    const toolMsg = insertMessage(session.id, 'agent');
+    insertEvent(toolMsg, 'tool_call_start', { toolName: 'bash', callId: 'c1' });
+    const mB = insertMessage(session.id, 'agent');
+    const b1 = insertEvent(mB, 'text_delta', { delta: 'B1' });
+    insertEvent(mB, 'final', { body: 'B1', status: 'done' });
+    insertEvent(toolMsg, 'tool_call_result', { callId: 'c1', result: 'ok', success: true });
+    const server = viewServerOf(null);
+    const p1 = await framePageOf(server, session.id, { fromSeq: 0, limit: 2 });
+    const fromSeq = Math.min(...p1.frames.map((f) => f.seq));
+    expect(fromSeq).toBe(b1);
+    const p2 = await framePageOf(server, session.id, { fromSeq, limit: 10 });
+    expect(p2.frames.some((f) => f.frameId === 'c1')).toBe(false);
+  });
+
   it('2500 条事件跨 30 条消息：从最新页连续向后翻，共 30 帧、无重复、每帧全文（非前缀）', async () => {
     const wsId = await seedWorkspace('frame-ws');
     const session = insertSession({ workspaceId: wsId, title: '长会话' });

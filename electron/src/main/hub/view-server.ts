@@ -691,6 +691,17 @@ export class ViewServer {
    * 窗口（累加聚合）直到窗口首行所在帧的帧首落在窗口之内或读到会话开头为止；不足 limit
    * 帧继续续读。每窗至多 rowWindowRows 行、单次请求至多扫 FRAME_PAGE_SCAN_WINDOWS 窗，
    * 到上界仍不足则返回已有整帧并 hasMore: true。
+   *
+   * 向后页的前探（fromSeq > 0）：聚合窗口在上沿向后再多读一段（至少 TAIL_BATCH_MAX 行，
+   * 取 max(rowWindowRows, TAIL_BATCH_MAX)）——挡的是「横跨 fromSeq 的帧」：一条帧在
+   * fromSeq 之前有事件、之后还在继续（消息事件穿插时，前一页已拿到它的整帧），只读
+   * ≤ fromSeq 的窗口只能聚到它的前半段，而窗口内末事件 rowid 仍 < fromSeq、滤不掉，
+   * 会以半帧混入下一页并覆盖调用方手里的完整版。带上前探后它被聚到 [fromSeq, fromSeq + 前探)
+   * 里的事件、seq ≥ fromSeq，自然被 seq < fromSeq 滤掉；完全早于 fromSeq 的帧不受影响。
+   * 生命周期帧的 seq 恒等于首事件 rowid（不随后探变化），故额外按「该消息在前探段里仍有
+   * 事件」剔除——它同样横跨 fromSeq（否则会以旧态 streaming 回来的生命周期帧）。
+   * 残余情形：一条帧静默超过前探长度之后才继续（它的 seq 仍 < fromSeq）还会以半帧返回，
+   * 由调用方投影器的守卫兜底（不为它做更复杂的查询）。
    */
   private assembleFramePageBackward(
     sessionId: string,
@@ -705,6 +716,12 @@ export class ViewServer {
     let inclusive = true;
     let windowAtStart = false;
     let detailed: AggregatedFrame[] = [];
+    // 前探段（仅向后页）：只看 rowid > fromSeq 的第一批事件，参与聚合但不进「更早行」计数
+    const lookahead: EventRow[] =
+      fromSeq > 0
+        ? sessionEvents(sessionId, fromSeq, '>', Math.max(this.rowWindowRows, TAIL_BATCH_MAX))
+        : [];
+    const lookaheadMessageIds = new Set(lookahead.map((r) => r.message_id));
 
     while (true) {
       const cap = Math.min(this.rowWindowRows, budget - rows.length);
@@ -720,8 +737,18 @@ export class ViewServer {
       const windowFirst = rows[0]!.seq;
       windowAtStart = !hasSessionEventBefore(sessionId, windowFirst);
 
-      detailed = aggregateFramesDetailed(rows.map(toFrameEventRow), { ext, agentLabel });
-      if (fromSeq > 0) detailed = detailed.filter((f) => f.seq < fromSeq);
+      const aggregateRows = lookahead.length > 0 ? rows.concat(lookahead) : rows;
+      detailed = aggregateFramesDetailed(aggregateRows.map(toFrameEventRow), { ext, agentLabel });
+      if (fromSeq > 0) {
+        detailed = detailed.filter((f) => f.seq < fromSeq);
+        // 生命周期帧 seq = 首事件 rowid，前探不会把它推到 ≥ fromSeq——按该消息在前探段里
+        // 是否仍有事件剔除横跨 fromSeq 的生命周期帧（完全早于 fromSeq 的消息不在前探段里）
+        if (lookaheadMessageIds.size > 0) {
+          detailed = detailed.filter(
+            (f) => f.kind !== 'message' || f.messageId === undefined || !lookaheadMessageIds.has(f.messageId),
+          );
+        }
+      }
       if (!windowAtStart) detailed = detailed.filter((f) => f.firstRowid > windowFirst);
 
       if (detailed.length >= limit || windowAtStart || rows.length >= budget) break;
