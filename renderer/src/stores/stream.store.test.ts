@@ -7,6 +7,7 @@
 // 渲染成空的"流式中"气泡，用户消息文本完全不显示。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useStreamStore, __aggregatorStatsForTest } from './stream.store';
+import { bigArrayCallsDuring } from './big-array-calls';
 import {
   aggregateEvents,
   THINKING_TRUNCATED_SEQ,
@@ -649,44 +650,6 @@ function pick(s: AggregatedStream) {
 }
 function expectEqualsFull(messageId: string, events: MessageEventRow[]): void {
   expect(pick(useStreamStore.getState().streams.get(messageId)!)).toEqual(pick(fullOf(events)));
-}
-/** 工作量锁监控的全数组方法。不含 map / filter：快照对段数组的 map（stream-aggregator.ts 的 snapshot）是设计
- *  G1 允许的 O(段数) 成本，加进来会在段数随事件数增长的形态里误报。
- *  整体复制类（slice / concat / flat / flatMap / toSorted / toReversed / toSpliced / with）自 2026-12-26 起也在监控内；靠迭代器的展开语法 /
- *  Array.from / for…of 不监控——带合成标记的消息每批快照有一次时间线的展开复制（设计 D1），监控了会误报。 */
-const BIG_ARRAY_METHODS = [
-  'some', 'sort', 'indexOf', 'lastIndexOf', 'includes', 'find', 'findIndex',
-  'forEach', 'every', 'reduce', 'findLast', 'findLastIndex',
-  'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed',
-  'toSpliced', 'with',
-] as const;
-
-type BigArrayMethod = (typeof BIG_ARRAY_METHODS)[number];
-type ArrayMethod = (this: unknown[], ...args: unknown[]) => unknown;
-
-/** 监控「对大数组调用全数组方法」：run 执行期间给 Array.prototype 的 BIG_ARRAY_METHODS 各装一个保留原行为的 spy；
- *  调用者的 this.length > threshold 时记一次方法名。安装与执行都在 try 里，结束（含抛错）后在 finally 里逆序
- *  mockRestore，再返回记录——断言必须在它返回之后做，免得断言自身的数组操作被记进来 */
-function bigArrayCallsDuring(threshold: number, run: () => void): string[] {
-  const hits: string[] = [];
-  const spies: Array<{ mockRestore: () => void }> = [];
-  // 方法名是联合类型时 vi.spyOn 的重载对不上——经一个 Record 视图取原方法与装 spy
-  const proto = Array.prototype as unknown as Record<BigArrayMethod, ArrayMethod>;
-  try {
-    for (const name of BIG_ARRAY_METHODS) {
-      const original = proto[name];
-      spies.push(
-        vi.spyOn(proto, name).mockImplementation(function (this: unknown[], ...args: unknown[]) {
-          if (this.length > threshold) hits.push(name);
-          return Reflect.apply(original, this, args);
-        }),
-      );
-    }
-    run();
-  } finally {
-    for (let i = spies.length - 1; i >= 0; i--) spies[i]!.mockRestore();
-  }
-  return hits;
 }
 
 describe('applyEventBatch 增量路径与回退路径（设计 2026-12-25 §4.4）', () => {
