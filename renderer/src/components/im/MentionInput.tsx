@@ -1688,11 +1688,16 @@ export function MentionInput() {
         }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
-          // 卡片级 drop 一律拦截（任务 12 前置小项 A；main 既有问题）：主进程
-          // will-navigate 对 file: 协议放行，落在卡片非编辑面的文件会让主窗口
-          // 导航到那个文件。编辑面自己的 drop 处理（RichComposer onDropFiles →
-          // preventDefault + 导入）在冒泡到卡片之前已完成，这里再拦一次不影响它；
-          // 远端与非远端会话都拦（远端模式无文件入口，拖放同样不允许导航走）。
+          // 卡片级 drop 只拦带文件的（任务 13a 前置小项 ①——任务 12 前置小项 A
+          // 「一律拦截」的收窄）：主进程 will-navigate 对 file: 协议放行，落在卡片
+          // 非编辑面的文件会让主窗口导航到那个文件。文字 / URL 的拖入不拦——
+          // RichComposer 对非文件 drop 不 preventDefault、靠浏览器默认行为往编辑面
+          // 插入（main 既有的可用行为，「一律拦截」把它禁掉了）。文件判定与
+          // RichComposer 的 handleDrop 同口径（dataTransfer.files 非空）。
+          // 编辑面自己的 drop 处理（RichComposer onDropFiles → preventDefault + 导入）
+          // 在冒泡到卡片之前已完成，这里再拦一次不影响它；远端与非远端会话都拦文件
+          // （远端模式无文件入口，拖放同样不允许导航走）。
+          if (e.dataTransfer.files.length === 0) return;
           e.preventDefault();
           endDragVisual();
         }}

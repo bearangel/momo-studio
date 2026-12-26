@@ -2348,6 +2348,17 @@ describe('MentionInput 文件导入（importFile 管线）', () => {
     expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 
+  it('卡片级拖放不带文件（往编辑面拖文字 / URL 的原生插入）→ 不取消默认行为（任务 13a 前置小项 ①）', () => {
+    render(<MentionInput />);
+    const card = editor().closest('.rounded-xl') as HTMLElement;
+    const defaultPrevented = captureNativeDrop(card);
+    // 文字拖拽的真实 dataTransfer：FileList 为空、正文走 text/plain——
+    // 卡片级 onDrop 对它不 preventDefault，编辑面的原生插入行为保留
+    fireEvent.drop(card, { dataTransfer: { files: [], types: ['text/plain'] } });
+    expect(defaultPrevented()).toBe(false);
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
+  });
+
   it('拖入悬停 → 容器虚线强调框 + 居中提示（预览 ③ 卡B）；离开/放下复位', async () => {
     render(<MentionInput />);
     const wrap = editor().parentElement as HTMLElement;

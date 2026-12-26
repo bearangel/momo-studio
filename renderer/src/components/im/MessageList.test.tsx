@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup, type RenderResult } from '@testing-library/react';
 import { VirtuosoMockContext } from 'react-virtuoso';
-import type { ImMessage, LaneStatus, MessageEventRow, SessionSummary, TaskRow } from '../../ipc/types';
+import type { AgentDefinition, ImMessage, LaneStatus, MessageEventRow, SessionSummary, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useRightDockStore } from '../../stores/right-dock.store';
 import { useAgentStore } from '../../stores/agent.store';
@@ -145,6 +145,32 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     updatedAt: 0,
     rowId: 1,
     ...overrides,
+  };
+}
+
+/**
+ * 成员定义夹具工厂（任务 13a 前置小项 ⑤，SessionLauncher.test 的 makeDef 同款）：
+ * 全部必填字段给中性缺省，测试只覆写关心的字段——取代 `as never` 断言，
+ * store 注入处不再需要任何类型断言。
+ */
+function makeDef(id: string, name: string, extra: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    id,
+    name,
+    slug: id,
+    version: '1.0.0',
+    runtime: 'declarative',
+    systemPrompt: '',
+    defaultTools: [],
+    source: 'custom',
+    description: '',
+    iconEmoji: '🤖',
+    defaultMcps: [],
+    defaultSkills: [],
+    workspaceId: null,
+    modelProviderId: null,
+    modelName: '',
+    ...extra,
   };
 }
 
@@ -1309,21 +1335,19 @@ describe('MessageList — 远端镜像行名字与头像解析（任务 12）', 
     },
   } as unknown as SessionSummary;
 
-  const architectDef = {
-    id: 'def-1', name: '架构师', slug: 'architect', version: '1.0.0', runtime: 'declarative',
-    systemPrompt: '', defaultTools: [], source: 'custom', description: '', iconEmoji: '🧭',
-    workspaceId: null, modelProviderId: null, modelName: '',
-  };
+  // 本地定义 / 成员的名字与对端给的 name（「架构师」）刻意不同——「本地名优先」
+  // 失效（回落对端名）时下面的断言会红（任务 13a 前置小项 ③）
+  const architectDef = makeDef('def-1', '本地架构师', { slug: 'architect', iconEmoji: '🧭' });
 
   beforeEach(() => {
     remoteNameFlags.useRealNames = true;
     sessionState.sessions = [remoteSummary];
     useAgentStore.setState({
-      definitions: [architectDef as never],
+      definitions: [architectDef],
       members: [
         {
           instanceId: 'inst-1', workspaceId: 'ws-1', agentDefinitionId: 'def-1',
-          agentUserId: '@architect:local', agentName: '架构师', iconEmoji: '🧭',
+          agentUserId: '@architect:local', agentName: '本地架构师', iconEmoji: '🧭',
           hasApiKeyOverride: false, lastRunning: true, createdAt: '',
         },
       ],
@@ -1340,8 +1364,11 @@ describe('MessageList — 远端镜像行名字与头像解析（任务 12）', 
 
   it('remote-agent:<slug> 行头部显示本地同 slug 成员的名字；头像取本地成员的 iconEmoji', async () => {
     await renderWith([makeMsg({ id: 'm-1', sender: 'remote-agent:architect', body: '远端回复甲' })]);
-    expect(screen.getByText('架构师')).toBeInTheDocument();
-    const row = screen.getByText('架构师').closest('[data-ml-row]')!;
+    // 本地名与对端 name 刻意不同（本地「本地架构师」对对端「架构师」——任务 13a
+    // 前置小项 ③，「本地名优先」失效时这条断言会红）；对端给的 name 不出现在行头
+    expect(screen.getByText('本地架构师')).toBeInTheDocument();
+    expect(screen.queryByText('架构师')).not.toBeInTheDocument();
+    const row = screen.getByText('本地架构师').closest('[data-ml-row]')!;
     expect(row.querySelector('.w-8')?.textContent).toBe('🧭');
   });
 

@@ -14,8 +14,9 @@
 // Toast、浮层都走真实实现——断言落在 IPC 调用参数与真实 store 状态上。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import type { ModelProvider, ProviderModel, SessionMemberInfo, SessionSummary } from '../../ipc/types';
+import type { AgentDefinition, ModelProvider, ProviderModel, SessionMemberInfo, SessionSummary } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
+import { useAgentStore } from '../../stores/agent.store';
 import { Toast, dismissToast } from '../ui/Toast';
 
 import { MembersPanel } from './MembersPanel';
@@ -41,6 +42,32 @@ function mkMember(instanceId: string, agentName: string, extra: Partial<SessionM
     unavailableReason: null,
     sessionModel: null,
     configuredModel: null,
+    ...extra,
+  };
+}
+
+/**
+ * 成员定义夹具工厂（任务 13a 前置小项 ②⑤，SessionLauncher.test 的 makeDef 同款）：
+ * 全部必填字段给中性缺省，测试只覆写关心的字段——远端名字 / 头像解析读
+ * definitions 的 slug / name，成员表取 iconEmoji。
+ */
+function makeDef(id: string, name: string, extra: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    id,
+    name,
+    slug: id,
+    version: '1.0.0',
+    runtime: 'declarative',
+    systemPrompt: '',
+    defaultTools: [],
+    source: 'custom',
+    description: '',
+    iconEmoji: '🤖',
+    defaultMcps: [],
+    defaultSkills: [],
+    workspaceId: null,
+    modelProviderId: null,
+    modelName: '',
     ...extra,
   };
 }
@@ -573,6 +600,8 @@ describe('MembersPanel — 远端会话只读变体（任务 12）', () => {
   afterEach(() => {
     // 复位回本机成员夹具（防泄漏进其他 describe）
     syncStore(mockMembers);
+    // 远端名字 / 头像解析读 agent store（任务 13a 前置小项 ②）——用完复位
+    useAgentStore.setState({ members: [], definitions: [] });
   });
 
   it('只读列出对端智能体（队长在前），显示名字与模型名；本机成员行不出现', () => {
@@ -595,6 +624,40 @@ describe('MembersPanel — 远端会话只读变体（任务 12）', () => {
     expect(screen.getByText('未配置')).toBeInTheDocument();
     // 本机成员（members 恒空）不出现
     expect(screen.queryByText('在线Agent')).not.toBeInTheDocument();
+  });
+
+  it('本地有同 slug 成员 → 行名与头像用本地的名字与 emoji（与时间线同口径，任务 13a 前置小项 ②）', () => {
+    // 本地定义 / 成员的名字（「本地导航员」）与对端给的 name（「导航员」）刻意不同——
+    // 「本地名优先」失效（回落对端名）时这条断言红
+    useAgentStore.setState({
+      definitions: [makeDef('def-1', '本地导航员', { slug: 'navigator', iconEmoji: '🧭' })],
+      members: [
+        {
+          instanceId: 'inst-1', workspaceId: 'ws-1', agentDefinitionId: 'def-1',
+          agentUserId: '@navigator:local', agentName: '本地导航员', iconEmoji: '🧭',
+          hasApiKeyOverride: false, lastRunning: true, createdAt: '',
+        },
+      ],
+    });
+    syncRemoteStore([{ slug: 'navigator', name: '导航员', isLeader: true, modelName: 'gpt-5.2' }]);
+    render(<MembersPanel />);
+    expect(screen.getByText('本地导航员')).toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    const row = screen.getByText('本地导航员').closest('[data-testid="member-row"]')!;
+    // 头像取本地成员的 iconEmoji——头像槽是 emoji 文本、不再渲染 Bot 图标
+    const avatar = row.querySelector('span.shrink-0');
+    expect(avatar?.textContent).toBe('🧭');
+    expect(avatar?.querySelector('svg')).toBeNull();
+  });
+
+  it('本地没有同 slug 成员（对端独有智能体）→ 用对端 name，头像回落 Bot 图标（与时间线一致）', () => {
+    syncRemoteStore([{ slug: 'outsider', name: '外部顾问', isLeader: false, modelName: null }]);
+    render(<MembersPanel />);
+    expect(screen.getByText('外部顾问')).toBeInTheDocument();
+    const row = screen.getByText('外部顾问').closest('[data-testid="member-row"]')!;
+    const avatar = row.querySelector('span.shrink-0');
+    expect(avatar?.querySelector('svg')).not.toBeNull();
+    expect(avatar?.textContent).not.toContain('🧭');
   });
 
   it('没有模型控件、没有「全部恢复默认」底条（只读）', () => {

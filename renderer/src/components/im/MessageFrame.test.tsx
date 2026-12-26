@@ -4,12 +4,38 @@
 //（setState 种入 + afterEach 复位）。
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
-import type { SessionSummary } from '../../ipc/types';
+import type { AgentDefinition, SessionSummary } from '../../ipc/types';
 import { useAgentStore } from '../../stores/agent.store';
 import { useSessionStore } from '../../stores/session.store';
 import { MessageFrame } from './MessageFrame';
 
 const SENDER = '@coder:local';
+
+/**
+ * 成员定义夹具工厂（任务 13a 前置小项 ⑤，SessionLauncher.test 的 makeDef 同款）：
+ * 全部必填字段给中性缺省，测试只覆写关心的字段——取代 `as never[]` 断言，
+ * store 注入处不再需要任何类型断言。
+ */
+function makeDef(id: string, name: string, extra: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    id,
+    name,
+    slug: id,
+    version: '1.0.0',
+    runtime: 'declarative',
+    systemPrompt: '',
+    defaultTools: [],
+    source: 'custom',
+    description: '',
+    iconEmoji: '🤖',
+    defaultMcps: [],
+    defaultSkills: [],
+    workspaceId: null,
+    modelProviderId: null,
+    modelName: '',
+    ...extra,
+  };
+}
 
 describe('MessageFrame', () => {
   it('非自己消息时显示 senderName', () => {
@@ -148,9 +174,7 @@ describe('MessageFrame — 远端镜像发送者头像', () => {
 
   it('镜像 agent 行：本地有同 slug 成员 → 头像取本地成员的 iconEmoji', () => {
     useAgentStore.setState({
-      definitions: [
-        { id: 'def-1', name: '本地架构师', slug: 'architect', iconEmoji: '🧭' },
-      ] as never[],
+      definitions: [makeDef('def-1', '本地架构师', { slug: 'architect', iconEmoji: '🧭' })],
       members: [
         { instanceId: 'inst-1', workspaceId: 'ws-1', agentDefinitionId: 'def-1', agentUserId: '@a:local', agentName: '本地架构师', iconEmoji: '🧭', hasApiKeyOverride: false, lastRunning: true, createdAt: '' },
       ],

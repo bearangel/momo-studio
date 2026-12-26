@@ -56,6 +56,15 @@ export function useBotNameMap(): Map<string, string> {
         const opName = remoteDisplayName(`remote-operator:${remote.nodeId}`, remote, localOfSlug);
         if (opName !== null) m.set(`remote-operator:${remote.nodeId}`, opName);
       }
+      // unknown 形态登记（任务 13a 前置小项 ④）：投影器对「senderSlug 与 senderName
+      // 都缺」的 agent 行写 remote-agent:unknown；绑定行还没有对端节点 id 时 operator
+      // 行是 remote-operator:unknown——两种键都不在 agents / nodeId 的枚举里，上面的
+      // 循环登记不到，头部会回落成剥前缀的英文 unknown（operator 行连节点名都丢）。
+      // 解析命中用解析值（对端名字 / 节点名 ?? 节点短 id），agent 的 unknown 形态命中
+      // 不了就登记字面 unknown（与既有回落同文，映射表成为唯一判据）。
+      const unknownOperator = remoteDisplayName('remote-operator:unknown', remote, localOfSlug);
+      if (unknownOperator !== null) m.set('remote-operator:unknown', unknownOperator);
+      m.set('remote-agent:unknown', remoteDisplayName('remote-agent:unknown', remote, localOfSlug) ?? 'unknown');
     }
     return m;
   }, [members, definitions, remote]);
