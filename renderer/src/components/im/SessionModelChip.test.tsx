@@ -923,4 +923,15 @@ describe('SessionModelChip · 远端绑定会话的只读芯片（任务 11，�
     render(<Harness />);
     expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
   });
+
+  it('主智能体 modelName 是空串 → 同样不渲染（空串按「没有」，任务 10 评审口径；评审小项 ⑧）', () => {
+    useSessionStore.setState({
+      sessions: [
+        makeRemoteSession([{ slug: 'lead-agent', name: '主理人', isLeader: true, modelName: '' }]),
+      ],
+      activeSessionId: 'sess-remote',
+    });
+    render(<Harness />);
+    expect(screen.queryByTestId('session-model-chip')).not.toBeInTheDocument();
+  });
 });

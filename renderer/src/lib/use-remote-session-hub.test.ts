@@ -1,0 +1,260 @@
+// renderer/src/lib/use-remote-session-hub.test.ts
+//
+// 远端会话 hub 实时快照 hook 的直接测试（任务 11 评审修复，Important 1 + 小项 ①③）：
+//   - 本地读（getStatus / getNodes，决定 online）先到先应用；groupList（hub WS 往返）
+//     单独到达再合并——首帧不误显「离线」（loaded 三态：本地快照未到时状态未知）
+//   - groupList 2 秒短超时：悬停不抛、对端版本保持未知
+//   - 快照 reject → 收敛为离线，不抛未处理拒绝
+//   - 节点上下线推送（onNodePresence）就地翻转 online
+//   - 断线 → 重连（onStateChanged）→ 触发重取快照
+//   - 世代号：事件更新之后丢弃更早发出、更晚返回的 refresh() 结果
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { renderHook, waitFor, act } from '@testing-library/react';
+import type { HubStatus } from '../ipc/types';
+import { useRemoteSessionHub } from './use-remote-session-hub';
+
+const PEER_NODE_ID = 'node-abcd1234';
+
+const mockApi = {
+  hub: {
+    getStatus: vi.fn(),
+    getNodes: vi.fn(),
+    groupList: vi.fn(),
+    onStateChanged: vi.fn().mockReturnValue(() => {}),
+    onNodePresence: vi.fn().mockReturnValue(() => {}),
+  },
+};
+
+const remoteInfo = {
+  origin: 'delegation' as const,
+  groupId: 'g-1',
+  nodeId: PEER_NODE_ID,
+  nodeName: '办公机',
+  workspaceName: '投标项目部',
+  state: 'live' as const,
+  agents: [],
+};
+
+function onlineStatus(hubProtoVer: string | null): HubStatus {
+  return {
+    configured: true,
+    state: 'online',
+    hubUrl: 'http://x',
+    nodeName: '主节点',
+    nodeId: 'node-self',
+    lastError: null,
+    lastErrorCode: null,
+    hubProtoVer,
+  };
+}
+
+function disconnectedStatus(): HubStatus {
+  return { ...onlineStatus(null), state: 'disconnected', hubUrl: null };
+}
+
+function armLocalReads(opts: { state?: 'online' | 'disconnected'; onlineNodeIds?: string[] } = {}): void {
+  const state = opts.state ?? 'online';
+  mockApi.hub.getStatus.mockResolvedValue(state === 'online' ? onlineStatus('1.15.0') : disconnectedStatus());
+  mockApi.hub.getNodes.mockResolvedValue(
+    (opts.onlineNodeIds ?? [PEER_NODE_ID]).map((nodeId) => ({ nodeId, nodeName: nodeId })),
+  );
+}
+
+beforeEach(() => {
+  (globalThis.window as unknown as { api: unknown }).api = mockApi;
+  mockApi.hub.getStatus.mockReset();
+  mockApi.hub.getNodes.mockReset();
+  mockApi.hub.groupList.mockReset();
+  mockApi.hub.onStateChanged.mockClear();
+  mockApi.hub.onStateChanged.mockReturnValue(() => {});
+  mockApi.hub.onNodePresence.mockClear();
+  mockApi.hub.onNodePresence.mockReturnValue(() => {});
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('useRemoteSessionHub · 本地读先到先应用（Important 1）', () => {
+  it('getStatus / getNodes 先到、groupList 悬着 → online 已为真、loaded 为真、peerProtoVer 为 null；组清单到达后更新', async () => {
+    armLocalReads();
+    let resolveGroups!: (v: { groups: unknown[] }) => void;
+    mockApi.hub.groupList.mockImplementation(
+      () => new Promise((resolve) => { resolveGroups = resolve; }),
+    );
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+
+    // 首帧（本地快照未到）：状态未知——loaded false、online false
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.online).toBe(false);
+
+    // 本地读到达：online 翻真、loaded 翻真，groupList 还没到 → peerProtoVer 未知（null）
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(true);
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+    expect(result.current.peerProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(true);
+
+    // 组清单到达：对端版本已知 1.14（< 1.15）→ sendCapable 翻假，不重取本地读
+    resolveGroups({
+      groups: [
+        {
+          groupId: 'g-1',
+          groupName: '工作组',
+          leaderNodeId: 'n0',
+          members: [{ nodeId: PEER_NODE_ID, name: '子节点甲', online: true, protoVer: '1.14.0' }],
+        },
+      ],
+    });
+    await waitFor(() => {
+      expect(result.current.peerProtoVer).toBe('1.14.0');
+    });
+    expect(result.current.sendCapable).toBe(false);
+    expect(result.current.online).toBe(true);
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(1);
+  });
+
+  it('groupList 悬停超过 2 秒（假计时器）→ peerProtoVer 保持 null、不抛、online 不受影响', async () => {
+    armLocalReads();
+    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.online).toBe(true);
+    expect(result.current.peerProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(true);
+  });
+
+  it('getStatus reject → 收敛为离线（loaded 为真），不抛未处理拒绝', async () => {
+    mockApi.hub.getStatus.mockRejectedValue(new Error('连接已断开'));
+    mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: 'x' }]);
+    mockApi.hub.groupList.mockRejectedValue(new Error('hub 未连接'));
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(false);
+    expect(result.current.hubProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(false);
+  });
+});
+
+describe('useRemoteSessionHub · 推送与重取（小项 ①③）', () => {
+  it('节点上下线推送就地翻转 online：onNodePresence online → 真；offline → 假', async () => {
+    let presenceCb: ((e: { kind: 'online' | 'offline'; nodeId: string }) => void) | null = null;
+    mockApi.hub.onNodePresence.mockImplementation((cb: typeof presenceCb) => {
+      presenceCb = cb;
+      return () => {};
+    });
+    // 初始：对端不在线
+    armLocalReads({ onlineNodeIds: ['node-other'] });
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(false);
+
+    await act(async () => {
+      presenceCb?.({ kind: 'online', nodeId: PEER_NODE_ID });
+    });
+    expect(result.current.online).toBe(true);
+
+    await act(async () => {
+      presenceCb?.({ kind: 'offline', nodeId: PEER_NODE_ID });
+    });
+    expect(result.current.online).toBe(false);
+  });
+
+  it('断线（onStateChanged disconnected）→ online 翻假；重连 → 触发重取快照（getNodes 再拉一次）', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    armLocalReads();
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    expect(result.current.online).toBe(false);
+    expect(result.current.hubProtoVer).toBeNull();
+
+    await act(async () => {
+      stateCb?.({ state: 'online', hubProtoVer: '1.15.0' });
+    });
+    expect(result.current.hubProtoVer).toBe('1.15.0');
+    // 重连即重取（presence 事件可能漏——断线期间的上下线靠权威快照追平）
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(2);
+    await waitFor(() => {
+      expect(result.current.online).toBe(true);
+    });
+  });
+
+  it('世代号：断线事件落在聚焦刷新的在途窗口里 → 更晚返回的旧刷新结果被丢弃，不把 hubOnline 写回真', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    // 首次本地读立即返回（在线）；此后 getStatus 挂起（模拟聚焦刷新在途）
+    mockApi.hub.getStatus.mockResolvedValueOnce(onlineStatus('1.15.0'));
+    mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: 'x' }]);
+    let resolveSlowStatus!: (v: HubStatus) => void;
+    mockApi.hub.getStatus.mockImplementation(
+      () => new Promise<HubStatus>((resolve) => { resolveSlowStatus = resolve; }),
+    );
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(true);
+
+    // 窗口聚焦 → 触发一次刷新（getStatus 在途）；随后断线事件先到
+    const focusEvent = new Event('focus');
+    act(() => {
+      window.dispatchEvent(focusEvent);
+    });
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    expect(result.current.hubProtoVer).toBeNull();
+
+    // 在途刷新返回「在线」的陈旧快照——世代号不匹配，不得覆写断线状态
+    await act(async () => {
+      resolveSlowStatus(onlineStatus('1.15.0'));
+    });
+    expect(result.current.hubProtoVer).toBeNull();
+    expect(result.current.online).toBe(false);
+  });
+});
+
+describe('useRemoteSessionHub · 本地会话（remote 为 null）', () => {
+  it('不取数、不订阅，恒 loaded false / online false', () => {
+    armLocalReads();
+    const { result } = renderHook(() => useRemoteSessionHub(null));
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.online).toBe(false);
+    expect(result.current.sendCapable).toBe(false);
+    expect(mockApi.hub.getStatus).not.toHaveBeenCalled();
+    expect(mockApi.hub.onStateChanged).not.toHaveBeenCalled();
+  });
+});

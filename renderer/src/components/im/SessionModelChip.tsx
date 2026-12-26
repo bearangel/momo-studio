@@ -152,7 +152,10 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
   // 之前——远端会话 members 是本地镜像（通常为空），leaderOf 落空。
   if (isRemoteSession(session)) {
     const leaderAgent = (session.remote?.agents ?? []).find((a) => a.isLeader) ?? null;
-    if (leaderAgent === null || leaderAgent.modelName === null) return null;
+    // 模型名空串按「没有」（本分支既定口径，评审小项 ⑧）——不渲染而不是显示空芯片
+    if (leaderAgent === null || leaderAgent.modelName === null || leaderAgent.modelName === '') {
+      return null;
+    }
     return (
       <span
         data-testid="session-model-chip"

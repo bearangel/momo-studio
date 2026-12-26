@@ -41,6 +41,20 @@ export function isRemoteSession(s: Pick<SessionSummary, 'remote'> | null | undef
 }
 
 /**
+ * 对端节点在线判定（nodeId 维度，`remoteOnline` 的底层）：hub 在线且该节点在主进程
+ * 权威在线集合里；nodeId 为 null（绑定行还没有对端节点）恒不在线。
+ * lib/use-remote-session-hub 的实时快照只有 nodeId（没有整份 SessionSummary），走这一层。
+ */
+export function remoteNodeOnline(
+  nodeId: string | null,
+  hub: { online: boolean; nodeIds: ReadonlySet<string> },
+): boolean {
+  if (nodeId === null) return false;
+  if (!hub.online) return false;
+  return hub.nodeIds.has(nodeId);
+}
+
+/**
  * 对端节点此刻是否在线：会话是远端会话、hub 在线、且对端 nodeId 在 hub 在线集合里。
  * nodeId 为 null（绑定行还没有对端节点）恒不在线。
  */
@@ -50,9 +64,7 @@ export function remoteOnline(
 ): boolean {
   const remote = s === null || s === undefined ? null : s.remote;
   if (remote == null) return false;
-  if (!hub.online) return false;
-  if (remote.nodeId === null) return false;
-  return hub.nodeIds.has(remote.nodeId);
+  return remoteNodeOnline(remote.nodeId, hub);
 }
 
 /**

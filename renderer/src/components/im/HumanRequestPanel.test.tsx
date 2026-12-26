@@ -100,11 +100,8 @@ const ACCEPTANCE_JSON = JSON.stringify({
 });
 
 /** 挂载并冲刷首轮 loadPending promise */
-async function mountPanel(
-  sessionId = 'sess-1',
-  props: { onAcceptanceFullscreenChange?: (v: boolean) => void } = {},
-): Promise<void> {
-  render(<HumanRequestPanel sessionId={sessionId} {...props} />);
+async function mountPanel(sessionId = 'sess-1'): Promise<void> {
+  render(<HumanRequestPanel sessionId={sessionId} />);
   await act(async () => {});
 }
 
@@ -603,35 +600,33 @@ describe('HumanRequestPanel — acceptance 卡（三动作裁决）', () => {
     expect(screen.queryByRole('button', { name: '展开全文' })).not.toBeInTheDocument();
   });
 
-  it('满屏按钮：点开 → 回调 true + 变「还原」；Esc 退出回调 false', async () => {
-    const spy = vi.fn();
+  it('满屏按钮：点开 → 变「还原」（自持满屏态）；Esc 退出回「满屏查看」', async () => {
     listMock.mockResolvedValue([row()]);
-    await mountPanel('sess-1', { onAcceptanceFullscreenChange: spy });
+    await mountPanel('sess-1');
 
     fireEvent.click(screen.getByRole('button', { name: '满屏查看' }));
-    expect(spy).toHaveBeenLastCalledWith(true);
     expect(screen.getByRole('button', { name: '还原' })).toBeInTheDocument();
 
     await act(async () => {
       fireEvent.keyDown(window, { key: 'Escape' });
     });
-    expect(spy).toHaveBeenLastCalledWith(false);
     expect(screen.getByRole('button', { name: '满屏查看' })).toBeInTheDocument();
   });
 
-  it('满屏态下完成裁决 → 满屏自动复位（防留空面板）', async () => {
-    const spy = vi.fn();
-    listMock.mockResolvedValueOnce([row()]).mockResolvedValue([]);
-    await mountPanel('sess-1', { onAcceptanceFullscreenChange: spy });
+  it('满屏态下换卡 → 满屏自动复位（防留空面板 / 新卡 stuck 满屏——回调 prop 已随旧面板退役，改以 UI 断言）', async () => {
+    listMock.mockResolvedValue([row()]);
+    await mountPanel('sess-1');
 
     fireEvent.click(screen.getByRole('button', { name: '满屏查看' }));
-    expect(spy).toHaveBeenLastCalledWith(true);
+    expect(screen.getByRole('button', { name: '还原' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    // 卡片更换（新 id）→ expanded.id 变化 → 满屏复位：新卡以常规态呈现
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '确认完成' }));
+      useHumanStore.setState((s) => ({
+        pendingBySession: new Map(s.pendingBySession).set('sess-1', [row({ id: 'req-next' })]),
+      }));
     });
-    expect(spy).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole('button', { name: '满屏查看' })).toBeInTheDocument();
   });
 
   it('镜像行 remote.truncated → 交付内容截断警示', async () => {

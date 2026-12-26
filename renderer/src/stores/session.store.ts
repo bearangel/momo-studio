@@ -51,7 +51,7 @@ import {
   REMOTE_SESSION_TOO_OLD_ERROR,
   REMOTE_STEER_REQUIRED_MINOR,
 } from '../lib/remote-session';
-import { groupListWithTimeout } from '../lib/use-remote-session-hub';
+import { groupListWithTimeout } from '../lib/hub-snapshot';
 import { hubSupportsMinor } from '../lib/hub-capability';
 
 /**

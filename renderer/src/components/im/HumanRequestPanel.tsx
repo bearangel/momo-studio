@@ -1097,10 +1097,8 @@ function StackHead({ rows, now }: { rows: HumanRequestRow[]; now: number }) {
 
 // ── 面板主体 ────────────────────────────────────────────────────────────────
 
-export function HumanRequestPanel({ sessionId, onAcceptanceFullscreenChange, excludeKinds }: {
+export function HumanRequestPanel({ sessionId, excludeKinds }: {
   sessionId: string;
-  /** 验收卡满屏态上抛（面板据此把流域让位给卡片——方案 V1） */
-  onAcceptanceFullscreenChange?: (expanded: boolean) => void;
   /**
    * 不在此会话面板呈现的 kind（2026-11-19）：本机任务执行会话排除 acceptance
    * ——本地执行无跨节点交付审查语义，裁决归看板任务详情（TaskDetailPanel #21）；
@@ -1143,9 +1141,6 @@ export function HumanRequestPanel({ sessionId, onAcceptanceFullscreenChange, exc
     return found ?? pending[0] ?? null;
   }, [pending, expandedId]);
 
-  useEffect(() => {
-    onAcceptanceFullscreenChange?.(fullscreen);
-  }, [fullscreen, onAcceptanceFullscreenChange]);
   useEffect(() => {
     setFullscreen(false);
   }, [expanded?.id]);

@@ -16,6 +16,10 @@ export function RemoteSessionPill({ session }: { session: SessionSummary }): Rea
   // hook 先于早退调用（rules of hooks）：非远端会话时快照不取数、不订阅（no-op）
   const hub = useRemoteSessionHub(session.remote ?? null);
   if (!isRemoteSession(session)) return null;
+  // 首份本地读快照（getStatus / getNodes）到达前状态未知——不渲染任何文案、不占位
+  //（评审 Important 1：不把「还不知道」渲染成「已断开 · 重连后恢复」，避免头部
+  // 文案与宽度两跳；本地读是毫秒级，随后出现的这一次布局变化不可避免）
+  if (!hub.loaded) return null;
 
   return hub.online ? (
     <span

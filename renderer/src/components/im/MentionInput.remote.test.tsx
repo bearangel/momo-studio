@@ -89,6 +89,10 @@ const mockApi = {
   resource: {
     list: vi.fn().mockResolvedValue([]),
   },
+  asset: {
+    saveImage: vi.fn(),
+    importFile: vi.fn(),
+  },
   hub: {
     getStatus: vi.fn(),
     getNodes: vi.fn(),
@@ -214,11 +218,28 @@ beforeEach(() => {
   sessionState.loadSessions.mockResolvedValue(undefined);
   streamState.streams = new Map();
   mockApi.session.listCommands.mockClear();
-  mockApi.session.listCommands.mockResolvedValue([]);
+  // 菜单回归锁的夹具（评审 Important 2）：给一条命令——组头只在有条目时渲染，
+  // 空清单会让「不出菜单」的否定断言恒绿（没有牙）
+  mockApi.session.listCommands.mockResolvedValue([
+    { name: 'compact', description: '压缩会话历史，释放上下文窗口' },
+  ]);
   mockApi.session.stopAll.mockReset();
   mockApi.session.stopAll.mockResolvedValue({ stoppedStreams: 1, cancelledChains: 0 });
   mockApi.session.setRemoteViewed.mockReset();
   mockApi.session.setRemoteViewed.mockResolvedValue(undefined);
+  // @ / # 菜单回归锁的夹具：一个可用成员（lastRunning 且插件可用）+ 一条可引用任务
+  sessionState.members = [
+    { instanceId: 'inst-pm', agentName: 'PM-agent', iconEmoji: '🤖', lastRunning: true, isLeader: false },
+  ];
+  mockApi.task.search.mockReset();
+  mockApi.task.search.mockResolvedValue({
+    items: [{ id: 'T-9', title: '委派任务甲', status: 'pending', createdAt: 0, groupId: null }],
+    totalMatched: 1,
+  });
+  mockApi.asset.saveImage.mockReset();
+  mockApi.asset.saveImage.mockResolvedValue({ path: '.momo/assets/abc.png' });
+  mockApi.asset.importFile.mockReset();
+  mockApi.asset.importFile.mockResolvedValue({ path: 'imports/报表.xlsx' });
   mockApi.hub.getStatus.mockReset();
   mockApi.hub.getNodes.mockReset();
   mockApi.hub.groupList.mockReset();
@@ -233,12 +254,12 @@ afterEach(() => {
 });
 
 describe('MentionInput 远端模式：本地同款输入框（任务 11）', () => {
-  it('远端会话：五个工具按钮与 hidden file input 不渲染，占位与本地相同，/ 与 @ 不出菜单', async () => {
+  it('远端会话：五个工具按钮与 hidden file input 不渲染，占位与本地相同', async () => {
     seedSession(makeRemoteSummary());
     armHubOnline();
     render(<MentionInput />);
 
-    // hub 快照到达后进入可写态（正常占位）——快照前按离线占位收敛
+    // hub 快照到达后进入可写态（正常占位）——快照前状态未知、不按离线禁用
     await waitFor(() => {
       expect(editor()).toHaveAttribute('data-placeholder', '有什么可以帮你的？Enter 发送，Shift+Enter 换行');
     });
@@ -248,13 +269,54 @@ describe('MentionInput 远端模式：本地同款输入框（任务 11）', () 
     }
     // hidden file input 不渲染
     expect(screen.queryByTestId('import-file-input')).not.toBeInTheDocument();
+  });
 
-    // 键入 / → 不出命令菜单（正文原样发送）
+  it('键入 / / @ / # 不出任何菜单（菜单有数据也开不出来——回归锁有牙，评审 Important 2）', async () => {
+    seedSession(makeRemoteSummary());
+    armHubOnline();
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+
+    // / → 命令菜单（组头「命令」+ compact 条目）不开
     typeInEditor(editor(), '/');
     expect(screen.queryByText('命令')).not.toBeInTheDocument();
-    // 键入 @ → 不出提及菜单
+    expect(screen.queryByText('压缩会话历史，释放上下文窗口')).not.toBeInTheDocument();
+    // @ → 提及菜单（组头 + 可用成员条目）不开
     typeInEditor(editor(), '@');
     expect(screen.queryByText('选择要 @ 的 agent')).not.toBeInTheDocument();
+    expect(screen.queryByText('PM-agent')).not.toBeInTheDocument();
+    // # → 任务菜单（组头 + 可引用任务条目）不开
+    typeInEditor(editor(), '#');
+    expect(screen.queryByText('选择要引用的任务')).not.toBeInTheDocument();
+    expect(screen.queryByText('委派任务甲')).not.toBeInTheDocument();
+  });
+
+  it('远端模式无文件入口：粘贴图片 / 拖入文件不进导入管线，拖拽不出虚线强调框（评审小项 ⑤）', async () => {
+    seedSession(makeRemoteSummary());
+    armHubOnline();
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+
+    // 粘贴图片：不进降采样 / saveImage 管线
+    fireEvent.paste(editor(), {
+      clipboardData: { files: [new File([new Uint8Array([1])], '图.png', { type: 'image/png' })] },
+    });
+    // 拖入文件：不进 importFile 管线
+    fireEvent.drop(editor(), {
+      dataTransfer: { files: [new File([new Uint8Array([9])], '报表.xlsx', { type: 'application/octet-stream' })] },
+    });
+    // 拖拽悬停：不出虚线强调框与提示
+    const wrap = editor().parentElement as HTMLElement;
+    fireEvent.dragEnter(wrap, { dataTransfer: { types: ['Files'] } });
+    expect(screen.queryByTestId('drop-hint')).not.toBeInTheDocument();
+    expect(wrap.className).not.toContain('border-dashed');
+    // 管线零调用（导入的本机产物对端读不到——设计 §7.5 把「不提供入口」当第一道）
+    expect(mockApi.asset.saveImage).not.toHaveBeenCalled();
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 
   it('输入文字按 Enter → 调 sendMessage(body)（远端直发路径照常）', async () => {

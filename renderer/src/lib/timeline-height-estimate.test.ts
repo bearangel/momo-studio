@@ -214,7 +214,8 @@ describe('estimateFlatRowHeight（对齐 2026-12-25 隔离夹具真机实测）'
     expect(agg?.hasThinkingPlaceholder).toBe(true);
     expect(agg?.thinking).toBe('');
 
-    // 回复组行（单行组）：组框 chrome 44 + 占位思考条 24 + 折叠边距 8 + 状态行 35（mt 8 + 27）
+    // 回复组行（单行组，常量推导而非夹具实测）：组框 chrome 44 + 占位思考条 24 + 状态行 27，
+    // 相邻外边距折叠只计一次（思考条 mb 8 与状态行 mt 8 取 max）→ 44 + 24 + 8 + 27 = 103
     const [groupH] = estimateTimelineHeights(groupRows([msg]), { streams, viewportWidth: VIEWPORT_W });
     expect(groupH).toBe(103);
 

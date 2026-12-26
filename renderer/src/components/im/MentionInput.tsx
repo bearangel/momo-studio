@@ -283,6 +283,9 @@ interface RemotePlaceholder {
  * 远端占位判定（远端会话 · 步 1 任务 11，设计 §9 第 7 项；文案常量单源 lib/remote-session）：
  * 优先级 gone → 离线 → 旧版；null = 可写、正常占位。「旧版」= 不可直发且 steer 降级通道
  * 也不可达（steer 可达时输入框保持可写——消息走降级通道，与 session.store 远端分支同口径）。
+ * gone 是摘要本地字段，不依赖 hub 快照、立即可判；离线 / 旧版需要快照——首份本地读
+ * （getStatus / getNodes）到达前状态未知，不按离线禁用（评审 Important 1：不把「还不知道」
+ * 渲染成「节点离线」——本地读毫秒级，期间可写，真离线时发送由 store 的人话兜住）。
  */
 function resolveRemotePlaceholder(
   remote: SessionRemoteInfo,
@@ -291,6 +294,9 @@ function resolveRemotePlaceholder(
 ): RemotePlaceholder | null {
   if (remote.state === 'gone') {
     return { testid: 'composer-remote-gone', text: REMOTE_SESSION_GONE_ERROR };
+  }
+  if (!hub.loaded) {
+    return null;
   }
   if (!hub.online) {
     return { testid: 'composer-remote-offline', text: REMOTE_SESSION_OFFLINE_ERROR };
@@ -1668,6 +1674,9 @@ export function MentionInput() {
           dragOver ? 'border-dashed border-focus' : 'border-subtle'
         }`}
         onDragEnter={(e) => {
+          // 远端模式无文件入口（评审小项 ⑤，设计 §7.5 第一道）：拖入不出强调框——
+          // 导入管线把文件复制进本机工作空间 imports/ 并插 pill，发送时才被拒
+          if (remoteMode) return;
           if (!hasFiles(e.dataTransfer)) return;
           dragDepthRef.current += 1;
           setDragOver(true);
@@ -1724,12 +1733,23 @@ export function MentionInput() {
             segsRef.current = segs;
           }}
           onNavigate={handleNavigate}
-          onPasteImage={(files) => {
-            void handlePasteImages(files);
-          }}
-          onDropFiles={(files) => {
-            void importExternalFiles(files);
-          }}
+          // 远端模式无文件入口（评审小项 ⑤，设计 §7.5 第一道）：不挂粘贴图片 / 拖入
+          // 文件管线（RichComposer 对缺省 prop 直接放行不拦）——拖入会把文件复制进
+          // 本机工作空间 imports/ 并插 pill，发送时才被主进程拒绝
+          onPasteImage={
+            remoteMode
+              ? undefined
+              : (files) => {
+                  void handlePasteImages(files);
+                }
+          }
+          onDropFiles={
+            remoteMode
+              ? undefined
+              : (files) => {
+                  void importExternalFiles(files);
+                }
+          }
           onEnter={() => {
             // 菜单有可选条目：Enter = 选中高亮项（不发送）；无条目/未开：正常发送。
             // IME/Shift+Enter 守卫在 RichComposer 内

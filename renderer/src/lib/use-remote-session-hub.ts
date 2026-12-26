@@ -10,33 +10,25 @@
 // 现取快照、自己订阅 hub:stateChanged 与节点上下线推送、窗口聚焦时刷新
 // （先例：已下线的旧远端视图 store 就是这么拿在线状态的）。
 //
-// groupList 是 hub WS 往返（主进程默认 10 秒超时）：带 2 秒短超时与失败兜底——
-// 失败 / 超时按对端版本未知处理（remoteSendCapable 对未知不拦，交给 RPC 拒绝时
-// 主进程原话显示在输入框上方），不挡直发。session.store 的远端发送分支共用
-// groupListWithTimeout（同一份短超时语义，不各写一份）。
-import { useEffect, useState } from 'react';
+// 到达次序（评审 Important 1）：getStatus / getNodes 是本地读、决定 online——
+// 先到先应用；groupList 是 hub WS 往返（走 lib/hub-snapshot 的 2 秒短超时），
+// 单独到达再合并（peerProtoVer / sendCapable 随之更新）。首份本地快照到达前
+// 状态未知（loaded 为假）：状态胶囊不渲染、输入框不按离线禁用——不把「还不知道」
+// 渲染成「已断开」。
+//
+// 世代号（评审小项 ③）：状态事件（断线 / 重连）使在途 refresh 作废——事件更新
+// 之后丢弃更早发出、更晚返回的快照结果（否则断线事件落在一次聚焦刷新的在途
+// 窗口里，会把 hubOnline 写回真）。
+import { useEffect, useRef, useState } from 'react';
 import { ipc } from '../ipc/client';
-import { peerProtoVerOf, remoteSendCapable } from './remote-session';
+import { peerProtoVerOf, remoteNodeOnline, remoteSendCapable } from './remote-session';
+import { groupListWithTimeout } from './hub-snapshot';
 import type { HubGroupListResult, SessionRemoteInfo } from '../ipc/types';
-
-/** groupList 快照的短超时（毫秒）：hub WS 往返默认 10 秒，输入框 / 发送不被它挡住 */
-export const HUB_GROUP_LIST_TIMEOUT_MS = 2000;
-
-/**
- * groupList 的短超时快照：失败 / 超时 resolve null（= 对端版本未知），不 reject。
- * 与 session.store 的远端发送分支共用（任务 11 前置小项 A）。
- */
-export function groupListWithTimeout(): Promise<HubGroupListResult | null> {
-  return Promise.race([
-    ipc.hub.groupList(),
-    new Promise<null>((resolve) => {
-      window.setTimeout(() => resolve(null), HUB_GROUP_LIST_TIMEOUT_MS);
-    }),
-  ]).catch(() => null);
-}
 
 /** hook 内部的快照状态 */
 interface HubSnapshot {
+  /** 首份本地读快照（getStatus / getNodes）已到达——到达前状态未知 */
+  loaded: boolean;
   /** hub 连接在线（state === 'online'） */
   hubOnline: boolean;
   /** 当前连接协商到的 hub 协议版本；未连接为 null */
@@ -48,6 +40,7 @@ interface HubSnapshot {
 }
 
 const IDLE_SNAPSHOT: HubSnapshot = {
+  loaded: false,
   hubOnline: false,
   hubProtoVer: null,
   nodeIds: new Set<string>(),
@@ -55,6 +48,8 @@ const IDLE_SNAPSHOT: HubSnapshot = {
 };
 
 export interface RemoteSessionHubState {
+  /** 首份本地快照已到达——到达前状态未知，消费方不渲染离线文案 / 不按离线禁用 */
+  loaded: boolean;
   /** 对端节点此刻是否在线（hub 连接在线 且 对端在主进程权威在线集合里） */
   online: boolean;
   /** hub 协议版本（steer 降级通道的版本门数据源） */
@@ -66,14 +61,17 @@ export interface RemoteSessionHubState {
 }
 
 /**
- * 远端会话的 hub 实时快照（任务 11 前置小项 ②）：挂载时现取三份快照
- * （getStatus / getNodes / groupList〔短超时〕），订阅 hub:stateChanged（重连即
- * 重取——presence 事件可能漏）与 hub:nodePresence（节点上下线就地增删在线集合），
- * 窗口聚焦时刷新。`remote` 为 null（本地会话）时不取数、不订阅，恒返回离线 /
- * 不可直发——消费方只应在远端会话上消费返回值。
+ * 远端会话的 hub 实时快照（任务 11；评审修复后本地读先到先应用、事件更新带世代号）：
+ * 挂载时现取快照（getStatus / getNodes 先到先应用，groupList 短超时单独合并），
+ * 订阅 hub:stateChanged（重连即重取——presence 事件可能漏；断线使在途刷新作废）
+ * 与 hub:nodePresence（节点上下线就地增删在线集合），窗口聚焦时刷新。
+ * `remote` 为 null（本地会话）时不取数、不订阅——消费方只应在远端会话上消费返回值。
  */
 export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined): RemoteSessionHubState {
   const [snapshot, setSnapshot] = useState<HubSnapshot>(IDLE_SNAPSHOT);
+  // 快照世代号：refresh() 每次发起自增并带走自己的世代；状态事件使在途刷新作废
+  // （评审小项 ③——最后写入者不是最新信息时不得落库）
+  const generationRef = useRef(0);
   // 订阅重建键：对端节点变化（切换会话 / 绑定补齐）才重建——组 id 变化不影响
   // 订阅面（节点在线集合与连接状态与组无关），不进 deps
   const nodeKey = remote?.nodeId ?? null;
@@ -81,32 +79,49 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
   useEffect(() => {
     if (nodeKey === null) return undefined;
     let cancelled = false;
+
+    /**
+     * 现取一份快照。本地读（getStatus / getNodes）与组清单各走各的续体：
+     * 本地读先到先应用（loaded 翻真、online 判定可用），组清单晚到单独合并。
+     * 世代号不匹配（期间发生过状态事件）的结果整体丢弃。
+     */
     const refresh = (): void => {
-      void Promise.all([ipc.hub.getStatus(), ipc.hub.getNodes(), groupListWithTimeout()])
-        .then(([status, nodes, groups]) => {
-          if (cancelled) return;
-          setSnapshot({
+      const gen = ++generationRef.current;
+      void Promise.all([ipc.hub.getStatus(), ipc.hub.getNodes()])
+        .then(([status, nodes]) => {
+          if (cancelled || gen !== generationRef.current) return;
+          setSnapshot((prev) => ({
+            ...prev,
+            loaded: true,
             hubOnline: status.state === 'online',
             hubProtoVer: status.hubProtoVer,
             nodeIds: new Set(nodes.map((n) => n.nodeId)),
-            groups,
-          });
+          }));
         })
         .catch(() => {
-          // 快照取数失败（getStatus / getNodes 是本地读，失败即状态不可知）：
-          // 按全部离线收敛——输入框出离线占位、状态胶囊「已断开」，不猜在线
-          if (cancelled) return;
+          // 本地读失败（状态不可知）：按全部离线收敛——输入框出离线占位、
+          // 状态胶囊「已断开」，不猜在线
+          if (cancelled || gen !== generationRef.current) return;
           setSnapshot((prev) => ({
             ...prev,
+            loaded: true,
             hubOnline: false,
             hubProtoVer: null,
             nodeIds: new Set<string>(),
           }));
         });
+      void groupListWithTimeout().then((groups) => {
+        if (cancelled || gen !== generationRef.current) return;
+        // 组清单是 hub WS 往返：晚于本地读到达时单独合并，不阻塞 online 判定
+        setSnapshot((prev) => ({ ...prev, groups }));
+      });
     };
+
     refresh();
     const offState = ipc.hub.onStateChanged((evt) => {
       if (cancelled) return;
+      // 状态事件是最新信息：先作废在途刷新（评审小项 ③），再就地应用
+      generationRef.current += 1;
       setSnapshot((prev) => ({
         ...prev,
         hubOnline: evt.state === 'online',
@@ -117,6 +132,7 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
     });
     const offPresence = ipc.hub.onNodePresence((evt) => {
       if (cancelled) return;
+      // presence 就地增删：之后到达的 refresh 结果是主进程权威快照，覆盖是预期
       setSnapshot((prev) => {
         const nodeIds = new Set(prev.nodeIds);
         if (evt.kind === 'online') nodeIds.add(evt.nodeId);
@@ -128,16 +144,20 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
     window.addEventListener('focus', onFocus);
     return () => {
       cancelled = true;
+      generationRef.current += 1; // 卸载使在途刷新作废
       offState();
       offPresence();
       window.removeEventListener('focus', onFocus);
     };
   }, [nodeKey]);
 
-  // 派生判定（与 session.store 远端分支同一套单源函数，不各写一份）：
-  const remoteNodeId = remote?.nodeId ?? null;
-  const online = snapshot.hubOnline && remoteNodeId !== null && snapshot.nodeIds.has(remoteNodeId);
+  // 派生判定走 lib/remote-session 单源（remoteNodeOnline——remoteOnline 的底层，
+  // 评审小项 ②：不各写一份三条件公式）：
+  const online = remoteNodeOnline(remote?.nodeId ?? null, {
+    online: snapshot.hubOnline,
+    nodeIds: snapshot.nodeIds,
+  });
   const peerProtoVer = peerProtoVerOf(remote, snapshot.groups?.groups ?? []);
   const sendCapable = remoteSendCapable(snapshot.hubProtoVer, peerProtoVer);
-  return { online, hubProtoVer: snapshot.hubProtoVer, peerProtoVer, sendCapable };
+  return { loaded: snapshot.loaded, online, hubProtoVer: snapshot.hubProtoVer, peerProtoVer, sendCapable };
 }

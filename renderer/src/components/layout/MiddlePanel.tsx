@@ -97,8 +97,10 @@ export function MiddlePanel() {
   const activeSessionKind = useSessionStore((s) => s.sessions.find((x) => x.id === s.activeSessionId)?.kind ?? null);
   // 任务行按 executionSessionId 精确直查（archived:'all'）——不依赖 task.store
   // 看板数据源（含来源过滤/归档排除；循环实例验收即归档，看板 store 里没有，
-  // 2026-11-19 实测：依赖它会让归档实例会话全部误走远端面板）
-  const [executionTask, setExecutionTask] = useState<TaskRow | null>(null);
+  // 2026-11-19 实测：依赖它会让归档实例会话全部误走远端面板）。
+  // undefined = 反查未返回（评审小项 ⑦）：判定落定前渲染中性占位，防本机任务
+  // 会话一帧误闪「未绑定」提示（旧实现在同一窗口就是中性的）
+  const [executionTask, setExecutionTask] = useState<TaskRow | null | undefined>(undefined);
   useEffect(() => {
     // 不以会话 kind 为前提（2026-11-19 实机）：任务可绑「指定会话」执行，会话
     // kind 是 chat——以 kind 设闸会让这类执行会话查不到任务、验收卡漏排除。
@@ -108,6 +110,7 @@ export function MiddlePanel() {
       return;
     }
     let cancelled = false;
+    setExecutionTask(undefined);
     // 关联任务只认非派发任务（派发链摘出任务看板 P3）：派发链的执行会话就是本会话，而本查询
     // 取最旧一行——不过滤会把派发链当关联任务，「前往看板裁决」就把派发 id 送进详情抽屉
     void ipc.task
@@ -122,7 +125,13 @@ export function MiddlePanel() {
       cancelled = true;
     };
   }, [activeSessionId]);
-  const localExecution = executionTask !== null && isLocalExecution(executionTask, hubStatus?.nodeId ?? null);
+  // 反查未返回，或返回的行还是上一个会话的（切换瞬间 render 先于 effect 的陈旧行）
+  // → 判定未落定
+  const executionLookupPending =
+    activeSessionId !== null &&
+    (executionTask === undefined ||
+      (executionTask !== null && executionTask.executionSessionId !== activeSessionId));
+  const localExecution = executionTask != null && isLocalExecution(executionTask, hubStatus?.nodeId ?? null);
   useEffect(() => {
     if (activeSessionKind !== 'task_execution' || hubStatus !== null) return;
     // hub 面板未挂载过（status 快照缺）时的兜底拉取——判定需要本节点 id
@@ -212,10 +221,13 @@ export function MiddlePanel() {
     const activeSession = sessions.find((s) => s.id === activeSessionId);
     // 未绑定的委派跟踪会话（out 但 remote 投影缺——hub 离线补不了绑定等）：旧面板
     // 下线后仍要有东西可看——居中过渡提示 + 只读输入框（MentionInput 的
-    // trackingReadOnly 分支按 summary.readOnly 承担）
+    // trackingReadOnly 分支按 summary.readOnly 承担）。
+    // 关联反查落定前不判「未绑定」（评审小项 ⑦）——本机任务会话在反查窗口内
+    // 渲染中性占位，不误闪提示
     const legacyTracking =
       activeSession !== undefined &&
       activeSession.kind === 'task_execution' &&
+      !executionLookupPending &&
       !localExecution &&
       !isRemoteSession(activeSession);
     return (
@@ -236,7 +248,9 @@ export function MiddlePanel() {
               <SessionTargetCapsule
                 session={activeSession}
                 loadedMessageCount={loadedMessageCount}
-                hasLinkedTask={executionTask !== null || activeSession.taskId !== null}
+                // != null：反查未返回（undefined）不算已关联——空会话的可切判定
+                // 不因反查在途误锁（评审小项 ⑦ 的同窗口口径）
+                hasLinkedTask={executionTask != null || activeSession.taskId !== null}
                 onOpenMembers={() => setShowMembers(true)}
               />
             )}
@@ -260,7 +274,9 @@ export function MiddlePanel() {
           {localExecution && executionTask !== null && activeSessionId ? (
             <LocalAcceptanceNotice sessionId={activeSessionId} taskId={executionTask.id} />
           ) : null}
-          {/* 未绑定的 out 会话（remote 投影缺）：过渡提示——绑定自动补齐后即转本地同款 */}
+          {/* 未绑定的 out 会话（remote 投影缺）：过渡提示——绑定自动补齐后即转本地同款。
+              关联反查落定前（非远端的任务执行会话）：中性「正在定位执行会话…」——
+              防本机任务会话一帧误闪未绑定提示（评审小项 ⑦；旧实现在同一窗口就是中性的） */}
           {legacyTracking && activeSession ? (
             <div
               data-testid="remote-session-unbound"
@@ -269,6 +285,16 @@ export function MiddlePanel() {
               <p className="max-w-md text-center text-sm text-tertiary">
                 此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联
               </p>
+            </div>
+          ) : activeSession !== undefined &&
+            activeSession.kind === 'task_execution' &&
+            !isRemoteSession(activeSession) &&
+            executionLookupPending ? (
+            <div
+              data-testid="execution-session-locating"
+              className="flex min-h-0 flex-1 items-center justify-center px-6"
+            >
+              <p className="text-sm text-tertiary">正在定位执行会话…</p>
             </div>
           ) : (
             <MessageList />
