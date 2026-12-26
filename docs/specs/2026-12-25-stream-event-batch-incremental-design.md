@@ -240,7 +240,7 @@ applyEventBatch(batch):
 | **T3 工作量锁** | G1 | `stream.store.test.ts` | 6 万事件分批喂入：每批聚合器的 `processed` 增量等于本批新增数；快路径批次执行期间，`some` / `sort` / `indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex` / `forEach` / `every` / `reduce` / `findLast` / `findLastIndex` / `slice` / `concat` / `flat` / `flatMap` / `toSorted` / `toReversed` / `toSpliced` / `with`（共二十个）对长度大于批大小的数组零调用（spy；不含 `map` / `filter`——快照对段数组的 `map` 是 G1 允许的成本；也不监控靠迭代器的展开语法 / `Array.from` / `for…of`——带合成标记的消息每批快照有一次时间线的展开复制（D1），见 §7。整分支终审后补齐 `forEach` 等五个：带轻回调的 `forEach` 全量遍历只有约 0.04 毫秒，耗时比锁也放得过；2026-12-26 合入后的小项批次再补八个整体复制方法，见附录 C）；200 事件的消息与 2 万事件的消息处理同一批的工作量计数相等。事件形态含「逐事件交替」（段数随事件数增长）——这种形态的工作量也必须只跟本批有关 |
 | **T4 耗时比锁** | G1 | 新文件 `stores/event-batch-cost.test.ts` | 6 万条纯正文增量按 30 一批经 `onIncomingEventBatch` + `applyEventBatch` 喂入——段数与工具调用数都不随喂入增长，只隔离「历史长度」这一个变量；正文占大头。后 20 批耗时的中位数不超过前 20 批中位数的 4 倍（改前约 50 倍）。这条锁同时能抓住「对长字符串取尾部」把字符串拍平的写法。逐事件交替形态（成本按设计允许随段数增长）只记录耗时不设比值断言，它的工作量由 T3 钉住（变异取证见 §4.8） |
 | **T5 路径锁** | I2、G5 | `stream.store.test.ts` | 纯重复批：结果不变、不重建聚合器；乱序批（seq 回退）走回退路径后结果等于全量；展开 thinking / 工具结果后继续实时批次结果等于全量；终态 → `status_change: streaming` → 新工具调用 → 再终态，结果等于全量；**历史加载带合成标记 → 续流：仍走快路径（整批没有全数组方法调用）且结果等于全量**。水合后继续实时批次已有用例覆盖 |
-| **T6 session.store 锁** | I4 | `session.store.test.ts` | 既有用例不改全绿；新增：数组原地增长、容器每批换新、重复序号不追加、数组被换成新数组后去重仍然正确；源码读取型锁——序号索引的类型必须是 `WeakMap`；2026-12-26 第二批小项补两把（附录 D）——序号索引只按数组内容重建一次（重建计数钩子 `__eventSeqIndexBuildsForTest`：同一数组的后续批次与空批不重建，数组被换掉才给那一条重建）、一批推送里不对大数组做全数组调用（严清单 `BIG_ARRAY_METHODS_STRICT`，含 `map` / `filter`；监控窗口排在首次建索引之后）；工作量锁的 spy 与两份清单住在 `stores/big-array-calls.testing.ts`，两个 store 的测试共用；2026-12-26 第三批小项再补三把（附录 E）——空批不换容器（对象身份）、首次建索引那一批的方法级监控（非严清单；窗口里重建计数恰好加一，自证盖住了那一批）、重建计数跨 `reset()` 不归零 |
+| **T6 session.store 锁** | I4 | `session.store.test.ts` | 既有用例不改全绿；新增：数组原地增长、容器每批换新、重复序号不追加、数组被换成新数组后去重仍然正确；源码读取型锁——序号索引的类型必须是 `WeakMap`；2026-12-26 第二批小项补两把（附录 D）——序号索引只按数组内容重建一次（重建计数钩子 `__eventSeqIndexBuildsForTest`：同一数组的后续批次与空批不重建，数组被换掉才给那一条重建）、一批推送里不对大数组做全数组调用（严清单 `BIG_ARRAY_METHODS_STRICT`，含 `map` / `filter`；监控窗口排在首次建索引之后）；工作量锁的 spy 与两份清单住在 `stores/big-array-calls.testing.ts`，两个 store 的测试共用；2026-12-26 第三批小项再补三把（附录 E）——空批不换容器、不触发 `set`（对象身份）、首次建索引那一批的方法级监控（非严清单；窗口里重建计数恰好加一，自证盖住了那一批）、重建计数跨 `reset()` 不归零 |
 | **T7 同步锁** | 合成标记阈值 | `stream-aggregator.test.ts` | 渲染层 `THINKING_TRUNCATED_SEQ` 与主进程 `storage/messages/event-projection.ts` 的同名常量数值相等（测试读主进程源码）——两侧必须同一次提交一起改 |
 
 测试保真度（照 `momo-test-rules`）：直接驱动生产 store 与聚合器，不 mock 被测对象；黄金参照必须是改前源码的原样拷贝，不许手写简化版。
@@ -390,7 +390,7 @@ typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器�
 | 项 | 做法 | 放弃的做法与理由 |
 |---|---|---|
 | ① 行为锁的另一种变异留证 | 临时把建索引的分支改成每批都重建、且走迭代器（`if (seqs === undefined \|\| true) { seqs = new Set(Array.from(list, (x) => x.seq));`），跑 `session.store.test.ts`：预期行为锁红（期望 2、实际 4）、方法锁绿。只产证据（记进执行台账），不改代码 | 无 |
-| ② 「空批不换容器」的锁 | `session.store.test.ts`「空 batch 是 no-op」用例：调用前记下 `eventsByMessage` 这个对象，调用后断言还是同一个对象（`.toBe`）；原有的条数断言保留。变异自证：删掉 `onIncomingEventBatch` 开头的早退 → 红 | 维持只比条数——早退删掉后容器被换成一个内容相同的新 Map，条数不变、zustand 照常通知订阅者，测试却绿 |
+| ② 「空批不换容器」的锁 | `session.store.test.ts`「空 batch 是 no-op」用例：调用前记下 `eventsByMessage` 这个对象，调用后断言还是同一个对象（`.toBe`）；原有的条数断言保留；整分支终审后追加一句 `useSessionStore.getState()` 是同一个对象——盖住「空批不 `set`」（`set(() => ({}))` 这种写法容器不换、state 对象会换）。变异自证：删掉 `onIncomingEventBatch` 开头的早退 → 红 | 维持只比条数——早退删掉后容器被换成一个内容相同的新 Map，条数不变、zustand 照常通知订阅者，测试却绿 |
 | ③ 建索引那一批的方法级监控 | `session.store.test.ts` 新增一条用例：让一个 40 条的数组第一次被遇到（建索引的那一批），用非严清单 `BIG_ARRAY_METHODS`（不含 `map` / `filter`）、阈值 1 监控，期望 `[]`；并用重建计数自证窗口确实盖住了建索引那一批——窗口内 `__eventSeqIndexBuildsForTest()` 恰好加一（那一批正是索引未命中、建索引的那一批）。原方法锁的标题改成「索引已建之后的批次里……」并注明首次建索引的那一批由另一条用例盖住（监控窗口与期望不动）。变异自证：建索引分支里加一行 `list.slice();` → 新用例红 | 用严清单盖这一批——建索引合法地用一次 `map`，会误报；用「严清单恰好记下 `['map']`」当自证——它钉的是「建索引用的是 `list.map`」这个实现细节，① 的变异（换成 `Array.from`）会让它误红，而重建计数与写法无关；维持现状——在建索引分支里夹带 `sort` 之类的整段调用没人抓。仍盖不住的：走迭代器的遍历（同 D.1 的已知盲区），由 ① 那把重建计数与耗时比锁兜底 |
 | ④ 约定：测试专用辅助模块 | 定义：只被测试引用、自己不是测试文件的模块。规则：(a) 与使用它的代码同目录；(b) 文件名以 `.testing.ts` / `.testing.tsx` 结尾；(c) 不得被产品代码引用；(d) 文件头注明「测试专用」。`test-setup.ts` 不在此列。现有 `big-array-calls.ts` 改名为 `big-array-calls.testing.ts`（两处测试导入跟着改；模块内容不变，只改头注释里的路径） | 不加后缀——名字上看不出用途，锁只能写死文件名，每加一个辅助模块都要改锁；专门的目录 `renderer/src/testing/`——与贴源规范相悖，且放在别处的辅助模块躲过按后缀的锁；别的后缀候选（`.test-helper.ts` 容易被当成 `*.test.*`；`-testing-utils.ts` 没有现成惯例）。`.testing.ts` 是 Angular 生态的现成惯例，且不与 vitest 的 `*.test.{ts,tsx}` 收集规则相撞 |
 | ⑤ 锁：只被测试引用 | 新用例文件 `renderer/src/testing-modules-lock.test.ts`（与 `retirement.test.ts` 同形）：扫 `renderer/src/**/*.{ts,tsx}`——(a) 任何非测试文件（既不是 `*.test.*` 也不是 `*.testing.*`）里不得有指向 `.testing` 模块的引用：静态 `import … from`、副作用 `import '…'`、`export … from`、动态 `import(…)`，说明符以 `.testing` 结尾（可带 `.ts` / `.tsx` / `.js` 扩展名）；(b) 匹配器的正反样本各一组（防扫描器空转）；(c) 至少扫到一个 `*.testing.*` 模块、且至少有两个测试文件引用这类模块（防后缀规则没人用而悄然失效）。变异自证：在 `session.store.ts` 里临时加一行 `import './big-array-calls.testing';` → 红 | ESLint `no-restricted-imports`——要动根配置，且 lint 不在测试门禁里；只靠构建产物核对——只能证明当下这一次，不防回归（保留为门禁里的一次性核对） |
@@ -407,3 +407,12 @@ typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器�
 ### E.4 门禁
 
 typecheck、lint（新文件与改名后的模块都在扫描面内）、renderer 全量——文件数 334 → 335（多一把锁，改名不改数），用例数按实际新增回填；electron 只跑直接引用渲染层聚合器的四个测试文件（本批不改主进程，也不改两个 workspace 共用的类型文件；全量沿用 `8c6c3621` 上的取数）。另加两步核对：renderer 构建产物里不含 `bigArrayCallsDuring`（改名后辅助模块仍不进应用打包）；`vitest run src/stores/big-array-calls.testing.ts` 找不到测试文件（后缀不被当成测试收集）。数字回填到 §8 与 `AGENTS.md`。
+
+### E.5 整分支终审修复波（2026-12-26）
+
+终审结论「可以合并」（0 严重 / 0 重要），八条次要项里合并前顺手做掉这些：
+
+- **锁的根目录**：`testing-modules-lock.test.ts` 改用 `path.resolve(path.dirname(fileURLToPath(import.meta.url)))` 取根（原写法用正则切文件名，Windows 上会把整串剥空），第二条用例加一句钉住根（`toContain('testing-modules-lock.test.ts')`——根取错时先红）；样本补「`from` 换行的多行 import」与「注释里原样写了一句带引号的 import 也会命中」两条。
+- **「空批」锁**：追加 `useSessionStore.getState()` 是同一个对象——盖住「空批不 `set`」。
+- **措辞**：新用例的标题与注释写明 `map` / `filter` 与迭代器遍历不在监控内；`AGENTS.md` 的裁定依据写明锁把 `test-setup.ts` 算作非测试文件、项目概述与架构关键点两处写上「不触发 `set`」；`docs/dev/testing.md` 写明约定是渲染层的。
+- 修复波之后在 `f06f914a` 上复跑：typecheck / lint 退 0；renderer 335 文件 / 5565 用例全绿。

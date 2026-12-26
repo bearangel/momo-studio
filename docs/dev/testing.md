@@ -67,7 +67,7 @@ cd electron && perl -0ne '
 - 需要目录的夹具用临时目录（`os.tmpdir()` 之下），不要写进仓库或用户目录。
 - `afterEach` 收干在途的异步与子进程：关库、停掉会继续跑的 runner / 定时器、等待或取消在途 promise。集成夹具在 `beforeEach` 开头先 `closeDb()`（先例：Task 12 的两个 roundtrip 夹具）——残留的缓存连接会让下一条用例拿到上一条的库。
 - 不要在全局 setup 里导入 `storage/db`（`tests/single-instance.test.ts`、`tests/hub/manager.test.ts` 对该模块有 mock，全局导入会污染它们）。
-- 测试专用的辅助模块（只被测试引用、自己不是测试文件）与使用它的代码同目录，文件名以 `.testing.ts` / `.testing.tsx` 结尾，文件头注明「测试专用」；不得被产品代码引用——`renderer/src/testing-modules-lock.test.ts` 把守（见 `AGENTS.md`「单元测试文件存放规范」）。
+- 渲染层的测试专用辅助模块（只被测试引用、自己不是测试文件）与使用它的代码同目录，文件名以 `.testing.ts` / `.testing.tsx` 结尾，文件头注明「测试专用」；不得被产品代码引用——`renderer/src/testing-modules-lock.test.ts` 把守（见 `AGENTS.md`「单元测试文件存放规范」）。
 
 ## 开发机的额外护栏（可选）
 
