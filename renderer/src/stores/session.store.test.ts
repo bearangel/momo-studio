@@ -1321,10 +1321,12 @@ describe('session.store — workspace 隔离', () => {
 });
 
 describe('session.store — onIncomingEventBatch', () => {
-  it('空 batch 是 no-op', () => {
-    const before = useSessionStore.getState().eventsByMessage.size;
+  it('空 batch 是 no-op：不换容器，条数不变', () => {
+    const mapBefore = useSessionStore.getState().eventsByMessage;
     useSessionStore.getState().onIncomingEventBatch([]);
-    expect(useSessionStore.getState().eventsByMessage.size).toBe(before);
+    // 早退被删掉的话，容器会被换成一个内容相同的新 Map、zustand 照常通知订阅者——条数比不出来，身份比得出来
+    expect(useSessionStore.getState().eventsByMessage).toBe(mapBefore);
+    expect(useSessionStore.getState().eventsByMessage.size).toBe(mapBefore.size);
   });
 
   it('批量 events 按 messageId 累积到 eventsByMessage', () => {
@@ -1368,11 +1370,14 @@ describe('session.store — onIncomingEventBatch', () => {
     expect(arr.map((e) => e.seq)).toEqual([5, 6]);
   });
 
-  it('reset（登出）之后同一个 messageId 重新出现：从空开始，不串味', () => {
+  it('reset（登出）之后同一个 messageId 重新出现：从空开始，不串味；重建计数跨 reset 不归零', () => {
+    const buildsBefore = __eventSeqIndexBuildsForTest();
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e1', 'm1', 0)]);
     useSessionStore.getState().reset();
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e0', 'm1', 0)]);
     expect(useSessionStore.getState().eventsByMessage.get('m1')!.map((e) => e.id)).toEqual(['e0']);
+    // reset 前建一次、reset 后新数组再建一次——恰好加二；reset() 若把计数归零，差值会是 1
+    expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(2);
   });
 
   it('序号索引以数组对象为键（WeakMap），函数体不再逐事件复制数组（源码锁）', () => {
