@@ -45,7 +45,6 @@ import {
   seedPluginAgentDef,
 } from '../agent/availability-fixture';
 import type { HubClient } from '../../src/main/hub/client';
-import { logger } from '../../src/main/logger';
 import { ViewServer } from '../../src/main/hub/view-server';
 import type { HubViewSettings } from '../../src/main/hub/view-settings';
 import { VIEW_RPC, VIEW_FILES_ENTRIES_MAX, VIEW_FILES_READ_MAX } from '../../src/main/hub/protocol';
@@ -145,10 +144,10 @@ function viewServerOf(client: HubClient | null, settings: HubViewSettings = { al
   return s;
 }
 
-/** 带可选项（agentLabel / rowWindowRows）的服务端桩——新用例用，既有 helper 不动 */
+/** 带可选项（rowWindowRows）的服务端桩——新用例用，既有 helper 不动 */
 function viewServerWith(
   client: HubClient | null,
-  opts: { agentLabel?: (sender: string) => { slug?: string; name?: string } | null; rowWindowRows?: number } = {},
+  opts: { rowWindowRows?: number } = {},
 ): ViewServer {
   const s = new ViewServer({
     clientGetter: () => client,
@@ -1158,47 +1157,6 @@ describe('帧页按序号开窗', () => {
     expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
   });
 
-  it('向后页不返回横跨 fromSeq 的正文半帧；生命周期帧照常返回且为终态（ext 开）', async () => {
-    const wsId = await seedWorkspace('frame-boundary-a2');
-    const session = insertSession({ workspaceId: wsId, title: '穿插会话 ext' });
-    const { mA, mC, b1 } = seedInterleaved(session.id);
-    const { client } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client);
-    const p2 = await framePageOf(server, session.id, { fromSeq: b1, limit: 10 });
-    const msgA = p2.frames.find((f) => f.frameId === `msg:${mA}`);
-    expect(msgA).toBeDefined();
-    expect(msgA!.status).toBe('done');
-    expect(p2.frames.some((f) => f.frameId === mA)).toBe(false);
-    expect(p2.frames.some((f) => f.frameId === mC)).toBe(true);
-  });
-
-  it('向后页切口落在同消息帧组中间时，生命周期帧不因前探被误删（ext 开）', async () => {
-    const wsId = await seedWorkspace('frame-boundary-msg');
-    const session = insertSession({ workspaceId: wsId, title: '生命周期帧切口' });
-    const msgIds: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const m = insertMessage(session.id, 'agent');
-      msgIds.push(m);
-      insertEvent(m, 'status_change', { status: 'streaming' });
-      insertEvent(m, 'text_delta', { delta: 'd1' });
-      insertEvent(m, 'text_delta', { delta: 'd2' });
-      insertEvent(m, 'final', { body: 'd1d2', status: 'done' });
-    }
-    const { client } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client);
-    const p1 = await framePageOf(server, session.id, { fromSeq: 0, limit: 3 });
-    expect(p1.frames.map((f) => f.frameId)).toEqual([
-      msgIds[1]!,
-      `msg:${msgIds[2]!}`,
-      msgIds[2]!,
-    ]);
-    const fromSeq = Math.min(...p1.frames.map((f) => f.seq));
-    const p2 = await framePageOf(server, session.id, { fromSeq, limit: 10 });
-    const pMsg = p2.frames.find((f) => f.frameId === `msg:${msgIds[1]!}`);
-    expect(pMsg).toBeDefined();
-    expect(pMsg!.status).toBe('done');
-  });
-
   it('向后页底边在穿插消息下不返回尾部半帧（续读到会话开头时整帧）', async () => {
     const wsId = await seedWorkspace('frame-bottom-edge');
     const session = insertSession({ workspaceId: wsId, title: '底边穿插' });
@@ -1227,6 +1185,70 @@ describe('帧页按序号开窗', () => {
     expect(b!.content).toBe('b1b2');
     expect(b!.streaming).toBe(true);
     expect(all.frames.some((f) => f.frameId === mB && f.content === 'b2')).toBe(false);
+  });
+
+  it('向后页底边按整消息判：多段消息的整帧不因更早段落被丢（N1）', async () => {
+    const wsId = await seedWorkspace('frame-bottom-n1');
+    const session = insertSession({ workspaceId: wsId, title: '底边多段消息' });
+    const mA = insertMessage(session.id, 'agent');
+    insertEvent(mA, 'text_delta', { delta: 't1' }); // 1
+    insertEvent(mA, 'text_delta', { delta: 't2' }); // 2
+    const mX = insertMessage(session.id, 'agent');
+    insertEvent(mX, 'text_delta', { delta: 'x' }); // 3
+    insertEvent(mA, 'text_delta', { delta: 't3' }); // 4
+    insertEvent(mA, 'tool_call_start', { toolName: 'bash', callId: 'c1' }); // 5
+    insertEvent(mX, 'final', { body: 'x', status: 'done' }); // 6
+    insertEvent(mA, 'tool_call_result', { callId: 'c1', result: 'ok', success: true }); // 7
+    insertEvent(mA, 'text_delta', { delta: 't4' }); // 8
+    insertEvent(mA, 'text_delta', { delta: 't5' }); // 9
+
+    const server = viewServerWith(null, { rowWindowRows: 4 });
+    const collected: FramePagePayload['frames'] = [];
+    let fromSeq = 0;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await framePageOf(server, session.id, { fromSeq, limit: 2 });
+      collected.push(...page.frames);
+      if (!page.hasMore || page.frames.length === 0) break;
+      fromSeq = Math.min(...page.frames.map((f) => f.seq));
+    }
+    expect(collected).toHaveLength(4);
+    const byId = new Map(collected.map((f) => [f.frameId, f]));
+    expect(byId.get(mA)?.content).toBe('t1t2t3');
+    expect(byId.get(mX)?.content).toBe('x');
+    expect(byId.has('c1')).toBe(true);
+    expect(byId.get(`${mA}#1`)?.content).toBe('t4t5');
+  });
+
+  it('向后页底边丢帧不因 limit 提前退出：被丢帧在续读窗口整帧返回（N2）', async () => {
+    const wsId = await seedWorkspace('frame-bottom-n2');
+    const session = insertSession({ workspaceId: wsId, title: '底边续读不提前退出' });
+    const mA = insertMessage(session.id, 'agent');
+    insertEvent(mA, 'text_delta', { delta: 't1' }); // 1
+    insertEvent(mA, 'text_delta', { delta: 't2' }); // 2
+    const mX = insertMessage(session.id, 'agent');
+    insertEvent(mX, 'text_delta', { delta: 'x' }); // 3
+    insertEvent(mX, 'final', { body: 'x', status: 'done' }); // 4
+    const mY = insertMessage(session.id, 'agent');
+    insertEvent(mY, 'text_delta', { delta: 'y' }); // 5
+    insertEvent(mY, 'final', { body: 'y', status: 'done' }); // 6
+    const mZ = insertMessage(session.id, 'agent');
+    insertEvent(mZ, 'text_delta', { delta: 'z' }); // 7
+    insertEvent(mZ, 'final', { body: 'z', status: 'done' }); // 8
+    insertEvent(mA, 'text_delta', { delta: 't3' }); // 9
+    insertEvent(mA, 'text_delta', { delta: 't4' }); // 10
+
+    const server = viewServerWith(null, { rowWindowRows: 4 });
+    const collected: FramePagePayload['frames'] = [];
+    let fromSeq = 0;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await framePageOf(server, session.id, { fromSeq, limit: 2 });
+      collected.push(...page.frames);
+      if (!page.hasMore || page.frames.length === 0) break;
+      fromSeq = Math.min(...page.frames.map((f) => f.seq));
+    }
+    const a = collected.find((f) => f.frameId === mA);
+    expect(a).toBeDefined();
+    expect(a!.content).toBe('t1t2t3t4');
   });
 
   it('向前页首窗补齐所有在 afterSeq 之前有事件的消息（穿插消息整帧）', async () => {
@@ -1450,10 +1472,10 @@ describe('帧页按序号开窗', () => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// 帧增量版本门（设计 2026-12-25 §6.1 / §6.3）
+// 尾部守卫（尾流不冻结 / 无在途帧不抬窗）
 // ────────────────────────────────────────────────────────────────────────────
 
-describe('帧增量版本门', () => {
+describe('尾部守卫', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   });
@@ -1462,167 +1484,52 @@ describe('帧增量版本门', () => {
     vi.useRealTimers();
   });
 
-  const FORBIDDEN_EXT_KEYS = ['messageId', 'senderSlug', 'senderName', 'origin', 'system', 'status', 'error'];
-  const LEGACY_KINDS = ['text', 'tool', 'user', 'steer'];
-
-  async function seedGateSession(wsName: string, sender = 'agent'): Promise<{ sessionId: string; msgId: string }> {
-    const wsId = await seedWorkspace(wsName);
-    const session = insertSession({ workspaceId: wsId, title: '版本门' });
-    const msgId = insertMessage(session.id, sender);
-    return { sessionId: session.id, msgId };
-  }
-
-  function insertGateTurn(msgId: string): void {
-    insertEvent(msgId, 'text_delta', { delta: '你好' });
-    insertEvent(msgId, 'tool_call_start', { toolName: 'bash', callId: 'call-1' });
-    insertEvent(msgId, 'tool_call_result', { callId: 'call-1', result: 'ok', success: true });
-    insertEvent(msgId, 'final', { body: '你好', status: 'done' });
-  }
-
-  function assertLegacyFrameShape(frames: Array<Record<string, unknown>>): void {
-    expect(frames.length).toBeGreaterThan(0);
-    for (const f of frames) {
-      expect(LEGACY_KINDS).toContain(f.kind);
-      for (const k of FORBIDDEN_EXT_KEYS) expect(k in f).toBe(false);
-      expect('firstRowid' in f).toBe(false);
-    }
-  }
-
-  it('hub 1.14：tail 与帧页都不带新帧种 / 新字段（旧 hub 不认会被整批拒收）', async () => {
-    const { sessionId, msgId } = await seedGateSession('gate-old');
-    const { client, calls } = fakeClient({ protoVer: '1.14.0' });
-    const server = viewServerWith(client);
-    const sub = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId, wire: 2 }));
-    expect(sub.ok).toBe(true);
-    expect(sub.ok && sub.payload).toEqual({ ok: true, wire: 2 });
-
-    insertGateTurn(msgId);
-    await vi.advanceTimersByTimeAsync(45);
-    const tail = calls.find((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall;
-    expect(tail).toBeDefined();
-    assertLegacyFrameShape(tail.payload.frames ?? []);
-
-    const page = await server.handleViewRequest(req(VIEW_RPC.messages, {
-      workspaceName: 'gate-old', sessionId, fromSeq: 0, limit: 50, wire: 2,
-    }));
-    expect(page.ok).toBe(true);
-    if (!page.ok) return;
-    assertLegacyFrameShape((page.payload as { frames: Array<Record<string, unknown>> }).frames);
-  });
-
-  it('hub 1.15：同样的数据下 tail 与帧页出现 message 帧', async () => {
-    const { sessionId, msgId } = await seedGateSession('gate-new');
-    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client);
-    const sub = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId, wire: 2 }));
-    expect(sub.ok && sub.payload).toEqual({ ok: true, wire: 2 });
-
-    insertGateTurn(msgId);
-    await vi.advanceTimersByTimeAsync(45);
-    const tail = calls.find((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall;
-    expect(tail).toBeDefined();
-    const tailFrames = tail.payload.frames ?? [];
-    const tailMsgFrame = tailFrames.find((f) => f.kind === 'message');
-    expect(tailMsgFrame).toBeDefined();
-    expect(tailMsgFrame!.status).toBe('done');
-
-    const page = await server.handleViewRequest(req(VIEW_RPC.messages, {
-      workspaceName: 'gate-new', sessionId, fromSeq: 0, limit: 50, wire: 2,
-    }));
-    expect(page.ok).toBe(true);
-    if (!page.ok) return;
-    const pageFrames = (page.payload as { frames: Array<Record<string, unknown>> }).frames;
-    expect(pageFrames.some((f) => f.kind === 'message')).toBe(true);
-    for (const f of pageFrames) expect('firstRowid' in f).toBe(false);
-  });
-
-  it('agentLabel 注入：hub 1.15 下 agent 帧带 senderSlug / senderName；hub 1.14 不带', async () => {
-    const { sessionId, msgId } = await seedGateSession('gate-label');
-    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client, { agentLabel: () => ({ slug: 'x', name: 'X' }) });
-    await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId, wire: 2 }));
-
-    insertGateTurn(msgId);
-    await vi.advanceTimersByTimeAsync(45);
-    const tail = calls.find((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall;
-    const frames = tail?.payload.frames ?? [];
-    const text = frames.find((f) => f.kind === 'text');
-    expect(text).toMatchObject({ senderSlug: 'x', senderName: 'X' });
-  });
-
-  it('agentLabel 缺省：按本库成员表把 sender（agent_user_id）解析成 slug 与 name', async () => {
-    const wsId = await seedWorkspace('gate-default-label');
-    seedCustomDef('cust-label', 'Labeler');
-    seedMember('inst-label', wsId, 'cust-label');
-    const session = insertSession({ workspaceId: wsId, title: '缺省标签' });
-    const msgId = insertMessage(session.id, 'agent-inst-label');
-    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client);
-    await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId: session.id, wire: 2 }));
-
-    insertGateTurn(msgId);
-    await vi.advanceTimersByTimeAsync(45);
-    const tail = calls.find((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall;
-    const text = (tail?.payload.frames ?? []).find((f) => f.kind === 'text');
-    expect(text).toMatchObject({ senderSlug: 'labeler', senderName: 'Labeler' });
-  });
-
-  it('agentLabel 抛错：tick 不抛、帧照常上行且不带 senderSlug / senderName，并记 warn', async () => {
-    const { sessionId, msgId } = await seedGateSession('gate-throw');
-    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
-    const server = viewServerWith(client, {
-      agentLabel: () => {
-        throw new Error('boom');
-      },
-    });
-    await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId, wire: 2 }));
-
-    insertGateTurn(msgId);
-    await expect(vi.advanceTimersByTimeAsync(45)).resolves.toBeDefined();
-    const tail = calls.find((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall;
-    expect(tail).toBeDefined();
-    const frames = tail.payload.frames ?? [];
-    expect(frames.length).toBeGreaterThan(0);
-    for (const f of frames) {
-      expect('senderSlug' in f).toBe(false);
-      expect('senderName' in f).toBe(false);
-    }
-    expect(vi.mocked(logger.warn)).toHaveBeenCalled();
-  });
-
-  it('尾流不冻结：未终态帧首距游标超过单窗行数 → 帧仍闭合、后续新消息照常上行', async () => {
+  it('尾流不冻结：同一消息 2500 条 text_delta 未终态 → 正文帧照常上行；final 收敛；新消息照常上行', async () => {
     const wsId = await seedWorkspace('gate-freeze');
     const session = insertSession({ workspaceId: wsId, title: '尾流' });
     const msgId = insertMessage(session.id, 'agent');
-    const thinkingItems = Array.from({ length: 2500 }, (_, i) => ({
-      eventType: 'thinking_delta',
-      payload: { delta: `t${i}` },
-    }));
-    insertEventsBulk(msgId, thinkingItems);
-
-    const { client, calls } = fakeClient({ protoVer: '1.15.0' });
+    insertEventsBulk(
+      msgId,
+      Array.from({ length: 2500 }, (_, i) => ({
+        eventType: 'text_delta',
+        payload: { delta: `t${i};` },
+      })),
+    );
+    const { client, calls } = fakeClient();
     const server = viewServerWith(client);
     const sub = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId: session.id, wire: 2 }));
     expect(sub.ok && sub.payload).toEqual({ ok: true, wire: 2 });
 
-    insertEvent(msgId, 'final', { body: '', status: 'done' });
-    await vi.advanceTimersByTimeAsync(200);
-    const frameCalls = calls.filter((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall[];
-    expect(frameCalls.length).toBeGreaterThan(0);
-    const lastFrames = frameCalls[frameCalls.length - 1]!.payload.frames ?? [];
-    const messageFrame = lastFrames.find((f) => f.kind === 'message');
-    expect(messageFrame).toBeDefined();
-    expect(messageFrame!.status).toBe('done');
-    const thinkingFrame = lastFrames.find((f) => f.kind === 'thinking');
-    expect(thinkingFrame).toBeDefined();
-    expect(thinkingFrame!.streaming).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    const streamCalls = calls.filter((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall[];
+    expect(streamCalls.length).toBeGreaterThan(0);
+    const streamingFrame = streamCalls
+      .flatMap((c) => c.payload.frames ?? [])
+      .filter((f) => f.frameId === msgId)
+      .pop();
+    expect(streamingFrame).toBeDefined();
+    expect(streamingFrame!.streaming).toBe(true);
 
+    const beforeFinal = streamCalls.length;
+    insertEvent(msgId, 'final', { body: '完成', status: 'done' });
+    await vi.advanceTimersByTimeAsync(60);
+    const afterFinalCalls = calls.filter((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall[];
+    const finalFrame = afterFinalCalls
+      .slice(beforeFinal)
+      .flatMap((c) => c.payload.frames ?? [])
+      .filter((f) => f.frameId === msgId)
+      .pop();
+    expect(finalFrame).toBeDefined();
+    expect(finalFrame!.streaming).toBeUndefined();
+    expect(finalFrame!.content).toBe('完成');
+
+    const beforeNew = afterFinalCalls.length;
     const nextMsg = insertMessage(session.id, 'agent');
     insertEvent(nextMsg, 'text_delta', { delta: '新消息' });
     insertEvent(nextMsg, 'final', { body: '新消息', status: 'done' });
-    await vi.advanceTimersByTimeAsync(80);
+    await vi.advanceTimersByTimeAsync(60);
     const allFrameCalls = calls.filter((c) => 'frames' in (c.payload as TailFramesCall['payload'])) as unknown as TailFramesCall[];
-    const laterFrames = allFrameCalls.slice(frameCalls.length).flatMap((c) => c.payload.frames ?? []);
+    const laterFrames = allFrameCalls.slice(beforeNew).flatMap((c) => c.payload.frames ?? []);
     expect(laterFrames.some((f) => f.frameId === nextMsg && f.content === '新消息')).toBe(true);
   });
 

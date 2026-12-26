@@ -49,11 +49,10 @@ import {
   type ViewSessionSummary,
 } from './protocol';
 import { VIEW_WIRE } from './view-wire';
-import { VIEW_FRAME_EXT_REQUIRED_MINOR, type RemoteViewFrame } from './session-wire';
+import type { RemoteViewFrame } from './session-wire';
 import {
   aggregateFramesDetailed,
   aggregateTail,
-  type AgentLabel,
   type AggregatedFrame,
   type FrameEventRow,
 } from './view-frames';
@@ -82,8 +81,6 @@ export interface ViewServerOpts {
   settings: () => HubViewSettings;
   /** 轮询周期注入（测试用；默认 500ms） */
   tailTickMs?: number;
-  /** 帧页发言者标签解析（ext 打开时给 agent 帧带 senderSlug / senderName）；缺省按本库成员表解析 */
-  agentLabel?: (sender: string) => AgentLabel | null;
   /** 帧页单窗读取行数 / 尾部守卫窗口（测试可注入调小；默认 FRAME_ROWS_CAP = 2000） */
   rowWindowRows?: number;
 }
@@ -138,7 +135,7 @@ interface EventRow {
   payload_json: string;
 }
 
-/** 会话事件投影列（只读面单点；source 供 ext 帧定 owner 的 origin）。 */
+/** 会话事件投影列（只读面单点；source 透传保留）。 */
 const EVENT_SELECT_COLUMNS =
   'e.rowid AS seq, e.created_at AS at, e.message_id AS message_id, m.sender AS sender, m.source AS source, e.event_type AS event_type, e.payload_json AS payload_json';
 
@@ -223,27 +220,23 @@ function sessionMessagesEventsBefore(
     .all(sessionId, ...messageIds, beforeSeq, limit) as EventRow[];
 }
 
-/** 按消息分组取「这些消息在 beforeSeq 之前的最后一个事件类型」（SQLite GROUP BY + MAX(rowid) 裸列）。 */
-function lastMessageEventTypesBefore(
+/** 按消息分组取「这些消息里哪些在 beforeSeq 之前还有事件」（一条查询；底边未解决消息判定）。 */
+function messagesWithEventsBefore(
   sessionId: string,
   messageIds: string[],
   beforeSeq: number,
-): Map<string, string> {
-  if (messageIds.length === 0) return new Map();
+): Set<string> {
+  if (messageIds.length === 0) return new Set();
   const placeholders = messageIds.map(() => '?').join(',');
   const rows = getDb()
     .prepare(
-      `SELECT e.message_id AS message_id, e.event_type AS event_type, MAX(e.rowid) AS max_rowid
+      `SELECT e.message_id AS message_id
        FROM message_events e JOIN messages m ON m.id = e.message_id
-       WHERE m.session_id = ? AND e.message_id IN (${placeholders}) AND e.rowid < ?
+       WHERE m.session_id = ? AND e.rowid < ? AND e.message_id IN (${placeholders})
        GROUP BY e.message_id`,
     )
-    .all(sessionId, ...messageIds, beforeSeq) as Array<{
-    message_id: string;
-    event_type: string;
-    max_rowid: number;
-  }>;
-  return new Map(rows.map((r) => [r.message_id, r.event_type]));
+    .all(sessionId, beforeSeq, ...messageIds) as Array<{ message_id: string }>;
+  return new Set(rows.map((r) => r.message_id));
 }
 
 /** 会话当前最大事件 rowid（无事件 = 0）。 */
@@ -291,7 +284,7 @@ function sessionEventsTail(sessionId: string, cap: number): EventRow[] {
   return sessionEvents(sessionId, Math.max(0, maxSeq - cap), '>', cap);
 }
 
-/** DB 行 → 聚合输入行（payload 解包；损坏载荷置 null 由聚合层跳过；source 透传给 ext 判定 owner origin）。 */
+/** DB 行 → 聚合输入行（payload 解包；损坏载荷置 null 由聚合层跳过；source 透传保留）。 */
 function toFrameEventRow(r: EventRow): FrameEventRow {
   const source = r.source ?? undefined;
   try {
@@ -299,21 +292,6 @@ function toFrameEventRow(r: EventRow): FrameEventRow {
   } catch {
     return { seq: r.seq, at: r.at, messageId: r.message_id, sender: r.sender, source, eventType: r.event_type, payload: null };
   }
-}
-
-/** 缺省发言者标签解析：sender = messages.sender（成员 agent_user_id）→ 定义的 slug 与 name。 */
-function resolveDefaultAgentLabel(sender: string): AgentLabel | null {
-  const row = getDb()
-    .prepare(
-      `SELECT d.slug AS slug, d.name AS name
-       FROM workspace_agent_members a
-       JOIN agent_definitions d ON d.id = a.agent_definition_id
-       WHERE a.agent_user_id = ?
-       LIMIT 1`,
-    )
-    .get(sender) as { slug: string; name: string } | undefined;
-  if (!row) return null;
-  return { slug: row.slug, name: row.name };
 }
 
 /** 内部帧剥掉开窗旁路 firstRowid（上线帧不带） */
@@ -346,38 +324,11 @@ export class ViewServer {
   private timer: NodeJS.Timeout | null = null;
   private readonly tailTickMs: number;
   private readonly rowWindowRows: number;
-  private readonly labelResolver: (sender: string) => AgentLabel | null;
 
   constructor(private readonly opts: ViewServerOpts) {
     this.tailTickMs = opts.tailTickMs ?? TAIL_TICK_MS;
     // 至少 2 行：尾部守卫窗口 = maxSeq - rowWindowRows + 2 才恒包含最新一行（rowWindowRows=1 时窗口起点落在 maxSeq 之后）
     this.rowWindowRows = Math.max(2, opts.rowWindowRows ?? ViewServer.FRAME_ROWS_CAP);
-    this.labelResolver = opts.agentLabel ?? resolveDefaultAgentLabel;
-  }
-
-  /** ext 版本门单点：新帧种 / 新字段只在 hub 协议 ≥ 1.15 且连接已知时发（旧 hub 会对未知 kind 整批拒收）。 */
-  private frameExtEnabled(client: HubClient | null): boolean {
-    return client !== null && protocolSupports(client.hubProtoVer() ?? '', VIEW_FRAME_EXT_REQUIRED_MINOR);
-  }
-
-  /** 单拍 / 单页一次性的标签解析器：按 sender 记忆化，解析抛错按 null 处理并 warn（不拖垮 tick / 帧页）。 */
-  private makeAgentLabeler(): (sender: string) => AgentLabel | null {
-    const cache = new Map<string, AgentLabel | null>();
-    return (sender: string) => {
-      if (cache.has(sender)) return cache.get(sender) ?? null;
-      let label: AgentLabel | null = null;
-      try {
-        label = this.labelResolver(sender);
-      } catch (err) {
-        logger.warn('查看帧发言者标签解析失败', {
-          sender,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        label = null;
-      }
-      cache.set(sender, label);
-      return label;
-    };
   }
 
   /** view.* 八方法 responder 入口（hub 定向 req → 组装/登记 → res）。 */
@@ -426,10 +377,7 @@ export class ViewServer {
           const afterSeq = typeof p.afterSeq === 'number' && Number.isInteger(p.afterSeq) && p.afterSeq >= 0
             ? p.afterSeq
             : null;
-          return {
-            ok: true,
-            payload: this.assembleFramePage(sessionId, fromSeq, limit, afterSeq, this.frameExtEnabled(hubClient)),
-          };
+          return { ok: true, payload: this.assembleFramePage(sessionId, fromSeq, limit, afterSeq) };
         }
         return { ok: true, payload: this.assembleMessages(sessionId, fromSeq, limit) };
       }
@@ -452,7 +400,7 @@ export class ViewServer {
         const wireOk = p.wire === 2
           && client !== null
           && protocolSupports(client.hubProtoVer() ?? '', VIEW_FRAME_REQUIRED_MINOR);
-        this.subscribe(sessionId, wireOk ? 2 : undefined, wireOk && this.frameExtEnabled(client));
+        this.subscribe(sessionId, wireOk ? 2 : undefined);
         return { ok: true, payload: wireOk ? { ok: true, wire: 2 } : { ok: true } };
       }
       case VIEW_RPC.unsubscribe: {
@@ -626,19 +574,20 @@ export class ViewServer {
    * （fromSeq>0 = loadEarlier；fromSeq=0 = 最新一页）。
    * 帧从 aggregateFramesDetailed 取得（带窗口相对 firstRowid）——上线前剥掉 firstRowid。
    * 已知局限：单条消息的事件数超过单次请求总预算（rowWindowRows × FRAME_PAGE_SCAN_WINDOWS）
-   * 时，该消息及其之前的更早历史按到头处理（该页返回空帧且 hasMore: false，调用方收口）。
+   * 时，该消息及其之前的更早历史按到头处理（该页返回空帧且 hasMore: false，调用方收口）；
+   * 预算用尽时仍有未解决（在窗口首行之前还有事件）消息的，这些消息的正文帧整条不返回，
+   * 其余整帧照常。
    */
   private assembleFramePage(
     sessionId: string,
     fromSeq: number,
     limit: number,
     afterSeq: number | null = null,
-    ext = false,
   ): { frames: RemoteViewFrame[]; hasMore: boolean } {
     if (afterSeq !== null && afterSeq > 0) {
-      return this.assembleFramePageForward(sessionId, afterSeq, limit, ext);
+      return this.assembleFramePageForward(sessionId, afterSeq, limit);
     }
-    return this.assembleFramePageBackward(sessionId, fromSeq, limit, ext);
+    return this.assembleFramePageBackward(sessionId, fromSeq, limit);
   }
 
   /**
@@ -656,9 +605,7 @@ export class ViewServer {
     sessionId: string,
     afterSeq: number,
     limit: number,
-    ext: boolean,
   ): { frames: RemoteViewFrame[]; hasMore: boolean } {
-    const agentLabel = this.makeAgentLabeler();
     const budget = this.rowWindowRows * FRAME_PAGE_SCAN_WINDOWS;
     let rows: EventRow[] = [];
     let lastSeq = afterSeq;
@@ -720,7 +667,7 @@ export class ViewServer {
         rows = rows.concat(chunk);
       }
 
-      const detailed = aggregateFramesDetailed(rows.map(toFrameEventRow), { ext, agentLabel });
+      const detailed = aggregateFramesDetailed(rows.map(toFrameEventRow));
       let candidatesFrames = detailed.filter((f) => f.seq > afterSeq);
       if (incompleteMessages.size > 0) {
         const msgByRowid = new Map(rows.map((r) => [r.seq, r.message_id]));
@@ -764,11 +711,15 @@ export class ViewServer {
    * 横跨 fromSeq 的生命周期帧会随前探聚成终态返回——重复的生命周期帧无害（调用方按行
    * id 幂等、status 只朝终态走），不额外剔除（否则页边界拆开同消息帧组时会误删调用方
    * 从未拿到过的生命周期帧）。
-   * 底边第二道判定（穿插消息）：正文 / 用户帧归属的消息若在窗口首行之前还有事件、且其中
-   * 最后一个事件类型是 text_delta，说明这段正文是从窗口之前续过来的——新帧在窗口内的
-   * firstRowid 可能仍大于窗口首行（首行属别的消息）、第一道边界判定认不出它，按此判定
-   * 丢弃并续读；读到会话开头它自然整帧。frameId 取 # 之前为归属消息 id（msg: / think:
-   * 生命周期与思考帧不带正文不丢；工具帧只有 start 在窗口里才成帧、天然整帧不丢）。
+   * 底边整消息规则（穿插消息）：每聚合一窗，取所有正文帧（text / user，不含工具帧，
+   * 不含 msg: / think: 前缀的帧）的归属消息 id（frameId 取 # 之前）；一条按消息分组的
+   * 查询判断这些消息里哪些在窗口首行之前还有事件——查得到的是未解决消息（它的段可能
+   * 被截，且聚合器的段号是窗口相对的：窗口切掉前面的工具边界时后面的段会被标成段 0）。
+   * 只要还有未解决消息就不因 limit 退出，继续向下续读一窗重新聚合，直到没有未解决消息、
+   * 或读到会话开头（那时它们自然整帧）、或预算用尽。预算用尽时仍有未解决消息：这些
+   * 消息的正文帧整条不返回（局限写入 assembleFramePage 文档注释），其余整帧照常；
+   * 没有未解决消息时才按 limit 切页。原第一道（firstRowid <= windowFirst）与第二道
+   * （最后事件 text_delta）都被这条规则涵盖，已删除，不两套并存。
    * 残余情形：一条帧静默超过前探长度之后才继续（它的 seq 仍 < fromSeq）还会以半帧返回，
    * 由调用方投影器的守卫兜底（不为它做更复杂的查询）。
    */
@@ -776,15 +727,14 @@ export class ViewServer {
     sessionId: string,
     fromSeq: number,
     limit: number,
-    ext: boolean,
   ): { frames: RemoteViewFrame[]; hasMore: boolean } {
-    const agentLabel = this.makeAgentLabeler();
     const budget = this.rowWindowRows * FRAME_PAGE_SCAN_WINDOWS;
     let rows: EventRow[] = [];
     let bound: number | null = fromSeq > 0 ? fromSeq : null;
     let inclusive = true;
     let windowAtStart = false;
     let detailed: AggregatedFrame[] = [];
+    let unresolvedMessages = new Set<string>();
     // 前探段（仅向后页）：只看 rowid > fromSeq 的第一批事件，参与聚合但不进「更早行」计数
     const lookahead: EventRow[] =
       fromSeq > 0
@@ -797,6 +747,7 @@ export class ViewServer {
       const chunk = sessionEventsBefore(sessionId, bound, inclusive, cap);
       if (chunk.length === 0) {
         windowAtStart = rows.length === 0 || !hasSessionEventBefore(sessionId, rows[0]!.seq);
+        if (windowAtStart) unresolvedMessages = new Set();
         break;
       }
       rows = chunk.concat(rows);
@@ -806,11 +757,9 @@ export class ViewServer {
       windowAtStart = !hasSessionEventBefore(sessionId, windowFirst);
 
       const aggregateRows = lookahead.length > 0 ? rows.concat(lookahead) : rows;
-      detailed = aggregateFramesDetailed(aggregateRows.map(toFrameEventRow), { ext, agentLabel });
+      detailed = aggregateFramesDetailed(aggregateRows.map(toFrameEventRow));
       if (fromSeq > 0) detailed = detailed.filter((f) => f.seq < fromSeq);
       if (!windowAtStart) {
-        detailed = detailed.filter((f) => f.firstRowid > windowFirst);
-        // 底边第二道：窗口首行之前最近事件是 text_delta 的归属消息，其正文帧是从窗口前续过来的半帧
         const owningMessages = new Set<string>();
         for (const f of detailed) {
           if (f.kind !== 'text' && f.kind !== 'user') continue;
@@ -818,24 +767,29 @@ export class ViewServer {
           const owner = f.frameId.split('#')[0];
           if (owner) owningMessages.add(owner);
         }
-        if (owningMessages.size > 0) {
-          const lastTypes = lastMessageEventTypesBefore(sessionId, [...owningMessages], windowFirst);
-          const continued = new Set<string>();
-          for (const owner of owningMessages) {
-            if (lastTypes.get(owner) === 'text_delta') continued.add(owner);
-          }
-          if (continued.size > 0) {
-            detailed = detailed.filter((f) => {
-              if (f.kind !== 'text' && f.kind !== 'user') return true;
-              if (f.frameId.startsWith('msg:') || f.frameId.startsWith('think:')) return true;
-              const owner = f.frameId.split('#')[0];
-              return owner === undefined || !continued.has(owner);
-            });
-          }
-        }
+        unresolvedMessages = messagesWithEventsBefore(sessionId, [...owningMessages], windowFirst);
+      } else {
+        unresolvedMessages = new Set();
+      }
+
+      // 有未解决消息时不因 limit 退出（被丢帧的 seq 可能高于本页最小 seq，提前切页会让它
+      // 永远不可达）：预算内向下续读一窗重新聚合，回到未解决判定
+      if (unresolvedMessages.size > 0) {
+        if (rows.length >= budget) break;
+        continue;
       }
 
       if (detailed.length >= limit || windowAtStart || rows.length >= budget) break;
+    }
+
+    // 预算用尽仍有未解决消息：这些消息的正文帧整条不返回，其余整帧照常
+    if (unresolvedMessages.size > 0) {
+      detailed = detailed.filter((f) => {
+        if (f.kind !== 'text' && f.kind !== 'user') return true;
+        if (f.frameId.startsWith('msg:') || f.frameId.startsWith('think:')) return true;
+        const owner = f.frameId.split('#')[0];
+        return owner === undefined || !unresolvedMessages.has(owner);
+      });
     }
 
     const page = detailed.length > limit ? detailed.slice(detailed.length - limit) : detailed;
@@ -860,7 +814,7 @@ export class ViewServer {
    *  已帧形态订阅后 legacy 重订保持帧形态（tail 分流一致性优先于请求序）。
    *  帧形态订阅同时种子 openStarts（终审 C3c）：全量聚合一次找出「订阅锚点之前
    *  已开始、尚未终态」的帧——否则首个 tick 只读到锚点后的增量，流式帧快照缺前缀。 */
-  private subscribe(sessionId: string, wire?: 2, ext = false): void {
+  private subscribe(sessionId: string, wire?: 2): void {
     const existing = this.watchers.get(sessionId);
     if (existing) {
       if (wire === 2) existing.wire = 2;
@@ -869,9 +823,9 @@ export class ViewServer {
     const maxSeq = sessionMaxSeq(sessionId);
     let openStarts = new Map<string, number>();
     if (wire === 2 && maxSeq > 0) {
-      // openStarts 种子仍读尾窗（不回退成全量聚合）：ext 打开时把未终态 message / thinking 帧一并种上
+      // openStarts 种子仍读尾窗（不回退成全量聚合）
       const rows = sessionEventsTail(sessionId, ViewServer.FRAME_ROWS_CAP).map(toFrameEventRow);
-      openStarts = new Map(aggregateTail(rows, { ext }).openStarts);
+      openStarts = new Map(aggregateTail(rows).openStarts);
     }
     this.watchers.set(sessionId, { sessionId, cursor: maxSeq, ...(wire === 2 ? { wire } : {}), openStarts });
     this.ensureTimer();
@@ -955,10 +909,9 @@ export class ViewServer {
     if (rows.length === 0) return;
     if (!allowed) return;
     if (!client || client.state() !== 'online') return;
-    const ext = this.frameExtEnabled(client);
-    const agg = aggregateTail(rows.map(toFrameEventRow), { ext, agentLabel: this.makeAgentLabeler() });
+    const agg = aggregateTail(rows.map(toFrameEventRow));
     const lastSeq = rows[rows.length - 1]!.seq;
-    // 全部行被裁剪（如纯 thinking 批 ext 关闭）——无帧可发但仍可安全推游标（只朝前）
+    // 全部行被裁剪（如纯 thinking 批）——无帧可发但仍可安全推游标（只朝前）
     if (agg.frames.length === 0) {
       w.cursor = Math.max(w.cursor, lastSeq);
       w.openStarts = new Map();
