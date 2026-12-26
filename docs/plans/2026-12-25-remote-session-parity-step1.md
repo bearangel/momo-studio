@@ -489,6 +489,7 @@
      - 其余 `insertMessage`：`sender = remoteSenderOf(head, binding.nodeId)`、`source:'hub'`、`streamSessionId = 's-remote-' + head.id`、`parentStreamSessionId` 空、`workspaceId = ports.workspaceIdOfSession(binding.sessionId)`、流式时 `body` 为空串、终态时 `body` 取头。`createdAt` 的规则：`firstSync` → 对端时间；否则游标 `cursor` 初值 = `maxMessageCreatedAt(sessionId) ?? 0`，`createdAt = head.createdAt > cursor ? head.createdAt : cursor + 1`，写完 `cursor = createdAt`。
   2. **再按 `seq` 升序逐事件落**：跳过 `direct_body`；该消息在本地没有行 → 跳过；`seq <= lastRemoteSeqOf(messageId)`（同一次调用内按消息缓存并随写入推进）→ 跳过；否则 `appendEvent({ messageId, eventType, payload: { ...payload, mirror: true, remoteSeq: seq } })`。
   3. 返回 `{ maxSeq, touchedMessageIds }`——`touchedMessageIds` = 本次新建、更新或落了事件的消息 id（去重，保持出现顺序）。
+  4. **对端的嵌套子 agent 行平铺复制**：对端团队会话里子 agent 的回复在子节点上是 `parent_stream_session_id` 非空的嵌套行；消息头不带这层信息，复制出来的一律是平铺行（`parentStreamSessionId` 恒空、`sender` 按该行自己的实例解析成 `remote-agent:<slug>`），按时间顺序各自成组——工具事件里的派发嵌套标记已在子节点出口剥掉，主节点不做嵌套渲染（已知限制，设计 §11）。
 
 - [ ] **Step 4: 跑测试确认通过**；仓库根 `npx pnpm@9.0.0 typecheck` 退 0；`grep -rn "remote_thinking\|VIEW_FRAME_EXT_REQUIRED_MINOR" electron/src renderer/src electron/tests` 输出为空。
 
