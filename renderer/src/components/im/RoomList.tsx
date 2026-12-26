@@ -36,6 +36,8 @@ import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useThemeStore } from '../../stores/theme.store';
 import { ipc } from '../../ipc/client';
+import { isRemoteSession, remoteOnline } from '../../lib/remote-session';
+import { useHubPresence } from '../../lib/use-remote-session-hub';
 import { PromptDialog } from '../common/PromptDialog';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { EmptyState } from '../ui/EmptyState';
@@ -207,16 +209,22 @@ interface SessionItemProps {
  *  （h-9 · mx-1.5/my-0.5 · rounded-md），hover/active 整行圆角底色高亮；
  *  无 hover 工具条——全部操作走右键菜单；类型图标 14px + Pin 10px 徽标 +
  *  圆点 6px 保留（v2.2 图标极简约束）。多选改造：selected 态 + 可拖拽。 */
-/** D10 会话行状态信号（2026-11-19）派生：执行中（流/任务）与未读 */
+/** D10 会话行状态信号（2026-11-19）派生：执行中（流/任务）与未读。
+ *  远端会话（任务 12，设计 §7.7）：执行中指示只在对端在线时生效——streaming
+ *  镜像行在对端离线时照旧存在，脉冲不闪谎报；本机行不受 hub 状态影响
+ *  （remoteOnline 对本地会话恒假，先判 isRemote 才不会把本地执行中压掉）。 */
 function deriveRowSignals(input: {
   session: SessionSummary;
   streamingSessions: ReadonlySet<string>;
   taskRunningSessionIds: ReadonlySet<string>;
   readAtMap: Readonly<Record<string, number>>;
+  /** 列表层的 hub 侧快照（useHubPresence 单次挂载，逐行判定共用） */
+  hub: { online: boolean; nodeIds: ReadonlySet<string> };
 }): { streaming: boolean; unread: boolean } {
-  const { session, streamingSessions, taskRunningSessionIds, readAtMap } = input;
+  const { session, streamingSessions, taskRunningSessionIds, readAtMap, hub } = input;
+  const running = streamingSessions.has(session.id) || taskRunningSessionIds.has(session.id);
   const streaming =
-    streamingSessions.has(session.id) || taskRunningSessionIds.has(session.id);
+    running && (!isRemoteSession(session) || remoteOnline(session, hub));
   const unread =
     session.lastMessageAt != null && session.lastMessageAt > (readAtMap[session.id] ?? 0);
   return { streaming, unread };
@@ -511,6 +519,9 @@ export function RoomList() {
   const attentionBySession = useHumanStore((s) => s.attentionBySession);
   const refreshAttention = useHumanStore((s) => s.refreshAttention);
   const initHumanSubscriptions = useHumanStore((s) => s.initSubscriptions);
+  // 远端会话行「执行中」脉冲的 hub 侧快照（任务 12）：列表层挂载一次、逐行判定共用，
+  // 不每行一个 hook（lib/use-remote-session-hub 的 useHubPresence）
+  const hubPresence = useHubPresence();
 
   const [renaming, setRenaming] = useState<{ sessionId: string; oldTitle: string } | null>(null);
   // 等待 ConfirmDialog 二次确认的解散目标（null = 对话框未开）
@@ -955,7 +966,13 @@ export function RoomList() {
   };
 
   const renderSessionItem = (session: SessionSummary, showGroupBadge: boolean, inGroupCard = false) => {
-    const signals = deriveRowSignals({ session, streamingSessions, taskRunningSessionIds, readAtMap });
+    const signals = deriveRowSignals({
+      session,
+      streamingSessions,
+      taskRunningSessionIds,
+      readAtMap,
+      hub: { online: hubPresence.hubOnline, nodeIds: hubPresence.nodeIds },
+    });
     return (
     <SessionItem
       key={session.id}
@@ -1204,7 +1221,11 @@ export function RoomList() {
           onMove={() => setMoving([menu.session])}
           onRename={() => setRenaming({ sessionId: menu.session.id, oldTitle: menu.session.title })}
           onClone={
-            menu.session.kind === 'chat' ? () => void handleCloneSession(menu.session) : undefined
+            // 用相同成员新开会话（spec 2026-12-14 §3.4）：仅普通 chat 会话；远端绑定
+            // 会话（任务 12，设计 §7.7）不出现——成员在对端节点，本机没有可复制的班底
+            menu.session.kind === 'chat' && !isRemoteSession(menu.session)
+              ? () => void handleCloneSession(menu.session)
+              : undefined
           }
           onDissolve={() => setDissolving({ sessionId: menu.session.id, title: menu.session.title })}
           onClose={() => setMenu(null)}

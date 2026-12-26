@@ -266,11 +266,16 @@ export function MiddlePanel() {
               <SessionModelChip session={activeSession} />
             )}
             <span className="flex-1" />
-            {activeSessionId && <RoomToolBudgetBadge sessionId={activeSessionId} />}
+            {/* 本机车道 / 预算数据（任务 12，设计 §7.7）：远端绑定会话不渲染——
+                预算徽标与在途面板读的都是本机运行时的车道与配额，远端会话没有
+                这些数据；导出按钮与任务进度入口照常 */}
+            {activeSessionId && !isRemoteSession(activeSession) && (
+              <RoomToolBudgetBadge sessionId={activeSessionId} />
+            )}
             {activeSessionId && <ExportChatButton sessionId={activeSessionId} />}
             {activeSessionId && <TaskProgressButton sessionId={activeSessionId} />}
-            {/* P2-D：在途子任务面板入口（2s 轮询 + 单链取消，spec 2026-10-13 §9） */}
-            {activeSessionId && <InFlightPanel sessionId={activeSessionId} />}
+            {/* P2-D：在途子任务面板入口（2s 轮询 + 单链取消，spec 2026-10-13 §9）——远端会话不渲染 */}
+            {activeSessionId && !isRemoteSession(activeSession) && <InFlightPanel sessionId={activeSessionId} />}
           </div>
           {localExecution && executionTask !== null && activeSessionId ? (
             <LocalAcceptanceNotice sessionId={activeSessionId} taskId={executionTask.id} />

@@ -194,10 +194,12 @@ export const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineEr
             stream.error && <StreamErrorBox error={stream.error} />}
           {/* 变更 chip（AL-R30）：与改动前的气泡同位同行级——该行内容底部、
               下一行之前；条件与气泡一致（不在输出中且非 aborted）。纯正文行
-              走静态气泡口径，不挂（气泡今天的静态分支同样不挂） */}
-          {stream.status !== 'streaming' && stream.status !== 'aborted' && (
-            <ChangesChip message={message} />
-          )}
+              走静态气泡口径，不挂（气泡今天的静态分支同样不挂）。镜像行
+              （source='hub'，任务 12）不挂——镜像行的变更账在对端，本机恒空，
+              省一次 journal.list 懒查 */}
+          {message.source !== 'hub' &&
+            stream.status !== 'streaming' &&
+            stream.status !== 'aborted' && <ChangesChip message={message} />}
         </>
       ) : (
         // 静态正文走 A3 懒渲染（spec 2026-12-13 §2.4 A3）：纯文本降级 → 视口命中

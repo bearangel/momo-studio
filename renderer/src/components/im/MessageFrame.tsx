@@ -6,6 +6,7 @@
 import type { ReactNode } from 'react';
 import { cn } from '../../lib/cn';
 import { formatHHmm } from '../../lib/time';
+import { useRemoteSenderAvatar } from '../../lib/useBotNames';
 import { avatarEmoji, shortName } from './avatars';
 
 // 兼容 re-export（2026-11-13 实现下沉 lib/time）：既有 import 方不破——
@@ -66,6 +67,9 @@ export function MessageFrame({
   compact = false,
   children,
 }: Props) {
+  // 镜像行头像（任务 12，设计 §7.7）：远端发送者取本地同 slug 成员的 iconEmoji，
+  // 取不到回落 avatarEmoji 的稳定哈希——hook 先于 compact 早退（rules of hooks）
+  const senderAvatar = useRemoteSenderAvatar(sender);
   if (compact) {
     // 紧凑形态：无头像、无名字/时间行、无气泡底色与内边距（容器负责分隔与留白）
     return (
@@ -81,7 +85,7 @@ export function MessageFrame({
       style={{ minWidth: 0, overflow: 'hidden' }}
     >
       <div className="w-8 h-8 shrink-0 rounded-full bg-surface-2 flex items-center justify-center text-base select-none">
-        {avatarEmoji(sender)}
+        {senderAvatar ?? avatarEmoji(sender)}
       </div>
       <div
         className={cn('flex flex-col gap-0.5', isSelf ? 'items-end' : 'items-start')}

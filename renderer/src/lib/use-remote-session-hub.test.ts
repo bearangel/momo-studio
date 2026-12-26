@@ -11,7 +11,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import type { HubStatus } from '../ipc/types';
-import { useRemoteSessionHub } from './use-remote-session-hub';
+import { useRemoteSessionHub, useHubPresence } from './use-remote-session-hub';
 
 const PEER_NODE_ID = 'node-abcd1234';
 
@@ -356,5 +356,65 @@ describe('useRemoteSessionHub · 本地会话（remote 为 null）', () => {
     expect(result.current.sendCapable).toBe(false);
     expect(mockApi.hub.getStatus).not.toHaveBeenCalled();
     expect(mockApi.hub.onStateChanged).not.toHaveBeenCalled();
+  });
+});
+
+// ── useHubPresence（任务 12）：列表层（RoomList）无会话语境的 hub 侧快照 ──────
+// 只取连接状态与在线节点集合（逐行 remoteOnline(row, { online, nodeIds }) 判定），
+// 不拉 groupList（对端版本判定用的 WS 往返，列表不需要）。
+describe('useHubPresence · 列表层的 hub 侧快照（任务 12）', () => {
+  it('本地读到达 → hubOnline / nodeIds 落地；不拉 groupList；订阅推送就地生效', async () => {
+    let presenceCb: ((e: { kind: 'online' | 'offline'; nodeId: string }) => void) | null = null;
+    mockApi.hub.onNodePresence.mockImplementation((cb: typeof presenceCb) => {
+      presenceCb = cb;
+      return () => {};
+    });
+    armLocalReads({ onlineNodeIds: ['node-a'] });
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+
+    const { result } = renderHook(() => useHubPresence());
+    expect(result.current.loaded).toBe(false);
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.hubOnline).toBe(true);
+    expect(result.current.nodeIds.has('node-a')).toBe(true);
+    // 列表层不碰 groupList（对端版本判定用不到）
+    expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+
+    // 节点上下线推送就地增删集合（列表行逐行判定随它翻转）
+    await act(async () => {
+      presenceCb?.({ kind: 'online', nodeId: 'node-b' });
+    });
+    expect(result.current.nodeIds.has('node-b')).toBe(true);
+    await act(async () => {
+      presenceCb?.({ kind: 'offline', nodeId: 'node-a' });
+    });
+    expect(result.current.nodeIds.has('node-a')).toBe(false);
+  });
+
+  it('状态事件：断线 → hubOnline 翻假；重连（online 事件）保持已加载并重取快照', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    armLocalReads({ onlineNodeIds: ['node-a'] });
+    const { result } = renderHook(() => useHubPresence());
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    expect(result.current.hubOnline).toBe(false);
+
+    await act(async () => {
+      stateCb?.({ state: 'online', hubProtoVer: '1.15.0' });
+    });
+    expect(result.current.hubOnline).toBe(true);
+    expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(2);
   });
 });

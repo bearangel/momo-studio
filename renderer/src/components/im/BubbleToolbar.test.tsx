@@ -7,7 +7,7 @@
 //   - canUndo=false（如 aborted）→ 仅复制
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import type { ImMessage } from '../../ipc/types';
+import type { ImMessage, SessionSummary } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { BubbleToolbar } from './BubbleToolbar';
 
@@ -98,5 +98,52 @@ describe('BubbleToolbar — 动作簇', () => {
     render(<BubbleToolbar message={makeMessage()} canUndo />);
     expect(screen.getByRole('button', { name: /复制/ })).toBeInTheDocument();
     expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
+  });
+});
+
+// ── 远端会话撤回闸（任务 12，设计 §7.7：撤回是本机整组事务——镜像行撤的是对端
+// 的数据，远端会话不渲染撤回入口；复制照常）────────────────────────────────
+describe('BubbleToolbar — 远端会话撤回闸（任务 12）', () => {
+  const remoteSummary = {
+    id: 'ses-remote',
+    workspaceId: 'ws-1',
+    title: 'r',
+    kind: 'chat',
+    members: [],
+    remote: {
+      origin: 'delegation',
+      groupId: 'g-1',
+      nodeId: 'n1',
+      nodeName: '办公机',
+      workspaceName: '投标项目部',
+      state: 'live',
+      agents: [],
+    },
+  } as unknown as SessionSummary;
+
+  beforeEach(() => {
+    useSessionStore.setState({
+      activeSessionId: 'ses-remote',
+      messagesBySession: new Map([['ses-remote', [makeMessage({ sessionId: 'ses-remote' })]]]),
+      sessions: [remoteSummary],
+      eventsByMessage: new Map(),
+    });
+  });
+
+  it('远端会话 canUndo=true → 不渲染撤回按钮，复制照常', () => {
+    render(<BubbleToolbar message={makeMessage({ sessionId: 'ses-remote' })} canUndo />);
+    expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /复制/ })).toBeInTheDocument();
+  });
+
+  it('非远端会话（同夹具、无 remote）→ 撤回按钮照常（对照）', () => {
+    useSessionStore.setState({
+      activeSessionId: 'ses-1',
+      messagesBySession: new Map([['ses-1', [makeMessage()]]]),
+      sessions: [],
+      eventsByMessage: new Map(),
+    });
+    render(<BubbleToolbar message={makeMessage()} canUndo />);
+    expect(screen.getByTestId('turn-undo-button')).toBeInTheDocument();
   });
 });

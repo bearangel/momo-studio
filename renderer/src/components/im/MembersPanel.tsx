@@ -15,6 +15,10 @@
 // 该行第二行容器、整体向左展开（面板贴近窗口右缘；与确认过的预览截图一致）；底部固定一条
 // 「N 个成员临时切换」+「全部恢复默认」（没有成员时禁用——空数组会被主进程拒）。
 // 徽标文案「Leader」→「主智能体」（保留 Crown）。本面板是管理面：不可用成员的模型控件照常可点。
+//
+// 远端会话（任务 12，设计 §7.7）：只读列出对端智能体（remote.agents，队长在前）——
+// 显示名字与对端给的模型名，没有模型控件、没有「全部恢复默认」底条、没有空态；
+// 本机成员表对远端会话恒空，启动 / 停止 / 移除类控件不适用（本面板也不提供）。
 import { useRef, useState, type ReactElement } from 'react';
 import { Bot, ChevronDown, Cpu, Crown, RotateCcw } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
@@ -36,6 +40,11 @@ export function MembersPanel(): ReactElement {
   const members = useSessionStore((s) => s.members);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const loadMembers = useSessionStore((s) => s.loadMembers);
+  // 激活会话的 remote 投影（本地会话恒 null）——远端只读分支的判定键。
+  // sessions 未载入的轻量语境按本地会话处理（?. 兜底）
+  const remote = useSessionStore((s) =>
+    s.activeSessionId === null ? null : s.sessions?.find((x) => x.id === s.activeSessionId)?.remote ?? null,
+  );
   const { apply: applyOverride, pending } = useModelOverride();
   const [openInstanceId, setOpenInstanceId] = useState<string | null>(null);
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
@@ -58,6 +67,48 @@ export function MembersPanel(): ReactElement {
     // 无条件后台重拉当前会话成员（先渲染缓存、异步对齐）：空会话上删供应商会清掉临时行却不落提示行
     if (activeSessionId !== null) void loadMembers(activeSessionId);
   };
+
+  // ── 远端会话：只读列出对端智能体（队长在前；面板壳与本地同款定值）─────────
+  // 放在全部 hook 之后（rules of hooks）：远端分支不调任何写面 hook
+  if (remote !== null) {
+    const leadersFirst = [...remote.agents].sort((a, b) => Number(b.isLeader) - Number(a.isLeader));
+    return (
+      <aside className="absolute right-0 top-0 bottom-0 z-30 flex w-72 flex-col border-l border-subtle bg-surface-1 shadow-lg">
+        <div className="shrink-0 border-b border-subtle px-3 py-2 text-xs text-tertiary">
+          成员（{remote.agents.length}）
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto" data-testid="members-panel-body">
+          {leadersFirst.map((a) => (
+            <div key={a.slug} data-testid="member-row" className="px-3 py-2 text-sm text-secondary">
+              <div className="flex items-center gap-2">
+                <span className="shrink-0">
+                  <Bot size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
+                </span>
+                <span className="truncate flex-1">{a.name}</span>
+                {a.isLeader && (
+                  <span
+                    data-testid="leader-badge"
+                    className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-accent-600 dark:text-accent-300"
+                  >
+                    <Crown size={10} strokeWidth={1.75} className="shrink-0" aria-hidden />
+                    主智能体
+                  </span>
+                )}
+              </div>
+              {/* 第二行：对端给的模型名（只读——没有控件、没有浮层；对端未配置 → 「未配置」，
+                  与本地行的 NO_MODEL_LABEL 同一份文案） */}
+              <div className="mt-1 flex pl-5">
+                <span className="inline-flex items-center gap-1 text-xs text-tertiary">
+                  <Cpu size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
+                  <span className="min-w-0 truncate">{a.modelName ?? NO_MODEL_LABEL}</span>
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <aside className="absolute right-0 top-0 bottom-0 z-30 flex w-72 flex-col border-l border-subtle bg-surface-1 shadow-lg">

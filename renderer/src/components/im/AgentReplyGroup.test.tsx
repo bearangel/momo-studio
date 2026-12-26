@@ -516,9 +516,10 @@ describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
     };
   }
 
-  /** 有富内容的终态行（走 AgentStreamSegments 分支——chip 的挂载语境，条件与气泡同源） */
-  function richRow(id: string, ssi: string, status: 'done' | 'streaming' | 'aborted', text: string): ImMessage {
-    const row = makeMsg({ id, body: '', streamSessionId: ssi, workspaceId: 'ws-1' });
+  /** 有富内容的终态行（走 AgentStreamSegments 分支——chip 的挂载语境，条件与气泡同源）；
+   *  source 覆盖（默认 local）供镜像行用例构造 source='hub' 的行 */
+  function richRow(id: string, ssi: string, status: 'done' | 'streaming' | 'aborted', text: string, source: ImMessage['source'] = 'local'): ImMessage {
+    const row = makeMsg({ id, body: '', streamSessionId: ssi, workspaceId: 'ws-1', source });
     useStreamStore.setState({
       streams: new Map([
         ...Array.from(useStreamStore.getState().streams.entries()),
@@ -562,6 +563,16 @@ describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
     const aborted = richRow('m-a', 'ss-a', 'aborted', '被中断');
     renderGroup([streaming, aborted]);
     await new Promise((r) => setTimeout(r, 0));
+    expect(journalListMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
+  });
+
+  it('镜像行（source=hub）终态 → 不渲染 chip、journal.list 零调用（镜像行恒空账，省一次懒查；任务 12）', async () => {
+    journalListMock.mockResolvedValue([makeJournalEntry()]);
+    const mirror = richRow('m-hub', 'ss-hub', 'done', '镜像正文', 'hub');
+    renderGroup([mirror]);
+    // 让微任务队列走完——若挂载了 chip，懒查会在这窗口里发出
+    await waitFor(() => expect(screen.getByText('镜像正文')).toBeInTheDocument());
     expect(journalListMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
   });

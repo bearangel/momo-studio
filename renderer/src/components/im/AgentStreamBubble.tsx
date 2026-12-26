@@ -593,8 +593,12 @@ export function AgentStreamBubble({ stream, message, senderName, compact }: Prop
       <AgentStreamSegments stream={stream} message={message} isStreaming={isStreaming} />
 
       {/* v2.5 变更 chip：纯查看（diff 浏览），终态（非 streaming 且非 aborted）才挂载懒查；
-          无变更时组件自渲染 null。不进工具条——工具条是动作区，chip 是查看元素 */}
-      {!isStreaming && stream.status !== 'aborted' && <ChangesChip message={message} />}
+          无变更时组件自渲染 null。不进工具条——工具条是动作区，chip 是查看元素。
+          镜像行（source='hub'，任务 12）不挂——镜像行的变更账在对端，本机恒空，
+          省一次 journal.list 懒查 */}
+      {!isStreaming && stream.status !== 'aborted' && message.source !== 'hub' && (
+        <ChangesChip message={message} />
+      )}
 
       {/* Task 11：底部状态行（徽章/计数/动作簇/续期卡/错误框）提出为 StreamStatusRow
           （两处共用） */}

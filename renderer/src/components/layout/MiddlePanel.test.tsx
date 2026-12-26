@@ -22,10 +22,10 @@ vi.mock('../editor/CodeEditor', () => ({ CodeEditor: () => <div data-testid="cod
 vi.mock('../im/MessageList', () => ({ MessageList: () => <div data-testid="message-list-stub" /> }));
 vi.mock('../im/MentionInput', () => ({ MentionInput: () => <div data-testid="mention-input-stub" /> }));
 vi.mock('../im/MembersPanel', () => ({ MembersPanel: () => <div /> }));
-vi.mock('../im/RoomToolBudgetBadge', () => ({ RoomToolBudgetBadge: () => <div /> }));
-vi.mock('../im/ExportChatButton', () => ({ ExportChatButton: () => <div /> }));
+vi.mock('../im/RoomToolBudgetBadge', () => ({ RoomToolBudgetBadge: () => <div data-testid="budget-badge-stub" /> }));
+vi.mock('../im/ExportChatButton', () => ({ ExportChatButton: () => <div data-testid="export-chat-stub" /> }));
 vi.mock('../im/TaskProgressButton', () => ({ TaskProgressButton: () => <div /> }));
-vi.mock('../im/InFlightPanel', () => ({ InFlightPanel: () => <div /> }));
+vi.mock('../im/InFlightPanel', () => ({ InFlightPanel: () => <div data-testid="in-flight-panel-stub" /> }));
 vi.mock('../im/HumanRequestPanel', () => ({
   HumanRequestPanel: ({ excludeKinds }: { excludeKinds?: readonly string[] }) => (
     <div data-testid="human-request-stub" data-exclude={(excludeKinds ?? []).join(',')} />
@@ -244,6 +244,24 @@ describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远�
     expect(screen.queryByText('补充指令')).not.toBeInTheDocument();
     // 未绑定过渡提示不在场
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
+  });
+
+  it('远端绑定会话头部：不渲染预算徽标与在途面板（本机车道 / 预算数据），导出按钮照常（任务 12，设计 §7.7）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({ sessions: [remoteSession, chatSession], activeSessionId: 'sess-remote' });
+    render(ui());
+    expect(screen.queryByTestId('budget-badge-stub')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('in-flight-panel-stub')).not.toBeInTheDocument();
+    expect(screen.getByTestId('export-chat-stub')).toBeInTheDocument();
+  });
+
+  it('非远端会话头部：预算徽标与在途面板照常渲染（对照）', () => {
+    seedImWorkspace();
+    useSessionStore.setState({ sessions: [chatSession], activeSessionId: 'sess-chat' });
+    render(ui());
+    expect(screen.getByTestId('budget-badge-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('in-flight-panel-stub')).toBeInTheDocument();
+    expect(screen.getByTestId('export-chat-stub')).toBeInTheDocument();
   });
 
   it('远端绑定会话 → 头部顺序 = 对象胶囊 → 状态胶囊 → 只读模型芯片（评审小项 ⑨）', () => {

@@ -1,7 +1,9 @@
 // renderer/src/lib/use-remote-session-hub.ts
 //
 // 远端会话的 hub 实时快照（远端会话 · 步 1 任务 11，spec 2026-12-25-remote-session-parity
-// §7.6 / §9 第 2 项）：输入框远端模式与头部状态胶囊共用的单一数据源。
+// §7.6 / §9 第 2 项）：输入框远端模式与头部状态胶囊共用的单一数据源；
+// 任务 12 起列表层（RoomList 的「执行中」脉冲判定）经 useHubPresence 复用同一套
+// 抓取与订阅机制（无会话语境、不拉 groupList）。
 //
 // 为什么不读 useHubStore / hub-group.store：它们只由工作组 / 设置 / 看板视图挂载时
 // 初始化（useHubStore.init() 的调用方），会话视图不碰——没开过那些页的运行里
@@ -47,6 +49,9 @@ const IDLE_SNAPSHOT: HubSnapshot = {
   groups: null,
 };
 
+/** useHubPresence 的快照键（无会话语境的常量——effect 只随挂载跑一次） */
+const HUB_PRESENCE_KEY = '__hub_presence__';
+
 export interface RemoteSessionHubState {
   /** 首份本地快照已到达——到达前状态未知，消费方不渲染离线文案 / 不按离线禁用 */
   loaded: boolean;
@@ -61,20 +66,17 @@ export interface RemoteSessionHubState {
 }
 
 /**
- * 远端会话的 hub 实时快照（任务 11；评审修复后本地读先到先应用、事件更新带世代号）：
- * 挂载时现取快照（getStatus / getNodes 先到先应用，groupList 短超时单独合并），
- * 订阅 hub:stateChanged（重连即重取——presence 事件可能漏；断线使在途刷新作废）
- * 与 hub:nodePresence（节点上下线就地增删在线集合），窗口聚焦时刷新。
- * `remote` 为 null（本地会话）时不取数、不订阅——消费方只应在远端会话上消费返回值。
+ * hub 侧实时快照（内部共享体）：挂载时现取快照（getStatus / getNodes 先到先应用，
+ * groupList 短超时单独合并），订阅 hub:stateChanged（重连即重取——presence 事件可能漏；
+ * 断线使在途刷新作废）与 hub:nodePresence（节点上下线就地增删在线集合），窗口聚焦时刷新。
+ * nodeKey 为 null 时不取数、不订阅（本地会话消费方的既有契约，useRemoteSessionHub 的
+ * 本地会话用例锁住）——useHubPresence 传常量键走「无会话语境」的常驻快照。
  */
-export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined): RemoteSessionHubState {
+function useHubLiveSnapshot(nodeKey: string | null, fetchGroups: boolean): HubSnapshot {
   const [snapshot, setSnapshot] = useState<HubSnapshot>(IDLE_SNAPSHOT);
   // 快照世代号：refresh() 每次发起自增并带走自己的世代；状态事件使在途刷新作废
   // （评审小项 ③——最后写入者不是最新信息时不得落库）
   const generationRef = useRef(0);
-  // 订阅重建键：对端节点变化（切换会话 / 绑定补齐）才重建——组 id 变化不影响
-  // 订阅面（节点在线集合与连接状态与组无关），不进 deps
-  const nodeKey = remote?.nodeId ?? null;
 
   useEffect(() => {
     if (nodeKey === null) return undefined;
@@ -110,11 +112,15 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
             nodeIds: new Set<string>(),
           }));
         });
-      void groupListWithTimeout().then((groups) => {
-        if (cancelled || gen !== generationRef.current) return;
-        // 组清单是 hub WS 往返：晚于本地读到达时单独合并，不阻塞 online 判定
-        setSnapshot((prev) => ({ ...prev, groups }));
-      });
+      // 组清单是 hub WS 往返（对端版本判定用）：列表层（useHubPresence）不拉——
+      // 它的 IPC 桩面不保证有 groupList，也不用对端版本
+      if (fetchGroups) {
+        void groupListWithTimeout().then((groups) => {
+          if (cancelled || gen !== generationRef.current) return;
+          // 组清单是 hub WS 往返：晚于本地读到达时单独合并，不阻塞 online 判定
+          setSnapshot((prev) => ({ ...prev, groups }));
+        });
+      }
     };
 
     refresh();
@@ -155,7 +161,22 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
       offPresence();
       window.removeEventListener('focus', onFocus);
     };
-  }, [nodeKey]);
+    // fetchGroups 与 nodeKey 同步翻转（null ↔ 对端节点），随 nodeKey 进 deps 不引发额外重建
+  }, [nodeKey, fetchGroups]);
+
+  return snapshot;
+}
+
+/**
+ * 远端会话的 hub 实时快照（任务 11；评审修复后本地读先到先应用、事件更新带世代号）：
+ * 挂载时现取快照（getStatus / getNodes 先到先应用，groupList 短超时单独合并），
+ * 订阅 hub:stateChanged（重连即重取——presence 事件可能漏；断线使在途刷新作废）
+ * 与 hub:nodePresence（节点上下线就地增删在线集合），窗口聚焦时刷新。
+ * `remote` 为 null（本地会话）时不取数、不订阅——消费方只应在远端会话上消费返回值。
+ */
+export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined): RemoteSessionHubState {
+  const nodeKey = remote?.nodeId ?? null;
+  const snapshot = useHubLiveSnapshot(nodeKey, nodeKey !== null);
 
   // 派生判定走 lib/remote-session 单源（remoteNodeOnline——remoteOnline 的底层，
   // 评审小项 ②：不各写一份三条件公式）：
@@ -166,4 +187,24 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
   const peerProtoVer = peerProtoVerOf(remote, snapshot.groups?.groups ?? []);
   const sendCapable = remoteSendCapable(snapshot.hubProtoVer, peerProtoVer);
   return { loaded: snapshot.loaded, online, hubProtoVer: snapshot.hubProtoVer, peerProtoVer, sendCapable };
+}
+
+/**
+ * 列表层的 hub 侧快照（任务 12，spec §7.7「执行中指示只在对端在线时生效」）：
+ * 无会话语境的常驻快照——会话列表（RoomList）挂载一次，逐行经 remoteOnline(row,
+ * { online: hubOnline, nodeIds }) 判定，不每行一个 hook。不消费 groupList 的结果
+ * （对端版本判定是输入框 / 状态胶囊的事，列表用不到；快照字段闲置无害）。
+ */
+export interface HubPresenceState {
+  /** 首份本地快照已到达——到达前不按离线渲染（未知态不闪脉冲） */
+  loaded: boolean;
+  /** hub 连接在线（state === 'online'） */
+  hubOnline: boolean;
+  /** 主进程权威在线节点集合 */
+  nodeIds: ReadonlySet<string>;
+}
+
+export function useHubPresence(): HubPresenceState {
+  const snapshot = useHubLiveSnapshot(HUB_PRESENCE_KEY, false);
+  return { loaded: snapshot.loaded, hubOnline: snapshot.hubOnline, nodeIds: snapshot.nodeIds };
 }

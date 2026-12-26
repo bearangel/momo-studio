@@ -90,6 +90,9 @@ const mockApi = {
     enroll: vi.fn().mockResolvedValue(undefined),
     configure: vi.fn().mockResolvedValue(undefined),
     forget: vi.fn().mockResolvedValue(undefined),
+    // 任务 12：列表层 useHubPresence（RoomList 经 MiddlePanel 挂载）现取快照需要
+    // getNodes——本文件的夹具全部是本机会话，快照缺省离线不影响判定面
+    getNodes: vi.fn().mockResolvedValue([]),
     onStateChanged: vi.fn().mockReturnValue(() => {}),
     onNodePresence: vi.fn().mockReturnValue(() => {}),
     onTaskProgress: vi.fn().mockReturnValue(() => {}),

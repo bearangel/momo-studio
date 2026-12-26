@@ -25,6 +25,8 @@ import { useStreamStore } from '../../stores/stream.store';
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
   useAgentNameByInstance: () => new Map(),
+  // MessageFrame / AgentReplyRow 的镜像头像解析（真实渲染链才触达——桩恒 null 走哈希回落）
+  useRemoteSenderAvatar: () => null,
 }));
 
 vi.mock('./MessageBubble', () => ({

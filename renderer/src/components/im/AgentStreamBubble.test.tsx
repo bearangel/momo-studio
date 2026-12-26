@@ -19,6 +19,7 @@ import type {
   ImMessage,
   JournalEntryView,
   LaneStatus,
+  SessionSummary,
   TaskRow,
 } from '../../ipc/types';
 import { useStreamStore } from '../../stores/stream.store';
@@ -103,6 +104,24 @@ function makeMessage(overrides: Partial<ImMessage> = {}): ImMessage {
     ...overrides,
   };
 }
+
+/** 远端绑定会话摘要（撤回闸用例的 store 种子——remote 投影在场） */
+const remoteSessionSummary = {
+  id: 'ses-remote',
+  workspaceId: 'ws-1',
+  title: 'r',
+  kind: 'chat',
+  members: [],
+  remote: {
+    origin: 'delegation',
+    groupId: 'g-1',
+    nodeId: 'n1',
+    nodeName: '办公机',
+    workspaceName: '投标项目部',
+    state: 'live',
+    agents: [],
+  },
+} as unknown as SessionSummary;
 
 /** 构造链簿记行（P3 条目的链状态数据源——origin='dispatch'，id 即链 id） */
 function makeTask(overrides: Partial<TaskRow> & { id: string }): TaskRow {
@@ -917,6 +936,65 @@ describe('AgentStreamBubble — 变更 chip 挂载门控（v2.5）', () => {
     await waitFor(() => expect(journalListMock).toHaveBeenCalledTimes(1));
     expect(screen.queryByText(/处变更/)).not.toBeInTheDocument();
     expect(screen.getByText(/已结束/)).toBeInTheDocument();
+  });
+
+  it('镜像行（source=hub）终态 → 不挂载 chip、journal.list 零调用（镜像行恒空账，省一次懒查；任务 12）', async () => {
+    journalListMock.mockResolvedValue([makeJournalEntry()]);
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', text: '完成' })}
+        message={makeMessage({ streamSessionId: 'ss-journal', workspaceId: 'ws-1', source: 'hub' })}
+      />,
+    );
+    // 让微任务队列走完——若挂载了 chip，懒查会在这窗口里发出
+    await waitFor(() => expect(screen.getByText(/已结束/)).toBeInTheDocument());
+    expect(journalListMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/处变更/)).not.toBeInTheDocument();
+  });
+});
+
+// ── 远端会话撤回闸（任务 12，设计 §7.7）────────────────────────────────────
+describe('AgentStreamBubble — 远端会话撤回闸（任务 12）', () => {
+  beforeEach(() => {
+    useStreamStore.setState({ streams: new Map() });
+    useSessionStore.setState({
+      activeSessionId: 'ses-remote',
+      messagesBySession: new Map([['ses-remote', [makeMessage({ sessionId: 'ses-remote' })]]]),
+      sessions: [remoteSessionSummary],
+      eventsByMessage: new Map(),
+    });
+  });
+
+  afterEach(() => {
+    useSessionStore.setState({ sessions: [], activeSessionId: null, messagesBySession: new Map() });
+  });
+
+  it('远端会话终态流（done）→ 气泡工具条无撤回按钮、复制照常', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', text: '完成' })}
+        message={makeMessage({ sessionId: 'ses-remote', workspaceId: 'ws-1' })}
+      />,
+    );
+    expect(screen.getByTestId('bubble-toolbar')).toBeInTheDocument();
+    expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /复制/ })).toBeInTheDocument();
+  });
+
+  it('非远端会话终态流 → 撤回按钮照常（对照）', () => {
+    useSessionStore.setState({
+      activeSessionId: 'ses-1',
+      messagesBySession: new Map([['ses-1', [makeMessage({ workspaceId: 'ws-1' })]]]),
+      sessions: [],
+      eventsByMessage: new Map(),
+    });
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', text: '完成' })}
+        message={makeMessage({ workspaceId: 'ws-1' })}
+      />,
+    );
+    expect(screen.getByTestId('turn-undo-button')).toBeInTheDocument();
   });
 });
 
