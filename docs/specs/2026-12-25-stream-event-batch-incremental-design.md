@@ -418,3 +418,33 @@ typecheck、lint（新文件与改名后的模块都在扫描面内）、rendere
 - **措辞**：新用例的标题与注释写明 `map` / `filter` 与迭代器遍历不在监控内；`AGENTS.md` 的裁定依据写明锁把 `test-setup.ts` 算作非测试文件、项目概述与架构关键点两处写上「不触发 `set`」；`docs/dev/testing.md` 写明约定是渲染层的。
 - 修复波之后在 `f06f914a` 上复跑：typecheck / lint 退 0；renderer 335 文件 / 5565 用例全绿。
 - **留到以后的**（裁定记在执行台账）：锁在 `describe` 体里读盘——纯风格，两种读法在根目录出错时都会红；(c) 的「至少两个别的测试文件」门槛在排除锁文件自己之后恰好等于现状，下次动这把锁时改成 `>= 1`。
+
+## 附录 F：第四批合入后小项——约定的收尾（2026-12-26）
+
+分支 `fix/stream-event-followups-4`（基线 `main@9118c755`）。第三批终审与定点复审留下的三条后续项：① `renderer/src/retirement.test.ts` 的根目录还是旧写法（正则切文件名，Windows 上会把整串剥空），也没有钉住根；② `testing-modules-lock.test.ts` 的「至少两个引用方」门槛在排除锁文件自己之后恰好等于现状——辅助模块合法地收成一个引用方时会红；③ electron 侧的测试辅助模块（14 个，被 72 个测试文件、84 处 import 引用）没有约定也没有锁。**产品代码零改动**。
+
+### F.1 目标 / 非目标 / 反目标
+
+- 目标：① 改成可移植的取根并加一句钉住根；② 门槛改成「至少一个别的测试文件」（防「后缀规则没人用」靠「至少一个 `.testing` 模块」那半句就够）；③ 给 electron 的辅助模块立约——**位置即边界**：`electron/tests/` 下不以 `.test.ts` 结尾的 `.ts` 文件都是测试专用，与使用它的测试同目录、不要求后缀；加一道锁，从产品代码一侧把守——`electron/src` 的任何文件不得 import 进 `tests/`，也不得引用 `vitest`。
+- 非目标：不改 14 个辅助模块的名字、位置或内容；不给 electron 引入 `.testing.ts` 后缀；不改 vitest / tsconfig / ESLint 配置；不动 `tests/setup/` 下两个 `setupFiles`；不检查反方向（辅助模块引用产品代码是合法的）；不给 electron 的辅助模块再加「后缀锁」。
+- 反目标：为了与渲染层「对称」给 electron 也上后缀——位置已是边界，后缀是重复的信号，还要改 84 处 import；把辅助模块集中搬进专门目录——与「子目录镜像 `src/` 结构」相悖；按文件名猜辅助模块（`*-fixture.ts`、`*-stubs.ts`、`fake-*`… 命名五花八门，猜不全）。
+
+### F.2 设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① `retirement.test.ts` 取根 | `SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)))`；扫描入口传 `${SRC_ROOT}/`；「文件本体已删除」那组路径改用 `path.join(SRC_ROOT, rel)`；第一条用例加一句钉住根（扫到的相对路径里要有 `retirement.test.ts`）。变异自证：把入口临时改成 `${SRC_ROOT}/lib/` → 钉住根那一句红 | 只换取根、不钉根——根取错时整把锁静默全绿（第三批复审已指出） |
+| ② 门槛 | `importers.length >= 1`；用例标题与 E.2 ⑤ (c) 的表述改成「至少一个别的测试文件」；E.5 的留后项加注「已于附录 F 落地」 | 维持两个——辅助模块合法地收成一个引用方时会被迫放宽门槛，最顺手的改法恰恰是放宽 |
+| ③ 约定：位置即边界 | electron 以位置为边界：`electron/tests/` 下不以 `.test.ts` 结尾的 `.ts` 文件是测试专用辅助模块（夹具 / 桩 / 假实现，以及 `setupFiles` 引用的测试装置），与使用它的测试同目录、不要求后缀 | 方案 B（也用 `.testing.ts` 后缀）——14 个文件改名、84 处 import 跟着改，而位置已是边界；方案 C（专门目录 `tests/testing/`）——同样 84 处，且与镜像结构相悖。与渲染层不对称的理由：渲染层的辅助模块贴在产品源码旁边，只能靠后缀区分 |
+| ④ 锁：从产品代码一侧把守 | 新用例文件 `electron/tests/testing-boundary-lock.test.ts`（照既有 electron 源码锁的写法：`path.resolve(__dirname, …)` 取根、`fs.readdirSync(dir, { withFileTypes: true })` 递归）——(a) 匹配器：静态 `import … from`、动态 `import(…)`、`require(…)` 三种形态取说明符，带正反样本；(b) 判据：相对说明符按所在文件目录解析后落在 `tests/` 下才算（`path.relative` 的结果不以 `..` 开头），包名、指向 `src` 的、名字像 tests 的兄弟目录都不算，带样本；(c) 自检：根取对了（`electron/src` 下扫到 `main/index.ts`）、`tests/` 下至少 10 个辅助模块且其中有 `agent/fake-llm-sse.ts`；(d) 断言：`electron/src` 下全部 `.ts` 零说明符落进 `tests/`、零引用 `vitest`（含 `vitest/…`）。变异自证：产品文件里临时加一行 import 进 `tests/` → 红；再加一行 `from 'vitest'` → 红 | 只锁 import 进 `tests/`、不锁 `vitest`——产品代码可以绕开辅助模块直接引用测试框架，「测试专用模块不得进产品代码」少一半（负责人同意一起锁）；按文件名猜辅助模块再锁「不得被产品引用」——命名五花八门猜不全，从产品一侧按解析结果判不依赖命名 |
+| 文档 | `AGENTS.md` 规范表 electron 行补规则与强制机制、裁定依据写明不对称的理由、项目概述加第四批条目、架构关键点的约定句补 electron 半边；`docs/dev/testing.md` 加一条；设计稿 E.2 ⑤ (c) 与 E.5 留后项加注、§8 加门禁；计划与文末「执行期核对」 | 无 |
+
+### F.3 不变项
+
+- 产品代码零改动：`electron/src` 与 `renderer/src` 下除测试文件外一行不动。
+- 14 个 electron 辅助模块的名字、位置、内容不变；84 处 import 不变。
+- `retirement.test.ts` 的判据（四个退役模块名、两种引用形态、「文件本体已删除」清单）不变；`testing-modules-lock.test.ts` 的匹配器与前两句自检不变。
+
+### F.4 门禁
+
+typecheck、lint（electron 的 lint 只扫 `src/`，新测试文件另做一次手工 eslint）；renderer 全量（文件数与用例数不变：335 / 5565——只加断言）；electron 跑新锁文件一遍与全量一遍（新增 1 个测试文件 4 条用例）。数字回填到 §8 与 `AGENTS.md`。
