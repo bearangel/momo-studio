@@ -1321,10 +1321,13 @@ describe('session.store — workspace 隔离', () => {
 });
 
 describe('session.store — onIncomingEventBatch', () => {
-  it('空 batch 是 no-op：不换容器，条数不变', () => {
-    const mapBefore = useSessionStore.getState().eventsByMessage;
+  it('空 batch 是 no-op：不换容器、不触发 set，条数不变', () => {
+    const stateBefore = useSessionStore.getState();
+    const mapBefore = stateBefore.eventsByMessage;
     useSessionStore.getState().onIncomingEventBatch([]);
-    // 早退被删掉的话，容器会被换成一个内容相同的新 Map、zustand 照常通知订阅者——条数比不出来，身份比得出来
+    // 早退被删掉的话，容器会被换成一个内容相同的新 Map、zustand 照常通知订阅者——条数比不出来，身份比得出来；
+    // 即便写成「空批时 set(() => ({}))」，state 对象也会换一个新的——空批连 set 都不该发生
+    expect(useSessionStore.getState()).toBe(stateBefore);
     expect(useSessionStore.getState().eventsByMessage).toBe(mapBefore);
     expect(useSessionStore.getState().eventsByMessage.size).toBe(mapBefore.size);
   });
@@ -1429,10 +1432,10 @@ describe('session.store — onIncomingEventBatch', () => {
     expect(hits).toEqual([]);
   });
 
-  it('首次遇到数组（建索引）的那一批：除合法的一次 map 外没有别的全数组调用（非严清单）', () => {
+  it('首次遇到数组（建索引）的那一批：清单内的全数组方法零调用（非严清单——map / filter 与迭代器遍历不在监控内）', () => {
     const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
     useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
-    // 非严清单不含 map / filter——建索引那一次 map 合法，其余全数组调用都会被记下
+    // 非严清单不含 map / filter，迭代器遍历也不监控——这里只挡 slice / sort 之类的整段调用
     const buildsBefore = __eventSeqIndexBuildsForTest();
     const hits = bigArrayCallsDuring(1, () => {
       useSessionStore.getState().onIncomingEventBatch([mkEvent('n0', 'm1', 100)]);

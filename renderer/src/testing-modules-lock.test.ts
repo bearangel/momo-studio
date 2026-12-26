@@ -5,6 +5,7 @@
 // 零引用 *.testing 模块——静态 import、副作用 import、export … from、动态 import() 四种形态都算。
 // 匹配器自带正反样本（防它自己失灵），另有两句「至少」断言（防扫描器空转）。
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -18,8 +19,8 @@ function testingImportIn(text: string): string | null {
   return m === null ? null : m[1]!;
 }
 
-// vite 会转换 `new URL(字符串, import.meta.url)` 形态——这里走 fileURLToPath 手工取目录（同 retirement.test.ts）
-const SRC_ROOT = `${fileURLToPath(import.meta.url).replace(/[^/]+$/, '')}`;
+// 本文件就在 renderer/src 下：用 path 模块取它所在的目录，Windows 上也成立（不用正则切文件名）
+const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
 function collectSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -36,8 +37,9 @@ function collectSourceFiles(dir: string): string[] {
 }
 
 describe('测试专用辅助模块（*.testing）只被测试引用', () => {
-  const sources = collectSourceFiles(SRC_ROOT).map((full) => ({
-    rel: full.slice(SRC_ROOT.length),
+  // 目录内一律用 / 拼接，rel 以 / 分隔、不带开头的 /
+  const sources = collectSourceFiles(`${SRC_ROOT}/`).map((full) => ({
+    rel: full.slice(SRC_ROOT.length + 1),
     text: readFileSync(full, 'utf-8'),
   }));
   const testingModules = sources.filter((f) => /\.testing\.tsx?$/.test(f.rel));
@@ -55,6 +57,9 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
       `const m = await import('./lazy.testing');`,
       `const m = await import('../x.testing.ts');`,
       `const m = require('../y.testing.js');`,
+      `import {\n  bigArrayCallsDuring,\n} from\n  './stores/big-array-calls.testing';`,
+      // 注释里原样写了一句带引号的 import 也会命中——已知的误报，方向安全（产品代码里不该留这种注释）
+      `// 旧写法：import x from './a.testing'`,
     ]) {
       expect(testingImportIn(line), line).not.toBeNull();
     }
@@ -73,6 +78,8 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
 
   it('扫描器不空转：renderer/src 里至少有一个 *.testing 模块，且至少两个别的测试文件引用这类模块', () => {
     expect(testingModules.length).toBeGreaterThan(0);
+    // 钉住根：扫的就是 renderer/src 本身（本文件在其中）——根取错了这一句先红
+    expect(sources.map((f) => f.rel)).toContain('testing-modules-lock.test.ts');
     // 不数锁文件自己——它的样本字符串也会匹配
     const importers = testFiles.filter(
       (f) => f.rel !== 'testing-modules-lock.test.ts' && testingImportIn(f.text) !== null,
