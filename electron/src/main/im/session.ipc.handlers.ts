@@ -41,6 +41,8 @@ import { assertSessionDeletable } from '../storage/tasks/repo';
 // 远端会话 · 步 1 任务 6：摘要 remote 投影 + 远端绑定会话的本机闸（换对象 / 斜杠命令）
 import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
 import { remoteInfoOf } from './remote-session-summary';
+// 远端会话发言正文校验单点（终审修复波 F6）：session:send 的远端分支与子节点应答器共用
+import { validateSessionSendBody } from '../hub/session-wire';
 import {
   listRecentMessagesBySession,
   listMessagesBySession,
@@ -387,6 +389,10 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
         if (hasNonEmptyContext(rawContext)) {
           throw new Error('远端会话暂不支持引用，请只发文字');
         }
+        // 正文校验单点（与子节点应答器同一个函数，拒绝文案同文）：在发 RPC 之前本机拒绝
+        // ——此前不校验，空白 / 超限的正文要白跑一次 RPC 才被对端拒掉
+        const bodyError = validateSessionSendBody(body);
+        if (bodyError !== null) throw new Error(bodyError);
         const hooks = remoteSessionHooks;
         if (hooks === null) throw new Error('远端会话通道未装配');
         await hooks.send(sessionId, body);

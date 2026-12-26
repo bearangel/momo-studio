@@ -145,6 +145,8 @@ import {
   sanitizeMessageContext,
   setRemoteSessionHooks,
 } from '../../src/main/im/session.ipc.handlers';
+import { SESSION_ERROR_TEXT } from '../../src/main/hub/session-server';
+import { SESSION_SEND_BODY_MAX } from '../../src/main/hub/session-wire';
 import { NoDefaultAgentError } from '../../src/main/im/session-ops';
 import { logger } from '../../src/main/logger';
 import type { SessionRow } from '../../src/main/storage/sessions/repo';
@@ -1333,6 +1335,42 @@ describe('远端会话：session:send 远端分支', () => {
       mentionedInstanceIds: undefined,
     });
     expect(hooks.send).not.toHaveBeenCalled();
+  });
+
+  // 终审修复波 F6：正文校验单点（hub/session-wire 的 validateSessionSendBody）——主节点在
+  // 发 RPC 之前本机拒绝，不再让空白 / 超限的正文白跑一次 RPC、把子节点的原话显示在输入框上方
+  it('绑定会话正文非法（全空白 / 超 32 KiB / 汉字按 UTF-8 字节超限）→ 本机人话拒绝、与子节点应答器同文；不调 hooks.send（零 RPC、零落库）', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '  \n\t '),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyInvalid);
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', 'a'.repeat(SESSION_SEND_BODY_MAX + 1)),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyTooLarge);
+    // 上限按 UTF-8 字节：10923 个汉字 = 32769 字节
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '汉'.repeat(10923)),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyTooLarge);
+    expect(hooks.send).not.toHaveBeenCalled();
+    expect(sessionServiceMocks.sendUserMessage).not.toHaveBeenCalled();
+
+    // 合法正文（上限处：32768 个 ASCII）→ 照常走 hooks.send
+    const atMax = 'a'.repeat(SESSION_SEND_BODY_MAX);
+    const res = await ipcHandlers.get('session:send')!({} as never, 'sess-remote', atMax);
+    expect(res).toEqual({ readOnly: false });
+    expect(hooks.send).toHaveBeenCalledTimes(1);
+    expect(hooks.send).toHaveBeenCalledWith('sess-remote', atMax);
+  });
+
+  it('绑定会话正文非法先于「通道未装配」报错（输入校验不依赖装配状态）', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    setRemoteSessionHooks(null);
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '   '),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyInvalid);
   });
 });
 

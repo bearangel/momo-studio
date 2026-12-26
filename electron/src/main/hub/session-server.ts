@@ -5,7 +5,8 @@
 // 三个方法：session.send（发言 / 插话）、session.stop（停止当前回合）、
 // session.events（按 seq 向前分页拉原始事件 + 消息头 + 成员快照）。
 //
-// 写侧校验顺序（send）：登记（session_remote_owners）→ acceptTasks → 正文；
+// 写侧校验顺序（send）：登记（session_remote_owners）→ acceptTasks → 正文（校验单点
+// validateSessionSendBody 在 hub/session-wire——主节点 session:send 的远端分支发 RPC 之前调同一个函数）；
 // 读侧顺序（events）：登记 → allowGroupView → 参数归一 → 读取 → 清洗 → 成头 → 成员快照。
 import { randomUUID } from 'node:crypto';
 import type { RequestEnvelope, RpcErrorPayload } from './protocol';
@@ -14,7 +15,9 @@ import type { MessageRow } from '../storage/messages/repo';
 import {
   SESSION_EVENTS_PAGE_MAX,
   SESSION_RPC,
-  SESSION_SEND_BODY_MAX,
+  SESSION_SEND_BODY_INVALID_TEXT,
+  SESSION_SEND_BODY_TOO_LARGE_TEXT,
+  validateSessionSendBody,
   type SessionEventWire,
   type SessionMessageHead,
   type SessionRemoteAgent,
@@ -63,8 +66,9 @@ export const SESSION_ERROR_TEXT = {
   acceptOff: '本节点已关闭任务委派接受，不受理远端会话消息',
   notFound: '会话不存在或不受理远端会话消息',
   viewOff: '本节点已关闭「允许本组查看」，不提供远端会话内容',
-  bodyInvalid: '消息正文不能为空',
-  bodyTooLarge: '消息正文超过上限（32 KiB）',
+  // 正文两条是校验单点（validateSessionSendBody）的返回值——主节点本机拒绝同文
+  bodyInvalid: SESSION_SEND_BODY_INVALID_TEXT,
+  bodyTooLarge: SESSION_SEND_BODY_TOO_LARGE_TEXT,
 } as const;
 
 const DEFAULT_EVENTS_LIMIT = 200;
@@ -191,11 +195,10 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('forbidden', SESSION_ERROR_TEXT.acceptOff);
         }
         const body = typeof p.body === 'string' ? p.body : '';
-        if (body.trim() === '') {
-          return err('bad_request', SESSION_ERROR_TEXT.bodyInvalid);
-        }
-        if (Buffer.byteLength(body, 'utf8') > SESSION_SEND_BODY_MAX) {
-          return err('bad_request', SESSION_ERROR_TEXT.bodyTooLarge);
+        // 正文校验单点（主节点 session:send 的远端分支发 RPC 之前调同一个函数）
+        const bodyError = validateSessionSendBody(body);
+        if (bodyError !== null) {
+          return err('bad_request', bodyError);
         }
         const rawClientId = typeof p.clientMessageId === 'string' ? p.clientMessageId : '';
         const messageId = UUID_PATTERN.test(rawClientId) ? rawClientId : randomUUID();

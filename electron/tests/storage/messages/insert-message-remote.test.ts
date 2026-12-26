@@ -4,7 +4,6 @@
 //   - insertMessage 认显式 createdAt（写 created_at 与 updated_at 两列）；不传时零变化
 //   - MessageRow.source 扩并集含 'hub'
 //   - 插入后挂钩 setInsertMessageSink：收到同一行、抛错不影响返回、置 null 后不再调用
-//   - deleteEventsByMessage 返回删掉的行数
 //   - sweepStaleStreaming 跳过 source='hub' 的镜像行（本地行照常收尾）
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -30,7 +29,6 @@ import {
 import {
   insertEvent,
   listEventsByMessage,
-  deleteEventsByMessage,
   lastRemoteSeqOf,
 } from '../../../src/main/storage/messages/events-repo';
 import { sweepStaleStreaming, STALE_STREAM_ERROR } from '../../../src/main/task/resume';
@@ -124,19 +122,6 @@ describe('setInsertMessageSink 插入后挂钩', () => {
     setInsertMessageSink(null);
     insertBase();
     expect(received).toHaveLength(1);
-  });
-});
-
-describe('deleteEventsByMessage', () => {
-  it('返回删掉的行数，删后 listEventsByMessage 为空', () => {
-    const row = insertBase();
-    insertEvent({ messageId: row.id, seq: 0, eventType: 'text_delta', payload: { delta: 'a' } });
-    insertEvent({ messageId: row.id, seq: 1, eventType: 'text_delta', payload: { delta: 'b' } });
-    insertEvent({ messageId: row.id, seq: 2, eventType: 'text_delta', payload: { delta: 'c' } });
-    expect(deleteEventsByMessage(row.id)).toBe(3);
-    expect(listEventsByMessage(row.id)).toEqual([]);
-    // 幂等：再删一次返回 0
-    expect(deleteEventsByMessage(row.id)).toBe(0);
   });
 });
 

@@ -114,13 +114,6 @@ export function listEventsByMessage(messageId: string): MessageEventRow[] {
   return rows.map(rowToCamel);
 }
 
-/** 删除某条消息的全部事件行，返回删掉的行数（远端会话镜像事件对齐 / 重写用）。 */
-export function deleteEventsByMessage(messageId: string): number {
-  const db = getDb();
-  const result = db.prepare('DELETE FROM message_events WHERE message_id = ?').run(messageId);
-  return result.changes;
-}
-
 /** IN 查询分块上限（SQLite 变量数安全边界，远低于 32766 上限） */
 const IN_CHUNK = 500;
 

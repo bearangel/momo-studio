@@ -198,9 +198,23 @@ function sessionAgentsOf(sessionId: string): SessionRemoteAgent[] {
  *   - 会话不在 sessions 表 → null
  *   - 事件按 message_events 的事件全序键（rowid 投影为 seq——message_events.seq
  *     是单条消息内的序号、不是跨消息全序，不能当分页游标）向前读 limit + 1 行判 hasMore
- *   - 字节上限按 payload_json.length 累计；加当前这条将超过上限时在当前这条之前截断
- *     （当前这条留到下一页，hasMore 为真）；页内一条都没有时不截断（每次至少前进一条）
+ *   - 页字节上限按 payload_json 的 UTF-8 字节数累计（Buffer.byteLength——不是字符串
+ *     长度：那是 UTF-16 码元数，全中文载荷按它算实际上限接近 3 倍）；加当前这条将超过
+ *     上限时在当前这条之前截断（当前这条留到下一页，hasMore 为真）；页内一条都没有时
+ *     不截断（每次至少前进一条）
  *   - messages = 返回事件所属消息的全部行（按 created_at 升序）
+ *
+ * 读查询是有界写法（终审修复波 F1）：先按「该消息的末事件 rowid > 游标」筛出还有新事件的
+ * 消息（每条消息一次 idx_events_msg_seq 寻位），再只在这些消息里取游标之后的事件——成本随
+ * 「游标之后的新事件数」走。改前的 `message_events e JOIN messages m … ORDER BY e.rowid`
+ * 在无统计信息下每次都遍历本会话全部事件的索引条目再排序（主节点在会话「热」时每 500ms
+ * 拉一次，是子节点主进程的同步工作，成本随会话总事件数线性增长）。
+ * 依赖的不变量：**同一消息内 seq 与 rowid 同向**（事件只经缓冲按 seq 追加；rowid 由 SQLite
+ * 取表内最大值 + 1）——「末事件（最大 seq）的 rowid」即该消息事件的最大 rowid，所以「有
+ * 事件在游标之后」⟺「末事件在游标之后」。结果集与改前查询逐行等价（参照实现留在
+ * tests/hub/session-server-ports.test.ts 的等价锁里）；查询计划由同文件的计划锁钉住。
+ * 不用 `CROSS JOIN message_events`（强制按 rowid 顺序扫）：那把成本换成「游标之后所有会话
+ * 的事件」——被看着的远端会话闲置、子节点在忙别的会话时，每次轮询都全扫此后别家追加的行。
  */
 function readEventsFromDb(input: {
   sessionId: string;
@@ -215,20 +229,29 @@ function readEventsFromDb(input: {
 
   const rows = db
     .prepare(
-      `SELECT e.rowid AS seq, e.message_id AS message_id, e.event_type AS event_type,
+      `WITH cand AS (
+         SELECT m.id AS message_id
+           FROM messages m
+          WHERE m.session_id = ?
+            AND (SELECT e2.rowid FROM message_events e2
+                  WHERE e2.message_id = m.id
+                  ORDER BY e2.seq DESC LIMIT 1) > ?
+       )
+       SELECT e.rowid AS seq, e.message_id AS message_id, e.event_type AS event_type,
               e.payload_json AS payload_json, e.created_at AS created_at
-         FROM message_events e JOIN messages m ON m.id = e.message_id
-        WHERE m.session_id = ? AND e.rowid > ?
+         FROM cand
+         CROSS JOIN message_events e ON e.message_id = cand.message_id
+        WHERE e.rowid > ?
         ORDER BY e.rowid ASC LIMIT ?`,
     )
-    .all(input.sessionId, input.afterSeq, input.limit + 1) as EventSqlRow[];
+    .all(input.sessionId, input.afterSeq, input.afterSeq, input.limit + 1) as EventSqlRow[];
 
   let hasMore = rows.length > input.limit;
   const considered = rows.slice(0, input.limit);
   const page: EventSqlRow[] = [];
   let bytes = 0;
   for (const row of considered) {
-    const rowBytes = row.payload_json.length;
+    const rowBytes = Buffer.byteLength(row.payload_json, 'utf8');
     if (page.length > 0 && bytes + rowBytes > SESSION_EVENTS_PAGE_BYTES_MAX) {
       hasMore = true;
       break;

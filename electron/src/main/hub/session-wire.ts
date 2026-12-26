@@ -10,11 +10,26 @@ import type { ViewFrame } from './protocol';
 
 /** session.* 通道所需最低协议 minor（握手版本门四象限判定用）。 */
 export const SESSION_RPC_REQUIRED_MINOR = 15;
-/** 会话发言正文字节上限（32 KiB）；超出由发送侧拒绝。 */
+/** 会话发言正文字节上限（32 KiB，按 UTF-8 字节计）；超出由发送侧拒绝。 */
 export const SESSION_SEND_BODY_MAX = 32 * 1024;
+/** 远端会话发言正文校验的人话错误——空白正文（子节点应答器 bad_request 与主节点本机拒绝同文）。 */
+export const SESSION_SEND_BODY_INVALID_TEXT = '消息正文不能为空';
+/** 远端会话发言正文校验的人话错误——超上限（同上）。 */
+export const SESSION_SEND_BODY_TOO_LARGE_TEXT = '消息正文超过上限（32 KiB）';
+
+/**
+ * 远端会话发言正文合法吗——校验单点（终审修复波 F6）：子节点应答器（session.send 的
+ * bad_request）与主节点 session:send 的远端分支（发 RPC 之前本机拒绝）都调它，不各写一份。
+ * 口径：trim 后非空、UTF-8 字节数 ≤ SESSION_SEND_BODY_MAX。合法 → null；非法 → 人话错误。
+ */
+export function validateSessionSendBody(body: string): string | null {
+  if (body.trim() === '') return SESSION_SEND_BODY_INVALID_TEXT;
+  if (Buffer.byteLength(body, 'utf8') > SESSION_SEND_BODY_MAX) return SESSION_SEND_BODY_TOO_LARGE_TEXT;
+  return null;
+}
 /** session.events 单页事件条数上界（limit 钳制上限）。 */
 export const SESSION_EVENTS_PAGE_MAX = 500;
-/** session.events 单页事件载荷累计上界（按 payload_json 字符串长度累计，2 MiB）。 */
+/** session.events 单页事件载荷累计上界（按 payload_json 的 UTF-8 字节数累计，2 MiB）。 */
 export const SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024;
 /** 会话链路私有方法名（信封 method 字段值）——与 hub 对齐。 */
 export const SESSION_RPC = {

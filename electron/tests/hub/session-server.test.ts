@@ -10,7 +10,7 @@ import {
   type SessionRawMessage,
   type SessionServerPorts,
 } from '../../src/main/hub/session-server';
-import { SESSION_RPC, SESSION_SEND_BODY_MAX, type SessionRemoteAgent } from '../../src/main/hub/session-wire';
+import { SESSION_RPC, SESSION_SEND_BODY_MAX, validateSessionSendBody, type SessionRemoteAgent } from '../../src/main/hub/session-wire';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
@@ -132,6 +132,31 @@ describe('session.send', () => {
       }),
     );
     expect(atMax.ok).toBe(true);
+    expect(sendRemoteMessage).toHaveBeenCalledTimes(1);
+  });
+
+  // 终审修复波 F6：正文校验单点 validateSessionSendBody（hub/session-wire）——应答器的拒绝
+  // 文案就是它的返回值；主节点 session:send 的远端分支在发 RPC 之前调同一个函数（两端同文）
+  it('正文校验走校验单点：拒绝文案与 validateSessionSendBody 的返回值逐字相同；合法正文照常落到 sendRemoteMessage', async () => {
+    const sendRemoteMessage = vi.fn<SessionServerPorts['sendRemoteMessage']>(async () => {});
+    const { server } = await createServer({ sendRemoteMessage });
+
+    const rejected = ['  \n\t  ', 'a'.repeat(SESSION_SEND_BODY_MAX + 1), '汉'.repeat(10923)];
+    for (const body of rejected) {
+      const expected = validateSessionSendBody(body);
+      expect(expected, `正文 ${JSON.stringify(body.slice(0, 8))}… 应判非法`).not.toBeNull();
+      const r = await server.handleSessionRequest(
+        req(SESSION_RPC.send, { sessionId: 's-1', body, clientMessageId: VALID_UUID }),
+      );
+      expect(r).toEqual({ ok: false, payload: { code: 'bad_request', message: expected } });
+    }
+    expect(sendRemoteMessage).not.toHaveBeenCalled();
+
+    expect(validateSessionSendBody('你好')).toBeNull();
+    const ok = await server.handleSessionRequest(
+      req(SESSION_RPC.send, { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID }),
+    );
+    expect(ok).toEqual({ ok: true, payload: { accepted: true, mode: 'turn' } });
     expect(sendRemoteMessage).toHaveBeenCalledTimes(1);
   });
 
