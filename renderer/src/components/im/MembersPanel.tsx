@@ -27,7 +27,7 @@ import { Bot, ChevronDown, Cpu, Crown, RotateCcw } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { cn } from '../../lib/cn';
-import { remoteAvatarEmoji, remoteDisplayName, type LocalMemberInfo } from '../../lib/remote-names';
+import { makeLocalOfSlug, remoteAvatarEmoji, remoteDisplayName } from '../../lib/remote-names';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { memberStatus, UNAVAILABLE_LABEL } from '../../lib/member-status';
 import {
@@ -81,15 +81,10 @@ export function MembersPanel(): ReactElement {
   // 放在全部 hook 之后（rules of hooks）：远端分支不调任何写面 hook
   if (remote !== null) {
     const leadersFirst = [...remote.agents].sort((a, b) => Number(b.isLeader) - Number(a.isLeader));
-    // 本机同 slug 成员的展示信息（名字与头像的「本机认识优先」半边）——解析口径
-    // 与 lib/useBotNames 的 localOfSlug 同源：定义按 slug 命中后取成员的 emoji
-    const localOfSlug = (slug: string): LocalMemberInfo | null => {
-      const def = definitions.find((d) => d.slug === slug);
-      if (def === undefined) return null;
-      const member = agentMembers.find((m) => m.agentDefinitionId === def.id);
-      if (member === undefined) return null;
-      return { name: def.name, iconEmoji: member.iconEmoji };
-    };
+    // 本机同 slug 成员的展示信息（名字与头像的「本机认识优先」半边）——
+    // lib/remote-names 的 makeLocalOfSlug 单源（任务 13a 修复波小项 12：与
+    // useBotNameMap / useRemoteSenderAvatar 同一取法）
+    const localOfSlug = makeLocalOfSlug(agentMembers, definitions);
     return (
       <aside className="absolute right-0 top-0 bottom-0 z-30 flex w-72 flex-col border-l border-subtle bg-surface-1 shadow-lg">
         <div className="shrink-0 border-b border-subtle px-3 py-2 text-xs text-tertiary">

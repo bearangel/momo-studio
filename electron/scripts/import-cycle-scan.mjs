@@ -13,15 +13,20 @@
 // 基线（源码口径，2026-12-27 @ feat/remote-session-parity）：
 //   - 4 个环：38 / 8 / 3 / 2 个成员（38 是大环；main 基线是 39——本分支让
 //     im/session-naming.ts 掉出了大环）。
-//   - 门禁口径：环的**成员只减不增**；新增环内边 0 条；新模块不 import electron
-//     运行期依赖（另由 tests/agent/runtime-child-electron-isolation.test.ts 把守）。
+//   - 维护**约定**（本脚本只打印现状、不做判定，靠人对照与评审执行）：环的成员只减
+//     不增、新增环内边 0 条、新模块不 import electron 运行期依赖（后者另由
+//     tests/agent/runtime-child-electron-isolation.test.ts 把守）。
+//   - 与 `electron/dist/main` 编译产物口径不是一把尺子：那份口径是编译后的 JS 依赖图
+//     （条目含 .js、把调用期动态 import 的编译产物也拉进环），数字与成员都与本脚本的
+//     源码口径不同——两份各记各的基线，不要互相代入。
 //
 // 用法（仓库根）：
 //   node electron/scripts/import-cycle-scan.mjs
 //   node electron/scripts/import-cycle-scan.mjs --watch path/a.ts,path/b.ts
 //     --watch：可选，逗号分隔的相对路径（或仓库根相对路径片段）关注清单——
 //     命中任一环时逐条打印 IN CYCLE 并以退出码 1 结束（供脚本化门禁）；
-//     不带参数时只打印全部环与成员（通用输出）。
+//     不带参数时只打印全部环与成员（通用输出）。--watch 缺参数 / 清单为空
+//     按用法错误处理（退出码 2），不再静默空跑退 0。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -158,20 +163,32 @@ for (const comp of comps) {
   for (const f of [...comp].sort()) console.log(`  ${rel(f)}`);
 }
 
-// 可选关注清单（--watch）：命中环的关注项以退出码 1 结束（脚本化门禁用）
+// 可选关注清单（--watch）：命中环的关注项以退出码 1 结束（脚本化门禁用）；
+// --watch 是末位参数（后面没有清单值）或清单为空 → 用法错误、退出码 2（不静默空跑）
 const watchArgIdx = process.argv.indexOf('--watch');
 if (watchArgIdx >= 0) {
-  const raw = process.argv[watchArgIdx + 1] ?? '';
+  const raw = process.argv[watchArgIdx + 1];
+  const usage = '用法: node electron/scripts/import-cycle-scan.mjs [--watch path/a.ts,path/b.ts]';
+  if (raw === undefined || raw.trim() === '') {
+    console.error('--watch 需要逗号分隔的关注清单参数（收到末位无参数）');
+    console.error(usage);
+    process.exit(2);
+  }
   const watch = raw.split(',').map((s) => s.trim()).filter((s) => s !== '');
+  if (watch.length === 0) {
+    console.error('--watch 的关注清单为空');
+    console.error(usage);
+    process.exit(2);
+  }
   const inCycles = new Set(comps.flat().map(rel));
+  // 同一匹配表达式只算一次（此前 hit 在打印与判定各算一遍）
+  const cycleOf = (w) => [...inCycles].find((c) => c === w || c.endsWith(w) || w.endsWith(c));
   console.log('\nwatch:');
+  let bad = 0;
   for (const w of watch) {
-    const hit = [...inCycles].find((c) => c === w || c.endsWith(w) || w.endsWith(c));
+    const hit = cycleOf(w);
+    if (hit !== undefined) bad += 1;
     console.log(`  ${w}: ${hit !== undefined ? `IN CYCLE (${hit})` : 'not in any cycle'}`);
   }
-  const bad = watch.filter((w) => {
-    const hit = [...inCycles].find((c) => c === w || c.endsWith(w) || w.endsWith(c));
-    return hit !== undefined;
-  });
-  if (bad.length > 0) process.exitCode = 1;
+  if (bad > 0) process.exitCode = 1;
 }

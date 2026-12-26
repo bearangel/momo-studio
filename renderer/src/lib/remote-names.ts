@@ -15,7 +15,7 @@
 //   - 头像：命中后取本地同 slug 成员的 iconEmoji（本机认识的面孔优先）；本地没有
 //     同 slug 成员 → null（调用方回落 avatarEmoji 的稳定哈希）
 //   - operator 行：显示名 = remote.nodeName ?? shortNodeId(nodeId)；没有本地面孔
-import type { SessionSummary } from '../ipc/types';
+import type { AgentDefinition, SessionSummary, WorkspaceAgentMember } from '../ipc/types';
 import { shortNodeId } from './remote-session';
 
 /** 镜像 agent 行 sender 前缀（与 replicator 写入侧同串，剥前缀的 shortName 同约定） */
@@ -27,6 +27,30 @@ const OPERATOR_PREFIX = 'remote-operator:';
 export interface LocalMemberInfo {
   name: string;
   iconEmoji: string;
+}
+
+/**
+ * 「本机同 slug 成员的展示信息」解析器的单源工厂（任务 13a 修复波小项 12——
+ * useBotNameMap / useRemoteSenderAvatar / MembersPanel 远端分支三份闭包收敛成一份）。
+ * 取法以 useBotNames 的为准：**按成员行迭代**，成员的定义 slug 命中即返回
+ * { name: 定义名, iconEmoji: 成员 emoji }——多成员同 slug（不该发生：同工作空间
+ * 同定义唯一）时取成员表序靠前的那位；MembersPanel 原来的取法是先按 slug 找定义
+ * 再按定义找成员，收敛后行为对齐本工厂。
+ */
+export function makeLocalOfSlug(
+  members: ReadonlyArray<WorkspaceAgentMember>,
+  definitions: ReadonlyArray<AgentDefinition>,
+): (slug: string) => LocalMemberInfo | null {
+  const defById = new Map(definitions.map((d) => [d.id, d]));
+  return (slug: string): LocalMemberInfo | null => {
+    for (const member of members) {
+      const def = defById.get(member.agentDefinitionId);
+      if (def !== undefined && def.slug === slug) {
+        return { name: def.name, iconEmoji: member.iconEmoji };
+      }
+    }
+    return null;
+  };
 }
 
 /** 是否镜像行发送者（remote-agent: / remote-operator: 前缀） */

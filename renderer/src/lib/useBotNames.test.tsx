@@ -1,11 +1,13 @@
 // renderer/src/lib/useBotNames.test.tsx
 //
 // useBotNameMap 的镜像行名字登记（任务 13a 前置小项 ④）：
-//   - remote-operator:unknown / remote-agent:unknown 两种「unknown 形态」键——
-//     投影器在「senderSlug 与 senderName 都缺」/「绑定行还没有对端节点 id」时写入，
-//     键不在 agents / nodeId 的枚举里，映射表不登记的话头部回落成英文 unknown
-//     （operator 行连节点名都丢）
-//   - 本地会话（remote 缺）不登记任何 unknown 键
+//   - remote-operator:unknown ——「绑定行还没有对端节点 id」时投影器写入的 unknown
+//     形态键：不登记的话头部回落成剥前缀的英文 unknown（连节点名都丢）；
+//     登记后显示节点名 ?? 节点短 id。
+//   - remote-agent:unknown（slug 与 name 都缺的 agent 行）同样在映射表登记
+//     （解析命中用解析值、命中不了登记字面 unknown）——该登记与既有剥前缀回落
+//     同文、无可鉴别的行为断言，不设用例（任务 13a 修复波小项 11）。
+//   - 本地会话（remote 缺）不登记任何 unknown 键。
 // 走真实 store（setState 种入 + 复位），hook 经 renderHook 调用。
 import { describe, it, expect, afterEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
@@ -66,12 +68,6 @@ describe('useBotNameMap — unknown 形态登记（任务 13a 前置小项 ④�
     syncRemote([], null, null);
     const { result } = renderHook(() => useBotNameMap());
     expect(result.current.get('remote-operator:unknown')).toBe('unknown');
-  });
-
-  it('remote-agent:unknown（slug 与 name 都缺的 agent 行）→ 登记字面 unknown', () => {
-    syncRemote([{ slug: 'architect', name: '架构师', isLeader: true, modelName: null }], 'n1', '办公机');
-    const { result } = renderHook(() => useBotNameMap());
-    expect(result.current.get('remote-agent:unknown')).toBe('unknown');
   });
 
   it('本地会话（remote 缺）→ 不登记任何 unknown 键', () => {

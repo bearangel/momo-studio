@@ -10,7 +10,7 @@ import { useMemo } from 'react';
 import { useAgentStore } from '../stores/agent.store';
 import { useSessionStore } from '../stores/session.store';
 import { shortName } from '../components/im/avatars';
-import { remoteAvatarEmoji, remoteDisplayName, type LocalMemberInfo } from './remote-names';
+import { makeLocalOfSlug, remoteAvatarEmoji, remoteDisplayName } from './remote-names';
 import type { SessionSummary } from '../ipc/types';
 
 /** 激活会话的 remote 投影（本地会话恒 null）——镜像行解析的数据源之一。
@@ -34,16 +34,11 @@ export function useBotNameMap(): Map<string, string> {
     }
     // 远端会话：镜像行 sender 的显示名登记（设计 §7.7 名字解析，lib/remote-names
     // 单源）。投影器对 senderSlug 缺席的行写 name（remoteSenderOf），slug 与 name
-    // 两种前缀形态都登记；operator 行键 = 对端节点 id。解析命中不了的标签
-    // （unknown / agents 清单已变）不登记——消费方回落 shortName 剥前缀的标签。
+    // 两种前缀形态都登记；operator 行键 = 对端节点 id。unknown 形态键（见下方）
+    // 一并登记；枚举键里解析命中不了的（remoteDisplayName 返回 null，如 agents
+    // 清单已变）不登记——消费方回落 shortName 剥前缀的标签。
     if (remote != null) {
-      const localOfSlug = (slug: string): LocalMemberInfo | null => {
-        for (const a of members) {
-          const def = defById.get(a.agentDefinitionId);
-          if (def !== undefined && def.slug === slug) return { name: def.name, iconEmoji: a.iconEmoji };
-        }
-        return null;
-      };
+      const localOfSlug = makeLocalOfSlug(members, definitions);
       for (const agent of remote.agents) {
         const bySlug = remoteDisplayName(`remote-agent:${agent.slug}`, remote, localOfSlug);
         if (bySlug !== null) m.set(`remote-agent:${agent.slug}`, bySlug);
@@ -84,14 +79,8 @@ export function useRemoteSenderAvatar(sender: string): string | null {
   const remote = useActiveSessionRemote();
   return useMemo(() => {
     if (remote == null) return null;
-    const defById = new Map(definitions.map((d) => [d.id, d]));
-    return remoteAvatarEmoji(sender, remote, (slug) => {
-      for (const a of members) {
-        const def = defById.get(a.agentDefinitionId);
-        if (def !== undefined && def.slug === slug) return { name: def.name, iconEmoji: a.iconEmoji };
-      }
-      return null;
-    });
+    const localOfSlug = makeLocalOfSlug(members, definitions);
+    return remoteAvatarEmoji(sender, remote, localOfSlug);
   }, [sender, remote, members, definitions]);
 }
 

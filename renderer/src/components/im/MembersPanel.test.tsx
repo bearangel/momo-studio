@@ -650,7 +650,7 @@ describe('MembersPanel — 远端会话只读变体（任务 12）', () => {
     expect(avatar?.querySelector('svg')).toBeNull();
   });
 
-  it('本地没有同 slug 成员（对端独有智能体）→ 用对端 name，头像回落 Bot 图标（与时间线一致）', () => {
+  it('本地没有同 slug 成员（对端独有智能体）→ 用对端 name，头像回落 Bot 图标（成员浮层不用时间线的哈希头像）', () => {
     syncRemoteStore([{ slug: 'outsider', name: '外部顾问', isLeader: false, modelName: null }]);
     render(<MembersPanel />);
     expect(screen.getByText('外部顾问')).toBeInTheDocument();

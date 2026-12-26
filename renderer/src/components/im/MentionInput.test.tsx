@@ -2348,14 +2348,25 @@ describe('MentionInput 文件导入（importFile 管线）', () => {
     expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 
-  it('卡片级拖放不带文件（往编辑面拖文字 / URL 的原生插入）→ 不取消默认行为（任务 13a 前置小项 ①）', () => {
+  it('非文件 drop 打到编辑面（往编辑面拖文字 / URL 的原生插入）→ 不取消默认行为（任务 13a 修复波 Important 2）', () => {
+    render(<MentionInput />);
+    // 目标是编辑面本身——RichComposer 对非文件 drop 不 preventDefault，冒泡到卡片的
+    // 卡片级 onDrop 也不拦，编辑面的原生插入行为保留
+    const editorEl = editor();
+    const defaultPrevented = captureNativeDrop(editorEl);
+    fireEvent.drop(editorEl, { dataTransfer: { files: [], types: ['text/plain'] } });
+    expect(defaultPrevented()).toBe(false);
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
+  });
+
+  it('非文件 drop 打到卡片非编辑面（如 text/uri-list 落在底行 / 内边距）→ 取消默认导航（任务 13a 修复波 Important 2）', () => {
     render(<MentionInput />);
     const card = editor().closest('.rounded-xl') as HTMLElement;
     const defaultPrevented = captureNativeDrop(card);
-    // 文字拖拽的真实 dataTransfer：FileList 为空、正文走 text/plain——
-    // 卡片级 onDrop 对它不 preventDefault，编辑面的原生插入行为保留
-    fireEvent.drop(card, { dataTransfer: { files: [], types: ['text/plain'] } });
-    expect(defaultPrevented()).toBe(false);
+    // VS Code 拖入本地文件链接的真实形态：files 为空、路径在 text/uri-list——
+    // 落在非编辑面上 Chromium 的默认行为是导航，必须拦掉
+    fireEvent.drop(card, { dataTransfer: { files: [], types: ['text/uri-list', 'text/plain'] } });
+    expect(defaultPrevented()).toBe(true);
     expect(mockApi.asset.importFile).not.toHaveBeenCalled();
   });
 

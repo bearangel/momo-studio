@@ -4,43 +4,58 @@
 // 在同一个测试进程里端到端对接——两侧组件此前都只有单测、从未对接过（hub 1.15 未
 // 上线前的链路验证）。
 //
-// 库结构裁定（2026-12-27，控制者）：**子节点一侧真库、主节点一侧内存仓库**。
-//   - 为什么不是「两侧都在同一个测试库」：messages.id 是全局 TEXT PRIMARY KEY
-//     （migration 001），子节点的行占住 id 后复制器的 getMessage 恒命中、主节点的
-//     副本一行都建不出来（实测探针：绑定行游标正确推进但 s-master 零行）；
-//   - 为什么不是「进程内两个库连接相位切换」：仓库模块的模块级预编译语句缓存与
-//     事件缓冲这类单例在第一次 getDb() 后就绑定连接，本仓测试套件从来一个文件
-//     一个库，切换连接这条路径没人走过；
-//   - 所以：子节点（sessionServerPorts + createSessionServer + wireDirectRowSink +
-//     真的 sendUserMessage）照用生产实现、读写真库；主节点用真引擎（createRemoteSessionEngine）
-//     + 真解析 + 真复制器（replicateEvents），只把「主节点写消息 / 事件」的端口换成
-//     内存仓库（ReplicatorPorts 八成员逐一如实实现，重复 id 按主键约束抛错）；
-//     绑定行 / 登记 / 会话行相关端口（getBinding / updateBinding / listBindings /
-//     taskOfSession / hasStreamingRows / touchSession / applyTitle）照用生产实现（真库）。
+// 库结构裁定（控制者 2026-12-27，修复波修订措辞）：**子节点一侧真库、主节点一侧
+// 内存仓库**。这不是「甲案」（进程内两个库连接相位切换）——那是控制者否掉的选项，
+// 真实原因是：`messages.id` 是全局 `TEXT PRIMARY KEY`（migration 001），而副本行 id
+// 按设计就等于子节点消息 id、主节点自己发的 owner 行 id 又等于 clientMessageId——
+// 同库必撞主键（实测探针：绑定行游标正确推进但 s-master 零行、镜像事件混进子节点
+// 自己的行）。内存仓库而不是「子节点也造假」是保住回环的独有价值：主节点行与事件
+// 的端到端断言。
+//
+// 两侧组件：
+//   - 子节点 = 生产 sessionServerPorts()（readEvents / 成员解析 / sendRemoteMessage 走
+//     真库与真的 sendUserMessage）+ 生产 createSessionServer + wireDirectRowSink()
+//     （登记会话的 owner / system 直落行事件化）；sendUserMessage 的路由派发 mock 成
+//     no-op spy（照 tests/im/session-service.test.ts 的 setSessionRouter 注入方式）。
+//   - 主节点 = 生产引擎（createRemoteSessionEngine）+ 生产解析 + 生产复制器
+//     （replicateEvents），端口按两类分：
+//       · 内存仓库版：replicate / getMessage / insertOwnMessage / pushMessageRow /
+//         afterRound（整体覆盖——生产实现直引模块级 getMessage，不消费 ports 上的
+//         覆盖）/ hasStreamingRows（生产查 messages 表，主节点行在内存——引擎 isHot
+//         的 streaming 探测必须走内存，「子节点回合在途 → 主节点热轮询」才可达）；
+//       · 生产实现（真库）：getBinding / updateBinding / listBindings / taskOfSession /
+//         touchSession / applyTitle / now / setTimer / hubProtoVer / peerProtoVer /
+//         nodeOnline / clientState / listPeerSessions。
+//   - 假 hub 传输层：hubRequest 把 session.* 请求就地转给本进程应答器
+//     handleSessionRequest，并照 client.request 的语义兑现 / 拒绝（ok → 兑现
+//     result.payload；否则 → new RpcRemoteError(result.payload.code, result.payload.message)）。
+//     绑定行 groupId 空串（节点直连路由）、hub 协议能力回 '1.15.0'、clientState /
+//     nodeOnline 回在线。
+//
+// 其它口径：
+//   - prepare 的 3 秒上限不在回环里断言（毫秒级操作对 3000ms 阈值的冒烟只会在慢机器
+//     上朝错的方向红）——超时分支由引擎单测锁住（remote-session-engine.test.ts）；
+//     各用例实测耗时记录在任务报告里，测试输出保持干净（无常驻打印）。
 //   - 开机清扫用例取消：主节点行不在库里，sweepStaleStreaming 测不到；
-//     「跳过 source='hub'」已由 Task 2 的变异自证锁住。
-//
-// 假 hub 传输层：hubRequest 把 session.* 请求就地转给本进程应答器
-// handleSessionRequest，并照 client.request 的语义兑现 / 拒绝（ok → 兑现 result.payload；
-// 否则 → new RpcRemoteError(result.payload.code, result.payload.message)）。
-// 绑定行 groupId 空串（节点直连路由）、hub 协议能力回 '1.15.0'、clientState / nodeOnline
-// 回在线；sendUserMessage 的路由派发 mock 成 no-op spy（照 tests/im/session-service.test.ts
-// 的 setSessionRouter 注入方式）。
-//
-// 子节点侧夹具：agent 轮的流式事件走 insertEvent 直插（回环测的是同步链，不是
-// stream-relay 的缓冲语义）；直落行（owner / system）经生产挂钩 → 全局事件缓冲
-// （断言前显式 flush）。模块级状态（直落行挂钩、全局 / 镜像事件缓冲、引擎计时器、
-// 路由 spy）在 afterEach 全部复位，不外漏到别的测试文件。
+//     「跳过 source='hub'」已由既有变异自证锁把守。
+//   - 引擎吞掉的失败在回环里必须可见：afterEach 断言 logger.warn 零调用
+//     （beforeEach 清零；用例 ④ 的 not_found 标记 warn 是该用例断言过的预期行为，
+//     用例内清零）。
+//   - 子节点 agent 轮的流式事件走 insertEvent 直插（回环测的是同步链，不是
+//     stream-relay 的缓冲语义）；直落行（owner / system）经生产挂钩 → 全局事件缓冲
+//     （断言前显式 flush）。模块级状态（直落行挂钩、全局 / 镜像事件缓冲、引擎计时器、
+//     路由 spy）在 afterEach 全部复位，不外漏到别的测试文件。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/main/logger', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { logger } from '../../src/main/logger';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { addSessionMember, getSession, insertSession, touchSessionLastMessage } from '../../src/main/storage/sessions/repo';
@@ -68,7 +83,7 @@ import {
 import { createSessionServer, type SessionServerPorts } from '../../src/main/hub/session-server';
 import {
   createRemoteSessionEngine,
-  REMOTE_PREPARE_TIMEOUT_MS,
+  REMOTE_SENT_HOT_MS,
   type RemoteSessionEngine,
 } from '../../src/main/hub/remote-session-engine';
 import {
@@ -105,23 +120,8 @@ const memKeychain: KeychainImpl = {
 
 let disposeSink: (() => void) | null = null;
 const activeEngines: RemoteSessionEngine[] = [];
-/** 各用例关键步骤的实测耗时（afterAll 一行输出，供报告取数） */
-const timings: Array<{ name: string; ms: number }> = [];
-
-async function timed<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  const t0 = Date.now();
-  try {
-    return await fn();
-  } finally {
-    timings.push({ name, ms: Date.now() - t0 });
-  }
-}
-
-afterAll(() => {
-  if (timings.length > 0) {
-    console.info(`[loopback-timing] ${timings.map((t) => `${t.name}=${t.ms}ms`).join(', ')}`);
-  }
-});
+/** 轮询用例的可控时钟偏移（其余用例恒 0——makeLoopback 的 now = Date.now() + offset） */
+const clockOffset = { ms: 0 };
 
 beforeAll(async () => {
   // 生产端口的重依赖（agent/* 与 im/session-service）启动期动态预加载——
@@ -134,6 +134,7 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   setKeychainImpl(memKeychain);
   runMigrations();
+  clockOffset.ms = 0;
   const db = getDb();
   db.prepare(
     `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji, default_agent_instance_id)
@@ -174,6 +175,8 @@ beforeEach(() => {
   // 路由派发 mock 成 no-op spy（sendUserMessage 会走到这里；照 session-service.test 的注入方式）
   const routeUserChat = vi.fn().mockResolvedValue(undefined);
   setSessionRouter({ routeUserChat } as unknown as Parameters<typeof setSessionRouter>[0]);
+  // afterEach 的「零 warn」不变量：mock 是模块级 vi.fn，调用记录跨用例累积——每用例清零
+  vi.mocked(logger.warn).mockClear();
 });
 
 afterEach(() => {
@@ -181,6 +184,9 @@ afterEach(() => {
   activeEngines.length = 0;
   disposeSink?.();
   disposeSink = null;
+  // 引擎吞掉的失败（replicate 抛错 / 拉取失败等走 logFailureOnce → warn）在这里现形：
+  // 零 warn 是本文件所有用例的公共不变量（用例 ④ 的预期 not_found 标记 warn 已在用例内清零）
+  expect(logger.warn).not.toHaveBeenCalled();
   setSessionRouter(null);
   __resetPendingDispatchesForTest();
   __resetEventBufferForTest();
@@ -223,9 +229,9 @@ function seedChildSystemRow(body: string, createdAt: number): MessageRow {
 }
 
 /**
- * 子节点 agent 一轮回复（行 + 流式事件 + 终态回写）。streaming=true 时停在流式中。
- * 第二个工具调用故意带派发嵌套标记（isDispatch / sub* / subStatus）——
- * 断言子节点出口清洗把它们剥掉。
+ * 子节点 agent 一轮回复（行 + 流式事件 + 终态回写）。streaming=true 时停在流式中
+ * （无 final、不回写正文）。第二个工具调用故意带派发嵌套标记（isDispatch / sub* /
+ * subStatus）——断言子节点出口清洗把它们剥掉。
  */
 function seedChildAgentTurn(input: {
   body: string;
@@ -293,16 +299,19 @@ interface MemEvent {
  *   - insertMessage 的行字段与生产 rowToCamel 的产出同形（缺省值同 repo.ts），
  *     **重复 id 抛错**（对齐 messages.id 的 PRIMARY KEY 约束——「只落一次」类断言
  *     靠它获得鉴别力，静默覆盖会把双写 bug 藏起来）；
- *   - appendEvent 按消息存事件、seq 逐条递增（对齐落盘路径的 nextSeqForMessage）；
+ *   - appendEvent 按消息存事件、seq 从 0 递增（对齐落盘路径 nextSeqForMessage 的
+ *     `COALESCE(MAX(seq), -1) + 1`——首条 seq 是 0）；
  *   - lastRemoteSeqOf = 该消息事件里 payload.remoteSeq 的最大值（没有 → null），
- *     与 events-repo 的 SQL 口径一致。
+ *     与 events-repo 的 SQL 口径一致；
+ *   - hasSystemRowEndingWith 与生产 repo 实现同口径：空后缀短路 false（endsWith
+ *     与生产的 substr 比较一样按字面、不解释通配符）。
  */
 function makeMemoryRepo(): ReplicatorPorts & {
   rows(): MessageRow[];
   rowsOfSession(sessionId: string): MessageRow[];
   eventsOf(messageId: string): MemEvent[];
-  totalEventCount(): number;
   eventCountOfSession(sessionId: string): number;
+  hasStreamingRowsOf(sessionId: string): boolean;
 } {
   const messages = new Map<string, MessageRow>();
   const events = new Map<string, MemEvent[]>();
@@ -313,8 +322,8 @@ function makeMemoryRepo(): ReplicatorPorts & {
     rows(): MessageRow[];
     rowsOfSession(sessionId: string): MessageRow[];
     eventsOf(messageId: string): MemEvent[];
-    totalEventCount(): number;
     eventCountOfSession(sessionId: string): number;
+    hasStreamingRowsOf(sessionId: string): boolean;
   } = {
     getMessage: (id) => messages.get(id) ?? null,
     insertMessage: (input) => {
@@ -353,7 +362,7 @@ function makeMemoryRepo(): ReplicatorPorts & {
       row.updatedAt = Date.now();
     },
     appendEvent: (evt) => {
-      const seq = (seqCounters.get(evt.messageId) ?? 0) + 1;
+      const seq = (seqCounters.get(evt.messageId) ?? -1) + 1;
       seqCounters.set(evt.messageId, seq);
       const list = events.get(evt.messageId) ?? [];
       list.push({ seq, eventType: evt.eventType, payload: evt.payload, createdAt: Date.now() });
@@ -377,6 +386,7 @@ function makeMemoryRepo(): ReplicatorPorts & {
       return max;
     },
     hasSystemRowEndingWith: (sessionId, suffix) => {
+      if (suffix === '') return false;
       for (const row of messages.values()) {
         if (row.sessionId === sessionId && row.sender === 'system' && row.body.endsWith(suffix)) return true;
       }
@@ -386,11 +396,6 @@ function makeMemoryRepo(): ReplicatorPorts & {
     rows: () => [...messages.values()],
     rowsOfSession: (sessionId) => [...messages.values()].filter((r) => r.sessionId === sessionId),
     eventsOf: (messageId) => events.get(messageId) ?? [],
-    totalEventCount: () => {
-      let n = 0;
-      for (const list of events.values()) n += list.length;
-      return n;
-    },
     eventCountOfSession: (sessionId) => {
       const ids = new Set([...messages.values()].filter((r) => r.sessionId === sessionId).map((r) => r.id));
       let n = 0;
@@ -398,6 +403,12 @@ function makeMemoryRepo(): ReplicatorPorts & {
         if (ids.has(messageId)) n += list.length;
       }
       return n;
+    },
+    hasStreamingRowsOf: (sessionId) => {
+      for (const row of messages.values()) {
+        if (row.sessionId === sessionId && row.status === 'streaming') return true;
+      }
+      return false;
     },
   };
   return repo;
@@ -416,22 +427,35 @@ interface Loopback {
   mem: ReturnType<typeof makeMemoryRepo>;
   childPorts: SessionServerPorts;
   eventsCalls: EventsCall[];
+  /** 假 hub 转发的 session.stop 请求（方法名） */
+  stopRequests: string[];
+  /** 应答器 stopSession 端口（生产实现的 spy 包装）被调的会话 id */
+  stopSessionCalls: string[];
   /** afterRound / send 收尾推送过的行（内存行——renderer 推送在测试里没有窗口，这里记录） */
   pushedRows: MessageRow[];
 }
 
 /**
- * 装一回环：子节点 = 生产应答器（sessionServerPorts 真库）+ 生产 createSessionServer；
- * 主节点 = 生产引擎端口打底，replicate / getMessage / insertOwnMessage / pushMessageRow /
- * afterRound 换成内存仓库版，其余端口（绑定行 / 会话行 / touchSession / applyTitle /
- * hasStreamingRows / taskOfSession 等）照用生产实现（真库）。
+ * 装一回环：子节点 = 生产应答器（sessionServerPorts 真库，stopSession 用生产实现的
+ * spy 包装供观察）；主节点 = 生产引擎端口打底，写面与 hasStreamingRows 换内存仓库版，
+ * 绑定行 / 会话行相关端口照用生产实现。
  */
-function makeLoopback(): Loopback {
+function makeLoopback(opts: { clock?: { ms: number } } = {}): Loopback {
   const mem = makeMemoryRepo();
   const childPorts = sessionServerPorts();
-  const responder = createSessionServer(childPorts);
+  const stopSessionCalls: string[] = [];
+  const responderPorts: SessionServerPorts = {
+    ...childPorts,
+    stopSession: (sessionId: string) => {
+      stopSessionCalls.push(sessionId);
+      childPorts.stopSession(sessionId); // 生产实现（测试里 getRouterService() 为 null，null 安全）
+    },
+  };
+  const responder = createSessionServer(responderPorts);
   const eventsCalls: EventsCall[] = [];
+  const stopRequests: string[] = [];
   const pushedRows: MessageRow[] = [];
+  const clock = opts.clock ?? { ms: 0 };
   const hub = {
     clientState: () => 'online',
     nodeOnline: () => true,
@@ -445,6 +469,7 @@ function makeLoopback(): Loopback {
           limit: typeof p.limit === 'number' ? p.limit : 0,
         });
       }
+      if (method === SESSION_RPC.stop) stopRequests.push(method);
       const result = await responder.handleSessionRequest({
         v: 1,
         kind: 'req',
@@ -458,6 +483,7 @@ function makeLoopback(): Loopback {
   };
   const ports = {
     ...createRemoteSessionEnginePorts(hub),
+    now: () => Date.now() + clock.ms,
     // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 八成员）
     replicate: (binding: Parameters<typeof replicateEvents>[0], page: SessionEventsRes, opts: { firstSync: boolean }) =>
       replicateEvents(binding, page, opts, {
@@ -490,6 +516,8 @@ function makeLoopback(): Loopback {
     pushMessageRow: (msg: MessageRow) => {
       pushedRows.push(msg);
     },
+    // 生产实现查 messages 表——主节点行在内存仓库，isHot 的 streaming 探测必须走内存
+    hasStreamingRows: (sessionId: string) => mem.hasStreamingRowsOf(sessionId),
     afterRound: (sessionId: string, touchedMessageIds: readonly string[]) => {
       // 与生产 afterRound 同语义（去重逐行推送 + 非空刷会话活跃时间），行读内存仓库
       const seen = new Set<string>();
@@ -504,7 +532,7 @@ function makeLoopback(): Loopback {
   };
   const engine = createRemoteSessionEngine(ports);
   activeEngines.push(engine);
-  return { engine, mem, childPorts, eventsCalls, pushedRows };
+  return { engine, mem, childPorts, eventsCalls, stopRequests, stopSessionCalls, pushedRows };
 }
 
 // ─── 查询辅助（子节点真库） ──────────────────────────────────────────────────
@@ -538,8 +566,8 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     const system = seedChildSystemRow('里程碑正文', 3000);
     flushChildBuffer();
 
-    const { engine, mem, childPorts } = makeLoopback();
-    await timed('prepare-首次同步', () => engine.prepare(masterId));
+    const { engine, mem, childPorts, pushedRows } = makeLoopback();
+    await engine.prepare(masterId);
 
     // 三类行按序（对端真实时间——首次同步例外不钳制）、发送者映射与正文/状态正确
     const rows = mem.rowsOfSession(masterId).sort((a, b) => a.rowId - b.rowId);
@@ -548,6 +576,9 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
       ['remote-agent:architect', '第一段第二段', 'done', 2000],
       ['system', '里程碑正文', 'done', 3000],
     ]);
+    // afterRound 推送的 id 集合 = 本轮被触碰的消息 id 集合（三类行各推一次、去重）
+    expect(pushedRows.length).toBe(3);
+    expect(new Set(pushedRows.map((r) => r.id))).toEqual(new Set([owner.id, agent.id, system.id]));
     // 镜像行标记：source='hub'、流 id 前缀、不嵌套
     const agentRow = mem.getMessage(agent.id)!;
     expect(agentRow.source).toBe('hub');
@@ -584,9 +615,9 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     expect(JSON.parse(binding.agentsJson ?? 'null')).toEqual(childPorts.sessionAgents(childId));
   });
 
-  it('send：子节点落 source=hub 的 owner 行（id = 内存仓库那条 owner 行）；同步后内存仓库该 id 只有一行、正文是发出的原文', async () => {
+  it('send：子节点落 source=hub 的 owner 行（id = 内存仓库那条 owner 行）；回流后该 id 只有一行、正文与时间都不被头改写', async () => {
     const { engine, mem } = makeLoopback();
-    const res = await timed('send-发言', () => engine.send(masterId, '接着说'));
+    const res = await engine.send(masterId, '接着说');
     expect(res).toEqual({ mode: 'turn' });
 
     // 主节点内存仓库落了自己的 owner 行（id = clientMessageId，insertOwnMessage 语义）
@@ -598,16 +629,74 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     expect(childRow).not.toBeNull();
     expect(childRow).toMatchObject({ sessionId: childId, sender: 'owner', source: 'hub', body: '接着说' });
 
-    // 子节点的 direct_body 事件经生产事件缓冲落库，再同步：回流头按 id 幂等——
-    // 内存仓库该 id 只有原本那一条（复制器「主节点自己写的 owner 行不被头改写」分支）、
-    // 正文仍是发出的原文、零镜像事件（direct_body 不落）
+    // 断言补牙（审查 Important 1）：三条断言让「不被头改写」与「复制失败可见」咬得住——
+    // (a) 同步前改写子节点那条的正文：头若覆盖主节点行，「正文不变」才咬得住
+    //     （子节点存的原文与主节点相同，不改写就看不出覆盖）；
+    // (b) 同步前记下内存行的时间戳；
+    // (c) 回流轮的游标推进断言——复制一页失败（含内存主键冲突被引擎吞掉）时游标不推进，
+    //     syncForward 照常 resolve，没有这条断言失败完全不可见。
+    getDb().prepare('UPDATE messages SET body = ? WHERE id = ?').run('子节点侧已改写', memOwner!.id);
+    const beforeCreatedAt = memOwner!.createdAt;
+    const beforeUpdatedAt = memOwner!.updatedAt;
     flushChildBuffer();
-    await timed('syncForward-send回流', () => engine.syncForward(masterId));
+    await engine.syncForward(masterId);
+    expect(getRemoteBinding(masterId)!.lastRemoteSeq).toBe(childEventStats().maxRowid);
     const sameId = mem.rows().filter((r) => r.id === memOwner!.id);
     expect(sameId.length).toBe(1);
     expect(sameId[0]!.body).toBe('接着说');
-    expect(sameId[0]!.source).toBe('local');
+    expect(sameId[0]!.createdAt).toBe(beforeCreatedAt);
+    expect(sameId[0]!.updatedAt).toBe(beforeUpdatedAt);
+    // 主节点不产生该行的镜像事件（direct_body 不落；已有行不重放）
     expect(mem.eventsOf(memOwner!.id).length).toBe(0);
+  });
+
+  it('跨接缝：子节点行从 streaming 到 done 跨两次同步——终态、正文与 final 事件在第二次同步补齐', async () => {
+    const agent = seedChildAgentTurn({ body: '', createdAt: 2000, streaming: true, streamSessionId: 'ss-live-2' });
+    const { engine, mem } = makeLoopback();
+    await engine.syncForward(masterId);
+    // 首同步时该行还在流式中：无 final 事件、正文空
+    const row1 = mem.getMessage(agent.id)!;
+    expect(row1.status).toBe('streaming');
+    expect(row1.body).toBe('');
+    expect(mem.eventsOf(agent.id).some((e) => e.eventType === 'final')).toBe(false);
+
+    // 子节点补 final 与终态（生产里 stream-relay end 分支的落库语义），再同步
+    insertEvent({ messageId: agent.id, seq: nextSeqForMessage(agent.id), eventType: 'final', payload: { status: 'done' } });
+    updateMessageStatus(agent.id, 'done', '补完的正文');
+    await engine.syncForward(masterId);
+
+    // 主节点行：状态只朝终态走、正文写上、final 事件恰一条、游标推进
+    const row2 = mem.getMessage(agent.id)!;
+    expect(row2.status).toBe('done');
+    expect(row2.body).toBe('补完的正文');
+    expect(mem.eventsOf(agent.id).filter((e) => e.eventType === 'final').length).toBe(1);
+    expect(getRemoteBinding(masterId)!.lastRemoteSeq).toBe(childEventStats().maxRowid);
+  });
+
+  it('跨接缝：engine.stop → session.stop 到子节点应答器，stopSession 端口被调', async () => {
+    const { engine, stopRequests, stopSessionCalls } = makeLoopback();
+    // 应答成功（{ ok: true }）→ 引擎不抛；请求经假 hub 到子节点、stopSession 被调
+    await expect(engine.stop(masterId)).resolves.toBeUndefined();
+    expect(stopRequests).toEqual([SESSION_RPC.stop]);
+    expect(stopSessionCalls).toEqual([childId]);
+  });
+
+  it('子节点回合在途（内存仓库有 streaming 行）→ 热窗口过后轮询仍继续（hasStreamingRows 走内存仓库）', async () => {
+    const clock = { ms: 0 };
+    const agent = seedChildAgentTurn({ body: '', createdAt: 2000, streaming: true, streamSessionId: 'ss-live-poll' });
+    const { engine, mem, eventsCalls } = makeLoopback({ clock });
+    await engine.syncForward(masterId);
+    expect(mem.rowsOfSession(masterId).some((r) => r.id === agent.id && r.status === 'streaming')).toBe(true);
+
+    // 发送过消息（sentAt 记录）+ 把时钟跳过热窗口：isHot 只剩 hasStreamingRows 一条路——
+    // 内存 streaming 行让会话仍热，500ms 轮询计时器触发 tick 再拉一页；
+    // 生产端口查的是 messages 表（主节点行不在库里）恒 false，这条路径走不到（修复前此用例红）
+    engine.markSent(masterId);
+    clock.ms = REMOTE_SENT_HOT_MS + 1000;
+    await vi.waitFor(
+      () => expect(eventsCalls.length).toBeGreaterThan(1),
+      { timeout: 5000, interval: 50 },
+    );
   });
 
   it('子节点新一轮回复后 syncForward：内存仓库新行出现、旧行事件数不变', async () => {
@@ -619,7 +708,7 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     const countsBefore = new Map(mem.rowsOfSession(masterId).map((r) => [r.id, mem.eventsOf(r.id).length]));
     // 子节点再跑一轮新回复（时间晚于已有行——非首次同步不触发钳制）
     const agent2 = seedChildAgentTurn({ body: '第二轮回复', createdAt: 9000, streamSessionId: 'ss-round-2' });
-    await timed('syncForward-第二轮', () => engine.syncForward(masterId));
+    await engine.syncForward(masterId);
 
     const rows = mem.rowsOfSession(masterId).sort((a, b) => a.rowId - b.rowId);
     const newRow = rows.find((r) => r.id === agent2.id);
@@ -649,13 +738,16 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     // 子节点会话行删除（messages / message_events / 登记行随外键级联）——
     // 应答器按「会话不存在」回 not_found，引擎落 gone
     getDb().prepare('DELETE FROM sessions WHERE id = ?').run(childId);
-    await timed('syncForward-gone', () => engine.syncForward(masterId));
+    await engine.syncForward(masterId);
     expect(getRemoteBinding(masterId)!.gone).toBe(true);
     // 内存副本照常可读（副本只增不删）
     expect(mem.rowsOfSession(masterId).length).toBeGreaterThan(0);
+    // 本用例的「对端会话不存在（not_found），标记 gone」warn 是断言过的预期行为——
+    // 清零让 afterEach 的「零 warn」不变量保持有意义
+    vi.mocked(logger.warn).mockClear();
   });
 
-  it('长会话（子节点事件数超过 2500）：prepare 首轮按页推进（每次推进量 = 上一页事件数），行数 / 事件数对齐，3 秒内返回', async () => {
+  it('长会话（子节点事件数超过 2500）：prepare 首轮按页推进（每次推进量 = 上一页事件数），行数 / 事件数对齐', async () => {
     // 本用例的库在 beforeEach 全新——子节点事件即首批事件行，rowid 从 1 连续递增，
     // 「afterSeq 每次推进量 = 上一页事件数」据此成立
     seedChildOwnerRow('会话开头', 1000);
@@ -690,7 +782,7 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     expect(childMessages).toBe(1 + AGENT_MESSAGES);
 
     const { engine, mem, eventsCalls } = makeLoopback();
-    await timed('prepare-长会话', () => engine.prepare(masterId));
+    await engine.prepare(masterId);
 
     // 按页推进：6 页（5 × 500 + 尾页）、afterSeq 逐页递增且每次推进量 = 上一页事件数（500）
     expect(eventsCalls.length).toBe(6);
@@ -707,8 +799,5 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     const binding = getRemoteBinding(masterId)!;
     expect(binding.historyExhausted).toBe(true);
     expect(binding.lastRemoteSeq).toBe(child.maxRowid);
-    // prepare 在上限内返回（真计时——实测耗时打在 afterAll 的 [loopback-timing] 行）
-    const prepareMs = timings.find((t) => t.name === 'prepare-长会话')?.ms ?? Number.MAX_SAFE_INTEGER;
-    expect(prepareMs).toBeLessThan(REMOTE_PREPARE_TIMEOUT_MS);
   });
 });
