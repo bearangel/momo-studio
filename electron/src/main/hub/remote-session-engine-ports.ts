@@ -1,0 +1,166 @@
+// electron/src/main/hub/remote-session-engine-ports.ts
+//
+// 远端会话引擎的生产端口（远端会话 · 步 1 任务 8b，设计 2026-12-25 附录 B3）：
+// 把引擎的注入端口接到真库仓库函数、镜像专用的事件缓冲与镜像推送。
+//
+// 边界纪律：
+//   - 不 import hub/index（hub 层能力由 hub/index.ts 在装配点传入，避免静态导入环）
+//   - 不 import electron（主进程专属 API 经 electron-access 惰性取用并处理不可用降级）
+//   - 镜像事件只走本模块的镜像专用缓冲，不用生产 getEventBuffer()——生产缓冲的
+//     onFlush 会跑写拦截检测（inspectEventBatch），镜像来的工具结果会在主节点误弹授权卡；
+//     镜像缓冲的 onFlush 只把已落盘的事件行推给 renderer。
+import { loadElectronApis } from '../electron-access';
+import { logger } from '../logger';
+import { MessageEventBuffer } from '../storage/messages/event-buffer';
+import { projectEventsForWire } from '../storage/messages/event-projection';
+import { lastRemoteSeqOf } from '../storage/messages/events-repo';
+import {
+  getMessage,
+  hasStreamingRows,
+  hasSystemRowEndingWith,
+  insertMessage,
+  maxMessageCreatedAt,
+  updateMessageStatus,
+} from '../storage/messages/repo';
+import {
+  getRemoteBinding,
+  listRemoteBindings,
+  updateRemoteBinding,
+} from '../storage/sessions/remote-bindings';
+import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
+import { getTask, taskOfSession } from '../storage/tasks/repo';
+import { VIEW_RPC } from './protocol';
+import { replicateEvents } from './remote-session-replicator';
+import type { PeerSessionRow, RemoteSessionEnginePorts } from './remote-session-engine';
+
+/**
+ * 对端会话清单（view.sessions）的页大小：与 renderer 的 VIEW_PAGE_SIZE 同值
+ * （view-server 的 sessions 默认页大小也是 50，上限 100）。
+ */
+export const PEER_SESSIONS_LIMIT = 50;
+
+/** 逐窗口推送（坏窗口只警告、不阻塞其它窗口，也不让推送方抛出） */
+function broadcast(channel: string, payload: unknown): void {
+  const { BrowserWindow } = loadElectronApis();
+  if (!BrowserWindow) return;
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (w.isDestroyed()) continue;
+    try {
+      w.webContents.send(channel, payload);
+    } catch (err) {
+      logger.warn('远端会话推送失败（忽略该窗口）', {
+        channel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
+// 镜像专用事件缓冲（模块级单例）：缓冲自己落盘，flush 时把落盘的事件行推给
+// renderer（不跑写拦截检测）。取不到 BrowserWindow（测试 / headless）静默跳过。
+let mirrorBuffer: MessageEventBuffer | null = null;
+
+function getMirrorBuffer(): MessageEventBuffer {
+  if (mirrorBuffer === null) {
+    mirrorBuffer = new MessageEventBuffer({
+      onFlush: (events) => {
+        broadcast('session:message_event_batch', projectEventsForWire(events));
+      },
+    });
+  }
+  return mirrorBuffer;
+}
+
+/** view.sessions 应答 → PeerSessionRow[]（形状不成形抛错，由引擎捕获记日志） */
+function mapPeerSessions(raw: unknown): PeerSessionRow[] {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('view.sessions 应答不是对象');
+  }
+  const list = (raw as { sessions?: unknown }).sessions;
+  if (!Array.isArray(list)) {
+    throw new Error('view.sessions 应答的 sessions 不是数组');
+  }
+  const out: PeerSessionRow[] = [];
+  for (const item of list) {
+    if (typeof item !== 'object' || item === null) continue;
+    const row = item as {
+      sessionId?: unknown;
+      delegationId?: unknown;
+      title?: unknown;
+      lastSeq?: unknown;
+    };
+    if (typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+    if (typeof row.title !== 'string') continue;
+    if (typeof row.lastSeq !== 'number' || !Number.isFinite(row.lastSeq)) continue;
+    out.push({
+      sessionId: row.sessionId,
+      delegationId: typeof row.delegationId === 'string' ? row.delegationId : null,
+      title: row.title,
+      lastSeq: row.lastSeq,
+    });
+  }
+  return out;
+}
+
+/** hub 层的能力由 hub/index.ts 在装配点传入（本模块不 import hub/index，避免环） */
+export function createRemoteSessionEnginePorts(hub: {
+  clientState(): string;
+  hubRequest(method: string, payload: unknown): Promise<unknown>;
+  nodeOnline(nodeId: string): boolean;
+}): RemoteSessionEnginePorts {
+  return {
+    clientState: () => hub.clientState(),
+    hubRequest: (method, payload) => hub.hubRequest(method, payload),
+    getBinding: (sessionId) => getRemoteBinding(sessionId),
+    listBindings: () => listRemoteBindings(),
+    updateBinding: (sessionId, patch) => updateRemoteBinding(sessionId, patch),
+    getTaskSession: (taskId) => {
+      const sessionId = getTask(taskId)?.executionSessionId ?? null;
+      return sessionId !== null && sessionId !== '' ? sessionId : null;
+    },
+    taskOfSession: (sessionId) => taskOfSession(sessionId),
+    listPeerSessions: async (input) => {
+      const payload: Record<string, unknown> = {
+        targetNodeId: input.nodeId,
+        workspaceName: input.workspaceName,
+        limit: PEER_SESSIONS_LIMIT,
+      };
+      if (input.groupId !== null) payload.groupId = input.groupId;
+      const raw = await hub.hubRequest(VIEW_RPC.sessions, payload);
+      return mapPeerSessions(raw);
+    },
+    replicate: (binding, page, opts) => {
+      const result = replicateEvents(binding, page, opts, {
+        getMessage,
+        insertMessage,
+        updateMessageStatus,
+        appendEvent: (evt) => getMirrorBuffer().append(evt),
+        lastRemoteSeqOf,
+        maxMessageCreatedAt,
+        hasSystemRowEndingWith,
+        workspaceIdOfSession: (sessionId) => getSession(sessionId)?.workspaceId ?? null,
+      });
+      // 每页落完刷一次：已落盘的事件行即时推给 renderer
+      getMirrorBuffer().flush();
+      return result;
+    },
+    afterRound: (sessionId, touchedMessageIds) => {
+      const seen = new Set<string>();
+      for (const id of touchedMessageIds) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const msg = getMessage(id);
+        if (msg !== null) broadcast('session:message', msg);
+      }
+      if (seen.size > 0) touchSessionLastMessage(sessionId);
+    },
+    hasStreamingRows: (sessionId) => hasStreamingRows(sessionId),
+    nodeOnline: (nodeId) => hub.nodeOnline(nodeId),
+    now: () => Date.now(),
+    setTimer: (fn, ms) => {
+      const timer = setInterval(fn, ms);
+      timer.unref();
+      return () => clearInterval(timer);
+    },
+  };
+}

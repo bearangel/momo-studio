@@ -498,6 +498,18 @@ export function getFirstUserMessage(sessionId: string): MessageRow | null {
 }
 
 /**
+ * 会话里是否还有流式行（status='streaming'）——远端会话引擎判「热」用
+ * （本机刚发过消息、回合可能在途：有 streaming 行就在 2 分钟窗口内继续轮询）。
+ * 按会话过滤：别的会话的 streaming 行不算。
+ */
+export function hasStreamingRows(sessionId: string): boolean {
+  const row = getDb()
+    .prepare(`SELECT 1 AS hit FROM messages WHERE session_id = ? AND status = 'streaming' LIMIT 1`)
+    .get(sessionId) as { hit: number } | undefined;
+  return row !== undefined;
+}
+
+/**
  * 会话内消息的最大 created_at（远端事件复制器的时间单调钳制游标）；
  * 会话没有任何消息 → null。
  */

@@ -71,6 +71,11 @@ import { createSessionServer } from './session-server';
 import { sessionServerPorts, bootRemoteSessionChildSide } from './session-server-ports';
 import { isPermissionTier } from './run-policy';
 import { backfillTrackingSessions, backfillRemoteBindings } from './tracking-session';
+import {
+  createRemoteSessionEngine,
+  type RemoteSessionEngine,
+} from './remote-session-engine';
+import { createRemoteSessionEnginePorts } from './remote-session-engine-ports';
 
 export interface HubStatus {
   configured: boolean;
@@ -305,6 +310,34 @@ function ensureSessionServer(): ReturnType<typeof createSessionServer> {
   if (sessionServer) return sessionServer;
   sessionServer = createSessionServer(sessionServerPorts());
   return sessionServer;
+}
+
+// 远端会话引擎模块级单例（远端会话 · 步 1 任务 8b）：hub 层能力在装配点传入，
+// 端口模块不 import 本文件（避免环）；懒构造，stopHub 里销毁。
+let remoteSessionEngineInstance: RemoteSessionEngine | null = null;
+
+/** 远端会话引擎（hub 事件接线与 IPC 装配层共用同一实例） */
+export function remoteSessionEngine(): RemoteSessionEngine {
+  if (remoteSessionEngineInstance) return remoteSessionEngineInstance;
+  remoteSessionEngineInstance = createRemoteSessionEngine(
+    createRemoteSessionEnginePorts({
+      clientState: () => hubGetStatus().state,
+      hubRequest: (method, payload) => hubRequest<unknown>(method, payload),
+      nodeOnline: (nodeId) => hubGetPresenceNodes().some((n) => n.nodeId === nodeId),
+    }),
+  );
+  return remoteSessionEngineInstance;
+}
+
+/** 远端会话引擎同步钩子的异常守卫：DB 不可用等失败只记 warn，不冒到 hub 事件分发 */
+function safelyRunRemoteSessionHook(label: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    logger.warn(`远端会话引擎事件处理失败（${label}，忽略）`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /** view.consent 上行（hello 后/重连/开关变更三入口共用）——非 online 静默跳过。 */
@@ -586,6 +619,8 @@ function startClient(
         // 查看开关重报（T13 交接——RM2-9：hub 断线清除 consent 回默认 true，
         // 重连必须重报本地设置，否则关闭态节点重连后即恢复可查看）
         void reportViewConsent();
+        // 远端会话 · 步 1：hub 上线 → 未定位的绑定行补查、被看的会话各补同步一轮
+        safelyRunRemoteSessionHook('hub 上线', () => remoteSessionEngine().onHubOnline());
       }
       // 掉线 → 快照过期（断连期间收不到 peer 上下线事件）
       else presenceSeed = null;
@@ -680,6 +715,15 @@ function startClient(
               : undefined;
           // T9 外派投影：进度拍先回写本地行（摘要 + running 映射），再桥 renderer
           ensureDelegationSync().handleProgress({ taskId: p.taskId, lastSeq: p.lastSeq, excerpt: p.excerpt, kind });
+          // 远端会话 · 步 1：进度拍带对端会话 id → 绑到任务执行会话（换了对端会话从头同步）
+          void remoteSessionEngine()
+            .onProgress(p.taskId, p.sessionId)
+            .catch((err: unknown) => {
+              logger.warn('远端会话进度拍处理失败（忽略）', {
+                taskId: p.taskId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
           broadcast('hub:taskProgress', {
             taskId: p.taskId, sessionId: p.sessionId, lastSeq: p.lastSeq, excerpt: p.excerpt,
             ...(kind !== undefined ? { kind } : {}),
@@ -725,6 +769,8 @@ function startClient(
         if (presenceSeed && p.nodeId !== nodeId) {
           presenceSeed = [...presenceSeed.filter((n) => n.nodeId !== p.nodeId), { nodeId: p.nodeId, nodeName: p.nodeName }];
         }
+        // 远端会话 · 步 1：对端上线 → 该节点名下未定位 / 被看的绑定行补查补同步
+        safelyRunRemoteSessionHook('节点上线', () => remoteSessionEngine().onNodeOnline(p.nodeId));
       } else if (evt.method === EVT.nodeOffline) {
         const p = evt.payload as { nodeId: string };
         broadcast('hub:nodePresence', { kind: 'offline', ...p });
@@ -1022,4 +1068,6 @@ export function stopHub(): void {
   delegationRunner = null;
   viewServer?.destroy();
   viewServer = null;
+  remoteSessionEngineInstance?.destroy();
+  remoteSessionEngineInstance = null;
 }

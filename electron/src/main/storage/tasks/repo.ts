@@ -468,6 +468,26 @@ export function getTask(id: string): TaskRow | null {
 }
 
 /**
+ * 按执行会话反查最近一条外派任务（delegation_role='out'）的 delegationId / 标题——
+ * 远端会话定位（对端 view.sessions 补查时按 delegationId 精确匹配、标题兜底）。
+ * 没有命中的外派任务 → null。
+ */
+export function taskOfSession(
+  sessionId: string,
+): { delegationId: string | null; title: string } | null {
+  const row = getDb()
+    .prepare(
+      `SELECT delegation_id, title FROM tasks
+        WHERE execution_session_id = ? AND delegation_role = 'out'
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1`,
+    )
+    .get(sessionId) as { delegation_id: string | null; title: string } | undefined;
+  if (!row) return null;
+  return { delegationId: row.delegation_id, title: row.title };
+}
+
+/**
  * 多维过滤 + 排序的任务列表。
  *
  * 过滤：workspaceId / status（单个或数组）/ assigneeAgentId / executionSessionId / sourceSessionId /
