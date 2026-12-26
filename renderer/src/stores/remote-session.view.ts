@@ -6,6 +6,7 @@
 // effect）、steer 乐观渲染与回流消解。本地零落库（只读红线 §8.4）。
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
+import { shortNodeId } from '../lib/remote-session';
 import { humanizeViewError, VIEW_PAGE_SIZE } from './hub-view.store';
 import type { HubViewFrame, HubViewMessage, ImMessage, TaskRow } from '../ipc/types';
 
@@ -25,10 +26,9 @@ export interface PendingSteer {
   error?: string;
 }
 
-/** 节点短 id（>8 位掐头去尾；RemoteSessionDrawer 同款——抽屉退役后本 store 为单源） */
-export function shortNodeId(nodeId: string): string {
-  return nodeId.length > 8 ? `${nodeId.slice(0, 4)}…${nodeId.slice(-4)}` : nodeId;
-}
+// 节点短 id 单源已迁至 lib/remote-session.ts（远端会话 · 步 1 任务 10）——本模块
+// re-export 兼容既有调用（TaskDetailPanel 等），本 store 由后续任务退役时一并摘除
+export { shortNodeId };
 
 interface RemoteSessionState {
   phase: 'resolving' | 'ready' | 'miss' | 'error';

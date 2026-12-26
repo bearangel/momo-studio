@@ -41,6 +41,14 @@ import { useAgentStore } from './agent.store';
 import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
 import { presetFromTarget, recordRecentPreset } from '../lib/session-launcher-prefs';
 import { deriveCloneTarget } from '../lib/session-launcher-model';
+import {
+  isRemoteSession,
+  peerProtoVerOf,
+  remoteSendCapable,
+  REMOTE_SESSION_TOO_OLD_ERROR,
+  REMOTE_STEER_REQUIRED_MINOR,
+} from '../lib/remote-session';
+import { hubSupportsMinor } from '../lib/hub-capability';
 
 /**
  * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
@@ -54,6 +62,8 @@ export type SessionReadOnlyReason = 'empty' | 'unavailable';
  * 只读原因：空清单 → 'empty'；非空 → 'unavailable'（非空却只读 = 全部不可用，只读本身由
  * sessionMembersReadOnly 对同一份成员判定）。selectSession 的乐观分片与 loadMembers 的权威分片
  * 都调它——两处若各看各的成员，切会话时「成员尚未重拉」的窗口里提示会按上一个会话的成员算错变体。
+ * 远端会话的只读**布尔**在四处调用点被豁免为 false（对话由对端承载，本地成员清单不参与
+ * 只读判定——远端会话 · 步 1 任务 10，不新增只读原因值）；此时布尔为假，原因字段无消费方。
  */
 function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason {
   return members.length === 0 ? 'empty' : 'unavailable';
@@ -431,7 +441,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set({
       activeSessionId: sessionId,
       loading: true,
-      activeSessionReadOnly: sessionMembersReadOnly(summaryMembers),
+      // 远端会话只读豁免（远端会话 · 步 1 任务 10）：对话由对端承载，本地成员清单
+      // 不参与只读判定——恒 false；原因字段照既有口径算出（只在只读时有意义）
+      activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(summaryMembers),
       activeSessionReadOnlyReason: readOnlyVariant(summaryMembers),
     });
     // 仅当 store 内没有该会话消息时才拉取（首次进入）。
@@ -571,12 +583,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const { members } = await ipc.session.get(sessionId);
       // 没有可用成员 → 会话只读（spec §7）：成员为空（JOIN 过滤后失效），或全部不可用
       // （所属插件在本工作空间已停用——被挂起的成员保留 lastRunning = true，不能按它判）。
-      // 只读原因与只读态按同一份成员算出（同 selectSession）
+      // 只读原因与只读态按同一份成员算出（同 selectSession）；远端会话豁免（同上——
+      // 对话由对端承载，本地成员清单不参与只读判定）
+      const summary = get().sessions.find((s) => s.id === sessionId);
       set({
         members,
         membersSessionId: sessionId,
         membersError: null,
-        activeSessionReadOnly: sessionMembersReadOnly(members),
+        activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(members),
         activeSessionReadOnlyReason: readOnlyVariant(members),
       });
     } catch (err) {
@@ -702,6 +716,35 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   sendMessage: async (body, mentionedInstanceIds, context) => {
     const { activeSessionId } = get();
     if (!activeSessionId) return undefined;
+    const summary = get().sessions.find((s) => s.id === activeSessionId);
+    // 远端会话分支（远端会话 · 步 1 任务 10）：不做 / 命令拦截与 // 转义——正文原样
+    // 发给对端（斜杠命令是本机操作；对端的 session.send 应答器也不解释命令，文字照常
+    // 落为用户消息）。直发要求 hub 与对端 ≥ 1.15（对端版本未知不拦，交给 RPC）；不可
+    // 直发时降级走任务 steer（hub ≥ 1.12 且关联非终态 out 任务），否则人话抛错——
+    // MentionInput 既有的「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
+    // 回包 readOnly 按本地成员口径算出，不写只读布尔（见下方本地路径的对称豁免）。
+    if (summary !== undefined && isRemoteSession(summary)) {
+      const remote = summary.remote ?? null;
+      // 惰性取 hub 版本与组清单（函数体内动态 import，防模块顶层成环）
+      const [{ useHubStore }, { useHubGroupStore }] = await Promise.all([
+        import('./hub.store'),
+        import('./hub-group.store'),
+      ]);
+      const hubProtoVer = useHubStore.getState().status?.hubProtoVer ?? null;
+      const peerProtoVer = peerProtoVerOf(remote, useHubGroupStore.getState().groups);
+      if (remoteSendCapable(hubProtoVer, peerProtoVer)) {
+        return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
+      }
+      if (
+        summary.delegationRole === 'out' &&
+        summary.taskId !== null &&
+        hubSupportsMinor(hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
+      ) {
+        await ipc.task.steer(summary.taskId, body);
+        return { readOnly: false };
+      }
+      throw new Error(REMOTE_SESSION_TOO_OLD_ERROR);
+    }
     // / 命令拦截（spec §5.4 / 2026-09-17 §3）：仅纯命令形态
     // ^\/[A-Za-z0-9-]+\s*$（整串命令 + 可选尾空白）才拦截，混排体（如
     // '/compact @PM-agent …'）当普通消息发送。命令白名单在主进程 commands.ts
@@ -745,6 +788,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 发送在途时用户已切走会话则不置位：旧会话回的只读布尔不该写到新会话上——true 落到可写会话
     // 会让编辑面一直禁用到下一次 loadMembers，false 落到只读会话则反过来放开输入
     if (get().activeSessionId === activeSessionId) {
+      // 远端会话不会走到这里（上方远端分支已返回）——远端会话恒可写，回包 readOnly
+      // 按本地成员口径算出，不写只读布尔（远端会话 · 步 1 任务 10）
       set({ activeSessionReadOnly: result.readOnly });
       // 上面只翻布尔、不写只读原因，两者在这里会分叉——新增原因字段后唯一的分叉点。只读为真时
       // 重拉一次，让布尔与原因按最新成员一起落定，不另加第二个写原因的地方。
@@ -822,7 +867,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
             sessions,
             members: updated.members,
             membersSessionId: updated.id,
-            activeSessionReadOnly: sessionMembersReadOnly(updated.members),
+            // 远端会话只读豁免（远端会话 · 步 1 任务 10，同 selectSession / loadMembers）
+            activeSessionReadOnly: isRemoteSession(updated) ? false : sessionMembersReadOnly(updated.members),
             activeSessionReadOnlyReason: readOnlyVariant(updated.members),
           };
         }
@@ -843,6 +889,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((state) => {
         // 列表行里的成员也换成回包：头部芯片在「详情成员尚未重拉」的窗口里按它显示（切走再切回不闪旧值）
         const sessions = state.sessions.map((s) => (s.id === sessionId ? { ...s, members } : s));
+        // 远端会话只读豁免（远端会话 · 步 1 任务 10，同 selectSession / loadMembers）
+        const summary = state.sessions.find((s) => s.id === sessionId);
         // 在途期间切走了会话：旧会话的成员不写进当前会话
         if (state.activeSessionId !== sessionId) return { sessions };
         return {
@@ -850,7 +898,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           members,
           membersSessionId: sessionId,
           membersError: null,
-          activeSessionReadOnly: sessionMembersReadOnly(members),
+          activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(members),
           activeSessionReadOnlyReason: readOnlyVariant(members),
         };
       });

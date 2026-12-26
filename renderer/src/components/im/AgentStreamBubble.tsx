@@ -297,6 +297,8 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
             truncated={stream.thinkingTruncated}
             messageId={message.id}
             fallbackBody={message.body}
+            // 远端镜像思考段占位标记透传（远端会话 · 步 1 任务 10）
+            placeholder={seg.placeholder}
           />
         );
       case 'tool_call':

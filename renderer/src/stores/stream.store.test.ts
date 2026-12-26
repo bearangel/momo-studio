@@ -153,14 +153,15 @@ describe('stream.store：基础行为', () => {
 // 紧跟 exit_code 行——tag 在场=网络态权威）② 命中网络拒绝签名任一。
 // 结果文本仿真 shell-tools.ts 真实输出形态（parts 以 '\n\n' join：exit_code / sandbox / stderr 段）。
 describe('stream.store：net-off 网络拦截检测', () => {
-  /** bash tool_call_result 事件（payload 形状对齐 stream-aggregator 消费的 p.result/p.callId） */
-  function bashResult(seq: number, result: string): MessageEventRow {
+  /** bash tool_call_result 事件（payload 形状对齐 stream-aggregator 消费的 p.result/p.callId；
+   *  mirror=远端复制事件——远端会话 · 步 1 任务 10） */
+  function bashResult(seq: number, result: string, mirror = false): MessageEventRow {
     return {
       id: `e${seq}`,
       messageId: 'mb',
       seq,
       eventType: 'tool_call_result',
-      payload: { callId: 'c1', result, success: false },
+      payload: { callId: 'c1', result, success: false, ...(mirror ? { mirror: true } : {}) },
       createdAt: seq * 1000,
     };
   }
@@ -257,6 +258,22 @@ describe('stream.store：net-off 网络拦截检测', () => {
       mkEvent('m-replay', 2, 'final', { status: 'done' }),
     ]);
     expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+  });
+
+  // 远端会话（步 1 任务 10）：镜像事件不触发本机断网检测——沙箱 tag 与拒绝签名
+  // 描述的是对端节点的环境，主节点的网络通知卡不该被对端的 bash 失败点亮
+  it('镜像事件（payload.mirror=true）的拦截结果 → 不置 netBlockedSeen', () => {
+    useStreamStore.getState().applyEventBatch([
+      bashResult(1, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000'), true),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+  });
+
+  it('反向对照：同一文本去掉 mirror → 置位', () => {
+    useStreamStore.getState().applyEventBatch([
+      bashResult(1, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(true);
   });
 });
 

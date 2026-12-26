@@ -650,3 +650,54 @@ describe('aggregateEvents：非终态 dispatched（派发不等待）', () => {
     expect(s.segments[0]).toMatchObject({ kind: 'dispatch', status: 'dispatched' });
   });
 });
+
+// ── 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）──
+// 思考正文永远不出子节点（出口清洗后镜像思考事件载荷只剩 mirror 标记，无 delta）——
+// 聚合器对这类事件取或建「当前思考段」并标 placeholder，UI 给「远端未传输」占位。
+describe('aggregateEvents：远端镜像思考占位（mirror）', () => {
+  it('thinking_delta { mirror: true, remoteSeq }（无 delta）→ 一段空思考占位段', () => {
+    const result = aggregateEvents([ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it('其后再来一条同形镜像事件 → 不增段（取或建当前思考段）', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'thinking_delta', { mirror: true, remoteSeq: 13 }),
+    ]);
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it('占位段之后镜像 text_delta → 新增文本段 text===\'a\'（mirror / remoteSeq 键不进段）', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'text_delta', { delta: 'a', mirror: true, remoteSeq: 13 }),
+    ]);
+    expect(result.text).toBe('a');
+    expect(result.segments).toEqual([
+      { kind: 'thinking', text: '', placeholder: true },
+      { kind: 'text', text: 'a' },
+    ]);
+  });
+
+  it('本地 thinking_delta（载荷没有 mirror）→ 现有行为不变：正文追加、段没有 placeholder', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'thinking_delta', { delta: '想' }),
+    ]);
+    expect(result.thinking).toBe('想想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想想' }]);
+    const seg = result.segments[0]!;
+    if (seg.kind === 'thinking') expect(seg.placeholder).toBeUndefined();
+  });
+
+  it('占位段之后紧跟一条本地思考事件 → 并入同一占位段、保持 placeholder', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'thinking_delta', { delta: '想' }),
+    ]);
+    expect(result.thinking).toBe('想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想', placeholder: true }]);
+  });
+});

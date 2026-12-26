@@ -83,7 +83,16 @@ export interface AggregatedStream {
 }
 
 export type StreamSegment =
-  | { kind: 'thinking'; text: string }
+  | {
+      kind: 'thinking';
+      text: string;
+      /**
+       * 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）：载荷带 mirror 的
+       * thinking_delta 取或建本段——思考正文不出子节点，占位段给「远端未传输」；
+       * 本地思考事件并入本段时只追加文字、不改本标记。
+       */
+      placeholder?: boolean;
+    }
   | { kind: 'text'; text: string }
   | {
       kind: 'tool_call';
@@ -153,6 +162,18 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
     const p = e.payload;
     switch (e.eventType) {
       case 'thinking_delta':
+        if (p.mirror === true) {
+          // 远端镜像思考事件（出口清洗后载荷只剩 mirror 标记，无 delta）：取或建
+          // 「当前思考段」并标占位——思考正文不出子节点（spec §7.7），mirror /
+          // remoteSeq 键不进段；其后镜像 text_delta 走既有路径自然另起新文本段
+          const last = segments[segments.length - 1];
+          if (last !== undefined && last.kind === 'thinking') {
+            last.placeholder = true;
+          } else {
+            segments.push({ kind: 'thinking', text: '', placeholder: true });
+          }
+          break;
+        }
         if (typeof p.delta === 'string') {
           thinking += p.delta;
           appendTextSegment('thinking', p.delta);

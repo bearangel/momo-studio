@@ -149,10 +149,13 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   applyEventBatch: (batch) => {
     if (batch.length === 0) return;
-    // net-off 检测只看实时批次；hydrateFromEvents 回放历史不触发（「重启自然消失」语义）
+    // net-off 检测只看实时批次；hydrateFromEvents 回放历史不触发（「重启自然消失」语义）。
+    // 镜像事件（payload.mirror=true，远端复制）豁免：沙箱 tag 与拒绝签名描述的是对端
+    // 节点的环境，与主节点的沙箱 / 网络无关——不触发本机的断网通知卡（步 1 任务 10）
     const netBlocked = batch.some(
       (e) =>
         e.eventType === 'tool_call_result' &&
+        e.payload.mirror !== true &&
         typeof e.payload.result === 'string' &&
         detectNetBlocked(e.payload.result),
     );

@@ -15,7 +15,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
+import { useHubStore } from './hub.store';
+import { useHubGroupStore } from './hub-group.store';
 import type {
+  HubStatus,
   ImMessage,
   MessageEventRow,
   PendingDispatchState,
@@ -92,6 +95,40 @@ function mkAgentMember(instanceId: string, agentName: string, unavailable = fals
   };
 }
 
+/**
+ * 远端绑定会话摘要（远端会话 · 步 1 任务 10）：members 缺省空（远端会话没有本地成员，
+ * 对话由对端承载）——members 空在本地口径下就是只读，豁免后必须为 false 才算钉住。
+ */
+function mkRemoteSummary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    ...mkSessionSummary(id, []),
+    remote: {
+      origin: 'delegation',
+      groupId: 'g-1',
+      nodeId: 'node-abcd1234',
+      nodeName: '子节点甲',
+      workspaceName: 'peer-ws',
+      state: 'live',
+      agents: [],
+    },
+    ...overrides,
+  };
+}
+
+/** hub 连接状态快照（远端会话直发 / 降级判定的版本数据源） */
+function hubStatus(hubProtoVer: string | null): HubStatus {
+  return {
+    configured: true,
+    state: 'online',
+    hubUrl: null,
+    nodeName: '主节点',
+    nodeId: 'self-node',
+    lastError: null,
+    lastErrorCode: null,
+    hubProtoVer,
+  };
+}
+
 const MOCK_QUICK_SESSION: SessionSummary = {
   id: 'sess-quick',
   workspaceId: 'ws-a',
@@ -163,6 +200,10 @@ const mockApi = {
   team: {
     list: vi.fn(),
   },
+  // 远端会话降级通道（步 1 任务 10）：task.steer 经 hub 转发补充指令
+  task: {
+    steer: vi.fn(),
+  },
 };
 
 /** 构造一条 ImMessage（默认 m.room.message，createdAt 单调递增由调用方指定；
@@ -232,6 +273,11 @@ beforeEach(() => {
   mockApi.agent.listMembers.mockResolvedValue([]);
   mockApi.team.list.mockReset();
   mockApi.team.list.mockResolvedValue([]);
+  // 远端会话降级通道（步 1 任务 10）：steer 桩复位 + hub / 组清单 store 归零
+  mockApi.task.steer.mockReset();
+  mockApi.task.steer.mockResolvedValue({ ok: true as const });
+  useHubStore.setState({ status: null, nodes: [], loadError: null });
+  useHubGroupStore.setState({ groups: [], loading: false, error: null, inviteCodes: {}, selectedGroupId: null });
   useAgentStore.setState({ members: [], teams: [], loading: false, error: null });
 });
 
@@ -2644,5 +2690,88 @@ describe('session.store — 系统行重拉的尾部防抖（评审跟进：一�
       vi.useRealTimers();
       off();
     }
+  });
+});
+
+// ── 远端会话（远端会话 · 步 1 任务 10，spec 2026-12-25-remote-session-parity）──
+// 只读豁免：远端会话对话由对端承载，本地成员清单（通常为空）不参与只读判定——
+// 四处 sessionMembersReadOnly 判定对远端会话一律豁免为 false，不新增只读原因值。
+// 发送：不做 / 命令拦截与 // 转义（正文原样发对端）；直发要求 hub 与对端 ≥ 1.15；
+// 不可直发时降级走 task.steer（hub ≥ 1.12 且关联非终态 out 任务），否则人话抛错。
+describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer', () => {
+  function armRemoteSession(overrides: Partial<SessionSummary> = {}): void {
+    useSessionStore.setState({
+      sessions: [mkRemoteSummary('sess-remote', overrides)],
+      activeSessionId: 'sess-remote',
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+      members: [],
+      membersSessionId: 'sess-remote',
+    });
+  }
+
+  it('远端会话 selectSession → activeSessionReadOnly false（成员空在本地口径是只读，豁免后必须为假）', async () => {
+    const remote = mkRemoteSummary('sess-remote');
+    mockApi.session.list.mockResolvedValueOnce([remote]);
+    // 权威成员也回空——本地口径 sessionMembersReadOnly([]) === true，豁免后必须是 false
+    mockApi.session.get.mockResolvedValueOnce({ session: {}, members: [] });
+    await useSessionStore.getState().loadSessions('ws-a');
+    expect(useSessionStore.getState().activeSessionId).toBe('sess-remote');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+  });
+
+  it('loadMembers 权威分片同样豁免：成员空 → 仍为 false', async () => {
+    armRemoteSession();
+    mockApi.session.get.mockResolvedValueOnce({ session: {}, members: [] });
+    await useSessionStore.getState().loadMembers('sess-remote');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+  });
+
+  it('远端会话 sendMessage 回包 readOnly=true → 只读布尔仍保持 false（回包按本地成员口径，不适用）', async () => {
+    armRemoteSession();
+    useHubStore.setState({ status: hubStatus('1.15.0') });
+    mockApi.session.send.mockResolvedValueOnce({ readOnly: true });
+    const result = await useSessionStore.getState().sendMessage('你好');
+    expect(result).toEqual({ readOnly: true });
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+  });
+
+  it('远端会话正文 /compact 与 //foo → 不走命令通道，正文原样 ipc.session.send（不做拦截与转义）', async () => {
+    armRemoteSession();
+    useHubStore.setState({ status: hubStatus('1.15.0') });
+    mockApi.session.command.mockClear();
+    await useSessionStore.getState().sendMessage('/compact');
+    expect(mockApi.session.command).not.toHaveBeenCalled();
+    expect(mockApi.session.send).toHaveBeenCalledWith('sess-remote', '/compact', undefined, undefined);
+    await useSessionStore.getState().sendMessage('//foo');
+    // // 转义同样不做：正文原样到对端（对端应答器不解释命令）
+    expect(mockApi.session.send).toHaveBeenLastCalledWith('sess-remote', '//foo', undefined, undefined);
+  });
+
+  it('不可直发 + 关联非终态 out 任务 + hub ≥ 1.12 → 降级调 ipc.task.steer(taskId, body)，不调 session.send', async () => {
+    armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+    useHubStore.setState({ status: hubStatus('1.12.0') });
+    await useSessionStore.getState().sendMessage('补充一点');
+    expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '补充一点');
+    expect(mockApi.session.send).not.toHaveBeenCalled();
+  });
+
+  it('不可直发且没有关联非终态任务（任务已终态）→ 人话抛错，不调 send / steer', async () => {
+    armRemoteSession();
+    useHubStore.setState({ status: hubStatus('1.12.0') });
+    await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
+      '对方节点或 hub 版本过旧，升级后可对话',
+    );
+    expect(mockApi.session.send).not.toHaveBeenCalled();
+    expect(mockApi.task.steer).not.toHaveBeenCalled();
+  });
+
+  it('out 任务在但 hub < 1.12（steer 通道不可用）→ 同样人话抛错', async () => {
+    armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+    useHubStore.setState({ status: hubStatus('1.11.0') });
+    await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
+      '对方节点或 hub 版本过旧，升级后可对话',
+    );
+    expect(mockApi.task.steer).not.toHaveBeenCalled();
   });
 });
