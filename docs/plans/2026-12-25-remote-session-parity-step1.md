@@ -506,6 +506,8 @@
 ### Task 8: 引擎核心（定位 / 拉取同步 / 轮询）——纯逻辑
 
 > **实施期修订（2026-12-26，修复轮 1）：** ① 游标推进与续拉判定改用 `page.pageMaxSeq`（`pageMaxSeq <= afterSeq` 即无进展、停）——下文「`hasMore:true` 但 `events` 为空 → 本轮到此为止」一条以「线上页为空但 `pageMaxSeq` 推进 → 继续拉；不推进 → 停」为准（子节点清洗会丢事件，按线上事件推进会卡死在同一个窗口）；② `await hubRequest` 之后重读绑定行，对端会话 id 与开轮时不同即中止本轮（不复制、不写绑定、不标 `gone`）；③ 日志走 `logger`（`console` 在打包后不落 `main.log`）；④ 引擎记住在途轮次的 Promise，`prepare` 等它（`syncForward` 的不叠加不变）；⑤ 空闲轮询不写绑定行、`gone` 会话不挂计时器、`prepare` 的 3 秒上限盖住 `locate`、失败日志按（会话, code）去重。
+>
+> **修复轮 2（同日）：** `syncForward` 保持 `async`（前置判定的同步抛错由 `fireSync` 的拒绝分支接住——去掉 `async` 会让库读失败直达轮询计时器回调）；游标取 `max(pageMaxSeq, 页内事件最大 seq)`（不信任过小的 `pageMaxSeq`）；`prepare` **永不拒绝**（内部失败只记日志）并在等完在途轮次后重读绑定、未追平再同步一轮；失败去重在成功落库后清；`gone` 时摘计时器。
 
 **Files:**
 - Create: `electron/src/main/hub/remote-session-engine.ts`
