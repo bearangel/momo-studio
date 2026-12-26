@@ -127,7 +127,7 @@ export function createStreamAggregator(): StreamAggregator;
 
 ### 4.2 快照：纯投影
 
-现函数循环之后的三段后处理全部移到 `snapshot()`，并且**不改内部状态**：
+现函数循环之后的三段后处理全部移到 `snapshot()`，并且**不改聚合语义**（只写剥离缓存与「已暴露」标记）：
 
 - **终态收敛**（`status !== 'streaming'`）：不再写段对象，也不写 `toolResults` / `dispatchStatuses`，而是在输出时生成——`tool_call` 段 `result === null` 时输出 `{ ...seg, result: 待定文案, success: false }`；`dispatch` 段为 `executing` / `queued` 时输出改写后的 status；`toolCalls` 里缺结果的条目输出 `{ result: 待定文案, success: false }`；`dispatches` 同理。待定文案的取值与现在相同（`aborted` 终态为 `(已中断)`，其它终态为 `(未返回结果)`；`dispatch_bg:` 前缀的派发收敛为 `delegated` 而不是 `aborted`）。
   理由：流到终态后可能翻回 streaming 续流。现实现每次从头重算，内部的段从不受上一次收敛的影响；折叠必须保持这一点。
@@ -274,11 +274,12 @@ applyEventBatch(batch):
 ## 8. 文档与门禁
 
 - `AGENTS.md`：项目概述增一条、架构关键点增一条、关键文档增两行、常见陷阱增一行（耗时比锁的偶红判别）。
-- `CHANGELOG.md` 研发账本：合入时补。
+- `CHANGELOG.md` 研发账本：随下一次打包的特性分组补——最近两次合入 main 的分支（时间线滚动修复、悬浮输入框）都没有单独补，2026-12-26 合并时沿此惯例。
 - 版本号不动。
 - 门禁：`typecheck`、`lint`、renderer 全量。本分支不改 electron 源码，但有四个 electron 测试文件直接引用渲染层的 `aggregateEvents`——`tests/integration/restart-consistency.test.ts`、`tests/integration/task-driven-e2e.test.ts`、`tests/storage/event-compaction.test.ts`、`tests/im/events-pruning.test.ts`——必须经 `node scripts/test.mjs` 跑到；收尾时两个 workspace 依次各跑一遍全量。
 - 门禁结果（2026-12-25，取数提交 `f3ff32bd`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；四个直接引用渲染层聚合器的 electron 测试（`tests/integration/restart-consistency` / `tests/integration/task-driven-e2e` / `tests/storage/event-compaction` / `tests/im/events-pruning`）4 文件 / 35 用例通过；renderer 333 文件 / 5535 用例全绿；electron 826 文件 / 10207 用例〔820 文件 / 10184 用例通过、3 文件 / 3 用例失败、3 文件 / 20 用例跳过；两条已知环境级既有失败——`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（本分支对 `electron/` 零改动，`git diff 52a67d1f --stat -- electron/` 为空）；另有一条已知计时偶红 `tests/agent/runtime-loop-guard-bg-read.test.ts`「带等待的读取连续 4 次不触发循环检测，回合正常收尾」——单跑 3/3 全过（7/7 用例）〕。
 - 整分支终审修复波之后的门禁（2026-12-26，在 `d1173e9f` 上取数，只跑受影响的范围）：typecheck / lint 退 0；renderer 333 文件 / 5535 用例全绿；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过。electron 全量沿用上面的取数——修复波不改主进程与原生模块。
+- 合并门禁（2026-12-26，在合并结果 `f462027b` 上取数——先把 main 并入分支〔`AGENTS.md` 两侧条目按时间先后拼接〕、重新构建，两个 workspace 依次各跑一遍；其后只有文档提交）：build / typecheck / lint 退 0；renderer 334 文件 / 5557 用例全绿（较 main 侧 333 / 5517 多 1 个文件、40 条用例）；electron 829 文件 / 10228 用例〔824 文件 / 10206 用例通过、2 文件 / 2 用例失败——两条已知环境失败：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`，与合并前的两次取数相同；3 文件 / 20 用例跳过〕。
 - `electron/src/main/im/export-aggregator.ts` 是 `stream-aggregator.ts` 配对规则的镜像实现（文件头注明：改配对规则时须同步）。本设计不改配对规则，不触发同步。实现时若发现不得不动配对规则，停下来重新评审。
 
 ## 附录 A：设计者裁定
