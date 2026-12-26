@@ -284,6 +284,7 @@ applyEventBatch(batch):
 - 合入后小项批次的门禁（2026-12-26，在 `5743139c` 上取数，两个 workspace 依次各跑一遍；本批不改主进程，不重新构建）：typecheck / lint 退 0；renderer 334 文件 / 5559 用例全绿（较 main 侧 334 / 5557 多 2 条用例）；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过；electron 全量 829 文件 / 10228 用例〔824 文件 / 10206 用例通过、2 文件 / 2 用例失败——两条已知环境失败：`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言）与 `tests/sandbox/seatbelt-behavior.darwin.test.ts › 允许：同一探针应用被拉起（标记文件出现）——证明探针有效`（探针返回 1）；3 文件 / 20 用例跳过〕。
 - 第二批合入后小项的门禁（2026-12-26，在 `6c9016fc` 上取数，两个 workspace 依次各跑一遍；不构建 electron）：typecheck / lint 退 0；renderer 334 文件 / 5561 用例全绿（较 main 侧 334 / 5559 多 2 条用例）；四个直接引用渲染层聚合器的 electron 测试 4 文件 / 35 用例通过；electron 全量 829 文件 / 10228 用例〔825 文件 / 10207 用例通过、1 文件 / 1 用例失败——已知环境偶红 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`（深路径 worktree 里的路径长度断言，主分支合并门禁同样失败）；另一条已知环境偶红 `tests/sandbox/seatbelt-behavior.darwin.test.ts` 的探针用例这次通过；3 文件 / 20 用例跳过〕；renderer 构建产物里不含测试辅助模块 `big-array-calls`——按只属于它的字符串核对（`bigArrayCallsDuring` 等四个都是 0；`toSpliced` 这类标准库方法名不能当标记，Monaco 的 TypeScript worker 里就有）。
 - 第三批合入后小项的门禁（2026-12-26，在 `168716d3` 上取数，两个 workspace 依次各跑一遍；不构建 electron）：typecheck / lint 退 0；renderer 335 文件 / 5565 用例全绿（较第二批的 334 / 5561 多 1 个文件、4 条用例）；electron 只跑直接引用渲染层聚合器的四个测试文件 4 文件 / 35 用例通过（全量沿用 `8c6c3621` 上的取数——本批产品代码零改动）；renderer 构建产物里不含 `bigArrayCallsDuring`（改名后的 `big-array-calls.testing.ts` 仍不进应用打包）；`vitest run src/stores/big-array-calls.testing.ts` 找不到测试文件（`.testing.ts` 不被 vitest 的 include 匹配）。
+- 第三批的合并门禁（2026-12-26，先把 main〔`70e1d243`〕并入分支——`AGENTS.md` 两侧改动按行三方合并、互不重叠——在合并结果 `8074b081` 上取数，先重新构建，两个 workspace 依次各跑一遍；其后只有文档提交）：build / typecheck / lint 退 0；renderer 335 文件 / 5565 用例全绿；electron 829 文件 / 10231 用例〔825 文件 / 10210 用例通过、1 文件 / 1 用例失败 = 已知环境失败（`win-process-view` 的深路径断言）、3 文件 / 20 用例跳过；较合并前多 3 条用例，来自 main 侧〕。
 - `electron/src/main/im/export-aggregator.ts` 是 `stream-aggregator.ts` 配对规则的镜像实现（文件头注明：改配对规则时须同步）。本设计不改配对规则，不触发同步。实现时若发现不得不动配对规则，停下来重新评审。
 
 ## 附录 A：设计者裁定
@@ -416,3 +417,4 @@ typecheck、lint（新文件与改名后的模块都在扫描面内）、rendere
 - **「空批」锁**：追加 `useSessionStore.getState()` 是同一个对象——盖住「空批不 `set`」。
 - **措辞**：新用例的标题与注释写明 `map` / `filter` 与迭代器遍历不在监控内；`AGENTS.md` 的裁定依据写明锁把 `test-setup.ts` 算作非测试文件、项目概述与架构关键点两处写上「不触发 `set`」；`docs/dev/testing.md` 写明约定是渲染层的。
 - 修复波之后在 `f06f914a` 上复跑：typecheck / lint 退 0；renderer 335 文件 / 5565 用例全绿。
+- **留到以后的**（裁定记在执行台账）：锁在 `describe` 体里读盘——纯风格，两种读法在根目录出错时都会红；(c) 的「至少两个别的测试文件」门槛在排除锁文件自己之后恰好等于现状，下次动这把锁时改成 `>= 1`。
