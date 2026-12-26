@@ -760,7 +760,7 @@
 
 ### Task 11: 输入框与头部——远端模式，旧远端面板下线
 
-> **实施期补入（2026-12-26）：** ① **前置小项**（单独一个 commit）：`renderer/src/lib/timeline-height-estimate.ts` 的行高估算门控跟上 `hasThinkingPlaceholder`（它自述与 `AgentReplyGroup` / `MessageBubble` 的分流口径一致，是第三份拷贝）——回复组行与独立行两处 + 一条「只有占位、正文为空」行的估算用例。② **数据新鲜度**：输入框远端模式挂载时保证 `useHubStore.getState().init()`（未初始化才调）并拉一次在线节点表与组清单（`useHubGroupStore` 的加载函数），`online` / `sendCapable` 从 store 现算——Task 10 评审查出这两份 store 只由工作组 / 设置 / 看板视图初始化，会话视图下不新鲜。
+> **实施期补入（2026-12-26）：** ① **前置小项**（单独一个 commit）：`renderer/src/lib/timeline-height-estimate.ts` 的行高估算门控跟上 `hasThinkingPlaceholder`（它自述与 `AgentReplyGroup` / `MessageBubble` 的分流口径一致，是第三份拷贝）——回复组行与独立行两处 + 一条「只有占位、正文为空」行的估算用例。② **数据新鲜度**（取代原先「保证 hub store 已 init」的写法）：新增一个专用 hook（如 `lib/use-remote-session-hub.ts`）给输入框远端模式与状态胶囊共用——挂载时现取快照（`ipc.hub.getStatus()` / `getNodes()` / `groupList()`〔带短超时与 catch，失败按对端版本未知〕），自己订阅 `ipc.hub.onStateChanged` 与节点上下线事件（先例：被删的旧 store `remote-session.view.ts` 就是这么拿在线状态的），窗口聚焦时刷新；**不依赖** `useHubStore.init()` / `hub-group.store` 是否被别的视图初始化过——Task 10 评审查出它们只由工作组 / 设置 / 看板视图初始化、会话视图下不新鲜。③ Task 10 复审残留的前置小项：`sendMessage` 远端分支的 `groupList` 加 2 秒短超时与 `.catch(() => null)`（失败按对端版本未知、不挡直发）；hub 断连用例改成保真形态；补「直发 + 对端不在线 → 仍调 `session.send`」的行为锁。
 
 **Files:**
 - Modify: `renderer/src/components/im/MentionInput.tsx:318-335`、`:362-370`、`:1283`、`:1560-1660`
