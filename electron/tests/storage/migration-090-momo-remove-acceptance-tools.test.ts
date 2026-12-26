@@ -12,7 +12,7 @@
 //
 // 覆盖：089 终态库上的真实升级路径（65 → 63）、替换而非并入、非目标行零改动、
 // 重复重放幂等、冻结名单与 ALL_BUILTIN_TOOLS 全集一致（含顺序——顺序即落库顺序）、
-// 末位哨兵（已随 099 移交）、YAML 与冻结名单一致。
+// 末位哨兵（已随迁移 100 移交）、YAML 与冻结名单一致。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,9 +26,10 @@ import {
   migration090,
   MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/090_momo_remove_acceptance_tools';
-// 末位哨兵已随迁移 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）移交：
-// 用例 D 的「与 ALL_BUILTIN_TOOLS 全集一致」、用例 E 的末位哨兵与用例 F 的 YAML 一致性改指 099（经 098：
-// Momo 技能包安装工具回填，63 → 64，技能包安装通道）；本文件 63 项名单与 SQL 保持冻结——用例 A-C 仍锁 090 自身行为
+// 冻结名单断言已随迁移 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）改指：
+// 用例 D 的「与 ALL_BUILTIN_TOOLS 全集一致」与用例 F 的 YAML 一致性改指 099 冻结名单（经 098：
+// Momo 技能包安装工具回填，63 → 64，技能包安装通道）；用例 E 的末位哨兵改指迁移 100（远端会话绑定表与
+// 登记表，不增删工具）；本文件 63 项名单与 SQL 保持冻结——用例 A-C 仍锁 090 自身行为
 import { MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/099_momo_task_edit_tools';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-mig090-test-${Date.now()}-${process.pid}`);
@@ -117,7 +118,7 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
     expect(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS).not.toContain('reject_task');
   });
 
-  it('用例 E：090 注册为顺延迁移（末位哨兵随 099 落地移交）', () => {
+  it('用例 E：090 注册为顺延迁移（末位哨兵随迁移 100 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）

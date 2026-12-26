@@ -1,7 +1,7 @@
 // electron/tests/storage/skill-categories-repo.test.ts
 //
 // 技能分类表 repo（技能库界面优化设计 2026-12-04 §6.1，迁移 095）。锁什么：
-//   - 迁移 095 已注册进迁移链（末位哨兵随迁移 099 Momo 看板任务修改 / 取消工具回填 落地移交）；建出 skill_categories：四列、联合主键
+//   - 迁移 095 已注册进迁移链（末位哨兵随迁移 100 远端会话绑定表与登记表 落地移交）；建出 skill_categories：四列、联合主键
 //   - 迁移 SQL 重复执行不炸（CREATE TABLE IF NOT EXISTS）
 //   - 同来源同 slug 重复设置是覆盖，不是两行；覆盖是原地 UPDATE，不是删行重插
 //   - 同 slug 不同来源各占一行（系统预置与自定义同 slug 并存的 fork 语义）；删行幂等
@@ -70,7 +70,7 @@ describe('skill_categories repo', () => {
     expect(() => getDb().exec(migration095.sql)).not.toThrow();
   });
 
-  it('迁移 095 已注册进迁移链（末位哨兵随迁移 099 移交）', () => {
+  it('迁移 095 已注册进迁移链（末位哨兵随迁移 100 移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     expect(versions.filter((v) => v === 95)).toHaveLength(1);

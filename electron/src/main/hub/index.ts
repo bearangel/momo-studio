@@ -538,8 +538,10 @@ async function handleHubRequest(req: RequestEnvelope): Promise<HubResponderResul
     return ensureViewServer().handleViewRequest(req);
   }
   // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器。
-  // 分发前先等启动期重依赖预加载（幂等；请求早于预加载完成时在此等它——
-  // 预加载失败则端口实现按「依赖未加载」抛明确错误，走应答器的错误路径）
+  // 分发前先等启动期重依赖预加载（幂等；请求早于预加载完成时在此等它）。预加载失败则
+  // 这里的 await 直接 reject，由 client.ts 的应答分发（dispatchRequest 的 catch）收成
+  // `internal: 节点处理失败: …` 的错误应答——走不到下面的应答器与端口实现；失败会清掉
+  // 在途 Promise，下一个 session.* 请求进来时再试一次预加载。
   if ((Object.values(SESSION_RPC) as readonly string[]).includes(req.method)) {
     await loadRemoteSessionChildDeps();
     return ensureSessionServer().handleSessionRequest(req);

@@ -1,7 +1,7 @@
 // renderer/src/lib/remote-names.ts
 //
 // 镜像行发送者的显示解析（远端会话 · 步 1 任务 12，设计 §7.7「名字解析」）。
-// 主进程投影器（electron/src/main/hub/remote-session-replicator.ts 的 remoteSenderOf）
+// 主进程复制器（electron/src/main/hub/remote-session-replicator.ts 的 remoteSenderOf）
 // 把对端消息头命名空间化成两类 sender：
 //   - agent 行：'remote-agent:<senderSlug ?? senderName ?? unknown>'
 //   - 对端本机操作者行：'remote-operator:<nodeId ?? unknown>'

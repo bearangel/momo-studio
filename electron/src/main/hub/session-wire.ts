@@ -1,7 +1,8 @@
 // electron/src/main/hub/session-wire.ts
 //
-// 远端会话私有 wire 契约（协议 1.15 的 studio 侧本地镜像）——纯常量与类型，
-// 不 import 任何带副作用的东西。
+// 远端会话私有 wire 契约（协议 1.15 的 studio 侧本地镜像）——叶子模块：常量、类型、
+// 两个应答解析函数（parseSessionEventsResponse / parseSessionSendResponse）与发言正文
+// 校验函数（validateSessionSendBody），不 import 任何带副作用的东西。
 //
 // 单源指针：momo-hub 协议 1.15 的 session.* 通道与 remoteView 扩展帧；类型经
 // ./protocol 取（本仓纪律：协议引用一律经 hub/protocol.ts，不直接写
@@ -87,7 +88,11 @@ export interface SessionEventsReq {
   limit: number;
 }
 
-/** session.events 单条原始事件（seq = 子节点 message_events 事件全序键）。 */
+/**
+ * session.events 单条原始事件。seq = 子节点 message_events 事件全序键（rowid）的投影——
+ * 由 session-server-ports 的 readEvents 投影而来；表里的 seq 列是单条消息内的序号、
+ * 不是跨消息全序，线协议里的 seq / afterSeq 指的都是 rowid。
+ */
 export interface SessionEventWire {
   seq: number;
   messageId: string;
@@ -276,8 +281,9 @@ export function parseSessionSendResponse(raw: unknown): ParsedSessionSend {
 export type RemoteViewFrameKind = 'text' | 'tool' | 'user' | 'steer' | 'message' | 'thinking';
 
 /**
- * 远端扩展 view 帧（协议 1.15）：在 ViewFrame 之上加消息归属与终态字段，
- * 供主节点镜像投影器还原本地消息行与事件。
+ * 远端扩展 view 帧（协议 1.15 的 studio 侧类型镜像）：在 ViewFrame 之上加消息归属与
+ * 终态字段。步 1 的数据通道不走帧——主节点按事件序号复制子节点的原始事件
+ * （session.events，复制器 hub/remote-session-replicator.ts），这两个类型目前生产零消费者。
  */
 export interface RemoteViewFrame extends Omit<ViewFrame, 'kind'> {
   kind: RemoteViewFrameKind;

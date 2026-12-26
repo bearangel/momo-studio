@@ -2,7 +2,8 @@
 //
 // 子节点远端会话应答器生产端口装配（hub/session-server.ts 的 ports 实现）：
 //   - 设置读取：acceptTasks / allowGroupView（与委派、view.* 同一份 kv 存储）
-//   - 登记 / 发言 / 停止 / 事件读取（readEvents 直接读 message_events JOIN messages）
+//   - 登记 / 发言 / 停止 / 事件读取（readEvents 读 message_events JOIN messages 的有界写法，
+//     见 readEventsFromDb 注释）
 //   - 发言者标签与成员快照（模型名只经 member-model 解析链，不直读定义的模型列）
 //   - 直落行事件化挂钩与启动回填
 //
@@ -419,7 +420,12 @@ export function backfillDirectBodyEvents(): number {
 /**
  * 启动子节点远端会话侧（initHub 调用的单点，fire-and-forget）：预加载重依赖 →
  * 装直落行挂钩 → 登记回填 → 存量直落行补 direct_body。各自 try/catch + warn，
- * 任何失败都不挡 hub 连接启动（预加载失败时后续步骤按「依赖未加载」各自落 warn）。
+ * 任何失败都不挡 hub 连接启动。
+ *
+ * 预加载失败只落它自己那一条 warn：后三步不依赖那五个重依赖，照常执行、不落 warn
+ * （直落行挂钩照装——它真要追加事件时才在 insertMessage 的挂钩兜底里落一条 warn，
+ * 消息行照常落库、只少一条 direct_body 事件）。session.* 请求进来时 hub/index 会再试
+ * 一次预加载（loadRemoteSessionChildDeps 失败后允许重试）。
  */
 export async function bootRemoteSessionChildSide(): Promise<void> {
   try {

@@ -137,7 +137,7 @@ describe('migration092 provider_models.kind 三态列', () => {
     expect(row.kind).toBe('embedding');
   });
 
-  it('092 注册为顺延迁移，链升序且无重复（末位哨兵随 099 落地移交）', () => {
+  it('092 注册为顺延迁移，链升序且无重复（末位哨兵随迁移 100 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions.at(-1)).toBe(100); // 末位哨兵随迁移 100（远端会话绑定表与登记表）落地移交
     expect(versions).toContain(91);
