@@ -16,8 +16,9 @@ import { registerInterruptIpc } from '../agent/interrupt-ipc';
 import { getRouterService } from '../agent/router-bootstrap';
 // P2-D Task D1：listInFlight 数据面（registry 在途链 → 视图 + 子 agent 名解析）
 import { listInFlightViews } from '../agent/inflight-view';
-import { registerSessionIpcHandlers } from '../im/session.ipc.handlers';
+import { registerSessionIpcHandlers, setRemoteSessionHooks } from '../im/session.ipc.handlers';
 import { setRemoteNodeNameProvider } from '../im/remote-session-summary';
+import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
 // 会话分组/置顶七通道（spec 2026-10-22 §7）：sessionGroup CRUD +
 // session:setPinned / session:moveToGroup（后者与分组校验同址）
 import { registerSessionGroupIpcHandlers } from '../im/session-group.ipc.handlers';
@@ -49,7 +50,7 @@ import { registerHubIpc } from '../hub/ipc.handlers';
 // ——hub/index 与 task/ipc.handlers 双向零 import（setMirrorAnswerForwarder 等
 // setter 注入，setSessionRouter / setRemoteInterveneSink 同款纪律）。
 // A3/F3：presence 快照同款注入（human.ipc.handlers 原 hub/index 顶层 import 清除）
-import { hubGetPresenceNodes, hubRequest } from '../hub/index';
+import { hubGetPresenceNodes, hubRequest, remoteSessionEngine } from '../hub/index';
 // 工作空间删除后的 hub 组解绑（设计 2026-12-19-workspace-delete-teardown §5.2 ③-2）：组客户端
 // 在此装配注入 workspace/ipc.handlers——与 hub/ipc.handlers 同款工厂形态，workspace/ 不 import hub/index
 import { createGroupClient } from '../hub/groups';
@@ -104,6 +105,9 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
       getRouterService()?.stopAll(sessionId) ?? { stoppedStreams: 0, cancelledChains: 0 },
     cancelChain: (arg) => getRouterService()?.cancelChain(arg) ?? { status: 'not_found' },
     listInFlight: listInFlightViews,
+    // 远端会话急停：绑定会话走 session.stop，不碰本机 RouterService（裁定：依赖注入、不 import im/）
+    remoteStop: (sessionId) => remoteSessionEngine().stop(sessionId),
+    isRemoteSession: isRemoteBoundSession,
   });
   // 解散会话用同一个停流回调（注入见上方 registerWorkspaceHandlers 处的注释）
   registerSessionIpcHandlers({ stopSessionStreams });
@@ -176,6 +180,13 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   setRemoteNodeNameProvider(
     (nodeId) => hubGetPresenceNodes().find((n) => n.nodeId === nodeId)?.nodeName ?? null,
   );
+  // 远端会话 · 步 1 任务 9：会话 IPC 的远端分支绑到引擎（im/ 不 import hub/index）
+  setRemoteSessionHooks({
+    prepare: (sessionId) => remoteSessionEngine().prepare(sessionId),
+    send: (sessionId, body) => remoteSessionEngine().send(sessionId, body),
+    stop: (sessionId) => remoteSessionEngine().stop(sessionId),
+    setViewed: (sessionId, viewed) => remoteSessionEngine().onViewed(sessionId, viewed),
+  });
   setRemoteTerminalForwarder(async ({ delegationId, outcome, reason }) => {
     await hubRequest(
       outcome === 'accepted' ? TASK_RPC.accept : TASK_RPC.reject,

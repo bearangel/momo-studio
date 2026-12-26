@@ -324,6 +324,7 @@ export function remoteSessionEngine(): RemoteSessionEngine {
       clientState: () => hubGetStatus().state,
       hubRequest: (method, payload) => hubRequest<unknown>(method, payload),
       nodeOnline: (nodeId) => hubGetPresenceNodes().some((n) => n.nodeId === nodeId),
+      hubProtoVer: () => hubGetStatus().hubProtoVer,
     }),
   );
   return remoteSessionEngineInstance;

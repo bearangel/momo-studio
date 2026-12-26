@@ -2356,6 +2356,11 @@ export interface SessionApiSurface {
    */
   stopAll(sessionId: string): Promise<{ stoppedStreams: number; cancelledChains: number }>;
   /**
+   * 远端会话观看登记（远端会话 · 步 1，通道 session:setRemoteViewed）：界面上正看着
+   * 该远端会话时传 true、离开时传 false——引擎据此判断会话是否「热」（轮询同步）。
+   */
+  setRemoteViewed(sessionId: string, viewed: boolean): Promise<void>;
+  /**
    * 置顶切换（spec 2026-10-22 §7，通道 session:setPinned）：true=写置顶时间戳
    * （重置顶可上浮置顶区）/ false=取消置顶。与分组互不影响——删组不解除置顶。
    */

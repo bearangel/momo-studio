@@ -208,6 +208,8 @@ describe('hub/index.ts 事件接线', () => {
     expect(factory).toMatch(/clientState\s*:/);
     expect(factory).toMatch(/hubRequest\s*:/);
     expect(factory).toMatch(/nodeOnline\s*:/);
+    expect(factory).toMatch(/hubProtoVer\s*:/);
+    expect(factory).toContain('hubGetStatus().hubProtoVer');
     // 模块级实例变量（懒构造，不每次新建）
     expect(code).toMatch(/let\s+remoteSessionEngineInstance\s*:\s*RemoteSessionEngine\s*\|\s*null/);
   });

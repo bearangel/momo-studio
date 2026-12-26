@@ -6,18 +6,25 @@
 // 除经 logger 引到 electron-log / paths 外，不 import electron / storage / agent / im /
 // hub/index 的运行期模块（类型可用 import type）；所有读写经 RemoteSessionEnginePorts。
 // 日志只记会话 id、节点 id、序号与错误摘要，不记正文。
+import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
   RemoteBindingRow,
 } from '../storage/sessions/remote-bindings';
+import type { MessageRow } from '../storage/messages/repo';
 import { logger } from '../logger';
 import { RpcRemoteError } from './client';
+import { protocolSupports } from './protocol';
 import {
   SESSION_EVENTS_PAGE_MAX,
   SESSION_RPC,
+  SESSION_RPC_REQUIRED_MINOR,
   parseSessionEventsResponse,
+  parseSessionSendResponse,
   type SessionEventsReq,
   type SessionEventsRes,
+  type SessionSendReq,
+  type SessionStopReq,
 } from './session-wire';
 
 /** 对端会话清单里的一行（view.sessions 应答行映射后） */
@@ -51,6 +58,13 @@ export interface RemoteSessionEnginePorts {
   nodeOnline(nodeId: string): boolean;
   now(): number;
   setTimer(fn: () => void, ms: number): () => void; // 测试注入；生产 = setInterval(...).unref() 的清理函数
+  hubProtoVer(): string | null; // 生产 = hubGetStatus().hubProtoVer
+  peerProtoVer(nodeId: string): Promise<string | null>; // 对端 hello 上报的协议版本；未知 → null
+  getMessage(id: string): MessageRow | null;
+  insertOwnMessage(input: { sessionId: string; id: string; body: string }): MessageRow;
+  pushMessageRow(msg: MessageRow): void;
+  touchSession(sessionId: string): void;
+  applyTitle(sessionId: string, body: string): void;
 }
 
 export interface RemoteSessionEngine {
@@ -70,6 +84,10 @@ export interface RemoteSessionEngine {
   syncForward(sessionId: string): Promise<number>;
   /** 首页 / 首同步：定位 + 必要时同步一轮；上限 3 秒返回。永不拒绝：内部失败只记日志 */
   prepare(sessionId: string): Promise<void>;
+  /** 向远端会话发言（session.send）：预检 → RPC → 落本地 owner 行；返回对端模式 */
+  send(sessionId: string, body: string): Promise<{ mode?: 'turn' | 'steer' }>;
+  /** 停止远端会话当前回合（session.stop） */
+  stop(sessionId: string): Promise<void>;
   markSent(sessionId: string): void; // 发送成功后调用：保持轮询
   destroy(): void;
 }
@@ -79,6 +97,13 @@ export const REMOTE_POLL_MS = 500;
 export const REMOTE_PREPARE_TIMEOUT_MS = 3000;
 export const REMOTE_SENT_HOT_MS = 120_000;
 
+export const REMOTE_SESSION_ERROR_TEXT = {
+  notReady: '远端会话还没定位到对端会话，请稍后再试',
+  offline: '节点离线，恢复后可继续发送',
+  oldVersion: '对方节点或 hub 版本过旧，升级后可对话',
+  gone: '对端会话已不存在',
+} as const;
+
 function errorSummary(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
@@ -86,6 +111,29 @@ function errorSummary(err: unknown): string {
 
 function warnLog(message: string, meta: Record<string, unknown>): void {
   logger.warn(message, meta);
+}
+
+interface ControlTarget {
+  binding: RemoteBindingRow;
+  nodeId: string;
+  remoteSessionId: string;
+}
+
+/** session.stop 应答校验：直接 payload `{ ok:true }` 或 `{ ok:true, payload:{ ok:true } }` */
+function stopResponseAccepted(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok !== true) return false;
+  if (Object.prototype.hasOwnProperty.call(obj, 'payload')) {
+    const inner = obj.payload;
+    return (
+      typeof inner === 'object' &&
+      inner !== null &&
+      !Array.isArray(inner) &&
+      (inner as Record<string, unknown>).ok === true
+    );
+  }
+  return true;
 }
 
 export function createRemoteSessionEngine(
@@ -581,6 +629,76 @@ export function createRemoteSessionEngine(
     }
   }
 
+  async function precheckControl(sessionId: string): Promise<ControlTarget> {
+    const binding = ports.getBinding(sessionId);
+    if (binding === null || !isLocated(binding)) {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
+    }
+    if (ports.clientState() !== 'online') {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.offline);
+    }
+    const nodeId = onlineNodeId(binding);
+    if (nodeId === null) {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.offline);
+    }
+    if (binding.gone) {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.gone);
+    }
+    if (!protocolSupports(ports.hubProtoVer() ?? '', SESSION_RPC_REQUIRED_MINOR)) {
+      throw new Error(REMOTE_SESSION_ERROR_TEXT.oldVersion);
+    }
+    if (binding.groupId !== '') {
+      const peerVer = await ports.peerProtoVer(nodeId);
+      if (peerVer !== null && !protocolSupports(peerVer, SESSION_RPC_REQUIRED_MINOR)) {
+        throw new Error(REMOTE_SESSION_ERROR_TEXT.oldVersion);
+      }
+    }
+    return { binding, nodeId, remoteSessionId: binding.remoteSessionId };
+  }
+
+  async function send(
+    sessionId: string,
+    body: string,
+  ): Promise<{ mode?: 'turn' | 'steer' }> {
+    const target = await precheckControl(sessionId);
+    const clientMessageId = randomUUID();
+    const request: SessionSendReq = {
+      targetNodeId: target.nodeId,
+      sessionId: target.remoteSessionId,
+      body,
+      clientMessageId,
+    };
+    if (target.binding.groupId !== '') request.groupId = target.binding.groupId;
+    const raw = await ports.hubRequest(SESSION_RPC.send, request);
+    const parsed = parseSessionSendResponse(raw);
+    if (!parsed.ok) throw new Error(parsed.message);
+    // 先 RPC 后落本地行；并发的同步可能已把这条消息的头复制过来（id = clientMessageId）——
+    // 已存在就不再插入、不重复推送
+    if (ports.getMessage(clientMessageId) === null) {
+      const row = ports.insertOwnMessage({
+        sessionId,
+        id: clientMessageId,
+        body,
+      });
+      ports.pushMessageRow(row);
+      ports.touchSession(sessionId);
+      ports.applyTitle(sessionId, body);
+    }
+    markSent(sessionId);
+    return parsed.mode !== undefined ? { mode: parsed.mode } : {};
+  }
+
+  async function stop(sessionId: string): Promise<void> {
+    const target = await precheckControl(sessionId);
+    const request: SessionStopReq = {
+      targetNodeId: target.nodeId,
+      sessionId: target.remoteSessionId,
+    };
+    if (target.binding.groupId !== '') request.groupId = target.binding.groupId;
+    const raw = await ports.hubRequest(SESSION_RPC.stop, request);
+    if (!stopResponseAccepted(raw)) throw new Error('session.stop 应答不成形');
+  }
+
   function handleUnlocated(binding: RemoteBindingRow): void {
     const sessionId = binding.sessionId;
     if (onlineNodeId(binding) === null) return;
@@ -653,6 +771,8 @@ export function createRemoteSessionEngine(
     locate,
     syncForward,
     prepare,
+    send,
+    stop,
     markSent,
     destroy,
   };

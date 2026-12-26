@@ -241,6 +241,30 @@ function maybeReconfigureBaseLeader(summary: SessionSummary): void {
   });
 }
 
+/**
+ * 远端会话钩子（远端会话 · 步 1 任务 9）：会话 IPC 的远端分支交给引擎，
+ * 装配处（ipc/index.ts）绑到 remoteSessionEngine() 的方法。im/ 不 import hub/index。
+ */
+export interface RemoteSessionHooks {
+  prepare(sessionId: string): Promise<void>;
+  send(sessionId: string, body: string): Promise<{ mode?: 'turn' | 'steer' }>;
+  stop(sessionId: string): Promise<void>;
+  setViewed(sessionId: string, viewed: boolean): void;
+}
+
+let remoteSessionHooks: RemoteSessionHooks | null = null;
+
+/** 装配 / 清除远端会话钩子（传 null 清除） */
+export function setRemoteSessionHooks(hooks: RemoteSessionHooks | null): void {
+  remoteSessionHooks = hooks;
+}
+
+/** 任意非空对象（远端会话暂不支持引用上下文） */
+function hasNonEmptyContext(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
+  return Object.keys(raw).length > 0;
+}
+
 /** `registerSessionIpcHandlers` 的注入依赖（装配处：`ipc/index.ts`） */
 export interface SessionIpcOpts {
   /**
@@ -333,6 +357,17 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   // 错误原样传播给 renderer
   ipcMain.handle('session:delete', async (_evt, sessionId: string) => {
     assertSessionDeletable(sessionId);
+    // 远端会话先退订（尽力而为：失败只 warn，不能挡删除）
+    if (isRemoteBoundSession(sessionId)) {
+      try {
+        remoteSessionHooks?.setViewed(sessionId, false);
+      } catch (err) {
+        logger.warn('远端会话退订失败（忽略，不挡删除）', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     opts.stopSessionStreams?.(sessionId);
     deleteSessionOp(sessionId);
     return { ok: true } as const;
@@ -348,6 +383,16 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       mentionedInstanceIds?: string[],
       rawContext?: unknown,
     ) => {
+      // 远端会话：走 session.send（先于 sendUserMessage 的本机闸）；不支持引用上下文
+      if (isRemoteBoundSession(sessionId)) {
+        if (hasNonEmptyContext(rawContext)) {
+          throw new Error('远端会话暂不支持引用，请只发文字');
+        }
+        const hooks = remoteSessionHooks;
+        if (hooks === null) throw new Error('远端会话通道未装配');
+        await hooks.send(sessionId, body);
+        return { readOnly: false };
+      }
       // I5：元素级清洗——畸形元素剔除保合法元素，外层非法降级 undefined
       const context = sanitizeMessageContext(rawContext);
       const result = await sendUserMessage({
@@ -383,6 +428,12 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   // 必须在窗口外补查，否则重开会话也看不到锚点 → renderer cycleSession=false
   // 退回泳道模式、运行面板空。eventTypes 过滤保证补查有界，不复活 P0-1 全量拉取。
   ipcMain.handle('session:getMessages', async (_evt, sessionId: string) => {
+    if (isRemoteBoundSession(sessionId)) {
+      const hooks = remoteSessionHooks;
+      if (hooks === null) throw new Error('远端会话通道未装配');
+      // prepare 契约永不拒绝（内部有锁）；首同步等待后再读本地行
+      await hooks.prepare(sessionId);
+    }
     const recent = listRecentMessagesBySession(sessionId, INITIAL_MESSAGES_RECENT);
     const cycleRows = listMessagesBySession(sessionId, {
       eventTypes: ['cycle_anchor', 'cycle_summary'],
@@ -589,6 +640,11 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   // 命令注册表（v2.11，spec §6.1）—— / 菜单命令组数据源：renderer 启动拉一次，
   // 后续命令输入拦截按此判定（命令白名单单一真相源在主进程 commands.ts）。
   ipcMain.handle('session:listCommands', () => SESSION_COMMANDS);
+
+  // 远端会话观看登记（远端会话 · 步 1 任务 9）：界面上正看着这个远端会话 → 引擎知道它是热的
+  ipcMain.handle('session:setRemoteViewed', async (_evt, sessionId: string, viewed: boolean) => {
+    remoteSessionHooks?.setViewed(sessionId, viewed);
+  });
 
   logger.info('Session IPC handlers 已注册');
 }

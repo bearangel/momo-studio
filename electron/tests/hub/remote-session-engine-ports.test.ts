@@ -38,7 +38,7 @@ import {
 import { MessageEventBuffer } from '../../src/main/storage/messages/event-buffer';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
-import { VIEW_RPC } from '../../src/main/hub/protocol';
+import { RPC, VIEW_RPC } from '../../src/main/hub/protocol';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
 import type { RemoteBindingRow } from '../../src/main/storage/sessions/remote-bindings';
 import type {
@@ -81,6 +81,7 @@ function makePorts(
     clientState: () => string;
     hubRequest: (method: string, payload: unknown) => Promise<unknown>;
     nodeOnline: (nodeId: string) => boolean;
+    hubProtoVer: () => string | null;
   }> = {},
 ) {
   return createRemoteSessionEnginePorts({
@@ -91,6 +92,7 @@ function makePorts(
         throw new Error('本用例不应发起 hub 请求');
       }),
     nodeOnline: overrides.nodeOnline ?? (() => true),
+    hubProtoVer: overrides.hubProtoVer ?? (() => '1.15.0'),
   });
 }
 
@@ -464,6 +466,131 @@ describe('replicate：镜像缓冲落盘失败不推进', () => {
     expect(getMessage('m-agent')).not.toBeNull();
     expect(listEventsByMessage('m-agent')).toEqual([]);
     expect(sent).toEqual([]);
+  });
+});
+
+describe('insertOwnMessage / pushMessageRow / touchSession / applyTitle', () => {
+  it('insertOwnMessage 落 owner 本地行（id 等于入参、createdAt 当前时刻），不经过镜像缓冲', () => {
+    const before = Date.now();
+    const ports = makePorts();
+    const appendSpy = vi.spyOn(MessageEventBuffer.prototype, 'append');
+
+    const row = ports.insertOwnMessage({ sessionId, id: 'cmid-1', body: '你好' });
+    const after = Date.now();
+
+    expect(row.id).toBe('cmid-1');
+    expect(row.sessionId).toBe(sessionId);
+    expect(row.sender).toBe('owner');
+    expect(row.eventType).toBe('m.room.message');
+    expect(row.status).toBe('done');
+    expect(row.source).toBe('local');
+    expect(row.body).toBe('你好');
+    expect(row.workspaceId).toBe('ws-1');
+    expect(row.createdAt).toBeGreaterThanOrEqual(before);
+    expect(row.createdAt).toBeLessThanOrEqual(after);
+    expect(getMessage('cmid-1')).toEqual(row);
+    // 不经过镜像缓冲、不推事件批
+    expect(appendSpy).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+
+  it('pushMessageRow 推 session:message，载荷是落库读回的行', () => {
+    const ports = makePorts();
+    const row = ports.insertOwnMessage({ sessionId, id: 'cmid-2', body: '好' });
+    sent = [];
+
+    ports.pushMessageRow(row);
+
+    expect(sent).toEqual([{ channel: 'session:message', payload: getMessage('cmid-2') }]);
+  });
+
+  it('touchSession 刷新会话活跃时间；applyTitle 只改仍是占位标题的会话', () => {
+    getDb().prepare('UPDATE sessions SET last_message_at = ? WHERE id = ?').run(123, sessionId);
+    const ports = makePorts();
+    ports.touchSession(sessionId);
+    expect(getSession(sessionId)!.lastMessageAt!).toBeGreaterThan(123);
+
+    // 占位标题（insertSession 默认 title_auto）→ 首条消息截断命名
+    const fresh = insertSession({ workspaceId: 'ws-1', title: '新会话' }).id;
+    getDb()
+      .prepare('UPDATE sessions SET title_auto = 1 WHERE id = ?')
+      .run(fresh);
+    ports.applyTitle(fresh, '第一条消息正文');
+    expect(getSession(fresh)!.title).toBe('第一条消息正文');
+
+    // 已命名（title_auto=0）→ 不受影响
+    const named = insertSession({ workspaceId: 'ws-1', title: '既有名' }).id;
+    getDb().prepare('UPDATE sessions SET title_auto = 0 WHERE id = ?').run(named);
+    ports.applyTitle(named, '另一条消息');
+    expect(getSession(named)!.title).toBe('既有名');
+  });
+});
+
+describe('hubProtoVer / peerProtoVer', () => {
+  it('hubProtoVer 透传装配点传入的 hub 协议版本', () => {
+    expect(makePorts({ hubProtoVer: () => '1.15.0' }).hubProtoVer()).toBe('1.15.0');
+    expect(makePorts({ hubProtoVer: () => null }).hubProtoVer()).toBeNull();
+  });
+
+  it('peerProtoVer 问一次组清单（group.list），取成员的 protoVer', async () => {
+    const hubRequest = vi
+      .fn<(method: string, payload: unknown) => Promise<unknown>>()
+      .mockResolvedValue({
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '组',
+            leaderNodeId: 'node-a',
+            members: [
+              { nodeId: 'node-a', name: 'A', online: true, protoVer: '1.15.0' },
+              { nodeId: 'node-b', name: 'B', online: true, protoVer: '1.14.0' },
+            ],
+          },
+        ],
+      });
+    const ports = makePorts({ hubRequest });
+
+    await expect(ports.peerProtoVer('node-a')).resolves.toBe('1.15.0');
+    await expect(ports.peerProtoVer('node-b')).resolves.toBe('1.14.0');
+    expect(hubRequest).toHaveBeenCalledWith(RPC.group.list, {});
+    expect(hubRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('peerProtoVer：不在任何组 / 成员无 protoVer / 组清单不可达 → null', async () => {
+    const notInAnyGroup = vi.fn<(method: string, payload: unknown) => Promise<unknown>>(
+      async () => ({
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '组',
+            leaderNodeId: 'node-a',
+            members: [{ nodeId: 'node-b', name: 'B', online: true, protoVer: '1.15.0' }],
+          },
+        ],
+      }),
+    );
+    await expect(makePorts({ hubRequest: notInAnyGroup }).peerProtoVer('node-a')).resolves.toBeNull();
+
+    const noProtoVer = vi.fn<(method: string, payload: unknown) => Promise<unknown>>(
+      async () => ({
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '组',
+            leaderNodeId: 'node-a',
+            members: [{ nodeId: 'node-a', name: 'A', online: true }],
+          },
+        ],
+      }),
+    );
+    await expect(makePorts({ hubRequest: noProtoVer }).peerProtoVer('node-a')).resolves.toBeNull();
+
+    const unreachable = vi.fn<(method: string, payload: unknown) => Promise<unknown>>(
+      async () => {
+        throw new Error('hub 未连接');
+      },
+    );
+    await expect(makePorts({ hubRequest: unreachable }).peerProtoVer('node-a')).resolves.toBeNull();
   });
 });
 

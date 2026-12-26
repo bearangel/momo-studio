@@ -17,6 +17,7 @@ import {
   REMOTE_POLL_MS,
   REMOTE_PREPARE_TIMEOUT_MS,
   REMOTE_SENT_HOT_MS,
+  REMOTE_SESSION_ERROR_TEXT,
   type PeerSessionRow,
   type RemoteSessionEnginePorts,
 } from '../../src/main/hub/remote-session-engine';
@@ -31,6 +32,32 @@ import type {
   RemoteBindingPatch,
   RemoteBindingRow,
 } from '../../src/main/storage/sessions/remote-bindings';
+import type { MessageRow } from '../../src/main/storage/messages/repo';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function makeMessageRow(overrides: Partial<MessageRow> = {}): MessageRow {
+  return {
+    id: 'm-1',
+    sessionId: 's-1',
+    sender: 'owner',
+    eventType: 'm.room.message',
+    body: '你好',
+    streamSessionId: null,
+    parentStreamSessionId: null,
+    segmentOf: null,
+    segmentIndex: null,
+    status: 'done',
+    source: 'local',
+    workspaceId: 'ws-1',
+    taskId: null,
+    contextJson: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+    rowId: 1,
+    ...overrides,
+  };
+}
 
 function makeBinding(overrides: Partial<RemoteBindingRow> = {}): RemoteBindingRow {
   return {
@@ -117,6 +144,8 @@ function createHarness(
     taskBySession?: Record<string, { delegationId: string | null; title: string }>;
     taskSessions?: Record<string, string>;
     hasStreaming?: boolean;
+    hubProtoVer?: string | null;
+    peerProtoVer?: string | null;
   } = {},
 ) {
   const bindings = new Map<string, RemoteBindingRow>();
@@ -129,8 +158,11 @@ function createHarness(
   const taskSessions = new Map<string, string>(Object.entries(opts.taskSessions ?? {}));
   const onlineNodes = new Set<string>(opts.onlineNodes ?? ['node-a']);
   let hubState = opts.hubState ?? 'online';
+  let hubProto = opts.hubProtoVer === undefined ? '1.15.0' : opts.hubProtoVer;
+  let peerProto = opts.peerProtoVer === undefined ? '1.15.0' : opts.peerProtoVer;
   let clock = 0;
   const timers: TimerEntry[] = [];
+  const messages = new Map<string, MessageRow>();
 
   const hubRequest = vi.fn<RemoteSessionEnginePorts['hubRequest']>(
     async () => makePage([]),
@@ -180,6 +212,31 @@ function createHarness(
       entry.cleared = true;
     };
   });
+  const hubProtoVer = vi.fn<RemoteSessionEnginePorts['hubProtoVer']>(() => hubProto);
+  const peerProtoVer = vi.fn<RemoteSessionEnginePorts['peerProtoVer']>(
+    async () => peerProto,
+  );
+  const getMessage = vi.fn<RemoteSessionEnginePorts['getMessage']>(
+    (id: string) => messages.get(id) ?? null,
+  );
+  const insertOwnMessage = vi.fn<RemoteSessionEnginePorts['insertOwnMessage']>(
+    (input) => {
+      const row = makeMessageRow({
+        id: input.id,
+        sessionId: input.sessionId,
+        body: input.body,
+        sender: 'owner',
+        status: 'done',
+        source: 'local',
+        workspaceId: 'ws-1',
+      });
+      messages.set(row.id, row);
+      return row;
+    },
+  );
+  const pushMessageRow = vi.fn<RemoteSessionEnginePorts['pushMessageRow']>();
+  const touchSession = vi.fn<RemoteSessionEnginePorts['touchSession']>();
+  const applyTitle = vi.fn<RemoteSessionEnginePorts['applyTitle']>();
 
   const ports: RemoteSessionEnginePorts = {
     clientState: vi.fn<RemoteSessionEnginePorts['clientState']>(() => hubState),
@@ -196,6 +253,13 @@ function createHarness(
     nodeOnline,
     now,
     setTimer,
+    hubProtoVer,
+    peerProtoVer,
+    getMessage,
+    insertOwnMessage,
+    pushMessageRow,
+    touchSession,
+    applyTitle,
   };
 
   const engine = createRemoteSessionEngine(ports);
@@ -217,6 +281,14 @@ function createHarness(
     hasStreamingRows,
     nodeOnline,
     setTimer,
+    hubProtoVer,
+    peerProtoVer,
+    getMessage,
+    insertOwnMessage,
+    pushMessageRow,
+    touchSession,
+    applyTitle,
+    messages,
     setHubState(state: string): void {
       hubState = state;
     },
@@ -225,6 +297,12 @@ function createHarness(
     },
     setStreaming(value: boolean): void {
       streaming = value;
+    },
+    setHubProtoVer(value: string | null): void {
+      hubProto = value;
+    },
+    setPeerProtoVer(value: string | null): void {
+      peerProto = value;
     },
   };
 }
@@ -1662,5 +1740,205 @@ describe('destroy', () => {
     expect(h.listPeerSessions).not.toHaveBeenCalled();
     expect(h.updateBinding).not.toHaveBeenCalled();
     expect(h.setTimer).not.toHaveBeenCalled();
+  });
+});
+
+describe('send / stop（远端会话发言与停止）', () => {
+  const PRECHECK_CASES: Array<[string, (h: Harness) => void, string]> = [
+    ['没有绑定行', (h) => h.bindings.clear(), REMOTE_SESSION_ERROR_TEXT.notReady],
+    [
+      '未定位（remoteSessionId 为空）',
+      (h) => h.bindings.set('s-1', makeBinding({ remoteSessionId: null })),
+      REMOTE_SESSION_ERROR_TEXT.notReady,
+    ],
+    ['hub 不在线', (h) => h.setHubState('disconnected'), REMOTE_SESSION_ERROR_TEXT.offline],
+    ['对端不在线', (h) => h.onlineNodes.delete('node-a'), REMOTE_SESSION_ERROR_TEXT.offline],
+    [
+      'gone',
+      (h) => h.bindings.set('s-1', makeBinding({ gone: true })),
+      REMOTE_SESSION_ERROR_TEXT.gone,
+    ],
+    ['hub 协议 1.14', (h) => h.setHubProtoVer('1.14.0'), REMOTE_SESSION_ERROR_TEXT.oldVersion],
+    ['hub 协议 null', (h) => h.setHubProtoVer(null), REMOTE_SESSION_ERROR_TEXT.oldVersion],
+    [
+      '对端协议已知且 < 1.15',
+      (h) => h.setPeerProtoVer('1.14.0'),
+      REMOTE_SESSION_ERROR_TEXT.oldVersion,
+    ],
+  ];
+
+  it.each(PRECHECK_CASES)(
+    'send 预检：%s → 抛人话、hubRequest 未被调、无落库',
+    async (_label, mutate, text) => {
+      const h = createHarness();
+      mutate(h);
+      await expect(h.engine.send('s-1', '你好')).rejects.toThrow(text);
+      expect(h.hubRequest).not.toHaveBeenCalled();
+      expect(h.insertOwnMessage).not.toHaveBeenCalled();
+      expect(h.pushMessageRow).not.toHaveBeenCalled();
+      expect(h.touchSession).not.toHaveBeenCalled();
+      expect(h.applyTitle).not.toHaveBeenCalled();
+      expect(h.timers).toHaveLength(0);
+    },
+  );
+
+  it('对端协议未知（null）→ 不拦、照常发 RPC（hub 拒绝时原话抛出）', async () => {
+    const h = createHarness({ peerProtoVer: null });
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('forbidden', '不允许对该会话发言'));
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow('不允许对该会话发言');
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest.mock.calls[0]![0]).toBe('session.send');
+  });
+
+  it('预检通过：发 session.send、返回 mode、落 owner 行并推/touch/命名、挂轮询', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce({ accepted: true, mode: 'steer' });
+
+    await expect(h.engine.send('s-1', '你好')).resolves.toEqual({ mode: 'steer' });
+
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    const [method, rawPayload] = h.hubRequest.mock.calls[0]!;
+    expect(method).toBe('session.send');
+    const payload = rawPayload as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      groupId: 'g-1',
+      targetNodeId: 'node-a',
+      sessionId: 'rs-1',
+      body: '你好',
+    });
+    expect(payload.clientMessageId).toMatch(UUID_RE);
+    const clientMessageId = payload.clientMessageId as string;
+
+    expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
+    expect(h.insertOwnMessage).toHaveBeenCalledWith({
+      sessionId: 's-1',
+      id: clientMessageId,
+      body: '你好',
+    });
+    const row = h.messages.get(clientMessageId);
+    expect(row).toMatchObject({
+      id: clientMessageId,
+      sessionId: 's-1',
+      sender: 'owner',
+      body: '你好',
+    });
+    expect(h.pushMessageRow).toHaveBeenCalledTimes(1);
+    expect(h.pushMessageRow.mock.calls[0]![0]).toEqual(row);
+    expect(h.touchSession).toHaveBeenCalledTimes(1);
+    expect(h.touchSession).toHaveBeenCalledWith('s-1');
+    expect(h.applyTitle).toHaveBeenCalledTimes(1);
+    expect(h.applyTitle).toHaveBeenCalledWith('s-1', '你好');
+
+    // 发送成功后即使没被看着也挂上了轮询计时器
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.ms).toBe(REMOTE_POLL_MS);
+    expect(h.timers[0]!.cleared).toBe(false);
+  });
+
+  it('应答兼容 { ok:true, payload } 包装；mode 缺省 → 返回 {}', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce({ ok: true, payload: { accepted: true } });
+    await expect(h.engine.send('s-1', '嗨')).resolves.toEqual({});
+    expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('绑定行 groupId 为空串 → 载荷不带 groupId 键（对端版本未知，不询问）', async () => {
+    const h = createHarness({ bindings: [makeBinding({ groupId: '' })] });
+    h.hubRequest.mockResolvedValueOnce({ accepted: true });
+    await h.engine.send('s-1', '你好');
+    const payload = h.hubRequest.mock.calls[0]![1] as Record<string, unknown>;
+    expect('groupId' in payload).toBe(false);
+    expect(h.peerProtoVer).not.toHaveBeenCalled();
+  });
+
+  it('不重复落行：RPC 悬停期间同步已复制消息头 → 收尾不再插入、不推送、不 touch/命名', async () => {
+    const h = createHarness();
+    const request = deferred<unknown>();
+    h.hubRequest.mockReturnValueOnce(request.promise);
+
+    const sending = h.engine.send('s-1', '你好');
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    const clientMessageId = (h.hubRequest.mock.calls[0]![1] as { clientMessageId: string })
+      .clientMessageId;
+    h.messages.set(
+      clientMessageId,
+      makeMessageRow({ id: clientMessageId, sessionId: 's-1', body: '你好', sender: 'owner' }),
+    );
+
+    request.resolve({ accepted: true, mode: 'turn' });
+    await expect(sending).resolves.toEqual({ mode: 'turn' });
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+    expect(h.pushMessageRow).not.toHaveBeenCalled();
+    expect(h.touchSession).not.toHaveBeenCalled();
+    expect(h.applyTitle).not.toHaveBeenCalled();
+    expect(h.messages.size).toBe(1);
+    expect(h.timers).toHaveLength(1);
+  });
+
+  it('hubRequest 以 RpcRemoteError 拒绝 → 抛其 message，不落行不 touch/命名', async () => {
+    const h = createHarness();
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端节点不在线'));
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow('对端节点不在线');
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+    expect(h.pushMessageRow).not.toHaveBeenCalled();
+    expect(h.touchSession).not.toHaveBeenCalled();
+    expect(h.applyTitle).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('应答不成形 → 抛错，不落行', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce({ accepted: false });
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow('session.send');
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+    expect(h.pushMessageRow).not.toHaveBeenCalled();
+    expect(h.touchSession).not.toHaveBeenCalled();
+    expect(h.applyTitle).not.toHaveBeenCalled();
+  });
+
+  it.each(PRECHECK_CASES)(
+    'stop 预检：%s → 抛人话、hubRequest 未被调',
+    async (_label, mutate, text) => {
+      const h = createHarness();
+      mutate(h);
+      await expect(h.engine.stop('s-1')).rejects.toThrow(text);
+      expect(h.hubRequest).not.toHaveBeenCalled();
+    },
+  );
+
+  it('stop：发 session.stop（带 groupId），应答 ok → resolve', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce({ ok: true });
+    await expect(h.engine.stop('s-1')).resolves.toBeUndefined();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest).toHaveBeenCalledWith('session.stop', {
+      groupId: 'g-1',
+      targetNodeId: 'node-a',
+      sessionId: 'rs-1',
+    });
+  });
+
+  it('stop：groupId 为空串 → 载荷不带该键', async () => {
+    const h = createHarness({ bindings: [makeBinding({ groupId: '' })] });
+    h.hubRequest.mockResolvedValueOnce({ ok: true });
+    await h.engine.stop('s-1');
+    const payload = h.hubRequest.mock.calls[0]![1] as Record<string, unknown>;
+    expect('groupId' in payload).toBe(false);
+    expect(payload).toEqual({ targetNodeId: 'node-a', sessionId: 'rs-1' });
+  });
+
+  it('stop：RpcRemoteError 拒绝 → 抛出其 message', async () => {
+    const h = createHarness();
+    h.hubRequest.mockRejectedValueOnce(
+      new RpcRemoteError('peer_version_unsupported', '对方节点版本不支持'),
+    );
+    await expect(h.engine.stop('s-1')).rejects.toThrow('对方节点版本不支持');
+  });
+
+  it('stop：应答不成形 → 抛错', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce({ ok: false });
+    await expect(h.engine.stop('s-1')).rejects.toThrow('session.stop');
   });
 });

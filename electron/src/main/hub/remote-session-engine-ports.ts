@@ -21,6 +21,7 @@ import {
   insertMessage,
   maxMessageCreatedAt,
   updateMessageStatus,
+  type MessageRow,
 } from '../storage/messages/repo';
 import {
   getRemoteBinding,
@@ -29,6 +30,9 @@ import {
 } from '../storage/sessions/remote-bindings';
 import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
 import { getTask, taskOfSession } from '../storage/tasks/repo';
+import { applyFirstMessageTitle } from '../im/session-naming';
+import { memberProtoVerOf } from './dispatch-submit';
+import { createGroupClient } from './groups';
 import { VIEW_RPC } from './protocol';
 import { replicateEvents } from './remote-session-replicator';
 import type { PeerSessionRow, RemoteSessionEnginePorts } from './remote-session-engine';
@@ -41,6 +45,11 @@ export const PEER_SESSIONS_LIMIT = 50;
 
 /** 镜像事件缓冲落盘失败（flush 返回 false）时的抛错文案（引擎按复制失败处理、游标不推进） */
 export const MIRROR_FLUSH_ERROR = '镜像事件缓冲落盘失败，本轮不推进';
+
+/** 推送一条落库读回的消息行（afterRound 与 insertOwnMessage 的发送收尾共用） */
+function pushMessageRow(msg: MessageRow): void {
+  broadcast('session:message', msg);
+}
 
 /** 逐窗口推送（坏窗口只警告、不阻塞其它窗口，也不让推送方抛出） */
 function broadcast(channel: string, payload: unknown): void {
@@ -116,7 +125,14 @@ export function createRemoteSessionEnginePorts(hub: {
   clientState(): string;
   hubRequest(method: string, payload: unknown): Promise<unknown>;
   nodeOnline(nodeId: string): boolean;
+  hubProtoVer(): string | null;
 }): RemoteSessionEnginePorts {
+  // 组清单客户端（与 hub/dispatch-ports.ts 同形：绑定 hubRequest；不 import hub/index）
+  const groupClient = createGroupClient(
+    <T>(method: string, payload: unknown): Promise<T> =>
+      hub.hubRequest(method, payload) as Promise<T>,
+  );
+  const listGroups = async () => (await groupClient.list()).groups;
   return {
     clientState: () => hub.clientState(),
     hubRequest: (method, payload) => hub.hubRequest(method, payload),
@@ -165,7 +181,7 @@ export function createRemoteSessionEnginePorts(hub: {
         if (seen.has(id)) continue;
         seen.add(id);
         const msg = getMessage(id);
-        if (msg !== null) broadcast('session:message', msg);
+        if (msg !== null) pushMessageRow(msg);
       }
       if (seen.size > 0) touchSessionLastMessage(sessionId);
     },
@@ -177,5 +193,45 @@ export function createRemoteSessionEnginePorts(hub: {
       timer.unref();
       return () => clearInterval(timer);
     },
+    hubProtoVer: () => hub.hubProtoVer(),
+    peerProtoVer: async (nodeId) => {
+      let groups: Awaited<ReturnType<typeof listGroups>>;
+      try {
+        groups = await listGroups();
+      } catch {
+        return null;
+      }
+      // 每次只问一次组清单；同节点跨多组时取第一个有上报版本的组
+      for (const group of groups) {
+        if (!group.members.some((m) => m.nodeId === nodeId)) continue;
+        try {
+          const ver = await memberProtoVerOf(group.groupId, nodeId, {
+            listGroups: async () => groups,
+          });
+          if (ver !== undefined) return ver;
+        } catch {
+          // 组清单已拿到，单组解析失败不挡其它组
+        }
+      }
+      return null;
+    },
+    getMessage: (id) => getMessage(id),
+    insertOwnMessage: (input) => {
+      const session = getSession(input.sessionId);
+      if (session === null) throw new Error(`会话不存在: ${input.sessionId}`);
+      return insertMessage({
+        id: input.id,
+        sessionId: input.sessionId,
+        sender: 'owner',
+        eventType: 'm.room.message',
+        body: input.body,
+        status: 'done',
+        source: 'local',
+        workspaceId: session.workspaceId,
+      });
+    },
+    pushMessageRow: (msg) => pushMessageRow(msg),
+    touchSession: (sessionId) => touchSessionLastMessage(sessionId),
+    applyTitle: (sessionId, body) => applyFirstMessageTitle(sessionId, body),
   };
 }

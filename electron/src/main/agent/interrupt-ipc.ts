@@ -15,10 +15,18 @@ export function registerInterruptIpc(deps: {
   stopAll: (sessionId: string) => { stoppedStreams: number; cancelledChains: number };
   cancelChain: (arg: { taskId?: string; subStreamSessionId?: string }) => { status: string };
   listInFlight: (sessionId?: string) => InFlightChainView[];
+  /** 远端绑定会话的停止（装配注入 remoteSessionEngine().stop；本模块不 import im/） */
+  remoteStop?: (sessionId: string) => Promise<void>;
+  /** 该会话是否远端绑定（装配注入 isRemoteBoundSession） */
+  isRemoteSession?: (sessionId: string) => boolean;
 }): void {
-  ipcMain.handle('session:stopAll', (_e, arg: unknown) => {
+  ipcMain.handle('session:stopAll', async (_e, arg: unknown) => {
     const a = arg as { sessionId?: unknown };
     if (typeof a.sessionId !== 'string' || a.sessionId === '') throw new Error('sessionId 非法');
+    if (deps.isRemoteSession?.(a.sessionId) === true) {
+      await deps.remoteStop?.(a.sessionId);
+      return { stoppedStreams: 0, cancelledChains: 0 };
+    }
     return deps.stopAll(a.sessionId);
   });
   ipcMain.handle('dispatch:cancelChain', (_e, arg: unknown) => {

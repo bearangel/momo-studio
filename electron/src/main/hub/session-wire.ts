@@ -224,6 +224,39 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
   };
 }
 
+/** session.send 应答解析结果：形状不成形 → code 恒为 'malformed'（RPC 失败不走这里）。 */
+export type ParsedSessionSend =
+  | { ok: true; mode?: 'turn' | 'steer' }
+  | { ok: false; code: 'malformed'; message: string };
+
+function sendMalformed(message: string): ParsedSessionSend {
+  return { ok: false, code: 'malformed', message };
+}
+
+/**
+ * 解析 session.send 应答载荷（hubRequest 兑现出来的是应答器 payload——{ accepted:true, mode? }；
+ * 兼容 { ok:true, payload:<应答> } 形态只为防御与测试）。RPC 失败不会走到这里——
+ * hubRequest 以 RpcRemoteError 拒绝。
+ */
+export function parseSessionSendResponse(raw: unknown): ParsedSessionSend {
+  let candidate: unknown = raw;
+  if (isPlainObject(raw) && Object.prototype.hasOwnProperty.call(raw, 'ok')) {
+    if (raw.ok !== true) return sendMalformed('session.send 应答不是成功结果');
+    candidate = raw.payload;
+  }
+  if (!isPlainObject(candidate)) return sendMalformed('session.send 应答不是对象');
+  if (candidate.accepted !== true) {
+    return sendMalformed('session.send 应答的 accepted 不是 true');
+  }
+  if (Object.prototype.hasOwnProperty.call(candidate, 'mode') && candidate.mode !== undefined) {
+    if (candidate.mode !== 'turn' && candidate.mode !== 'steer') {
+      return sendMalformed('session.send 应答的 mode 非法');
+    }
+    return { ok: true, mode: candidate.mode };
+  }
+  return { ok: true };
+}
+
 /** 远端扩展 view 帧的 kind 集合（协议 1.15 在 ViewFrame 基础之上扩展）。 */
 export type RemoteViewFrameKind = 'text' | 'tool' | 'user' | 'steer' | 'message' | 'thinking';
 

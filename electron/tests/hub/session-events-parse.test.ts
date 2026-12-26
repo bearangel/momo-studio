@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   parseSessionEventsResponse,
+  parseSessionSendResponse,
   type SessionEventsRes,
 } from '../../src/main/hub/session-wire';
 
@@ -254,4 +255,45 @@ describe('parseSessionEventsResponse 不成形', () => {
       }
     });
   }
+});
+
+describe('parseSessionSendResponse（session.send 应答解析）', () => {
+  it('{ accepted:true, mode:"steer" } → { ok:true, mode:"steer" }', () => {
+    expect(parseSessionSendResponse({ accepted: true, mode: 'steer' })).toEqual({
+      ok: true,
+      mode: 'steer',
+    });
+  });
+
+  it('{ ok:true, payload:{ accepted:true, mode:"turn" } } 兼容包装', () => {
+    expect(
+      parseSessionSendResponse({ ok: true, payload: { accepted: true, mode: 'turn' } }),
+    ).toEqual({ ok: true, mode: 'turn' });
+  });
+
+  it('mode 缺省 → { ok:true }（不产生 mode 键）', () => {
+    const parsed = parseSessionSendResponse({ accepted: true });
+    expect(parsed).toEqual({ ok: true });
+    if (parsed.ok) expect('mode' in parsed).toBe(false);
+  });
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['字符串', 'accepted'],
+    ['数组', []],
+    ['空对象', {}],
+    ['accepted 非 true', { accepted: false }],
+    ['accepted 缺键', { mode: 'turn' }],
+    ['mode 非法', { accepted: true, mode: 'wait' }],
+    ['失败包装 ok:false', { ok: false, code: 'node_offline', message: '对端离线' }],
+    ['包装 payload 缺失', { ok: true }],
+  ])('不成形（%s）→ { ok:false, code:"malformed", message }', (_label, raw) => {
+    const parsed = parseSessionSendResponse(raw);
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.code).toBe('malformed');
+      expect(parsed.message.length).toBeGreaterThan(0);
+    }
+  });
 });
