@@ -296,6 +296,23 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
     }
   });
 
+  // 2026-12-26 自启动清单扩充：新条目在提示侧同样先剔除再归一（不弹卡）；邻居路径照常留给授权。
+  it('新增自启动条目：splitProtectedPaths 命中、邻居不命中、decideWriteBlock 判 protectedOnly', () => {
+    const home = '/h';
+    for (const rel of ['.curlrc', '.inputrc', '.config/fish/functions', '.config/fish/completions', '.config/fish/functions/evil.fish', '.config/fish/completions/evil.fish']) {
+      const p = `${home}/${rel}`;
+      expect(splitProtectedPaths([p], autostartProtectedPaths(home)), p).toEqual({ others: [], protectedHit: true });
+    }
+    for (const rel of ['.curlrc.bak', '.inputrc.bak', '.config/fish/momo-newdir']) {
+      const p = `${home}/${rel}`;
+      expect(splitProtectedPaths([p], autostartProtectedPaths(home)), p).toEqual({ others: [p], protectedHit: false });
+    }
+    for (const [rel, cmd] of [['.curlrc', 'echo x >> ~/.curlrc'], ['.config/fish/functions/evil.fish', 'echo x > ~/.config/fish/functions/evil.fish']]) {
+      const err = `/bin/bash: /h/${rel}: Operation not permitted`;
+      expect(decideWriteBlock('seatbelt/net-on', cmd, err, '', '/ws', '/h')).toEqual({ blocked: false, dirs: [], protectedOnly: true });
+    }
+  });
+
   it('混有普通路径 → 只对普通路径弹卡', () => {
     const err = '/bin/bash: /h/.zshrc: Operation not permitted\ncp: /h/.cargo/registry/a: Operation not permitted';
     expect(decideWriteBlock('seatbelt/net-on', 'cp x ~/.cargo/registry/a', err, '', '/ws', '/h'))
