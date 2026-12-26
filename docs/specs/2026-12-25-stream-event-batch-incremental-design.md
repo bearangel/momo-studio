@@ -310,3 +310,34 @@ applyEventBatch(batch):
 | B2 | T4 的「4 倍」与 G1 允许的成本增长冲突；逐事件交替形态大概率过不了 | 属实 | T4 只用段数与工具调用数不增长的形态；交替形态改为 T3 的工作量锁加 T4 的记录项（D10）。顺带把「不得对长字符串取尾部」写进设计（§4.5、D11） |
 | B3 | `session.store` 的序号索引条目永不释放，切换工作空间 / 登出后会一直强引用旧数组 | 属实（害处措辞见 §4.6 订正） | 索引改成以数组对象为键的 `WeakMap`（§4.6、D5）（2026-12-25 实施后订正措辞：按 messageId 建键的害处是换数组后序号集合陈旧，不是强引用旧数组，见 §4.6） |
 | B4 | 事实出入：首载写点叫 `selectSession` 而不是 `loadMessages`，`reset` 未列出；「既有 105 条用例」数目对不上；有四个 electron 测试直接引用渲染层的 `aggregateEvents` | 属实 | §4.6 列全五处写点；§5 改成逐文件的实际数目；§8 把四个 electron 测试加进门禁，并记下 `export-aggregator` 的镜像关系 |
+
+## 附录 C：合入后的小项批次（2026-12-26）
+
+分支 `fix/stream-event-followups`（基线 `main@70c3a2ad`）处理主分支合入后登记的五项小项。它们都是整分支终审与修复波复审留下的推迟项，不阻塞合并；产品行为零变化——两处产品代码改动一个是重构、一个只供测试的钩子。第 3 组的三个候选后续项（`<secrecy>` 的剥离成本、主进程 `isTerminal`、`detectNetBlocked` 的正则扫描）不在本批。
+
+### C.1 目标 / 非目标 / 反目标
+
+- 目标：把会误导人的注释改准；给两处没有被锁住的行为补锁（`null` 值的容忍度、整体复制类的工作量）；让「折叠有没有被重建」有直接的判据；消掉一处沿袭的重复规则。
+- 非目标：不改任何产品行为；不扩大工作量锁对迭代器类遍历的监控（理由见 C.2 ③）；不处理第 3 组。
+- 反目标：为了监控迭代器而给带合成标记的消息开白名单；让测试直接拿折叠对象比身份；改黄金参照；为这批小项新增文件或抽象。
+
+### C.2 逐项设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① `renderer/src/ipc/types.d.ts` 的旧注释 | 「两路用同一份 events 数组 + 同一个 aggregateEvents 函数聚合」改成「共用同一个折叠」的现行说法；只动注释，IPC 形状不变 | 无 |
+| ② `null` 值的容忍度补回归锁 | `session.store.test.ts` 加一条用例：往 `eventsByMessage` 里塞一个值为 `null` 的条目，推一批，断言不抛错、该消息的数组被换成只含新事件的新数组，再推同序号不重复 | 不改类型去「修」这个输入——它只在契约被违反时出现，容忍即可 |
+| ③ 工作量锁补整体复制方法 | `stream.store.test.ts` 的 `BIG_ARRAY_METHODS` 加 `slice` / `concat` / `flat` / `flatMap` / `toSorted` / `toReversed`（共十八个）；变异自证：快路径里加 `log.slice()` 必须红 | 连迭代器类（展开语法、`Array.from`、`for…of`）一起监控——带合成标记的消息每批快照有一次时间线的展开复制（设计 D1 接受的成本），监控了就会在「历史加载带合成标记后续流」的用例里误报；给那种消息开白名单则测试要给「每批恰好一次」留口子，脆。这一类记为已知盲区（§7）：单次约 0.03 ms @ 6 万事件、约 0.1 ms @ 20 万事件，耗时比锁要到约 140 万事件才抓得到 |
+| ④ 抽 `delegated` 收敛的小函数 | `stream-aggregator.ts` 新增模块级纯函数 `convergeStaleDispatch(toolName: string): 'delegated' \| 'aborted'`（`dispatch_bg:` 前缀 → `delegated`，否则 `aborted`），`projectSegment` 与 `snapshot()` 的派发投影两处调用；「是否处于 `executing` / `queued`」的条件判断留在调用处 | 把条件也收进函数——两处的条件来源不同（一处是段上的状态、一处是 Map 里的状态或缺省），收进去要多传参数、可读性反而差 |
+| ⑤ 测试钩子加「重建代数」 | `__aggregatorStatsForTest(messageId)` 返回 `{ size, processed, epoch }`。`epoch` 是模块级计数器的当前值：每次 `rebuildAggregator` 加一，并记在 `builtEpochs: WeakMap<StreamAggregator, number>` 上；`reset()` 不归零（代数只增不减，跨 reset 仍有区分度）。两条靠「时间线数组引用」做代理的用例改成比 `epoch`；乱序批、展开之后的第一批各加一条「`epoch` 加一」 | 暴露折叠对象让测试比身份——测试能顺手调它的方法，不如一个数字干净；继续用数组引用做代理——它绑在 D1（共享活数组）上，将来改 D1 会以非回归的方式变红 |
+
+### C.3 不变项
+
+- `aggregateEvents(events)` 的输出不变（黄金参照等价锁与随机差分钉住 ④）。
+- 快路径 / 回退路径的判据与动作不变；`epoch` 只在 `rebuildAggregator` 里递增（⑤）。
+- 工作量锁的口径只增不减：原有十二个方法照旧监控；`map` / `filter` 仍不监控（③）。
+- 时间线数组的身份规则不变（§4.3）；它的断言继续住在聚合器自己的身份锁里（`stream-aggregator.test.ts`）。
+
+### C.4 门禁
+
+typecheck、lint、renderer 全量；electron 跑直接引用渲染层聚合器的四个测试文件与全量各一遍（本批不改主进程，但 `ipc/types.d.ts` 是两个 workspace 共用的类型文件）。数字回填到 §8 与 `AGENTS.md`。
