@@ -14,7 +14,7 @@
 // Mock 策略（momo-test-rules）：store 与 IPC 边界全 mock（照 MentionInput.test.tsx
 // 同款 hoisted 状态 + selector 直通），hub 快照经 window.api.hub 三读 + 两订阅桩。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import type { ImMessage, SessionMemberInfo, SessionSummary } from '../../ipc/types';
 import { resetComposerDrafts } from './composer-drafts';
 
@@ -172,9 +172,43 @@ function armHubDisconnected(): void {
   mockApi.hub.groupList.mockRejectedValue(new Error('hub 未连接，请先在设置中接入 momo-hub'));
 }
 
+/** 非远端对照摘要（正向对照用：同一夹具数据、无 remote 投影） */
+function makeLocalSummary(): SessionSummary {
+  return {
+    id: 'sess-local',
+    workspaceId: 'ws-1',
+    title: '本机会话',
+    titleAuto: false,
+    kind: 'task_execution',
+    lastMessageAt: null,
+    pinnedAt: null,
+    groupId: null,
+    groupName: null,
+    sessionType: null,
+    teamId: null,
+    teamName: null,
+    delegationRole: null,
+    readOnly: false,
+    taskId: null,
+    members: [],
+  };
+}
+
 /** 定位 RichComposer 编辑面（aria-label「消息输入框」） */
 function editor(): HTMLElement {
   return screen.getByRole('textbox', { name: '消息输入框' }) as HTMLElement;
+}
+
+/**
+ * 捕获原生 paste/drop 事件，派发后读 defaultPrevented（React 合成 preventDefault
+ * 在根容器派发时才落回原生——须延迟读取；先例 RichComposer.test.tsx captureNative）
+ */
+function captureNative(el: HTMLElement, type: 'paste' | 'drop'): () => boolean {
+  let evt: Event | null = null;
+  el.addEventListener(type, (e) => {
+    evt = e;
+  });
+  return () => evt?.defaultPrevented ?? false;
 }
 
 /** 整串输入（contentEditable 对等）：textContent + 光标移末 + input 事件 */
@@ -287,10 +321,69 @@ describe('MentionInput 远端模式：本地同款输入框（任务 11）', () 
     typeInEditor(editor(), '@');
     expect(screen.queryByText('选择要 @ 的 agent')).not.toBeInTheDocument();
     expect(screen.queryByText('PM-agent')).not.toBeInTheDocument();
-    // # → 任务菜单（组头 + 可引用任务条目）不开
+    // # → 任务菜单（组头 + #T 条目）不开——task.search 异步返回、有条目后组头才渲染，
+    // 必须先冲刷微任务再断言（评审修复：改按完整条目文案 `#T-9 · 委派任务甲` 断言，
+    // 精确匹配 queryByText('委派任务甲') 恒绿没有牙）
     typeInEditor(editor(), '#');
+    await act(async () => {});
     expect(screen.queryByText('选择要引用的任务')).not.toBeInTheDocument();
-    expect(screen.queryByText('委派任务甲')).not.toBeInTheDocument();
+    expect(screen.queryByText('#T-9 · 委派任务甲')).not.toBeInTheDocument();
+  });
+
+  it('正向对照：非远端会话同一夹具下 / @ # 三个菜单都会出现（证明夹具条目为真，评审修复）', async () => {
+    // 同一份夹具（命令 / 成员 / 任务命中都真实存在），只是会话不是远端——三个菜单照常开。
+    // 这条是上方否定锁的对照组：夹具数据失真时它先红。
+    seedSession(makeLocalSummary());
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+
+    typeInEditor(editor(), '/');
+    await act(async () => {});
+    expect(screen.getByText('命令')).toBeInTheDocument();
+    expect(screen.getByText('压缩会话历史，释放上下文窗口')).toBeInTheDocument();
+    typeInEditor(editor(), '@');
+    await act(async () => {});
+    expect(screen.getByText('选择要 @ 的 agent')).toBeInTheDocument();
+    expect(screen.getByText('PM-agent')).toBeInTheDocument();
+    typeInEditor(editor(), '#');
+    await act(async () => {});
+    expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
+    expect(screen.getByText('#T-9 · 委派任务甲')).toBeInTheDocument();
+  });
+
+  it('远端模式拖放文件：drop 事件被取消，不落到浏览器默认导航（评审修复 N-1）', async () => {
+    seedSession(makeRemoteSummary());
+    armHubOnline();
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+    // React 合成 preventDefault 在根容器派发时才落回原生事件——先捕获、派发后读
+    //（先例 RichComposer.test.tsx captureNative）
+    const defaultPrevented = captureNative(editor(), 'drop');
+    fireEvent.drop(editor(), {
+      dataTransfer: { files: [new File([new Uint8Array([9])], '报表.xlsx', { type: 'application/octet-stream' })] },
+    });
+    expect(defaultPrevented()).toBe(true);
+    // 导入管线零调用
+    expect(mockApi.asset.importFile).not.toHaveBeenCalled();
+  });
+
+  it('远端模式粘贴图片：paste 事件被取消，编辑面不落 <img>（评审修复 N-1）', async () => {
+    seedSession(makeRemoteSummary());
+    armHubOnline();
+    render(<MentionInput />);
+    await waitFor(() => {
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+    const defaultPrevented = captureNative(editor(), 'paste');
+    fireEvent.paste(editor(), {
+      clipboardData: { files: [new File([new Uint8Array([1])], '图.png', { type: 'image/png' })] },
+    });
+    expect(defaultPrevented()).toBe(true);
+    expect(mockApi.asset.saveImage).not.toHaveBeenCalled();
   });
 
   it('远端模式无文件入口：粘贴图片 / 拖入文件不进导入管线，拖拽不出虚线强调框（评审小项 ⑤）', async () => {
@@ -346,6 +439,20 @@ describe('MentionInput 远端模式：本地同款输入框（任务 11）', () 
 });
 
 describe('MentionInput 远端占位（优先级 gone → 离线 → 旧版）', () => {
+  it('首份本地快照未到（getStatus 悬停）→ 编辑面可写、无离线占位（评审修复 N-4）', () => {
+    seedSession(makeRemoteSummary());
+    // 三份快照全部悬停：状态未知
+    mockApi.hub.getStatus.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.getNodes.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+    render(<MentionInput />);
+    // 同步断言（不等任何快照）：状态未知不渲染成「节点离线」、不按离线禁用——
+    // 删掉 MentionInput 的 !loaded 分支时本条红
+    expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
+    expect(editor()).toHaveAttribute('contenteditable', 'true');
+    expect(editor()).toHaveAttribute('data-placeholder', '有什么可以帮你的？Enter 发送，Shift+Enter 换行');
+  });
+
   it('remote.state === "gone" → 占位「对端会话已不存在」，编辑面禁用', async () => {
     seedSession(makeRemoteSummary({ remote: { ...makeRemoteSummary().remote!, state: 'gone' } }));
     armHubOnline();

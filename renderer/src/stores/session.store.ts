@@ -744,7 +744,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // 运行里 store 恒空，会把在线对端误判离线、steer 降级成死路（先例：DelegatedTaskCard
       // 的「不 init 则 hubProtoVer 恒 null」——生效性 ≠ 可见性）。发送时现取三份快照。
       // groupList 是 hub WS 往返（主进程默认 10 秒超时）：hub 在线但组清单失败 / 超时
-      // 不挡本来能直发的消息——2 秒短超时 + 失败兜底（lib/use-remote-session-hub 的
+      // 不挡本来能直发的消息——2 秒短超时 + 失败兜底（lib/hub-snapshot 的
       // groupListWithTimeout，输入框远端模式与状态胶囊共用同一份语义）。
       // getStatus / getNodes 是本地读，失败照旧原话抛出。
       const [status, nodes, groupList] = await Promise.all([

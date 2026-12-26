@@ -1733,19 +1733,21 @@ export function MentionInput() {
             segsRef.current = segs;
           }}
           onNavigate={handleNavigate}
-          // 远端模式无文件入口（评审小项 ⑤，设计 §7.5 第一道）：不挂粘贴图片 / 拖入
-          // 文件管线（RichComposer 对缺省 prop 直接放行不拦）——拖入会把文件复制进
-          // 本机工作空间 imports/ 并插 pill，发送时才被主进程拒绝
+          // 远端模式无文件入口（评审小项 ⑤ + 修复 N-1，设计 §7.5 第一道）：传空函数
+          // 而不是 undefined——RichComposer 对缺省 prop 直接放行（不 preventDefault），
+          // drop 会落到浏览器默认动作（主窗口导航到 file://…）、粘贴图片会落默认粘贴
+          // 在编辑面插 <img>。空函数让 handlePaste / handleDrop 走 preventDefault 分支
+          // 再交给 no-op——事件被取消、管线不跑
           onPasteImage={
             remoteMode
-              ? undefined
+              ? () => {}
               : (files) => {
                   void handlePasteImages(files);
                 }
           }
           onDropFiles={
             remoteMode
-              ? undefined
+              ? () => {}
               : (files) => {
                   void importExternalFiles(files);
                 }

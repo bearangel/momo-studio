@@ -117,9 +117,14 @@ describe('useRemoteSessionHub · 本地读先到先应用（Important 1）', () 
     expect(mockApi.hub.getNodes).toHaveBeenCalledTimes(1);
   });
 
-  it('groupList 悬停超过 2 秒（假计时器）→ peerProtoVer 保持 null、不抛、online 不受影响', async () => {
+  it('groupList 超过 2 秒超时（假计时器）→ peerProtoVer 保持 null；超时后迟到的清单不再生效（评审修复 N-6）', async () => {
     armLocalReads();
-    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+    // groupList 挂着——推进 2.1 秒触发超时；之后让它返回 1.14 清单，
+    // 断言对端版本仍是未知（区分「超时收敛」与「还悬着」——悬停时同样是 null）
+    let resolveGroups!: (v: { groups: unknown[] }) => void;
+    mockApi.hub.groupList.mockImplementation(
+      () => new Promise((resolve) => { resolveGroups = resolve; }),
+    );
 
     vi.useFakeTimers();
     const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
@@ -130,6 +135,59 @@ describe('useRemoteSessionHub · 本地读先到先应用（Important 1）', () 
     expect(result.current.online).toBe(true);
     expect(result.current.peerProtoVer).toBeNull();
     expect(result.current.sendCapable).toBe(true);
+
+    // 超时收敛后迟到的组清单：groupListWithTimeout 的 promise 已以 null 落定，
+    // 迟到值被吞——快照不再更新
+    await act(async () => {
+      resolveGroups({
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '工作组',
+            leaderNodeId: 'n0',
+            members: [{ nodeId: PEER_NODE_ID, name: '子节点甲', online: true, protoVer: '1.14.0' }],
+          },
+        ],
+      });
+    });
+    expect(result.current.peerProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(true);
+  });
+
+  it('groupList 立即返回 → 短超时定时器已被清掉（不推进计时器，getTimerCount 为 0；评审修复 N-6）', async () => {
+    armLocalReads();
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await act(async () => {});
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.peerProtoVer).toBeNull();
+    // 成功路径清掉 2 秒定时器——不留对已落定 promise 再 resolve 的悬挂计时器
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('首份本地读在途时收到断线事件 → loaded 立即为真（不卡在未知态；评审修复 N-3）', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    // 首份本地读悬停（世代号会使它作废）；事件先到
+    mockApi.hub.getStatus.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.getNodes.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    expect(result.current.loaded).toBe(false);
+
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    // 非 online 的状态事件本身就能定「离线」——loaded 必须翻真，不能一直未知
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.online).toBe(false);
+    expect(result.current.hubProtoVer).toBeNull();
   });
 
   it('getStatus reject → 收敛为离线（loaded 为真），不抛未处理拒绝', async () => {

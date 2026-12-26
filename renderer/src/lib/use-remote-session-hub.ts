@@ -120,10 +120,13 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
     refresh();
     const offState = ipc.hub.onStateChanged((evt) => {
       if (cancelled) return;
-      // 状态事件是最新信息：先作废在途刷新（评审小项 ③），再就地应用
+      // 状态事件是最新信息：先作废在途刷新（评审小项 ③），再就地应用。
+      // loaded 一并翻真（评审修复 N-3）：非 online 的事件本身就能定「离线」——
+      // 若首份本地读还在途、被这里的世代号作废，不带 loaded 会一直卡在未知态
       generationRef.current += 1;
       setSnapshot((prev) => ({
         ...prev,
+        loaded: true,
         hubOnline: evt.state === 'online',
         hubProtoVer: evt.hubProtoVer,
       }));

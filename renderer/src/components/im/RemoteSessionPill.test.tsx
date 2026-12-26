@@ -84,6 +84,17 @@ beforeEach(() => {
 });
 
 describe('RemoteSessionPill（设计 §9 第 2 项）', () => {
+  it('首份本地快照未到（getStatus 悬停）→ 不渲染任何文案（评审修复 N-4）', () => {
+    mockApi.hub.getStatus.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.getNodes.mockImplementation(() => new Promise<never>(() => {}));
+    mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+    render(<RemoteSessionPill session={makeRemoteSession()} />);
+    // 同步断言：状态未知 ≠ 已断开——不渲染「已断开 · 重连后恢复」（删掉
+    // RemoteSessionPill 的 !loaded 早退时本条红）
+    expect(screen.queryByTestId('remote-session-pill')).not.toBeInTheDocument();
+    expect(screen.queryByText('已断开 · 重连后恢复')).not.toBeInTheDocument();
+  });
+
   it('对端在线 → 文案「实时」，定值 h-5 / rounded-full / px-2 / text-[11px] / 状态 token', async () => {
     armHub({ state: 'online' });
     render(<RemoteSessionPill session={makeRemoteSession()} />);

@@ -275,8 +275,9 @@ export function MiddlePanel() {
             <LocalAcceptanceNotice sessionId={activeSessionId} taskId={executionTask.id} />
           ) : null}
           {/* 未绑定的 out 会话（remote 投影缺）：过渡提示——绑定自动补齐后即转本地同款。
-              关联反查落定前（非远端的任务执行会话）：中性「正在定位执行会话…」——
-              防本机任务会话一帧误闪未绑定提示（评审小项 ⑦；旧实现在同一窗口就是中性的） */}
+              关联反查窗口（含切换瞬间的陈旧行）照常渲染 MessageList——只压住未绑定提示，
+              不让任务会话互切把列表卸载重挂（评审修复 N-5；中性占位形态已不存在，
+              「确实既没有列表可显示也不是远端」的形态不存在） */}
           {legacyTracking && activeSession ? (
             <div
               data-testid="remote-session-unbound"
@@ -285,16 +286,6 @@ export function MiddlePanel() {
               <p className="max-w-md text-center text-sm text-tertiary">
                 此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联
               </p>
-            </div>
-          ) : activeSession !== undefined &&
-            activeSession.kind === 'task_execution' &&
-            !isRemoteSession(activeSession) &&
-            executionLookupPending ? (
-            <div
-              data-testid="execution-session-locating"
-              className="flex min-h-0 flex-1 items-center justify-center px-6"
-            >
-              <p className="text-sm text-tertiary">正在定位执行会话…</p>
             </div>
           ) : (
             <MessageList />

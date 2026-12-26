@@ -231,7 +231,6 @@ const chatSession = {
 } as never;
 
 describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远端面板下线）', () => {
-  let resolveTaskList!: (rows: TaskRow[]) => void;
   it('远端绑定会话 → MessageList + 输入框在场，旧面板不复存在（testid 与文案双断言）', () => {
     seedImWorkspace();
     useSessionStore.setState({ sessions: [remoteSession, chatSession], activeSessionId: 'sess-remote' });
@@ -287,35 +286,35 @@ describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远�
     expect(screen.getByTestId('human-request-stub').getAttribute('data-exclude')).toBe('');
   });
 
-  it('本机任务会话的关联反查未返回 → 中性「正在定位执行会话…」，不误闪未绑定提示（评审小项 ⑦）', async () => {
-    mockApi.hub.getStatus.mockResolvedValueOnce({ configured: true, state: 'online', hubUrl: 'http://x', nodeName: '本机', nodeId: 'node-self', lastError: null, lastErrorCode: null });
-    const localTaskSession = {
-      id: 'sess-local-2', workspaceId: 'w1', title: '本机任务', kind: 'task_execution',
-      createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: null, taskId: null,
-      sessionType: null, members: [],
-    } as never;
-    useWorkspaceStore.setState({ workspaces: [mkWs('w1')], activeWorkspaceId: 'w1', closedIds: [] });
-    useSessionStore.setState({ sessions: [localTaskSession], activeSessionId: 'sess-local-2' });
-    mockApi.task.list.mockReset().mockImplementation(
-      () => new Promise<Array<TaskRow>>((resolve) => { resolveTaskList = resolve; }),
-    );
+  it('两个本机任务会话互切 → MessageList 不卸载（同一 DOM 节点，评审修复 N-5）', async () => {
+    // 回归面：反查窗口若渲染中性占位，任务会话之间互切会让 MessageList 卸载重挂
+    //（Virtuoso 重挂、滚动位置丢失）——反查窗口照常渲染列表，只压住未绑定提示。
+    mockApi.hub.getStatus.mockResolvedValue({ configured: true, state: 'online', hubUrl: 'http://x', nodeName: '本机', nodeId: 'node-self', lastError: null, lastErrorCode: null, hubProtoVer: '1.15.0' });
     useHubStore.setState({ status: null });
+    const mkTaskSession = (id: string): SessionSummary =>
+      ({
+        id, workspaceId: 'w1', title: `任务 ${id}`, kind: 'task_execution',
+        createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: null, taskId: null,
+        sessionType: null, members: [],
+      }) as unknown as SessionSummary;
+    useWorkspaceStore.setState({ workspaces: [mkWs('w1')], activeWorkspaceId: 'w1', closedIds: [] });
+    useSessionStore.setState({
+      sessions: [mkTaskSession('sess-a'), mkTaskSession('sess-b')],
+      activeSessionId: 'sess-a',
+    });
+    // 反查按查询的会话回本机任务行（两台都落 MessageList 分支）
+    mockApi.task.list.mockReset().mockImplementation(async (opts?: { executionSessionId?: string }) => [
+      { executionSessionId: opts?.executionSessionId ?? null, routing: { mode: 'local' } } as never,
+    ]);
     render(ui());
-    // 反查在途：中性占位（旧实现在同一窗口就是中性的）——不渲染未绑定提示
-    expect(screen.getByTestId('execution-session-locating')).toBeInTheDocument();
-    expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
+    const first = await screen.findByTestId('message-list-stub');
 
-    // 反查返回本机任务 → 落到 MessageList；未绑定提示始终未出现
+    // 切到另一个本机任务会话：反查窗口内 MessageList 照常在，且仍是同一个 DOM 节点
     await act(async () => {
-      resolveTaskList([
-        { executionSessionId: 'sess-local-2', routing: { mode: 'local' } } as never,
-      ]);
+      useSessionStore.setState({ activeSessionId: 'sess-b' });
     });
-    await waitFor(() => {
-      expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
-    });
+    expect(screen.getByTestId('message-list-stub')).toBe(first);
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('execution-session-locating')).not.toBeInTheDocument();
   });
 
   it('远端绑定会话的关联反查未返回 → 直接渲染 MessageList（远端判定不依赖反查）', () => {
@@ -325,7 +324,6 @@ describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远�
     render(ui());
     expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('execution-session-locating')).not.toBeInTheDocument();
   });
 
   it('普通会话 → MessageList + 输入框 + 验收卡照常（无过渡提示、无状态胶囊）', () => {
@@ -547,14 +545,12 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
   it('本机任务（routing local）→ 形态①原样：MessageList + 完整输入框（含悬浮卡片与工具），不走过渡分支', async () => {
     setupTaskSession(mkExecTask('T-901', 'sess-local-1', { mode: 'local' }));
     render(ui());
-    // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构；关联反查返回后
-    // MessageList 在场（反查窗口内是中性的「正在定位执行会话…」——评审小项 ⑦）
+    // 形态判定落地：MentionInput（完整输入框）在 = 与普通会话同构；MessageList 从
+    // 首帧就在（关联反查窗口照常渲染列表——评审修复 N-5，同步断言防窗口回归）
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
-    });
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     // 本机执行不走「未绑定」过渡提示（判定键是 remote 投影，不是路由）
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
     // 本机执行 → 验收卡排除（裁决归看板）
@@ -688,9 +684,8 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     await waitFor(() => {
       expect(screen.getByTestId('mention-input-stub')).toBeInTheDocument();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
-    });
+    // MessageList 从首帧就在（关联反查窗口照常渲染列表——评审修复 N-5）
+    expect(screen.getByTestId('message-list-stub')).toBeInTheDocument();
     expect(screen.queryByTestId('remote-session-unbound')).not.toBeInTheDocument();
   });
 });
