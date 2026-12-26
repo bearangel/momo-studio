@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS, __eventSeqIndexBuildsForTest } from './session.store';
 import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
+import { BIG_ARRAY_METHODS_STRICT, bigArrayCallsDuring } from './big-array-calls';
 import type {
   ImMessage,
   MessageEventRow,
@@ -1406,6 +1407,21 @@ describe('session.store — onIncomingEventBatch', () => {
     useSessionStore.setState({ eventsByMessage: new Map([['m1', [mkEvent('x5', 'm1', 5)]], ['m2', m2List]]) });
     useSessionStore.getState().onIncomingEventBatch([mkEvent('e6', 'm1', 6), mkEvent('e5', 'm2', 2)]);
     expect(__eventSeqIndexBuildsForTest() - buildsBefore).toBe(3);
+  });
+
+  it('一批推送里不对任何大数组做全数组调用（严清单，含 map / filter——这个窗口里没有快照）', () => {
+    // 先遇到这个数组一次：建索引的那一批合法地用了 map，不进监控窗口
+    const history = Array.from({ length: 40 }, (_, i) => mkEvent(`h${i}`, 'm1', i + 1));
+    useSessionStore.setState({ eventsByMessage: new Map([['m1', history]]) });
+    useSessionStore.getState().onIncomingEventBatch([mkEvent('n0', 'm1', 100)]);
+    const hits = bigArrayCallsDuring(
+      1,
+      () => {
+        useSessionStore.getState().onIncomingEventBatch([mkEvent('n1', 'm1', 101)]);
+      },
+      BIG_ARRAY_METHODS_STRICT,
+    );
+    expect(hits).toEqual([]);
   });
 });
 
