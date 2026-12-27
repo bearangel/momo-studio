@@ -215,7 +215,7 @@ SELECT 1 FROM delegations d
 
 1. **单条事件上限**：一条事件序列化后 > `SESSION_EVENT_WIRE_MAX`（2 MiB）→ 线上以 `{ truncated: true, originalBytes: N }` 替换其 `payload`（`seq / messageId / eventType / createdAt` 不动），子节点记一条 `warn`。落库的原始行不动。
 2. **消息头正文上限**：`JSON.stringify(body)` > `SESSION_HEAD_BODY_MAX`（512 KiB）→ 截到上限之内（截点退到 UTF-8 字符边界，按序列化后字节二分或逐段收缩）并带 `bodyTruncated: true`。
-3. **页预算**：整个应答载荷 `{ events, messages, agents, hasMore, pageMaxSeq }` 序列化后 ≤ `SESSION_EVENTS_PAGE_ENVELOPE_MAX`（2.5 MiB）。既有的事件条数（500）与事件载荷合计（2 MiB）上限先照旧截；再算整个载荷的字节数，超了从尾部丢事件、重算消息头（没有剩余事件引用的消息头一并丢），直到达标或只剩一条；丢了就 `hasMore = true`。`pageMaxSeq` 取**实际返回**的事件里的最大序号（被占位的事件也算返回）。
+3. **页预算**：整个应答载荷 `{ events, messages, agents, hasMore, pageMaxSeq }` 序列化后 ≤ `SESSION_EVENTS_PAGE_ENVELOPE_MAX`（2.5 MiB）。既有的事件条数（500）与事件载荷合计（2 MiB）上限先照旧截；再算整个载荷的字节数，超了从尾部丢事件、重算消息头（没有剩余事件引用的消息头一并丢），直到达标或只剩一条；丢了就 `hasMore = true`。`pageMaxSeq` 的落点有三条规则（执行期订正——首版写「取实际返回事件的最大序号」，整页都是被清洗掉的事件时会让游标卡死）：没丢事件 → 原始最大序号（含被清洗掉的行，游标照常前进）；丢了尾部事件 → 最后一个返回事件对应的**原始序号**（不卡死、也不跳过没返回的事件）；线上事件为空 → 原始最大序号。
 4. **成员清单**：超过 `SESSION_AGENTS_MAX`（64）条截断。
 
 「页内一条都不截断（每次至少前进一条）」的既有规则保留——由第 1、2、4 层保证只剩一条时也 < 3 MiB。
