@@ -46,6 +46,7 @@ export interface EffectiveNetworkDecision {
    *  （宁可打不开，不可默认放行）。类型上可选避免既有测试夹具逐个补字段；消费方一律 === true 判定。 */
   openExternal?: boolean;
   protectedAllowPaths?: PermissionPathAllow[];
+  grantWriteAllowPaths?: PermissionPathAllow[];
   workspaceProtectedPaths?: string[];
   ruleWriteAllowPaths?: PermissionPathAllow[];
   ruleWriteDenyPaths?: PermissionPathAllow[];
@@ -124,6 +125,7 @@ export function requestEffectiveNetwork(
         // 只有严格布尔 true 才算允许（脏值如字符串 'true' 一律按关）
         openExternal: p.openExternal === true,
         protectedAllowPaths: normalizePaths(p.protectedAllowPaths),
+        grantWriteAllowPaths: normalizePaths(p.grantWriteAllowPaths),
         workspaceProtectedPaths: Array.isArray(p.workspaceProtectedPaths) ? p.workspaceProtectedPaths.filter((d): d is string => typeof d === 'string' && d.length > 0 && !d.includes('\0')) : [],
         ruleWriteAllowPaths: normalizePaths(p.ruleWriteAllowPaths),
         ruleWriteDenyPaths: normalizePaths(p.ruleWriteDenyPaths),

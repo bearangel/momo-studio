@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildBwrapArgs } from '../../src/main/sandbox/linux';
 import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
-const PROTECTION = { protectedConfigPaths: [], protectedConfigAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/workspace/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
+const PROTECTION = { protectedConfigPaths: [], protectedConfigAllowPaths: [], protectedConfigParentPaths: [], grantWriteAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/workspace/.momo', projectRulesTargetDir: '/workspace/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
 
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bwrap-test-'));

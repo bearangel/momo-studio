@@ -69,10 +69,33 @@ describe('buildPolicy', () => {
     const allow = [{ path: hook, match: 'subtree' as const }];
     const p = buildPolicy(tmp, false, [], 'confined', false, { workspaceProtectedPaths: [hook], protectedAllowPaths: allow });
     expect(p.protectedConfigPaths).toContain(hook);
-    expect(p.protectedConfigAllowPaths).toEqual(allow);
+    expect(p.protectedConfigAllowPaths).toEqual([{ ...allow[0], path: path.join(fs.realpathSync(tmp), '.git/hooks') }]);
     expect(p.projectRulesDir).toBe(path.join(fs.realpathSync(tmp), '.momo'));
     expect(p.ancestorMode).toBe('literal');
     expect(p.hardOperationDenies).toEqual({ sysctlWrite: false, machPrivTaskPort: false });
+  });
+
+  it('受保护链接、项目规则链接与 Git 父目录都保留真实落点', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'policy-home-'));
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = home;
+      const resolvedHome = fs.realpathSync(home);
+      const target = path.join(resolvedHome, 'rc-target');
+      fs.symlinkSync(target, path.join(home, '.zshrc'));
+      fs.symlinkSync('rules-target', path.join(tmp, '.momo'));
+      const ws = fs.realpathSync(tmp);
+      const p = buildPolicy(tmp, false, [], 'confined', false, { workspaceProtectedPaths: [path.join(ws, '.git/hooks'), path.join(ws, '.git/config')], protectedAllowPaths: [{ path: path.join(home, '.zshrc'), match: 'exact' }] });
+      expect(p.protectedConfigPaths).toContain(path.join(resolvedHome, '.zshrc'));
+      expect(p.protectedConfigPaths).toContain(target);
+      expect(p.protectedConfigAllowPaths).toEqual([{ path: target, match: 'exact' }]);
+      expect(p.projectRulesDir).toBe(path.join(ws, '.momo'));
+      expect(p.projectRulesTargetDir).toBe(path.join(ws, 'rules-target'));
+      expect(p.protectedConfigParentPaths).toEqual([path.join(ws, '.git')]);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('显式规则编译过滤硬边界，保留 usr/local 例外与普通路径', () => {
@@ -83,7 +106,7 @@ describe('buildPolicy', () => {
     const p = buildPolicy(tmp, false, [], 'confined', false, { ruleWriteAllowPaths: rules, ruleWriteDenyPaths: rules, protectedAllowPaths: rules });
     expect(p.ruleWriteAllowPaths).toEqual(rules.slice(bad.length));
     expect(p.ruleWriteDenyPaths).toEqual(rules.slice(bad.length));
-    expect(p.protectedConfigAllowPaths).toEqual(rules.slice(bad.length));
+    expect(p.protectedConfigAllowPaths).toEqual([rules[bad.length], { ...rules[bad.length + 1], path: path.join(fs.realpathSync(tmp), 'ordinary') }]);
   });
 
   // 整分支评审 I1（2026-12-22）：rename(2) 只在源路径与目标路径两个路径上授权——把备好的目录整体改名到

@@ -34,6 +34,9 @@ import {
 import { grantSessionOpen } from '../../src/main/sandbox/open-grant';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { addPermissionGrant, appendUserRule } from '../../src/main/sandbox/permissions/store';
+import { buildPolicy } from '../../src/main/sandbox/policy';
+import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
+import { canonicalPath } from '../../src/main/sandbox/permissions/canonical-path';
 
 /** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined）；
  * 2026-12-24 起含 openExternalPolicy（默认 request） */
@@ -47,7 +50,7 @@ function settings(
 
 const SSN = 'ssn-trust-1';
 const tmpRoot = path.join(os.tmpdir(), `net-trust-test-${Date.now()}`);
-const emptyProtection = { protectedAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
+const emptyProtection = { protectedAllowPaths: [], grantWriteAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
 
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
@@ -88,6 +91,19 @@ describe('handleNetTrustOp（effective 单 op 路由，修订 B 双态 + v2.5 �
       expect(result.payload.protectedAllowPaths).toEqual([{ path: hooks, match: 'subtree' }]);
       expect(result.payload.extraDirs).not.toContain(hooks);
     } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  });
+  it('普通文件的会话与工作空间精确授权输出为独立 literal 授权', async () => {
+    getDb().prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('m-exact', 's-exact', 'agent-test', 'message', '', 'stream-exact', Date.now(), Date.now());
+    addPermissionGrant('session', 's-exact', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/session-exact' }, match: 'exact' });
+    addPermissionGrant('workspace', 'ws-exact', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/workspace-exact' }, match: 'exact' });
+    const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'exact', op: 'effective', streamSessionId: 'stream-exact', workspaceId: 'ws-exact' });
+    expect(r.ok).toBe(true);
+    if (!r.ok) throw new Error(r.error);
+    const grants = [{ path: canonicalPath('/tmp/session-exact'), match: 'exact' }, { path: canonicalPath('/tmp/workspace-exact'), match: 'exact' }];
+    expect(r.payload.grantWriteAllowPaths).toEqual(grants);
+    expect(r.payload.extraDirs).toEqual([]);
+    const profile = renderSeatbeltProfile(buildPolicy(tmpRoot, false, r.payload.extraDirs, r.payload.writePolicy, false, r.payload));
+    for (const grant of grants) expect(profile).toContain(`(allow file-write* (literal "${grant.path}"))`);
   });
   it('编译受保护授权、普通 allow 和具体 deny，通配规则不编译', async () => {
     const oldHome = process.env.HOME;
@@ -260,7 +276,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
     });
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'netOn', 'openExternal', 'protectedAllowPaths', 'ruleWriteAllowPaths', 'ruleWriteDenyPaths', 'workspaceProtectedPaths', 'writePolicy']);
+      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'grantWriteAllowPaths', 'netOn', 'openExternal', 'protectedAllowPaths', 'ruleWriteAllowPaths', 'ruleWriteDenyPaths', 'workspaceProtectedPaths', 'writePolicy']);
       expect(r.payload).not.toHaveProperty('toolchainOn');
     }
   });

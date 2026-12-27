@@ -7,6 +7,7 @@ import type { PermissionPathAllow } from './permissions/types';
 export interface PolicyProtectionOptions {
   protectedAllowPaths?: PermissionPathAllow[];
   workspaceProtectedPaths?: string[];
+  grantWriteAllowPaths?: PermissionPathAllow[];
   ruleWriteAllowPaths?: PermissionPathAllow[];
   ruleWriteDenyPaths?: PermissionPathAllow[];
   hardOperationDenies?: { sysctlWrite: boolean; machPrivTaskPort: boolean };
@@ -33,9 +34,12 @@ export interface ShellSandboxPolicy {
    * 清单见 policy.ts 的 autostartProtectedPaths */
   protectedConfigPaths: string[];
   protectedConfigAllowPaths: PermissionPathAllow[];
+  protectedConfigParentPaths: string[];
+  grantWriteAllowPaths: PermissionPathAllow[];
   ruleWriteAllowPaths: PermissionPathAllow[];
   ruleWriteDenyPaths: PermissionPathAllow[];
   projectRulesDir: string;
+  projectRulesTargetDir: string;
   ancestorMode: 'literal';
   hardOperationDenies: { sysctlWrite: boolean; machPrivTaskPort: boolean };
   /** protectedWritePaths 各条目的真祖先目录（由那份清单派生，见 policy.ts 的

@@ -55,6 +55,7 @@ export type NetTrustOpResult =
         writePolicy: SandboxWritePolicy;
         openExternal: boolean;
         protectedAllowPaths: PermissionPathAllow[];
+        grantWriteAllowPaths: PermissionPathAllow[];
         workspaceProtectedPaths: string[];
         ruleWriteAllowPaths: PermissionPathAllow[];
         ruleWriteDenyPaths: PermissionPathAllow[];
@@ -116,6 +117,7 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
       return candidate === root || (entry.match === 'subtree' && candidate.startsWith(`${root}${path.sep}`));
     });
     const protectedAllowPaths: PermissionPathAllow[] = [];
+    const grantWriteAllowPaths: PermissionPathAllow[] = [];
     const ruleWriteAllowPaths: PermissionPathAllow[] = [];
     const ruleWriteDenyPaths: PermissionPathAllow[] = [];
     const normalized = (raw: string): string => canonicalPath(raw === '~' ? home : raw.startsWith('~/') ? path.join(home, raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(workspaceDir ?? home, raw));
@@ -128,6 +130,7 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
       const target = normalized(grant.resource.path);
       if (isHardForbiddenPath(target, 'write', { home, workspaceDir })) continue;
       if (isProtectedTarget(target)) add(protectedAllowPaths, { path: target, match: grant.match ?? 'exact' });
+      else if ((grant.match ?? 'exact') === 'exact') add(grantWriteAllowPaths, { path: target, match: 'exact' });
     }
     for (const rule of readUserRulesDoc().rules) {
       if (rule.type !== 'file' || rule.op !== 'write' || rule.effect === 'ask' || rule.path.includes('*')) continue;
@@ -143,7 +146,7 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // 优先采用真实会话的工作空间；无会话归属时兼容请求载荷中的工作空间。
     const openExternal = isOpenExternalAllowed(sessionId, workspaceId);
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
-    return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal, protectedAllowPaths, workspaceProtectedPaths, ruleWriteAllowPaths, ruleWriteDenyPaths } };
+    return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal, protectedAllowPaths, grantWriteAllowPaths, workspaceProtectedPaths, ruleWriteAllowPaths, ruleWriteDenyPaths } };
   } catch (err) {
     return { ok: false, error: `网络策略读取失败: ${err instanceof Error ? err.message : String(err)}` };
   }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { PolicyProtectionOptions, SandboxWritePolicy, ShellSandboxPolicy } from './types';
 import { foldForCompare, hardCredentialPaths, isHardForbiddenPath } from './permissions/hard-boundaries';
 import { autostartProtectedAncestorDirs, protectedConfigEntries } from './permissions/protected-configs';
+import { canonicalPath } from './permissions/canonical-path';
 export { nfcIfDarwin, HARD_SYSTEM_WRITE_DIRS_DARWIN as FULL_DISK_WRITE_DENY_DARWIN, HARD_SYSTEM_WRITE_DIRS_LINUX as FULL_DISK_WRITE_DENY_LINUX, HARD_SYSTEM_WRITE_REALLOW as FULL_DISK_WRITE_REALLOW } from './permissions/hard-boundaries';
 export { autostartProtectedPaths, autostartProtectedAncestorDirs } from './permissions/protected-configs';
 export const ANCESTOR_DENY_MODE = 'literal' as const;
@@ -142,6 +143,8 @@ export function buildPolicy(
   const home = realpath(os.homedir());
   const permittedRulePaths = (items: NonNullable<PolicyProtectionOptions['ruleWriteAllowPaths']>) =>
     items.filter((item) => !isHardForbiddenPath(item.path, 'write', { home, workspaceDir }));
+  const projectRulesDir = path.join(realpath(workspaceDir), '.momo');
+  const configs = protectedConfigEntries(home, protection.workspaceProtectedPaths).map((entry) => entry.path);
   return {
     workspaceDir: realpath(workspaceDir),
     homeDir: home,
@@ -162,11 +165,14 @@ export function buildPolicy(
     allowOpenExternal,
     // 自启动位置：与上面 sensitiveDirs 相反，刻意不做磁盘存在性过滤——目录
     // 不存在时也要挡住「创建它」这个动作（2026-12-19 设计 §5.3）
-    protectedConfigPaths: protectedConfigEntries(home, protection.workspaceProtectedPaths).map((entry) => entry.path),
-    protectedConfigAllowPaths: permittedRulePaths(protection.protectedAllowPaths ?? []),
+    protectedConfigPaths: [...new Set(configs.flatMap((entry) => [entry, canonicalPath(entry)]))],
+    protectedConfigAllowPaths: permittedRulePaths(protection.protectedAllowPaths ?? []).map((item) => ({ ...item, path: canonicalPath(item.path) })),
+    protectedConfigParentPaths: [...new Set((protection.workspaceProtectedPaths ?? []).map((entry) => canonicalPath(path.dirname(entry))))],
+    grantWriteAllowPaths: permittedRulePaths(protection.grantWriteAllowPaths ?? []),
     ruleWriteAllowPaths: permittedRulePaths(protection.ruleWriteAllowPaths ?? []),
     ruleWriteDenyPaths: permittedRulePaths(protection.ruleWriteDenyPaths ?? []),
-    projectRulesDir: path.join(realpath(workspaceDir), '.momo'),
+    projectRulesDir,
+    projectRulesTargetDir: canonicalPath(projectRulesDir),
     ancestorMode: protection.ancestorMode ?? ANCESTOR_DENY_MODE,
     hardOperationDenies: protection.hardOperationDenies ?? { ...HARD_OPERATION_DENIES },
     // 自启动条目的真祖先目录：由上面那份清单派生（整分支评审 I1，堵目录改名落位）

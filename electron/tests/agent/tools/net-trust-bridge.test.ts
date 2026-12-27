@@ -17,7 +17,7 @@ import {
 
 /** UUID v4 形状（randomUUID 产物） */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const emptyProtection = { protectedAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
+const emptyProtection = { protectedAllowPaths: [], grantWriteAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
 
 describe('net-trust 桥（子进程侧）', () => {
   const originalSend = process.send;
@@ -65,12 +65,14 @@ describe('net-trust 桥（子进程侧）', () => {
     installSendMock();
     await expect(replyWith({
       protectedAllowPaths: [{ path: '/tmp/a', match: 'exact' }, null, { path: '/tmp/b', match: 'bad' }],
+      grantWriteAllowPaths: [{ path: '/tmp/granted', match: 'exact' }, null],
       workspaceProtectedPaths: ['/tmp/hooks', 7, ''],
       ruleWriteAllowPaths: [{ path: '/tmp/ok', match: 'subtree' }],
       ruleWriteDenyPaths: [{ path: '/tmp/no', match: 'exact' }, { path: '\0', match: 'exact' }],
     })).resolves.toEqual({
       netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false,
       protectedAllowPaths: [{ path: '/tmp/a', match: 'exact' }],
+      grantWriteAllowPaths: [{ path: '/tmp/granted', match: 'exact' }],
       workspaceProtectedPaths: ['/tmp/hooks'],
       ruleWriteAllowPaths: [{ path: '/tmp/ok', match: 'subtree' }],
       ruleWriteDenyPaths: [{ path: '/tmp/no', match: 'exact' }],

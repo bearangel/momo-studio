@@ -179,6 +179,7 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     const protection = {
       workspaceProtectedPaths: [hooks],
       protectedAllowPaths: [{ path: hooks, match: 'subtree' }],
+      grantWriteAllowPaths: [{ path: '/usr/local/bin/granted', match: 'exact' }],
       ruleWriteAllowPaths: [{ path: '/usr/local/bin/approved', match: 'exact' }],
       ruleWriteDenyPaths: [{ path: path.join(hooks, 'blocked'), match: 'exact' }],
     };
@@ -187,9 +188,10 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     expect(lastResolveOpts()).toEqual(expect.objectContaining(protection));
     if (IS_DARWIN) {
       expect(lastProfile).toContain(`(deny file-write* (subpath "${hooks}"))`);
-      expect(lastProfile).toContain(`(allow file-write* (subpath "${hooks}"))`);
+      expect(lastProfile).toContain(`(allow file-write* (subpath "${path.join(fs.realpathSync(tmpDir), '.git/hooks')}"))`);
       expect(lastProfile).toContain(`(deny file-write* (literal "${hooks}/blocked"))`);
       expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/approved"))');
+      expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/granted"))');
     }
   });
   it('effective 桥以 ctx.streamSessionId + ctx.workspaceId 查询（跨模块 ID 单点透传；grant 键控）', async () => {

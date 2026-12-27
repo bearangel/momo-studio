@@ -17,7 +17,7 @@ const AUTOSTART_PATHS = ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']
 /** 自启动条目的真祖先目录夹具（policy.ts 的 autostartProtectedAncestorDirs 对上面两条的派生结果，浅的在前）：
  *  rename 落位的授权落在祖先路径上，逐条目 subpath deny 盖不住——每个祖先各一条 literal deny（整分支评审 I1） */
 const AUTOSTART_ANCESTOR_DIRS = ['/Users/dev', '/Users/dev/Library'];
-const PROTECTION = { protectedConfigAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/Users/dev/snapshot-ws/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
+const PROTECTION = { protectedConfigAllowPaths: [], protectedConfigParentPaths: [], grantWriteAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/Users/dev/snapshot-ws/.momo', projectRulesTargetDir: '/Users/dev/snapshot-ws/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
 
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-test-'));
@@ -229,6 +229,21 @@ describe('renderSeatbeltProfile', () => {
       (deny network*)
       "
     `);
+  });
+
+  it('Git 父目录结构保护在全部授权之后且不阻止后代写入', () => {
+    const p = renderSeatbeltProfile(mkPolicy({
+      protectedConfigParentPaths: ['/Users/dev/ws/.git'],
+      protectedConfigAllowPaths: [{ path: '/Users/dev/ws/.git/config', match: 'exact' }],
+      grantWriteAllowPaths: [{ path: '/usr/local/bin/one', match: 'exact' }],
+      projectRulesTargetDir: '/Users/dev/rules-target',
+    }));
+    const structural = '(deny file-write-create (literal "/Users/dev/ws/.git"))';
+    expect(p).toContain('(deny file-write-unlink (literal "/Users/dev/ws/.git"))');
+    expect(p.indexOf(structural)).toBeGreaterThan(p.indexOf('(allow file-write* (literal "/Users/dev/ws/.git/config"))'));
+    expect(p.indexOf('(allow file-write* (literal "/usr/local/bin/one"))')).toBeGreaterThan(p.indexOf('(deny file-write* (subpath "/usr"))'));
+    expect(p).toContain('(deny file-write* (subpath "/Users/dev/rules-target"))');
+    expect(p).toContain('(deny file-write* (literal "/Users/dev/rules-target"))');
   });
 
   it('授权态：工具链目录逐个出现在 allow file-write*，凭据读 deny 不受影响', () => {

@@ -55,6 +55,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { buildPolicy } from '../../src/main/sandbox/policy';
 import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
 import type { PolicyProtectionOptions, SandboxWritePolicy } from '../../src/main/sandbox/types';
+import { resolveWorkspaceGitProtectedPaths } from '../../src/main/sandbox/permissions/protected-configs';
 
 const skipAll = process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec');
 
@@ -218,6 +219,76 @@ describe.skipIf(skipAll)('真实 seatbelt profile 行为锁（非 macOS 时整�
   });
 
   // ───────── 核心 1 / 3：别毁数据、别留后门 ─────────
+  for (const exists of [true, false]) {
+    it(`项目规则链接目标${exists ? '存在' : '悬空'}时写入被拒`, () => {
+      const r = runSandboxed('confined', false, 'mkdir -p target; echo changed > target/permissions.json', [], (ws) => {
+        if (exists) fs.mkdirSync(path.join(ws, 'target'));
+        fs.symlinkSync('target', path.join(ws, '.momo'));
+      });
+      expect(r.status).not.toBe(0);
+      expect(fs.existsSync(path.join(r.ws, 'target/permissions.json'))).toBe(false);
+    });
+  }
+
+  it('链接的自启动文件目标默认拒绝，明确批准后可写', () => {
+    const target = path.join(home, 'rc-target');
+    const link = path.join(home, '.zshrc');
+    fs.writeFileSync(target, 'original');
+    fs.symlinkSync(target, link);
+    try {
+      const denied = runSandboxed('full-disk', false, 'echo changed > "$HOME/rc-target"');
+      expect(denied.status).not.toBe(0);
+      expect(fs.readFileSync(target, 'utf8')).toBe('original');
+      const allowed = runSandboxed('confined', false, 'echo approved > "$HOME/.zshrc"', [], undefined,
+        () => ({ protectedAllowPaths: [{ path: link, match: 'exact' }] }));
+      expect(allowed.status, allowed.stderr).toBe(0);
+      expect(fs.readFileSync(target, 'utf8')).toContain('approved');
+    } finally { fs.rmSync(link, { force: true }); fs.rmSync(target, { force: true }); }
+  });
+
+  it('Git 父目录禁止换位但批准的 hooks 和普通 index 写入可用', () => {
+    const r = runSandboxed('confined', false,
+      'mv .git moved; a=$?; touch .git/index; b=$?; touch .git/hooks/ok; c=$?; test "$a" -ne 0 && test "$b" -eq 0 && test "$c" -eq 0', [],
+      (ws) => fs.mkdirSync(path.join(ws, '.git/hooks'), { recursive: true }),
+      (ws) => ({ workspaceProtectedPaths: [path.join(ws, '.git/hooks'), path.join(ws, '.git/config')], protectedAllowPaths: [{ path: path.join(ws, '.git/hooks'), match: 'subtree' }] }));
+    expect(r.status, r.stderr).toBe(0);
+  });
+
+  it.skipIf(!gitOk)('真实 Git 可提交且经自定义 hooks 保护时禁止换位，批准配置与 hooks 仍可写', () => {
+    const r = runSandboxed('confined', false,
+      'mv .git displaced; a=$?; python3 -c "import os; os.rename(\"prepared\", \".git\")"; b=$?; echo x > file.txt; git add file.txt && git -c user.name=Test -c user.email=test@example.test -c commit.gpgsign=false commit --no-verify -m fixture; c=$?; echo "# approved" >> .git/config; d=$?; touch custom-hooks/approved; e=$?; test "$a" -ne 0 && test "$b" -ne 0 && test "$c" -eq 0 && test "$d" -eq 0 && test "$e" -eq 0', [],
+      (ws) => {
+        const opts = { encoding: 'utf8' as const, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } };
+        expect(spawnSync('git', ['-C', ws, 'init'], opts).status).toBe(0);
+        expect(spawnSync('git', ['-C', ws, 'config', 'core.hooksPath', 'custom-hooks'], opts).status).toBe(0);
+        fs.mkdirSync(path.join(ws, 'custom-hooks'));
+        fs.mkdirSync(path.join(ws, 'prepared'));
+      },
+      (ws) => {
+        const entries = resolveWorkspaceGitProtectedPaths(ws);
+        return { workspaceProtectedPaths: entries, protectedAllowPaths: [{ path: entries[0]!, match: 'subtree' }, { path: entries[1]!, match: 'exact' }] };
+      });
+    expect(r.status, r.stderr).toBe(0);
+    expect(fs.existsSync(path.join(r.ws, '.git/index'))).toBe(true);
+    expect(fs.existsSync(path.join(r.ws, 'custom-hooks/approved'))).toBe(true);
+  });
+
+  it('项目规则目录禁止删除和改名', () => {
+    const r = runSandboxed('confined', false, 'rmdir .momo; a=$?; mv .momo moved; b=$?; test "$a" -ne 0 && test "$b" -ne 0', [],
+      (ws) => fs.mkdirSync(path.join(ws, '.momo')));
+    expect(r.status, r.stderr).toBe(0);
+  });
+
+  it('未经批准的 Git hooks 和 config 均拒绝，批准 hooks 不影响 config', () => {
+    const r = runSandboxed('confined', false, 'touch custom-hooks/hook; a=$?; touch .git/config; b=$?; test "$a" -eq 0 && test "$b" -ne 0', [],
+      (ws) => { fs.mkdirSync(path.join(ws, 'custom-hooks')); fs.mkdirSync(path.join(ws, '.git')); },
+      (ws) => ({ workspaceProtectedPaths: [path.join(ws, 'custom-hooks'), path.join(ws, '.git/config')], protectedAllowPaths: [{ path: path.join(ws, 'custom-hooks'), match: 'subtree' }] }));
+    expect(r.status, r.stderr).toBe(0);
+    const denied = runSandboxed('confined', false, 'touch custom-hooks/hook; a=$?; touch .git/config; b=$?; test "$a" -ne 0 && test "$b" -ne 0', [],
+      (ws) => { fs.mkdirSync(path.join(ws, 'custom-hooks')); fs.mkdirSync(path.join(ws, '.git')); },
+      (ws) => ({ workspaceProtectedPaths: [path.join(ws, 'custom-hooks'), path.join(ws, '.git/config')] }));
+    expect(denied.status, denied.stderr).toBe(0);
+  });
   it('受保护子树批准后，显式拒绝的子文件仍不可写，兄弟文件可写', () => {
     const r = runSandboxed('confined', false,
       'touch .git/hooks/pre-commit; a=$?; touch .git/hooks/post-commit; b=$?; test "$a" -ne 0 && test "$b" -eq 0',

@@ -42,16 +42,18 @@ export function renderSeatbeltProfile(policy: ShellSandboxPolicy): string {
           ...policy.extraWriteDirs.filter((d) => !isLocal(d)).map((d) => `(allow file-write* ${subpath(d)})`),
         ]),
     ...policy.ruleWriteAllowPaths.filter((a) => !isLocal(a.path)).map((a) => `(allow file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
+    ...policy.grantWriteAllowPaths.filter((a) => !isLocal(a.path)).map((a) => `(allow file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
     ...FULL_DISK_WRITE_DENY_DARWIN.map((d) => `(deny file-write* ${subpath(d)})`),
     ...(policy.writeScope === 'full-disk' ? [`(allow file-write* ${subpath(FULL_DISK_WRITE_REALLOW)})`] : []),
     ...policy.extraWriteDirs.filter(isLocal).map((d) => `(allow file-write* ${subpath(d)})`),
     ...policy.ruleWriteAllowPaths.filter((a) => isLocal(a.path)).map((a) => `(allow file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
+    ...policy.grantWriteAllowPaths.filter((a) => isLocal(a.path)).map((a) => `(allow file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
     ...policy.protectedConfigPaths.map((d) => `(deny file-write* ${subpath(d)})`),
     ...policy.protectedConfigAllowPaths.map((a) => `(allow file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
     ...policy.ruleWriteDenyPaths.map((a) => `(deny file-write* ${a.match === 'exact' ? literal(a.path) : subpath(a.path)})`),
     ...policy.sensitiveDirs.flatMap((d) => [`(deny file-read* ${subpath(d)})`, `(deny file-write* ${subpath(d)})`]),
-    `(deny file-write* ${subpath(policy.projectRulesDir)})`,
-    `(deny file-write* ${literal(policy.projectRulesDir)})`,
+    ...[...new Set([policy.projectRulesDir, policy.projectRulesTargetDir])].flatMap((dir) => [`(deny file-write* ${subpath(dir)})`, `(deny file-write* ${literal(dir)})`]),
+    ...policy.protectedConfigParentPaths.flatMap((dir) => [`(deny file-write-create ${literal(dir)})`, `(deny file-write-unlink ${literal(dir)})`]),
     // 核心 3 续：条目的真祖先目录各一条 literal deny（2026-12-22 整分支评审 I1）。rename(2)
     // 只在源路径与目标路径两个路径上授权——把备好的目录整体改名到条目的父 / 祖先目录上，
     // 授权落在祖先路径上、不碰任何条目路径，上面的逐条目 deny 盖不住、全程没有 EPERM。
