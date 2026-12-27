@@ -190,6 +190,10 @@ export async function prepareShellSpawn(
       writeScope: net.writePolicy,
       // 打开外部应用过桥（2026-12-24 设计 §5.3）：主进程有效态单点判定后显式传入
       openExternal: net.openExternal === true,
+      protectedAllowPaths: net.protectedAllowPaths,
+      workspaceProtectedPaths: net.workspaceProtectedPaths,
+      ruleWriteAllowPaths: net.ruleWriteAllowPaths,
+      ruleWriteDenyPaths: net.ruleWriteDenyPaths,
     },
   );
   if (plan.kind === 'blocked') throw new Error(plan.reason);

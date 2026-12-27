@@ -4,12 +4,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { SandboxWritePolicy, ShellSandboxPolicy } from './types';
-import { hardCredentialPaths } from './permissions/hard-boundaries';
-import { autostartProtectedPaths, autostartProtectedAncestorDirs, protectedConfigEntries } from './permissions/protected-configs';
-import { foldForCompare } from './permissions/hard-boundaries';
+import type { PolicyProtectionOptions, SandboxWritePolicy, ShellSandboxPolicy } from './types';
+import { foldForCompare, hardCredentialPaths, isHardForbiddenPath } from './permissions/hard-boundaries';
+import { autostartProtectedAncestorDirs, protectedConfigEntries } from './permissions/protected-configs';
 export { nfcIfDarwin, HARD_SYSTEM_WRITE_DIRS_DARWIN as FULL_DISK_WRITE_DENY_DARWIN, HARD_SYSTEM_WRITE_DIRS_LINUX as FULL_DISK_WRITE_DENY_LINUX, HARD_SYSTEM_WRITE_REALLOW as FULL_DISK_WRITE_REALLOW } from './permissions/hard-boundaries';
 export { autostartProtectedPaths, autostartProtectedAncestorDirs } from './permissions/protected-configs';
+export const ANCESTOR_DENY_MODE = 'literal' as const;
+export const HARD_OPERATION_DENIES = { sysctlWrite: false, machPrivTaskPort: false } as const;
 
 /**
  * 全盘可写模式下仍禁写的 OS 核心目录（spec 2026-11-05 §5.3 定案，不得增删）：
@@ -50,12 +51,11 @@ export function sensitiveCandidates(home: string): string[] {
 }
 
 /**
- * 自启动位置清单（2026-12-19 设计 §5.3）：两种写域下都拒写、没有授权出口。
+ * 自启动位置清单：两种写域下默认拒写，可由明确授权放行。
  * 固定超集、不按 $SHELL 分支——PATH 探测在沙箱外执行 `$SHELL -l -c` 会加载
  * 启动文件，agent 能写它就等于能在沙箱外执行代码。顺序锁定，单测逐条断言。
  * 2026-12-26 扩充 fish functions / completions 与 ~/.curlrc、~/.inputrc（22 条）；
- * ~/.gitconfig、~/.docker/config.json、PATH 目录与 .git/hooks 有意不在清单里
- * （见 docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md）。
+ * ~/.gitconfig 与工作空间 Git 配置另行加入受保护配置；Docker 配置不在此清单里。
  * 导出供单测直接断言清单形态（sensitiveCandidates 先例）。
  */
 
@@ -137,8 +137,11 @@ export function buildPolicy(
   extraWriteDirs: string[] = [],
   writeScope: SandboxWritePolicy = 'confined',
   allowOpenExternal: boolean = false,
+  protection: PolicyProtectionOptions = {},
 ): ShellSandboxPolicy {
   const home = realpath(os.homedir());
+  const permittedRulePaths = (items: NonNullable<PolicyProtectionOptions['ruleWriteAllowPaths']>) =>
+    items.filter((item) => !isHardForbiddenPath(item.path, 'write', { home, workspaceDir }));
   return {
     workspaceDir: realpath(workspaceDir),
     homeDir: home,
@@ -159,7 +162,13 @@ export function buildPolicy(
     allowOpenExternal,
     // 自启动位置：与上面 sensitiveDirs 相反，刻意不做磁盘存在性过滤——目录
     // 不存在时也要挡住「创建它」这个动作（2026-12-19 设计 §5.3）
-    protectedWritePaths: autostartProtectedPaths(home),
+    protectedConfigPaths: protectedConfigEntries(home, protection.workspaceProtectedPaths).map((entry) => entry.path),
+    protectedConfigAllowPaths: permittedRulePaths(protection.protectedAllowPaths ?? []),
+    ruleWriteAllowPaths: permittedRulePaths(protection.ruleWriteAllowPaths ?? []),
+    ruleWriteDenyPaths: permittedRulePaths(protection.ruleWriteDenyPaths ?? []),
+    projectRulesDir: path.join(realpath(workspaceDir), '.momo'),
+    ancestorMode: protection.ancestorMode ?? ANCESTOR_DENY_MODE,
+    hardOperationDenies: protection.hardOperationDenies ?? { ...HARD_OPERATION_DENIES },
     // 自启动条目的真祖先目录：由上面那份清单派生（整分支评审 I1，堵目录改名落位）
     protectedWriteAncestorDirs: autostartProtectedAncestorDirs(home),
   };

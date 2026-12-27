@@ -58,10 +58,32 @@ describe('buildPolicy', () => {
     expect(autostartProtectedPaths(home)).toEqual(expected);
   });
 
-  it('buildPolicy 把自启动清单透传进 protectedWritePaths，不做存在性过滤', () => {
+  it('buildPolicy 包含自启动清单与 gitconfig，不做存在性过滤', () => {
     const p = buildPolicy(tmp, false);
-    expect(p.protectedWritePaths).toEqual(autostartProtectedPaths(fs.realpathSync(os.homedir())));
-    for (const x of p.protectedWritePaths) expect(x.startsWith(p.homeDir)).toBe(true);
+    expect(p.protectedConfigPaths).toEqual([...autostartProtectedPaths(fs.realpathSync(os.homedir())), path.join(p.homeDir, '.gitconfig')]);
+    for (const x of p.protectedConfigPaths) expect(x.startsWith(p.homeDir)).toBe(true);
+  });
+
+  it('工作空间受保护配置、授权与项目规则目录按原样组装', () => {
+    const hook = path.join(tmp, '.git/hooks');
+    const allow = [{ path: hook, match: 'subtree' as const }];
+    const p = buildPolicy(tmp, false, [], 'confined', false, { workspaceProtectedPaths: [hook], protectedAllowPaths: allow });
+    expect(p.protectedConfigPaths).toContain(hook);
+    expect(p.protectedConfigAllowPaths).toEqual(allow);
+    expect(p.projectRulesDir).toBe(path.join(fs.realpathSync(tmp), '.momo'));
+    expect(p.ancestorMode).toBe('literal');
+    expect(p.hardOperationDenies).toEqual({ sysctlWrite: false, machPrivTaskPort: false });
+  });
+
+  it('显式规则编译过滤硬边界，保留 usr/local 例外与普通路径', () => {
+    const home = fs.realpathSync(os.homedir());
+    const bad = [path.join(home, '.ssh', 'key'), path.join(tmp, '.momo', 'permissions.json'), '/usr/bin/protected'];
+    const good = ['/usr/local/bin/tool', path.join(tmp, 'ordinary')];
+    const rules = [...bad, ...good].map((p) => ({ path: p, match: 'exact' as const }));
+    const p = buildPolicy(tmp, false, [], 'confined', false, { ruleWriteAllowPaths: rules, ruleWriteDenyPaths: rules, protectedAllowPaths: rules });
+    expect(p.ruleWriteAllowPaths).toEqual(rules.slice(bad.length));
+    expect(p.ruleWriteDenyPaths).toEqual(rules.slice(bad.length));
+    expect(p.protectedConfigAllowPaths).toEqual(rules.slice(bad.length));
   });
 
   // 整分支评审 I1（2026-12-22）：rename(2) 只在源路径与目标路径两个路径上授权——把备好的目录整体改名到

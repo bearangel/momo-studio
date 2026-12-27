@@ -9,6 +9,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 // 设置读取故障分支注入点（其余用例走真实 testOverride 钩子，mock 收窄到单函数）
 const { settingsBoom } = vi.hoisted(() => ({ settingsBoom: { value: false } }));
@@ -32,7 +33,7 @@ import {
 } from '../../src/main/sandbox/write-grant';
 import { grantSessionOpen } from '../../src/main/sandbox/open-grant';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { addPermissionGrant } from '../../src/main/sandbox/permissions/store';
+import { addPermissionGrant, appendUserRule } from '../../src/main/sandbox/permissions/store';
 
 /** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined）；
  * 2026-12-24 起含 openExternalPolicy（默认 request） */
@@ -46,6 +47,7 @@ function settings(
 
 const SSN = 'ssn-trust-1';
 const tmpRoot = path.join(os.tmpdir(), `net-trust-test-${Date.now()}`);
+const emptyProtection = { protectedAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
 
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
@@ -63,16 +65,66 @@ afterEach(() => {
 });
 
 describe('handleNetTrustOp（effective 单 op 路由，修订 B 双态 + v2.5 两字段 payload）', () => {
+  it('真实 Git 工作空间的自定义 hooks 路径与会话授权经有效态输出', async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-real-git-'));
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], {
+        stdio: 'pipe', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      });
+      git('init');
+      git('config', 'core.hooksPath', 'custom-hooks');
+      const root = fs.realpathSync(repo);
+      const hooks = path.join(root, 'custom-hooks');
+      fs.mkdirSync(hooks);
+      const db = getDb();
+      db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('ws-git', '仓库', repo, 'owner');
+      db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('session-git', 'ws-git', '测试', 'chat', Date.now(), Date.now());
+      db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('message-git', 'session-git', 'agent-test', 'message', '', 'stream-git', Date.now(), Date.now());
+      addPermissionGrant('session', 'session-git', { effect: 'allow', resource: { kind: 'file_write', path: hooks }, match: 'subtree' });
+      const result = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'real-git', op: 'effective', streamSessionId: 'stream-git', workspaceId: 'wrong-ws' });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.payload.workspaceProtectedPaths).toEqual([hooks, path.join(root, '.git/config')]);
+      expect(result.payload.protectedAllowPaths).toEqual([{ path: hooks, match: 'subtree' }]);
+      expect(result.payload.extraDirs).not.toContain(hooks);
+    } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  });
+  it('编译受保护授权、普通 allow 和具体 deny，通配规则不编译', async () => {
+    const oldHome = process.env.HOME;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-home-'));
+    try {
+      process.env.HOME = home;
+      const base = fs.realpathSync(home);
+      const rc = path.join(base, '.zshrc');
+      const ordinary = path.join(base, 'ordinary');
+      addPermissionGrant('workspace', 'ws-a', { effect: 'allow', resource: { kind: 'file_write', path: rc }, match: 'exact' });
+      appendUserRule({ type: 'file', op: 'write', path: ordinary, effect: 'allow', match: 'exact' });
+      appendUserRule({ type: 'file', op: 'write', path: rc, effect: 'deny', match: 'exact' });
+      appendUserRule({ type: 'file', op: 'write', path: `${base}/wild/*`, effect: 'deny' });
+      const result = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'protected', op: 'effective', streamSessionId: SSN, workspaceId: 'ws-a' });
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.payload.protectedAllowPaths).toEqual([{ path: rc, match: 'exact' }]);
+        expect(result.payload.ruleWriteAllowPaths).toEqual([{ path: ordinary, match: 'exact' }]);
+        expect(result.payload.ruleWriteDenyPaths).toEqual([{ path: rc, match: 'exact' }]);
+        expect(result.payload.extraDirs).not.toContain(rc);
+      }
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
   it('policy=allow → { ok:true, payload:{ netOn:true, extraDirs:[] } }', async () => {
     __setSandboxSettingsForTest(settings('strict', 'allow'));
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'r1', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection } });
   });
 
   it('policy=deny → { ok:true, payload:{ netOn:false, extraDirs:[] } }', async () => {
     __setSandboxSettingsForTest(settings('strict', 'deny'));
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'r2', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false } });
+    expect(r).toEqual({ ok: true, payload: { netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection } });
   });
 
   it('载荷非对象 → ok:false（中文错误，不裸抛）', async () => {
@@ -114,13 +166,27 @@ describe('handleNetTrustOp（effective 单 op 路由，修订 B 双态 + v2.5 �
 });
 
 describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链机制移除）', () => {
+  it('流属于真实会话时，普通授权只取会话所属工作空间，不混入载荷中的其他空间', async () => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('ws-real', '真实', '/tmp/ws-real', 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s-real', 'ws-real', '测试', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('m-real', 's-real', 'agent-test', 'message', '', 'stream-real', Date.now(), Date.now());
+    grantWriteDirs('workspace', 'ws-real', ['/tmp/grant-real']);
+    grantWriteDirs('workspace', 'ws-other', ['/tmp/grant-other']);
+    const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'owner', op: 'effective', streamSessionId: 'stream-real', workspaceId: 'ws-other' });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.payload.extraDirs).toContain('/tmp/grant-real');
+      expect(r.payload.extraDirs).not.toContain('/tmp/grant-other');
+    }
+  });
   it('workspace 授权参与合成（streamSessionId 无消息映射 → session 层缺省）', async () => {
     grantWriteDirs('workspace', 'ws-a', ['/tmp/ws-grant']);
     const r = await handleNetTrustOp({
       type: 'net-trust-op', requestId: 'e1', op: 'effective',
       streamSessionId: SSN, workspaceId: 'ws-a',
     });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: ['/tmp/ws-grant'], writePolicy: 'confined', openExternal: false } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: ['/tmp/ws-grant'], writePolicy: 'confined', openExternal: false, ...emptyProtection } });
   });
 
   it('streamSessionId 经 messages 映射命中 → session 层参与合成', async () => {
@@ -161,7 +227,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
   it('旧载荷（无 workspaceId）→ extraDirs 恒空数组不抛错（兼容铁律）', async () => {
     grantWriteDirs('workspace', 'ws-a', ['/tmp/ws-grant']);
     const r = await handleNetTrustOp({ type: 'net-trust-op', requestId: 'e3', op: 'effective', streamSessionId: SSN });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection } });
   });
 
   it('session ∪ workspace 两层并集去重（同一路径双源 → 单条）', async () => {
@@ -194,7 +260,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
     });
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'netOn', 'openExternal', 'writePolicy']);
+      expect(Object.keys(r.payload).sort()).toEqual(['extraDirs', 'netOn', 'openExternal', 'protectedAllowPaths', 'ruleWriteAllowPaths', 'ruleWriteDenyPaths', 'workspaceProtectedPaths', 'writePolicy']);
       expect(r.payload).not.toHaveProperty('toolchainOn');
     }
   });
@@ -204,7 +270,7 @@ describe('effective extraDirs 两层合成（spec §6.1，2026-10-04 工具链�
     const r = await handleNetTrustOp({
       type: 'net-trust-op', requestId: 'fdw-down', op: 'effective', streamSessionId: SSN, workspaceId: 'ws-a',
     });
-    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'full-disk', openExternal: false } });
+    expect(r).toEqual({ ok: true, payload: { netOn: true, extraDirs: [], writePolicy: 'full-disk', openExternal: false, ...emptyProtection } });
   });
 });
 // === 2026-10-15 会话验收 P1-3 回归锁：子链流（parent 非 NULL 行）的 session 层
@@ -252,7 +318,7 @@ describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
     });
     expect(r).toEqual({
       ok: true,
-      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true },
+      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true, ...emptyProtection },
     });
   });
 
@@ -303,7 +369,7 @@ describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
     });
     expect(r).toEqual({
       ok: true,
-      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false },
+      payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection },
     });
   });
 });

@@ -21,6 +21,7 @@
 //     2.0.0 主机验收 P0-1 教训：解构裸调用在严格模式下直接抛错）
 import { randomUUID } from 'node:crypto';
 import type { SandboxWritePolicy } from '../../sandbox/types';
+import type { PermissionPathAllow } from '../../sandbox/permissions/types';
 
 /** 超时中文文案（同时覆盖「主进程未接线」情形——两态对子进程不可区分） */
 const TIMEOUT_MESSAGE = '网络策略 IPC 无响应（主进程未接线或超时）';
@@ -44,6 +45,17 @@ export interface EffectiveNetworkDecision {
    *  按 payload.openExternal === true 规范化后恒填布尔；旧主进程应答缺键/脏值 → false
    *  （宁可打不开，不可默认放行）。类型上可选避免既有测试夹具逐个补字段；消费方一律 === true 判定。 */
   openExternal?: boolean;
+  protectedAllowPaths?: PermissionPathAllow[];
+  workspaceProtectedPaths?: string[];
+  ruleWriteAllowPaths?: PermissionPathAllow[];
+  ruleWriteDenyPaths?: PermissionPathAllow[];
+}
+
+function normalizePaths(value: unknown): PermissionPathAllow[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is PermissionPathAllow => typeof item === 'object' && item !== null
+    && typeof item.path === 'string' && item.path.length > 0 && !item.path.includes('\0')
+    && (item.match === 'exact' || item.match === 'subtree'));
 }
 
 interface PendingEntry {
@@ -111,6 +123,10 @@ export function requestEffectiveNetwork(
         // 打开外部应用（2026-12-24 设计 §5.3）：两端混跑安全——旧主进程应答缺键 → false；
         // 只有严格布尔 true 才算允许（脏值如字符串 'true' 一律按关）
         openExternal: p.openExternal === true,
+        protectedAllowPaths: normalizePaths(p.protectedAllowPaths),
+        workspaceProtectedPaths: Array.isArray(p.workspaceProtectedPaths) ? p.workspaceProtectedPaths.filter((d): d is string => typeof d === 'string' && d.length > 0 && !d.includes('\0')) : [],
+        ruleWriteAllowPaths: normalizePaths(p.ruleWriteAllowPaths),
+        ruleWriteDenyPaths: normalizePaths(p.ruleWriteDenyPaths),
       };
     });
 }

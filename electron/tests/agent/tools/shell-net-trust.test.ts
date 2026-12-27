@@ -174,6 +174,24 @@ async function runBashToCompletion(): Promise<string> {
 }
 
 describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 payload）', () => {
+  it('受保护配置与规则经有效态桥传到真实 spawn 策略', async () => {
+    const hooks = path.join(tmpDir, '.git/hooks');
+    const protection = {
+      workspaceProtectedPaths: [hooks],
+      protectedAllowPaths: [{ path: hooks, match: 'subtree' }],
+      ruleWriteAllowPaths: [{ path: '/usr/local/bin/approved', match: 'exact' }],
+      ruleWriteDenyPaths: [{ path: path.join(hooks, 'blocked'), match: 'exact' }],
+    };
+    effectiveMock.mockResolvedValue({ netOn: false, extraDirs: [], writePolicy: 'confined', ...protection });
+    await runBashToCompletion();
+    expect(lastResolveOpts()).toEqual(expect.objectContaining(protection));
+    if (IS_DARWIN) {
+      expect(lastProfile).toContain(`(deny file-write* (subpath "${hooks}"))`);
+      expect(lastProfile).toContain(`(allow file-write* (subpath "${hooks}"))`);
+      expect(lastProfile).toContain(`(deny file-write* (literal "${hooks}/blocked"))`);
+      expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/approved"))');
+    }
+  });
   it('effective 桥以 ctx.streamSessionId + ctx.workspaceId 查询（跨模块 ID 单点透传；grant 键控）', async () => {
     effectiveMock.mockResolvedValue({ netOn: false, extraDirs: [], writePolicy: 'confined' });
     const tools = new ShellTools();

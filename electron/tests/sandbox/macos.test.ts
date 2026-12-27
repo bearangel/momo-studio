@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
-import { OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
+import { buildPolicy, OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
 import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
 /** 自启动位置夹具：一个目录 + 一个文件，覆盖清单（policy.ts 的 autostartProtectedPaths）里的两种形态 */
@@ -17,6 +17,7 @@ const AUTOSTART_PATHS = ['/Users/dev/Library/LaunchAgents', '/Users/dev/.zshrc']
 /** 自启动条目的真祖先目录夹具（policy.ts 的 autostartProtectedAncestorDirs 对上面两条的派生结果，浅的在前）：
  *  rename 落位的授权落在祖先路径上，逐条目 subpath deny 盖不住——每个祖先各一条 literal deny（整分支评审 I1） */
 const AUTOSTART_ANCESTOR_DIRS = ['/Users/dev', '/Users/dev/Library'];
+const PROTECTION = { protectedConfigAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/Users/dev/snapshot-ws/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
 
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-test-'));
@@ -24,7 +25,7 @@ function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   return {
     workspaceDir: tmp, homeDir: '/Users/dev', tmpDir: '/private/var/folders/xx/T',
     sensitiveDirs: ['/Users/dev/.ssh'], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined',
-    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS, allowOpenExternal: false, ...over,
+    ...PROTECTION, protectedConfigPaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS, allowOpenExternal: false, ...over,
   };
 }
 
@@ -36,6 +37,81 @@ afterEach(() => {
 });
 
 describe('renderSeatbeltProfile', () => {
+  it('受保护子树批准后仍须服从显式 deny 与硬边界', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-home-'));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-ws-'));
+    createdTmpDirs.push(home, workspace);
+    const oldHome = process.env.HOME;
+    try {
+      process.env.HOME = home;
+      fs.mkdirSync(path.join(home, '.ssh'));
+      const hooks = path.join(fs.realpathSync(workspace), '.git/hooks');
+      const policy = buildPolicy(workspace, false, [home], 'confined', false, {
+        workspaceProtectedPaths: [hooks],
+        protectedAllowPaths: [{ path: hooks, match: 'subtree' }],
+        ruleWriteAllowPaths: [{ path: '/private/ordinary-file', match: 'exact' }],
+        ruleWriteDenyPaths: [{ path: `${hooks}/pre-commit`, match: 'exact' }],
+      });
+      const profile = renderSeatbeltProfile(policy);
+      const expected = [
+        '(allow file-write* (literal "/private/ordinary-file"))',
+        '(deny file-write* (subpath "/usr"))',
+        `(deny file-write* (subpath "${hooks}"))`,
+        `(allow file-write* (subpath "${hooks}"))`,
+        `(deny file-write* (literal "${hooks}/pre-commit"))`,
+        `(deny file-write* (subpath "${fs.realpathSync(home)}/.ssh"))`,
+        `(deny file-write* (subpath "${fs.realpathSync(workspace)}/.momo"))`,
+      ];
+      const positions = expected.map((line) => profile.indexOf(line));
+      expect(positions.every((p) => p >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+  it('usr/local 下的显式拒绝排在重放行之后', () => {
+    const p = renderSeatbeltProfile(mkPolicy({ writeScope: 'full-disk', ruleWriteDenyPaths: [{ path: '/usr/local/example', match: 'exact' }] }));
+    const allow = p.indexOf('(allow file-write* (subpath "/usr/local"))');
+    const deny = p.indexOf('(deny file-write* (literal "/usr/local/example"))');
+    expect(allow).toBeGreaterThan(-1);
+    expect(deny).toBeGreaterThan(allow);
+  });
+  it('confined 只在 H2 后放行明确批准的 usr/local 路径，保护与拒绝覆盖批准', () => {
+    const p = renderSeatbeltProfile(mkPolicy({
+      extraWriteDirs: ['/', '/usr/local/bin', '/usr/locality/no'],
+      ruleWriteAllowPaths: [{ path: '/usr/local/exact', match: 'exact' }, { path: '/usr/local/tree', match: 'subtree' }, { path: '/Users/dev', match: 'subtree' }],
+      protectedConfigPaths: ['/usr/local/tree/config'],
+      protectedConfigAllowPaths: [{ path: '/usr/local/tree/config', match: 'exact' }],
+      ruleWriteDenyPaths: [{ path: '/usr/local/tree/config', match: 'exact' }],
+    }));
+    expect(p).not.toContain('(allow file-write* (subpath "/usr/local"))');
+    const lines = [
+      '(allow file-write* (subpath "/Users/dev"))',
+      '(deny file-write* (subpath "/usr"))',
+      '(allow file-write* (subpath "/usr/local/bin"))',
+      '(allow file-write* (literal "/usr/local/exact"))',
+      '(allow file-write* (subpath "/usr/local/tree"))',
+      '(deny file-write* (subpath "/usr/local/tree/config"))',
+      '(allow file-write* (literal "/usr/local/tree/config"))',
+      '(deny file-write* (literal "/usr/local/tree/config"))',
+      '(deny file-write* (subpath "/Users/dev/.ssh"))',
+      '(deny file-write* (subpath "/Users/dev/snapshot-ws/.momo"))',
+      '(deny file-write* (literal "/Users/dev"))',
+    ];
+    const indexes = lines.map((line) => p.indexOf(line));
+    expect(indexes.every((index) => index >= 0)).toBe(true);
+    expect(indexes).toEqual([...indexes].sort((a, b) => a - b));
+    expect(p.indexOf('(allow file-write* (subpath "/"))')).toBeLessThan(p.indexOf('(deny file-write* (subpath "/usr"))'));
+    expect(p.indexOf('(allow file-write* (subpath "/usr/locality/no"))')).toBeLessThan(p.indexOf('(deny file-write* (subpath "/usr"))'));
+  });
+  it('full-disk 的 usr/local 例外在保护项之前，显式拒绝在批准之后', () => {
+    const p = renderSeatbeltProfile(mkPolicy({ writeScope: 'full-disk', protectedConfigPaths: ['/usr/local/protected'], protectedConfigAllowPaths: [{ path: '/usr/local/protected', match: 'subtree' }], ruleWriteDenyPaths: [{ path: '/usr/local/protected/no', match: 'exact' }] }));
+    const lines = ['(deny file-write* (subpath "/usr"))', '(allow file-write* (subpath "/usr/local"))', '(deny file-write* (subpath "/usr/local/protected"))', '(allow file-write* (subpath "/usr/local/protected"))', '(deny file-write* (literal "/usr/local/protected/no"))'];
+    const indexes = lines.map((line) => p.indexOf(line));
+    expect(indexes.every((index) => index >= 0)).toBe(true);
+    expect(indexes).toEqual([...indexes].sort((a, b) => a - b));
+  });
   it('骨架：allow default 居首，不再有 deny default', () => {
     const p = renderSeatbeltProfile(mkPolicy({ networkEnabled: true }));
     const rules = p.split('\n').filter((l) => l !== '' && !l.startsWith(';'));
@@ -119,19 +195,29 @@ describe('renderSeatbeltProfile', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
-      protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+      ...PROTECTION, protectedConfigPaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
       allowOpenExternal: false,
     };
     expect(renderSeatbeltProfile(p)).toMatchInlineSnapshot(`
       "(version 1)
       (allow default)
-      (deny file-read* (subpath "/Users/dev/.ssh"))
       (deny file-write* (subpath "/"))
       (allow file-write* (subpath "/Users/dev/snapshot-ws") (subpath "/private/var/folders/xx/T") (subpath "/private/tmp"))
       (allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
       (allow file-write* (regex #"^/dev/ttys[0-9]+"))
+      (deny file-write* (subpath "/System"))
+      (deny file-write* (subpath "/bin"))
+      (deny file-write* (subpath "/sbin"))
+      (deny file-write* (subpath "/usr"))
+      (deny file-write* (subpath "/etc"))
+      (deny file-write* (subpath "/private/etc"))
+      (deny file-write* (subpath "/Library"))
       (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
       (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-read* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/snapshot-ws/.momo"))
+      (deny file-write* (literal "/Users/dev/snapshot-ws/.momo"))
       (deny file-write* (literal "/Users/dev"))
       (deny file-write* (literal "/Users/dev/Library"))
       (deny signal)
@@ -168,10 +254,10 @@ describe('renderSeatbeltProfile', () => {
     expect(prof).toContain('(allow file-write* (subpath "/Users/dev/Library/Python"))');
   });
 
-  it('自启动位置：两种写域下都有写 deny，排在全部写 allow 之后（含动态授权与 /usr/local re-allow）', () => {
+  it('受保护配置拒绝排在一般写入放行之后', () => {
     for (const scope of ['confined', 'full-disk'] as const) {
       const p = renderSeatbeltProfile(mkPolicy({ writeScope: scope, extraWriteDirs: ['/Users/dev/.rustup'] }));
-      const lastAllowWrite = p.lastIndexOf('(allow file-write*');
+      const lastAllowWrite = p.indexOf(scope === 'full-disk' ? '(allow file-write* (subpath "/usr/local"))' : '(allow file-write* (subpath "/Users/dev/.rustup"))');
       expect(lastAllowWrite).toBeGreaterThan(-1);
       expect(p.indexOf('(deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))')).toBeGreaterThan(lastAllowWrite);
       expect(p.indexOf('(deny file-write* (subpath "/Users/dev/.zshrc"))')).toBeGreaterThan(lastAllowWrite);
@@ -228,7 +314,7 @@ describe('打开外部应用（2026-12-24 设计 §5.2）', () => {
     networkEnabled: false,
     extraWriteDirs: [],
     writeScope: 'confined',
-    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    ...PROTECTION, protectedConfigPaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
     allowOpenExternal: true,
   };
 
@@ -296,13 +382,23 @@ describe('打开外部应用（2026-12-24 设计 §5.2）', () => {
     expect(renderSeatbeltProfile(allowedSnapshot)).toMatchInlineSnapshot(`
       "(version 1)
       (allow default)
-      (deny file-read* (subpath "/Users/dev/.ssh"))
       (deny file-write* (subpath "/"))
       (allow file-write* (subpath "/Users/dev/snapshot-ws") (subpath "/private/var/folders/xx/T") (subpath "/private/tmp"))
       (allow file-write* (literal "/dev/null") (literal "/dev/ptmx"))
       (allow file-write* (regex #"^/dev/ttys[0-9]+"))
+      (deny file-write* (subpath "/System"))
+      (deny file-write* (subpath "/bin"))
+      (deny file-write* (subpath "/sbin"))
+      (deny file-write* (subpath "/usr"))
+      (deny file-write* (subpath "/etc"))
+      (deny file-write* (subpath "/private/etc"))
+      (deny file-write* (subpath "/Library"))
       (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
       (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-read* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/snapshot-ws/.momo"))
+      (deny file-write* (literal "/Users/dev/snapshot-ws/.momo"))
       (deny file-write* (literal "/Users/dev"))
       (deny file-write* (literal "/Users/dev/Library"))
       (deny signal)
@@ -319,7 +415,7 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     workspaceDir: '/Users/dev/snapshot-ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    ...PROTECTION, protectedConfigPaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
     allowOpenExternal: false,
   };
 
@@ -327,7 +423,6 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
     expect(renderSeatbeltProfile(fd)).toMatchInlineSnapshot(`
       "(version 1)
       (allow default)
-      (deny file-read* (subpath "/Users/dev/.ssh"))
       (deny file-write* (subpath "/System"))
       (deny file-write* (subpath "/bin"))
       (deny file-write* (subpath "/sbin"))
@@ -335,10 +430,13 @@ describe('renderSeatbeltProfile full-disk 写域（2026-11-05 spec §5.4）', ()
       (deny file-write* (subpath "/etc"))
       (deny file-write* (subpath "/private/etc"))
       (deny file-write* (subpath "/Library"))
-      (deny file-write* (subpath "/Users/dev/.ssh"))
       (allow file-write* (subpath "/usr/local"))
       (deny file-write* (subpath "/Users/dev/Library/LaunchAgents"))
       (deny file-write* (subpath "/Users/dev/.zshrc"))
+      (deny file-read* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/.ssh"))
+      (deny file-write* (subpath "/Users/dev/snapshot-ws/.momo"))
+      (deny file-write* (literal "/Users/dev/snapshot-ws/.momo"))
       (deny file-write* (literal "/Users/dev"))
       (deny file-write* (literal "/Users/dev/Library"))
       (deny signal)
@@ -382,7 +480,7 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
     workspaceDir: '/Users/dev/ws', homeDir: '/Users/dev',
     tmpDir: '/private/var/folders/xx/T', sensitiveDirs: ['/Users/dev/.ssh', '/Users/dev/.gnupg'],
     networkEnabled: false, extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
+    ...PROTECTION, protectedConfigPaths: AUTOSTART_PATHS, protectedWriteAncestorDirs: AUTOSTART_ANCESTOR_DIRS,
     allowOpenExternal: false,
   };
 
@@ -398,10 +496,9 @@ describe('renderSeatbeltProfile full-disk 凭据写遮蔽（终审 F1 修复，2
       .toBeGreaterThan(p.indexOf('(allow default)'));
   });
 
-  it('confined 态没有凭据目录的写 deny 行（全盘写 deny 已兜住，不逐条渲染）', () => {
+  it('confined 态同样明确拒绝凭据目录写入', () => {
     const p = renderSeatbeltProfile({ ...fd, writeScope: 'confined' as const });
-    expect(p).not.toContain('(deny file-write* (subpath "/Users/dev/.ssh"))');
-    expect(p).not.toContain('(deny file-write* (subpath "/Users/dev/.gnupg"))'); // 整分支评审 M5：夹具里的两条都查
-    expect(p).not.toMatch(/\(deny file-write\* \(subpath "\/Users\/dev\/\.(ssh|gnupg)"\)\)/);
+    expect(p).toContain('(deny file-write* (subpath "/Users/dev/.ssh"))');
+    expect(p).toContain('(deny file-write* (subpath "/Users/dev/.gnupg"))');
   });
 });

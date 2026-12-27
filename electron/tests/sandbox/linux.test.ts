@@ -6,12 +6,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildBwrapArgs } from '../../src/main/sandbox/linux';
 import type { ShellSandboxPolicy } from '../../src/main/sandbox/types';
 
+const PROTECTION = { protectedConfigPaths: [], protectedConfigAllowPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [], projectRulesDir: '/workspace/.momo', ancestorMode: 'literal' as const, hardOperationDenies: { sysctlWrite: false, machPrivTaskPort: false } };
+
 function mkPolicy(over: Partial<ShellSandboxPolicy> = {}): ShellSandboxPolicy {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bwrap-test-'));
   createdTmpDirs.push(tmp);
   return {
     workspaceDir: tmp, homeDir: tmp, tmpDir: os.tmpdir(),
-    sensitiveDirs: [], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWritePaths: [], protectedWriteAncestorDirs: [], allowOpenExternal: false, ...over,
+    ...PROTECTION, sensitiveDirs: [], networkEnabled: false, extraWriteDirs: [], writeScope: 'confined', protectedWriteAncestorDirs: [], allowOpenExternal: false, ...over,
   };
 }
 
@@ -72,7 +74,7 @@ describe('buildBwrapArgs', () => {
       networkEnabled: false,
       extraWriteDirs: [],
       writeScope: 'confined',
-      protectedWritePaths: [], protectedWriteAncestorDirs: [],
+      ...PROTECTION, protectedWriteAncestorDirs: [],
       allowOpenExternal: false,
     };
     expect(buildBwrapArgs(p)).toMatchInlineSnapshot(`
@@ -133,7 +135,7 @@ describe('buildBwrapArgs full-disk 写域（2026-11-05 spec §5.4）', () => {
     workspaceDir: '/tmp/snapshot-ws', homeDir: '/home/snapshot', tmpDir: '/tmp',
     sensitiveDirs: ['/home/u/.ssh'], networkEnabled: false,
     extraWriteDirs: [], writeScope: 'full-disk',
-    protectedWritePaths: [], protectedWriteAncestorDirs: [],
+    ...PROTECTION, protectedWriteAncestorDirs: [],
     allowOpenExternal: false,
   };
 

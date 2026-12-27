@@ -17,6 +17,7 @@ import {
 
 /** UUID v4 形状（randomUUID 产物） */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const emptyProtection = { protectedAllowPaths: [], workspaceProtectedPaths: [], ruleWriteAllowPaths: [], ruleWriteDenyPaths: [] };
 
 describe('net-trust 桥（子进程侧）', () => {
   const originalSend = process.send;
@@ -60,6 +61,22 @@ describe('net-trust 桥（子进程侧）', () => {
     return p;
   }
 
+  it('规范化新增路径字段：合法项保留，畸形项丢弃', async () => {
+    installSendMock();
+    await expect(replyWith({
+      protectedAllowPaths: [{ path: '/tmp/a', match: 'exact' }, null, { path: '/tmp/b', match: 'bad' }],
+      workspaceProtectedPaths: ['/tmp/hooks', 7, ''],
+      ruleWriteAllowPaths: [{ path: '/tmp/ok', match: 'subtree' }],
+      ruleWriteDenyPaths: [{ path: '/tmp/no', match: 'exact' }, { path: '\0', match: 'exact' }],
+    })).resolves.toEqual({
+      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      protectedAllowPaths: [{ path: '/tmp/a', match: 'exact' }],
+      workspaceProtectedPaths: ['/tmp/hooks'],
+      ruleWriteAllowPaths: [{ path: '/tmp/ok', match: 'subtree' }],
+      ruleWriteDenyPaths: [{ path: '/tmp/no', match: 'exact' }],
+    });
+  });
+
   it('契约锁：effective 载荷精确 {type, requestId, op, streamSessionId, workspaceId}', async () => {
     installSendMock();
     const p = requestEffectiveNetwork('ssn-bridge-1', 'ws-1');
@@ -76,42 +93,42 @@ describe('net-trust 桥（子进程侧）', () => {
       payload: { netOn: true, extraDirs: [], writePolicy: 'confined' },
     });
     await expect(p).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 
   it('规范化：旧主进程应答缺 writePolicy → 兜底 confined（混跑安全，绝不放大写域）', async () => {
     installSendMock();
     await expect(replyWith({ netOn: true, extraDirs: [] })).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 
   it('规范化：脏值 writePolicy → 兜底 confined', async () => {
     installSendMock();
     await expect(replyWith({ netOn: false, extraDirs: [], writePolicy: 'yolo' })).resolves.toEqual({
-      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 
   it('规范化：合法 full-disk 透传（设置翻转后下一条 bash 即全盘写）', async () => {
     installSendMock();
     await expect(replyWith({ netOn: true, extraDirs: [], writePolicy: 'full-disk' })).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'full-disk', openExternal: false,
+      netOn: true, extraDirs: [], writePolicy: 'full-disk', openExternal: false, ...emptyProtection,
     });
   });
 
   it('规范化：extraDirs 非数组兜底 []（既有回归）', async () => {
     installSendMock();
     await expect(replyWith({ netOn: true, writePolicy: 'confined' })).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 
   it('规范化：旧主进程应答缺 openExternal → false（混跑安全，宁可打不开）', async () => {
     installSendMock();
     await expect(replyWith({ netOn: true, extraDirs: [], writePolicy: 'confined' })).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 
@@ -120,7 +137,7 @@ describe('net-trust 桥（子进程侧）', () => {
     await expect(replyWith({
       netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true,
     })).resolves.toEqual({
-      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true,
+      netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: true, ...emptyProtection,
     });
   });
 
@@ -129,7 +146,7 @@ describe('net-trust 桥（子进程侧）', () => {
     await expect(replyWith({
       netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: 'true',
     })).resolves.toEqual({
-      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false,
+      netOn: false, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection,
     });
   });
 

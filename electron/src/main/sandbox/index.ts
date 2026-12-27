@@ -11,7 +11,8 @@ import { buildPolicy } from './policy';
 import { buildBwrapArgs } from './linux';
 import { renderSeatbeltProfile } from './macos';
 import { buildWindowsCommandLine } from './windows';
-import type { SandboxWritePolicy, SpawnPlan } from './types';
+import type { PolicyProtectionOptions, SandboxWritePolicy, SpawnPlan } from './types';
+import { resolveWorkspaceGitProtectedPaths } from './permissions/protected-configs';
 
 /** wrapped 模式缓存 env：npm/pip 缓存重定向到 tmp（写剖面自洽，spec §5.7） */
 function cacheEnvAdditions(tmpDir: string): Record<string, string> {
@@ -40,7 +41,7 @@ export function resolveShellSpawn(
     extraDirs?: string[];
     writeScope?: SandboxWritePolicy;
     openExternal?: boolean;
-  },
+  } & PolicyProtectionOptions,
 ): SpawnPlan {
   const settings = getSandboxSettings();
   // v2.4.x 网络态（2026-09-13 修订 B 双态化）：有效网络态 netOn =
@@ -60,7 +61,7 @@ export function resolveShellSpawn(
   // 写授权目录（2026-10-04 修订：v2.5 预置清单随工具链机制移除，仅剩动态
   // 授权层 extraDirs——主进程两层合成回传，卡授权后下一次 spawn 立即生效）。
   const extraWriteDirs = opts?.extraDirs ?? [];
-  const policy = buildPolicy(workspaceDir, networkEnabled, extraWriteDirs, writeScope, allowOpenExternal);
+  const policy = buildPolicy(workspaceDir, networkEnabled, extraWriteDirs, writeScope, allowOpenExternal, opts);
 
   if (process.platform === 'win32') {
     const shell = getSandboxState()?.windowsShell ?? 'powershell.exe';
@@ -126,7 +127,7 @@ export function resolveSandboxedSpawn(workspaceDir: string, argv: string[]): Spa
   const settings = getSandboxSettings();
   // run_js 没有会话或工作空间上下文，只按全局权限规则决定。
   const allowOpenExternal = isOpenExternalAllowed(null, null);
-  const policy = buildPolicy(workspaceDir, false, [], settings.writePolicy, allowOpenExternal);
+  const policy = buildPolicy(workspaceDir, false, [], settings.writePolicy, allowOpenExternal, { workspaceProtectedPaths: resolveWorkspaceGitProtectedPaths(workspaceDir) });
   if (process.platform === 'win32') {
     // Windows 无 OS 沙箱（与 resolveShellSpawn win32 分支同基线）：直跑 + tag 标注
     return { kind: 'plain', shell: argv[0]!, args: argv.slice(1), tag: 'win-plain/net-off' };
