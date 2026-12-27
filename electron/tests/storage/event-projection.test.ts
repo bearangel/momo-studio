@@ -134,6 +134,25 @@ describe('projectEventsForWire（I2 steer 剥离回归 + 与截断可组合）',
     expect(out[0]!.payload).not.toHaveProperty('context');
     expect(out.at(-1)!.eventType).toBe('thinking_truncated');
   });
+
+  // 验收缺陷 D3（2026-12-27，步 1 回归）：direct_body 只为远端通道服务（主节点经
+  // session.events 复制时靠它取行正文与序号位置），不得进本机渲染层——聚合器对它
+  // 没有分支，推过去只会给 owner / system 行建出一个永远「处理中」的空流。
+  it('direct_body 不进本机渲染层出口：同批剔除，其余事件保序、原引用透传；整批都是它 → 空数组', () => {
+    const directOwner = ev('direct_body', { body: '任务书正文' });
+    const text = ev('text_delta', { delta: 'x' });
+    const directSystem = ev('direct_body', { body: '系统卡正文' });
+    const steer = ev('steer', { body: 'b', context: { skills: [], files: [] } });
+    const input = [directOwner, text, directSystem, steer];
+    const out = projectEventsForWire(input);
+    expect(out.map((e) => e.eventType)).toEqual(['text_delta', 'steer']);
+    expect(out[0]).toBe(text); // 原引用（零拷贝）
+    expect(out[1]!.payload).toEqual({ body: 'b' }); // steer 剥离 context 照旧
+    expect(projectEventsForWire([directOwner])).toEqual([]);
+    // 投影不动输入（onFlush 的 pending 行与 repo 查询行共用本函数；落库行照旧）
+    expect(input.map((e) => e.eventType)).toEqual(['direct_body', 'text_delta', 'direct_body', 'steer']);
+    expect(directOwner.payload).toEqual({ body: '任务书正文' });
+  });
 });
 
 // === tool_call_result wire 截断（第二刀）契约锁 ===

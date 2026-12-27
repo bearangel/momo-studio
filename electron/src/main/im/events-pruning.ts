@@ -17,6 +17,10 @@
 //      thinking 预算 2000 字符 + marker；tool 结果每条 800 字符 + payload 内嵌
 //      truncated 标志——展开均走按需拉取，见 event-projection.ts 契约注释）
 //   5. 零事件消息省略 key（renderer 静态气泡渲染 body）
+//   6. 投影后为空的消息同样省略 key（2026-12-27 验收缺陷 D3）：登记会话的 owner / system
+//      直落行只有一条 direct_body——它只服务于远端通道，出口投影会剔除（带着它回去，
+//      renderer 会给这些行建流、渲染成空气泡 +「处理中」）；剔除后为空就按「零事件消息」
+//      的同一出口省略 key，契约只留一条
 //
 // 压缩事件直接喂 renderer 既有 aggregateEvents——聚合等价性由
 // tests/storage/event-compaction.test.ts 契约锁（全量 ≡ 压缩 逐字段相等）。
@@ -64,6 +68,14 @@ const BACKFILL_CHUNK = 50;
 const yieldToEventLoop = (): Promise<void> => new Promise((r) => setImmediate(r));
 
 /**
+ * 历史出口的线上事件：投影（剥 steer context、剔除只服务于远端通道的 direct_body）之后
+ * 再做 thinking / tool_call_result 截断。全量与压缩快照两条路径共用。
+ */
+function toWireEvents(events: MessageEventRow[]): MessageEventRow[] {
+  return truncateToolResultsForWire(truncateThinkingForWire(projectEventsForWire(events)));
+}
+
+/**
  * messages（须按时间升序，listMessagesBySession / listOlderMessages 已保证）
  * → 裁剪后的 eventsByMessage。查询批量 IN（count / 全量 / 快照），消除逐消息
  * N+1；全量路径走索引（idx_events_msg_seq），快照路径走主键。
@@ -106,9 +118,10 @@ export async function buildEventsByMessage(
 
   const eventsByMessage: Record<string, MessageEventRow[]> = {};
   for (const [messageId, events] of fullEvents) {
-    eventsByMessage[messageId] = truncateToolResultsForWire(
-      truncateThinkingForWire(projectEventsForWire(events)),
-    );
+    const wire = toWireEvents(events);
+    // 投影后为空（只剩 direct_body 这类只服务于远端通道的事件）→ 同「零事件消息」省略 key
+    if (wire.length === 0) continue;
+    eventsByMessage[messageId] = wire;
   }
 
   // 降级集合分片回填压缩快照（缺失才读事件落库；已有走主键直读）
@@ -116,11 +129,11 @@ export async function buildEventsByMessage(
     const chunk = degradedIds.slice(i, i + BACKFILL_CHUNK);
     const compacted = backfillCompactSnapshots(chunk);
     for (const [messageId, events] of compacted) {
-      // 零事件消息省略 key——renderer 对缺失 key 走静态 body 气泡
-      if (events.length === 0) continue;
-      eventsByMessage[messageId] = truncateToolResultsForWire(
-      truncateThinkingForWire(projectEventsForWire(events)),
-    );
+      // 零事件消息、以及投影后为空（只剩 direct_body 这类只服务于远端通道的事件）的消息
+      // 都省略 key——renderer 对缺失 key 走静态 body 气泡
+      const wire = toWireEvents(events);
+      if (wire.length === 0) continue;
+      eventsByMessage[messageId] = wire;
     }
     // 首访重会话（千级降级消息 × 全量事件回填）时按片让出——主进程不冻结
     if (i + BACKFILL_CHUNK < degradedIds.length) await yieldToEventLoop();

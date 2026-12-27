@@ -23,6 +23,7 @@ import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { createDirectRowSink } from '../../src/main/hub/session-server';
 import {
   backfillDirectBodyEvents,
@@ -71,6 +72,7 @@ afterEach(() => {
   tearDownWireSink?.();
   tearDownWireSink = null;
   setInsertMessageSink(null);
+  __setElectronApisForTest(null); // 实时出口用例注入的假窗口不外溢到后面的用例
   __resetEventBufferForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -222,5 +224,76 @@ describe('存量直落行补 direct_body', () => {
     expect(eventsOf(agentMsg.id)).toEqual([]);
     expect(eventsOf(unregisteredOwner.id)).toEqual([]);
     expect(eventsOf(ownerWithEvent.id)).toHaveLength(1);
+  });
+});
+
+// === 本机渲染层的实时出口不推 direct_body（验收缺陷 D3，2026-12-27，步 1 回归）===
+// 直落行挂钩追加的 direct_body 经全局事件缓冲落盘，flush 时随 session:message_event_batch
+// 推给了本机 renderer——聚合器对它没有分支，MessageBubble 见该消息有流就走
+// AgentStreamBubble：子节点本机看自己的执行会话，任务书 / 发起方插话成了空气泡 +「处理中」。
+// 契约：wire（session:message_event_batch）不带 direct_body；DB 行照旧（session.events 的出口
+// 清洗不经这里，读它取行正文与序号位置）；同一批里 agent 行的流式事件照推。整条链路用生产件：
+// 真挂钩（wireDirectRowSink）→ 真缓冲 → stream-relay 的 onFlush 投影 → 假窗口收 IPC。
+describe('本机渲染层的实时出口不推 direct_body（验收缺陷 D3）', () => {
+  it('登记会话的 owner / system 行：direct_body 落库但不推给 renderer；同批 agent 行的 text_delta 照推', () => {
+    const mockSend = vi.fn();
+    __setElectronApisForTest({
+      BrowserWindow: {
+        getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: mockSend } }],
+      },
+    });
+    let ownerMsgId = '';
+    let systemMsgId = '';
+    let agentMsgId = '';
+    try {
+      seedWorkspace('ws-1');
+      const session = insertSession({ workspaceId: 'ws-1', title: '执行会话' });
+      upsertRemoteOwner({ sessionId: session.id, ownerNodeId: 'node-1', groupId: null });
+      tearDownWireSink = wireDirectRowSink();
+
+      const ownerMsg = insertMessage({
+        sessionId: session.id,
+        sender: 'owner',
+        eventType: 'm.room.message',
+        body: '任务书正文',
+      });
+      const systemMsg = insertMessage({
+        sessionId: session.id,
+        sender: 'system',
+        eventType: 'm.room.message',
+        body: '【发起方指令】先别动',
+      });
+      const agentMsg = insertMessage({
+        sessionId: session.id,
+        sender: 'agent-coder',
+        eventType: 'text_delta',
+        body: 'agent 正文',
+      });
+      ownerMsgId = ownerMsg.id;
+      systemMsgId = systemMsg.id;
+      agentMsgId = agentMsg.id;
+      // agent 行的流式事件走同一个全局缓冲（生产里由 routeChunkToBuffer 追加；这里直接 append）
+      getEventBuffer().append({ messageId: agentMsg.id, eventType: 'text_delta', payload: { delta: 'agent 正文' } });
+      expect(getEventBuffer().flush()).toBe(true);
+    } finally {
+      __setElectronApisForTest(null);
+    }
+
+    const wireEvents = mockSend.mock.calls
+      .filter((c) => c[0] === 'session:message_event_batch')
+      .flatMap((c) => c[1] as Array<{ messageId: string; eventType: string; payload: Record<string, unknown> }>);
+    // 修复前：wire 上有两条 direct_body → toEqual 红
+    expect(wireEvents.map((e) => `${e.messageId}:${e.eventType}`)).toEqual([`${agentMsgId}:text_delta`]);
+    expect(wireEvents.filter((e) => e.eventType === 'direct_body')).toEqual([]);
+
+    // DB 行照旧（两条 direct_body 都在——远端通道照常读得到）
+    const dbRows = getDb()
+      .prepare('SELECT message_id, event_type, payload_json FROM message_events ORDER BY rowid ASC')
+      .all() as Array<{ message_id: string; event_type: string; payload_json: string }>;
+    expect(dbRows).toEqual([
+      { message_id: ownerMsgId, event_type: 'direct_body', payload_json: JSON.stringify({ body: '任务书正文' }) },
+      { message_id: systemMsgId, event_type: 'direct_body', payload_json: JSON.stringify({ body: '【发起方指令】先别动' }) },
+      { message_id: agentMsgId, event_type: 'text_delta', payload_json: JSON.stringify({ delta: 'agent 正文' }) },
+    ]);
   });
 });

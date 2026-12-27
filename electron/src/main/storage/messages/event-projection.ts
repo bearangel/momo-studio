@@ -6,7 +6,16 @@
 // renderer 出口（event-buffer flush 推送 session:message_event_batch、
 // getMessages / loadOlder 的 eventsByMessage）一律剥离，防全文随每条 steer
 // 事件回流 renderer（体积放大 + 暴露面扩大）。两出口共用本投影防契约漂移。
+//
+// 只服务于远端通道的事件不进本机渲染层（2026-12-27 验收缺陷 D3，步 1 回归）：
+// `direct_body` 是登记会话的 owner / system 直落行落库后追加的那一条事件——主节点经
+// session.events 复制时靠它取行正文与序号位置（子节点出口清洗是另一条路，不经这里）。
+// 本机渲染层的聚合器对它没有分支：推过去只会给这些行建出一个永远「处理中」的空流
+//（子节点本机看自己的执行会话，任务书 / 发起方插话成了空气泡）。落库不动。
 import type { MessageEventRow } from './events-repo';
+
+/** 只服务于远端通道、不进本机渲染层的事件类型（见文件头） */
+const REMOTE_ONLY_EVENT_TYPES: ReadonlySet<MessageEventRow['eventType']> = new Set(['direct_body']);
 
 /** 单行投影：steer 事件剥离 payload.context；其余事件原样透传（零拷贝） */
 export function projectEventForWire(ev: MessageEventRow): MessageEventRow {
@@ -19,9 +28,17 @@ export function projectEventForWire(ev: MessageEventRow): MessageEventRow {
   return { ...ev, payload: rest };
 }
 
-/** 批量投影（两处 egress 统一入口） */
+/**
+ * 批量投影（两处 egress 统一入口）：先剔除只服务于远端通道的事件（整批都是它们时
+ * 返回空数组——renderer 两个 store 对空批都是 no-op），其余逐行投影。
+ */
 export function projectEventsForWire(events: MessageEventRow[]): MessageEventRow[] {
-  return events.map(projectEventForWire);
+  const out: MessageEventRow[] = [];
+  for (const ev of events) {
+    if (REMOTE_ONLY_EVENT_TYPES.has(ev.eventType)) continue;
+    out.push(projectEventForWire(ev));
+  }
+  return out;
 }
 
 // ============================================================================

@@ -374,3 +374,75 @@ describe('tool_call_result wire 截断两端契约', () => {
     expect(res.payload.truncated).toBeUndefined();
   });
 });
+
+// === 历史出口不推 direct_body（验收缺陷 D3，2026-12-27，步 1 回归）===
+// 登记会话的 owner / system 行落库后带一条 direct_body 事件（只为远端通道服务：主节点经
+// session.events 复制时靠它取行正文与序号位置）。历史拉取若把它带回，renderer
+// hydrateFromEvents 的「空事件不建流」防御（P0-4）就被绕过——MessageBubble 见该消息
+// 有流就走 AgentStreamBubble，任务书 / 发起方插话成了空气泡 +「处理中」。
+// 契约：全量窗口与压缩快照两条历史路径都不带 direct_body；投影后为空的消息省略 key
+//（与零事件消息同一出口——renderer 对缺失 key 走静态 body 气泡）；agent 行的事件不受
+// 影响；DB 行与压缩快照不动（session.events 读它们）。
+describe('历史出口不推 direct_body（验收缺陷 D3）', () => {
+  /** 登记会话的典型形态：owner 行 + system 行各带一条 direct_body，agent 行带真实流式事件 */
+  function seedDirectRows(sessionId: string): { owner: string; system: string; agent: string } {
+    const owner = insertMessage({
+      sessionId, sender: 'owner', eventType: 'm.room.message',
+      body: '任务书正文', streamSessionId: null, status: 'done',
+    });
+    const system = insertMessage({
+      sessionId, sender: 'system', eventType: 'm.room.message',
+      body: '【发起方指令】先别动', streamSessionId: null, status: 'done',
+    });
+    const agent = insertMessage({
+      sessionId, sender: '@bot:home', eventType: 'm.room.message',
+      body: '最近消息', streamSessionId: 'ss-direct-agent', status: 'done',
+    });
+    insertEventBatch([
+      ev(owner.id, 0, 'direct_body', { body: '任务书正文' }),
+      ev(system.id, 0, 'direct_body', { body: '【发起方指令】先别动' }),
+      ev(agent.id, 0, 'text_delta', { delta: '最近消息' }),
+      ev(agent.id, 1, 'final', { status: 'done' }),
+    ]);
+    return { owner: owner.id, system: system.id, agent: agent.id };
+  }
+
+  const dbEventTypes = (messageId: string): string[] =>
+    (getDb()
+      .prepare('SELECT event_type FROM message_events WHERE message_id = ? ORDER BY seq ASC')
+      .all(messageId) as Array<{ event_type: string }>).map((r) => r.event_type);
+
+  it('全量窗口（最近消息）：owner / system 行的 direct_body 不上线、key 省略；agent 行事件不受影响；DB 行照旧', async () => {
+    const ids = seedDirectRows('s10');
+
+    const eventsByMessage = await buildEventsByMessage(listMessagesBySession('s10'));
+
+    // 修复前：两行各带回一条 direct_body → toBeUndefined 红
+    expect(eventsByMessage[ids.owner]).toBeUndefined();
+    expect(eventsByMessage[ids.system]).toBeUndefined();
+    expect(eventsByMessage[ids.agent]?.map((e) => e.eventType)).toEqual(['text_delta', 'final']);
+    // 线上没有任何 direct_body
+    expect(Object.values(eventsByMessage).flat().filter((e) => e.eventType === 'direct_body')).toEqual([]);
+    // DB 行不动（session.events 的出口清洗不经这里，照常读它）
+    expect(dbEventTypes(ids.owner)).toEqual(['direct_body']);
+    expect(dbEventTypes(ids.system)).toEqual(['direct_body']);
+  });
+
+  it('压缩快照路径（更早的消息 / loadOlder 语义）：同样不带 direct_body、key 省略；快照本身保留它', async () => {
+    const ids = seedDirectRows('s11');
+
+    const eventsByMessage = await buildEventsByMessage(listMessagesBySession('s11'), { fullRecentCount: 0 });
+
+    expect(eventsByMessage[ids.owner]).toBeUndefined();
+    expect(eventsByMessage[ids.system]).toBeUndefined();
+    expect(eventsByMessage[ids.agent]?.map((e) => e.eventType)).toEqual(['text_delta', 'final']);
+    // 快照已落库且保留 direct_body（DB 侧不动，动的只是出口）
+    expect(getCompactSnapshots([ids.owner, ids.system]).get(ids.owner)?.map((e) => e.eventType)).toEqual(['direct_body']);
+    expect(getCompactSnapshots([ids.owner, ids.system]).get(ids.system)?.map((e) => e.eventType)).toEqual(['direct_body']);
+    // 第二次调用走快照直读：结论不变
+    const again = await buildEventsByMessage(listMessagesBySession('s11'), { fullRecentCount: 0 });
+    expect(again[ids.owner]).toBeUndefined();
+    expect(again[ids.system]).toBeUndefined();
+    expect(again[ids.agent]?.map((e) => e.eventType)).toEqual(['text_delta', 'final']);
+  });
+});
