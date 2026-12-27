@@ -79,6 +79,7 @@ import { wireDelegationRunnerPorts } from '../../src/main/hub/delegation-ports';
 import { applyMirrorSnapshot } from '../../src/main/hub/mirror-applier';
 import { listMembers } from '../../src/main/agent/agent-queries';
 import { updateTask } from '../../src/main/storage/tasks/repo';
+import { isRemoteOwnedSession } from '../../src/main/storage/sessions/remote-owners';
 import { createGroupBindingStore } from '../../src/main/hub/group-binding-store';
 import { listAgentDefinitions } from '../../src/main/agent/crud';
 import { listWorkspaces } from '../../src/main/workspace/crud';
@@ -1464,6 +1465,9 @@ describe('平行模式全链路（peer）', () => {
     updateTask(draftRow.id, { status: 'in_progress', executionSessionId: 'sess-peer-exec' });
     await until(() => aEvents.some((e) => e.method === EVT.taskProgress
       && (e.payload as { sessionId?: string }).sessionId === 'sess-peer-exec'), 10_000, 'running 拍（执行接管）到达 A');
+    // 接管即登记远端会话所有者（设计 2026-12-27 §6.5）：真端口 + 真库上登记已落表——
+    // 发起方对这个会话的 session.* 不会因「未登记」被子节点拒掉，不必等重启回填
+    expect(isRemoteOwnedSession('sess-peer-exec')).toBe(true);
 
     // B 完结（手动完结路径）→ done → A 收 task.completed
     updateTask(draftRow.id, { status: 'completed', completedAt: Date.now() });

@@ -42,8 +42,8 @@
 //   - 开机清扫用例取消：主节点行不在库里，sweepStaleStreaming 测不到；
 //     「跳过 source='hub'」已由既有变异自证锁把守。
 //   - 引擎吞掉的失败在回环里必须可见：afterEach 断言 logger.warn 零调用
-//     （beforeEach 清零；用例 ④ 的 not_found 标记 warn 是该用例断言过的预期行为，
-//     用例内清零）。
+//     （beforeEach 清零；「对端会话被删后」与「假 hub 填错 fromNodeId」两例的 not_found
+//     标记 warn 是各自用例断言过的预期行为，用例内先断言再清零）。
 //   - 子节点 agent 轮的流式事件走 insertEvent 直插（回环测的是同步链，不是
 //     stream-relay 的缓冲语义）；直落行（owner / system）经生产挂钩 → 全局事件缓冲
 //     （断言前显式 flush）。模块级状态（直落行挂钩、全局 / 镜像事件缓冲、引擎计时器、
@@ -187,7 +187,8 @@ afterEach(() => {
   // 否则同文件其后的用例在 beforeEach 里级联红（AP_USER_DATA_DIR 已指向不存在的目录）
   try {
     // 引擎吞掉的失败（replicate 抛错 / 拉取失败等走 logFailureOnce → warn）在这里现形：
-    // 零 warn 是本文件所有用例的公共不变量（用例 ④ 的预期 not_found 标记 warn 已在用例内清零）
+    // 零 warn 是本文件所有用例的公共不变量（「对端会话被删后」「假 hub 填错 fromNodeId」
+    // 两例的预期 not_found 标记 warn 已在各自用例内断言并清零）
     expect(logger.warn).not.toHaveBeenCalled();
   } finally {
     for (const engine of activeEngines) engine.destroy();
@@ -763,8 +764,14 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     expect(getRemoteBinding(masterId)!.gone).toBe(true);
     // 内存副本照常可读（副本只增不删）
     expect(mem.rowsOfSession(masterId).length).toBeGreaterThan(0);
-    // 本用例的「对端会话不存在（not_found），标记 gone」warn 是断言过的预期行为——
-    // 清零让 afterEach 的「零 warn」不变量保持有意义
+    // 本用例的「对端会话不存在（not_found），标记 gone」warn 是预期行为——先断言它确实记了
+    // （只带标识、不带正文；不然清零会让 afterEach 的「零 warn」不变量空转），再清零
+    expect(logger.warn).toHaveBeenCalledWith('对端会话不存在（not_found），标记 gone', {
+      sessionId: masterId,
+      code: 'not_found',
+      nodeId: CHILD_NODE_ID,
+      remoteSessionId: childId,
+    });
     vi.mocked(logger.warn).mockClear();
   });
 
@@ -837,7 +844,14 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
 
     // not_found 与「对端会话不存在」同码（不泄露）→ 引擎按既有 not_found 分支标记 gone
     expect(binding.gone).toBe(true);
-    // 该 warn 是本用例断言过的预期行为——清零让 afterEach 的「零 warn」不变量保持有意义
+    // 该 warn 是本用例的预期行为——先断言它确实记了（不然清零会让 afterEach 的「零 warn」
+    // 不变量空转），再清零
+    expect(logger.warn).toHaveBeenCalledWith('对端会话不存在（not_found），标记 gone', {
+      sessionId: masterId,
+      code: 'not_found',
+      nodeId: CHILD_NODE_ID,
+      remoteSessionId: childId,
+    });
     vi.mocked(logger.warn).mockClear();
   });
 });

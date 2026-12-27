@@ -91,6 +91,8 @@ describe('session.send', () => {
       payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound },
     });
     expect(isRemoteOwnedSession).toHaveBeenCalledWith('s-1');
+    // 登记判据先拒：请求方核对（remoteOwnerOf）不再读 owner 投影
+    expect(ports.remoteOwnerOf).not.toHaveBeenCalled();
     expect(ports.acceptTasks).not.toHaveBeenCalled();
     expect(ports.isTurnInFlight).not.toHaveBeenCalled();
     expect(ports.sendRemoteMessage).not.toHaveBeenCalled();
