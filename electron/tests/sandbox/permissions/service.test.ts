@@ -11,7 +11,9 @@ import { inspectEventBatch, listPendingWriteBlocked, markSessionReadonly, setPer
 import { PERMISSION_REQUEST_TYPE, PERMISSION_RESULT_TYPE, PERMISSION_WAIT_MS } from '../../../src/main/sandbox/permissions/protocol';
 import { setToolGateHumanSink, setToolGateRowSink, insertToolGateRow } from '../../../src/main/sandbox/permissions/gate-rows';
 import { clearSessionGrants } from '../../../src/main/sandbox/write-grant';
-import { __resetPermissionServiceForTest, clearPendingPermissionOnDeny, clearPendingPermissionOnGrant, handleChildPermissionRequest, hasPendingPermissionForStream, listPendingPermissions, registerPermissionIpc, requestPermission, resolvePendingByChildExit, resolvePermissionToolGate } from '../../../src/main/sandbox/permissions/service';
+import { isOpenExternalAllowed } from '../../../src/main/sandbox/open-state';
+import type { OpenExternalCardPayload } from '../../../src/main/sandbox/open-external-protocol';
+import { __resetPermissionServiceForTest, clearPendingPermissionOnDeny, clearPendingPermissionOnGrant, consumeOnceOpenExternal, getOpenExternalPending, grantOnceOpenExternal, handleChildPermissionRequest, hasPendingPermissionForStream, listPendingPermissions, registerOpenExternalPending, registerPermissionIpc, requestPermission, resolvePendingByChildExit, resolvePermissionToolGate } from '../../../src/main/sandbox/permissions/service';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-service-'));
 const previousHome = process.env.HOME;
@@ -344,6 +346,102 @@ describe('权限服务', () => {
     // 显式 deny 压过精确 allow
     appendUserRule({ type: 'file', op: 'write', path: protectedTarget, effect: 'deny' });
     await expect(requestPermission(input('protected-deny-wins', protectedTarget))).resolves.toMatchObject({ kind: 'deny', reason: 'denied' });
+  });
+
+  it('授权列表与撤销涵盖 open_external 会话 / 工作空间授权，撤销后有效态关闭', () => {
+    addWindow();
+    addPermissionGrant('session', 'session-1', { effect: 'allow', resource: { kind: 'open_external' }, display: '打开外部应用' });
+    addPermissionGrant('workspace', 'ws-1', { effect: 'allow', resource: { kind: 'open_external' }, display: '打开外部应用' });
+    expect(isOpenExternalAllowed('session-1', 'ws-1')).toBe(true);
+    registerPermissionIpc();
+    const call = (name: string, arg?: unknown): unknown => { const fn = handlers.get(name); if (!fn) throw new Error(`缺少 ${name}`); return fn(undefined, arg); };
+    const listing = call('permissions:listGrants') as {
+      sessions: Array<{ sessionId: string; grants: Array<{ id: string; kind: string; display: string }> }>;
+      workspaces: Array<{ workspaceId: string; grants: Array<{ id: string; kind: string; display: string }> }>;
+      rules: Array<{ id: string }>;
+    };
+    const sessionGrant = listing.sessions.find((item) => item.sessionId === 'session-1')?.grants.find((grant) => grant.kind === 'open_external');
+    expect(sessionGrant).toMatchObject({ kind: 'open_external', display: '打开外部应用' });
+    const workspaceGrant = listing.workspaces.find((item) => item.workspaceId === 'ws-1')?.grants.find((grant) => grant.kind === 'open_external');
+    expect(workspaceGrant).toMatchObject({ kind: 'open_external', display: '打开外部应用' });
+    if (!sessionGrant || !workspaceGrant) throw new Error('缺少 open_external 授权');
+    call('permissions:revokeGrant', { scope: 'session', key: 'session-1', grantId: sessionGrant.id });
+    expect(isOpenExternalAllowed('session-1', 'ws-1')).toBe(true);
+    call('permissions:revokeGrant', { scope: 'workspace', key: 'ws-1', grantId: workspaceGrant.id });
+    expect(isOpenExternalAllowed('session-1', 'ws-1')).toBe(false);
+  });
+
+  it('open_external pending 并入统一列表，会话清理清掉 pending 与 once 租约', () => {
+    addWindow();
+    const send = vi.fn();
+    const payload: OpenExternalCardPayload = {
+      requestId: 'open-1',
+      agentName: '成员',
+      sessionTitle: '会话一',
+      target: '打开 Safari',
+      canSession: true,
+      canWorkspace: true,
+      scopes: ['once', 'session', 'workspace', 'forever'],
+      expiresAt: Date.now() + 600_000,
+    };
+    registerOpenExternalPending({
+      requestId: 'open-1',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: 'session-1',
+      payload,
+      send,
+      onTimeout: vi.fn(),
+    });
+    expect(getOpenExternalPending('open-1')?.requestId).toBe('open-1');
+    const view = listPendingPermissions('session-1').find((item) => item.kind === 'open_external');
+    expect(view).toMatchObject({
+      kind: 'open_external',
+      requestId: 'open-1',
+      toolName: 'request_open_external',
+      resource: { kind: 'open_external', targets: [] },
+      scopes: ['once', 'session', 'workspace', 'forever'],
+    });
+    expect(listPendingPermissions('other-session')).toEqual([]);
+    grantOnceOpenExternal('session-1');
+    grantOnceOpenExternal('session-2');
+    clearSessionGrants('session-1');
+    expect(getOpenExternalPending('open-1')).toBeUndefined();
+    expect(listPendingPermissions('session-1')).toEqual([]);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: 'open-1',
+        outcome: expect.objectContaining({ ok: false, reason: 'session-gone' }),
+      }),
+    );
+    expect(consumeOnceOpenExternal('session-1')).toBe(false);
+    expect(consumeOnceOpenExternal('session-2')).toBe(true);
+  });
+
+  it('__resetPermissionServiceForTest 清掉 open_external pending 与 once 租约', () => {
+    registerOpenExternalPending({
+      requestId: 'open-reset',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: 'session-1',
+      payload: {
+        requestId: 'open-reset',
+        agentName: '成员',
+        sessionTitle: '会话一',
+        target: '打开 Safari',
+        canSession: true,
+        canWorkspace: true,
+        scopes: ['once', 'session', 'workspace', 'forever'],
+        expiresAt: Date.now() + 600_000,
+      },
+      send: vi.fn(),
+      onTimeout: vi.fn(),
+    });
+    grantOnceOpenExternal('session-1');
+    __resetPermissionServiceForTest();
+    expect(getOpenExternalPending('open-reset')).toBeUndefined();
+    expect(consumeOnceOpenExternal('session-1')).toBe(false);
+    expect(listPendingPermissions()).toEqual([]);
   });
 
   it('git 仓库受保护 hooks 不被宽 workspace grant 自动放行（Important 2），精确规则 / 条目 grant 才放行', async () => {

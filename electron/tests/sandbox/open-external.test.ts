@@ -42,8 +42,28 @@ import {
   isSessionOpenGranted,
   listSessionOpenGrants,
 } from '../../src/main/sandbox/open-grant';
+import { clearSessionGrants } from '../../src/main/sandbox/write-grant';
 import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
-import { addPermissionGrant, appendUserRule, ensureLegacyPermissionMigration, readUserRulesDoc, removeUserRuleById } from '../../src/main/sandbox/permissions/store';
+import {
+  addPermissionGrant,
+  appendUserRule,
+  ensureLegacyPermissionMigration,
+  listSessionGrants,
+  listWorkspaceGrants,
+  readUserRulesDoc,
+  removeUserRuleById,
+} from '../../src/main/sandbox/permissions/store';
+import {
+  consumeOnceOpenExternal,
+  deleteOpenExternalPending,
+  getOpenExternalPending,
+  grantOnceOpenExternal,
+  listOpenExternalPendingByChild,
+  listOpenExternalPendingBySession,
+  listPendingPermissions,
+  registerOpenExternalPending,
+  __resetPermissionServiceForTest,
+} from '../../src/main/sandbox/permissions/service';
 import { getSandboxSettings } from '../../src/main/sandbox/settings';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { markSessionReadonly } from '../../src/main/sandbox/write-blocked-emit';
@@ -69,10 +89,12 @@ beforeEach(() => {
   runMigrations();
   windows.length = 0;
   ipcMainHandleMock.mockClear();
+  __resetPermissionServiceForTest();
   __resetOpenPendingForTest();
 });
 afterEach(() => {
   __resetOpenPendingForTest();
+  __resetPermissionServiceForTest();
   for (const id of readonlyIds.splice(0)) markSessionReadonly(id, false);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -738,5 +760,425 @@ describe('registerOpenExternalIpc / open-external:reply 答复出口', () => {
     expect(isSessionOpenGranted('sess-1')).toBe(true);
     // 再答一次 skipped
     expect(handler({}, { requestId: 'req-1', choice: 'session' })).toEqual({ skipped: true });
+  });
+
+  it('IPC 答复接受新粒度 once / workspace / forever 与 legacy always 别名', async () => {
+    registerOpenExternalIpc();
+    const handler = ipcMainHandleMock.mock.calls.find(
+      (c) => c[0] === OPEN_EXTERNAL_REPLY_INVOKE,
+    )![1] as (evt: unknown, input: unknown) => { skipped: boolean };
+
+    seedChat('ss-once', 'sess-once');
+    addWindow();
+    const sendOnce = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-once', streamSessionId: 'ss-once' }), CTX, sendOnce);
+    expect(handler({}, { requestId: 'req-once', choice: 'once' })).toEqual({ skipped: false });
+    expect(lastResult(sendOnce).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'once', already: false });
+    expect(consumeOnceOpenExternal('sess-once')).toBe(true);
+  });
+});
+
+describe('open_external 四粒度与 once 租约（2026-12-26 设计 §8.2）', () => {
+  it('申请先求值：已有会话 / 工作空间 / 用户规则允许直接回 already，不弹卡不写额外状态', async () => {
+    seedChat('ss-session', 'sess-session');
+    grantSessionOpen('sess-session');
+    const w = addWindow();
+    const sendSession = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-already-s', streamSessionId: 'ss-session' }), CTX, sendSession);
+    expect(w.webContents.send).not.toHaveBeenCalled();
+    expect(lastResult(sendSession).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: true });
+
+    seedChat('ss-ws', 'sess-ws');
+    addPermissionGrant('workspace', CTX.workspaceId, { effect: 'allow', resource: { kind: 'open_external' }, display: '打开外部应用' });
+    const sendWs = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-already-ws', streamSessionId: 'ss-ws' }), CTX, sendWs);
+    expect(w.webContents.send).not.toHaveBeenCalled();
+    expect(lastResult(sendWs).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'workspace', already: true });
+
+    seedChat('ss-rule', 'sess-rule');
+    appendUserRule({ type: 'open_external', effect: 'allow' });
+    const sendRule = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-already-rule', streamSessionId: 'ss-rule' }), CTX, sendRule);
+    expect(w.webContents.send).not.toHaveBeenCalled();
+    expect(lastResult(sendRule).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'always', already: true });
+    expect(kvCountLike('permission_grant_session_sess-rule')).toBe(0);
+  });
+
+  it('deny 用户规则 → 直接拒绝不弹卡；默认 ask → 弹卡', async () => {
+    seedChat('ss-1', 'sess-1');
+    appendUserRule({ type: 'open_external', effect: 'deny' });
+    const w = addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    expect(w.webContents.send).not.toHaveBeenCalled();
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'denied' });
+    expect(listSessionGrants('sess-1')).toEqual([]);
+    expect(listWorkspaceGrants(CTX.workspaceId)).toEqual([]);
+    expect(readUserRulesDoc().rules.filter((r) => r.effect === 'allow')).toEqual([]);
+  });
+
+  it('申请卡载荷含 scopes / canWorkspace：按会话与工作空间可达性过滤', async () => {
+    seedChat('ss-1', 'sess-1');
+    const w = addWindow();
+    await handleOpenExternalRequest(commitRequest(), CTX, vi.fn());
+    const card = w.webContents.send.mock.calls[0]![1] as OpenExternalCardPayload;
+    expect(card.canSession).toBe(true);
+    expect(card.canWorkspace).toBe(true);
+    expect(card.scopes).toEqual(['once', 'session', 'workspace', 'forever']);
+
+    // 无会话（消息行不存在）→ 无 once / session
+    windows.length = 0;
+    const w2 = addWindow();
+    await handleOpenExternalRequest(
+      commitRequest({ requestId: 'req-nosession', streamSessionId: 'ss-missing' }),
+      CTX,
+      vi.fn(),
+    );
+    const card2 = w2.webContents.send.mock.calls[0]![1] as OpenExternalCardPayload;
+    expect(card2.canSession).toBe(false);
+    expect(card2.canWorkspace).toBe(true);
+    expect(card2.scopes).toEqual(['workspace', 'forever']);
+
+    // 无工作空间（spawn 闭包 workspaceId 空）→ 无 workspace；无会话时只剩 forever
+    windows.length = 0;
+    const w3 = addWindow();
+    await handleOpenExternalRequest(
+      commitRequest({ requestId: 'req-noworkspace', streamSessionId: 'ss-missing' }),
+      { ...CTX, workspaceId: '' },
+      vi.fn(),
+    );
+    const card3 = w3.webContents.send.mock.calls[0]![1] as OpenExternalCardPayload;
+    expect(card3.canSession).toBe(false);
+    expect(card3.canWorkspace).toBe(false);
+    expect(card3.scopes).toEqual(['forever']);
+  });
+
+  it('once：回 allowed/once 并给同聊天会话一次性租约，不写任何 grant 或规则', async () => {
+    seedChat('ss-1', 'sess-1');
+    seedChat('ss-2', 'sess-2');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    await expect(__resolveOpenForTest('req-1', 'once')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'once', already: false });
+    expect(listSessionGrants('sess-1')).toEqual([]);
+    expect(listWorkspaceGrants(CTX.workspaceId)).toEqual([]);
+    expect(readUserRulesDoc().rules).toEqual([]);
+    expect(kvCountLike('permission_grant_session_')).toBe(0);
+    expect(kvCountLike('permission_grant_workspace_')).toBe(0);
+    // 租约按聊天会话隔离：别的会话无租约；同会话首次消费 true、第二次 false
+    expect(consumeOnceOpenExternal('sess-2')).toBe(false);
+    expect(consumeOnceOpenExternal('sess-1')).toBe(true);
+    expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+  });
+
+  it('once 租约 2 分钟后自动失效（未消费也过期）', async () => {
+    vi.useFakeTimers();
+    try {
+      seedChat('ss-1', 'sess-1');
+      addWindow();
+      const send = vi.fn();
+      await handleOpenExternalRequest(commitRequest(), CTX, send);
+      await __resolveOpenForTest('req-1', 'once');
+      vi.advanceTimersByTime(120_000);
+      expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+      // 2 分钟内仍有效
+      grantOnceOpenExternal('sess-1');
+      vi.advanceTimersByTime(119_999);
+      expect(consumeOnceOpenExternal('sess-1')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('once 无会话归属（canSession=false）→ bad-request，不建租约', async () => {
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ streamSessionId: 'ss-missing' }), CTX, send);
+    await expect(__resolveOpenForTest('req-1', 'once')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'bad-request' });
+    expect(consumeOnceOpenExternal('sess-anything')).toBe(false);
+  });
+
+  it('workspace 无工作空间可达（canWorkspace=false）→ bad-request，不写授权', async () => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), { ...CTX, workspaceId: '' }, send);
+    await expect(__resolveOpenForTest('req-1', 'workspace')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'bad-request' });
+    expect(kvCountLike('permission_grant_workspace_')).toBe(0);
+  });
+
+  it('session 粒度 → 写会话级 open_external grant，回 allowed/session', async () => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: false });
+    const grants = listSessionGrants('sess-1');
+    expect(grants).toHaveLength(1);
+    expect(grants[0]?.resource).toEqual({ kind: 'open_external' });
+    expect(grants[0]?.display).toBe('打开外部应用');
+    expect(readUserRulesDoc().rules).toEqual([]);
+    expect(isOpenExternalAllowed('sess-1', CTX.workspaceId)).toBe(true);
+  });
+
+  it('workspace 粒度 → 写工作空间级 open_external grant，回 allowed/workspace', async () => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    await expect(__resolveOpenForTest('req-1', 'workspace')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'workspace', already: false });
+    const grants = listWorkspaceGrants(CTX.workspaceId);
+    expect(grants).toHaveLength(1);
+    expect(grants[0]?.resource).toEqual({ kind: 'open_external' });
+    expect(isSessionOpenGranted('sess-1')).toBe(false);
+    expect(readUserRulesDoc().rules).toEqual([]);
+    expect(isOpenExternalAllowed('sess-1', CTX.workspaceId)).toBe(true);
+    expect(isOpenExternalAllowed('other-session', CTX.workspaceId)).toBe(true);
+  });
+
+  it.each(['forever', 'always'] as const)('%s → 写全局 open_external allow 用户规则，对外 outcome scope 为 always', async (choice) => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    await expect(__resolveOpenForTest('req-1', choice)).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'always', already: false });
+    expect(readUserRulesDoc().rules).toContainEqual(
+      expect.objectContaining({ type: 'open_external', effect: 'allow', id: expect.any(String) }),
+    );
+    expect(isSessionOpenGranted('sess-1')).toBe(false);
+    expect(listWorkspaceGrants(CTX.workspaceId)).toEqual([]);
+    expect(isOpenExternalAllowed(null, null)).toBe(true);
+  });
+
+  it('挂卡期间工作空间已获授权：点「本会话」按真实状态回 allowed/workspace/already，不写会话授权', async () => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    addPermissionGrant('workspace', CTX.workspaceId, { effect: 'allow', resource: { kind: 'open_external' } });
+    await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'workspace', already: true });
+    expect(isSessionOpenGranted('sess-1')).toBe(false);
+    expect(readUserRulesDoc().rules).toEqual([]);
+    expect(kvCountLike('permission_grant_session_')).toBe(0);
+  });
+
+  it('已有持久 allow 时点 once 不建租约，按真实状态回 already', async () => {
+    seedChat('ss-1', 'sess-1');
+    addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    appendUserRule({ type: 'open_external', effect: 'allow' });
+    await expect(__resolveOpenForTest('req-1', 'once')).resolves.toEqual({ skipped: false });
+    expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'always', already: true });
+    expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+  });
+
+  it('超时与运行时退出清掉 pending，不落任何授权或租约', async () => {
+    vi.useFakeTimers();
+    try {
+      seedChat('ss-1', 'sess-1');
+      seedChat('ss-2', 'sess-2');
+      addWindow();
+      const sendTimeout = vi.fn();
+      await handleOpenExternalRequest(commitRequest({ requestId: 'req-timeout', streamSessionId: 'ss-1' }), CTX, sendTimeout);
+      vi.advanceTimersByTime(OPEN_EXTERNAL_WAIT_MS + 1);
+      expect(lastResult(sendTimeout).outcome).toMatchObject({ ok: false, reason: 'timeout' });
+      expect(getOpenExternalPending('req-timeout')).toBeUndefined();
+      expect(listOpenExternalPendingBySession('sess-1')).toEqual([]);
+      expect(listSessionGrants('sess-1')).toEqual([]);
+      expect(listWorkspaceGrants(CTX.workspaceId)).toEqual([]);
+      expect(readUserRulesDoc().rules).toEqual([]);
+      expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const sendA = vi.fn();
+    const sendB = vi.fn();
+    addWindow();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-a', streamSessionId: 'ss-1' }), { ...CTX, childKey: 'c-a' }, sendA);
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-b', streamSessionId: 'ss-2' }), { ...CTX, childKey: 'c-b' }, sendB);
+    resolvePendingOpenByChildExit('c-a');
+    expect(lastResult(sendA).outcome).toMatchObject({ ok: false, reason: 'runtime-exit' });
+    expect(getOpenExternalPending('req-a')).toBeUndefined();
+    expect(listOpenExternalPendingByChild('c-a')).toEqual([]);
+    expect(getOpenExternalPending('req-b')).toBeDefined();
+    expect(listSessionGrants('sess-1')).toEqual([]);
+    expect(listWorkspaceGrants(CTX.workspaceId)).toEqual([]);
+    expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+  });
+
+  it('同 childKey + 同会话 supersede 旧卡，先撤回旧卡再广播新卡；不同会话不取代', async () => {
+    seedChat('ss-1', 'sess-1');
+    seedChat('ss-2', 'sess-2');
+    const w = addWindow();
+    const sendA = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-old', streamSessionId: 'ss-1' }), CTX, sendA);
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-other', streamSessionId: 'ss-2' }), CTX, vi.fn());
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-new', streamSessionId: 'ss-1' }), CTX, vi.fn());
+    expect(lastResult(sendA).outcome).toMatchObject({ ok: false, reason: 'superseded' });
+    expect(getOpenExternalPending('req-old')).toBeUndefined();
+    expect(getOpenExternalPending('req-other')).toBeDefined();
+    expect(getOpenExternalPending('req-new')).toBeDefined();
+    const calls = w.webContents.send.mock.calls.map((c) => [c[0], c[1]]);
+    expect(calls).toEqual([
+      [OPEN_EXTERNAL_CARD_CHANNEL, expect.objectContaining({ requestId: 'req-old' })],
+      [OPEN_EXTERNAL_CARD_CHANNEL, expect.objectContaining({ requestId: 'req-other' })],
+      [OPEN_EXTERNAL_SETTLED_CHANNEL, { requestId: 'req-old' }],
+      [OPEN_EXTERNAL_CARD_CHANNEL, expect.objectContaining({ requestId: 'req-new' })],
+    ]);
+  });
+});
+
+describe('open_external pending 统一表（PermissionService）', () => {
+  function directPayload(requestId: string, overrides: Partial<OpenExternalCardPayload> = {}): OpenExternalCardPayload {
+    return {
+      requestId,
+      agentName: '小开',
+      sessionTitle: '打开测试会话',
+      target: '打开 Safari',
+      canSession: true,
+      canWorkspace: true,
+      scopes: ['once', 'session', 'workspace', 'forever'],
+      expiresAt: Date.now() + 5000,
+      ...overrides,
+    };
+  }
+
+  it('registerOpenExternalPending 进入 listPendingPermissions（kind=open_external）并按会话 / 子进程查询', () => {
+    seedChat('ss-1', 'sess-1');
+    const send = vi.fn();
+    registerOpenExternalPending({
+      requestId: 'req-reg',
+      childKey: 'c-1',
+      workspaceId: CTX.workspaceId,
+      sessionId: 'sess-1',
+      payload: directPayload('req-reg'),
+      send,
+      onTimeout: vi.fn(),
+    });
+    expect(getOpenExternalPending('req-reg')?.payload.target).toBe('打开 Safari');
+    expect(listOpenExternalPendingBySession('sess-1').map((r) => r.requestId)).toEqual(['req-reg']);
+    expect(listOpenExternalPendingBySession('sess-other')).toEqual([]);
+    expect(listOpenExternalPendingByChild('c-1').map((r) => r.requestId)).toEqual(['req-reg']);
+    expect(listOpenExternalPendingByChild('c-other')).toEqual([]);
+    const view = listPendingPermissions('sess-1').find((v) => v.requestId === 'req-reg');
+    expect(view).toMatchObject({
+      kind: 'open_external',
+      requestId: 'req-reg',
+      sessionId: 'sess-1',
+      workspaceId: CTX.workspaceId,
+      toolName: 'request_open_external',
+      resource: { kind: 'open_external', targets: [] },
+      scopes: ['once', 'session', 'workspace', 'forever'],
+      childKey: 'c-1',
+      agentName: '小开',
+    });
+    expect(listPendingPermissions('sess-other')).toEqual([]);
+    expect(listPendingPermissions().some((v) => v.requestId === 'req-reg')).toBe(true);
+    expect(deleteOpenExternalPending('req-reg')?.requestId).toBe('req-reg');
+    expect(getOpenExternalPending('req-reg')).toBeUndefined();
+    expect(deleteOpenExternalPending('req-reg')).toBeUndefined();
+  });
+
+  it('定时器按 payload.expiresAt 触发 onTimeout；删除后不再触发', () => {
+    vi.useFakeTimers();
+    try {
+      const onTimeout = vi.fn();
+      registerOpenExternalPending({
+        requestId: 'req-timer',
+        childKey: 'c-1',
+        workspaceId: null,
+        sessionId: null,
+        payload: directPayload('req-timer', { canSession: false, canWorkspace: false, scopes: ['forever'] }),
+        send: vi.fn(),
+        onTimeout,
+      });
+      vi.advanceTimersByTime(4999);
+      expect(onTimeout).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(onTimeout).toHaveBeenCalledTimes(1);
+
+      // 已过期的 expiresAt 立即触发（钳到 0）
+      const onExpired = vi.fn();
+      registerOpenExternalPending({
+        requestId: 'req-expired',
+        childKey: 'c-1',
+        workspaceId: null,
+        sessionId: null,
+        payload: directPayload('req-expired', { expiresAt: Date.now() - 10 }),
+        send: vi.fn(),
+        onTimeout: onExpired,
+      });
+      vi.advanceTimersByTime(1);
+      expect(onExpired).toHaveBeenCalledTimes(1);
+
+      // 删除清掉定时器
+      const onDeleted = vi.fn();
+      registerOpenExternalPending({
+        requestId: 'req-deleted',
+        childKey: 'c-1',
+        workspaceId: null,
+        sessionId: null,
+        payload: directPayload('req-deleted'),
+        send: vi.fn(),
+        onTimeout: onDeleted,
+      });
+      deleteOpenExternalPending('req-deleted');
+      vi.advanceTimersByTime(5000);
+      expect(onDeleted).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('会话清理 hook 清掉该会话的 open_external pending 与 once 租约，不影响别的会话', () => {
+    seedChat('ss-1', 'sess-1');
+    seedChat('ss-2', 'sess-2');
+    const w = addWindow();
+    const send1 = vi.fn();
+    const send2 = vi.fn();
+    registerOpenExternalPending({
+      requestId: 'req-1',
+      childKey: 'c-1',
+      workspaceId: CTX.workspaceId,
+      sessionId: 'sess-1',
+      payload: directPayload('req-1'),
+      send: send1,
+      onTimeout: vi.fn(),
+    });
+    registerOpenExternalPending({
+      requestId: 'req-2',
+      childKey: 'c-2',
+      workspaceId: CTX.workspaceId,
+      sessionId: 'sess-2',
+      payload: directPayload('req-2', { sessionTitle: '另一个会话' }),
+      send: send2,
+      onTimeout: vi.fn(),
+    });
+    grantOnceOpenExternal('sess-1');
+    grantOnceOpenExternal('sess-2');
+    clearSessionGrants('sess-1');
+    expect(getOpenExternalPending('req-1')).toBeUndefined();
+    expect(getOpenExternalPending('req-2')).toBeDefined();
+    expect(listPendingPermissions('sess-1')).toEqual([]);
+    expect(send1).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: OPEN_EXTERNAL_RESULT_TYPE,
+        requestId: 'req-1',
+        outcome: expect.objectContaining({ ok: false, reason: 'session-gone' }),
+      }),
+    );
+    expect(send2).not.toHaveBeenCalled();
+    expect(settledPayloads(w)).toContainEqual({ requestId: 'req-1' });
+    expect(consumeOnceOpenExternal('sess-1')).toBe(false);
+    expect(consumeOnceOpenExternal('sess-2')).toBe(true);
   });
 });

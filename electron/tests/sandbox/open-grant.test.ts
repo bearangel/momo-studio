@@ -9,12 +9,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  isSessionOpenGranted,
-  grantSessionOpen,
-  clearSessionOpenGrant,
-  listSessionOpenGrants,
-} from '../../src/main/sandbox/open-grant';
+import { clearSessionOpenGrant, grantSessionOpen, isSessionOpenGranted, listSessionOpenGrants } from '../../src/main/sandbox/open-grant';
+import { addPermissionGrant, listSessionGrants } from '../../src/main/sandbox/permissions/store';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `open-grant-test-${Date.now()}`);
@@ -139,5 +135,23 @@ describe('open-grant 会话级打开外部应用授权', () => {
       .run('sandbox_open_grant_session_s-bad', '0');
     expect(isSessionOpenGranted('s-bad')).toBe(false);
     expect(listSessionOpenGrants()).toEqual([]);
+  });
+
+  it('清除打开应用授权只移除 open_external，不误删同会话其他授权', () => {
+    grantSessionOpen('s-mix');
+    addPermissionGrant('session', 's-mix', {
+      effect: 'allow',
+      resource: { kind: 'file_write', path: '/tmp/x' },
+      match: 'subtree',
+    });
+    expect(listSessionGrants('s-mix').map((g) => g.resource.kind).sort()).toEqual([
+      'file_write',
+      'open_external',
+    ]);
+    clearSessionOpenGrant('s-mix');
+    expect(isSessionOpenGranted('s-mix')).toBe(false);
+    const remaining = listSessionGrants('s-mix');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.resource.kind).toBe('file_write');
   });
 });

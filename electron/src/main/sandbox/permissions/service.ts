@@ -10,6 +10,13 @@ import { getSession } from '../../storage/sessions/repo';
 import { getHumanRequest, markExpired, tryAnswer, type HumanRequestRow } from '../../storage/tasks/human-requests-repo';
 import { getWorkspace } from '../../workspace/crud';
 import { setPermissionPendingHooks } from '../write-blocked-emit';
+import {
+  OPEN_EXTERNAL_RESULT_TYPE,
+  OPEN_EXTERNAL_SETTLED_CHANNEL,
+  OPEN_EXTERNAL_WAIT_MS,
+  REQUEST_OPEN_EXTERNAL_TOOL_NAME,
+  type OpenExternalCardPayload,
+} from '../open-external-protocol';
 import { insertPermissionRequestRow, notifyToolGateHuman } from './gate-rows';
 import { resolveWorkspaceGitProtectedPaths } from './protected-configs';
 import { isReadonlySession, recordReadonlyDenied } from './readonly';
@@ -77,15 +84,173 @@ interface Waiter {
 }
 
 interface Entry {
+  kind: 'tool_gate';
   view: PermissionPendingView;
   key: string;
   waiters: Waiter[];
   timer: NodeJS.Timeout;
 }
 
-/** 在途申请：按去重键索引（FIFO 展示），另按 requestId 索引供行答复反查 */
+/** open_external 在途申请（与 tool_gate 同表另一 kind，不另建 pending 表） */
+export interface OpenExternalPendingRecord {
+  requestId: string;
+  childKey: string;
+  workspaceId: string | null;
+  sessionId: string | null;
+  payload: OpenExternalCardPayload;
+  send: (payload: unknown) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface OpenExternalEntry {
+  kind: 'open_external';
+  record: OpenExternalPendingRecord;
+}
+
+type PendingEntry = Entry | OpenExternalEntry;
+
+/** tool_gate 在途申请：按去重键索引（FIFO 展示） */
 const entriesByKey = new Map<string, Entry>();
-const entriesByRequest = new Map<string, Entry>();
+/** 统一在途表：按 requestId 索引（tool_gate 与 open_external 两种 kind） */
+const entriesByRequest = new Map<string, PendingEntry>();
+
+/** 打开外部应用「只这一次」租约：聊天会话 id → 过期时刻（2 分钟 TTL，内存态不落库） */
+const OPEN_EXTERNAL_ONCE_TTL_MS = 120_000;
+const onceOpenExternalLeases = new Map<string, number>();
+
+function isGateEntry(entry: PendingEntry | undefined): entry is Entry {
+  return entry?.kind === 'tool_gate';
+}
+
+/** 打开外部应用申请登记（timer 以 payload.expiresAt 为准，钳到 ≥ 0） */
+export function registerOpenExternalPending(input: {
+  requestId: string;
+  childKey: string;
+  workspaceId: string | null;
+  sessionId: string | null;
+  payload: OpenExternalCardPayload;
+  send: (payload: unknown) => void;
+  onTimeout: () => void;
+}): void {
+  const prior = entriesByRequest.get(input.requestId);
+  if (prior?.kind === 'open_external') {
+    clearTimeout(prior.record.timer);
+    entriesByRequest.delete(input.requestId);
+  }
+  const delay = Math.max(0, input.payload.expiresAt - Date.now());
+  const timer = setTimeout(() => {
+    const current = entriesByRequest.get(input.requestId);
+    if (current?.kind !== 'open_external' || current.record.timer !== timer) return;
+    input.onTimeout();
+  }, delay);
+  timer.unref?.();
+  const record: OpenExternalPendingRecord = {
+    requestId: input.requestId,
+    childKey: input.childKey,
+    workspaceId: input.workspaceId,
+    sessionId: input.sessionId,
+    payload: input.payload,
+    send: input.send,
+    timer,
+  };
+  entriesByRequest.set(input.requestId, { kind: 'open_external', record });
+}
+
+export function getOpenExternalPending(requestId: string): OpenExternalPendingRecord | undefined {
+  const entry = entriesByRequest.get(requestId);
+  return entry?.kind === 'open_external' ? entry.record : undefined;
+}
+
+export function deleteOpenExternalPending(requestId: string): OpenExternalPendingRecord | undefined {
+  const entry = entriesByRequest.get(requestId);
+  if (entry?.kind !== 'open_external') return undefined;
+  clearTimeout(entry.record.timer);
+  entriesByRequest.delete(requestId);
+  return entry.record;
+}
+
+function allOpenExternalPending(): OpenExternalPendingRecord[] {
+  const out: OpenExternalPendingRecord[] = [];
+  for (const entry of entriesByRequest.values()) {
+    if (entry.kind === 'open_external') out.push(entry.record);
+  }
+  return out;
+}
+
+/** 列出全部 open_external 在途申请（测试重置与统一列表合并用） */
+export function listAllOpenExternalPending(): OpenExternalPendingRecord[] {
+  return allOpenExternalPending();
+}
+
+export function listOpenExternalPendingByChild(childKey: string): OpenExternalPendingRecord[] {
+  return allOpenExternalPending().filter((record) => record.childKey === childKey);
+}
+
+export function listOpenExternalPendingBySession(sessionId: string): OpenExternalPendingRecord[] {
+  return allOpenExternalPending().filter((record) => record.sessionId === sessionId);
+}
+
+/** 下发「只这一次」租约（聊天会话键；2 分钟内有效） */
+export function grantOnceOpenExternal(sessionId: string): void {
+  onceOpenExternalLeases.set(sessionId, Date.now() + OPEN_EXTERNAL_ONCE_TTL_MS);
+}
+
+/** 消费一次性租约：有效则删除并 true；无租约 / 已过期 false（过期项一并删除） */
+export function consumeOnceOpenExternal(sessionId: string): boolean {
+  const expiresAt = onceOpenExternalLeases.get(sessionId);
+  if (expiresAt === undefined) return false;
+  onceOpenExternalLeases.delete(sessionId);
+  return Date.now() < expiresAt;
+}
+
+export function clearOnceOpenExternal(sessionId: string): void {
+  onceOpenExternalLeases.delete(sessionId);
+}
+
+/** 会话清理时 open_external 在途结算钩子（open-external.ts 装载时注册；未注册时用本模块兜底） */
+let openExternalSessionCleanupHook: ((sessionId: string) => void) | null = null;
+export function setOpenExternalSessionCleanupHook(fn: ((sessionId: string) => void) | null): void {
+  openExternalSessionCleanupHook = fn;
+}
+
+/** 未注册钩子时（或钩子未覆盖时）的直接结算：回写 session-gone 并广播撤回 */
+function settleOrphanOpenExternalPendingForSession(sessionId: string): void {
+  for (const record of listOpenExternalPendingBySession(sessionId)) {
+    clearTimeout(record.timer);
+    deleteOpenExternalPending(record.requestId);
+    logger.info('打开外部应用申请结算', {
+      requestId: record.requestId,
+      choice: 'session-cleanup',
+      result: 'session-gone',
+    });
+    try {
+      record.send({
+        type: OPEN_EXTERNAL_RESULT_TYPE,
+        requestId: record.requestId,
+        outcome: {
+          ok: false,
+          reason: 'session-gone',
+          message: '会话已不存在，无法记录「本会话允许」，已按拒绝处理。',
+        },
+      });
+    } catch (error) {
+      logger.warn('打开外部应用申请结果回写失败（通道已关闭）', {
+        requestId: record.requestId,
+        error: errorText(error),
+      });
+    }
+    for (const window of liveWindows()) {
+      try {
+        window.webContents.send(OPEN_EXTERNAL_SETTLED_CHANNEL, { requestId: record.requestId });
+      } catch (error) {
+        logger.warn('打开外部应用申请撤回广播失败', {
+          requestId: record.requestId,
+          error: errorText(error),
+        });
+      }
+    }
+  }
+}
 
 function denied(
   reason: Extract<PermissionDecision, { kind: 'deny' }>['reason'],
@@ -375,6 +540,7 @@ async function request(input: PermissionAskInput, agentName: string | null): Pro
       const timer = setTimeout(() => settle(entry, denied('timeout', '权限申请已超时'), true), PERMISSION_WAIT_MS);
       timer.unref?.();
       const entry: Entry = {
+        kind: 'tool_gate',
         view,
         key,
         timer,
@@ -465,7 +631,8 @@ function findPendingForRow(rowId: string, permissionRequestId: string): Entry | 
   for (const entry of entriesByKey.values()) {
     if (entry.view.humanRequestId === rowId) return entry;
   }
-  return entriesByRequest.get(permissionRequestId);
+  const direct = entriesByRequest.get(permissionRequestId);
+  return isGateEntry(direct) ? direct : undefined;
 }
 
 /**
@@ -530,10 +697,31 @@ export function resolvePendingByChildExit(childKey: string): void {
   }
 }
 
+/** 把 open_external 在途记录投影成统一待审批视图（与 tool_gate 同列表合并展示） */
+function openExternalPendingView(record: OpenExternalPendingRecord): PermissionPendingView {
+  const payload = record.payload;
+  return {
+    kind: 'open_external',
+    requestId: record.requestId,
+    sessionId: record.sessionId,
+    workspaceId: record.workspaceId,
+    streamSessionId: '',
+    toolName: REQUEST_OPEN_EXTERNAL_TOOL_NAME,
+    resource: { kind: 'open_external', targets: [] },
+    scopes: payload.scopes,
+    childKey: record.childKey,
+    createdAt: Math.max(0, payload.expiresAt - OPEN_EXTERNAL_WAIT_MS),
+    agentName: payload.agentName,
+    command: payload.target,
+  };
+}
+
 export function listPendingPermissions(sessionId?: string): PermissionPendingView[] {
-  return [...entriesByKey.values()]
-    .map((entry) => entry.view)
-    .filter((view) => sessionId === undefined || view.sessionId === sessionId);
+  const gateViews = [...entriesByKey.values()].map((entry) => entry.view);
+  const openViews = allOpenExternalPending().map(openExternalPendingView);
+  return [...gateViews, ...openViews]
+    .filter((view) => sessionId === undefined || view.sessionId === sessionId)
+    .sort((a, b) => a.createdAt - b.createdAt);
 }
 
 export function hasPendingPermissionForStream(streamSessionId: string): boolean {
@@ -583,8 +771,12 @@ export function __resetPermissionServiceForTest(): void {
   for (const entry of [...entriesByKey.values()]) {
     settle(entry, denied('runtime-exit', '权限服务已重置'), true);
   }
+  for (const entry of [...entriesByRequest.values()]) {
+    if (entry.kind === 'open_external') clearTimeout(entry.record.timer);
+  }
   entriesByKey.clear();
   entriesByRequest.clear();
+  onceOpenExternalLeases.clear();
 }
 
 function grantView(grant: PermissionGrant): {
@@ -623,6 +815,10 @@ function ruleSummary(rule: PermissionRule): string {
 function bindIntegrationHooks(): void {
   setPermissionSessionCleanupHook((sessionId) => {
     clearPendingPermissionOnDeny(sessionId, []);
+    clearOnceOpenExternal(sessionId);
+    openExternalSessionCleanupHook?.(sessionId);
+    // 兜底：open-external.ts 未装载（或无钩子）时也把该会话的 open_external pending 结算掉
+    settleOrphanOpenExternalPendingForSession(sessionId);
   });
   setPermissionPendingHooks({
     list: (sessionId) =>

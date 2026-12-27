@@ -268,6 +268,12 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     expectNet('off');
     // darwin seatbelt 允许时 tag 末尾追加 /open；linux bwrap 不追加
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off${IS_DARWIN ? '/open' : ''}`);
+    if (IS_DARWIN) {
+      // 允许态 profile 不渲染三条 mach-lookup 拒绝服务
+      expect(lastProfile).not.toContain('com.apple.coreservices.quarantine-resolver');
+      expect(lastProfile).not.toContain('com.apple.lsd.mapdb');
+      expect(lastProfile).not.toContain('com.apple.lsd.modifydb');
+    }
   });
 
   it('桥查询成功 → 透传应答里的 openExternal=false（设置 always 也不由子进程擅自推导为允许）', async () => {
@@ -281,6 +287,7 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     });
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off`);
     expect(result).not.toContain('/open');
+    if (IS_DARWIN) expect(lastProfile).toContain('com.apple.lsd.mapdb');
   });
 
   it('payload 形状锁：effective 桥返回 {netOn, extraDirs} 两键（v2.5 toolchainOn 字段防复活）', async () => {

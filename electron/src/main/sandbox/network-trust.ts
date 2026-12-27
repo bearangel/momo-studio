@@ -23,6 +23,7 @@ import { getSandboxSettings } from './settings';
 import type { SandboxWritePolicy } from './types';
 import { getGrantedDirs } from './write-grant';
 import { isOpenExternalAllowed } from './open-state';
+import { consumeOnceOpenExternal } from './permissions/service';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession } from '../storage/sessions/repo';
 import { getWorkspace } from '../workspace/crud';
@@ -144,7 +145,10 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // 通配规则无法安全翻译为 Seatbelt 路径过滤器，仅在工具层求值。
     const extraDirs = getGrantedDirs(sessionId, workspaceId).filter((dir) => !isProtectedTarget(normalized(dir)));
     // 优先采用真实会话的工作空间；无会话归属时兼容请求载荷中的工作空间。
-    const openExternal = isOpenExternalAllowed(sessionId, workspaceId);
+    // 「只这一次」租约查询即消费（对应下一条 bash spawn；无会话不参与也不消耗）；
+    // 即便同时存在持久 allow 也先消费一次租约。
+    const once = sessionId !== null ? consumeOnceOpenExternal(sessionId) : false;
+    const openExternal = isOpenExternalAllowed(sessionId, workspaceId) || once;
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
     return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal, protectedAllowPaths, grantWriteAllowPaths, workspaceProtectedPaths, ruleWriteAllowPaths, ruleWriteDenyPaths } };
   } catch (err) {

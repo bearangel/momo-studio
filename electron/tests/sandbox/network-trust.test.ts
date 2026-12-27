@@ -34,6 +34,11 @@ import {
 import { grantSessionOpen } from '../../src/main/sandbox/open-grant';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { addPermissionGrant, appendUserRule } from '../../src/main/sandbox/permissions/store';
+import {
+  consumeOnceOpenExternal,
+  grantOnceOpenExternal,
+  __resetPermissionServiceForTest,
+} from '../../src/main/sandbox/permissions/service';
 import { buildPolicy } from '../../src/main/sandbox/policy';
 import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
 import { canonicalPath } from '../../src/main/sandbox/permissions/canonical-path';
@@ -57,10 +62,12 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
   __clearWriteGrantsForTest();
+  __resetPermissionServiceForTest();
   __setSandboxSettingsForTest(settings('strict', 'allow'));
 });
 afterEach(() => {
   __setSandboxSettingsForTest(null);
+  __resetPermissionServiceForTest();
   __clearWriteGrantsForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -387,5 +394,83 @@ describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
       ok: true,
       payload: { netOn: true, extraDirs: [], writePolicy: 'confined', openExternal: false, ...emptyProtection },
     });
+  });
+});
+
+// 一次性命令租约（2026-12-26 设计 §8.2）：effective 查询即消费，对应下一条 bash spawn。
+describe('effective openExternal 一次性租约（once）', () => {
+  function seedStream(streamSessionId: string, sessionId: string, workspaceId = 'ws-once'): void {
+    const db = getDb();
+    db.prepare('INSERT OR IGNORE INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run(workspaceId, '一次性测试', '/tmp/none', 'owner');
+    db.prepare('INSERT OR IGNORE INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run(sessionId, workspaceId, '一次性会话', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(`m-${streamSessionId}`, sessionId, 'agent-x', 'message', '', streamSessionId, Date.now(), Date.now());
+  }
+  const effective = (streamSessionId: string, workspaceId?: string) =>
+    handleNetTrustOp({
+      type: 'net-trust-op',
+      requestId: 'once-effective',
+      op: 'effective',
+      streamSessionId,
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+    });
+
+  it('once 租约：首次 effective 为 true 并消费，第二次 false；不同聊天会话互不影响', async () => {
+    seedStream('ss-once-a', 's-once-a');
+    seedStream('ss-once-b', 's-once-b');
+    grantOnceOpenExternal('s-once-a');
+    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    grantOnceOpenExternal('s-once-b');
+    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: false } });
+  });
+
+  it('持久 allow 同时存在也先消费一次 once 租约', async () => {
+    seedStream('ss-once-p', 's-once-p');
+    addPermissionGrant('session', 's-once-p', { effect: 'allow', resource: { kind: 'open_external' } });
+    grantOnceOpenExternal('s-once-p');
+    expect(await effective('ss-once-p')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(consumeOnceOpenExternal('s-once-p')).toBe(false);
+    expect(await effective('ss-once-p')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(consumeOnceOpenExternal('s-once-p')).toBe(false);
+  });
+
+  it('租约 2 分钟过期后 effective 为 false', async () => {
+    vi.useFakeTimers();
+    try {
+      seedStream('ss-once-exp', 's-once-exp');
+      grantOnceOpenExternal('s-once-exp');
+      vi.advanceTimersByTime(120_000);
+      expect(await effective('ss-once-exp')).toMatchObject({ ok: true, payload: { openExternal: false } });
+      expect(consumeOnceOpenExternal('s-once-exp')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('流解析不到会话时不消耗任何租约（run_js 无会话同口径）', async () => {
+    seedStream('ss-once-u', 's-once-u');
+    grantOnceOpenExternal('s-once-u');
+    expect(await effective('ss-unknown')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(consumeOnceOpenExternal('s-once-u')).toBe(true);
+  });
+
+  it('工作空间授权经流归属仍生效；同时有租约时也先消费一次 lease', async () => {
+    seedStream('ss-once-w', 's-once-w', 'ws-once-grant');
+    addPermissionGrant('workspace', 'ws-once-grant', { effect: 'allow', resource: { kind: 'open_external' } });
+    grantOnceOpenExternal('s-once-w');
+    expect(await effective('ss-once-w')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    // 持久 allow 已允许，但按查询即消费口径租约仍被这次 effective 消耗
+    expect(consumeOnceOpenExternal('s-once-w')).toBe(false);
+  });
+
+  it('迁移标记缺失时旧 sandboxOpenExternalPolicy=always 仍兼容 allow', async () => {
+    const db = getDb();
+    db.prepare("INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES (?, ?, datetime('now'))")
+      .run('global_settings', JSON.stringify({ sandboxOpenExternalPolicy: 'always' }));
+    db.prepare("DELETE FROM kv_store WHERE key = 'permission_legacy_migrated_v1'").run();
+    expect(await effective('ss-legacy')).toMatchObject({ ok: true, payload: { openExternal: true } });
   });
 });

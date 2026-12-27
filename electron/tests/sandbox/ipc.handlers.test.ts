@@ -56,6 +56,7 @@ import {
 } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
 import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
+import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
@@ -381,6 +382,7 @@ describe('sandbox:listOpenGrants / revokeOpenGrant（2026-12-24 打开外部应�
     const revoke = ipcHandlers.get('sandbox:revokeOpenGrant') as (e: unknown, a: unknown) => void;
     revoke(null, { sessionId: 's-open' });
     expect(isSessionOpenGranted('s-open')).toBe(false);
+    expect(isOpenExternalAllowed('s-open')).toBe(false);
     expect(list().some((r) => r.sessionId === 's-open')).toBe(false);
     expect(list().some((r) => r.sessionId === 's-ghost')).toBe(true);
 
