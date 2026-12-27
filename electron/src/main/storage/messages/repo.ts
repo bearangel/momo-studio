@@ -18,7 +18,7 @@ import { logger } from '../../logger';
 /** 消息来源：本地落盘 / Matrix 时代遗留 / hub 远端会话镜像（2026-12-25 远端会话步 1）。 */
 export type MessageRowSource = 'local' | 'matrix' | 'hub';
 
-/** insertMessage 插入后挂钩：拿到落库读回的那一行（供镜像投影等旁路消费）。 */
+/** insertMessage 插入后挂钩：拿到落库读回的那一行（供远端会话的直落行事件化旁路消费——hub/session-server-ports.ts 装的挂钩）。 */
 export type InsertMessageSink = (msg: MessageRow) => void;
 
 let insertMessageSink: InsertMessageSink | null = null;

@@ -206,14 +206,19 @@ function sessionAgentsOf(sessionId: string): SessionRemoteAgent[] {
  *   - messages = 返回事件所属消息的全部行（按 created_at 升序）
  *
  * 读查询是有界写法（终审修复波 F1）：先按「该消息的末事件 rowid > 游标」筛出还有新事件的
- * 消息（每条消息一次 idx_events_msg_seq 寻位），再只在这些消息里取游标之后的事件——成本随
- * 「游标之后的新事件数」走。改前的 `message_events e JOIN messages m … ORDER BY e.rowid`
- * 在无统计信息下每次都遍历本会话全部事件的索引条目再排序（主节点在会话「热」时每 500ms
- * 拉一次，是子节点主进程的同步工作，成本随会话总事件数线性增长）。
- * 依赖的不变量：**同一消息内 seq 与 rowid 同向**（事件只经缓冲按 seq 追加；rowid 由 SQLite
- * 取表内最大值 + 1）——「末事件（最大 seq）的 rowid」即该消息事件的最大 rowid，所以「有
- * 事件在游标之后」⟺「末事件在游标之后」。结果集与改前查询逐行等价（参照实现留在
- * tests/hub/session-server-ports.test.ts 的等价锁里）；查询计划由同文件的计划锁钉住。
+ * 消息（每条消息一次 idx_events_msg_seq 寻位），再只在这些消息里取游标之后的事件。稳态成本 =
+ * 候选消息的事件总数（每条候选消息按 message_id 走一次索引范围）：会话闲置时没有候选消息、
+ * 不碰事件索引；单条巨型消息在流式时与改前同级（20 万事件约 6ms 一页——没有改善，也不是
+ * 回退）。改前的 `message_events e JOIN messages m … ORDER BY e.rowid` 在无统计信息下每次都
+ * 遍历本会话全部事件的索引条目再排序（主节点在会话「热」时每 500ms 拉一次，是子节点主进程的
+ * 同步工作，成本随会话总事件数线性增长——闲置也一样）。
+ * 依赖的不变量：**同一消息内 seq 与 rowid 同向**（三处写者——事件缓冲落盘、
+ * agent/runtime-spawner 的直写、本文件的启动回填——都是 nextSeqForMessage 现算 MAX(seq)+1 后
+ * 追加；rowid 由 SQLite 取表内最大值 + 1）——「末事件（最大 seq）的 rowid」即该消息事件的
+ * 最大 rowid，所以「有事件在游标之后」⟺「末事件在游标之后」。结果集与改前查询逐行等价（参照
+ * 实现留在 tests/hub/session-server-ports.test.ts 的等价锁里——它的数据是按序写出来的，守不住
+ * 「将来出现乱序写者」：新增写者必须同样经 nextSeqForMessage 追加）；查询计划由同文件的计划锁
+ * 钉住。
  * 不用 `CROSS JOIN message_events`（强制按 rowid 顺序扫）：那把成本换成「游标之后所有会话
  * 的事件」——被看着的远端会话闲置、子节点在忙别的会话时，每次轮询都全扫此后别家追加的行。
  */

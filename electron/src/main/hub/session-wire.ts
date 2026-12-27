@@ -283,7 +283,10 @@ export type RemoteViewFrameKind = 'text' | 'tool' | 'user' | 'steer' | 'message'
 /**
  * 远端扩展 view 帧（协议 1.15 的 studio 侧类型镜像）：在 ViewFrame 之上加消息归属与
  * 终态字段。步 1 的数据通道不走帧——主节点按事件序号复制子节点的原始事件
- * （session.events，复制器 hub/remote-session-replicator.ts），这两个类型目前生产零消费者。
+ * （session.events，复制器 hub/remote-session-replicator.ts）。RemoteViewFrame 本身仍是子节点
+ * view.* 应答器的在用帧类型（hub/view-server.ts、hub/view-frames.ts）；没有生产消费者的是
+ * RemoteViewFrameKind 里 'message' / 'thinking' 两个扩展 kind 与 view-frames.ts 的 ext 分支
+ * （默认关闭，去留随步 2 / 步 3 的设计定）。
  */
 export interface RemoteViewFrame extends Omit<ViewFrame, 'kind'> {
   kind: RemoteViewFrameKind;
