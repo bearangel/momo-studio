@@ -226,6 +226,14 @@ beforeEach(() => {
   Object.values(sessionsRepoMocks).forEach((m) => m.mockClear());
   Object.values(messagesRepoMocks).forEach((m) => m.mockClear());
   Object.values(eventsRepoMocks).forEach((m) => m.mockClear());
+  // maxEventSeqByMessage 只在终态快照分片内同步调用（流式快照直接取后读原始事件
+  // 最大真实 seq）——once 队列会跨用例泄漏，这里显式 reset 回空 Map；
+  // listEventsForMessages 需支持按入参条件返回（流式快照用例既查 fullIds=[] 又查
+  // 流式快照原始事件），同样 reset 回默认空 Map 防止实现残留
+  eventsRepoMocks.maxEventSeqByMessage.mockReset();
+  eventsRepoMocks.maxEventSeqByMessage.mockReturnValue(new Map());
+  eventsRepoMocks.listEventsForMessages.mockReset();
+  eventsRepoMocks.listEventsForMessages.mockReturnValue(new Map());
   // once 队列会跨用例泄漏（mockClear 只清调用记录）——压缩快照 mock 全量 reset
   compactionMocks.backfillCompactSnapshots.mockReset();
   compactionMocks.backfillCompactSnapshots.mockReturnValue(new Map());
@@ -1299,6 +1307,62 @@ describe('session:getMessageEvents（展开懒拉通道，2026-12-27 Task 6）',
     expect(tool.payload.fullLength).toBe(5000);
     expect(res.events.some((e) => e.eventType === 'final')).toBe(true);
     expect(res).not.toHaveProperty('streamSnapshots');
+  });
+});
+
+describe('生产端快照 coveredThroughSeq 读序锁（2026-12-27 Task 6 修复轮 1）', () => {
+  it('流式巨型：陈旧的 maxEventSeqByMessage 不压低 coveredThroughSeq——取后读原始事件最大真实 seq', async () => {
+    const streamingRow: MessageRow = { ...msgRow, status: 'streaming' };
+    messagesRepoMocks.listRecentMessagesBySession.mockReturnValueOnce([streamingRow]);
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 99999]]));
+    // 函数开头早读的 MAX(seq) 是陈旧值 3（真实已写到 seq 5）
+    eventsRepoMocks.maxEventSeqByMessage.mockReturnValueOnce(new Map([['msg-1', 3]]));
+    const rawEvents = [
+      { id: 'e0', messageId: 'msg-1', seq: 0, eventType: 'text_delta', payload: { delta: '甲' }, createdAt: 1 },
+      { id: 'e1', messageId: 'msg-1', seq: 1, eventType: 'thinking_delta', payload: { delta: '思' }, createdAt: 2 },
+      { id: 'e2', messageId: 'msg-1', seq: 2, eventType: 'thinking_delta', payload: { delta: '考' }, createdAt: 3 },
+      { id: 'e3', messageId: 'msg-1', seq: 3, eventType: 'thinking_delta', payload: { delta: '持' }, createdAt: 4 },
+      { id: 'e4', messageId: 'msg-1', seq: 4, eventType: 'thinking_delta', payload: { delta: '续' }, createdAt: 5 },
+      { id: 'e5', messageId: 'msg-1', seq: 5, eventType: 'thinking_delta', payload: { delta: '写' }, createdAt: 6 },
+    ];
+    // fullIds 为空（快照消息不进 eventsByMessage）时返回空；流式快照原始事件直读返回 events
+    eventsRepoMocks.listEventsForMessages.mockImplementation((...args: unknown[]) => {
+      const ids = args[0] as string[];
+      return ids.includes('msg-1') ? new Map([['msg-1', rawEvents]]) : new Map();
+    });
+    const res = await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1') as {
+      eventsByMessage: Record<string, unknown>;
+      streamSnapshots: Record<string, { coveredThroughSeq: number; state: { text: string } }>;
+    };
+    expect(res.eventsByMessage['msg-1']).toBeUndefined();
+    // 快照实际折叠到 seq 5（末尾 thinking 游程压缩锚点只有 seq 1）
+    expect(res.streamSnapshots['msg-1']!.coveredThroughSeq).toBe(5);
+    expect(res.streamSnapshots['msg-1']!.state.text).toBe('甲');
+  });
+
+  it('终态巨型：同步段读到的 MAX(seq) 陈旧时仍不低于快照实际覆盖 seq（压缩快照末事件更晚）', async () => {
+    messagesRepoMocks.listRecentMessagesBySession.mockReturnValueOnce([msgRow]);
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 99999]]));
+    eventsRepoMocks.maxEventSeqByMessage.mockReturnValueOnce(new Map([['msg-1', 3]]));
+    compactionMocks.backfillCompactSnapshots.mockReturnValueOnce(
+      new Map([[
+        'msg-1',
+        [
+          {
+            id: 'e0', messageId: 'msg-1', seq: 0, eventType: 'tool_call_start',
+            payload: { callId: 'c1', toolName: 'bash', args: {} }, createdAt: 10,
+          },
+          { id: 'e5', messageId: 'msg-1', seq: 5, eventType: 'final', payload: { status: 'done' }, createdAt: 50 },
+        ],
+      ]]),
+    );
+    const res = await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1') as {
+      eventsByMessage: Record<string, unknown>;
+      streamSnapshots: Record<string, { coveredThroughSeq: number }>;
+    };
+    expect(res.eventsByMessage['msg-1']).toBeUndefined();
+    expect(res.streamSnapshots['msg-1']!.coveredThroughSeq).toBe(5);
+    expect(eventsRepoMocks.maxEventSeqByMessage).toHaveBeenCalledWith(['msg-1']);
   });
 });
 

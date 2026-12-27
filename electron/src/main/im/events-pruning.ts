@@ -165,9 +165,13 @@ export async function buildEventsByMessage(
  * 非巨型消息照旧走 eventsByMessage（最近窗口全量 / 更早终态压缩快照 / 流式全量）。
  * 两张表按 messageId 互斥。
  *
- * coveredThroughSeq 取压缩前的原始最大真实 seq（events-repo 的 MAX(seq) 分组
- * 查询）——压缩游程锚点不是覆盖边界：末尾 delta 游程的锚点 seq 小于原始最大 seq，
- * 取锚点会让已被快照覆盖的事件被渲染层误当尾部重放、正文 / thinking 重复。
+ * coveredThroughSeq 必须 ≥ state 实际折叠覆盖的所有真实 seq（语义是压缩前原始
+ * 最大真实 seq；压缩游程锚点不是覆盖边界，末尾 delta 游程的锚点 seq 小于原始最大
+ * seq，取锚点会让已被快照覆盖的事件被渲染层误当尾部重放、正文 / thinking 重复）。
+ * 读序纪律：巨型消息事件率高，降级 / 终态分片回填的 yield 期间事件缓冲的 flush 会
+ * 继续落库；早读的 MAX(seq) 可能小于之后读到的快照事件。因此流式快照直接取原始
+ * 事件读取（同一同步段）的最大真实 seq；终态快照在分片同步段内紧贴回填取
+ * MAX(seq)，再与 wire 最大真实 seq 取 max。
  */
 export async function buildWireEventsAndSnapshots(
   messages: MessageRow[],
@@ -180,7 +184,6 @@ export async function buildWireEventsAndSnapshots(
 
   // 事件总数覆盖全部消息（不只最近窗口）：巨型判定与窗口位置无关
   const counts = countEventsByMessage(ids);
-  const maxSeqs = maxEventSeqByMessage(ids);
   const snapshotIds = new Set(ids.filter((id) => (counts.get(id) ?? 0) > perMessageCap));
 
   // 其余消息按原窗口位置分类（快照消息从切片里滤掉，避免挪动窗口占位）
@@ -227,13 +230,16 @@ export async function buildWireEventsAndSnapshots(
     .map((m) => m.id);
   for (let i = 0; i < terminalSnapshotIds.length; i += BACKFILL_CHUNK) {
     const chunk = terminalSnapshotIds.slice(i, i + BACKFILL_CHUNK);
+    // MAX(seq) 与压缩快照同一同步段读取（yield 之后；两者间无 await，期间无事件落库），
+    // 再与 wire 的最大真实 seq 取 max——快照实际覆盖到的事件不会被陈旧 MAX 压低
+    const chunkMax = maxEventSeqByMessage(chunk);
     const compactedSnapshots = backfillCompactSnapshots(chunk);
     for (const messageId of chunk) {
       const events = compactedSnapshots.get(messageId) ?? [];
       const wire = wireEventsOf(events);
       const compacted = compactEventDeltas(wire);
       streamSnapshots[messageId] = {
-        coveredThroughSeq: maxSeqs.get(messageId) ?? maxRealSeq(wire),
+        coveredThroughSeq: Math.max(chunkMax.get(messageId) ?? -1, maxRealSeq(wire)),
         firstCreatedAt: events[0]?.createdAt ?? null,
         state: buildStreamSnapshotState(compacted),
       };
@@ -253,7 +259,9 @@ export async function buildWireEventsAndSnapshots(
       const wire = wireEventsOf(rawEvents);
       const compacted = compactEventDeltas(wire);
       streamSnapshots[messageId] = {
-        coveredThroughSeq: maxSeqs.get(messageId) ?? maxRealSeq(wire),
+        // 后读原始事件的最大真实 seq（与折叠同一同步段）——早读 MAX(seq) 可能陈旧，
+        // 不能压低快照实际已折叠的覆盖水位
+        coveredThroughSeq: maxRealSeq(rawEvents),
         firstCreatedAt: rawEvents[0]?.createdAt ?? wire[0]?.createdAt ?? null,
         state: buildStreamSnapshotState(compacted),
       };
