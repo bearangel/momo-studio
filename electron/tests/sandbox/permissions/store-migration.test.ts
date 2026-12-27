@@ -3,13 +3,42 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
-import { ensureLegacyPermissionMigration, getPermissionMode, listSessionGrants, listWorkspaceGrants, listAllPermissionGrants, readUserRulesDoc, revokePermissionGrant, KV_LEGACY_MIGRATED } from '../../../src/main/sandbox/permissions/store';
+import { appendUserRule, ensureLegacyPermissionMigration, getPermissionMode, listSessionGrants, listWorkspaceGrants, listAllPermissionGrants, readUserRulesDoc, revokePermissionGrant, KV_LEGACY_MIGRATED, KV_USER_RULES } from '../../../src/main/sandbox/permissions/store';
 import { getGrantedDirs } from '../../../src/main/sandbox/write-grant';
 
 let dir: string;
 let previousHome: string | undefined;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-store-')); previousHome = process.env.HOME; process.env.HOME = dir; process.env.AP_USER_DATA_DIR = dir; runMigrations(); });
 afterEach(() => { closeDb(); if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; delete process.env.AP_USER_DATA_DIR; fs.rmSync(dir, { recursive: true, force: true }); });
+it('迁移持久化模式，之后旧写域更改不再改变模式', () => {
+  const db = getDb();
+  const put = db.prepare("INSERT OR REPLACE INTO kv_store (key,value) VALUES ('global_settings',?)");
+  put.run(JSON.stringify({ sandboxWritePolicy: 'full-disk', other: 'keep' }));
+  ensureLegacyPermissionMigration();
+  const settings = JSON.parse((db.prepare("SELECT value FROM kv_store WHERE key='global_settings'").get() as { value: string }).value);
+  expect(settings).toMatchObject({ permissionMode: 'broad', other: 'keep' });
+  put.run(JSON.stringify({ ...settings, sandboxWritePolicy: 'confined' }));
+  expect(getPermissionMode()).toBe('broad');
+});
+it('超过规则上限的追加失败，原有拒绝规则及默认值完整保留', () => {
+  ensureLegacyPermissionMigration();
+  const original = { version: 1, defaults: { network: 'deny' }, rules: Array.from({ length: 500 }, (_, i) => ({ type: 'command', prefix: `cmd${i}`, effect: 'deny' })) };
+  const db = getDb();
+  db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run(KV_USER_RULES, JSON.stringify(original));
+  expect(() => appendUserRule({ type: 'open_external', effect: 'allow' })).toThrow();
+  expect(readUserRulesDoc()).toEqual(original);
+});
+it('允许追加第 500 条规则，下一条拒绝且不改变前一份文档', () => {
+  ensureLegacyPermissionMigration();
+  const db = getDb();
+  const rules = Array.from({ length: 499 }, (_, i) => ({ type: 'command', prefix: `cmd${i}`, effect: 'deny' }));
+  db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run(KV_USER_RULES, JSON.stringify({ version: 1, rules }));
+  appendUserRule({ type: 'open_external', effect: 'allow' });
+  const before = readUserRulesDoc();
+  expect(before.rules).toHaveLength(500);
+  expect(() => appendUserRule({ type: 'open_external', effect: 'deny' })).toThrow();
+  expect(readUserRulesDoc()).toEqual(before);
+});
 it('迁移后撤销不再从旧键复活', () => {
   const db = getDb();
   db.prepare('INSERT INTO kv_store (key, value) VALUES (?, ?)').run('sandbox_write_grant_session_s', JSON.stringify(['/tmp/legacy']));
@@ -31,6 +60,7 @@ it('迁移失败时不置标记，旧授权仍可列出，恢复后重试', () =
   db.exec("CREATE TRIGGER fail_permission_migration BEFORE INSERT ON kv_store WHEN NEW.key = 'permission_legacy_migrated_v1' BEGIN SELECT RAISE(ABORT, 'failed'); END");
   expect(() => ensureLegacyPermissionMigration()).not.toThrow();
   expect(db.prepare('SELECT value FROM kv_store WHERE key=?').get(KV_LEGACY_MIGRATED)).toBeUndefined();
+  expect(db.prepare("SELECT value FROM kv_store WHERE key='global_settings'").get()).toBeUndefined();
   expect(listWorkspaceGrants('w')).toHaveLength(1);
   expect(listAllPermissionGrants().workspaces.map((x) => x.workspaceId)).toContain('w');
   db.exec('DROP TRIGGER fail_permission_migration');
@@ -85,6 +115,13 @@ it('模式优先级：新值优先，非法新值回落 workspace', () => {
   const db = getDb();
   const put = db.prepare("INSERT OR REPLACE INTO kv_store (key,value) VALUES ('global_settings',?)");
   for (const [value, expected] of [[{}, 'workspace'], [{ sandboxWritePolicy: 'confined' }, 'workspace'], [{ sandboxWritePolicy: 'full-disk' }, 'broad'], [{ sandboxWritePolicy: 'full-disk', permissionMode: 'read-only' }, 'read-only'], [{ sandboxWritePolicy: 'full-disk', permissionMode: 'bad' }, 'workspace']] as const) {
+    db.prepare('DELETE FROM kv_store WHERE key = ?').run(KV_LEGACY_MIGRATED);
     put.run(JSON.stringify(value)); expect(getPermissionMode()).toBe(expected);
   }
+});
+it('旧版本已置迁移标记但没有新模式时不再读旧写域', () => {
+  const db = getDb();
+  db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run(KV_LEGACY_MIGRATED, '1');
+  db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run('global_settings', JSON.stringify({ sandboxWritePolicy: 'full-disk' }));
+  expect(getPermissionMode()).toBe('workspace');
 });

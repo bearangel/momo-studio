@@ -5,6 +5,7 @@ import { normalizePermissionMode } from './presets';
 
 export const KV_USER_RULES = 'permission_rules_user_v1';
 export const KV_LEGACY_MIGRATED = 'permission_legacy_migrated_v1';
+const MAX_RULES = 500;
 export const grantSessionKey = (id: string): string => `permission_grant_session_${id}`;
 export const grantWorkspaceKey = (id: string): string => `permission_grant_workspace_${id}`;
 export const projectTrustKey = (id: string): string => `permission_project_trust_v1_${id}`;
@@ -48,7 +49,7 @@ function validRule(v: unknown): v is PermissionRule {
 }
 function rawRules(): PermissionRulesDoc {
   const value: unknown = parse(read(KV_USER_RULES), { version: 1, rules: [] });
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.rules) || value.rules.length > 500) { console.warn('权限规则文档无效'); return { version: 1, rules: [] }; }
+  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.rules) || value.rules.length > MAX_RULES) { console.warn('权限规则文档无效'); return { version: 1, rules: [] }; }
   const rules = value.rules.filter(validRule);
   if (rules.length !== value.rules.length) console.warn('权限规则包含无效条目');
   const kinds: PermissionResourceKind[] = ['file_read', 'file_write', 'external_directory', 'command', 'network', 'open_external'];
@@ -89,17 +90,26 @@ export function ensureLegacyPermissionMigration(): void {
         for (const { id: _id, createdAt: _at, ...grant } of legacyGrants(entry[1], id)) addRaw(entry[1], id, grant);
       }
       const settings = parse<Record<string, unknown>>(read('global_settings'), {});
+      if (settings.permissionMode === undefined) {
+        settings.permissionMode = settings.sandboxWritePolicy === 'full-disk' ? 'broad' : 'workspace';
+        write('global_settings', JSON.stringify(settings));
+      }
       if (settings.sandboxOpenExternalPolicy === 'always') {
         const doc = rawRules();
-        if (!doc.rules.some((r) => r.type === 'open_external' && r.effect === 'allow')) write(KV_USER_RULES, JSON.stringify({ ...doc, rules: [...doc.rules, { id: randomUUID(), type: 'open_external', effect: 'allow' }] }));
+        if (!doc.rules.some((r) => r.type === 'open_external' && r.effect === 'allow')) {
+          if (doc.rules.length >= MAX_RULES) throw new Error('权限规则数量超过上限');
+          write(KV_USER_RULES, JSON.stringify({ ...doc, rules: [...doc.rules, { id: randomUUID(), type: 'open_external', effect: 'allow' }] }));
+        }
       }
       write(KV_LEGACY_MIGRATED, '1');
     }).immediate();
   } catch (error) { console.warn('旧权限迁移失败，将在下次重试', error); }
 }
 export function getPermissionMode(): 'read-only' | 'workspace' | 'broad' {
+  ensureLegacyPermissionMigration();
   const settings = parse<Record<string, unknown>>(read('global_settings'), {});
   if (settings.permissionMode !== undefined) return normalizePermissionMode(settings.permissionMode);
+  if (read(KV_LEGACY_MIGRATED) === '1') return 'workspace';
   return settings.sandboxWritePolicy === 'full-disk' ? 'broad' : 'workspace';
 }
 export function readUserRulesDoc(): PermissionRulesDoc {
@@ -107,7 +117,15 @@ export function readUserRulesDoc(): PermissionRulesDoc {
   if (read(KV_LEGACY_MIGRATED) !== '1' && parse<Record<string, unknown>>(read('global_settings'), {}).sandboxOpenExternalPolicy === 'always' && !doc.rules.some((r) => r.type === 'open_external' && r.effect === 'allow')) return { ...doc, rules: [...doc.rules, { type: 'open_external', effect: 'allow' }] };
   return doc;
 }
-export function appendUserRule(rule: PermissionRule): void { const doc = readUserRulesDoc(); write(KV_USER_RULES, JSON.stringify({ ...doc, rules: [...doc.rules, { ...rule, id: rule.id ?? randomUUID() }] })); }
+export function appendUserRule(rule: PermissionRule): void {
+  ensureLegacyPermissionMigration();
+  getDb().transaction(() => {
+    const doc = rawRules();
+    if (!validRule(rule)) throw new Error('权限规则无效');
+    if (doc.rules.length >= MAX_RULES) throw new Error('权限规则数量超过上限');
+    write(KV_USER_RULES, JSON.stringify({ ...doc, rules: [...doc.rules, { ...rule, id: rule.id ?? randomUUID() }] }));
+  }).immediate();
+}
 export function removeUserRuleById(id: string): boolean { const doc = readUserRulesDoc(); const rules = doc.rules.filter((r) => r.id !== id); if (rules.length === doc.rules.length) return false; write(KV_USER_RULES, JSON.stringify({ ...doc, rules })); return true; }
 function list(scope: Scope, id: string): PermissionGrant[] {
   ensureLegacyPermissionMigration(); const result = rawGrants(scope, id);

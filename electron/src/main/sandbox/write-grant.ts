@@ -7,7 +7,7 @@ import type { PermissionGrant } from './permissions/types';
 
 type Scope = 'session' | 'workspace';
 const grants = (scope: Scope, id: string): PermissionGrant[] => scope === 'session' ? listSessionGrants(id) : listWorkspacePermissionGrants(id);
-function dirs(items: PermissionGrant[]): string[] { return items.flatMap((g) => g.resource.kind === 'file_write' ? [g.resource.path] : []); }
+function dirs(items: PermissionGrant[]): string[] { return items.flatMap((g) => g.resource.kind === 'file_write' && g.match !== 'exact' ? [g.resource.path] : []); }
 export function grantWriteDirs(scope: Scope, key: string, paths: string[]): void {
   for (const dir of expandToolchainDirs(paths, os.homedir())) addPermissionGrant(scope, key, { effect: 'allow', resource: { kind: 'file_write', path: dir }, match: 'subtree', display: dir });
 }

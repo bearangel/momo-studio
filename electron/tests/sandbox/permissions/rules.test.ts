@@ -11,6 +11,21 @@ const doc = (rules: PermissionRulesDoc['rules']): PermissionRulesDoc => ({ versi
 const grant: PermissionGrant = { id: 'g', effect: 'allow', resource: { kind: 'command', command: 'git push' }, createdAt: '2026-01-01' };
 
 describe('权限规则求值', () => {
+  it('复合命令的每一段独立求值，不能用一段的允许覆盖另一段的询问或拒绝', () => {
+    const base = { home, preset: 'workspace' as const, resource: { kind: 'command' as const, command: 'git status && git push origin' } };
+    const status = { type: 'command', prefix: 'git status', effect: 'allow' } as const;
+    const push = { type: 'command', prefix: 'git push', effect: 'ask' } as const;
+    expect(evaluatePermission({ ...base, userRules: doc([status, push]) }).effect).toBe('ask');
+    expect(evaluatePermission({ ...base, sessionGrants: [grant], userRules: doc([status, push]) }).effect).toBe('allow');
+    expect(evaluatePermission({ ...base, userRules: doc([status, { ...push, effect: 'deny' }]) }).effect).toBe('deny');
+    expect(evaluatePermission({ ...base, resource: { kind: 'command', command: "echo 'unfinished" } }).effect).toBe('deny');
+  });
+  it('相对路径按工作空间或家目录解析后检查凭据硬边界', () => {
+    for (const kind of ['file_read', 'file_write', 'external_directory'] as const) {
+      expect(evaluatePermission({ home, workspaceDir, preset: 'broad', resource: { kind, path: '../.ssh/id' } })).toMatchObject({ effect: 'deny', reason: 'hard' });
+      expect(evaluatePermission({ home, preset: 'broad', resource: { kind, path: '.ssh/id' } })).toMatchObject({ effect: 'deny', reason: 'hard' });
+    }
+  });
   it('硬边界高于允许，拒绝高于授权，授权高于询问', () => {
     expect(evaluatePermission({ home, workspaceDir, preset: 'broad', resource: { kind: 'file_read', path: `${home}/.ssh/id` }, userRules: doc([{ type: 'file', op: 'read', path: `${home}/.ssh`, match: 'subtree', effect: 'allow' }]) }).reason).toBe('hard');
     const ask = { type: 'command', prefix: 'git push', effect: 'ask' } as const;

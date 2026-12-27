@@ -3,6 +3,9 @@ import os from 'node:os';
 import { evaluatePermission } from './permissions/rules';
 import { getPermissionMode, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from './permissions/store';
 
+export function evaluateOpenExternal(sessionId: string | null, workspaceId: string | null = null) {
+  return evaluatePermission({ resource: { kind: 'open_external' }, preset: getPermissionMode(), home: os.homedir(), sessionGrants: sessionId ? listSessionGrants(sessionId) : [], workspaceGrants: workspaceId ? listWorkspaceGrants(workspaceId) : [], userRules: readUserRulesDoc() });
+}
 export function isOpenExternalAllowed(sessionId: string | null, workspaceId: string | null = null): boolean {
-  return evaluatePermission({ resource: { kind: 'open_external' }, preset: getPermissionMode(), home: os.homedir(), sessionGrants: sessionId ? listSessionGrants(sessionId) : [], workspaceGrants: workspaceId ? listWorkspaceGrants(workspaceId) : [], userRules: readUserRulesDoc() }).effect === 'allow';
+  return evaluateOpenExternal(sessionId, workspaceId).effect === 'allow';
 }

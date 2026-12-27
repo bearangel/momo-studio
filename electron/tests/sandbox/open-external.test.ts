@@ -14,19 +14,6 @@ vi.mock('../../src/main/logger', async (importOriginal) => {
   return { ...actual, logger: fake, default: fake };
 });
 
-// 设置读取故障分支注入点（错误路径专项：设置读取失败时不静默放行）
-const { settingsBoom } = vi.hoisted(() => ({ settingsBoom: { value: false } }));
-vi.mock('../../src/main/sandbox/settings', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/main/sandbox/settings')>();
-  return {
-    ...actual,
-    getSandboxSettings: () => {
-      if (settingsBoom.value) throw new Error('DB 异常');
-      return actual.getSandboxSettings();
-    },
-  };
-});
-
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import {
   handleOpenExternalRequest,
@@ -56,7 +43,7 @@ import {
   listSessionOpenGrants,
 } from '../../src/main/sandbox/open-grant';
 import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
-import { appendUserRule, ensureLegacyPermissionMigration, readUserRulesDoc, removeUserRuleById } from '../../src/main/sandbox/permissions/store';
+import { addPermissionGrant, appendUserRule, ensureLegacyPermissionMigration, readUserRulesDoc, removeUserRuleById } from '../../src/main/sandbox/permissions/store';
 import { getSandboxSettings } from '../../src/main/sandbox/settings';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { markSessionReadonly } from '../../src/main/sandbox/write-blocked-emit';
@@ -82,7 +69,6 @@ beforeEach(() => {
   runMigrations();
   windows.length = 0;
   ipcMainHandleMock.mockClear();
-  settingsBoom.value = false;
   __resetOpenPendingForTest();
 });
 afterEach(() => {
@@ -224,6 +210,36 @@ describe('isOpenExternalAllowed 有效态单点（M3）', () => {
 });
 
 describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
+  it('工作空间授权按实际工作空间生效，挂卡期间新增的授权也被复核', async () => {
+    seedChat('ss-1', 'sess-1');
+    addPermissionGrant('workspace', CTX.workspaceId, { effect: 'allow', resource: { kind: 'open_external' } });
+    const w = addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    expect(w.webContents.send).not.toHaveBeenCalled();
+    expect(lastResult(send).outcome).toMatchObject({ ok: true, kind: 'allowed', already: true });
+    seedChat('ss-2', 'sess-2', '二', 'ws-other');
+    const send2 = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-2', streamSessionId: 'ss-2' }), { ...CTX, workspaceId: 'ws-other' }, send2);
+    expect(send2).not.toHaveBeenCalled();
+    addPermissionGrant('workspace', 'ws-other', { effect: 'allow', resource: { kind: 'open_external' } });
+    await __resolveOpenForTest('req-2', 'session');
+    expect(lastResult(send2).outcome).toMatchObject({ ok: true, kind: 'allowed', already: true });
+    expect(isSessionOpenGranted('sess-2')).toBe(false);
+  });
+  it('默认拒绝由统一求值器阻止申请及在途授权', async () => {
+    seedChat('ss-1', 'sess-1');
+    const w = addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    getDb().prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run('permission_rules_user_v1', JSON.stringify({ version: 1, rules: [], defaults: { open_external: 'deny' } }));
+    await __resolveOpenForTest('req-1', 'always');
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'denied' });
+    const send2 = vi.fn();
+    await handleOpenExternalRequest(commitRequest({ requestId: 'req-2' }), CTX, send2);
+    expect(lastResult(send2).outcome).toMatchObject({ ok: false, reason: 'denied' });
+    expect(w.webContents.send.mock.calls.filter((c) => c[0] === OPEN_EXTERNAL_CARD_CHANNEL)).toHaveLength(1);
+  });
   it('平台不是 darwin → 不弹卡，回 not-applicable', async () => {
     const w = addWindow();
     const send = vi.fn();
@@ -673,21 +689,14 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('设置读取失败 → 按「需要时询问」兜底仍弹卡（不静默放行），可正常拒绝', async () => {
+  it('权限库读取失败 → 拒绝，不弹卡或授予权限', async () => {
     seedChat('ss-1', 'sess-1');
     const w = addWindow();
     const send = vi.fn();
-    settingsBoom.value = true;
-    try {
-      await handleOpenExternalRequest(commitRequest(), CTX, send);
-    } finally {
-      settingsBoom.value = false;
-    }
-    expect(w.webContents.send).toHaveBeenCalledTimes(1);
-    expect(send).not.toHaveBeenCalled(); // 尚未结算（send 未收到 result）
-    await expect(__resolveOpenForTest('req-1', 'deny')).resolves.toEqual({ skipped: false });
+    getDb().exec('DROP TABLE kv_store');
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    expect(w.webContents.send).not.toHaveBeenCalled();
     expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'denied' });
-    expect(isSessionOpenGranted('sess-1')).toBe(false);
   });
 
   it('回写通道已关闭（send 抛错）→ 不崩、在途正常结算且不重复', async () => {

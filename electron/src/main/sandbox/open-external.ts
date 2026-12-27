@@ -10,10 +10,9 @@
 // 模块禁止顶层 import 'electron'）。本模块不 import agent/*——childKey 由 spawner 传入。
 import { logger } from '../logger';
 import { loadElectronApis } from '../electron-access';
-import { getSandboxSettings } from './settings';
-import { appendUserRule, readUserRulesDoc } from './permissions/store';
-import { grantSessionOpen, isSessionOpenGranted } from './open-grant';
-import { isOpenExternalAllowed } from './open-state';
+import { appendUserRule } from './permissions/store';
+import { grantSessionOpen } from './open-grant';
+import { evaluateOpenExternal } from './open-state';
 import { isReadonlySession } from './write-blocked-emit';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
@@ -44,6 +43,7 @@ interface PendingEntry {
   childKey: string;
   /** 命令所属的聊天会话（解析失败 / 跨工作空间时为 null）：取代与落地都按它判定 */
   sessionId: string | null;
+  workspaceId: string;
   timer: NodeJS.Timeout;
   send: (payload: unknown) => void;
 }
@@ -129,14 +129,12 @@ function deliverResult(
   }
 }
 
-function isGlobalAlways(): boolean {
+function safeOpenDecision(sessionId: string | null, workspaceId: string | null) {
   try {
-    getSandboxSettings();
-    return isOpenExternalAllowed(null);
+    return evaluateOpenExternal(sessionId, workspaceId);
   } catch (err) {
-    // 读失败按「需要时询问」处理（fail-safe 方向：仍然弹卡，不让请求静默放行）
-    logger.warn('打开外部应用申请读取沙箱设置失败', { error: errorText(err) });
-    return false;
+    logger.warn('打开外部应用申请读取权限失败', { error: errorText(err) });
+    return { effect: 'deny' as const, reason: 'deny' as const };
   }
 }
 
@@ -155,24 +153,6 @@ function safeGetSession(sessionId: string): SessionRow | null {
   } catch (err) {
     logger.warn('打开外部应用申请读取会话行失败', { sessionId, error: errorText(err) });
     return null;
-  }
-}
-
-function safeSessionGranted(sessionId: string): boolean {
-  try {
-    return isSessionOpenGranted(sessionId) && isOpenExternalAllowed(sessionId);
-  } catch (err) {
-    logger.warn('打开外部应用申请读取会话授权失败', { sessionId, error: errorText(err) });
-    return false;
-  }
-}
-
-function safeOpenExternalAllowed(sessionId: string | null): boolean {
-  try {
-    return isOpenExternalAllowed(sessionId);
-  } catch (err) {
-    logger.warn('打开外部应用申请读取有效态失败', { sessionId, error: errorText(err) });
-    return false;
   }
 }
 
@@ -206,8 +186,11 @@ function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenEx
  * allowed/always/already 且不写第二份状态。写入失败时抛出（调用方不结算，在途保留可重试）。
  */
 function outcomeForChoice(e: PendingEntry, choice: OpenExternalChoice): OpenExternalOutcome {
-  if (readUserRulesDoc().rules.some((rule) => rule.type === 'open_external' && rule.effect === 'deny')) return failure('denied', '打开外部应用已被权限规则拒绝。');
-  if (isGlobalAlways()) return allowed('always', true);
+  const decision = safeOpenDecision(e.sessionId, e.workspaceId);
+  if (decision.effect === 'deny') return failure('denied', '打开外部应用已被权限规则拒绝。');
+  const globalDecision = safeOpenDecision(null, null);
+  if (decision.effect === 'allow' && globalDecision.effect === 'allow') return allowed('always', true);
+  if (decision.effect === 'allow' && (e.sessionId === null || safeGetSession(e.sessionId) !== null)) return allowed('session', true);
   if (choice === 'deny') return failure('denied');
   if (choice === 'always') {
     appendUserRule({ type: 'open_external', effect: 'allow' });
@@ -220,10 +203,6 @@ function outcomeForChoice(e: PendingEntry, choice: OpenExternalChoice): OpenExte
   // 落地前复核：会话已不存在 → 不写授权键（否则留下永不清除的孤儿键）
   if (safeGetSession(e.sessionId) === null) {
     return failure('session-gone');
-  }
-  // 落地前复核（M3）：挂卡期间会话已在别处获授权 → 回 already、不重写 updated_at
-  if (safeOpenExternalAllowed(e.sessionId)) {
-    return allowed('session', true);
   }
   grantSessionOpen(e.sessionId);
   return allowed('session', false);
@@ -292,22 +271,13 @@ export async function handleOpenExternalRequest(
   const canSession = sessionId !== null;
 
   // 3. 已经允许就不再弹卡
-  try {
-    if (readUserRulesDoc().rules.some((rule) => rule.type === 'open_external' && rule.effect === 'deny')) {
-      deliverResult(send, requestId, failure('denied', '打开外部应用已被权限规则拒绝。'));
-      return true;
-    }
-  } catch (err) {
-    logger.warn('打开外部应用申请读取拒绝规则失败', { error: errorText(err) });
-    deliverResult(send, requestId, failure('denied', '无法读取权限规则，已按拒绝处理。'));
+  const decision = safeOpenDecision(sessionId, ctx.workspaceId);
+  if (decision.effect === 'deny') {
+    deliverResult(send, requestId, failure('denied', '打开外部应用已被权限规则拒绝。'));
     return true;
   }
-  if (isGlobalAlways()) {
-    deliverResult(send, requestId, allowed('always', true));
-    return true;
-  }
-  if (sessionId !== null && safeSessionGranted(sessionId)) {
-    deliverResult(send, requestId, allowed('session', true));
+  if (decision.effect === 'allow') {
+    deliverResult(send, requestId, allowed(safeOpenDecision(null, null).effect === 'allow' ? 'always' : 'session', true));
     return true;
   }
 
@@ -349,7 +319,7 @@ export async function handleOpenExternalRequest(
   }
   const timer = setTimeout(() => settle(requestId, failure('timeout')), OPEN_EXTERNAL_WAIT_MS);
   timer.unref?.();
-  pending.set(requestId, { payload, childKey: ctx.childKey, sessionId, timer, send });
+  pending.set(requestId, { payload, childKey: ctx.childKey, sessionId, workspaceId: ctx.workspaceId, timer, send });
   logger.info('打开外部应用申请已弹卡', {
     requestId,
     workspaceId: ctx.workspaceId,

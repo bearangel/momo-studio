@@ -13,10 +13,11 @@ export interface PermissionEvalInput {
 }
 export interface PermissionEvalResult { effect: PermissionEffect; reason: 'hard' | 'deny' | 'allow' | 'ask' | 'default'; hard?: HardForbiddenHit; matchedRule?: PermissionRule }
 type Context = { home: string; workspaceDir?: string; platform?: NodeJS.Platform };
-function normalized(p: string, ctx: Context): string {
+function resolved(p: string, ctx: Context): string {
   const expanded = p === '~' ? ctx.home : p.startsWith('~/') ? `${ctx.home}${path.sep}${p.slice(2)}` : path.isAbsolute(p) ? p : `${ctx.workspaceDir ?? ctx.home}${path.sep}${p}`;
-  return foldForCompare(canonicalPath(expanded), ctx.platform);
+  return canonicalPath(expanded);
 }
+function normalized(p: string, ctx: Context): string { return foldForCompare(resolved(p, ctx), ctx.platform); }
 function inside(p: string, root: string): boolean { return p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep); }
 function pathMatches(pattern: string, target: string, match: 'exact' | 'subtree', ctx: Context): boolean {
   if (!pattern.includes('*')) {
@@ -60,10 +61,10 @@ function shellWords(command: string): string[][] {
   if (escaped || quote) return [];
   pushSegment(); return segments;
 }
-function commandMatches(prefix: string, command: string): boolean {
+function commandMatches(prefix: string, command: string, segment?: string[]): boolean {
   const parsed = shellWords(prefix); const expected = parsed.length === 1 ? parsed[0] : undefined;
   if (!expected?.length) return false;
-  return shellWords(command).some((words) => expected.length <= words.length && expected.every((word, i) => word === '*' || word === words[i]));
+  return (segment ? [segment] : shellWords(command)).some((words) => expected.length <= words.length && expected.every((word, i) => word === '*' || word === words[i]));
 }
 export function permissionRuleMatches(rule: PermissionRule, resource: PermissionResource, ctx: Context): boolean {
   if (rule.type === 'file' && (resource.kind === 'file_read' || resource.kind === 'file_write')) return rule.op === (resource.kind === 'file_read' ? 'read' : 'write') && pathMatches(rule.path, resource.path, rule.match ?? 'exact', ctx);
@@ -75,19 +76,20 @@ export function permissionRuleMatches(rule: PermissionRule, resource: Permission
   }
   return rule.type === 'open_external' && resource.kind === 'open_external';
 }
-function grantMatches(grant: PermissionGrant, resource: PermissionResource, ctx: Context): boolean {
+function grantMatches(grant: PermissionGrant, resource: PermissionResource, ctx: Context, segment?: string[]): boolean {
   const g = grant.resource;
   if ((g.kind === 'file_read' || g.kind === 'file_write' || g.kind === 'external_directory') && resource.kind === g.kind) return pathMatches(g.path, resource.path, grant.match ?? (g.kind === 'external_directory' ? 'subtree' : 'exact'), ctx) && (g.kind !== 'external_directory' || resource.kind !== 'external_directory' || !g.op || !resource.op || g.op === resource.op);
-  if (g.kind === 'command' && resource.kind === 'command') return commandMatches(g.command, resource.command);
+  if (g.kind === 'command' && resource.kind === 'command') return commandMatches(g.command, resource.command, segment);
   if (g.kind === 'network' && resource.kind === 'network') return g.host.toLowerCase() === resource.host.toLowerCase() && (g.port === undefined || g.port === resource.port);
   return g.kind === 'open_external' && resource.kind === 'open_external';
 }
-function evaluate(input: PermissionEvalInput): PermissionEvalResult {
-  const { resource, preset } = input; const ctx: Context = input;
+function evaluate(input: PermissionEvalInput, segment?: string[]): PermissionEvalResult {
+  let { resource } = input; const { preset } = input; const ctx: Context = input;
   if (resource.kind === 'command' && (!resource.command.trim() || resource.command.includes('\0'))) return { effect: 'deny', reason: 'deny' };
   if (resource.kind === 'network' && (!resource.host.trim() || resource.host.includes('\0') || (resource.port !== undefined && (!Number.isInteger(resource.port) || resource.port < 1 || resource.port > 65535)))) return { effect: 'deny', reason: 'deny' };
   if ((resource.kind === 'file_read' || resource.kind === 'file_write' || resource.kind === 'external_directory') && (!resource.path.trim() || resource.path.includes('\0'))) return { effect: 'deny', reason: 'deny' };
   if (resource.kind === 'file_read' || resource.kind === 'file_write' || resource.kind === 'external_directory') {
+    resource = { ...resource, path: resolved(resource.path, ctx) };
     const hard = isHardForbiddenPath(resource.path, resource.kind === 'file_read' ? 'read' : resource.kind === 'external_directory' ? resource.op ?? 'write' : 'write', ctx);
     if (hard) return { effect: 'deny', reason: 'hard', hard };
     if (input.workspaceDir && (resource.kind === 'file_write' || (resource.kind === 'external_directory' && resource.op !== 'read'))) {
@@ -97,11 +99,11 @@ function evaluate(input: PermissionEvalInput): PermissionEvalResult {
       }
     }
   }
-  const rules = [...(input.userRules?.rules ?? []), ...(input.projectRules?.doc.rules ?? []).filter((r) => input.projectRules?.trusted || r.effect !== 'allow')].filter((r) => permissionRuleMatches(r, resource, ctx));
+  const rules = [...(input.userRules?.rules ?? []), ...(input.projectRules?.doc.rules ?? []).filter((r) => input.projectRules?.trusted || r.effect !== 'allow')].filter((r) => segment && r.type === 'command' && resource.kind === 'command' ? commandMatches(r.prefix, resource.command, segment) : permissionRuleMatches(r, resource, ctx));
   const deny = rules.find((r) => r.effect === 'deny');
   if (deny) return { effect: 'deny', reason: 'deny', matchedRule: deny };
   const allow = rules.find((r) => r.effect === 'allow');
-  if (allow || [...(input.sessionGrants ?? []), ...(input.workspaceGrants ?? []), ...(input.onceGrants ?? [])].some((g) => grantMatches(g, resource, ctx))) return { effect: 'allow', reason: 'allow', ...(allow ? { matchedRule: allow } : {}) };
+  if (allow || [...(input.sessionGrants ?? []), ...(input.workspaceGrants ?? []), ...(input.onceGrants ?? [])].some((g) => grantMatches(g, resource, ctx, segment))) return { effect: 'allow', reason: 'allow', ...(allow ? { matchedRule: allow } : {}) };
   const ask = rules.find((r) => r.effect === 'ask');
   const transform = (effect: PermissionEffect): PermissionEffect => effect === 'ask' ? input.readonly ? 'deny' : preset === 'full-allow' ? 'allow' : 'ask' : effect;
   if (ask) return { effect: transform('ask'), reason: 'ask', matchedRule: ask };
@@ -119,5 +121,12 @@ function evaluate(input: PermissionEvalInput): PermissionEvalResult {
   return { effect: transform(effect), reason: 'default' };
 }
 export function evaluatePermission(input: PermissionEvalInput): PermissionEvalResult {
-  try { return evaluate(input); } catch { return { effect: 'deny', reason: 'deny' }; }
+  try {
+    if (input.resource.kind !== 'command') return evaluate(input);
+    if (input.resource.command.includes('\0')) return { effect: 'deny', reason: 'deny' };
+    const segments = shellWords(input.resource.command);
+    if (!segments.length) return { effect: 'deny', reason: 'deny' };
+    const results = segments.map((segment) => evaluate(input, segment));
+    return results.find((result) => result.effect === 'deny') ?? results.find((result) => result.effect === 'ask') ?? results[0]!;
+  } catch { return { effect: 'deny', reason: 'deny' }; }
 }
