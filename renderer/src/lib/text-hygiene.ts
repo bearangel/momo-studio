@@ -4,6 +4,7 @@
 // 主进程无法 import renderer 源码（electron tsconfig rootDir 封死），故镜像 +
 // 双侧单测锁语义——改任意一侧必须同步另一侧（momo-boundary-rules 镜像纪律，
 // 同 stream-aggregator ↔ export-aggregator 先例）。
+// 注：`HiddenContextStripper` 为渲染层独有（增量状态机）；`stripHiddenContext` 仍与 electron 侧镜像一致。
 
 /** 完整 secrecy 块（非贪婪，跨行） */
 const SECRECY_BLOCK_RE = /<secrecy>[\s\S]*?<\/secrecy>/g;
