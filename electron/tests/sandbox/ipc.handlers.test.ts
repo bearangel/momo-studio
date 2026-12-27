@@ -58,6 +58,12 @@ import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
 import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { __resetPermissionServiceForTest, listPendingPermissions, registerPermissionIpc, requestPermission } from '../../src/main/sandbox/permissions/service';
+import { setPermissionPendingHooks } from '../../src/main/sandbox/write-blocked-emit';
+import { answerHuman } from '../../src/main/task/lifecycle-runs';
+import { listPendingBySession } from '../../src/main/storage/tasks/human-requests-repo';
+import { listWorkspaceGrants as listPermissionWorkspaceGrants } from '../../src/main/sandbox/permissions/store';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-sandbox-ipc-test-${Date.now()}`);
 
@@ -80,6 +86,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetPermissionServiceForTest();
+  setPermissionPendingHooks(null);
+  __setElectronApisForTest(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -114,6 +123,37 @@ describe('sandbox/ipc.handlers 通道注册', () => {
     expect(ipcHandlers.has('sandbox:dismissPrompt')).toBe(true);
     // 修订 B：ask 信任门通道已下线——不再注册（防幽灵复活）
     expect(ipcHandlers.has('sandbox:answerNetworkTrust')).toBe(false);
+  });
+});
+
+describe('旧授权 IPC 与统一服务接线', () => {
+  it.each(['grant', 'deny'] as const)('%s 实际处置在途请求', async (action) => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('w', '空间', path.join(tmpRoot, 'workspace'), 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s', 'w', '会话', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('m', 's', 'agent-test', 'message', '', 'stream', 'w', Date.now(), Date.now());
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] }, ipcMain: { handle: (name, fn) => { ipcHandlers.set(name, fn as unknown as (...args: unknown[]) => unknown); } } });
+    registerPermissionIpc();
+    const target = path.join(tmpRoot, 'outside', 'file');
+    const promise = requestPermission({ requestId: 'req', childKey: 'child', streamSessionId: 'stream', workspaceId: 'w', toolName: 'write_file', resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] } });
+    expect(listPendingPermissions('s')).toHaveLength(1);
+    if (action === 'grant') ipcHandlers.get('sandbox:grantWrite')!(undefined, { scope: 'session', key: 's', dirs: [target] });
+    else ipcHandlers.get('sandbox:denyWrite')!(undefined, { sessionId: 's', dirs: [target] });
+    await expect(promise).resolves.toMatchObject({ kind: action === 'grant' ? 'allow' : 'deny' });
+    expect(listPendingPermissions('s')).toEqual([]);
+  });
+  it('人工答复从生命周期入口透传 workspace 粒度', async () => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('w', '空间', path.join(tmpRoot, 'workspace'), 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s', 'w', '会话', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('m', 's', 'agent-test', 'message', '', 'stream', 'w', Date.now(), Date.now());
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] } });
+    const target = path.join(tmpRoot, 'outside', 'file');
+    const promise = requestPermission({ requestId: 'req', childKey: 'child', streamSessionId: 'stream', workspaceId: 'w', toolName: 'write_file', resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] } });
+    const row = listPendingBySession('s')[0]!;
+    expect(answerHuman(row.id, { decision: 'approve', scope: 'workspace' }, 'node')).toEqual({ disposition: 'answered' });
+    await expect(promise).resolves.toMatchObject({ kind: 'allow', scope: 'workspace' });
+    expect(listPermissionWorkspaceGrants('w')).toHaveLength(1);
   });
 });
 

@@ -12,10 +12,12 @@ import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession } from '../storage/sessions/repo';
 import { loadElectronApis } from '../electron-access';
 import { detectWriteBlocked, splitProtectedWrite } from '../agent/tools/sandbox-write-hint';
-import { readonlyDenyExcerpt } from '../hub/run-policy';
+import { __resetReadonlyForTest, isReadonlySession, recordReadonlyDenied } from './permissions/readonly';
+export { markSessionReadonly, isReadonlySession, consumeReadonlyDenied, __pushReadonlyDeniedForTest } from './permissions/readonly';
+import { insertToolGateRow } from './permissions/gate-rows';
+export { setToolGateRowSink, setToolGateHumanSink } from './permissions/gate-rows';
 import { logger } from '../logger';
 import {
-  insertHumanRequest,
   getHumanRequest,
   markExpired,
   listPendingByKind,
@@ -35,16 +37,18 @@ const COMMAND_CACHE_MAX = 100;
  */
 const pendingWriteBlocked = new Map<string, { signal: WriteBlockedSignal; at: number }>();
 const PENDING_TTL_MS = 15 * 60 * 1000;
+// 主进程装配新服务；共享模块不反向静态依赖主进程服务。
+let permissionHooks: {
+  list: (sessionId: string) => WriteBlockedSignal[];
+  grant: (scope: 'session' | 'workspace', key: string, dirs: string[]) => void;
+  deny: (sessionId: string | null, dirs: string[]) => void;
+} | null = null;
+export function setPermissionPendingHooks(hooks: typeof permissionHooks): void { permissionHooks = hooks; }
 
 /** 未决登记惰性清扫（查询路径顺带执行，不设独立计时器） */
 function sweepExpired(now: number): void {
   for (const [key, entry] of pendingWriteBlocked) {
     if (now - entry.at > PENDING_TTL_MS) pendingWriteBlocked.delete(key);
-  }
-  for (const [key, q] of readonlyDeniedBySession) {
-    const alive = q.filter((e) => now - e.at <= PENDING_TTL_MS);
-    if (alive.length === 0) readonlyDeniedBySession.delete(key);
-    else if (alive.length !== q.length) readonlyDeniedBySession.set(key, alive);
   }
   for (const [key, entry] of toolGateRowByStreamKey) {
     if (now - entry.at > PENDING_TTL_MS) toolGateRowByStreamKey.delete(key);
@@ -63,11 +67,13 @@ export function listPendingWriteBlocked(sessionId: string): WriteBlockedSignal[]
   for (const { signal } of pendingWriteBlocked.values()) {
     if (signal.sessionId === sessionId) out.push(signal);
   }
+  out.push(...(permissionHooks?.list(sessionId) ?? []));
   return out;
 }
 
 /** grantWrite 处置清除：scope 键匹配（session/ws）且授权目录与登记目录相交 */
 export function clearPendingOnGrant(scope: 'session' | 'workspace', key: string, dirs: string[]): void {
+  permissionHooks?.grant(scope, key, dirs);
   for (const [streamKey, entry] of pendingWriteBlocked) {
     const { signal } = entry;
     const scopeHit = scope === 'session' ? signal.sessionId === key : signal.workspaceId === key;
@@ -80,6 +86,7 @@ export function clearPendingOnGrant(scope: 'session' | 'workspace', key: string,
  *  相交匹配对空 dirs 恒 false，pending 滞留致 sessionWaiting 假阳）；dirs 非数组
  *  防御同全清（IPC 边界已校验，此处兜底直接调用/畸形载荷）。 */
 export function clearPendingOnDeny(sessionId: string | null, dirs: string[]): void {
+  permissionHooks?.deny(sessionId, dirs);
   const denyAll = !Array.isArray(dirs) || dirs.length === 0;
   for (const [streamKey, entry] of pendingWriteBlocked) {
     const { signal } = entry;
@@ -102,7 +109,6 @@ export function clearPendingOnDeny(sessionId: string | null, dirs: string[]): vo
 export type ToolGateAnswerLike = { decision?: string; reason?: string };
 
 /** tool_gate 请求 title 内命令摘要截断上限 */
-const TOOL_GATE_TITLE_CMD_MAX = 60;
 
 /**
  * 落库去重镜像（T13 评审必办 1）：streamKey → 已落库的 tool_gate 请求行
@@ -121,11 +127,6 @@ const toolGateRowByStreamKey = new Map<string, { requestId: string; at: number }
  * 装配在 hub/index ensureRemoteInterveneBridge（主进程），把行包成
  * RemoteInterveneEvent{kind:'request_created'} 外发。未注册 no-op。
  */
-let toolGateRowSink: ((row: HumanRequestRow) => void) | null = null;
-
-export function setToolGateRowSink(fn: ((row: HumanRequestRow) => void) | null): void {
-  toolGateRowSink = fn;
-}
 
 /**
  * tool_gate 落行 → human:changed 推送 sink（P2 S7 终审 Finding #1：inserted
@@ -134,11 +135,6 @@ export function setToolGateRowSink(fn: ((row: HumanRequestRow) => void) | null):
  * 锁），生产装配在 registerHumanIpc（主进程）：行 → emitHumanChanged →
  * pushToMainWindow。未注册 no-op。与 toolGateRowSink（hub 远端桥）互不影响。
  */
-let toolGateHumanSink: ((row: HumanRequestRow) => void) | null = null;
-
-export function setToolGateHumanSink(fn: ((row: HumanRequestRow) => void) | null): void {
-  toolGateHumanSink = fn;
-}
 
 /**
  * 写授权卡持久化（Task 13 双写）：信号产生处插 kind='tool_gate' 请求行。
@@ -158,16 +154,10 @@ export function registerToolGateRequest(signal: WriteBlockedSignal): HumanReques
         if (getHumanRequest(seen.requestId)?.status === 'pending') return null;
       }
     }
-    row = insertHumanRequest({
+    row = insertToolGateRow({
       sessionId: signal.sessionId,
-      kind: 'tool_gate',
-      title: `写授权：${signal.command.slice(0, TOOL_GATE_TITLE_CMD_MAX)}`,
-      prompt: `bash 命令需要写入以下目录，请审批：\n${signal.command}\n${signal.dirs.join('\n')}`,
-      payloadJson: JSON.stringify({
-        toolGate: { toolName: 'bash', command: signal.command, dirs: signal.dirs },
-      }),
+      toolName: 'bash', command: signal.command, dirs: signal.dirs,
       deadlineAt: Date.now() + PENDING_TTL_MS,
-      timeoutPolicy: 'deny_and_wrap',
     });
     if (key !== null) toolGateRowByStreamKey.set(key, { requestId: row.id, at: Date.now() });
   } catch (err) {
@@ -177,8 +167,6 @@ export function registerToolGateRequest(signal: WriteBlockedSignal): HumanReques
     });
     return null;
   }
-  toolGateRowSink?.(row);
-  toolGateHumanSink?.(row);
   return row;
 }
 
@@ -296,39 +284,6 @@ export function recoverOrphanToolGates(): { expired: number } {
  *  不落 kv：delegation-ports 不可侵入（T3 边界），且 getDb 惰性开真实库会污染
  *  runner 单测的隔离 DB——进程重启后回落约束段承载语义（降级可接受，事件面见
  *  task-3-report）。会话 id 唯一且量级=进程内委派数，无 TTL 必要。 */
-const readonlySessions = new Set<string>();
-
-export function markSessionReadonly(sessionId: string, on: boolean): void {
-  if (on) readonlySessions.add(sessionId);
-  else readonlySessions.delete(sessionId);
-}
-
-export function isReadonlySession(sessionId: string): boolean {
-  return readonlySessions.has(sessionId);
-}
-
-/** 即时拒事件（sessionId → 待消费摘要队列——runner 消费即清，不重复打拍） */
-const readonlyDeniedBySession = new Map<string, Array<{ excerpt: string; at: number }>>();
-
-/** 测试注入端（模拟 writeBlockedFromChildMsg 即时拒路径的 denial 登记——真实语义同形） */
-export function __pushReadonlyDeniedForTest(sessionId: string, command: string): void {
-  recordReadonlyDenied(sessionId, command);
-}
-
-function recordReadonlyDenied(sessionId: string, command: string): void {
-  const q = readonlyDeniedBySession.get(sessionId) ?? [];
-  q.push({ excerpt: readonlyDenyExcerpt(command), at: Date.now() });
-  readonlyDeniedBySession.set(sessionId, q);
-}
-
-/** 消费某会话的全部即时拒摘要（消费即清；TTL 同 pending 惰性清扫） */
-export function consumeReadonlyDenied(sessionId: string): string[] {
-  sweepExpired(Date.now());
-  const q = readonlyDeniedBySession.get(sessionId);
-  if (!q || q.length === 0) return [];
-  readonlyDeniedBySession.delete(sessionId);
-  return q.map((e) => e.excerpt);
-}
 
 /**
  * 两条上报链共用的即时拒判定与处置：readonly 命中 → 登记 denial 事件 + 广播
@@ -409,8 +364,7 @@ function resolveStreamContext(streamSessionId: string | null): {
 export function __resetInspectStateForTest(): void {
   commandByCallId.clear();
   pendingWriteBlocked.clear();
-  readonlySessions.clear();
-  readonlyDeniedBySession.clear();
+  __resetReadonlyForTest();
   toolGateRowByStreamKey.clear();
 }
 

@@ -54,6 +54,8 @@ import { setPluginEnabled } from '../../src/main/plugin/registry';
 import { AV, disablePluginIn, seedPluginAgentDef } from '../agent/availability-fixture';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
 import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { __resetPermissionServiceForTest, listPendingPermissions, requestPermission } from '../../src/main/sandbox/permissions/service';
 import {
   applyRunPolicyProduct,
   resolveAgentInstanceByNameProduct,
@@ -86,6 +88,8 @@ beforeEach(() => {
   runMigrations();
 });
 afterEach(() => {
+  __resetPermissionServiceForTest();
+  __setElectronApisForTest(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   memStore.clear();
@@ -482,6 +486,38 @@ describe('applyRunPolicyProduct 权限档位接线', () => {
     expect(row.c).toBe(0);
   });
 
+  it('readonly：清掉该会话的新权限存储授权与在途权限申请（pending 不误留）', async () => {
+    const ws = await createWorkspace(
+      { name: 'ws-ro-pending', directoryPath: path.join(tmpRoot, 'ws-ro-pending') },
+      'owner',
+    );
+    const sessionId = insertSession({ workspaceId: ws.id, title: '只读在途' }).id;
+    grantWriteDirs('session', sessionId, [path.join(tmpRoot, 'seed-ro-new')]);
+    getDb()
+      .prepare(
+        'INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('m-ro-pending', sessionId, 'agent-x', 'message', '', 'stream-ro-pending', ws.id, Date.now(), Date.now());
+    __setElectronApisForTest({
+      BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] },
+    });
+    const target = path.join(tmpRoot, 'outside-ro');
+    const pending = requestPermission({
+      requestId: 'req-ro',
+      childKey: 'child',
+      streamSessionId: 'stream-ro-pending',
+      workspaceId: ws.id,
+      toolName: 'write_file',
+      command: '写文件',
+      resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] },
+    });
+    expect(listPendingPermissions(sessionId)).toHaveLength(1);
+    applyRunPolicyProduct(sessionId, 'readonly');
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+    expect(listPendingPermissions(sessionId)).toEqual([]);
+    expect(getGrantedDirs(sessionId, null)).toEqual([]);
+  });
+
   it('sandbox：预授予镜像工作空间目录写授权（realpath 归一形态，会话级键）', async () => {
     const { sessionId, wsDir } = await seedSession();
 
@@ -584,6 +620,17 @@ describe('sessionWaitingProduct 等待信号接线', () => {
   it('防御：会话不存在 → 不炸，waiting=false', () => {
     expect(() => sessionWaitingProduct('sess-ghost')).not.toThrow();
     expect(sessionWaitingProduct('sess-ghost')!.waiting).toBe(false);
+  });
+  it('统一权限服务的未决申请出现在等待信号，且回合结束后不再显示', async () => {
+    seedWaiting({ sessionId: 's-new', streamId: 'ss-new', messageId: 'm-new', agentStatus: 'streaming' });
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] } });
+    const target = path.join(tmpRoot, 'outside');
+    const pending = requestPermission({ requestId: 'req-new', childKey: 'child', streamSessionId: 'ss-new', workspaceId: 'ws-wait', toolName: 'write_file', command: '写新文件', resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] } });
+    expect(sessionWaitingProduct('s-new')).toEqual({ waiting: true, summary: expect.stringContaining('写新文件') });
+    getDb().prepare('UPDATE messages SET status = ? WHERE id = ?').run('done', 'm-new');
+    expect(sessionWaitingProduct('s-new')).toEqual({ waiting: false, summary: '' });
+    __resetPermissionServiceForTest();
+    await pending;
   });
 });
 

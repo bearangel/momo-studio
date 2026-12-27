@@ -1,0 +1,274 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { __setElectronApisForTest } from '../../../src/main/electron-access';
+import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
+import { getHumanRequest, listPendingBySession } from '../../../src/main/storage/tasks/human-requests-repo';
+import { appendUserRule, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
+import { listPendingWriteBlocked, markSessionReadonly, setPermissionPendingHooks } from '../../../src/main/sandbox/write-blocked-emit';
+import { PERMISSION_REQUEST_TYPE, PERMISSION_RESULT_TYPE, PERMISSION_WAIT_MS } from '../../../src/main/sandbox/permissions/protocol';
+import { setToolGateHumanSink, setToolGateRowSink, insertToolGateRow } from '../../../src/main/sandbox/permissions/gate-rows';
+import { clearSessionGrants } from '../../../src/main/sandbox/write-grant';
+import { __resetPermissionServiceForTest, clearPendingPermissionOnDeny, clearPendingPermissionOnGrant, handleChildPermissionRequest, hasPendingPermissionForStream, listPendingPermissions, registerPermissionIpc, requestPermission, resolvePendingByChildExit, resolvePermissionToolGate } from '../../../src/main/sandbox/permissions/service';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-service-'));
+const previousHome = process.env.HOME;
+const handlers = new Map<string, (...args: unknown[]) => unknown>();
+const windows: Array<{ isDestroyed(): boolean; webContents: { send: ReturnType<typeof vi.fn> } }> = [];
+const resource = (target = path.join(root, 'outside', 'file')) => ({ kind: 'file_write' as const, targets: [{ display: target, canonical: target, match: 'exact' as const }] as [{ display: string; canonical: string; match: 'exact' }] });
+const input = (id = 'req-1', target?: string) => ({ requestId: id, streamSessionId: 'stream-1', workspaceId: 'ws-1', childKey: 'child-1', toolName: 'write_file', command: 'write', resource: resource(target) });
+function seed(): void {
+  const db = getDb();
+  db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('ws-1', '工作空间一', path.join(root, 'workspace'), 'owner');
+  db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('session-1', 'ws-1', '会话一', 'chat', Date.now(), Date.now());
+  db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('message-1', 'session-1', 'agent-test', 'message', '', 'stream-1', 'ws-1', Date.now(), Date.now());
+}
+function addWindow(): void { windows.push({ isDestroyed: () => false, webContents: { send: vi.fn() } }); }
+function rowId(): string { const row = listPendingBySession('session-1')[0]; if (!row) throw new Error('缺少请求行'); return row.id; }
+beforeAll(() => { process.env.HOME = root; __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => windows }, ipcMain: { handle: (channel, fn) => { handlers.set(channel, fn as unknown as (...args: unknown[]) => unknown); } } }); });
+afterAll(() => { __setElectronApisForTest(null); if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; fs.rmSync(root, { recursive: true, force: true }); });
+beforeEach(() => { process.env.AP_USER_DATA_DIR = path.join(root, 'user'); fs.mkdirSync(process.env.AP_USER_DATA_DIR, { recursive: true }); runMigrations(); seed(); windows.length = 0; handlers.clear(); });
+afterEach(() => { __resetPermissionServiceForTest(); setToolGateHumanSink(null); setToolGateRowSink(null); setPermissionPendingHooks(null); markSessionReadonly('session-1', false); vi.useRealTimers(); closeDb(); fs.rmSync(path.join(root, 'user'), { recursive: true, force: true }); delete process.env.AP_USER_DATA_DIR; });
+
+describe('权限服务', () => {
+  it('登记请求、兼容载荷并以一次性授权结算', async () => {
+    addWindow();
+    const promise = requestPermission(input());
+    const [pending] = listPendingPermissions('session-1');
+    expect(pending).toMatchObject({ kind: 'tool_gate', requestId: 'req-1', sessionId: 'session-1', workspaceId: 'ws-1' });
+    expect(pending?.scopes).toEqual(expect.arrayContaining(['once', 'session', 'workspace', 'forever']));
+    expect(hasPendingPermissionForStream('stream-1')).toBe(true);
+    const row = getHumanRequest(rowId());
+    expect(JSON.parse(row!.payloadJson!)).toMatchObject({ toolGate: { toolName: 'write_file', command: 'write', dirs: [resource().targets[0].display] }, permission: { version: 1, requestId: 'req-1', resource: resource(), scopes: pending?.scopes, expiresAt: expect.any(Number) } });
+    expect(resolvePermissionToolGate(row!.id, { decision: 'approve', scope: 'once' })).toBe(true);
+    await expect(promise).resolves.toEqual({ kind: 'allow', scope: 'once', allows: [{ path: resource().targets[0].canonical, match: 'exact' }] });
+    expect(listSessionGrants('session-1')).toEqual([]);
+    expect(listPendingPermissions()).toEqual([]);
+  });
+  it.each(['session', 'workspace', 'forever'] as const)('%s 授权落地并使下一次同资源放行', async (scope) => {
+    addWindow();
+    const promise = requestPermission(input());
+    expect(resolvePermissionToolGate(rowId(), { decision: 'approve', scope })).toBe(true);
+    await expect(promise).resolves.toMatchObject({ kind: 'allow', scope });
+    if (scope === 'session') expect(listSessionGrants('session-1')).toHaveLength(1);
+    if (scope === 'workspace') expect(listWorkspaceGrants('ws-1')).toHaveLength(1);
+    if (scope === 'forever') expect(readUserRulesDoc().rules).toEqual([expect.objectContaining({ type: 'file', op: 'write', path: resource().targets[0].canonical, match: 'exact', effect: 'allow' })]);
+    await expect(requestPermission(input('req-2'))).resolves.toMatchObject({ kind: 'allow' });
+    expect(listPendingPermissions()).toHaveLength(0);
+  });
+  it('硬边界优先拒绝；明确拒绝、只读、没有窗口均不落行', async () => {
+    addWindow();
+    await expect(requestPermission(input('hard', path.join(root, '.ssh', 'id_rsa')))).resolves.toMatchObject({ kind: 'deny', reason: 'hard' });
+    appendUserRule({ type: 'file', op: 'write', path: resource().targets[0].canonical, effect: 'deny' });
+    await expect(requestPermission(input())).resolves.toMatchObject({ kind: 'deny', reason: 'denied' });
+    markSessionReadonly('session-1', true);
+    await expect(requestPermission(input('ro'))).resolves.toMatchObject({ kind: 'deny', reason: 'readonly' });
+    markSessionReadonly('session-1', false);
+    windows.length = 0;
+    await expect(requestPermission(input('no-window', path.join(root, 'other')))).resolves.toMatchObject({ kind: 'deny', reason: 'no-window' });
+    expect(listPendingBySession('session-1')).toEqual([]);
+  });
+  it('同资源单飞，同意后两个子进程请求分别以自己的编号收到应答', async () => {
+    addWindow();
+    const send = vi.fn();
+    const ctx = { childKey: 'child-1', workspaceId: 'ws-1', agentName: '成员' };
+    const a = handleChildPermissionRequest({ ...input('one'), type: PERMISSION_REQUEST_TYPE, workspaceId: '伪造' }, ctx, send);
+    const b = handleChildPermissionRequest({ ...input('two'), type: PERMISSION_REQUEST_TYPE }, ctx, send);
+    expect(listPendingBySession('session-1')).toHaveLength(1);
+    expect(resolvePermissionToolGate(rowId(), { decision: 'approve' })).toBe(true);
+    await expect(a).resolves.toBe(true); await expect(b).resolves.toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: PERMISSION_RESULT_TYPE, requestId: 'one', decision: expect.objectContaining({ scope: 'session' }) }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: PERMISSION_RESULT_TYPE, requestId: 'two', decision: expect.objectContaining({ scope: 'session' }) }));
+  });
+  it('超时与进程退出使请求过期，兼容旧授权和拒绝清理', async () => {
+    vi.useFakeTimers(); addWindow();
+    let p = requestPermission(input()); let id = rowId();
+    await vi.advanceTimersByTimeAsync(PERMISSION_WAIT_MS);
+    await expect(p).resolves.toMatchObject({ kind: 'deny', reason: 'timeout' });
+    expect(getHumanRequest(id)?.status).toBe('expired');
+    p = requestPermission(input('exit')); id = rowId(); resolvePendingByChildExit('child-1');
+    await expect(p).resolves.toMatchObject({ kind: 'deny', reason: 'runtime-exit' }); expect(getHumanRequest(id)?.status).toBe('expired');
+    p = requestPermission(input('grant')); clearPendingPermissionOnGrant('session', 'session-1', [resource().targets[0].display]);
+    await expect(p).resolves.toMatchObject({ kind: 'allow', scope: 'session' });
+    p = requestPermission(input('deny', path.join(root, 'different'))); clearPendingPermissionOnDeny('session-1', []);
+    await expect(p).resolves.toMatchObject({ kind: 'deny', reason: 'denied' });
+  });
+  it('授权列表和撤销 IPC 校验参数并列出名称与规则', async () => {
+    addWindow(); const p = requestPermission(input()); resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'session' }); await p;
+    const workspaceTarget = path.join(root, 'outside-workspace');
+    const wsPromise = requestPermission(input('req-ws', workspaceTarget));
+    resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'workspace' });
+    await expect(wsPromise).resolves.toMatchObject({ kind: 'allow', scope: 'workspace' });
+    appendUserRule({ type: 'file', op: 'write', path: path.join(root, 'rule'), effect: 'allow' });
+    registerPermissionIpc();
+    const call = (name: string, arg?: unknown): unknown => { const fn = handlers.get(name); if (!fn) throw new Error(`缺少 ${name}`); return fn(undefined, arg); };
+    const listing = call('permissions:listGrants') as { sessions: Array<{ title: string; grants: Array<{ id: string }> }>; workspaces: Array<{ workspaceId: string; name: string; grants: Array<{ id: string }> }>; rules: Array<{ id: string }> };
+    expect(listing.sessions[0]?.title).toBe('会话一');
+    expect(listing.workspaces[0]).toMatchObject({ workspaceId: 'ws-1', name: '工作空间一' });
+    expect(listing.workspaces[0]!.grants).toHaveLength(1);
+    expect(() => call('permissions:revokeGrant', null)).toThrow();
+    expect(() => call('permissions:revokeGrant', { scope: 'global', key: 'session-1', grantId: 'x' })).toThrow('scope');
+    call('permissions:revokeGrant', { scope: 'session', key: 'session-1', grantId: listing.sessions[0]!.grants[0]!.id });
+    expect(listSessionGrants('session-1')).toEqual([]);
+    call('permissions:revokeGrant', { scope: 'workspace', key: 'ws-1', grantId: listing.workspaces[0]!.grants[0]!.id });
+    expect(listWorkspaceGrants('ws-1')).toEqual([]);
+    // 撤销后下一次同资源不再直接 allow（回到审批 pending）
+    const afterRevoke = requestPermission(input('req-after-revoke', workspaceTarget));
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(afterRevoke).resolves.toMatchObject({ kind: 'deny' });
+    call('permissions:revokeRule', { ruleId: listing.rules[0]!.id });
+    expect(readUserRulesDoc().rules).toEqual([]);
+    expect(() => call('permissions:revokeRule', null)).toThrow('权限规则参数无效');
+    expect(() => call('permissions:revokeRule', { ruleId: '不存在' })).toThrow('权限规则不存在');
+  });
+  it('旧写授权只覆盖部分目标时不得批准整个多目标申请', async () => {
+    addWindow();
+    const first = path.join(root, 'outside', 'first');
+    const second = path.join(root, 'outside', 'second');
+    const p = requestPermission({ ...input(), resource: { kind: 'file_write', targets: [first, second].map((target) => ({ display: target, canonical: target, match: 'exact' as const })) } });
+    clearPendingPermissionOnGrant('session', 'session-1', [first]);
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    expect(listSessionGrants('session-1')).toEqual([]);
+    clearPendingPermissionOnDeny('session-1', []);
+    await expect(p).resolves.toMatchObject({ kind: 'deny' });
+  });
+  it('多目标永久授权写入失败时不留下部分规则', async () => {
+    addWindow();
+    for (let i = 0; i < 499; i++) appendUserRule({ type: 'file', op: 'write', path: path.join(root, `rule-${i}`), effect: 'allow' });
+    const targets = ['first', 'second'].map((name) => { const p = path.join(root, 'outside', name); return { display: p, canonical: p, match: 'exact' as const }; });
+    const promise = requestPermission({ ...input(), resource: { kind: 'file_write', targets } });
+    resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'forever' });
+    await expect(promise).resolves.toMatchObject({ kind: 'deny', reason: 'error' });
+    expect(readUserRulesDoc().rules).toHaveLength(499);
+  });
+  it('兼容查询只包含写权限申请', async () => {
+    addWindow(); registerPermissionIpc();
+    const readPromise = requestPermission({ ...input('read-compat'), resource: { kind: 'file_read', targets: resource().targets } });
+    expect(listPendingWriteBlocked('session-1')).toEqual([]);
+    const compatTarget = path.join(root, 'outside', 'compat');
+    const writePromise = requestPermission(input('write-compat', compatTarget));
+    expect(listPendingWriteBlocked('session-1')).toEqual([
+      expect.objectContaining({ dirs: [compatTarget], command: 'write', sourceAgentName: null, sessionTitle: '会话一' }),
+    ]);
+    clearPendingPermissionOnDeny('session-1', []);
+    await Promise.all([readPromise, writePromise]);
+    expect(listPendingPermissions()).toEqual([]);
+  });
+  it('多目标任一命中硬边界拒绝整笔；任一 ask 进入卡片并列出全部目标与旧载荷', async () => {
+    addWindow();
+    const normal = path.join(root, 'outside', 'first');
+    const hard = path.join(root, '.ssh', 'id_rsa');
+    await expect(requestPermission({
+      ...input('multi-hard'),
+      resource: { kind: 'file_write', targets: [normal, hard].map((target) => ({ display: target, canonical: target, match: 'exact' as const })) },
+    })).resolves.toMatchObject({ kind: 'deny', reason: 'hard' });
+    expect(listPendingBySession('session-1')).toEqual([]);
+    const protectedPath = path.join(root, '.zshrc');
+    const pending = requestPermission({
+      ...input('multi-ask'),
+      resource: { kind: 'file_write', targets: [normal, protectedPath].map((target) => ({ display: target, canonical: target, match: 'exact' as const })) },
+    });
+    const view = listPendingPermissions('session-1')[0]!;
+    expect(view.resource.targets.map((target) => target.display)).toEqual([normal, protectedPath]);
+    const id = rowId();
+    expect(JSON.parse(getHumanRequest(id)!.payloadJson!).toolGate.dirs).toEqual([normal, protectedPath]);
+    resolvePermissionToolGate(id, { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+    expect(listPendingPermissions('session-1')).toEqual([]);
+  });
+  it('已有显式 allow 用户规则直接放行且不落行', async () => {
+    addWindow();
+    const target = path.join(root, 'outside', 'rule-allow');
+    appendUserRule({ type: 'file', op: 'write', path: target, effect: 'allow' });
+    await expect(requestPermission(input('rule-allow', target))).resolves.toEqual({
+      kind: 'allow',
+      scope: 'once',
+      allows: [{ path: target, match: 'exact' }],
+    });
+    expect(listPendingBySession('session-1')).toEqual([]);
+  });
+  it('legacy 正文 scope:session 默认落会话级授权；非 approve/deny 答返回 false 交给旧分派', async () => {
+    addWindow();
+    const p = requestPermission(input('legacy-text'));
+    expect(resolvePermissionToolGate(rowId(), { decision: 'approve', text: 'scope:session' })).toBe(true);
+    await expect(p).resolves.toMatchObject({ kind: 'allow', scope: 'session' });
+    expect(listSessionGrants('session-1')).toHaveLength(1);
+    const pending = requestPermission(input('invalid-decision', path.join(root, 'outside', 'second')));
+    expect(resolvePermissionToolGate(rowId(), { decision: 'maybe' })).toBe(false);
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+  });
+  it('旧 tool_gate 行（无 permission 载荷）返回 false 交给 legacy 处理器', () => {
+    const row = insertToolGateRow({
+      sessionId: 'session-1', toolName: 'bash', command: 'old', dirs: ['/old'], deadlineAt: Date.now() + 60_000,
+    });
+    expect(resolvePermissionToolGate(row.id, { decision: 'approve' })).toBe(false);
+    expect(listSessionGrants('session-1')).toEqual([]);
+  });
+  it('通知外发失败不使已经落库的申请变成孤儿', async () => {
+    addWindow();
+    setToolGateRowSink(() => { throw new Error('推送失败'); });
+    const promise = requestPermission(input());
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    expect(resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'once' })).toBe(true);
+    await expect(promise).resolves.toMatchObject({ kind: 'allow' });
+  });
+  it('超时发送过期通知而不是插入通知', async () => {
+    vi.useFakeTimers(); addWindow();
+    const sink = vi.fn(); setToolGateHumanSink(sink);
+    const promise = requestPermission(input());
+    await vi.advanceTimersByTimeAsync(PERMISSION_WAIT_MS);
+    await promise;
+    expect(sink.mock.calls.map((call) => call[1])).toEqual(['inserted', 'expired']);
+  });
+  it('子进程不能借用其他工作空间的流取得会话授权', async () => {
+    addWindow();
+    const send = vi.fn();
+    const promise = handleChildPermissionRequest({ ...input(), type: PERMISSION_REQUEST_TYPE }, { childKey: 'other', workspaceId: 'other-workspace', agentName: null }, send);
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ decision: expect.objectContaining({ kind: 'deny' }) }));
+    expect(listPendingPermissions()).toEqual([]);
+    await promise;
+  });
+  it('共享申请的一方退出时只拒绝该方，另一方仍可审批', async () => {
+    addWindow();
+    const first = requestPermission(input('one'));
+    const second = requestPermission({ ...input('two'), childKey: 'child-2' });
+    resolvePendingByChildExit('child-1');
+    await expect(first).resolves.toMatchObject({ kind: 'deny', reason: 'runtime-exit' });
+    expect(listPendingPermissions()).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'once' });
+    await expect(second).resolves.toMatchObject({ kind: 'allow' });
+  });
+  it('新权限请求失去等待方后不能退回旧写授权处理', async () => {
+    addWindow();
+    const promise = requestPermission(input());
+    const id = rowId();
+    resolvePendingByChildExit('child-1');
+    await promise;
+    expect(resolvePermissionToolGate(id, { decision: 'approve', scope: 'session' })).toBe(true);
+    expect(listSessionGrants('session-1')).toEqual([]);
+  });
+  it('会话授权清理撤销新存储并拒绝在途请求', async () => {
+    addWindow(); registerPermissionIpc();
+    const granted = requestPermission(input());
+    resolvePermissionToolGate(rowId(), { decision: 'approve', scope: 'session' });
+    await granted;
+    const promise = requestPermission(input('pending', path.join(root, 'other')));
+    clearSessionGrants('session-1');
+    await expect(promise).resolves.toMatchObject({ kind: 'deny' });
+    expect(listSessionGrants('session-1')).toEqual([]);
+    expect(listPendingPermissions('session-1')).toEqual([]);
+  });
+  it('所有窗口推送失败时拒绝并过期请求行', async () => {
+    windows.push({ isDestroyed: () => false, webContents: { send: vi.fn(() => { throw new Error('窗口已关闭'); }) } });
+    const promise = requestPermission(input());
+    await expect(promise).resolves.toMatchObject({ kind: 'deny', reason: 'no-window' });
+    expect(listPendingPermissions()).toEqual([]);
+    expect(listPendingBySession('session-1')).toEqual([]);
+  });
+});
