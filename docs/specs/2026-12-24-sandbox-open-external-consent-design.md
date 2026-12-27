@@ -3,6 +3,7 @@
 - 状态：设计稿，待负责人批准（独立评审已过，修订见附录 B）
 - 日期：2026-12-24
 - 分支：`feat/sandbox-open-external-consent`
+- **后续修订（2026-12-27）**：`docs/specs/2026-12-26-sandbox-permission-model-design.md`（Phase 0–1 已实施，2026-12-27）把本机制接入统一权限规则 / 四粒度审批：申请卡三按钮扩为 `拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久`（`once` 为下一条 bash 命令的一次性租约，2 分钟过期，只在 `shell-background` spawn 的 `net-trust-op effective` `consumeOpenOnce:true` 查询消费）；有效态单点改为 `evaluatePermission` + 新 store 的 `open_external` session / workspace grant 与用户 allow 规则（旧 `sandboxOpenExternalPolicy='always'` / 旧 `sandbox_open_grant_session_*` 仅通过一次性懒迁移兼容；设置页「打开外部应用」单选经 `permissions:setOpenExternalPolicy` 读写用户规则，`sandboxOpenExternalPolicy` 不再作为授权依据）；在途表迁入 `permissions/service.ts` 统一 pending 管理（保留 `open-external:settled` 撤回通道）；仍由 macOS 三条 `mach-lookup` deny 默认拦、允许时 `/open` tag 与不渲染 deny 语义不变。本设计的其它条款（申请工具恒注入、无窗口 / 只读 / 超时 / supersede、交付文案等）在 Phase 1 沿用，冲突以新设计为准（§15 / §18）。
 - 上游设计：
   - `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md`——四条核心（§3）、已知边界（§12）、附录 B 的 B12 第 10 条（沙箱内 `open -a` 能启动应用，待负责人定）。**本设计就是那条的裁定。**
   - `docs/specs/2026-11-05-sandbox-full-disk-write-design.md`——设置页「文件写入范围」与「开启整台电脑先二次确认」的先例。

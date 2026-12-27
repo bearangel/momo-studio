@@ -1,7 +1,7 @@
 # 沙箱权限模型重构（三层权限模型）设计
 
 - 日期：2026-12-26
-- 状态：**已批准（2026-12-27）；Phase 0–1 实施计划见 `docs/plans/2026-12-27-sandbox-permission-model-p1.md`（Phase 2 / 3 另案计划）**
+- 状态：**已批准（2026-12-27）；Phase 0–1 已实施（2026-12-27）**；Phase 2 / 3 另案计划（§14.2；实施期修订与已知限制见 §6.2、§6.5、§15、§18）
 - 分支：`feat/sandbox-permission-model`（基于 main `9118c755`）
 - 上游与相关设计：
   - `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` — 现行核心「默认放行、只拒四条核心」（本设计在其上重排：硬核心收窄为三类不可协商硬边界，其余改为可审批）
@@ -168,25 +168,28 @@
 
 **Seatbelt 固定顺序（唯一真相源；`macos.ts` 文件头与快照锁逐条同步）**
 
+> 实施期修订（2026-12-27，Task 6 及验收修复波）：为同时满足「显式 deny 压过所有 allow」「`/usr/local` 例外不放开 confined 未授权写入」「`/usr/local` 之下受保护配置仍受保护」，实际顺序调整为下方 15 段（原设计草稿 14 段中受保护配置 deny/批准 allow 与显式规则 deny 的次序按此修订；`macos.ts` 快照锁与原则锁已按此落地）。
+
 | 序号 | 段 | 规则形态 | 说明 |
 |---|---|---|---|
 | 1 | 版本 / 默认 | `(version 1)`、`(allow default)` | `allow default` 恒居首 |
 | 2 | 写域基线 | read-only / confined：`(deny file-write* (subpath "/"))`；full-disk：无此行 | `broad` 靠默认放行 |
-| 3 | 一般写 allow | workspace、tmp、`/private/tmp`、`/dev/null`、`/dev/ptmx`、`/dev/ttys*`（read-only 只留 tmp 与设备，不含 workspace）；一般授权根 / 外部目录 / 规则 allow 的普通路径 / 一次性 allow | 动态路径一律在此段 |
-| 4 | 受保护配置 deny | 自启动 22 条 + `~/.gitconfig` + 工作空间解析出的 git hooks / config 目录与文件（`subpath` / `literal`） | 在一般写 allow **之后**——`较宽` 或宽授权根（如 `~`）盖不住它们 |
-| 5 | 受保护配置批准 allow | scope grant / 规则 / 一次性批准产出的 `literal`（文件）/ `subpath`（目录） | 在受保护 deny **之后**——只有批准的目标被放开，其它受保护条目仍拒 |
-| 6 | H2 系统目录写 deny | 现行 darwin 7 条系统目录 `(deny file-write* (subpath ...))`，**所有模式都渲染** | 硬边界；即使上面第 3 段出现过宽 allow 根也压得住 |
-| 7 | `/usr/local` re-allow | `(allow file-write* (subpath "/usr/local"))` | 紧跟 H2 之后的显式例外（Intel Homebrew / 手装工具） |
-| 8 | H1 凭据目录 | `(deny file-read* (subpath ...))` + `(deny file-write* (subpath ...))` | 硬边界；读、写都在所有 allow 之后，永远不会被放宽 |
-| 9 | H4 `.momo` | `(deny file-write* (subpath "<workspace>/.momo"))` + `(deny file-write-create/unlink/rename ... (literal "<workspace>/.momo"))`（操作名以探针为准） | 硬边界；整棵子树（含规则文件与目录自身结构操作），不可批准 |
-| 10 | 祖先结构性 deny | `~`、`~/Library`、`~/.config`、`~/.config/fish` 各条操作级 deny（§6.6） | 硬边界；可在全部 allow 之后 |
-| 11 | 硬操作 deny | `(deny sysctl-write)`、`(deny mach-priv-task-port)` | 仅 Task 0 探针通过时渲染（§6.5） |
-| 12 | 信号 / Apple Events | `(deny signal)` → `(allow signal (target self) (target children) (target same-sandbox))`；`(deny appleevent-send)` | 顺序不可换（先拒再放三目标） |
-| 13 | mach-lookup（open） | 未允许时三条 `(deny mach-lookup (global-name ...))`；允许时不渲染 | 位置固定在 Apple Events 之后、network 段之前 |
-| 14 | 网络段（恒为最后一段） | `deny`：`(deny network*)`；`mediated`：`(deny network*)` 后追加 loopback / 代理端口的放行；`unrestricted`：无 | 受域名约束模式的例外 allow 跟在 `(deny network*)` 之后（此前的「deny network* 恒最后一条」更新为「network 段恒最后一段」；快照锁同步改） |
+| 3 | 一般写 allow（非 `/usr/local`） | workspace、tmp、`/private/tmp`、`/dev/null`、`/dev/ptmx`、`/dev/ttys*`（read-only 只留 tmp 与设备，不含 workspace）；confined 动态 extraWriteDirs；用户规则 allow 路径（`ruleWriteAllowPaths`）与普通精确授权（`grantWriteAllowPaths`）中**不在 `/usr/local` 下**的路径 | 动态路径一律在此段；通配 glob 规则不编译进 profile（由工具层求值），硬边界路径在编译前被过滤；宽祖先（`/`、`~`）留在本段而不能覆盖后续 H2 |
+| 4 | H2 系统目录写 deny | 现行 darwin 7 条系统目录 `(deny file-write* (subpath ...))`，**所有模式都渲染** | 硬边界；即使第 3 段出现过宽 allow 根也压得住 |
+| 5 | `/usr/local` 例外与批准 | full-disk 时渲染 `(allow file-write* (subpath "/usr/local"))`（无条件例外，保留现行 Intel Homebrew / 手装工具行为）；**confined / read-only 不渲染无条件 `/usr/local` allow**，只把 `extraWriteDirs` / `ruleWriteAllowPaths` / `grantWriteAllowPaths` 中等于或位于 `/usr/local` 之下的明确允许路径按 `literal`（exact）/ `subpath`（subtree）渲染在此段 | 保证 confined 下 PATH 目录仍按 §7.2 走审批、不因例外提前放行；`/usr/local` 之下的受保护配置由后续第 6/7 段压住；祖先授权（`/`、`~`）不映射到 `/usr/local` |
+| 6 | 受保护配置 deny | 自启动 22 条 + `~/.gitconfig` + 工作空间解析出的 git hooks / config 目录与文件（`subpath` / `literal`）；条目与其符号链接落点（`canonicalPath`）一并保护 | 在 `/usr/local` 例外与批准之后——例外或宽授权根（如 `~`）盖不住受保护条目；`workspaceProtectedPaths` 不参与反向祖先判定（避免工作空间根误报） |
+| 7 | 受保护配置批准 allow | scope grant / 规则 / 一次性批准产出的 `literal`（文件）/ `subpath`（目录），路径与条目 canonical 化 | 只有对准受保护条目自身 / 之内的 allow 生效；更宽祖先 allow 不放开受保护条目（`rules.ts`、`WorkspaceFS`、profile 三处一致） |
+| 8 | 用户显式写拒绝 | 用户 `file_write` deny 规则的 `literal` / `subpath` 路径（已过硬边界过滤） | 排在全部 allow（含 `/usr/local` 例外、受保护批准）之后——显式 deny 压过它们 |
+| 9 | H1 凭据目录 | `(deny file-read* (subpath ...))` + `(deny file-write* (subpath ...))` | 硬边界；读、写都在所有 allow 之后，永远不会被放宽 |
+| 10 | H4 `.momo` | `(deny file-write* (subpath "<workspace>/.momo"))` + `(deny file-write* (literal "<workspace>/.momo"))`，目录项与其 `canonicalPath` 落点同时渲染（悬空 / 现存符号链接） | 硬边界；整棵子树与目录自身结构操作，不可批准；Task 1 探针结论保留 literal 形态 |
+| 11 | 受保护项父目录与祖先 deny | 工作空间 git 受保护条目的直接父目录（如 `<ws>/.git`、worktree gitdir、外部 hooksPath 父目录）各 `(deny file-write-create (literal P))` + `(deny file-write-unlink (literal P))`（防整目录换位）；`~`、`~/Library`、`~/.config`、`~/.config/fish` 各 `(deny file-write* (literal ...))`（Task 1 `ANCESTOR_DENY_MODE='literal'` 回退，保留 §6.6 误伤） | 硬边界；在全部 allow 之后；父目录结构性拒绝不拦 `.git` 内部正常 Git 写与获批 hooks/config 写入 |
+| 12 | 硬操作 deny | `(deny sysctl-write)`、`(deny mach-priv-task-port)` | 按 Task 1 探针结论两项均为 `false`，不渲染（§17） |
+| 13 | 信号 / Apple Events | `(deny signal)` → `(allow signal (target self) (target children) (target same-sandbox))`；`(deny appleevent-send)` | 顺序不可换（先拒再放三目标） |
+| 14 | mach-lookup（open） | 未允许时三条 `(deny mach-lookup (global-name ...))`；允许时不渲染 | 位置固定在 Apple Events 之后、network 段之前 |
+| 15 | 网络段（恒为最后一段） | `deny`：`(deny network*)`；`mediated`：`(deny network*)` 后追加 loopback / 代理端口的放行；`unrestricted`：无 | 受域名约束模式的例外 allow 跟在 `(deny network*)` 之后（「network 段恒最后一段」；快照锁同步） |
 
-- 快照锁 + 原则锁同步更新：allow 行只允许 `(allow default)`、写域 / 设备放行、`(allow file-write* ...)`（一般与受保护批准）、`(allow signal ...)`、H2 的 `/usr/local` 例外、网络 mediated 的 loopback 例外；其余 allow 形态仍是红线。
-- 硬边界 deny 位于第 6–11 段，全部在 `allow default`、写 allow、受保护批准 allow 之后；没有任何操作能通过规则 / 审批把这几段删掉或前移。
+- 快照锁 + 原则锁同步更新：allow 行只允许 `(allow default)`、写域 / 设备放行、`(allow file-write* ...)`（一般、用户规则、精确授权与受保护批准）、`(allow signal ...)`、H2 的 `/usr/local` 例外、网络 mediated 的 loopback 例外；其余 allow 形态仍是红线。
+- 硬边界 deny 位于第 4、6、8–12 段，全部在 `allow default`、写 allow、`/usr/local` 相关的允许、受保护批准 allow 之后；没有任何操作能通过规则 / 审批把这几段删掉或前移。文件工具侧（不经 OS 沙箱）在 `permission-gate.ts` 与 `WorkspaceFS` 中执行同一套判定：H1/H2/H4 与受保护配置祖先（`autostartProtectedAncestorDirs` + `/`）先硬拒（不调桥），`.git` 非受保护内部直接拒，受保护条目 forward 命中走 ask 且只接受锚定在条目自身 / 之内的 allow 精度；`isProtectedWritePath` 旧第二份拷贝已删除。
 
 ### 6.3 拒绝时的模型提示
 
@@ -213,7 +216,7 @@
 
 - **`iokit-open` 全类放行**：接受（硬件访问面与普通应用相同；GPU / 硬件编码刚需，收窄很脆）。设计文档记「负责人已接受」（待确认）。
 - **`sysctl-write`、`mach-priv-task-port`**：作为硬边界收紧候选，进入 Task 0 探针（§14.1）：在真实 seatbelt 上验证加 `(deny sysctl-write)` / `(deny mach-priv-task-port)` 后常用命令（与 12-24 探针 E8 同一套 14 条 + GPU 探针）行为不变；通过则在 macOS profile 硬边界段加拒，不通过则保留 `(allow default)` 带出来的放行并记录「知悉」。
-- **`/usr/local` 例外**：保留（Intel Homebrew / 手装工具；现行 `FULL_DISK_WRITE_REALLOW`，Linux 同样）。本设计把它列为 H2 的显式白名单例外；若负责人要求也纳入硬拒，移除 re-allow 并把工具装到 `/usr/local` 改成审批（默认不建议，见 §16）。
+- **`/usr/local` 例外**：保留（Intel Homebrew / 手装工具；现行 `FULL_DISK_WRITE_REALLOW`，Linux 同样）。本设计把它列为 H2 的显式白名单例外；若负责人要求也纳入硬拒，移除 re-allow 并把工具装到 `/usr/local` 改成审批（默认不建议，见 §16）。**实施期修订（2026-12-27）**：无条件 `/usr/local` re-allow 只在 full-disk（整台电脑 / 较宽）渲染；confined / read-only 下 `/usr/local` 仍按 §7.2 走 ask / 批准，仅把等于或位于 `/usr/local` 之下的明确允许路径渲染在 H2 之后（避免普通 PATH 目录审批未做就被例外放行）；`/usr/local` 之下的受保护配置条目仍受受保护 deny 约束（受保护 deny 段排在例外之后，见 §6.2）。
 - **凭据外的读**：`~/.docker` 读保持开放（2026-12-19 裁定接受 Docker 守护进程副作用）；`~/.gitconfig` 不在 H1，转入受保护可审批（§7.4）。
 
 ### 6.6 祖先目录 literal deny 误伤（第 5 项）
@@ -656,7 +659,16 @@ interface PermissionRequest {
 9. **文件工具外部读取**：`WorkspaceFS` 的新增 allow 根 / 精确路径是逻辑权限闸，底层搜索 / 文件索引仍只索引 workspace；搜索工具只对已索引目录生效（读单文件 / 列目录可经闸放行）。
 10. **browser 工具**：保留原有域名白名单 / 黑名单与信任门，不接统一 network 规则（首期）；用户可能看到两套域名配置，文档写明。
 11. **hub / 远程**：远程 `task.answer` 仍只有 approve/deny，approve 落会话级（scope 扩展需等 hub 协议字段）；跨节点新规则 / 用户规则不同步（沿用 mirror 白名单）；full-allow 仅本机会话。D1 的分类器依赖错误文案与路径提取，极端自定义报错（不按常见格式输出被拦路径）可能抽不到目标 → 不弹卡、只给固定说明（方向保守：宁可无卡也不错弹孤儿卡）。
-12. **祖先细化与 sysctl / mach 收紧** 以 Task 0 探针为准：不通过则回退现状并在文档记为已知限制 / 知悉项。
+12. **祖先细化与 sysctl / mach 收紧** 以 Task 0 探针为准：不通过则回退现状并在文档记为已知限制 / 知悉项。**Phase 0 结论**：`ANCESTOR_DENY_MODE='literal'`（保留 §6.6 误伤；Task 12 真机复核仍保留）、`HARD_OPERATION_DENIES={sysctlWrite:false,machPrivTaskPort:false}`（§17）。
+13. **Phase 1 未暴露 `permissionMode` 写入口（Phase 2 边界）**：设置页「整台电脑 / 仅工作空间」在 Phase 1 仍只写旧 `sandboxWritePolicy`（bash 写域照旧生效），文件工具权限闸按 `getPermissionMode()` 读取的 `permissionMode` 求值——旧键迁移时被一次性快照为 `workspace` / `broad`，此后切换设置页写域不会改变 `permissionMode`，文件工具普通外部写可能仍询问；`只读 / 较宽 / 完全放行（会话级）` 的 UI 与写入口、项目规则文件 / 信任 UI、规则 CRUD UI、网络域名代理均归 Phase 2 / 3（隔离验收范围外观察已记入 report）。
+14. **专用 `permission:settled` 广播未新增**：tool_gate 卡片的结算撤回沿用既有 `human:changed` 行状态推送（`answerHuman` / 超时过期通知），外部应用卡片沿用 `open-external:settled`；没有单独 `permission:settled` 通道。多窗口 / 面板刷新以 human_requests 行为准；后续 Phase 2 统一事件面时再评估补通道。
+15. **文件工具审批后的 Read-before-Edit（D1 修复，`5ff2d960`）**：仅对本次权限闸判定为「需授权目标」（受保护配置 forward 命中或工作空间外 canonical）的既有文件，在 gate allow 后以工具刚读到的旧内容为 `ReadTracker` 播种基线（`write_file` / `edit_file` / `apply_patch` 逐目标 / `office_copy`）；普通工作空间既有文件仍保留未读拒绝（`文件未读取…`）与读后漂移指纹守门；子 agent（`parentStreamSessionId` 非空）仍不播种、永远拒绝编辑；审批后的读账本会随会话写入 `session_file_reads`，跨重启视为已读（与 `read_file` 记账同语义）。
+16. **文件工具卡片 diff 预览（D2 修复，`5ff2d960` + Task 11 遗留 Minor）**：既有受保护 / 外部文本文件经 `safeReadTextPreviewForDiff` 原始只读预览生成真实 diff（先查硬边界读/写、跳过 `.git` 非受保护内部、仅普通文件 ≤512KiB、NUL / 非法 UTF-8 视为二进制）；H1 凭据 / 系统目录 / `.momo` / `.git/index` 等不读取内容。残留：二进制占位按 `write_file` / `edit_file` 无 diff 的启发式显示，`edit_file` `oldStr` 未命中或密文 / 不可读时也可能落「二进制文件，无法展示文本差异。」；`buildEditFileDiff` 大文件仍先读完整旧内容（无字节上限）；diff 截断文案不显示剩余行数；`---` / `+++` 头行被染成增删色；无 `diffUnavailableReason` / 二进制标志字段。
+17. **设置页授权列表（D3 修复，`61f186a7`）**：`listAllPermissionGrants` 过滤 `grants.length === 0` 的空组、renderer 再做防御过滤；撤销写空的 `permission_grant_*` 键行仍保留 `[]`（既有 `ipc.handlers` 契约与回滚安全；UI 不再显示空分组，清理时随会话 / 工作空间删除）；旧 `sandbox_*` 旧键保留不删供回滚；legacy 迁移来的授权撤销后同样不重读旧键。
+18. **设置页 / 审批面 UI 实现期 Minor**：确认弹窗按钮沿用既有 `variant="danger"` 实心红（预览静态稿为描边红；`compact` 只改内距 / 宽度）；受保护配置卡资源类型标签显示「文件写入」（协议无 `protected` 标志，无法显示静态稿的「受保护配置文件写入」）；外部应用卡 `只这一次` 按真实 `scopes` 禁用（无会话时不提供 once，静态稿画为可用）；无 `permissions:*` preload 通道名契约锁（仅 preload / main 字面量核对 + 现有 preload-open-external 契约测试）；设置页重拉叠加快速操作无请求序号闸；用户规则 `ask` 标签文案「永久询问 · …」；`external_directory` 带命令时标签措辞同 `file_write`；用户规则列表从 `summary` 前缀解析展示。
+19. **文件工具与权限闸已知残留**：`buildEditFileDiff` 替换已改用 `() => newStr`（避免 `$&` 模式）；`edit_file` 本地校验先于 gate；`mv a.txt .` 目标已存在目录仍按既有字面路径 `rename` 返回 EISDIR（既有行为，非 D1）；`workspaceDir` 自身作为 `file_write` 目标在 `rules.ts` 仍保留 `.momo` 祖先 `project_rules` 硬拒（gate / WorkspaceFS 接受工作空间根普通路径）；`workspaceProtectedPaths` 实例缓存不会因运行期改 `.git/config`（如 `core.hooksPath`）失效，重启后生效；外部目录写资源的受保护 allow 锚定精度仅对 `file_write` 实现（现有门控只用 `file_write`，Phase 2 `external_directory` 写规则需同口径补齐）；旧 `write-blocked-report` 消费面（`write-blocked-emit` / 测试）保留为 legacy，文件工具生产者 `write-grant-tool.ts` 已删除；旧 `write-grant-tool` 轮询 / `write-grant-denied` 广播已退役（兼容 no-op）。
+20. **Task 8 / 10 残留**：拒绝分类器对自定义脚本 `$0: line N: kill/ps` 前缀未做非写识别（可能仍误出可审批卡）；`/fdw` tag 规则在 classifier / shell-background / shell-tools / sandboxed-exec 四处重复；classifier 同时含硬边界与可审批目标时只回 `hard-forbidden`（保守，另一普通目标不给卡）；`safeCanonical`（protected-configs）在双方解析异常时静默退化 `path.resolve`；子进程权限申请 abort 只拒本地 Promise，主进程在途项 / 卡片仍留到 10 分钟超时或会话 / 运行时清理，用户事后点允许仍可能落授权；full-disk 下运行中后台读取对普通 EPERM 仍追加 `BG_RUNNING_WRITE_HINT`（仅提示，无卡无等待）；工作空间清理钩子在 `teardownWorkspaceRows` 事务最后一步执行，提交失败窄窗口内可能已发出撤回 / 结果（极低概率）；`requestId` 跨 kind 碰撞守卫也覆盖重复 tool_gate 请求号（当前调用方均为 UUID）；`open_external` pending 视图 `streamSessionId` 为空串、无 `humanRequestId`（Task 11 UI 未依赖）。
+21. **旧功能 / 平台未验**：Windows 实机全程未验（本分支所有真机验收在 macOS）；Linux 首期不对齐仍成立（`buildBwrapArgs` 不消费受保护路径 / 祖先 / 网络代理 / openExternal；bwrap 未实机验证）；`/usr/local` confined 与例外组合只由 profile 顺序锁 / 快照覆盖，未对真实 `/usr/local` 做写探针；GPU / 硬件编码与 Docker / `cp -R` 复验在整台电脑 / 默认写域通过（2026-12-27 隔离验收 §5）；`osascript` 命令立即报错 / 无卡 / 无 SecurityAgent 旁证已验，负责人盯屏「无系统授权框」仍待人工复验（验收 6b n-a）；真实模型下是否会自己正确选择 `request_open_external` / 粒度按钮属真实模型验收范围（mock 下不可验）；D1 自定义报错文案、完整 `full-allow` / 项目规则 / 网络代理 Phase 2 功能未实施。
 
 ## 16. 待负责人确认与设计者自留裁定清单
 
@@ -698,3 +710,20 @@ interface PermissionRequest {
 - **`HARD_OPERATION_DENIES = { sysctlWrite: false, machPrivTaskPort: false }`**：两项均不新增硬拒。与原 profile 对照，附加两条 deny 后 `osascript` 和 `npm` 因信号 6 退出、`swift --version` 退出 1；原 profile 下三者均退出 0。`mdls /` 和 `plutil -h` 在两边均退出 1，不是新增失败。两项只作联合对照，不能据此断言各自单独的影响；继续知悉默认放行的风险。
 
 GPU / 硬件编码未在本次重跑：本检出未找到既有探针资产，旧验收的 8 项通过只证明旧 profile，不证明新增 deny 的兼容性。两项 deny 已因命令对照失败而回退，不能声称 GPU 在新增 deny 下通过。完整 profile、命令、输出和临时 HOME 清理核对见执行工作区 `.superpowers/sdd/2026-12-27-sandbox-permission-model-p1/probes.md`（gitignored）。
+
+## 18. Phase 1 实施记录（2026-12-27）
+
+- **范围**：Phase 0 探针 + Phase 1（权限核心叶子与硬边界 / 受保护配置与 Git 路径 / 规则求值与统一存储迁移 / Seatbelt 固定顺序与受保护可审批 / PermissionService + 子进程桥 + IPC / 拒绝分类器与 bash 门控 D1 / 文件工具权限闸 + WorkspaceFS + 审批 diff / 打开外部应用四粒度 + once 租约 / Renderer 四粒度审批面 + 设置页 D2）。依据计划 `docs/plans/2026-12-27-sandbox-permission-model-p1.md`（12 任务）、Task 3 已确认预览 `.omo/previews/2026-12-27-sandbox-permission-model-p1.html` / `preview-confirmed.md`；执行台账 `.superpowers/sdd/2026-12-27-sandbox-permission-model-p1/progress.md`（gitignored）。
+- **代码提交**：设计 `269fc039`、计划 `fac09b9e`、Phase 0 探针 `03c58167`；实现 `0fcfcc81` … `61f186a7`（Task 4 `0fcfcc81`/`59d3ff9a`、Task 5 `74d7d166`/`e15979b2`、Task 6 `9e2d3108`/`838eab9c`、Task 7 `626c9b39`/`1045113e`、Task 8 `fa70aacc`、Task 9 `eb67c7eb`/`f0ec48bc`、Task 10 `3d6d5065`/`c09db5b2`、Task 11 `61964f9a`；全量门禁测试夹具修复 `66353d1a`；验收缺陷修复 `5ff2d960`〔D1/D2〕、`61f186a7`〔D3〕；文档提交见分支末提交）。未升版本号（研发期 `2.1.0-alpha.106`）。
+- **实施期关键裁定**（已落入代码与 §6.2 / §6.5 / §15）：
+  1. Task 1 探针：`ANCESTOR_DENY_MODE='literal'`、`HARD_OPERATION_DENIES` 两项 `false`（§17）。
+  2. Task 5/6：项目信任键统一 `permission_project_trust_v1_<workspaceId>`；旧全局打开外部应用永久授权改写入新用户规则；`open-state` 读库失败 fail-closed；`open_external` 的 once 租约只在 `shell-background` spawn 查询（`net-trust-op` 可选 `consumeOpenOnce: true`）消费，`permission-gate` 刷新不消费；工作空间删除清理钩子结算 open_external pending；旧设置页打开外部应用单选由 `permissions:setOpenExternalPolicy` 读写用户规则（Task 11）。
+  3. Task 6：Seatbelt 固定顺序按 §6.2 15 段；`/usr/local` 仅 full-disk 无条件例外、confined 仅明确批准路径在 H2 之后；受保护配置条目 / 批准 / `.momo` 解析符号链接落点并同时保护；Git 受保护项直接父目录加 `file-write-create/unlink` literal 拒绝；普通精确授权经 `grantWriteAllowPaths` 透传；硬边界 paths 编译前过滤；`ruleWriteDenyPaths` 排在全部 allow 之后。
+  4. Task 9：受保护配置祖先（`autostartProtectedAncestorDirs` + `/`）在文件工具层同一硬拒（gate 不调桥 / `WorkspaceFS` `HardBoundaryError`），`workspaceProtectedPaths` 不参与反向祖先；受保护目标只接受锚定在条目自身 / 之内的 allow（`rules.ts` 求值、`WorkspaceFS` 匹配、profile 三处一致）；普通越界审批改最近存在目录、display == canonical、最近目录是受保护祖先时 `NO_APPROVABLE_TARGET_HINT`；删除过期 `isProtectedWritePath`。
+  5. Task 11：预览定值逐项落地（工具门五按钮 / 外部应用卡五按钮 / 设置页会话·工作空间·用户规则分组与撤销二次确认）；`permissions:revokeRule` 与 `permissions:setOpenExternalPolicy` 暴露；`Dialog/ConfirmDialog` 可选 `compact` 不改默认；`open_external` 无会话时 `scopes` 不含 once / session。
+  6. Task 12 验收修复：D1 审批通过目标播种 `ReadTracker` 基线（普通工作空间读守门保持）；D2 既有受保护 / 外部文本文件 diff 安全原始预览（硬边界 / `.git` 非受保护 / 二进制 / 非法 UTF-8 / >512KiB 返回 null）；D3 `listAllPermissionGrants` 过滤空授权组 + renderer 防御过滤与空态。
+- **门禁**（2026-12-27，修复波后最终取数，先 `npx pnpm@9.0.0 build` 重建 electron + renderer dist）：build / typecheck / lint 退 0；electron 838 文件 / 10398 用例通过、20 用例跳过（841 文件总数，3 文件跳过；零失败）；renderer 335 文件 / 5587 用例通过；改动 / 新增 electron 测试文件（52 个手工列示）eslint 0 errors / 0 warnings；真实库 `sqlite3 immutable=1` 只读核对：1 个工作空间 `ws`、`permission_%` 键 0、夹具名 0（门禁前后一致）。目标套件首跑发现的 4 个非 fork `doExecuteTool` 测试夹具缺权限桥替身问题已由 `66353d1a` 修复（`tests/agent tests/mcp` 326 文件 / 4069 用例通过）。
+- **隔离真机验收**（`momo-acceptance`，隔离实例 + build 产物直启 + mock LLM + 临时 HOME，2026-12-27；报告 `.omo/qa-reports/2026-12-27-sandbox-permission-model-p1/report.md`，证据 438 份）：**pass 22 / 总 27（fail 3 · blocked 0 · n-a 2）**。缺陷：D1（P1）审批后既有受保护/外部文件仍被 Read-before-Edit 拒、D2（P2）既有文本文件卡误显示二进制占位、D3（P2）撤销最后授权后设置页残留空分组标题；均只报告未修，随后修复（`5ff2d960` / `61f186a7`）并重新构建。验收其余：受保护配置 `.zshrc` / `.git/hooks` / `.git/config` 可审批（`.git/hooks` 新建通过）、`.git/index` / `~/.ssh` / `/usr` / `.momo` 硬边界无卡固定提示、D1 默认/full-disk 无卡快速收尾、祖先 literal 误伤保留且 rename 落位被拒、打开外部应用四粒度（once 消费一条 / 真实 282s TTL / session / workspace / forever 规则 / 旧授权迁移显示撤销）全部通过、设置页列表 / 二次确认 / 规则驱动单选、第 6 项整台电脑写域 GPU 8 探针全 OK / 默认写域 `docker ps` 正常 / `cp -R` 到 `~/momo-sandbox-check` 成功并清理、第 7 项 `osascript` 立即报错无卡无 SecurityAgent 旁证（负责人盯屏人眼确认 = 6b n-a）；UI 明暗两套截图与 `preview-confirmed.md` 逐项对上；清理无残留（临时 HOME、真实库只读未变、负责人 dev 实例未动）。
+- **缺陷修复复核**（`momo-acceptance` 定点，重建后 build 16:27:18/16:27:43；报告 `.omo/qa-reports/2026-12-27-sandbox-permission-model-p1/report-recheck.md`）：**pass 7 / 总 8（fail 0 · blocked 0 · n-a 1）**——D1a `.git/config` 只这一次 / D1b fresh 会话本工作空间写 `~/.zshrc` / D1c 永久写 `.inputrc` 均成功且无「文件未读取」、D1d 普通工作空间未读仍拒；D2 既有 `.zshrc` / `.git/config` 卡真实 `-/+` diff、新文件 diff 正常、硬边界无内容泄漏；D3 撤销最后会话/工作空间（含 legacy 迁移）显示空态无空组标题，focus / 重载 / 规则列表 / 二次确认正常；smoke 硬边界与 bash 审批正常、日志无新回归；原 6b 人工盯屏仍 n-a。
+- **消费面矩阵**：`.omo/feature-matrices/2026-12-26-sandbox-permission-model.md`（gitignored；W1–W4 完成，W5 已按本轮证据逐行回填）。
+- **Phase 2 / 3 待办**：`permissionMode` 设置 UI 与文件工具写域联动、`full-allow` 会话级开关、项目规则 `.momo/permissions.json` 编辑 / 信任哈希 UI、用户规则完整 CRUD UI（类型 / 路径 / 命令 / 网络 / 外部目录）、网络域名代理与 mediated 段、`external_directory` 写规则、hub 协议 scope 字段、`permission:settled` 统一事件、Linux / Windows 对齐与实机验证。
