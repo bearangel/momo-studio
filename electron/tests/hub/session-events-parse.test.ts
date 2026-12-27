@@ -5,6 +5,7 @@
 //   - 结构不成形 → { ok:false, code:'malformed', message }
 //   - eventType 任意非空字符串都接受（未知类型向前兼容）
 //   - 消息头 source 缺键或不在并集里 → 归一为非 hub（local）
+//   - 消息头 bodyTruncated 布尔或缺失合法（true 保留）、其它类型 → malformed（hub 1.15 任务 4）
 import { describe, expect, it } from 'vitest';
 import {
   parseSessionEventsResponse,
@@ -96,6 +97,27 @@ describe('parseSessionEventsResponse 合法输入', () => {
     const parsed = parseSessionEventsResponse({ ...validPage(), pageMaxSeq: 0 });
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.page.pageMaxSeq).toBe(0);
+  });
+
+  it('消息头 bodyTruncated: true 合法且字段保留（hub 1.15 任务 4）', () => {
+    const parsed = parseSessionEventsResponse({
+      events: [],
+      messages: [
+        {
+          id: 'm-1',
+          sender: 'agent-x',
+          source: 'hub',
+          status: 'done',
+          body: '正文前半段……',
+          createdAt: 1,
+          bodyTruncated: true,
+        },
+      ],
+      agents: [],
+      hasMore: false,
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.messages[0]?.bodyTruncated).toBe(true);
   });
 
   it('消息头 source 缺键或非法值 → 归一为 local（非 hub）', () => {
@@ -237,6 +259,23 @@ describe('parseSessionEventsResponse 不成形', () => {
       input: {
         ...page(),
         messages: [{ id: 'm-1', sender: 'owner', source: 'local', body: '', createdAt: 1 }],
+      },
+    },
+    {
+      name: '消息头 bodyTruncated 不是布尔值（hub 1.15 任务 4）',
+      input: {
+        ...page(),
+        messages: [
+          {
+            id: 'm-1',
+            sender: 'owner',
+            source: 'local',
+            status: 'done',
+            body: 'x',
+            createdAt: 1,
+            bodyTruncated: 'yes',
+          },
+        ],
       },
     },
     {

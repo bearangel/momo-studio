@@ -6,7 +6,8 @@
 //
 // 单源指针：momo-hub 协议 1.15 的 session.* 通道与 remoteView 扩展帧；类型经
 // ./protocol 取（本仓纪律：协议引用一律经 hub/protocol.ts，不直接写
-// 'momo-hub-protocol' 字面量）。pin 后续升级时按本指针核对 hub 侧值漂移。
+// 'momo-hub-protocol' 字面量）。pin 后续升级时按本指针核对 hub 侧值漂移——
+// 常量漂移由同步锁机械把关：tests/hub/session-wire-sync.test.ts（pin 升级后自动生效）。
 import type { ViewFrame } from './protocol';
 
 /** session.* 通道所需最低协议 minor（握手版本门四象限判定用）。 */
@@ -32,6 +33,17 @@ export function validateSessionSendBody(body: string): string | null {
 export const SESSION_EVENTS_PAGE_MAX = 500;
 /** session.events 单页事件载荷累计上界（按 payload_json 的 UTF-8 字节数累计，2 MiB）。 */
 export const SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024;
+/**
+ * session.events 单页信封预算：整个应答载荷（{ events, messages, agents, hasMore, pageMaxSeq }）
+ * 序列化后的 UTF-8 字节数 ≤ 此值（多事件页，§6.1）。
+ */
+export const SESSION_EVENTS_PAGE_ENVELOPE_MAX = 2_621_440; // 2.5 MiB
+/** 单条消息头正文的线上上限（JSON.stringify(body) 的 UTF-8 字节数；超出截断并带 bodyTruncated）。 */
+export const SESSION_HEAD_BODY_MAX = 512 * 1024;
+/** 单条事件序列化后的线上上限（UTF-8 字节；超出以占位载荷替换，§6.1）。 */
+export const SESSION_EVENT_WIRE_MAX = 2 * 1024 * 1024;
+/** session.events 应答里成员清单的条数上限（超出截断）。 */
+export const SESSION_AGENTS_MAX = 64;
 /** 会话链路私有方法名（信封 method 字段值）——与 hub 对齐。 */
 export const SESSION_RPC = {
   /** 主节点 → 目标节点：向远端会话发言（或插话）。 */
@@ -52,6 +64,8 @@ export interface SessionRemoteAgent {
 
 /** session.send 请求载荷（groupId 可选：节点直连路由的绑定行 group_id 为空串、不带该键）。 */
 export interface SessionSendReq {
+  /** hub 权威置位：发起该请求的节点 id（hub 转发时写入并覆盖客户端携带值；客户端不得依赖自己填的值）。 */
+  fromNodeId?: string;
   groupId?: string;
   targetNodeId: string;
   sessionId: string;
@@ -69,6 +83,8 @@ export interface SessionSendRes {
 
 /** session.stop 请求载荷（groupId 可选，同 session.send）。 */
 export interface SessionStopReq {
+  /** hub 权威置位：发起该请求的节点 id（hub 转发时写入并覆盖客户端携带值；客户端不得依赖自己填的值）。 */
+  fromNodeId?: string;
   groupId?: string;
   targetNodeId: string;
   sessionId: string;
@@ -81,6 +97,8 @@ export interface SessionStopRes {
 
 /** session.events 请求载荷（afterSeq 缺省 0，limit 钳到 [1, 500]；groupId 可选，同 session.send）。 */
 export interface SessionEventsReq {
+  /** hub 权威置位：发起该请求的节点 id（hub 转发时写入并覆盖客户端携带值；客户端不得依赖自己填的值）。 */
+  fromNodeId?: string;
   groupId?: string;
   targetNodeId: string;
   sessionId: string;
@@ -111,6 +129,8 @@ export interface SessionMessageHead {
   status: 'streaming' | 'done' | 'failed' | 'aborted';
   body: string;
   createdAt: number;
+  /** 正文在线上被截断（超过 SESSION_HEAD_BODY_MAX）时为真——主节点副本是有损显示副本。 */
+  bodyTruncated?: boolean;
 }
 
 /** session.events 应答载荷。 */
@@ -193,13 +213,16 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
   const messages: SessionMessageHead[] = [];
   for (const item of candidate.messages) {
     if (!isPlainObject(item)) return malformed('session.events 消息头不是对象');
-    const { id, sender, senderSlug, senderName, source, status, body, createdAt } = item;
+    const { id, sender, senderSlug, senderName, source, status, body, createdAt, bodyTruncated } = item;
     if (typeof id !== 'string' || id === '') return malformed('session.events 消息头 id 为空');
     if (typeof sender !== 'string') return malformed('session.events 消息头 sender 不是字符串');
     if (typeof status !== 'string' || !HEAD_STATUSES.has(status)) {
       return malformed('session.events 消息头 status 非法');
     }
     if (typeof body !== 'string') return malformed('session.events 消息头 body 不是字符串');
+    if (bodyTruncated !== undefined && typeof bodyTruncated !== 'boolean') {
+      return malformed('session.events 消息头 bodyTruncated 不是布尔值');
+    }
     if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
       return malformed('session.events 消息头 createdAt 不是数字');
     }
@@ -216,6 +239,7 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
     };
     if (typeof senderSlug === 'string') head.senderSlug = senderSlug;
     if (typeof senderName === 'string') head.senderName = senderName;
+    if (typeof bodyTruncated === 'boolean') head.bodyTruncated = bodyTruncated;
     messages.push(head);
   }
 
@@ -298,3 +322,9 @@ export interface RemoteViewFrame extends Omit<ViewFrame, 'kind'> {
   status?: 'streaming' | 'done' | 'failed' | 'aborted';
   error?: string;
 }
+
+// ── 转发超时（设计稿 §5.4，非 §4.2 的线上契约——排在 §4.2 的常量与类型之后）──
+/** hub 转发 session.events 的缺省超时（目标挂起不答的兜底结算；studio 引擎的请求超时按它推导）。 */
+export const SESSION_EVENTS_FORWARD_TIMEOUT_MS = 30_000;
+/** hub 转发 session.send / session.stop 的缺省超时（同上兜底结算）。 */
+export const SESSION_CONTROL_FORWARD_TIMEOUT_MS = 15_000;
