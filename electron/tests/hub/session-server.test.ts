@@ -2,6 +2,8 @@
 //
 // 子节点远端会话应答器（session.send / stop / events，设计 2026-12-25 附录 B2）——
 // 纯逻辑端口注入（fake ports，vi.fn 记录调用），请求信封照 view-server.test 的构造方式。
+// session.events 的页信封预算接线（hub 1.15 任务 5，设计 2026-12-27 §6.1）在文件末尾的
+// 「session.events · 页信封预算」组：四层防线经 handleSessionRequest 生效、游标三条、按游标续拉不卡死不跳过。
 import { describe, expect, it, vi } from 'vitest';
 import {
   createSessionServer,
@@ -10,10 +12,36 @@ import {
   type SessionRawMessage,
   type SessionServerPorts,
 } from '../../src/main/hub/session-server';
-import { SESSION_RPC, SESSION_SEND_BODY_MAX, validateSessionSendBody, type SessionRemoteAgent } from '../../src/main/hub/session-wire';
+import { wireBytes } from '../../src/main/hub/session-page-budget';
+import {
+  SESSION_AGENTS_MAX,
+  SESSION_EVENTS_PAGE_ENVELOPE_MAX,
+  SESSION_EVENT_WIRE_MAX,
+  SESSION_HEAD_BODY_MAX,
+  SESSION_RPC,
+  SESSION_SEND_BODY_MAX,
+  validateSessionSendBody,
+  type SessionEventsRes,
+  type SessionRemoteAgent,
+} from '../../src/main/hub/session-wire';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
+
+/** 独立复算序列化后的 UTF-8 字节数（不经被测的 wireBytes） */
+function jsonBytes(value: unknown): number {
+  const json = JSON.stringify(value);
+  return json === undefined ? 0 : Buffer.byteLength(json, 'utf8');
+}
+
+function makeAgents(count: number): SessionRemoteAgent[] {
+  return Array.from({ length: count }, (_, i) => ({
+    slug: `agent-${i}`,
+    name: `成员 ${i}`,
+    isLeader: i === 0,
+    modelName: null,
+  }));
+}
 
 function req(method: string, payload: Record<string, unknown>) {
   return {
@@ -515,5 +543,279 @@ describe('session.events', () => {
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.payload.code).toBe('unknown_method');
+  });
+});
+
+// 页信封预算接线（hub 1.15 任务 5，设计 2026-12-27 §6.1）：经 handleSessionRequest 返回的页过四层防线，
+// 度量全是真字节、真 JSON——大小断言另用 Buffer.byteLength(JSON.stringify(x), 'utf8') 复算。
+// 「没丢事件 → pageMaxSeq = 原始最大序号」「整页被清洗掉 → 游标照常前进」两条由上面 session.events 组的
+// 「合法请求…」「原始事件全被清洗掉…」两条既有用例把守（pageMaxSeq 4 / 7），这里不重复。
+describe('session.events · 页信封预算（hub 1.15 任务 5）', () => {
+  const KIB = 1024;
+  const MIB = 1024 * 1024;
+
+  it('四层防线经应答器生效：巨型事件占位、超长正文截断、成员清单截到 64、整页 ≤ 2.5 MiB；占位留痕不带载荷', async () => {
+    // 巨型事件：清洗后序列化 > 2 MiB（tool_call_result 保留 result 文本并加 mirror，subStatus 被剥）
+    const giantText = '汉'.repeat(800_000);
+    const rawEvents: SessionRawEvent[] = [
+      {
+        seq: 1,
+        messageId: 'm-giant',
+        eventType: 'tool_call_result',
+        payload: { callId: 'c-1', result: giantText, subStatus: 'done' },
+        createdAt: 100,
+      },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        seq: i + 2,
+        messageId: `m-${i}`,
+        eventType: 'text_delta',
+        payload: { delta: 'd'.repeat(10 * KIB) },
+        createdAt: 101 + i,
+      })),
+    ];
+    const rawMessages: SessionRawMessage[] = [
+      { id: 'm-giant', sender: 'agent-coder', source: 'local', status: 'done', body: 'b'.repeat(600 * KIB), createdAt: 90 },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        id: `m-${i}`,
+        sender: 'agent-coder',
+        source: 'local',
+        status: 'done' as const,
+        body: 'c'.repeat(400 * KIB),
+        createdAt: 91 + i,
+      })),
+    ];
+    const onEventCapped = vi.fn<NonNullable<SessionServerPorts['onEventCapped']>>();
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(() => ({
+      events: rawEvents,
+      messages: rawMessages,
+      hasMore: true,
+    }));
+    const { server } = await createServer({
+      readEvents,
+      sessionAgents: vi.fn<SessionServerPorts['sessionAgents']>(() => makeAgents(100)),
+      onEventCapped,
+    });
+
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.events, { sessionId: 's-1', afterSeq: 0, limit: 200 }),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const payload = r.payload as SessionEventsRes;
+
+    // 任务书的断言：整页 ≤ 2.5 MiB，或只剩一条事件时 < 3 MiB
+    expect(
+      wireBytes(payload) <= SESSION_EVENTS_PAGE_ENVELOPE_MAX ||
+        (payload.events.length === 1 && wireBytes(payload) < 3 * MIB),
+    ).toBe(true);
+    expect(jsonBytes(payload)).toBe(wireBytes(payload));
+
+    // 第 1 层：巨型事件的载荷换成占位，seq / messageId / eventType / createdAt 不动
+    const giant = payload.events.find((e) => e.seq === 1);
+    expect(giant).toBeDefined();
+    expect(giant!.messageId).toBe('m-giant');
+    expect(giant!.eventType).toBe('tool_call_result');
+    expect(giant!.createdAt).toBe(100);
+    expect(giant!.payload).toEqual({ truncated: true, originalBytes: expect.any(Number) });
+    const originalBytes = giant!.payload.originalBytes;
+    expect(originalBytes).toBeGreaterThan(SESSION_EVENT_WIRE_MAX);
+    // originalBytes = 清洗后那条事件序列化的大小（手拼清洗结果复算，不经被测函数）
+    const sanitizedGiant = {
+      seq: 1,
+      messageId: 'm-giant',
+      eventType: 'tool_call_result',
+      payload: { callId: 'c-1', result: giantText, mirror: true },
+      createdAt: 100,
+    };
+    expect(originalBytes).toBe(jsonBytes(sanitizedGiant));
+    // 没被占位的事件照常清洗（带 mirror）
+    expect(payload.events.filter((e) => e.seq !== 1).every((e) => e.payload.mirror === true)).toBe(true);
+
+    // 第 2 层：正文超过 512 KiB 的消息头被截断并带 bodyTruncated；没超的不带
+    for (const m of payload.messages) {
+      expect(jsonBytes(m.body)).toBeLessThanOrEqual(SESSION_HEAD_BODY_MAX);
+    }
+    const giantHead = payload.messages.find((m) => m.id === 'm-giant');
+    expect(giantHead).toBeDefined();
+    expect(giantHead!.bodyTruncated).toBe(true);
+    expect(payload.messages.filter((m) => m.id !== 'm-giant').map((m) => m.bodyTruncated)).not.toContain(true);
+
+    // 第 3 层：整页从尾部丢事件 → hasMore 为真、游标落在最后返回事件上、消息头只剩被返回事件引用的
+    expect(payload.events.length).toBeGreaterThan(1);
+    expect(payload.events.length).toBeLessThan(rawEvents.length);
+    expect(payload.hasMore).toBe(true);
+    expect(payload.pageMaxSeq).toBe(payload.events[payload.events.length - 1]!.seq);
+    const referenced = new Set(payload.events.map((e) => e.messageId));
+    expect(payload.messages.map((m) => m.id).sort()).toEqual([...referenced].sort());
+
+    // 第 4 层：成员清单截到 64 条
+    expect(payload.agents).toHaveLength(SESSION_AGENTS_MAX);
+
+    // 占位留痕：恰一次、字段不带载荷内容
+    expect(onEventCapped).toHaveBeenCalledTimes(1);
+    expect(onEventCapped).toHaveBeenCalledWith({
+      sessionId: 's-1',
+      seq: 1,
+      messageId: 'm-giant',
+      eventType: 'tool_call_result',
+      originalBytes,
+    });
+  });
+
+  it('只剩一条事件的例外页经应答器也不丢：那一条 + 它的消息头 + 成员清单 < 3 MiB', async () => {
+    // 清洗后恰为 2 MiB 的事件（不占位）+ 600 KiB 正文（截到 512 KiB）+ 后面 100 条小事件（约 1 MiB）
+    const skeleton = {
+      seq: 1,
+      messageId: 'm-big',
+      eventType: 'text_delta',
+      payload: { delta: '', mirror: true },
+      createdAt: 1,
+    };
+    const bigText = 'a'.repeat(SESSION_EVENT_WIRE_MAX - jsonBytes(skeleton));
+    const rawEvents: SessionRawEvent[] = [
+      { seq: 1, messageId: 'm-big', eventType: 'text_delta', payload: { delta: bigText }, createdAt: 1 },
+      ...Array.from({ length: 100 }, (_, i) => ({
+        seq: i + 2,
+        messageId: 'm-small',
+        eventType: 'text_delta',
+        payload: { delta: 's'.repeat(10 * KIB) },
+        createdAt: i + 2,
+      })),
+    ];
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(() => ({
+      events: rawEvents,
+      messages: [
+        { id: 'm-big', sender: 'owner', source: 'local', status: 'done', body: 'b'.repeat(600 * KIB), createdAt: 1 },
+        { id: 'm-small', sender: 'owner', source: 'local', status: 'done', body: '', createdAt: 2 },
+      ],
+      hasMore: false,
+    }));
+    const { server } = await createServer({
+      readEvents,
+      sessionAgents: vi.fn<SessionServerPorts['sessionAgents']>(() => makeAgents(100)),
+    });
+
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.events, { sessionId: 's-1', afterSeq: 0, limit: 200 }),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const payload = r.payload as SessionEventsRes;
+
+    expect(
+      wireBytes(payload) <= SESSION_EVENTS_PAGE_ENVELOPE_MAX ||
+        (payload.events.length === 1 && wireBytes(payload) < 3 * MIB),
+    ).toBe(true);
+    expect(payload.events).toHaveLength(1);
+    expect(payload.events[0]!.seq).toBe(1);
+    expect(payload.events[0]!.payload).toEqual({ delta: bigText, mirror: true }); // 恰在上限：没被占位
+    expect(payload.messages.map((m) => m.id)).toEqual(['m-big']);
+    expect(payload.messages[0]!.bodyTruncated).toBe(true);
+    expect(payload.agents).toHaveLength(SESSION_AGENTS_MAX);
+    expect(payload.hasMore).toBe(true);
+    expect(payload.pageMaxSeq).toBe(1);
+    expect(wireBytes(payload)).toBeGreaterThan(SESSION_EVENTS_PAGE_ENVELOPE_MAX); // 例外页：一条就超页预算
+    expect(wireBytes(payload)).toBeLessThan(3 * MIB);
+    expect(jsonBytes(payload)).toBe(wireBytes(payload));
+  });
+
+  it('游标接线：丢了尾部事件 → pageMaxSeq = 最后返回事件的原始序号；主节点按它续拉，不卡死也不跳过', async () => {
+    // 子节点：31 行里 30 条有效事件、各属一条消息（事件约 100 KiB、正文约 400 KiB——一页只装得下几条），
+    // 中间夹一行 thinking_truncated（整行不发）
+    const rows: SessionRawEvent[] = [];
+    for (let seq = 1; seq <= 31; seq++) {
+      rows.push(
+        seq === 16
+          ? { seq, messageId: 'm-15', eventType: 'thinking_truncated', payload: { delta: 'x' }, createdAt: seq }
+          : { seq, messageId: `m-${seq}`, eventType: 'text_delta', payload: { delta: 'd'.repeat(100 * KIB) }, createdAt: seq },
+      );
+    }
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(({ afterSeq }) => {
+      const events = rows.filter((e) => e.seq > afterSeq).slice(0, 500);
+      const messageIds = [...new Set(events.map((e) => e.messageId))];
+      return {
+        events,
+        messages: messageIds.map((id) => ({
+          id,
+          sender: 'owner',
+          source: 'local',
+          status: 'done' as const,
+          body: 'c'.repeat(400 * KIB),
+          createdAt: 1,
+        })),
+        hasMore: rows[rows.length - 1]!.seq > events[events.length - 1]!.seq,
+      };
+    });
+    const { server } = await createServer({ readEvents });
+
+    // 主节点的拉法：afterSeq = 上一页的 pageMaxSeq，拉到 hasMore 为假
+    const received: number[] = [];
+    const pages: Array<{ events: number; pageMaxSeq: number }> = [];
+    let afterSeq = 0;
+    let rounds = 0;
+    for (;;) {
+      rounds += 1;
+      expect(rounds, '按游标续拉必须在有限页内追平（卡死保护）').toBeLessThan(50);
+      const r = await server.handleSessionRequest(
+        req(SESSION_RPC.events, { sessionId: 's-1', afterSeq, limit: 500 }),
+      );
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      const page = r.payload as SessionEventsRes;
+      expect(
+        wireBytes(page) <= SESSION_EVENTS_PAGE_ENVELOPE_MAX ||
+          (page.events.length === 1 && wireBytes(page) < 3 * MIB),
+      ).toBe(true);
+      pages.push({ events: page.events.length, pageMaxSeq: page.pageMaxSeq });
+      for (const e of page.events) received.push(e.seq);
+      const previous = afterSeq;
+      afterSeq = page.pageMaxSeq;
+      expect(afterSeq, '游标每页都前进').toBeGreaterThan(previous);
+      // 丢了尾部事件：游标落在最后返回事件的原始序号上
+      if (page.events.length > 0) {
+        expect(page.pageMaxSeq).toBe(page.events[page.events.length - 1]!.seq);
+      }
+      if (!page.hasMore) break;
+    }
+
+    // 确实是分多页、且每页都因页预算丢了尾部（数据库层的 500 条上限没碰到）
+    expect(rounds).toBeGreaterThan(1);
+    expect(pages.every((p) => p.events < 500)).toBe(true);
+    expect(readEvents).toHaveBeenCalledTimes(rounds);
+    // 不跳过、不重复：有效事件按序各到一次（thinking_truncated 那一行不在内）
+    expect(received).toEqual(
+      rows.filter((e) => e.eventType !== 'thinking_truncated').map((e) => e.seq),
+    );
+    expect(received[received.length - 1]).toBe(31);
+  });
+
+  it('没注入占位留痕端口时照常出页（可选端口）', async () => {
+    const rawEvents: SessionRawEvent[] = [
+      {
+        seq: 3,
+        messageId: 'm-1',
+        eventType: 'tool_call_result',
+        payload: { result: 'x'.repeat(SESSION_EVENT_WIRE_MAX + 10) },
+        createdAt: 1,
+      },
+    ];
+    const { server } = await createServer({
+      readEvents: vi.fn<SessionServerPorts['readEvents']>(() => ({
+        events: rawEvents,
+        messages: [],
+        hasMore: false,
+      })),
+    });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.events, { sessionId: 's-1', afterSeq: 0, limit: 200 }),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const payload = r.payload as SessionEventsRes;
+    expect(payload.events[0]!.payload).toEqual({
+      truncated: true,
+      originalBytes: expect.any(Number),
+    });
+    expect(payload.pageMaxSeq).toBe(3);
   });
 });

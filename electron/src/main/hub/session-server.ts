@@ -7,11 +7,14 @@
 //
 // 写侧校验顺序（send）：登记（session_remote_owners）→ acceptTasks → 正文（校验单点
 // validateSessionSendBody 在 hub/session-wire——主节点 session:send 的远端分支发 RPC 之前调同一个函数）；
-// 读侧顺序（events）：登记 → allowGroupView → 参数归一 → 读取 → 清洗 → 成头 → 成员快照。
+// 读侧顺序（events）：登记 → allowGroupView → 参数归一 → 读取 → 清洗 → 成头 → 成员快照 →
+// 页信封预算（fitEventsPage，hub/session-page-budget——按序列化字节做单条事件 / 正文 / 整页 / 成员清单
+// 四层上限并定游标，设计 2026-12-27 §6.1）。
 import { randomUUID } from 'node:crypto';
 import type { RequestEnvelope, RpcErrorPayload } from './protocol';
 import type { HubResponderResult } from './client';
 import type { MessageRow } from '../storage/messages/repo';
+import { fitEventsPage } from './session-page-budget';
 import {
   SESSION_EVENTS_PAGE_MAX,
   SESSION_RPC,
@@ -60,6 +63,17 @@ export interface SessionServerPorts {
     messages: SessionRawMessage[];
     hasMore: boolean;
   } | null;
+  /**
+   * 单条事件超过线上上限、载荷被占位替换时的留痕（设计 §6.1 第 1 条；生产 = logger.warn，
+   * 只带标识与字节数、不带载荷内容）。可选端口：不注入时照常出页。
+   */
+  onEventCapped?(info: {
+    sessionId: string;
+    seq: number;
+    messageId: string;
+    eventType: string;
+    originalBytes: number;
+  }): void;
 }
 
 export const SESSION_ERROR_TEXT = {
@@ -231,12 +245,19 @@ export function createSessionServer(ports: SessionServerPorts): {
         if (page === null) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
+        // rawPageMaxSeq 记原始行的最大序号（清洗掉的行也算）：整页都被清洗掉时游标照常前进；
+        // rawSeqs 与清洗后保留的 events 等长——页预算丢了尾部事件时，游标靠它落到最后返回事件上
+        //（hub/session-page-budget.ts 的 fitEventsPage）。
         const events: SessionEventWire[] = [];
-        let pageMaxSeq = 0;
+        const rawSeqs: number[] = [];
+        let rawPageMaxSeq = 0;
         for (const raw of page.events) {
-          if (raw.seq > pageMaxSeq) pageMaxSeq = raw.seq;
+          if (raw.seq > rawPageMaxSeq) rawPageMaxSeq = raw.seq;
           const cleaned = sanitizeEventForWire(raw);
-          if (cleaned !== null) events.push(cleaned);
+          if (cleaned !== null) {
+            events.push(cleaned);
+            rawSeqs.push(raw.seq);
+          }
         }
         const messages = projectMessageHeads(page.messages, (sender) => ports.agentLabel(sender));
         const agents: SessionRemoteAgent[] = ports.sessionAgents(sessionId).map((a) => ({
@@ -245,10 +266,33 @@ export function createSessionServer(ports: SessionServerPorts): {
           isLeader: a.isLeader,
           modelName: a.modelName,
         }));
-        return {
-          ok: true,
-          payload: { events, messages, agents, hasMore: page.hasMore, pageMaxSeq },
-        };
+        const fitted = fitEventsPage({
+          events,
+          rawSeqs,
+          messages,
+          agents,
+          hasMore: page.hasMore,
+          rawPageMaxSeq,
+        });
+        const onEventCapped = ports.onEventCapped;
+        if (onEventCapped !== undefined) {
+          // 按引用对账：capEventForWire 对超限事件返回新对象、未超限返回入参本身；丢掉的只在尾部，
+          // 返回页的第 i 条对应清洗后 events 的第 i 条
+          for (let i = 0; i < fitted.events.length; i++) {
+            const fittedEvent = fitted.events[i]!;
+            if (fittedEvent === events[i]) continue;
+            const { originalBytes } = fittedEvent.payload;
+            if (typeof originalBytes !== 'number') continue; // 占位载荷必带字节数（类型收窄）
+            onEventCapped({
+              sessionId,
+              seq: fittedEvent.seq,
+              messageId: fittedEvent.messageId,
+              eventType: fittedEvent.eventType,
+              originalBytes,
+            });
+          }
+        }
+        return { ok: true, payload: fitted };
       }
       default:
         return err('unknown_method', `节点不支持的会话方法: ${req.method}`);

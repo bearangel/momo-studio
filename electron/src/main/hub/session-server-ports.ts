@@ -329,6 +329,8 @@ export function sessionServerPorts(): SessionServerPorts {
       requireChildDeps().getRouterService()?.stopAll(sessionId);
     },
     readEvents: readEventsFromDb,
+    // 线上有损处置的留痕：只带会话 / 事件标识与原字节数，不带载荷内容（设计 2026-12-27 §6.1 第 1 条）
+    onEventCapped: (info) => logger.warn('远端会话事件超过线上上限，载荷以占位替换', info),
   };
 }
 
