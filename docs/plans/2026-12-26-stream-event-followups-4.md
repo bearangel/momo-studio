@@ -168,7 +168,7 @@ git commit -m "test(stream): 测试辅助模块锁的引用方门槛改成至少
 - Consumes: 既有约定——`electron/tests/` 下不以 `.test.ts` 结尾的 `.ts` 文件是测试专用辅助模块（设计附录 F ③）。
 - Produces: 约定的机械保证——`electron/src` 零 import 进 `tests/`、零引用 `vitest`。
 
-- [ ] **Step C1: 新建** `electron/tests/testing-boundary-lock.test.ts`：
+- [ ] **Step C1: 新建** `electron/tests/testing-boundary-lock.test.ts`（下面的代码是计划原稿——取根与匹配器各有一处已修正的缺陷，见文末「执行期核对」；落地版本以 `electron/tests/testing-boundary-lock.test.ts` 为准）：
 
 ```ts
 // electron/tests/testing-boundary-lock.test.ts
@@ -312,3 +312,5 @@ git commit -m "docs: 流式事件批次增量聚合——第四批合入后小�
 - 实现者模型：全部任务用 `commandcode/deepseek/deepseek-v4.1-flash`（负责人原指定的 `alibaba-token-plan-cn/deepseek-v4.1-flash-1214` 在 2026-12-26 16:13 CST 额度耗尽后由负责人指定替代；12-27 重新派发时被拒——`Access to model denied`——本批未切回）。
 - Task 2 Step C1：锁文件取 electron 目录的写法由计划里的 `path.resolve(__dirname, '../..')` 改为 `path.resolve(__dirname, '..')`——文件在 `electron/tests/` 下只应向上一层，计划多算了一层（首次运行第 3、4 条用例 `ENOENT …/src`，实现者停下汇报后由控制者裁定）；其余代码、断言、样本不变。
 - Task 2 Step C1 / C3：匹配器补上 `\bimport\s+` 一支、第一条用例补 `import './e';` 样本——计划里的匹配器不认不带 `from` 的副作用 import，变异 C3（产品文件里加一行 `import '../../tests/agent/fake-llm-sse';`）首次没有让锁变红，实现者停下汇报后由控制者裁定堵上盲区；设计稿 F.2 ④ 的 (a) 项同步改准。
+- Task 3 Step 7.3：electron 全量除已知环境偶红 `tests/sandbox/win-process-view.test.ts` 外，这次还撞上已知计时偶红 `tests/agent/runtime-loop-guard-bg-read.test.ts`「带等待的读取连续 4 次不触发循环检测，回合正常收尾」（单跑 3/3 全过）——按日志如实写进了 `AGENTS.md` 与设计稿 §8 的门禁数字。
+- 整分支终审修复波（2026-12-27）：测试边界锁的文件头写准扫描面（只收 `.ts`）、匹配器上方列出盲区与误报、自检多钉一个两层深的文件；`AGENTS.md` 规范表与 `docs/dev/testing.md` 写准「`.ts` 文件」并补一句 `.js` / `.cjs` 夹具脚本同理；设计稿 E.2 ⑤ (c) 的括注合并、F.2 ④ (c) 跟上多钉的那一句；本计划在 Step C1 的代码块上方加了指向执行期核对的提示。另记：electron 锁的 `collectFiles` 与既有 electron 源码锁的同名函数重复五行，照仓库既有形态、不抽公共。

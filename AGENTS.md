@@ -136,7 +136,7 @@ cd electron && node scripts/package-mac.mjs          # 加 --no-build 复用既�
 | 位置 | 规则 | 强制机制 |
 |---|---|---|
 | 根 `tests/` | **仅 Playwright e2e**（`tests/e2e/*.spec.ts`），不放单元测试 | Playwright testDir |
-| `electron/tests/` | 主进程单测**集中存放**，子目录镜像 `src/` 结构（`tests/agent/`、`tests/storage/`…）；其中不以 `.test.ts` 结尾的 `.ts` 文件是**测试专用辅助模块**（夹具 / 桩 / 假实现，以及 `setupFiles` 引用的测试装置）——与使用它的测试同目录，只被测试引用，不要求后缀（目录本身就是边界） | `electron/vitest.config.ts` 显式 `include: ['tests/**/*.test.ts']`——放别处不执行；源码读取型锁 `electron/tests/testing-boundary-lock.test.ts`（`electron/src` 里任何文件 import 进 `tests/` 或引用 `vitest` 即红） |
+| `electron/tests/` | 主进程单测**集中存放**，子目录镜像 `src/` 结构（`tests/agent/`、`tests/storage/`…）；其中不以 `.test.ts` 结尾的 `.ts` 文件是**测试专用辅助模块**（夹具 / 桩 / 假实现，以及 `setupFiles` 引用的测试装置；`.js` / `.cjs` 夹具脚本同理）——与使用它的测试同目录，只被测试引用，不要求后缀（目录本身就是边界） | `electron/vitest.config.ts` 显式 `include: ['tests/**/*.test.ts']`——放别处不执行；源码读取型锁 `electron/tests/testing-boundary-lock.test.ts`（`electron/src` 下的 `.ts` 文件 import 进 `tests/` 或引用 `vitest` 即红） |
 | `renderer/src/**` | renderer 单测**贴源 colocated**：`Foo.test.tsx` 与 `Foo.tsx` 同目录；**不要**建 `renderer/tests/` 或 `__tests__/` 子目录 | `renderer/vitest.config.ts` 显式 `include: ['src/**/*.test.{ts,tsx}']`——放别处不执行 |
 | `renderer/src/**/*.testing.ts(x)` | **测试专用辅助模块**（只被测试引用、自己不是测试文件）：与使用它的代码同目录，文件名以 `.testing.ts` / `.testing.tsx` 结尾，文件头注明「测试专用」；不得被产品代码引用 | 源码读取型锁 `renderer/src/testing-modules-lock.test.ts`（非测试文件以静态 / 动态 import 或 `export … from` 引用 `*.testing` 模块即红）；vitest 的 include 不匹配该后缀——不会被当成测试跑；tsconfig 仍做类型检查 |
 
