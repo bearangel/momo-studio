@@ -173,6 +173,58 @@ export type StreamSegment =
       status: AggregatedDispatch['status'];
     };
 
+/**
+ * 生产端聚合快照状态（2026-12-27 第五批 Task 5，设计 §G.2.13）：渲染层折叠内部状态的
+ * 可序列化镜像。与 electron/src/main/im/stream-snapshot.ts 的 StreamSnapshotState
+ * 逐字同形（契约锁 electron/tests/im/stream-snapshot.test.ts 绑定）——改字段必须两侧同步。
+ *
+ * 全部字段可 JSON 序列化（Map 用 [key, value][] 数组保插入序）；派生元数据（meta /
+ * 剥离状态）不传，由构造函数从原始文本重建。streamError / thinkingFullChars 未定义时
+ * 省略键（不出现 undefined 值）。
+ */
+export interface StreamAggregatorState {
+  thinking: string;
+  text: string;
+  status: 'streaming' | 'done' | 'failed' | 'aborted' | 'awaiting_renewal';
+  streamError?: string;
+  thinkingTruncated: boolean;
+  thinkingFullChars?: number;
+  todos: TodoItem[];
+  thinkingPlaceholder: boolean;
+  toolStarts: Array<[string, { toolName: string; args: Record<string, unknown> }]>;
+  toolResults: Array<
+    [
+      string,
+      { result: string; success: boolean; resultTruncated?: boolean; resultFullLength?: number },
+    ]
+  >;
+  dispatchStarts: Array<
+    [
+      string,
+      {
+        callId: string;
+        toolName: string;
+        subStreamSessionId: string;
+        subAgentName: string;
+        subAgentAvatar?: string;
+        task: string;
+      },
+    ]
+  >;
+  dispatchStatuses: Array<
+    [
+      string,
+      'queued' | 'executing' | 'completed' | 'failed' | 'timeout' | 'aborted' | 'delegated' | 'dispatched',
+    ]
+  >;
+  segs: StreamSegment[];
+  timeline: Array<{ seq: number; type: string; content?: string }>;
+  markers: Array<{ seq: number; type: string; content?: string }>;
+  realMonotonic: boolean;
+  markersMonotonic: boolean;
+  processedCount: number;
+}
+
 export interface StreamAggregator {
   /** 按到达顺序处理一个事件 */
   push(event: MessageEventRow): void;
@@ -236,6 +288,52 @@ class StreamAggregatorImpl implements StreamAggregator {
   private markersMonotonic = true;
 
   private processedCount = 0;
+
+  /**
+   * 不传 state 时从空状态开始（createStreamAggregator）；传入快照状态时原样恢复全部
+   * 聚合字段与原始段/时间线，旁路元数据从原始文本重建（hasHiddenTag / tail / stripper；
+   * exposed=false、stripped=null）——之后 push / snapshot 与从头折叠完全一致。
+   */
+  constructor(state?: StreamAggregatorState) {
+    if (state === undefined) return;
+    this.thinking = state.thinking;
+    this.text = state.text;
+    this.status = state.status;
+    this.streamError = state.streamError;
+    this.thinkingTruncated = state.thinkingTruncated;
+    this.thinkingFullChars = state.thinkingFullChars;
+    this.todos = state.todos;
+    this.thinkingPlaceholder = state.thinkingPlaceholder;
+    this.toolStarts = new Map(state.toolStarts);
+    this.toolResults = new Map(state.toolResults);
+    this.dispatchStarts = new Map(state.dispatchStarts);
+    this.dispatchStatuses = new Map(state.dispatchStatuses);
+    this.segs = state.segs.map((seg): StreamSegment => ({ ...seg }));
+    // 段元数据逐个从原始文本重建：thinking / tool_call / dispatch 段没有隐藏上下文状态
+    this.meta = this.segs.map((seg) => {
+      if (seg.kind !== 'text') {
+        return { exposed: false, hasHiddenTag: false, tail: '', stripper: null, stripped: null };
+      }
+      const hasHiddenTag = seg.text.includes('<secrecy>');
+      return {
+        exposed: false,
+        hasHiddenTag,
+        tail: nextTail('', seg.text),
+        stripper: hasHiddenTag ? new HiddenContextStripper(seg.text) : null,
+        stripped: null,
+      };
+    });
+    // 平铺正文的同类状态从原始文本重建
+    this.textHasHiddenTag = state.text.includes('<secrecy>');
+    this.textTail = nextTail('', state.text);
+    this.textStripper = this.textHasHiddenTag ? new HiddenContextStripper(state.text) : null;
+    this.textStripped = null;
+    this.timeline = state.timeline.map((e) => ({ ...e }));
+    this.markers = state.markers.map((e) => ({ ...e }));
+    this.realMonotonic = state.realMonotonic;
+    this.markersMonotonic = state.markersMonotonic;
+    this.processedCount = state.processedCount;
+  }
 
   get size(): number {
     return this.processedCount;
@@ -641,6 +739,14 @@ class StreamAggregatorImpl implements StreamAggregator {
 
 export function createStreamAggregator(): StreamAggregator {
   return new StreamAggregatorImpl();
+}
+
+/**
+ * 从生产端快照状态构造聚合器（设计 §G.2.13）：原样装回内部状态，不重放事件。
+ * 与从头创建并依次 push 原事件后的 push / snapshot 行为完全一致。
+ */
+export function createStreamAggregatorFromState(state: StreamAggregatorState): StreamAggregator {
+  return new StreamAggregatorImpl(state);
 }
 
 /**
