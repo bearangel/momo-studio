@@ -524,4 +524,15 @@
 
 ## 执行期核对（执行时填写）
 
-- 占位：各任务完成时由控制者在此记实际提交范围、与计划的出入、任务级裁定（Ruling）、变异自证摘要与门禁数字。
+- 实际执行顺序：docs 提交 `72cfe096` → Task 1 `1d92cc83` → Task 2 `b75641de` → Task 3 `c545fc4b` → Task 4 `7a5e44a1` / `2818051e` / `1fd5a0a1` → Task 5 `2e0dfeff` + 修复轮 1 `066a4975` → Task 6 `151d2e74` + 修复轮 1 `bdf19cc4` → Task 7 `429e2cb3` → Task 8 本文档提交。总 12 个代码/测试提交 + 本文档提交。
+- 与计划的出入与裁定：
+  - Task 1（T1-R1）：计划测试夹具 `'续写</secrecy>还在'` 与 `stripHiddenContext` 语义矛盾（`续写` 应隐藏），实现者改第二批 delta 为 `'</secrecy>续写还在'` 保留期望字面量；`CLOSE_KEEP = CLOSE.length - 1 = 9`、`OPEN_KEEP = 8`，不写死数字。
+  - Task 2：按计划逐字实现；无偏离。
+  - Task 3：按计划实现；头部正则锚定 `^` 无 `m`，依赖 shell 工具 `exit_code` + 空行 + `sandbox` 头部生产契约（四个生产点已核）。
+  - Task 4（T4-R1）：计划变异⑤「删掉钉点断言」不会红（删断言只减覆盖），用等价形态（递归限深到两层只让三层钉失效 / 临时挪走 `authorize.ts`）自证并恢复；渲染层锁第一条匹配器 `it` 不调用 `loadSources()`（纯匹配器用例不需要源集合，且避免未使用变量），已声明为合理偏离；其余按计划。
+  - Task 5：计划契约锁 9 条；评审 Important 指出「不做终态收敛」与「终态前缀续流」无锁，修复轮 1 新增 (a) 契约 1 原始状态断言（`c-open` result/success null、`d-open-*` executing、`dispatchStatuses`、JSON 不含占位串）(b) 契约 3 终态前缀续流用例 `toStrictEqual(aggregateEvents([...]))` (c) M4 builder 末尾终态收敛变异红 2 条，测试 10/10；实现者把 `dispatchStatuses` 别名改 inline 联合（纯类型，语义不变）；评审模型回退见 T1-R2。
+  - Task 6（T6-R1）：计划 `coveredThroughSeq = maxSeqs.get(id) ?? maxRealSeq(wire)` 被评审指出读序缺口（`maxSeqs` 开头早读、事件/压缩快照在 `yield` 后读）；修复轮 1 删除开头全局 `maxSeqs`，流式 `coveredThroughSeq = maxRealSeq(rawEvents)`，终态分片同步段 `chunkMax = maxEventSeqByMessage(chunk)` 与 `maxRealSeq(wire)` 取 max；handler 巨型用例更新为快照响应；补 2 条陈旧 `MAX` 读序锁（3 → 5），目标两文件 109/109；`withEvents` 空快照不带 key、`maxEventSeqByMessage` 仅终态分片调用。
+  - Task 7：在计划之外按控制者裁定把 Task 5 遗留的畸形 state 兜底归口到 `hydrateFromSnapshot`（构造期 try/catch + 轻量形状校验 + `console.warn` + return，不建基线不抛；四夹具错误路径用例）；`startedAt` 用单次计算值（比计划更严）；其余按计划；四目标文件 285/285。
+  - 评审模型（T5-R0）：负责人指示后 Task 5 起评审与终审回到 `zhipuai-coding-plan/glm-5.4`；Task 1–4 期间因套餐 5 小时上限用 `commandcode/zai-org/GLM-5.3`（终审覆盖全部改动）。
+  - 延后 Minor：见设计 G.5 第十条与台账 `.superpowers/sdd/2026-12-27-stream-event-followups-5/progress.md`（不阻塞合并，交终审分诊）。
+- 门禁（2026-12-27，在 `429e2cb3` 上取数，先重建 `electron/dist` 与 `renderer/dist`，两个 workspace 依次各跑一遍；日志在 `.superpowers/sdd/2026-12-27-stream-event-followups-5/final-gate/`）：build / typecheck / lint 退 0；renderer `338` 文件 / `5712` 用例全绿；electron `847` 文件 / `10663` 用例〔`843` 文件 / `10642` 用例通过、1 文件 / 1 用例失败 = 已知环境失败（`tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…`，深路径 worktree 里 stderr 摘要截断在 `bad opti`）、`3` 文件 / `20` 用例平台条件跳过〕；导入环 仍是 4 个既有环 38 / 8 / 3 / 2 个成员（成员与环内边与基线一致、`stream-snapshot` 不在任何环里；`--watch electron/src/main/im/stream-snapshot.ts` 退出 0；`tests/scripts/import-cycle-lock.test.ts` 18/18 通过）；真实库只读核对前后一致（`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1'` 前后均 2 个工作空间、`SELECT name FROM workspaces` 哈希 `5d186dabfc7fdb35`、文件 SHA-256 `a329889b6522494c45a3c3cd30dd1036a9ee8b042bdd9ac53ea4ceae6ed18644`；较 12-25 基线多出的 `sculta` 由运行中的负责人 dev 实例写入〔目录 `AiProject/sculta`、created_at `2026-12-25 14:24:30` UTC〕，本批首次只读核对即已存在、门禁前后未变）；新改测试文件手工 eslint 0；无孤儿 worker。测试文件数较基线（renderer 338 / 5677、electron 846 / 10637）的净增已与新增测试文件 / 用例核对一致。
