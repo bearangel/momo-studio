@@ -174,6 +174,36 @@ describe('契约 1：主进程状态导入渲染层后 snapshot() 与直接 push
       true,
     );
 
+    // 原始状态不做终态收敛：在途工具 / 派发保持原始值，收敛只属于渲染层 snapshot 投影
+    const openToolSeg = state.segs.find(
+      (seg) => seg.kind === 'tool_call' && seg.callId === 'c-open',
+    );
+    expect(openToolSeg).toBeDefined();
+    if (openToolSeg?.kind === 'tool_call') {
+      expect(openToolSeg.result).toBeNull();
+      expect(openToolSeg.success).toBeNull();
+    }
+    for (const callId of ['d-open-sync', 'd-open-bg']) {
+      const openDispatchSeg = state.segs.find(
+        (seg) => seg.kind === 'dispatch' && seg.callId === callId,
+      );
+      expect(openDispatchSeg).toBeDefined();
+      if (openDispatchSeg?.kind === 'dispatch') {
+        expect(openDispatchSeg.status).toBe('executing');
+      }
+    }
+    expect(
+      state.dispatchStatuses.filter(
+        ([callId]) => callId === 'd-open-sync' || callId === 'd-open-bg',
+      ),
+    ).toEqual([
+      ['d-open-sync', 'executing'],
+      ['d-open-bg', 'executing'],
+    ]);
+    const stateJson = JSON.stringify(state);
+    expect(stateJson).not.toContain('(未返回结果)');
+    expect(stateJson).not.toContain('(已中断)');
+
     const direct = directSnapshot(events);
     const restored = createStreamAggregatorFromState(state);
     expect(restored.snapshot()).toStrictEqual(direct);
@@ -255,6 +285,40 @@ describe('契约 3：可续流（prefix 末含 </secrecy，suffix 为 >）', () 
     const cont = createStreamAggregatorFromState(prefixState);
     for (const e of suffix) cont.push(e);
     expect(cont.snapshot()).toStrictEqual(aggregateEvents([...prefix, ...suffix]));
+  });
+
+  it('prefix 以终态 final 结尾且含在途工具与派发，suffix 以 status_change streaming 恢复后续流', () => {
+    const prefix: MessageEventRow[] = [
+      ev(0, 'thinking_delta', { delta: '先思考' }),
+      ev(1, 'tool_call_start', { callId: 'c-late', toolName: 'bash', args: { command: 'run' } }),
+      ev(2, 'dispatch_start', {
+        callId: 'd-late',
+        subStreamSessionId: 'sub-late',
+        subAgentName: '执行者',
+        task: '长任务',
+      }),
+      ev(3, 'text_delta', { delta: '工具已发起' }),
+      ev(4, 'final', { status: 'failed', error: '暂时断开' }),
+    ];
+    const suffix: MessageEventRow[] = [
+      ev(5, 'status_change', { status: 'streaming' }),
+      ev(6, 'tool_call_result', { callId: 'c-late', result: '迟到结果', success: true }),
+      ev(7, 'dispatch_result', { callId: 'd-late', status: 'completed' }),
+      ev(8, 'text_delta', { delta: '恢复后继续' }),
+      ev(9, 'final', { status: 'done' }),
+    ];
+
+    const prefixState = buildStreamSnapshotState(prefix);
+    expect(prefixState.status).toBe('failed');
+    const cont = createStreamAggregatorFromState(prefixState);
+    for (const e of suffix) cont.push(e);
+    const got = cont.snapshot();
+    expect(got).toStrictEqual(aggregateEvents([...prefix, ...suffix]));
+    // 迟到结果确实补回工具段（不是终态前缀的「未返回结果」占位）
+    expect(got.toolCalls.find((call) => call.callId === 'c-late')).toMatchObject({
+      result: '迟到结果',
+      success: true,
+    });
   });
 });
 
