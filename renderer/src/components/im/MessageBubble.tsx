@@ -281,8 +281,12 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
   // 否则错误（含失败的具体原因）会被静态气泡吞掉不可见（2.0.0 主机验收 P0-3）。
   // hasThinkingPlaceholder：远端镜像思考占位段不写 thinking 平铺字段——done 后靠
   // 它认出占位回合，仍走流渲染（占位段不因终态被静态正文吞掉，修复波）
+  // owner 行恒走静态气泡（2026-12-27 验收缺陷 D3 的第二道）：用户输入的正文在 message.body
+  // 上，从不产生思考 / 工具 / 派发——即使 stream store 里有流（本不该有：主进程出口已不推
+  // direct_body），也不能让一个聚合器无分支的事件把这些行渲染成空气泡 +「处理中」
   if (
     stream &&
+    message.sender !== 'owner' &&
     (stream.status === 'streaming' ||
       stream.status === 'failed' ||
       stream.error !== undefined ||

@@ -255,6 +255,70 @@ describe('MessageBubble 远端镜像思考占位（done 后占位仍可见）', 
   });
 });
 
+// ── 防御锁（验收缺陷 D3，2026-12-27，步 1 回归）：owner 行不走 AgentStreamBubble ──
+// 子节点本机看自己的执行会话：owner 行（任务书 / 发起方插话）带一条 direct_body 事件，聚合器
+// 对它没有分支——stream store 里于是有一个 status 恒 streaming、零富信息的流，
+// MessageBubble 的路由条件只看「有流且 streaming」→ AgentStreamBubble → 空气泡 +「处理中」。
+// 根因修在主进程出口（projectEventsForWire 不推 direct_body）；这里锁第二道：owner 行的正文
+// 恒在 message.body 上、从不产生思考 / 工具 / 派发，即使 stream store 里有流也走静态气泡。
+// 流按真实 aggregateEvents 从 direct_body 事件产出（不用手搓形状）。
+describe('MessageBubble 防御锁：owner 行即使 stream store 里有流也走静态气泡（验收缺陷 D3）', () => {
+  it('owner 行 + direct_body 聚合出的空流（status 恒 streaming）→ 渲染静态气泡正文、不渲染 AgentStreamBubble', () => {
+    mockStreams.clear();
+    const directBody: MessageEventRow = {
+      id: 'ev-direct',
+      messageId: 'm-owner',
+      seq: 0,
+      eventType: 'direct_body',
+      payload: { body: '任务书正文' },
+      createdAt: 1,
+    };
+    const stream = aggregateEvents([directBody]);
+    // 鉴别力自证：这确实是 D3 的那个流——聚合器无分支，status 停在 streaming、零富信息
+    expect(stream.status).toBe('streaming');
+    expect(stream.text).toBe('');
+    expect(stream.thinking).toBe('');
+    expect(stream.toolCalls).toEqual([]);
+    mockStreams.set('m-owner', { ...stream, messageId: 'm-owner', startedAt: 1 });
+
+    const msg = makeMsg('m-owner', { sender: 'owner', body: '任务书正文', status: 'done', source: 'hub' });
+    render(<MessageBubble message={msg} isSelf={true} />);
+    // 修复前：stream.status === 'streaming' → 走 AgentStreamBubble → 两条都红
+    expect(screen.queryByTestId('agent-stream')).not.toBeInTheDocument();
+    expect(screen.getByText('任务书正文')).toBeInTheDocument();
+  });
+
+  it('owner 行 + 终态带富信息的流（failed / thinking）同样走静态气泡——守卫不看流的状态与内容', () => {
+    mockStreams.clear();
+    mockStreams.set('m-owner', makeStream({
+      messageId: 'm-owner',
+      status: 'failed',
+      error: '不可能出现在 owner 行上的错误',
+      thinking: '不可能出现在 owner 行上的思考',
+    }));
+    const msg = makeMsg('m-owner', { sender: 'owner', body: '发起方插话', status: 'done' });
+    render(<MessageBubble message={msg} isSelf={true} />);
+    expect(screen.queryByTestId('agent-stream')).not.toBeInTheDocument();
+    expect(screen.getByText('发起方插话')).toBeInTheDocument();
+  });
+
+  it('对照：同样的 direct_body 空流挂在 agent 行上 → 照旧走 AgentStreamBubble（守卫只认 owner）', () => {
+    mockStreams.clear();
+    const directBody: MessageEventRow = {
+      id: 'ev-direct',
+      messageId: 'm-agent',
+      seq: 0,
+      eventType: 'direct_body',
+      payload: { body: 'x' },
+      createdAt: 1,
+    };
+    mockStreams.set('m-agent', { ...aggregateEvents([directBody]), messageId: 'm-agent', startedAt: 1 });
+    const msg = makeMsg('m-agent', { sender: '@bot:local', body: 'x' });
+    render(<MessageBubble message={msg} isSelf={false} senderName="协调员" />);
+    expect(screen.getByTestId('agent-stream')).toBeInTheDocument();
+  });
+});
+
 describe('MessageBubble system 行分支（spec §5.3 系统事件卡接线）', () => {
   const receiptBody = '【dispatch 回执自动送达】任务链 t-1（第 1 轮）已完成（工具调用 1 次）。';
 
