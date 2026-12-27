@@ -689,3 +689,12 @@ interface PermissionRequest {
 - Linux 首期不对齐（自启动 / 代理）、Windows 无内核沙箱的现状是否接受放在本设计范围内先交付？
 - 第 7 项目视验收需要负责人花一分钟在隔离实例盯屏（可在 Phase 1 验收时做）。
 - 优先级取 `allow > ask`（审批可用性）而非 Claude 的 `ask > allow`（项目 ask 能压过用户 allow）是否接受？想强制拦截的规则应写 `deny`。
+
+## 17. Phase 0 探针结论（2026-12-27）
+
+在 macOS 26.5.2 上以临时 HOME、由当前 `buildPolicy` / `renderSeatbeltProfile` 源码生成的现行全盘写 profile 对照测试。实施决策：
+
+- **`ANCESTOR_DENY_MODE = 'literal'`**：保留现行祖先 `file-write*` literal deny。Seatbelt 不接受 `file-write-rename`；候选 `file-write-create` + `file-write-unlink` 虽拦住四个祖先的改名落位与移出，也允许 `touch`、`chmod`、`xattr`、`rsync`、`tar` 和 `cp` 的家目录元数据操作，但仍拒绝不存在的 `~/.config` 的创建。仅 `unlink` 虽允许创建，但挡不住 `.config` / `.config/fish` 的改名落位；仅 `create` 挡不住祖先移出。因此该候选不能同时满足两项验收，回退并保留 §6.6 / §15 所述误伤。结论限于本次枚举和测试的操作集，不是对所有可能 Seatbelt 规则的穷尽证明。
+- **`HARD_OPERATION_DENIES = { sysctlWrite: false, machPrivTaskPort: false }`**：两项均不新增硬拒。与原 profile 对照，附加两条 deny 后 `osascript` 和 `npm` 因信号 6 退出、`swift --version` 退出 1；原 profile 下三者均退出 0。`mdls /` 和 `plutil -h` 在两边均退出 1，不是新增失败。两项只作联合对照，不能据此断言各自单独的影响；继续知悉默认放行的风险。
+
+GPU / 硬件编码未在本次重跑：本检出未找到既有探针资产，旧验收的 8 项通过只证明旧 profile，不证明新增 deny 的兼容性。两项 deny 已因命令对照失败而回退，不能声称 GPU 在新增 deny 下通过。完整 profile、命令、输出和临时 HOME 清理核对见执行工作区 `.superpowers/sdd/2026-12-27-sandbox-permission-model-p1/probes.md`（gitignored）。
