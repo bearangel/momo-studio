@@ -17,6 +17,10 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import { buildToolRegistry } from '../../../src/main/agent/tools';
 import type { LLMToolCall } from '../../../src/main/agent/llm-provider';
 import type { RuntimeConfig } from '../../../src/main/agent/runtime-config';
@@ -91,9 +95,13 @@ beforeEach(() => {
     creatorUserId: 'test-user',
     toolModules: buildToolRegistry(sharedToolCtxFields),
   };
+  // 非 fork 测试环境无 process.send：注入共享权限桥替身，工作区写入走 allow（不弹卡）；
+  // Read-before-Edit 守门仍在工具内真实生效（未读仍报「未读取」）
+  __setPermissionRequesterForTest(async () => ({ kind: 'allow', scope: 'once', allows: [] }));
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   closeDb();
   delete process.env.AP_USER_DATA_DIR;
   fs.rmSync(tmpDir, { recursive: true, force: true });
