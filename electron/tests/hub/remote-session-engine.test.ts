@@ -22,6 +22,7 @@ import {
   REMOTE_SESSION_ERROR_TEXT,
   SESSION_CONTROL_RPC_TIMEOUT_MS,
   SESSION_EVENTS_RPC_TIMEOUT_MS,
+  SESSION_RPC_TRANSMIT_MARGIN_MS,
   type PeerSessionRow,
   type RemoteSessionEnginePorts,
 } from '../../src/main/hub/remote-session-engine';
@@ -415,13 +416,14 @@ describe('常量', () => {
     expect(REMOTE_SENT_HOT_MS).toBe(120_000);
   });
 
-  it('请求超时按 session-wire 镜像里 hub 的转发超时推导：各加 5 秒、恒高于 hub（不写死数字）', () => {
+  it('请求超时按 session-wire 镜像里 hub 的转发超时推导：各加 60 秒传输余量、恒高于 hub（不写死数字）', () => {
     expect(SESSION_EVENTS_FORWARD_TIMEOUT_MS).toBe(30_000);
     expect(SESSION_CONTROL_FORWARD_TIMEOUT_MS).toBe(15_000);
-    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000);
-    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000);
-    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(35_000);
-    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(20_000);
+    expect(SESSION_RPC_TRANSMIT_MARGIN_MS).toBe(60_000);
+    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(SESSION_EVENTS_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS);
+    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(SESSION_CONTROL_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS);
+    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(90_000);
+    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(75_000);
     // 「studio 恒高于 hub」是机械关系：hub 的转发超时一抬，studio 的请求超时跟着抬
     expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBeGreaterThan(SESSION_EVENTS_FORWARD_TIMEOUT_MS);
     expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBeGreaterThan(SESSION_CONTROL_FORWARD_TIMEOUT_MS);
@@ -2147,8 +2149,9 @@ describe('send / stop（远端会话发言与停止）', () => {
 // 请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §6.6）：hub 转发 session.events 的缺省
 // 超时 30 秒、send / stop 15 秒；studio 引擎此前用 hubRequest 的缺省 10 秒——慢链路上一页最多
 // 2.5 MiB 的 session.events 每次都在 studio 侧先超时，同一页反复重试、永远追不平。引擎按方法把
-// 请求超时抬到恒高于 hub 的转发超时（events 35 秒 / send·stop 20 秒，按 session-wire 镜像里的
-// 协议常量推导），hub 的明确错误先到。prepare 的 3 秒上限（REMOTE_PREPARE_TIMEOUT_MS）与
+// 请求超时抬到恒高于 hub 的转发超时（events 90 秒 / send·stop 75 秒，按 session-wire 镜像里的
+// 协议常量 + 60 秒传输余量推导——余量盖的是应答回传的时间，hub 的转发超时仍是不应答时的实际上限），
+// hub 的明确错误先到。prepare 的 3 秒上限（REMOTE_PREPARE_TIMEOUT_MS）与
 // 「每会话至多一轮在途」不变——由上面 prepare / 防叠加两组既有用例把守。
 describe('请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §6.6）', () => {
   it('session.events：每次调用的第三参都是 SESSION_EVENTS_RPC_TIMEOUT_MS（多页逐页都带）', async () => {
@@ -2206,13 +2209,13 @@ describe('请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §
       return { round, req: real.requestAfter(sentBefore) };
     }
 
-    it('session.events：34 秒才返回的页不算超时——游标推进、零 warn（缺省 10 秒在这里早已超时）', async () => {
+    it('session.events：89 秒才返回的页不算超时——游标推进、零 warn（缺省 10 秒在这里早已超时）', async () => {
       const h = harnessOnRealClient();
       const { round, req } = requestEventsPage(h);
       expect(req.method).toBe('session.events');
 
-      // 慢链路上的大页：34 秒内 hub 没有应答
-      vi.advanceTimersByTime(34_000);
+      // 慢链路上的大页：89 秒内 hub 没有应答
+      vi.advanceTimersByTime(89_000);
       realHub().reply(req, makePage([1, 2], { hasMore: false }));
 
       await expect(round).resolves.toBe(2);
@@ -2227,8 +2230,8 @@ describe('请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §
       );
     });
 
-    it('session.events：34.999 秒返回仍不算超时；到 35 秒无应答才按「请求超时」失败（游标不推进、不标 gone）', async () => {
-      // 上界：34.999 秒时请求还活着
+    it('session.events：89.999 秒返回仍不算超时；到 90 秒无应答才按「请求超时」失败（游标不推进、不标 gone）', async () => {
+      // 上界：89.999 秒时请求还活着
       {
         const h = harnessOnRealClient();
         const { round, req } = requestEventsPage(h);
@@ -2257,32 +2260,32 @@ describe('请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §
       expect(h.bindings.get('s-1')?.gone).toBe(false);
     });
 
-    it('session.send / session.stop：19 秒返回不算超时；到 20 秒无应答才拒绝「请求超时」（超时的 send 不落行）', async () => {
+    it('session.send / session.stop：74 秒返回不算超时；到 75 秒无应答才拒绝「请求超时」（超时的 send 不落行）', async () => {
       const h = harnessOnRealClient();
       const real = realHub();
 
-      // send：19 秒后 hub 才应答 → 照常落 owner 行
+      // send：74 秒后 hub 才应答 → 照常落 owner 行
       let sentBefore = real.sentCount();
       const sending = h.engine.send('s-1', '你好');
       await drain();
       const sendReq = real.requestAfter(sentBefore);
       expect(sendReq.method).toBe('session.send');
-      vi.advanceTimersByTime(19_000);
+      vi.advanceTimersByTime(74_000);
       real.reply(sendReq, { accepted: true, mode: 'turn' });
       await expect(sending).resolves.toEqual({ mode: 'turn' });
       expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
 
-      // stop：19 秒后 hub 才应答 → resolve
+      // stop：74 秒后 hub 才应答 → resolve
       sentBefore = real.sentCount();
       const stopping = h.engine.stop('s-1');
       await drain();
       const stopReq = real.requestAfter(sentBefore);
       expect(stopReq.method).toBe('session.stop');
-      vi.advanceTimersByTime(19_000);
+      vi.advanceTimersByTime(74_000);
       real.reply(stopReq, { ok: true });
       await expect(stopping).resolves.toBeUndefined();
 
-      // 到 20 秒仍无应答 → 按超时拒绝（send / stop 各一条）；超时的 send 不落行
+      // 到 75 秒仍无应答 → 按超时拒绝（send / stop 各一条）；超时的 send 不落行
       const hangingSend = h.engine.send('s-1', '还在吗');
       await drain();
       vi.advanceTimersByTime(SESSION_CONTROL_RPC_TIMEOUT_MS);

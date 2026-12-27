@@ -534,10 +534,10 @@ describe('hubRequest 透传（请求超时按方法抬高，hub 1.15 任务 8）
     );
     const ports = makePorts({ hubRequest });
 
-    await expect(ports.hubRequest(SESSION_RPC.events, { sessionId: 'rs-1' }, 35_000)).resolves.toEqual({
+    await expect(ports.hubRequest(SESSION_RPC.events, { sessionId: 'rs-1' }, 90_000)).resolves.toEqual({
       ok: true,
     });
-    expect(hubRequest).toHaveBeenLastCalledWith(SESSION_RPC.events, { sessionId: 'rs-1' }, 35_000);
+    expect(hubRequest).toHaveBeenLastCalledWith(SESSION_RPC.events, { sessionId: 'rs-1' }, 90_000);
     expect(hubRequest.mock.calls[0]).toHaveLength(3);
 
     // 不带超时（listPeerSessions / 组清单等既有调用）→ 第三参 undefined 原样透传

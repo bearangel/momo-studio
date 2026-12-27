@@ -6,7 +6,7 @@
 // 发出 view.sessions。本文件用真库（AP_USER_DATA_DIR 临时库 + runMigrations）+
 // 假 client（只替身网络边界）+ 真实 hub/index 装配驱动 initHub。
 // 另锁 session.* 的请求超时经生产装配（引擎 → 端口 → hub/index 的 hubRequest）到达
-// client.request（hub 1.15 任务 8，设计 2026-12-27 §6.6）：events 35 秒、send / stop 20 秒。
+// client.request（hub 1.15 任务 8，设计 2026-12-27 §6.6）：events 90 秒、send / stop 75 秒。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -193,7 +193,7 @@ describe('hub 上线：hello 快照就绪后才补查未定位绑定行', () => 
 });
 
 describe('session.* 的请求超时经生产装配透传（hub 1.15 任务 8，设计 2026-12-27 §6.6）', () => {
-  it('引擎 → 生产端口 → hub/index 的 hubRequest → client.request：events 35 秒、send / stop 20 秒（其余方法不带超时）', async () => {
+  it('引擎 → 生产端口 → hub/index 的 hubRequest → client.request：events 90 秒、send / stop 75 秒（其余方法不带超时）', async () => {
     await manager.initHub();
     expect(m.clients).toHaveLength(1);
     const rec = m.clients[0]!;
@@ -220,11 +220,11 @@ describe('session.* 的请求超时经生产装配透传（hub 1.15 任务 8，�
     expect(recOf(SESSION_RPC.events).length).toBeGreaterThanOrEqual(1);
     expect(recOf(SESSION_RPC.send)).toHaveLength(1);
     expect(recOf(SESSION_RPC.stop)).toHaveLength(1);
-    // 钉字面值（设计 §6.6 的定值：events 35 秒、send / stop 20 秒）——不引用引擎的常量，
-    // 免得常量缺失 / 为 undefined 时断言空转；「按协议常量推导」由引擎单测的常量用例把守
-    expect(new Set(recOf(SESSION_RPC.events).map((r) => r.timeoutMs))).toEqual(new Set([35_000]));
-    expect(recOf(SESSION_RPC.send)[0]!.timeoutMs).toBe(20_000);
-    expect(recOf(SESSION_RPC.stop)[0]!.timeoutMs).toBe(20_000);
+    // 钉字面值（hub 的转发超时 + 60 秒传输余量 = events 90 秒、send / stop 75 秒）——不引用引擎的常量，
+    // 免得常量缺失 / 为 undefined 时断言空转；「按协议常量 + 余量推导」由引擎单测的常量用例把守
+    expect(new Set(recOf(SESSION_RPC.events).map((r) => r.timeoutMs))).toEqual(new Set([90_000]));
+    expect(recOf(SESSION_RPC.send)[0]!.timeoutMs).toBe(75_000);
+    expect(recOf(SESSION_RPC.stop)[0]!.timeoutMs).toBe(75_000);
     expect(recOf(RPC.group.list).map((r) => r.timeoutMs)).toEqual([undefined, undefined]);
   });
 });

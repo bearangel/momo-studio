@@ -326,8 +326,9 @@ export function remoteSessionEngine(): RemoteSessionEngine {
   remoteSessionEngineInstance = createRemoteSessionEngine(
     createRemoteSessionEnginePorts({
       clientState: () => hubGetStatus().state,
-      // 第三参 = 引擎按方法给的请求超时（session.*：events 35 秒 / send·stop 20 秒，恒高于
-      // hub 的转发超时——设计 2026-12-27 §6.6），原样透传给 client.request
+      // 第三参 = 引擎按方法给的请求超时（session.*：恒高于 hub 的转发超时，秒数见引擎常量
+      // SESSION_EVENTS_RPC_TIMEOUT_MS / SESSION_CONTROL_RPC_TIMEOUT_MS——设计 2026-12-27 §6.6），
+      // 原样透传给 client.request
       hubRequest: (method, payload, timeoutMs) => hubRequest<unknown>(method, payload, timeoutMs),
       nodeOnline: (nodeId) => hubGetPresenceNodes().some((n) => n.nodeId === nodeId),
       hubProtoVer: () => hubGetStatus().hubProtoVer,

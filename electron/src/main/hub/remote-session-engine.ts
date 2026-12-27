@@ -107,18 +107,26 @@ export const REMOTE_PREPARE_TIMEOUT_MS = 3000;
 export const REMOTE_SENT_HOT_MS = 120_000;
 
 /**
+ * studio 侧请求超时在 hub 转发超时之上留的余量（设计层裁定 60 秒）：盖的是应答回传的时间——慢链路
+ * 上一页最多 2.5 MiB（SESSION_EVENTS_PAGE_ENVELOPE_MAX），hub 的转发超时计到目标应答到达 hub 为止，
+ * 管不到应答回传到 studio 的这一段。hub 的转发超时仍是不应答时的实际上限，所以 studio 侧更长的
+ * 超时只影响「hub 自己不回话」的情形（hub 挂住 / 连接半开——此时只卡那一个会话：每会话至多一轮在途）。
+ */
+export const SESSION_RPC_TRANSMIT_MARGIN_MS = 60_000;
+
+/**
  * session.events 的请求超时（设计 2026-12-27 §6.6）：恒高于 hub 转发 session.events 的缺省
  * 超时（session-wire 镜像里的协议常量 SESSION_EVENTS_FORWARD_TIMEOUT_MS，30 秒）——hub 的
  * 明确错误先到。此前用 hubRequest 的缺省 10 秒：慢链路上一页最多 2.5 MiB 的 session.events
- * 每次都在 studio 侧先超时，同一页反复重试、永远追不平。按协议常量推导、不写死数字：
+ * 每次都在 studio 侧先超时，同一页反复重试、永远追不平。按协议常量 + 传输余量推导、不写死数字：
  * hub 的转发超时一变，这里跟着变，「studio 恒高于 hub」是机械关系。
  */
-export const SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000;
+export const SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS;
 /**
  * session.send / session.stop 的请求超时（同上）：恒高于 hub 转发它们的缺省超时
  * （SESSION_CONTROL_FORWARD_TIMEOUT_MS，15 秒）。
  */
-export const SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000;
+export const SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS;
 
 export const REMOTE_SESSION_ERROR_TEXT = {
   notReady: '远端会话还没定位到对端会话，请稍后再试',
