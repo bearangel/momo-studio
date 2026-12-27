@@ -307,4 +307,8 @@ git commit -m "docs: 流式事件批次增量聚合——第四批合入后小�
 
 ## 执行期核对（执行时填写）
 
-（执行中与计划有出入时在这里逐条记录：做了什么、为什么、影响哪些任务。）
+执行方式：subagent-driven-development，三个任务逐个实现、评审。与计划的出入：
+
+- 实现者模型：全部任务用 `commandcode/deepseek/deepseek-v4.1-flash`（负责人原指定的 `alibaba-token-plan-cn/deepseek-v4.1-flash-1214` 在 2026-12-26 16:13 CST 额度耗尽后由负责人指定替代；12-27 重新派发时被拒——`Access to model denied`——本批未切回）。
+- Task 2 Step C1：锁文件取 electron 目录的写法由计划里的 `path.resolve(__dirname, '../..')` 改为 `path.resolve(__dirname, '..')`——文件在 `electron/tests/` 下只应向上一层，计划多算了一层（首次运行第 3、4 条用例 `ENOENT …/src`，实现者停下汇报后由控制者裁定）；其余代码、断言、样本不变。
+- Task 2 Step C1 / C3：匹配器补上 `\bimport\s+` 一支、第一条用例补 `import './e';` 样本——计划里的匹配器不认不带 `from` 的副作用 import，变异 C3（产品文件里加一行 `import '../../tests/agent/fake-llm-sse';`）首次没有让锁变红，实现者停下汇报后由控制者裁定堵上盲区；设计稿 F.2 ④ 的 (a) 项同步改准。
