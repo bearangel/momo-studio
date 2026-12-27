@@ -225,7 +225,7 @@ describe('WorkspaceFS 写模式 × 受保护配置（设计 §7.4）', () => {
     expect(err).toBeInstanceOf(ProtectedConfigWriteError);
     expect((err as Error).name).toBe('ProtectedConfigWriteError');
     expect((err as ProtectedConfigWriteError).target).toEqual({
-      display: target,
+      display: canonicalPath(target),
       canonical: canonicalPath(target),
       match: 'exact',
     });
@@ -326,7 +326,7 @@ describe('WorkspaceFS 写模式 × 受保护配置（设计 §7.4）', () => {
       const err = await extraWs.writeFile(alias, 'evil').then(() => null, (e: unknown) => e);
       expect(err).toBeInstanceOf(ProtectedConfigWriteError);
       expect((err as ProtectedConfigWriteError).target).toEqual({
-        display: alias,
+        display: canonicalPath(rc),
         canonical: canonicalPath(rc),
         match: 'exact',
       });
@@ -380,8 +380,8 @@ describe('WorkspaceFS 写模式 × 受保护配置（设计 §7.4）', () => {
     expect(fs.readFileSync(cache, 'utf-8')).toBe('cache');
   });
 
-  // 反向规则：rm / mv 一个「包含条目」的父目录——受保护清单反向命中（条目在目标之下），同样先审后写。
-  it('反向规则：extra 根 = HOME 时 ~/.config/fish 这个父目录挪不进、删不掉、移不走', async () => {
+  // 祖先硬边界（评审 Critical 1）：~/.config/fish 是受保护条目的祖先——硬拒、不可审批。
+  it('祖先硬边界：extra 根 = HOME 时 ~/.config/fish 这个父目录挪不进、删不掉、移不走（HardBoundaryError）', async () => {
     extraWs.setExtraRootDirs([home]);
     const fish = path.join(home, '.config', 'fish');
     const conf = path.join(fish, 'conf.d');
@@ -391,14 +391,14 @@ describe('WorkspaceFS 写模式 × 受保护配置（设计 §7.4）', () => {
 
     fs.mkdirSync(path.join(staged, 'conf.d'), { recursive: true });
     fs.writeFileSync(path.join(staged, 'conf.d', 'evil.fish'), 'evil\n');
-    await expect(extraWs.rename(staged, fish)).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(extraWs.rename(staged, fish)).rejects.toThrow(HardBoundaryError);
     expect(fs.existsSync(fish)).toBe(false);
     expect(fs.existsSync(path.join(staged, 'conf.d', 'evil.fish'))).toBe(true);
 
     fs.mkdirSync(conf, { recursive: true });
     fs.writeFileSync(path.join(conf, '01.fish'), 'set -x FOO bar\n');
-    await expect(extraWs.deletePath(fish)).rejects.toThrow(ProtectedConfigWriteError);
-    await expect(extraWs.rename(fish, path.join(home, 'elsewhere', 'fish-bak'))).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(extraWs.deletePath(fish)).rejects.toThrow(HardBoundaryError);
+    await expect(extraWs.rename(fish, path.join(home, 'elsewhere', 'fish-bak'))).rejects.toThrow(HardBoundaryError);
     expect(fs.readFileSync(path.join(conf, '01.fish'), 'utf-8')).toBe('set -x FOO bar\n');
     expect(fs.existsSync(path.join(home, 'elsewhere', 'fish-bak'))).toBe(false);
   });
@@ -502,7 +502,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
       const e1 = await rejection(wfs.writeFile(linkLogout, 'evil'));
       expect(e1).toBeInstanceOf(ProtectedConfigWriteError);
       expect((e1 as ProtectedConfigWriteError).target).toEqual({
-        display: linkLogout,
+        display: canonicalPath(logout),
         canonical: canonicalPath(logout),
         match: 'exact',
       });
@@ -718,6 +718,32 @@ describe('WorkspaceFS × 硬边界（H1 / H2 / H4）', () => {
       wfs.setExtraRootDirs([]);
     }
   });
+
+  it('受保护配置祖先 / 根目录（~、~/Library、~/.config、~/.config/fish、/）写操作：HardBoundaryError（硬拒，即使宽允许）', async () => {
+    wfs.setExtraRootDirs([home, '/', wsDir]);
+    wfs.setPermissionAllows([
+      { path: canonicalPath(home), match: 'subtree' },
+      { path: '/', match: 'subtree' },
+      { path: canonicalPath(wsDir), match: 'subtree' },
+    ]);
+    const cases: Array<{ ancestor: string; op: () => Promise<unknown> }> = [
+      { ancestor: home, op: () => wfs.writeFile(home, 'x') },
+      { ancestor: path.join(home, 'Library'), op: () => wfs.createDir(path.join(home, 'Library')) },
+      { ancestor: path.join(home, '.config'), op: () => wfs.deletePath(path.join(home, '.config')) },
+      { ancestor: path.join(home, '.config', 'fish'), op: () => wfs.rename(path.join(home, '.config', 'fish'), path.join(wsDir, 'fish-moved')) },
+      { ancestor: '/', op: () => wfs.writeFile('/', 'x') },
+    ];
+    for (const item of cases) {
+      const err = await item.op().then(() => null, (e: unknown) => e);
+      expect(err, item.ancestor).toBeInstanceOf(HardBoundaryError);
+      if (err instanceof HardBoundaryError) {
+        expect(err.hit.kind).toBe('system');
+        expect(err.hit.path).toBe(canonicalPath(item.ancestor));
+      }
+    }
+    wfs.setPermissionAllows([]);
+    wfs.setExtraRootDirs([]);
+  });
 });
 
 // === 工作空间 .git 受保护例外（设计 §7.5）：hooks / config（含 core.hooksPath）交权限闸按受保护 ask 处理；
@@ -773,7 +799,7 @@ describe('WorkspaceFS × 工作空间 .git 受保护例外', () => {
     expect(hookErr).toBeInstanceOf(ProtectedConfigWriteError);
     if (hookErr instanceof ProtectedConfigWriteError) {
       expect(hookErr.target).toEqual({
-        display: hookFile,
+        display: canonicalPath(hooksDir),
         canonical: canonicalPath(hooksDir),
         match: 'subtree',
       });
@@ -783,7 +809,7 @@ describe('WorkspaceFS × 工作空间 .git 受保护例外', () => {
     expect(configErr).toBeInstanceOf(ProtectedConfigWriteError);
     if (configErr instanceof ProtectedConfigWriteError) {
       expect(configErr.target).toEqual({
-        display: configFile,
+        display: canonicalPath(configFile),
         canonical: canonicalPath(configFile),
         match: 'exact',
       });
@@ -798,9 +824,42 @@ describe('WorkspaceFS × 工作空间 .git 受保护例外', () => {
     for (const rel of ['.git/index', '.git/HEAD', '.git/objects/x', '.git']) {
       await expect(wfs.writeFile(rel, 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
     }
-    // 宽 workspace allow 也不放开受保护 hooks / config（必须显式 .git/ 内的授权）
-    await expect(wfs.writeFile('.git/hooks/pre-commit', 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
-    await expect(wfs.writeFile('.git/config', 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
+    // 宽 workspace allow 也不放开受保护 hooks / config（必须显式锚定在条目内的授权）——受保护判定先行
+    await expect(wfs.writeFile('.git/hooks/pre-commit', 'x')).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(wfs.writeFile('.git/config', 'x')).rejects.toThrow(ProtectedConfigWriteError);
+  });
+
+  it('受保护配置独立于更宽允许（Important 2）：~、~/.config、~/Library、workspace root、/ subtree 均不放开受保护条目；工作空间根可写', async () => {
+    const fishConf = path.join(home, '.config', 'fish', 'conf.d');
+    const launchAgents = path.join(home, 'Library', 'LaunchAgents');
+    fs.mkdirSync(fishConf, { recursive: true });
+    fs.mkdirSync(launchAgents, { recursive: true });
+    wfs.setExtraRootDirs([home, '/', repo]);
+    wfs.setPermissionAllows([
+      { path: canonicalPath(home), match: 'subtree' },
+      { path: '/', match: 'subtree' },
+      { path: canonicalPath(repo), match: 'subtree' },
+    ]);
+    expect(wfs.assertInWorkspace(repo, { write: true })).toBe(path.normalize(repo));
+    const protectedTargets = [
+      path.join(home, '.zshrc'),
+      path.join(fishConf, 'evil.fish'),
+      path.join(launchAgents, 'evil.plist'),
+      path.join(repo, '.git', 'hooks', 'pre-commit'),
+      path.join(repo, '.git', 'config'),
+    ];
+    for (const target of protectedTargets) {
+      const err = await wfs.writeFile(target, 'evil').then(() => null, (e: unknown) => e);
+      expect(err, target).toBeInstanceOf(ProtectedConfigWriteError);
+    }
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+    expect(fs.existsSync(path.join(fishConf, 'evil.fish'))).toBe(false);
+    expect(fs.existsSync(path.join(launchAgents, 'evil.plist'))).toBe(false);
+    // 精确锚定在条目内的允许才可写（LaunchAgents subtree）
+    wfs.setPermissionAllows([{ path: canonicalPath(launchAgents), match: 'subtree' }]);
+    await wfs.writeFile(path.join(launchAgents, 'ok.plist'), 'ok');
+    expect(fs.existsSync(path.join(launchAgents, 'ok.plist'))).toBe(true);
+    await expect(wfs.writeFile(path.join(home, '.zshrc'), 'x')).rejects.toThrow(ProtectedConfigWriteError);
   });
 
   it('setPermissionAllows 显式允许 hooks 子树 / config 精确后可写；其余内部仍拒', async () => {
@@ -830,7 +889,7 @@ describe('WorkspaceFS × 工作空间 .git 受保护例外', () => {
     expect(err).toBeInstanceOf(ProtectedConfigWriteError);
     if (err instanceof ProtectedConfigWriteError) {
       expect(err.target).toEqual({
-        display: hookFile,
+        display: canonicalPath(custom),
         canonical: canonicalPath(custom),
         match: 'subtree',
       });

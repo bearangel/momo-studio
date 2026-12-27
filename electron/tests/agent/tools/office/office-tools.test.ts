@@ -237,7 +237,7 @@ describe('office_copy × 受保护配置（权限闸）', () => {
     expect(requests[0]!.resource.kind).toBe('file_write');
     expect(requests[0]!.resource.targets).toEqual([
       {
-        display: target,
+        display: canonicalPath(path.dirname(target)),
         canonical: canonicalPath(path.dirname(target)),
         match: 'subtree',
       },

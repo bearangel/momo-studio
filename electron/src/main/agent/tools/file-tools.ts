@@ -255,6 +255,12 @@ export async function executeFileTool(
       const filePath = parseStringArg(args.path, 'path');
       const oldStr = parseStringArg(args.oldString, 'oldString');
       const newStr = parseStringArg(args.newString, 'newString');
+      // 纯校验错误先于权限闸（不该为无操作 / 文件不存在弹审批卡）：
+      // oldString === newString 直接报错；目标文件不存在直接报错（resolveCanonicalPath 不抛越界，
+      // 越界 / 硬边界仍交 gate 按硬边界提示或拒绝文案处理——存在的外部目标照常进 gate）。
+      if (oldStr === newStr) throw new Error('oldString 与 newString 相同，无操作');
+      const canonicalTarget = wsFs.resolveCanonicalPath(filePath);
+      if (!fs.existsSync(canonicalTarget)) throw new Error(`文件不存在: ${filePath}`);
       // 审批 diff：先读旧内容尝试生成替换片段（读不到 / oldStr 不在原文 → 无 diff）
       let diff: { text: string; truncated: boolean } | null = null;
       try {
@@ -269,7 +275,6 @@ export async function executeFileTool(
         diff,
       });
       if (!perm.allowed) return perm.message;
-      if (oldStr === newStr) throw new Error('oldString 与 newString 相同，无操作');
 
       // 写意图预检走写模式：受保护配置 / .git meta 已由权限闸 allow 写入 WorkspaceFS
       const abs = wsFs.assertInWorkspace(filePath, { write: true });

@@ -294,13 +294,27 @@ describe('edit_file', () => {
       { path: 'no.txt', oldString: 'a', newString: 'b' }, ctx)).rejects.toThrow(/文件不存在/);
   });
 
-  it('路径越界 → 硬门控拒绝文案（spec §7）', async () => {
-    // spec hard-gate §7：非 fork 环境越界返回拒绝文案（等待短路 denied），不再抛错
+  it('路径越界 → 权限闸拒绝文案（控制器先于 gate：文件须存在，越界现有文件进门控被拒）', async () => {
+    const outsideFile = path.join(tmpRoot, 'outside-edit.txt');
+    fs.writeFileSync(outsideFile, 'a');
     const r = await executeFileTool('edit_file',
-      { path: '../../etc/passwd', oldString: 'a', newString: 'b' }, ctx);
+      { path: '../outside-edit.txt', oldString: 'a', newString: 'b' }, ctx);
     expect(r).toContain('用户已拒绝授权');
-    // 副作用未发生：越界目标不存在
-    expect(fs.existsSync(path.normalize(path.join(tmpDir, '../../etc/passwd')))).toBe(false);
+    expect(fs.readFileSync(outsideFile, 'utf8')).toBe('a');
+  });
+
+  it('oldString === newString / 文件不存在：纯校验错误在 gate 之前抛错，不请求审批', async () => {
+    const calls: unknown[] = [];
+    __setPermissionRequesterForTest(async (input) => {
+      calls.push(input);
+      return { kind: 'allow', scope: 'once', allows: [] };
+    });
+    fs.writeFileSync(path.join(tmpDir, 'same.txt'), 'hello');
+    await expect(executeFileTool('edit_file', { path: 'same.txt', oldString: 'hello', newString: 'hello' }, ctx))
+      .rejects.toThrow(/相同/);
+    await expect(executeFileTool('edit_file', { path: 'missing.txt', oldString: 'a', newString: 'b' }, ctx))
+      .rejects.toThrow(/文件不存在/);
+    expect(calls).toHaveLength(0);
   });
 });
 

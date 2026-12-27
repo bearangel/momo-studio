@@ -167,7 +167,7 @@ describe('ensureFilePermission × 受保护配置（可审批）', () => {
     const req1 = requests[0]!;
     expect(req1.resource.targets).toEqual([
       {
-        display: hookPath,
+        display: canonicalPath(path.join(workspace, '.git', 'hooks')),
         canonical: canonicalPath(path.join(workspace, '.git', 'hooks')),
         match: 'subtree',
       },
@@ -183,7 +183,7 @@ describe('ensureFilePermission × 受保护配置（可审批）', () => {
     expect(r2).toEqual({ allowed: true });
     const req2 = requests[1]!;
     expect(req2.resource.targets).toEqual([
-      { display: configPath, canonical: canonicalPath(configPath), match: 'exact' },
+      { display: canonicalPath(configPath), canonical: canonicalPath(configPath), match: 'exact' },
     ]);
     await expect(wsFs.writeFile(configPath, '# test\n')).resolves.toBeUndefined();
     expect(fs.readFileSync(configPath, 'utf8')).toBe('# test\n');
@@ -270,7 +270,7 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
     expect(result).toEqual({ allowed: true });
     const req = requests[0]!;
     expect(req.resource.targets).toEqual([
-      { display: targetPath, canonical: canonicalPath(foo), match: 'subtree' },
+      { display: canonicalPath(foo), canonical: canonicalPath(foo), match: 'subtree' },
     ]);
     await expect(wsFs.writeFile(targetPath, 'outside ok')).resolves.toBeUndefined();
     expect(fs.readFileSync(targetPath, 'utf8')).toBe('outside ok');
@@ -289,11 +289,11 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]!.resource.targets).toEqual([
       {
-        display: hookPath,
+        display: canonicalPath(path.join(workspace, '.git', 'hooks')),
         canonical: canonicalPath(path.join(workspace, '.git', 'hooks')),
         match: 'subtree',
       },
-      { display: outsidePath, canonical: canonicalPath(foo), match: 'subtree' },
+      { display: canonicalPath(foo), canonical: canonicalPath(foo), match: 'subtree' },
     ]);
     await expect(wsFs.writeFile(hookPath, 'ok\n')).resolves.toBeUndefined();
     await expect(wsFs.writeFile(outsidePath, 'ok\n')).resolves.toBeUndefined();
@@ -349,7 +349,11 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
       targets: [{ path: path.join(workspace, 'a.txt') }],
     });
     expect(result.allowed).toBe(false);
-    if (!result.allowed) expect(result.message).toContain('用户已拒绝授权');
+    if (!result.allowed) {
+      expect(result.message).not.toContain('用户已拒绝授权');
+      expect(result.message).toContain('无响应');
+      expect(result.message).toContain('不可用');
+    }
   });
 });
 
@@ -476,7 +480,11 @@ describe('文件工具集成（write_file / apply_patch）', () => {
     const r0 = await new ApplyPatchTools().execute('apply_patch', { patch }, ctx);
     expect(r0).toBe(formatWriteDeniedResult([canonicalPath(path.join(workspace, 'one.ts'))]));
     expect(requests[0]!.resource.targets).toEqual([
-      { display: 'one.ts', canonical: canonicalPath(path.join(workspace, 'one.ts')), match: 'exact' },
+      {
+        display: canonicalPath(path.join(workspace, 'one.ts')),
+        canonical: canonicalPath(path.join(workspace, 'one.ts')),
+        match: 'exact',
+      },
     ]);
     expect(requests[0]!.resource.diff).toEqual(buildPatchDiff(patch));
     expect(fs.existsSync(path.join(workspace, 'one.ts'))).toBe(false);
@@ -509,5 +517,122 @@ describe('文件工具集成（write_file / apply_patch）', () => {
       new ApplyPatchTools().execute('apply_patch', { patch: '*** Unknown Op: foo\n' }, ctx),
     ).rejects.toThrow(/未知.*op/);
     expect(requests).toHaveLength(0);
+  });
+});
+
+describe('评审修复：受保护配置祖先 / 根目录硬边界（Critical 1）', () => {
+  it('gate：~/~Library/~/.config/~/.config/fish/ 精确命中 → HARD_SYSTEM_HINT，不调桥', async () => {
+    const targets = [
+      '/',
+      home,
+      path.join(home, 'Library'),
+      path.join(home, '.config'),
+      path.join(home, '.config', 'fish'),
+    ];
+    for (const target of targets) {
+      const result = await ensureFilePermission(ctx, {
+        toolName: 'mkdir',
+        targets: [{ path: target }],
+      });
+      expect(result, target).toEqual({ allowed: false, message: HARD_SYSTEM_HINT });
+    }
+    expect(requests).toHaveLength(0);
+  });
+
+  it('rm / mv / mkdir 落在祖先上：整次拒绝、不调桥、文件系统不变', async () => {
+    fs.mkdirSync(path.join(home, '.config', 'fish', 'conf.d'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'fish', 'conf.d', '01.fish'), 'keep\n');
+    const src = path.join(workspace, 'a.txt');
+    fs.writeFileSync(src, 'a');
+    const tools = new FileTools();
+    for (const args of [{ path: path.join(home, '.config') }, { path: path.join(home, 'Library') }]) {
+      const r = await tools.execute('rm', args, ctx);
+      expect(r).toBe(HARD_SYSTEM_HINT);
+    }
+    const rMkdir = await tools.execute('mkdir', { path: path.join(home, '.config', 'fish') }, ctx);
+    expect(rMkdir).toBe(HARD_SYSTEM_HINT);
+    const rMv = await tools.execute('mv', { src, dst: home }, ctx);
+    expect(rMv).toBe(HARD_SYSTEM_HINT);
+    expect(fs.readFileSync(src, 'utf8')).toBe('a');
+    expect(fs.existsSync(path.join(home, '.config', 'fish', 'conf.d', '01.fish'))).toBe(true);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('git 仓库工作空间根：不被当受保护祖先（无卡），gate 目标为工作空间根 exact、WorkspaceFS 接受写', async () => {
+    const result = await ensureFilePermission(ctx, {
+      toolName: 'move',
+      targets: [{ path: workspace }],
+    });
+    expect(result).toEqual({ allowed: true });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.resource.targets).toEqual([
+      { display: canonicalPath(workspace), canonical: canonicalPath(workspace), match: 'exact' },
+    ]);
+    expect(() => wsFs.assertInWorkspace(workspace, { write: true })).not.toThrow();
+    // .git/hooks 仍是被保护条目（forward），工作空间根本身不是
+  });
+});
+
+describe('评审修复：普通越界改为最近存在目录（Important 2）', () => {
+  it('~/.config/Code/settings.json（Code 存在）→ 目标为 ~/.config/Code subtree（display 与 canonical 一致）', async () => {
+    const codeDir = path.join(home, '.config', 'Code');
+    fs.mkdirSync(codeDir, { recursive: true });
+    const targetPath = path.join(codeDir, 'settings.json');
+    const result = await ensureFilePermission(ctx, { toolName: 'write_file', targets: [{ path: targetPath }] });
+    expect(result).toEqual({ allowed: true });
+    expect(requests[0]!.resource.targets).toEqual([
+      { display: canonicalPath(codeDir), canonical: canonicalPath(codeDir), match: 'subtree' },
+    ]);
+    await expect(wsFs.writeFile(targetPath, '{}')).resolves.toBeUndefined();
+    // 宽 .config/Code 允许不放开受保护条目（.config/fish/conf.d）
+    const fish = path.join(home, '.config', 'fish', 'conf.d', 'evil.fish');
+    fs.mkdirSync(path.dirname(fish), { recursive: true });
+    await expect(wsFs.writeFile(fish, 'evil')).rejects.toThrow();
+    expect(fs.existsSync(fish)).toBe(false);
+  });
+
+  it('最近存在目录是受保护祖先 / 根 → NO_APPROVABLE_TARGET_HINT、不调桥（不提案祖先）', async () => {
+    fs.mkdirSync(path.join(home, '.config'), { recursive: true });
+    fs.mkdirSync(path.join(home, 'Library'), { recursive: true });
+    for (const target of [
+      path.join(home, '.config', 'not-exist', 'settings.json'),
+      path.join(home, 'Library', 'not-exist', 'x'),
+      path.join(home, 'foo.txt'),
+    ]) {
+      const result = await ensureFilePermission(ctx, { toolName: 'write_file', targets: [{ path: target }] });
+      expect(result.allowed, target).toBe(false);
+      if (!result.allowed) expect(result.message, target).toContain('未能定位可授权的具体路径');
+    }
+    expect(requests).toHaveLength(0);
+  });
+});
+
+describe('评审修复：apply_patch 受保护目标 allow→write / 别名 canonical', () => {
+  it('apply_patch Add File 受保护 ~/.zlogout：allow 后写入成功；target 为条目可见目标', async () => {
+    const target = path.join(home, '.zlogout');
+    const patch = `*** Add File: ${target}\n+hello\n`;
+    const r = await new ApplyPatchTools().execute('apply_patch', { patch }, ctx);
+    expect(r).toContain('已应用');
+    expect(fs.readFileSync(target, 'utf8')).toBe('hello\n');
+    expect(requests[0]!.resource.targets).toEqual([
+      { display: canonicalPath(target), canonical: canonicalPath(target), match: 'exact' },
+    ]);
+  });
+
+  it('别名（符号链接）指向受保护文件：gate 请求条目 canonical，allow 后经别名写入成功', async () => {
+    if (process.platform === 'win32') return;
+    const target = path.join(home, '.zshrc');
+    const alias = path.join(workspace, 'alias-zshrc');
+    fs.symlinkSync(target, alias);
+    try {
+      const r = await new FileTools().execute('write_file', { path: 'alias-zshrc', content: 'export X=1\n' }, ctx);
+      expect(r).toBe('文件已写入: alias-zshrc');
+      expect(fs.readFileSync(target, 'utf8')).toBe('export X=1\n');
+      expect(requests[0]!.resource.targets).toEqual([
+        { display: canonicalPath(target), canonical: canonicalPath(target), match: 'exact' },
+      ]);
+    } finally {
+      fs.rmSync(alias, { force: true });
+    }
   });
 });

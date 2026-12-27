@@ -66,10 +66,15 @@ const ERROR_LINE = /(error|caused by|failed|cannot|denied|not permitted|permissi
  * 永不接受为授权目录的系统根（精确命中；子路径不受限——/opt/homebrew 合法）。
  * 错误行里的工具路径（/usr/bin/cc 等）上溯会到这些根——拒绝展示。
  */
-const SYSTEM_ROOT_DENYLIST: ReadonlySet<string> = new Set([
+export const SYSTEM_ROOT_DENYLIST: ReadonlySet<string> = new Set([
   '/', '/bin', '/sbin', '/etc', '/var', '/usr', '/usr/bin', '/usr/sbin', '/usr/lib',
   '/opt', '/System', '/Library', '/private/etc', '/private/var',
 ]);
+
+/** 归一目标是否命中系统根拒绝清单（供权限闸普通越界归一复用） */
+export function isSystemRootDeniedPath(raw: string): boolean {
+  return SYSTEM_ROOT_DENYLIST.has(safeCanonical(raw));
+}
 
 /** shell 工具错误前缀（`/bin/bash: line 0: ` 等形态；只用于剥掉壳前缀再认程序名） */
 const SHELL_PREFIX = '(?:(?:\\S*\\/)?(?:ba|z|k|tc|da|fi)?sh:\\s*(?:line \\d+:\\s*)?)?(?:line \\d+:\\s*)?';

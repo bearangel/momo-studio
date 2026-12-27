@@ -9,7 +9,7 @@ import {
   nfcIfDarwin,
 } from '../sandbox/permissions/hard-boundaries';
 import {
-  isProtectedConfigPath,
+  matchProtectedConfigAncestor,
   matchProtectedConfigEntry,
   resolveWorkspaceGitProtectedPaths,
 } from '../sandbox/permissions/protected-configs';
@@ -335,6 +335,31 @@ export class WorkspaceFS {
   }
 
   /**
+   * 受保护配置的 allow 精度约束（评审 Important 2）：正向受保护目标只接受锚定在受保护条目自身或
+   * 条目之内的 permissionAllows（兼容精确 / subtree 匹配）；宽允许（~、~/.config、~/Library、
+   * 工作空间根、/）与 extra 根都不放开受保护条目。extra 根不在 permissionAllows 里，天然不参与。
+   */
+  private matchProtectedConfigAllow(
+    canonical: string,
+    home: string,
+    protectedPaths: string[],
+  ): boolean {
+    const matched = matchProtectedConfigEntry(canonical, home, protectedPaths);
+    if (matched === null) return false;
+    const entryFold = foldForCompare(matched.canonical, process.platform);
+    const entryPrefix = entryFold.endsWith(path.sep) ? entryFold : `${entryFold}${path.sep}`;
+    const foldedTarget = foldForCompare(canonical, process.platform);
+    return this.permissionAllows.some((allow) => {
+      const allowRoot = foldForCompare(allow.path, process.platform);
+      const anchored = matched.match === 'exact'
+        ? allowRoot === entryFold
+        : allowRoot === entryFold || allowRoot.startsWith(entryPrefix);
+      if (!anchored) return false;
+      return this.withinAllow(foldedTarget, allowRoot, allow.match);
+    });
+  }
+
+  /**
    * 规范路径解析（设计 2026-12-26 §11）：复用逐段符号链接解析（悬空链接也解析——见
    * resolveThroughSymlinks）与既有退化逻辑（win32 / 循环 / 异常时最近 existsSync 祖先上溯 +
    * realpathSync）；不抛越界错误。darwin 归一到 NFC，供权限闸与匹配层共用。
@@ -425,24 +450,33 @@ export class WorkspaceFS {
     const insideGitMeta =
       lowerRel !== null && (lowerRel === '.git' || lowerRel.startsWith(`.git${path.sep}`));
 
-    // ③ 写模式：受保护配置（无匹配 permissionAllows → ProtectedConfigWriteError）。
-    //    工作空间 .git 内部的受保护条目（hooks / config / core.hooksPath 条目）走本步；.git 其余
-    //    非受保护内部（含 .git 自身）不走反向受保护判定，交 ④ 的 .git 硬保护直接拒。
+    // ②b 写模式：受保护配置祖先 / 根目录（~、~/Library、~/.config、~/.config/fish、/）是硬边界
+    //     （评审 Critical 1）：精确命中即抛 HardBoundaryError——不可审批、排在受保护 / .git / 根判定之前。
+    if (opts?.write === true) {
+      const ancestor = matchProtectedConfigAncestor(canonical, home);
+      if (ancestor !== null) {
+        throw new HardBoundaryError(relativeOrAbsolutePath, { kind: 'system', path: ancestor });
+      }
+    }
+
+    // ③ 写模式：受保护配置（正向匹配；无锚定在条目自身 / 之内的 permissionAllows →
+    //    ProtectedConfigWriteError）。反向祖先已在上一步硬拒；workspaceProtectedPaths 只作正向条目，
+    //    不再参与反向判定（评审 Critical 1：git 仓库工作空间根不误判受保护）。宽允许与 extra 根不
+    //    放开受保护条目（评审 Important 2）。工作空间 .git 非受保护内部交 ④ 直接拒。
     const protectedPaths = opts?.write === true ? this.workspaceProtectedPaths() : [];
     let matchedForward: ReturnType<typeof matchProtectedConfigEntry> = null;
-    let isProtected = false;
     if (opts?.write === true) {
       try {
         matchedForward = matchProtectedConfigEntry(canonical, home, protectedPaths);
-        isProtected = matchedForward !== null || (!insideGitMeta && isProtectedConfigPath(canonical, home, protectedPaths));
       } catch {
-        isProtected = false;
         matchedForward = null;
       }
-      if (isProtected && !this.matchPermissionAllow(canonical)) {
-        const target: PermissionPathTarget = matchedForward !== null
-          ? { display: relativeOrAbsolutePath, canonical: matchedForward.canonical, match: matchedForward.match }
-          : { display: relativeOrAbsolutePath, canonical, match: 'subtree' };
+      if (matchedForward !== null && !this.matchProtectedConfigAllow(canonical, home, protectedPaths)) {
+        const target: PermissionPathTarget = {
+          display: matchedForward.canonical,
+          canonical: matchedForward.canonical,
+          match: matchedForward.match,
+        };
         throw new ProtectedConfigWriteError(target);
       }
     }

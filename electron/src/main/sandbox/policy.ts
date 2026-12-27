@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { PolicyProtectionOptions, SandboxWritePolicy, ShellSandboxPolicy } from './types';
-import { foldForCompare, hardCredentialPaths, isHardForbiddenPath } from './permissions/hard-boundaries';
+import { hardCredentialPaths, isHardForbiddenPath } from './permissions/hard-boundaries';
 import { autostartProtectedAncestorDirs, protectedConfigEntries } from './permissions/protected-configs';
 import { canonicalPath } from './permissions/canonical-path';
 export { nfcIfDarwin, HARD_SYSTEM_WRITE_DIRS_DARWIN as FULL_DISK_WRITE_DENY_DARWIN, HARD_SYSTEM_WRITE_DIRS_LINUX as FULL_DISK_WRITE_DENY_LINUX, HARD_SYSTEM_WRITE_REALLOW as FULL_DISK_WRITE_REALLOW } from './permissions/hard-boundaries';
@@ -73,64 +73,6 @@ export function sensitiveCandidates(home: string): string[] {
  * Linux 的 buildBwrapArgs 不消费本清单（设计 §7 的第三处不对齐，待 Linux 实机验证后才做）。
  * 导出供单测直接断言派生形态（autostartProtectedPaths 先例）。
  */
-
-/**
- * 文件写侧的自启动位置判定（2026-12-19 设计 §5.3；Task 4b 裁定）：一条路径是不是自启动
- * 位置。文件写工具不套 OS 沙箱——自启动位置同样没有授权出口。唯一的调用点是
- * `files/workspace-fs.ts` 写模式的 assertInWorkspace：传 canonical（逐段解析符号链接的规范形态，
- * 悬空链接也解析到落点），排在逐根判定之前——工具的写意图预检与写方法本身都从这里过，已被授权的
- * extra 根、相对路径、rename 的目标端、删除与建目录都不例外。
- * 两条规则（修复环第 1 轮，发现 1）：
- *   - 正向：等于清单条目，或在条目之下（文件与目录混排，`x + '/'` 前缀对两者都成立；
- *     `~/.zshrc.bak` 这类同前缀的邻居不算）——与 bash 侧的 splitProtectedPaths 相同；
- *   - 反向：是清单条目的真祖先——rm / mv 一个「包含条目」的父目录（`~/.config/fish`、`~/.config`、
- *     `~/Library`、`~`）同样改动自启动状态。只判正向的话 deletePath(~/.config/fish)、
- *     rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都碰不到。
- *     bash 侧的提示判定（splitProtectedPaths）自残留修复 R2（2026-12-22）起同跟——此前写它「不跟」的
- *     理由是「它是错误文本解析，错误行给的就是条目之下的具体路径」，对祖先路径不成立：内核端的强制同形
- *     （macos.ts 对这些祖先目录各渲染一条 literal 写 deny，整分支评审 I1 之前只有逐条目的 subpath deny，
- *     「把备好的目录改名到父 / 祖先目录上」落得了位），落地之后 `mkdir ~/.config`、`xattr -w … ~/.config`、
- *     `touch ~` 被内核拒绝、报错行给的就是祖先路径——提示层不认它就弹一张放不开的授权卡（用户放行后
- *     allow 排在 literal deny 之前、仍 EPERM）。副作用可接受：
- *     `write_file <已存在的这类目录>` 由 EISDIR 变成固定提示；`mkdir ~/.config` 被拒——目录已存在时
- *     由空操作变成拒绝，不存在时同样被拒（它不存在也要挡住「创建它」这个动作）；bash 侧在祖先
- *     literal deny 落地后同形（`~/.config` 不存在的机器上 `mkdir ~/.config` / `mkdir -p ~/.config/<x>`
- *     都被拒）。与条目无关的路径（`~/.config/<别的 app>`）不受影响。
- * 大小写折叠（修复环第 1 轮，发现 2）：macOS 默认 APFS 与 Windows 的卷大小写不敏感，而归一用的
- *   fs.realpathSync（JS 实现）在大小写不敏感卷上保留输入拼写（`.zshrc` 存在时
- *   realpathSync(~/.ZSHRC) 返回 …/.ZSHRC），对不存在的目标更拿不到盘上拼写——不折叠的话
- *   `~/.config/Fish/conf.d/x` 对不上清单里的 `fish/conf.d`。所以 darwin / win32 上两侧都按小写
- *   折叠后再比（清单条目里 Library / LaunchAgents 有大写，不能只折一侧）；linux 精确比较。
- * 归一 realpath 优先、resolve 兜底（与授权存储侧 toolchain-grant.realpathOrResolve、
- * sandbox-write-hint 的 normalizeGrantDirs 同一归一）。home 取两种拼写：调用方传进来的
- * canonical 是 realpath 形态（$HOME 可以是符号链接形态——macOS 的 /var → /private/var、
- * Linux 的 /home → /data/home），清单按 realpath(home) 建才对得上；os.homedir() 的原样拼写
- * 也一并列入，直接传 $HOME 前缀路径的调用方（现在没有）同样判得成。
- * 正向与反向两条规则在 agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths 里各有一份——本模块
- * 是叶子，import 不了它（会成环）；两份由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案
- * （含祖先形态的输入；大小写折叠仍是文件写侧独有，不在同步锁的表里；Unicode 归一化两侧同做——都调
- * nfcIfDarwin，在表里；bash 侧比较前另做词法消解，本函数经 realpath / resolve 已经做过）。
- */
-/**
- * 路径比较前的 Unicode 归一化（整分支评审 M2，2026-12-22；修复波 A10 起两侧共用）：APFS 归一化不敏感，
- * 家目录名含可分解字符时 HOME 取 NFC、路径用 NFD 拼写（或反过来）是同一个目录——darwin 上两侧一起归一到
- * NFC 再比；linux 精确比较、win32 不动（NTFS 对归一化敏感）。两个消费点：文件写侧的 isProtectedWritePath
- *（与大小写折叠叠在一起）与 bash 侧的提示判定（agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths）
- * ——同一个判法，由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案。
- */
-export function isProtectedWritePath(rawPath: string, home: string): boolean {
-  const fold = foldForCompare;
-  const p = fold(realpath(rawPath));
-  const realHome = realpath(home);
-  const homes = realHome === home ? [home] : [home, realHome];
-  const pPrefix = p.endsWith('/') ? p : `${p}/`;
-  return homes.some((h) =>
-    protectedConfigEntries(h).filter((entry) => entry.path !== path.join(h, '.gitconfig')).some((entry) => {
-      const x = fold(entry.path);
-      return p === x || p.startsWith(`${x}/`) || x.startsWith(pPrefix);
-    }),
-  );
-}
 
 export function buildPolicy(
   workspaceDir: string,

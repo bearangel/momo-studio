@@ -73,6 +73,11 @@ beforeEach(() => {
   }
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = path.join(home, 'xdg');
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  process.env.GIT_CONFIG_GLOBAL = path.join(home, 'gitconfig');
+  process.env.GIT_CONFIG_SYSTEM = path.join(home, 'system-config');
+  process.env.GIT_TEMPLATE_DIR = path.join(home, 'template');
+  fs.mkdirSync(process.env.GIT_TEMPLATE_DIR, { recursive: true });
   wsFs = new WorkspaceFS(workspace);
   ctx = {
     wsFs,
@@ -108,12 +113,12 @@ describe('write_file × 权限闸', () => {
     expect(req.toolName).toBe('write_file');
     expect(req.resource.kind).toBe('file_write');
     expect(req.resource.targets).toEqual([
-      { display: 'new.txt', canonical: canonicalPath(path.join(workspace, 'new.txt')), match: 'exact' },
+      { display: canonicalPath(path.join(workspace, 'new.txt')), canonical: canonicalPath(path.join(workspace, 'new.txt')), match: 'exact' },
     ]);
     expect(req.resource.diff).toEqual({ text: expect.stringContaining('+hello'), truncated: false });
   });
 
-  it(' deny：返回统一文案字符串、不落盘', async () => {
+  it('deny：返回统一文案字符串、不落盘', async () => {
     handler = deny;
     const r = await fileTools.execute('write_file', { path: 'blocked.txt', content: 'x' }, ctx);
     expect(typeof r).toBe('string');
@@ -128,7 +133,7 @@ describe('write_file × 权限闸', () => {
     expect(r).toBe(`文件已写入: ${target}`);
     expect(fs.readFileSync(target, 'utf8')).toBe('export A=1\n');
     expect(requests[0]!.resource.targets).toEqual([
-      { display: target, canonical: canonicalPath(target), match: 'exact' },
+      { display: canonicalPath(target), canonical: canonicalPath(target), match: 'exact' },
     ]);
 
     requests.length = 0;
@@ -146,7 +151,7 @@ describe('write_file × 权限闸', () => {
     expect(r).toBe(`文件已写入: ${target}`);
     expect(fs.readFileSync(target, 'utf8')).toBe('hi');
     expect(requests[0]!.resource.targets).toEqual([
-      { display: target, canonical: canonicalPath(outside), match: 'subtree' },
+      { display: canonicalPath(outside), canonical: canonicalPath(outside), match: 'subtree' },
     ]);
   });
 
@@ -161,7 +166,7 @@ describe('write_file × 权限闸', () => {
       expect(r0).toContain('用户已拒绝授权');
       expect(fs.existsSync(target)).toBe(false);
       expect(requests[0]!.resource.targets).toEqual([
-        { display: 'alias-logout', canonical: canonicalPath(target), match: 'exact' },
+        { display: canonicalPath(target), canonical: canonicalPath(target), match: 'exact' },
       ]);
 
       requests.length = 0;
@@ -190,7 +195,7 @@ describe('edit_file × 权限闸', () => {
     const req = requests[0]!;
     expect(req.toolName).toBe('edit_file');
     expect(req.resource.targets).toEqual([
-      { display: 'a.ts', canonical: canonicalPath(abs), match: 'exact' },
+      { display: canonicalPath(abs), canonical: canonicalPath(abs), match: 'exact' },
     ]);
     expect(req.resource.diff).toEqual(
       buildEditFileDiff('const x = 1;\n', 'const x = 1;', 'const x = 2;'),
@@ -215,7 +220,7 @@ describe('mkdir / rm / mv × 权限闸', () => {
     const req = requests[0]!;
     expect(req.toolName).toBe('mkdir');
     expect(req.resource.targets).toEqual([
-      { display: 'newdir', canonical: canonicalPath(path.join(workspace, 'newdir')), match: 'exact' },
+      { display: canonicalPath(path.join(workspace, 'newdir')), canonical: canonicalPath(path.join(workspace, 'newdir')), match: 'exact' },
     ]);
     expect(req.resource.diff).toBeUndefined();
   });
@@ -237,7 +242,7 @@ describe('mkdir / rm / mv × 权限闸', () => {
     const req = requests[0]!;
     expect(req.toolName).toBe('rm');
     expect(req.resource.targets).toEqual([
-      { display: 'trash.txt', canonical: canonicalPath(abs), match: 'exact' },
+      { display: canonicalPath(abs), canonical: canonicalPath(abs), match: 'exact' },
     ]);
     expect(req.resource.diff).toBeUndefined();
   });
@@ -250,7 +255,7 @@ describe('mkdir / rm / mv × 权限闸', () => {
     expect(r).toContain('用户已拒绝授权');
     expect(fs.readFileSync(rc, 'utf8')).toBe('orig\n');
     expect(requests[0]!.resource.targets).toEqual([
-      { display: rc, canonical: canonicalPath(rc), match: 'exact' },
+      { display: canonicalPath(rc), canonical: canonicalPath(rc), match: 'exact' },
     ]);
   });
 
@@ -266,8 +271,8 @@ describe('mkdir / rm / mv × 权限闸', () => {
     const req = requests[0]!;
     expect(req.toolName).toBe('mv');
     expect(req.resource.targets).toEqual([
-      { display: 'a.txt', canonical: canonicalPath(src), match: 'exact' },
-      { display: 'b.txt', canonical: canonicalPath(dst), match: 'exact' },
+      { display: canonicalPath(src), canonical: canonicalPath(src), match: 'exact' },
+      { display: canonicalPath(dst), canonical: canonicalPath(dst), match: 'exact' },
     ]);
     expect(req.resource.diff).toBeUndefined();
   });
@@ -281,8 +286,8 @@ describe('mkdir / rm / mv × 权限闸', () => {
     expect(fs.readFileSync(dst, 'utf8')).toBe('payload');
     expect(requests).toHaveLength(1);
     expect(requests[0]!.resource.targets).toEqual([
-      { display: src, canonical: canonicalPath(outside), match: 'subtree' },
-      { display: dst, canonical: canonicalPath(dst), match: 'exact' },
+      { display: canonicalPath(outside), canonical: canonicalPath(outside), match: 'subtree' },
+      { display: canonicalPath(dst), canonical: canonicalPath(dst), match: 'exact' },
     ]);
   });
 });
@@ -299,8 +304,8 @@ describe('apply_patch × 权限闸', () => {
     const req = requests[0]!;
     expect(req.toolName).toBe('apply_patch');
     expect(req.resource.targets).toEqual([
-      { display: 'new.ts', canonical: canonicalPath(path.join(workspace, 'new.ts')), match: 'exact' },
-      { display: 'mid.ts', canonical: canonicalPath(path.join(workspace, 'mid.ts')), match: 'exact' },
+      { display: canonicalPath(path.join(workspace, 'new.ts')), canonical: canonicalPath(path.join(workspace, 'new.ts')), match: 'exact' },
+      { display: canonicalPath(path.join(workspace, 'mid.ts')), canonical: canonicalPath(path.join(workspace, 'mid.ts')), match: 'exact' },
     ]);
     expect(req.resource.diff).toEqual(buildPatchDiff(patch));
   });
@@ -335,7 +340,7 @@ describe('office_copy × 权限闸', () => {
     expect(req.toolName).toBe('office_copy');
     expect(req.resource.kind).toBe('file_write');
     expect(req.resource.targets).toEqual([
-      { display: 'dst.xlsx', canonical: canonicalPath(path.join(workspace, 'dst.xlsx')), match: 'exact' },
+      { display: canonicalPath(path.join(workspace, 'dst.xlsx')), canonical: canonicalPath(path.join(workspace, 'dst.xlsx')), match: 'exact' },
     ]);
     expect(req.resource.diff).toBeUndefined();
   });
@@ -355,7 +360,7 @@ describe('office_copy × 权限闸', () => {
     const last = requests[requests.length - 1]!;
     expect(last.resource.targets).toEqual([
       {
-        display: protectedTarget,
+        display: canonicalPath(path.dirname(protectedTarget)),
         canonical: canonicalPath(path.dirname(protectedTarget)),
         match: 'subtree',
       },

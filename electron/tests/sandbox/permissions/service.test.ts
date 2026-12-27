@@ -1,11 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { __setElectronApisForTest } from '../../../src/main/electron-access';
 import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
 import { getHumanRequest, listPendingBySession } from '../../../src/main/storage/tasks/human-requests-repo';
-import { appendUserRule, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
+import { addPermissionGrant, appendUserRule, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
 import { inspectEventBatch, listPendingWriteBlocked, markSessionReadonly, setPermissionPendingHooks } from '../../../src/main/sandbox/write-blocked-emit';
 import { PERMISSION_REQUEST_TYPE, PERMISSION_RESULT_TYPE, PERMISSION_WAIT_MS } from '../../../src/main/sandbox/permissions/protocol';
 import { setToolGateHumanSink, setToolGateRowSink, insertToolGateRow } from '../../../src/main/sandbox/permissions/gate-rows';
@@ -14,6 +15,7 @@ import { __resetPermissionServiceForTest, clearPendingPermissionOnDeny, clearPen
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-service-'));
 const previousHome = process.env.HOME;
+const previousEnv: NodeJS.ProcessEnv = { ...process.env };
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
 const windows: Array<{ isDestroyed(): boolean; webContents: { send: ReturnType<typeof vi.fn> } }> = [];
 const resource = (target = path.join(root, 'outside', 'file')) => ({ kind: 'file_write' as const, targets: [{ display: target, canonical: target, match: 'exact' as const }] as [{ display: string; canonical: string; match: 'exact' }] });
@@ -26,8 +28,31 @@ function seed(): void {
 }
 function addWindow(): void { windows.push({ isDestroyed: () => false, webContents: { send: vi.fn() } }); }
 function rowId(): string { const row = listPendingBySession('session-1')[0]; if (!row) throw new Error('缺少请求行'); return row.id; }
-beforeAll(() => { process.env.HOME = root; __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => windows }, ipcMain: { handle: (channel, fn) => { handlers.set(channel, fn as unknown as (...args: unknown[]) => unknown); } } }); });
-afterAll(() => { __setElectronApisForTest(null); if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; fs.rmSync(root, { recursive: true, force: true }); });
+beforeAll(() => {
+  process.env.HOME = root;
+  process.env.XDG_CONFIG_HOME = path.join(root, 'xdg');
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
+  process.env.GIT_CONFIG_SYSTEM = path.join(root, 'system-config');
+  process.env.GIT_TEMPLATE_DIR = path.join(root, 'template');
+  fs.mkdirSync(process.env.GIT_TEMPLATE_DIR, { recursive: true });
+  fs.mkdirSync(path.join(root, 'workspace'), { recursive: true });
+  execFileSync('git', ['-C', path.join(root, 'workspace'), 'init'], { stdio: 'pipe' });
+  __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => windows }, ipcMain: { handle: (channel, fn) => { handlers.set(channel, fn as unknown as (...args: unknown[]) => unknown); } } });
+});
+afterAll(() => {
+  __setElectronApisForTest(null);
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') delete process.env[key];
+  }
+  for (const [key, value] of Object.entries(previousEnv)) {
+    if ((key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') && value !== undefined) {
+      process.env[key] = value;
+    }
+  }
+  if (previousHome === undefined && process.env.HOME === undefined) delete process.env.HOME;
+  fs.rmSync(root, { recursive: true, force: true });
+});
 beforeEach(() => { process.env.AP_USER_DATA_DIR = path.join(root, 'user'); fs.mkdirSync(process.env.AP_USER_DATA_DIR, { recursive: true }); runMigrations(); seed(); windows.length = 0; handlers.clear(); });
 afterEach(() => { __resetPermissionServiceForTest(); setToolGateHumanSink(null); setToolGateRowSink(null); setPermissionPendingHooks(null); markSessionReadonly('session-1', false); vi.useRealTimers(); closeDb(); fs.rmSync(path.join(root, 'user'), { recursive: true, force: true }); delete process.env.AP_USER_DATA_DIR; });
 
@@ -288,5 +313,61 @@ describe('权限服务', () => {
     await expect(promise).resolves.toMatchObject({ kind: 'deny', reason: 'no-window' });
     expect(listPendingPermissions()).toEqual([]);
     expect(listPendingBySession('session-1')).toEqual([]);
+  });
+
+  it('受保护配置独立于更宽授权（Important 2）：宽 session / workspace grant 与 allow 规则不自动放行；精确规则放行；显式 deny 胜出', async () => {
+    addWindow();
+    const protectedTarget = path.join(root, '.zshrc');
+    addPermissionGrant('session', 'session-1', { effect: 'allow', resource: { kind: 'file_write', path: root }, match: 'subtree' });
+    let pending = requestPermission(input('protected-broad-session', protectedTarget));
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+
+    addPermissionGrant('workspace', 'ws-1', { effect: 'allow', resource: { kind: 'file_write', path: root }, match: 'subtree' });
+    pending = requestPermission(input('protected-broad-workspace', protectedTarget));
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+
+    appendUserRule({ type: 'file', op: 'write', path: root, match: 'subtree', effect: 'allow' });
+    pending = requestPermission(input('protected-broad-rule', protectedTarget));
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+
+    // 精确锚定在条目自身的 allow 规则才自动放行（不弹卡、不落行）
+    appendUserRule({ type: 'file', op: 'write', path: protectedTarget, effect: 'allow' });
+    await expect(requestPermission(input('protected-precise-rule', protectedTarget))).resolves.toMatchObject({ kind: 'allow' });
+    expect(listPendingPermissions('session-1')).toEqual([]);
+
+    // 显式 deny 压过精确 allow
+    appendUserRule({ type: 'file', op: 'write', path: protectedTarget, effect: 'deny' });
+    await expect(requestPermission(input('protected-deny-wins', protectedTarget))).resolves.toMatchObject({ kind: 'deny', reason: 'denied' });
+  });
+
+  it('git 仓库受保护 hooks 不被宽 workspace grant 自动放行（Important 2），精确规则 / 条目 grant 才放行', async () => {
+    addWindow();
+    const workspaceDir = path.join(root, 'workspace');
+    const hookTarget = path.join(workspaceDir, '.git', 'hooks', 'pre-commit');
+    addPermissionGrant('workspace', 'ws-1', { effect: 'allow', resource: { kind: 'file_write', path: workspaceDir }, match: 'subtree' });
+    const pending = requestPermission(input('hook-broad-workspace', hookTarget));
+    expect(listPendingPermissions('session-1')).toHaveLength(1);
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' });
+
+    // 精确锚定在条目自身的 session grant 放行
+    addPermissionGrant('session', 'session-1', {
+      effect: 'allow',
+      resource: { kind: 'file_write', path: path.join(workspaceDir, '.git', 'hooks') },
+      match: 'subtree',
+    });
+    await expect(requestPermission(input('hook-precise-grant', path.join(workspaceDir, '.git', 'hooks', 'pre-push')))).resolves.toMatchObject({ kind: 'allow' });
+    expect(listPendingPermissions('session-1')).toEqual([]);
+
+    // 永久批准写出的是条目自身 subtree 规则 → 下一次同目标直接 allow
+    appendUserRule({ type: 'file', op: 'write', path: path.join(workspaceDir, '.git', 'hooks'), match: 'subtree', effect: 'allow' });
+    await expect(requestPermission(input('hook-precise-rule', hookTarget))).resolves.toMatchObject({ kind: 'allow' });
+    expect(listPendingPermissions('session-1')).toEqual([]);
   });
 });

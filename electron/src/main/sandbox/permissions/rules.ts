@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { canonicalPath } from './canonical-path';
 import { foldForCompare, isHardForbiddenPath } from './hard-boundaries';
-import { protectedConfigEntries } from './protected-configs';
+import { matchProtectedConfigAncestor, matchProtectedConfigEntry, type MatchedProtectedConfigEntry } from './protected-configs';
 import { presetDefaults } from './presets';
 import type { HardForbiddenHit, PermissionEffect, PermissionGrant, PermissionPreset, PermissionResource, PermissionRule, PermissionRulesDoc } from './types';
 
@@ -83,27 +83,64 @@ function grantMatches(grant: PermissionGrant, resource: PermissionResource, ctx:
   if (g.kind === 'network' && resource.kind === 'network') return g.host.toLowerCase() === resource.host.toLowerCase() && (g.port === undefined || g.port === resource.port);
   return g.kind === 'open_external' && resource.kind === 'open_external';
 }
+
+/**
+ * 受保护配置独立于更宽的允许（设计 2026-12-26 §7.4；评审 Important 2）：对受保护目标，只有把授权
+ * 锚定在条目自身或条目之内的 allow 才算数——宽路径（~、~/.config、~/Library、工作空间根、/）不自动
+ * 放开受保护条目。glob 保守判：取通配符前的目录前缀，必须落在条目内。
+ */
+function allowPathAnchoredInEntry(pattern: string, entry: MatchedProtectedConfigEntry, ctx: Context): boolean {
+  const entryFold = foldForCompare(entry.canonical, ctx.platform);
+  const entryPrefix = entryFold.endsWith(path.sep) ? entryFold : `${entryFold}${path.sep}`;
+  const withinEntry = (folded: string): boolean => entry.match === 'exact'
+    ? folded === entryFold
+    : folded === entryFold || folded.startsWith(entryPrefix);
+  if (!pattern.includes('*')) return withinEntry(normalized(pattern, ctx));
+  const marker = pattern.indexOf('*');
+  const slash = pattern.lastIndexOf('/', marker);
+  const prefixRaw = slash < 0 ? '.' : pattern.slice(0, slash) || '/';
+  return withinEntry(normalized(prefixRaw, ctx));
+}
+function ruleAnchorsProtected(rule: PermissionRule, entry: MatchedProtectedConfigEntry, ctx: Context): boolean {
+  if (rule.type !== 'file') return false;
+  return allowPathAnchoredInEntry(rule.path, entry, ctx);
+}
+function grantAnchorsProtected(grant: PermissionGrant, entry: MatchedProtectedConfigEntry, ctx: Context): boolean {
+  if (grant.resource.kind !== 'file_write') return false;
+  return allowPathAnchoredInEntry(grant.resource.path, entry, ctx);
+}
 function evaluate(input: PermissionEvalInput, segment?: string[]): PermissionEvalResult {
   let { resource } = input; const { preset } = input; const ctx: Context = input;
   if (resource.kind === 'command' && (!resource.command.trim() || resource.command.includes('\0'))) return { effect: 'deny', reason: 'deny' };
   if (resource.kind === 'network' && (!resource.host.trim() || resource.host.includes('\0') || (resource.port !== undefined && (!Number.isInteger(resource.port) || resource.port < 1 || resource.port > 65535)))) return { effect: 'deny', reason: 'deny' };
   if ((resource.kind === 'file_read' || resource.kind === 'file_write' || resource.kind === 'external_directory') && (!resource.path.trim() || resource.path.includes('\0'))) return { effect: 'deny', reason: 'deny' };
+  let protectedEntry: MatchedProtectedConfigEntry | null = null;
   if (resource.kind === 'file_read' || resource.kind === 'file_write' || resource.kind === 'external_directory') {
     resource = { ...resource, path: resolved(resource.path, ctx) };
-    const hard = isHardForbiddenPath(resource.path, resource.kind === 'file_read' ? 'read' : resource.kind === 'external_directory' ? resource.op ?? 'write' : 'write', ctx);
+    const writeOp = resource.kind === 'file_write' || (resource.kind === 'external_directory' && resource.op !== 'read');
+    const hard = isHardForbiddenPath(resource.path, resource.kind === 'file_read' ? 'read' : writeOp ? 'write' : 'read', ctx);
     if (hard) return { effect: 'deny', reason: 'hard', hard };
-    if (input.workspaceDir && (resource.kind === 'file_write' || (resource.kind === 'external_directory' && resource.op !== 'read'))) {
+    // 受保护配置祖先 / 根目录（硬边界，仅写）：精确命中即拒绝——不可审批、不落受保护默认 ask
+    if (writeOp) {
+      const ancestor = matchProtectedConfigAncestor(resource.path, input.home, ctx.platform);
+      if (ancestor !== null) return { effect: 'deny', reason: 'hard', hard: { kind: 'system', path: ancestor } };
+    }
+    if (input.workspaceDir && writeOp) {
       const projectRulesPath = path.join(input.workspaceDir, '.momo');
       if (inside(normalized(projectRulesPath, ctx), normalized(resource.path, ctx))) {
         return { effect: 'deny', reason: 'hard', hard: { kind: 'project_rules', path: projectRulesPath } };
       }
     }
+    if (resource.kind === 'file_write') {
+      protectedEntry = matchProtectedConfigEntry(resource.path, input.home, input.workspaceProtectedPaths, ctx.platform);
+    }
   }
   const rules = [...(input.userRules?.rules ?? []), ...(input.projectRules?.doc.rules ?? []).filter((r) => input.projectRules?.trusted || r.effect !== 'allow')].filter((r) => segment && r.type === 'command' && resource.kind === 'command' ? commandMatches(r.prefix, resource.command, segment) : permissionRuleMatches(r, resource, ctx));
   const deny = rules.find((r) => r.effect === 'deny');
   if (deny) return { effect: 'deny', reason: 'deny', matchedRule: deny };
-  const allow = rules.find((r) => r.effect === 'allow');
-  if (allow || [...(input.sessionGrants ?? []), ...(input.workspaceGrants ?? []), ...(input.onceGrants ?? [])].some((g) => grantMatches(g, resource, ctx, segment))) return { effect: 'allow', reason: 'allow', ...(allow ? { matchedRule: allow } : {}) };
+  const allow = rules.find((r) => r.effect === 'allow' && (protectedEntry === null || ruleAnchorsProtected(r, protectedEntry, ctx)));
+  const grantAllow = [...(input.sessionGrants ?? []), ...(input.workspaceGrants ?? []), ...(input.onceGrants ?? [])].some((g) => grantMatches(g, resource, ctx, segment) && (protectedEntry === null || grantAnchorsProtected(g, protectedEntry, ctx)));
+  if (allow || grantAllow) return { effect: 'allow', reason: 'allow', ...(allow ? { matchedRule: allow } : {}) };
   const ask = rules.find((r) => r.effect === 'ask');
   const transform = (effect: PermissionEffect): PermissionEffect => effect === 'ask' ? input.readonly ? 'deny' : preset === 'full-allow' ? 'allow' : 'ask' : effect;
   if (ask) return { effect: transform('ask'), reason: 'ask', matchedRule: ask };
@@ -112,7 +149,7 @@ function evaluate(input: PermissionEvalInput, segment?: string[]): PermissionEva
   if (resource.kind === 'file_write' || resource.kind === 'file_read') {
     const target = normalized(resource.path, ctx);
     if (input.workspaceDir && inside(target, normalized(input.workspaceDir, ctx)) && preset !== 'read-only') effect = 'allow';
-    if (resource.kind === 'file_write' && protectedConfigEntries(input.home, input.workspaceProtectedPaths).some((entry) => pathMatches(entry.path, resource.path, entry.match, ctx) || inside(normalized(entry.path, ctx), target))) effect = preset === 'read-only' ? 'deny' : preset === 'full-allow' ? 'allow' : 'ask';
+    if (resource.kind === 'file_write' && protectedEntry !== null) effect = preset === 'read-only' ? 'deny' : preset === 'full-allow' ? 'allow' : 'ask';
   }
   effect = input.userRules?.defaults?.[resource.kind] ?? effect;
   const project = input.projectRules?.doc.defaults?.[resource.kind];

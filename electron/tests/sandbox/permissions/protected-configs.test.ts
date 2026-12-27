@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { autostartProtectedPaths, autostartProtectedAncestorDirs, protectedConfigEntries, isProtectedConfigPath, resolveWorkspaceGitProtectedPaths } from '../../../src/main/sandbox/permissions/protected-configs';
+import { autostartProtectedPaths, autostartProtectedAncestorDirs, protectedConfigEntries, isProtectedConfigPath, protectedConfigAncestorPaths, matchProtectedConfigAncestor, resolveWorkspaceGitProtectedPaths } from '../../../src/main/sandbox/permissions/protected-configs';
+import { canonicalPath } from '../../../src/main/sandbox/permissions/canonical-path';
 
 describe('受保护配置', () => {
   let isolatedHome: string;
@@ -94,5 +95,35 @@ describe('受保护配置', () => {
       expect(isProtectedConfigPath(path.join(targets, 'agents', 'new.plist'), home)).toBe(true);
       expect(isProtectedConfigPath(path.join(targets, 'unrelated'), home)).toBe(false);
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  it('受保护配置祖先 / 根目录（Critical 1）：autostartProtectedAncestorDirs 规范路径 + `/`，精确相等匹配', () => {
+    const home = '/home/test';
+    expect(protectedConfigAncestorPaths(home)).toEqual([
+      canonicalPath(home),
+      canonicalPath(path.join(home, 'Library')),
+      canonicalPath(path.join(home, '.config')),
+      canonicalPath(path.join(home, '.config/fish')),
+      '/',
+    ]);
+    for (const p of ['/', home, path.join(home, 'Library'), path.join(home, '.config'), path.join(home, '.config', 'fish')]) {
+      expect(matchProtectedConfigAncestor(p, home), p).not.toBeNull();
+    }
+    expect(matchProtectedConfigAncestor(path.join(home, '.config', 'foo'), home)).toBeNull();
+    expect(matchProtectedConfigAncestor(path.join(home, 'Library', 'Caches'), home)).toBeNull();
+    expect(matchProtectedConfigAncestor(path.join(home, '.zshrc'), home)).toBeNull();
+    expect(matchProtectedConfigAncestor('/repo', home)).toBeNull();
+  });
+
+  it('workspaceProtectedPaths 不参与反向判定：git 仓库工作空间根不是受保护条目/祖先（Critical 1）', () => {
+    const home = '/home/test';
+    const ws = '/repo/project';
+    const protectedPaths = [`${ws}/.git/hooks`, `${ws}/.git/config`];
+    expect(isProtectedConfigPath(ws, home, protectedPaths)).toBe(false);
+    expect(isProtectedConfigPath(path.join(ws, '.git', 'hooks', 'pre-commit'), home, protectedPaths)).toBe(true);
+    expect(isProtectedConfigPath(path.join(ws, '.git', 'index'), home, protectedPaths)).toBe(false);
+    // home 自启动祖先反向仍成立（但它们是硬边界，不进可审批）
+    expect(isProtectedConfigPath(path.join(home, '.config'), home)).toBe(true);
+    expect(isProtectedConfigPath(path.join(home, '.config', 'fish'), home)).toBe(true);
   });
 });

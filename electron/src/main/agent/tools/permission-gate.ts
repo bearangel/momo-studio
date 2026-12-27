@@ -3,6 +3,7 @@
 // 权限桥 requestPermission；硬边界与 .git 非受保护内部直接预拒（不调桥），受保护配置 /
 // 普通越界 / 工作空间内按 resource targets 分档；allow 后把有效授权写进 WorkspaceFS
 // （permissionAllows / extraRootDirs 替换语义），deny 返回统一文案。diff 生成与截断也住这里。
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -14,11 +15,11 @@ import {
   isHardForbiddenPath,
 } from '../../sandbox/permissions/hard-boundaries';
 import {
-  isProtectedConfigPath,
+  matchProtectedConfigAncestor,
   matchProtectedConfigEntry,
   resolveWorkspaceGitProtectedPaths,
 } from '../../sandbox/permissions/protected-configs';
-import { normalizeOrdinaryGrantDirs } from '../../sandbox/permissions/denial-classifier';
+import { isSystemRootDeniedPath } from '../../sandbox/permissions/denial-classifier';
 import {
   HARD_GENERIC_HINT,
   NO_APPROVABLE_TARGET_HINT,
@@ -37,7 +38,7 @@ import type {
 
 export interface FilePermissionRequest {
   toolName: string;
-  /** 全部 write 目标（原始路径——display 用原路径，canonical 另行解析） */
+  /** 全部 write 目标（display 与 canonical 均代表所授目标：受保护条目 / 最近存在目录 / 工作空间 exact） */
   targets: Array<{ path: string }>;
   diff?: { text: string; truncated: boolean } | null;
 }
@@ -131,7 +132,7 @@ export function buildEditFileDiff(
   newStr: string,
 ): { text: string; truncated: boolean } | null {
   if (!previous.includes(oldStr)) return null;
-  return buildWriteFileDiff(previous, previous.replace(oldStr, newStr));
+  return buildWriteFileDiff(previous, previous.replace(oldStr, () => newStr));
 }
 
 /** apply_patch diff：直接 patch 文本（截断 8KB） */
@@ -177,6 +178,20 @@ export function formatPermissionDenied(
   }
 }
 
+function nearestExistingDirectory(canonical: string): string {
+  let cur = canonical;
+  for (;;) {
+    try {
+      if (fs.statSync(cur).isDirectory()) return cur;
+    } catch {
+      // 不存在 / 无权限 → 继续上溯
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return cur;
+    cur = parent;
+  }
+}
+
 function foldWithin(root: string, target: string): boolean {
   const foldedRoot = foldForCompare(root, process.platform);
   const foldedTarget = foldForCompare(target, process.platform);
@@ -216,7 +231,7 @@ function hardFallbackMessage(
 
 /**
  * 文件工具权限闸（单点；设计 2026-12-26 §11）：
- * 1. 逐 target canonical（display 保留原始路径）；任一硬边界命中 → 直接回硬边界固定提示；
+ * 1. 逐 target canonical；任一硬边界或受保护配置祖先 / 根目录命中 → 直接回固定硬边界提示；
  * 2. 工作空间 `.git` 内部非受保护条目（hooks / config 之外）→ 直接回「禁止操作 .git 目录」；
  * 3. 受保护配置 → target 用条目自身 + 条目 match；工作空间内普通路径 → canonical exact；
  *    普通越界 → 最近存在目录 / HOME 第一级归一 subtree（系统根拒绝清单）；多目标去重；
@@ -244,6 +259,15 @@ export async function ensureFilePermission(
     } catch {
       // 极端输入解析失败时跳过硬边界（交给后续 / 工具本体）
     }
+    // 1b) 受保护配置祖先 / 根目录（~、~/Library、~/.config、~/.config/fish、/）：精确命中即硬拒
+    try {
+      const ancestor = matchProtectedConfigAncestor(canonical, home);
+      if (ancestor !== null) {
+        return { allowed: false, message: hardHintFor({ kind: 'system', path: ancestor }) };
+      }
+    } catch {
+      // 解析异常走后续判定
+    }
     // 2) 工作空间 .git 内部非受保护条目 → 直接拒、不调桥
     const isInsideGit = foldWithin(path.join(workspaceCanonical, '.git'), canonical);
     if (isInsideGit && matchProtectedConfigEntry(canonical, home, workspaceProtectedPaths) === null) {
@@ -270,36 +294,29 @@ export async function ensureFilePermission(
     }
     if (protectedMatch !== null) {
       addTarget({
-        display: item.original,
+        display: protectedMatch.canonical,
         canonical: protectedMatch.canonical,
         match: protectedMatch.match,
       });
       continue;
     }
-    let protectedAncestor = false;
-    try {
-      protectedAncestor = isProtectedConfigPath(item.canonical, home, workspaceProtectedPaths);
-    } catch {
-      protectedAncestor = false;
-    }
-    if (protectedAncestor) {
-      // 反向命中（目标为受保护条目的祖先）：按目标自身子树 ask，绝不归并 HOME
-      addTarget({ display: item.original, canonical: item.canonical, match: 'subtree' });
-      continue;
-    }
     if (foldWithin(workspaceCanonical, item.canonical)) {
-      addTarget({ display: item.original, canonical: item.canonical, match: 'exact' });
+      addTarget({ display: item.canonical, canonical: item.canonical, match: 'exact' });
       continue;
     }
-    let dirs: string[] = [];
+    // 普通越界：按设计 §8.2 取最近存在目录（display 与 canonical 均为所授目标；不再用 HOME 第一级
+    // 归并——那会把 ~/.config/Code/settings.json 夸成整个 ~/.config 授权）；最近存在目录本身是受保护
+    // 祖先 / 根或系统根拒绝清单 → 无可授权目标（不提案祖先）。
+    const dir = nearestExistingDirectory(item.canonical);
+    if (isSystemRootDeniedPath(dir)) return { allowed: false, message: NO_APPROVABLE_TARGET_HINT };
     try {
-      dirs = normalizeOrdinaryGrantDirs([item.canonical], home);
+      if (matchProtectedConfigAncestor(dir, home) !== null) {
+        return { allowed: false, message: NO_APPROVABLE_TARGET_HINT };
+      }
     } catch {
-      dirs = [];
+      return { allowed: false, message: NO_APPROVABLE_TARGET_HINT };
     }
-    const dir = dirs[0];
-    if (dir === undefined) return { allowed: false, message: NO_APPROVABLE_TARGET_HINT };
-    addTarget({ display: item.original, canonical: dir, match: 'subtree' });
+    addTarget({ display: dir, canonical: dir, match: 'subtree' });
   }
 
   const resource: PermissionResourceView = {
@@ -326,8 +343,12 @@ export async function ensureFilePermission(
       abortError.name = 'AbortError';
       throw abortError;
     }
-    // 桥不可达（非 fork 直跑 / 主进程未接线）：按拒绝收敛（与旧非 fork 短路一致）
-    return { allowed: false, message: formatWriteDeniedResult(targets.map((t) => t.canonical)) };
+    // 桥不可达（非 fork 直跑 / 主进程未接线 / 应答超时）：按拒绝收敛，但用「无响应或不可用」文案，
+    // 不冒充用户已拒绝
+    return {
+      allowed: false,
+      message: '权限申请无响应或不可用，已按拒绝处理。请勿原地重试；如确需写入请与用户协商。',
+    };
   }
   if (ctx.abortSignal?.aborted) {
     const abortError = new Error(`${req.toolName} 被中断`);

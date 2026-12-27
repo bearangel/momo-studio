@@ -55,6 +55,43 @@ export interface MatchedProtectedConfigEntry { path: string; canonical: string; 
 function safeCanonical(p: string): string {
   try { return canonicalPath(p); } catch { return path.resolve(p); }
 }
+function homeVariantsOf(home: string): string[] {
+  const realHome = safeCanonical(home);
+  return realHome === home ? [home] : [home, realHome];
+}
+/**
+ * 受保护配置的祖先 / 根目录硬边界（设计 2026-12-26 §6.2 / §6.6）：autostartProtectedAncestorDirs(home)
+ * 的规范路径 + 文件系统根 `/`（规范 / 折叠比对，**精确相等**匹配——不做 subtree）。这些路径对文件工具
+ * 是硬边界（不可审批、不弹卡）：删 / 改名 / 建目录落在这里会端走整组受保护条目。
+ */
+export function protectedConfigAncestorPaths(home: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string): void => {
+    const canonical = safeCanonical(p);
+    const key = foldForCompare(canonical);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(canonical);
+  };
+  for (const h of homeVariantsOf(home)) {
+    for (const dir of autostartProtectedAncestorDirs(h)) add(dir);
+  }
+  add('/');
+  return out;
+}
+/** 目标规范路径是否精确命中受保护配置祖先 / 根目录；命中返回该祖先的规范路径 */
+export function matchProtectedConfigAncestor(
+  raw: string,
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const target = foldForCompare(safeCanonical(raw), platform);
+  for (const ancestor of protectedConfigAncestorPaths(home)) {
+    if (foldForCompare(ancestor, platform) === target) return ancestor;
+  }
+  return null;
+}
 /** 命中受保护条目的正向匹配（target 落在条目自身 / subtree 子树内）；返回条目自身规范路径与 match */
 export function matchProtectedConfigEntry(
   raw: string,
@@ -77,16 +114,27 @@ export function matchProtectedConfigEntry(
   }
   return null;
 }
+/**
+ * 是否命中受保护配置（正向 + 仅 home 自启动条目的反向祖先）。
+ * - 正向：条目自身或 subtree 条目之下（含 workspaceProtectedPaths 条目与 ~/.gitconfig）；
+ * - 反向：只限 home 自启动条目（autostartProtectedPaths）——`workspaceProtectedPaths` **不参与反向**，
+ *   否则 git 仓库的工作空间根会被当成 `.git/hooks` 的祖先误判成受保护（评审 Critical 1）。
+ */
 export function isProtectedConfigPath(raw: string, home: string, workspaceProtectedPaths: string[] = []): boolean {
   const p = foldForCompare(safeCanonical(raw));
-  const realHome = safeCanonical(home);
-  const homes = realHome === home ? [home] : [home, realHome];
-  return homes.some((h) => protectedConfigEntries(h, workspaceProtectedPaths).some((entry) => {
-    const x = foldForCompare(safeCanonical(entry.path));
-    const prefix = x.endsWith(path.sep) ? x : `${x}${path.sep}`;
-    const pPrefix = p.endsWith(path.sep) ? p : `${p}${path.sep}`;
-    return p === x || (entry.match === 'subtree' && p.startsWith(prefix)) || x.startsWith(pPrefix);
-  }));
+  const pPrefix = p.endsWith(path.sep) ? p : `${p}${path.sep}`;
+  return homeVariantsOf(home).some((h) => {
+    const forward = protectedConfigEntries(h, workspaceProtectedPaths).some((entry) => {
+      const x = foldForCompare(safeCanonical(entry.path));
+      const prefix = x.endsWith(path.sep) ? x : `${x}${path.sep}`;
+      return p === x || (entry.match === 'subtree' && p.startsWith(prefix));
+    });
+    if (forward) return true;
+    return autostartProtectedPaths(h).some((entry) => {
+      const x = foldForCompare(safeCanonical(entry));
+      return x !== p && x.startsWith(pPrefix);
+    });
+  });
 }
 export function resolveWorkspaceGitProtectedPaths(workspaceDir: string): string[] {
   const result: string[] = [];
