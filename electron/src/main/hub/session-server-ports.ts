@@ -16,6 +16,7 @@
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import {
+  getRemoteOwner,
   isRemoteOwnedSession,
   upsertRemoteOwner,
 } from '../storage/sessions/remote-owners';
@@ -319,6 +320,8 @@ export function sessionServerPorts(): SessionServerPorts {
     acceptTasks: () => createHubDelegationSettingsStore(getDb()).read().acceptTasks,
     allowGroupView: () => createHubViewSettingsStore(getDb()).read().allowGroupView,
     isRemoteOwnedSession,
+    // 登记表里的 owner 节点 id（请求方核对用，hub 1.15 任务 6）——与 isRemoteOwnedSession 同一行
+    remoteOwnerOf: (sessionId) => getRemoteOwner(sessionId)?.ownerNodeId ?? null,
     isTurnInFlight: (sessionId) => requireChildDeps().isLaneOccupied(sessionId),
     agentLabel: agentLabelOfSender,
     sessionAgents: sessionAgentsOf,

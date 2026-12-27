@@ -29,7 +29,9 @@
 //         的时钟，不走生产实现）。
 //   - 假 hub 传输层：hubRequest 把 session.* 请求就地转给本进程应答器
 //     handleSessionRequest，并照 client.request 的语义兑现 / 拒绝（ok → 兑现
-//     result.payload；否则 → new RpcRemoteError(result.payload.code, result.payload.message)）。
+//     result.payload；否则 → new RpcRemoteError(result.payload.code, result.payload.message)）；
+//     转发时照 hub 1.15（设计 2026-12-27 §4.3）把请求方节点 id 权威置位进载荷
+//     （payload.fromNodeId = 主节点 = 登记表里的 owner）。
 //     绑定行 groupId 空串（节点直连路由）、hub 协议能力回 '1.15.0'、clientState /
 //     nodeOnline 回在线。
 //
@@ -110,6 +112,8 @@ let wsId = '';
 let masterId = '';
 let childId = '';
 const CHILD_NODE_ID = 'n-child';
+/** 主节点（请求方）节点 id——委派发起方，登记表里该会话的 owner */
+const MASTER_NODE_ID = 'n-master';
 const CHILD_AGENT_USER_ID = '@architect:s';
 
 const memStore = new Map<string, string>();
@@ -154,8 +158,9 @@ beforeEach(() => {
      VALUES ('inst-child', 'ws-1', 'def-child', '${CHILD_AGENT_USER_ID}', 1)`,
   ).run();
   addSessionMember(childId, 'inst-child', true);
-  // 子节点登记为远端归属会话（ownerNodeId = 主节点 id；groupId 空 = 节点直连）
-  upsertRemoteOwner({ sessionId: childId, ownerNodeId: CHILD_NODE_ID, groupId: null });
+  // 子节点登记为远端归属会话（ownerNodeId = 派单节点 = 主节点 id——请求方核对的对照值；
+  // groupId 空 = 节点直连）
+  upsertRemoteOwner({ sessionId: childId, ownerNodeId: MASTER_NODE_ID, groupId: null });
   // 主节点绑定行：已定位（回环不做定位）、groupId 空串（节点直连路由）
   insertRemoteBinding({
     sessionId: masterId,
@@ -442,8 +447,11 @@ interface Loopback {
  * 装一回环：子节点 = 生产应答器（sessionServerPorts 真库，stopSession 用生产实现的
  * spy 包装供观察）；主节点 = 生产引擎端口打底，写面与 hasStreamingRows 换内存仓库版，
  * 绑定行 / 会话行相关端口照用生产实现。
+ * opts.hubFromNodeId：假 hub 转发 session.* 时写进载荷的请求方节点 id（hub 权威置位，
+ * 设计 2026-12-27 §4.3）——缺省 = MASTER_NODE_ID（登记表里的 owner，正例）；填错的值
+ * 供「请求方核对」负例用例注入。
  */
-function makeLoopback(opts: { clock?: { ms: number } } = {}): Loopback {
+function makeLoopback(opts: { clock?: { ms: number }; hubFromNodeId?: string } = {}): Loopback {
   const mem = makeMemoryRepo();
   const childPorts = sessionServerPorts();
   const stopSessionCalls: string[] = [];
@@ -473,12 +481,20 @@ function makeLoopback(opts: { clock?: { ms: number } } = {}): Loopback {
         });
       }
       if (method === SESSION_RPC.stop) stopRequests.push(method);
+      // hub 权威置位（设计 2026-12-27 §4.3）：转发 session.* 时把请求方节点 id 写进载荷，
+      // 覆盖客户端携带的同名键——请求方 = 主节点 = 登记表里该会话的 owner（正例照常通过；
+      // 负例由 opts.hubFromNodeId 注入填错的值）
+      const isSessionMethod =
+        method === SESSION_RPC.send || method === SESSION_RPC.stop || method === SESSION_RPC.events;
+      const forwardPayload = isSessionMethod
+        ? { ...p, fromNodeId: opts.hubFromNodeId ?? MASTER_NODE_ID }
+        : payload;
       const result = await responder.handleSessionRequest({
         v: 1,
         kind: 'req',
         id: randomUUID(),
         method,
-        payload,
+        payload: forwardPayload,
       });
       if (result.ok) return result.payload;
       throw new RpcRemoteError(result.payload.code, result.payload.message);
@@ -804,5 +820,24 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     const binding = getRemoteBinding(masterId)!;
     expect(binding.historyExhausted).toBe(true);
     expect(binding.lastRemoteSeq).toBe(child.maxRowid);
+  });
+
+  it('假 hub 填错 fromNodeId（不是登记的 owner）→ 请求方核对拒绝，那一轮同步失败、游标不推进', async () => {
+    seedChildAgentTurn({ body: '同步不到的回复', createdAt: 2000 });
+    flushChildBuffer();
+    // 游标断言的鉴别力：子节点此刻确有事件行（lastRemoteSeq 停在 0 不是「没东西可同步」）
+    expect(childEventStats().maxRowid).toBeGreaterThan(0);
+
+    const { engine, mem } = makeLoopback({ hubFromNodeId: 'n-not-the-owner' });
+    // syncForward 照常 resolve（引擎把一轮失败吞成日志），返回本轮推进量 0
+    await expect(engine.syncForward(masterId)).resolves.toBe(0);
+    const binding = getRemoteBinding(masterId)!;
+    expect(binding.lastRemoteSeq).toBe(0); // 游标不推进
+    expect(mem.rowsOfSession(masterId)).toHaveLength(0); // 什么都没复制
+
+    // not_found 与「对端会话不存在」同码（不泄露）→ 引擎按既有 not_found 分支标记 gone
+    expect(binding.gone).toBe(true);
+    // 该 warn 是本用例断言过的预期行为——清零让 afterEach 的「零 warn」不变量保持有意义
+    vi.mocked(logger.warn).mockClear();
   });
 });

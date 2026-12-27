@@ -27,6 +27,8 @@ import {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
+/** 请求方核对用例的登记 owner（fake ports 的 remoteOwnerOf 返回值） */
+const OWNER_NODE_ID = 'n-owner';
 
 /** 独立复算序列化后的 UTF-8 字节数（不经被测的 wireBytes） */
 function jsonBytes(value: unknown): number {
@@ -60,6 +62,7 @@ async function createServer(
     acceptTasks: vi.fn<SessionServerPorts['acceptTasks']>(() => true),
     allowGroupView: vi.fn<SessionServerPorts['allowGroupView']>(() => true),
     isRemoteOwnedSession: vi.fn<SessionServerPorts['isRemoteOwnedSession']>(() => true),
+    remoteOwnerOf: vi.fn<SessionServerPorts['remoteOwnerOf']>(() => OWNER_NODE_ID),
     isTurnInFlight: vi.fn<SessionServerPorts['isTurnInFlight']>(() => false),
     agentLabel: vi.fn<SessionServerPorts['agentLabel']>(() => null),
     sessionAgents: vi.fn<SessionServerPorts['sessionAgents']>(() => []),
@@ -817,5 +820,101 @@ describe('session.events · 页信封预算（hub 1.15 任务 5）', () => {
       originalBytes: expect.any(Number),
     });
     expect(payload.pageMaxSeq).toBe(3);
+  });
+});
+
+// 请求方核对（hub 1.15 任务 6，设计 2026-12-27 §6.2）：hub 转发 session.* 时在载荷里权威置位
+// fromNodeId（覆盖客户端携带值）；子节点读到字符串就核对它等于登记表里该会话的 owner_node_id，
+// 不等按「未登记」同码同文应答（not_found，不泄露会话存在性）；载荷不带 → 维持只校验已登记。
+describe('请求方核对（payload.fromNodeId）', () => {
+  it('session.send：fromNodeId 等于登记的 owner → 照常；不等 → not_found（与未登记同码同文、零副作用）；缺失 → 维持只校验已登记', async () => {
+    const sendRemoteMessage = vi.fn<SessionServerPorts['sendRemoteMessage']>(async () => {});
+    const { server } = await createServer({ sendRemoteMessage });
+    const payload = (fromNodeId: string | number | undefined): Record<string, unknown> =>
+      fromNodeId === undefined
+        ? { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID }
+        : { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID, fromNodeId };
+
+    // 等于 owner → 照常发送
+    expect(
+      await server.handleSessionRequest(req(SESSION_RPC.send, payload(OWNER_NODE_ID))),
+    ).toEqual({ ok: true, payload: { accepted: true, mode: 'turn' } });
+    expect(sendRemoteMessage).toHaveBeenCalledTimes(1);
+
+    // 不等于 owner → not_found，与「未登记」同码同文（不泄露），发送零副作用
+    expect(
+      await server.handleSessionRequest(req(SESSION_RPC.send, payload('n-not-the-owner'))),
+    ).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
+    expect(sendRemoteMessage).toHaveBeenCalledTimes(1);
+
+    // 缺失 → 维持只校验已登记，照常发送
+    expect(await server.handleSessionRequest(req(SESSION_RPC.send, payload(undefined)))).toEqual({
+      ok: true,
+      payload: { accepted: true, mode: 'turn' },
+    });
+    expect(sendRemoteMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('session.stop：fromNodeId 等于登记的 owner → 照常；不等 → not_found（stopSession 未被调）；缺失 → 维持只校验已登记', async () => {
+    const stopSession = vi.fn<SessionServerPorts['stopSession']>();
+    const { server } = await createServer({ stopSession });
+
+    expect(
+      await server.handleSessionRequest(req(SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: OWNER_NODE_ID })),
+    ).toEqual({ ok: true, payload: { ok: true } });
+    expect(
+      await server.handleSessionRequest(req(SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: 'n-not-the-owner' })),
+    ).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
+    expect(await server.handleSessionRequest(req(SESSION_RPC.stop, { sessionId: 's-1' }))).toEqual({
+      ok: true,
+      payload: { ok: true },
+    });
+    expect(stopSession).toHaveBeenCalledTimes(2);
+    expect(stopSession).toHaveBeenNthCalledWith(1, 's-1');
+    expect(stopSession).toHaveBeenNthCalledWith(2, 's-1');
+  });
+
+  it('session.events：fromNodeId 等于登记的 owner → 照常；不等 → not_found（readEvents 未被调）；缺失 → 维持只校验已登记', async () => {
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(() => ({
+      events: [],
+      messages: [],
+      hasMore: false,
+    }));
+    const { server } = await createServer({ readEvents });
+    const payload = (fromNodeId: string | undefined): Record<string, unknown> =>
+      fromNodeId === undefined ? { sessionId: 's-1', afterSeq: 0, limit: 200 } : { sessionId: 's-1', afterSeq: 0, limit: 200, fromNodeId };
+
+    expect(await server.handleSessionRequest(req(SESSION_RPC.events, payload(OWNER_NODE_ID)))).toEqual({
+      ok: true,
+      payload: { events: [], messages: [], agents: [], hasMore: false, pageMaxSeq: 0 },
+    });
+    expect(
+      await server.handleSessionRequest(req(SESSION_RPC.events, payload('n-not-the-owner'))),
+    ).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
+    expect(await server.handleSessionRequest(req(SESSION_RPC.events, payload(undefined)))).toEqual({
+      ok: true,
+      payload: { events: [], messages: [], agents: [], hasMore: false, pageMaxSeq: 0 },
+    });
+    expect(readEvents).toHaveBeenCalledTimes(2);
+    expect(readEvents).toHaveBeenNthCalledWith(1, { sessionId: 's-1', afterSeq: 0, limit: 200 });
+    expect(readEvents).toHaveBeenNthCalledWith(2, { sessionId: 's-1', afterSeq: 0, limit: 200 });
+  });
+
+  it('fromNodeId 非字符串（旧 hub / 畸形载荷）→ 按「缺失」处理，维持只校验已登记', async () => {
+    const { server } = await createServer({});
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.send, { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID, fromNodeId: 42 }),
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it('载荷带 fromNodeId 但 owner 投影读不到（两判据同源，生产只在登记行被删的竞态分叉）→ fail-closed 按 not_found 拒绝', async () => {
+    const { server } = await createServer({
+      remoteOwnerOf: vi.fn<SessionServerPorts['remoteOwnerOf']>(() => null),
+    });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.send, { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID, fromNodeId: OWNER_NODE_ID }),
+    );
+    expect(r).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
   });
 });

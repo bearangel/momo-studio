@@ -50,6 +50,11 @@ export interface SessionServerPorts {
   acceptTasks(): boolean;
   allowGroupView(): boolean;
   isRemoteOwnedSession(sessionId: string): boolean;
+  /**
+   * 登记表里该会话的 owner 节点 id（生产 = getRemoteOwner(sessionId)?.ownerNodeId ?? null）——
+   * 请求方核对（hub 1.15 任务 6，设计 2026-12-27 §6.2）用；未登记 → null。
+   */
+  remoteOwnerOf(sessionId: string): string | null;
   /** 生产 = isLaneOccupied（内存活跃流 ∪ DB in_progress 兜底） */
   isTurnInFlight(sessionId: string): boolean;
   agentLabel(sender: string): { slug?: string; name?: string } | null;
@@ -189,13 +194,34 @@ function err(code: RpcErrorPayload['code'], message: string): HubResponderResult
   return { ok: false, payload: { code, message } satisfies RpcErrorPayload };
 }
 
+/**
+ * 请求方核对（hub 1.15 任务 6，设计 2026-12-27 §6.2）：hub 转发 session.* 时在载荷里
+ * 权威置位 fromNodeId（覆盖客户端携带值，§4.3）——置的是请求方节点 id，而登记表里该
+ * 会话的 owner_node_id 正是委派发起方，两者相等才算合法请求方。载荷不带 / 非字符串 →
+ * 按「缺失」处理，维持只校验已登记（旧 hub 的转发不带该键）。owner 投影读不到而登记
+ * 判据为真（两判据读同一行，生产只在登记行被删的竞态分叉）→ 核对不了请求方，fail-closed
+ * 按不匹配处置。返回 false = 按 not_found 拒绝（与「未登记」同码同文，不泄露会话存在性）。
+ */
+function requesterMatchesOwner(
+  payload: Record<string, unknown>,
+  sessionId: string,
+  ports: SessionServerPorts,
+): boolean {
+  const fromNodeId = typeof payload.fromNodeId === 'string' ? payload.fromNodeId : null;
+  if (fromNodeId === null) return true;
+  const owner = ports.remoteOwnerOf(sessionId);
+  return owner !== null && owner === fromNodeId;
+}
+
 export function createSessionServer(ports: SessionServerPorts): {
   handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult>;
 } {
   /**
-   * 请求方鉴权依赖 hub：RequestEnvelope 不带请求方节点 id，子节点无法核对
-   * session_remote_owners.owner_node_id——三个方法只校验会话已登记，
-   * 请求方身份与组长 → 组员权限信任 hub 的授权。
+   * 请求方核对（hub 1.15 任务 6，设计 2026-12-27 §6.2）：hub 转发 session.* 时在载荷里
+   * 权威置位 fromNodeId（覆盖客户端携带值，§4.3）；子节点读到字符串就核对它等于登记表里
+   * 该会话的 owner_node_id，不等按「未登记」同码同文应答（not_found，不泄露会话存在性）。
+   * 载荷不带（旧 hub）时维持只校验会话已登记——RequestEnvelope 本身仍不带请求方节点 id，
+   * 信封层的请求方身份与组长 → 组员权限信任 hub 的授权。
    */
   async function handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult> {
     const p = (req.payload ?? {}) as Record<string, unknown>;
@@ -203,6 +229,10 @@ export function createSessionServer(ports: SessionServerPorts): {
     switch (req.method) {
       case SESSION_RPC.send: {
         if (!ports.isRemoteOwnedSession(sessionId)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        // 请求方不是登记的 owner → not_found（与「未登记」同码，不泄露；设计 2026-12-27 §6.2）
+        if (!requesterMatchesOwner(p, sessionId, ports)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         if (!ports.acceptTasks()) {
@@ -229,11 +259,19 @@ export function createSessionServer(ports: SessionServerPorts): {
         if (!ports.isRemoteOwnedSession(sessionId)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
+        // 请求方不是登记的 owner → not_found（同上）
+        if (!requesterMatchesOwner(p, sessionId, ports)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
         ports.stopSession(sessionId);
         return { ok: true, payload: { ok: true } };
       }
       case SESSION_RPC.events: {
         if (!ports.isRemoteOwnedSession(sessionId)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        // 请求方不是登记的 owner → not_found（同上）
+        if (!requesterMatchesOwner(p, sessionId, ports)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         if (!ports.allowGroupView()) {

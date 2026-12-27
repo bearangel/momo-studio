@@ -416,6 +416,18 @@ describe('sessionServerPorts — 成员解析与设置', () => {
   });
 });
 
+describe('sessionServerPorts — remoteOwnerOf（请求方核对的登记投影，hub 1.15 任务 6）', () => {
+  it('已登记会话 → 登记行里的 owner_node_id；未登记 → null', () => {
+    const s1 = insertSession({ workspaceId: 'ws-1', title: '已登记会话' });
+    upsertRemoteOwner({ sessionId: s1.id, ownerNodeId: 'node-master', groupId: null });
+    const s2 = insertSession({ workspaceId: 'ws-1', title: '未登记会话' });
+
+    const ports = sessionServerPorts();
+    expect(ports.remoteOwnerOf(s1.id)).toBe('node-master');
+    expect(ports.remoteOwnerOf(s2.id)).toBeNull();
+  });
+});
+
 function upsertDelegationRecord(
   taskId: string,
   sessionId: string,
