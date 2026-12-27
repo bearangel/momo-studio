@@ -7,6 +7,11 @@
 // 假 client（只替身网络边界）+ 真实 hub/index 装配驱动 initHub。
 // 另锁 session.* 的请求超时经生产装配（引擎 → 端口 → hub/index 的 hubRequest）到达
 // client.request（hub 1.15 任务 8，设计 2026-12-27 §6.6）：events 90 秒、send / stop 75 秒。
+// 验收缺陷修复（2026-12-27 Task 11a）经同一套生产装配（manager.remoteSessionEngine()）再锁一遍：
+//   - D1：进度拍的 taskId 是委派 id（≠ 本地任务 id）→ 生产端口 + 真库仍绑到跟踪会话
+//   - D2：打开（onViewed true）即定位、未定位时发言先定位
+//   - D6：自身协议包 1.14 时 session.* 一个都不发；生产端口的 ownProtoVer 读协议包的
+//     PROTOCOL_VERSION（当前 pin 未升，替身值缺省 1.15.0）
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +35,8 @@ interface FakeClientRecord {
 const m = vi.hoisted(() => ({
   clients: [] as FakeClientRecord[],
   viewSessionsResponse: { sessions: [] as Array<Record<string, unknown>> },
+  /** 协议包自报版本（PROTOCOL_VERSION 的替身）；用例改成 1.14.0 验自身版本预检（验收缺陷 D6） */
+  ownProtoVer: '1.15.0',
 }));
 
 vi.mock('../../src/main/logger', () => ({
@@ -41,6 +48,19 @@ vi.mock('../../src/main/hub/creds', () => ({
   setDeviceToken: vi.fn(async () => undefined),
   clearDeviceToken: vi.fn(async () => undefined),
 }));
+
+// 协议包版本的替身：当前 pin（v0.7.7 / 协议 1.14.0）下 PROTOCOL_VERSION 是 1.14.0，引擎的
+// 自身版本预检会让 session.* 一个都不发——本文件要验的是装配与真库，不是 pin。缺省换成
+// 1.15.0（与假 client 的 hub 版本一致）；其余导出原样
+vi.mock('../../src/main/hub/protocol', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/hub/protocol')>();
+  return {
+    ...actual,
+    get PROTOCOL_VERSION(): string {
+      return m.ownProtoVer;
+    },
+  };
+});
 
 // 假 client：只替身网络边界；onHelloSnapshot / view.sessions 应答由用例驱动。
 vi.mock('../../src/main/hub/client', async (importOriginal) => {
@@ -85,6 +105,7 @@ vi.mock('../../src/main/hub/client', async (importOriginal) => {
 });
 
 import * as manager from '../../src/main/hub/index';
+import { createRemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine-ports';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import {
@@ -99,6 +120,22 @@ import { SESSION_RPC } from '../../src/main/hub/session-wire';
 
 let tmpRoot = '';
 let sessionId = '';
+/** 外派任务的本地任务 id（T-xxx；与委派 id D-1 不同形——验收缺陷 D1 的夹具前提） */
+let localTaskId = '';
+
+/** 对端会话清单里那条「本委派的执行会话」 */
+const PEER_SESSION_ROW = {
+  sessionId: 'rs-peer-1',
+  title: '对端会话',
+  lastSeq: 9,
+  delegationId: 'D-1',
+  updatedAt: 1,
+};
+
+/** 等异步链（定位 / 同步轮 / 推送）走完——没有真计时器参与 */
+function settle(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
 
 beforeEach(async () => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-remote-engine-wiring-'));
@@ -108,6 +145,7 @@ beforeEach(async () => {
   // 复位模块级单例（client / presenceSeed）/ 清配置（DB 已就绪）
   await manager.hubForget();
   m.clients.length = 0;
+  m.ownProtoVer = '1.15.0';
   getDb()
     .prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
     .run('ws-1', 'WS', path.join(tmpRoot, 'ws'), '@owner:home');
@@ -133,22 +171,13 @@ beforeEach(async () => {
     executionSessionId: sessionId,
   });
   updateTask(task.id, { delegationRole: 'out' });
+  localTaskId = task.id;
   createHubConfigStore(getDb()).write({
     hubUrl: 'https://h:8787',
     nodeName: '主节点',
     nodeId: 'self-node',
   });
-  m.viewSessionsResponse = {
-    sessions: [
-      {
-        sessionId: 'rs-peer-1',
-        title: '对端会话',
-        lastSeq: 9,
-        delegationId: 'D-1',
-        updatedAt: 1,
-      },
-    ],
-  };
+  m.viewSessionsResponse = { sessions: [{ ...PEER_SESSION_ROW }] };
 });
 
 afterEach(() => {
@@ -226,5 +255,129 @@ describe('session.* 的请求超时经生产装配透传（hub 1.15 任务 8，�
     expect(recOf(SESSION_RPC.send)[0]!.timeoutMs).toBe(75_000);
     expect(recOf(SESSION_RPC.stop)[0]!.timeoutMs).toBe(75_000);
     expect(recOf(RPC.group.list).map((r) => r.timeoutMs)).toEqual([undefined, undefined]);
+  });
+});
+
+// ── 验收缺陷修复（2026-12-27 Task 11a）：经同一套生产装配（manager.remoteSessionEngine()）再锁一遍 ──
+
+/** 起一个已握手的假 hub（online + 对端在在线快照里），返回它的请求记录 */
+async function bringPeerOnline(): Promise<FakeClientRecord> {
+  await manager.initHub();
+  const rec = m.clients[0]!;
+  rec.state = 'online';
+  rec.opts.onStateChange('online');
+  rec.opts.onHelloSnapshot!([{ nodeId: 'node-peer', nodeName: '对端' }]);
+  return rec;
+}
+
+function requestsOf(rec: FakeClientRecord, method: string): Array<{ method: string; payload: unknown; timeoutMs: number | undefined }> {
+  return rec.requests.filter((r) => r.method === method);
+}
+
+describe('D1：进度拍的 taskId 是委派 id——经生产端口与真库仍绑到跟踪会话', () => {
+  it('onProgress(委派 id, 对端会话 id)：绑定行写上对端会话；本地任务 id 口径照旧；两个都不是 → 不动', async () => {
+    await manager.initHub();
+    // 夹具前提：本地任务 id（T-xxx）与委派 id（D-1）是两个不同的值
+    expect(localTaskId).toMatch(/^T-\d+$/);
+    expect(localTaskId).not.toBe('D-1');
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBeNull();
+
+    // hub 的 task.progress 事件口径：taskId = 委派 id
+    await manager.remoteSessionEngine().onProgress('D-1', 'rs-from-progress');
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-from-progress');
+
+    // 本地任务 id 口径照旧可达同一个跟踪会话
+    await manager.remoteSessionEngine().onProgress(localTaskId, 'rs-from-progress-2');
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-from-progress-2');
+
+    // 既不是本地任务 id、也不是委派 id → 什么都不做、不抛
+    await manager.remoteSessionEngine().onProgress('00000000-0000-4000-8000-000000000000', 'rs-x');
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-from-progress-2');
+  });
+});
+
+describe('D2：打开即定位、未定位时发言先定位', () => {
+  /**
+   * 复现「任务先跑完才打开」：hello 快照那一刻的补查找不到（B 上还没有会话），绑定行留在
+   * 未定位——此前只有 hub 重连 / 节点上线 / getMessages 才会再定位。
+   */
+  async function seedUnlocatedAfterHello(): Promise<FakeClientRecord> {
+    m.viewSessionsResponse = { sessions: [] };
+    const rec = await bringPeerOnline();
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, VIEW_RPC.sessions)).toHaveLength(1);
+    });
+    await settle();
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBeNull();
+    // B 上的执行会话出现了（之后的补查能找到）
+    m.viewSessionsResponse = { sessions: [{ ...PEER_SESSION_ROW }] };
+    return rec;
+  }
+
+  it('没走 getMessages：onViewed(true) 自己定位并同步一轮', async () => {
+    const rec = await seedUnlocatedAfterHello();
+
+    manager.remoteSessionEngine().onViewed(sessionId, true);
+
+    await vi.waitFor(() => {
+      expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-peer-1');
+    });
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, SESSION_RPC.events).length).toBeGreaterThanOrEqual(1);
+    });
+    expect(requestsOf(rec, SESSION_RPC.events)[0]!.payload).toMatchObject({
+      sessionId: 'rs-peer-1',
+      targetNodeId: 'node-peer',
+    });
+  });
+
+  it('未定位时发言：预检先定位再发 session.send（不再直接报「还没定位」）', async () => {
+    const rec = await seedUnlocatedAfterHello();
+
+    await expect(manager.remoteSessionEngine().send(sessionId, '你好')).resolves.toEqual({});
+
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-peer-1');
+    expect(requestsOf(rec, SESSION_RPC.send)).toHaveLength(1);
+    expect(requestsOf(rec, SESSION_RPC.send)[0]!.payload).toMatchObject({
+      sessionId: 'rs-peer-1',
+      body: '你好',
+    });
+  });
+});
+
+describe('D6：自身协议版本预检经生产装配', () => {
+  const OWN_TOO_OLD_TEXT = '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上';
+
+  it('生产端口的 ownProtoVer 返回协议包的 PROTOCOL_VERSION（pin 一升预检自动放行，不写死数字）', () => {
+    const makePorts = () =>
+      createRemoteSessionEnginePorts({
+        clientState: () => 'online',
+        hubRequest: async () => ({}),
+        nodeOnline: () => false,
+        hubProtoVer: () => null,
+      });
+    m.ownProtoVer = '1.16.0';
+    expect(makePorts().ownProtoVer()).toBe('1.16.0');
+    m.ownProtoVer = '1.14.0';
+    expect(makePorts().ownProtoVer()).toBe('1.14.0');
+  });
+
+  it('自身协议包 1.14 接 hub 1.15：被看着的已定位会话零 session.events 轮询，send / stop 回版本人话', async () => {
+    m.ownProtoVer = '1.14.0';
+    const rec = await bringPeerOnline();
+    await vi.waitFor(() => {
+      expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-peer-1');
+    });
+
+    const engine = manager.remoteSessionEngine();
+    engine.onViewed(sessionId, true);
+    await settle();
+    await expect(engine.send(sessionId, '你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    await expect(engine.stop(sessionId)).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    await settle();
+
+    // 定位用的 view.sessions（1.13 的查看通道）照发；session.* 一个都没发出去
+    expect(requestsOf(rec, VIEW_RPC.sessions).length).toBeGreaterThanOrEqual(1);
+    expect(rec.requests.filter((r) => r.method.startsWith('session.'))).toHaveLength(0);
   });
 });

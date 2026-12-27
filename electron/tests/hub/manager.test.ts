@@ -164,6 +164,8 @@ vi.mock('../../src/main/hub/remote-session-engine-ports', () => ({
     now: () => Date.now(),
     setTimer: () => () => {},
     hubProtoVer: () => '1.15.0',
+    // 自身协议版本（验收缺陷 D6 的预检读它）：当前 pin 未升，替身给 1.15.0 让引擎行为与改前可比
+    ownProtoVer: () => '1.15.0',
     peerProtoVer: async () => null,
     getMessage: () => null,
     insertOwnMessage: () => {

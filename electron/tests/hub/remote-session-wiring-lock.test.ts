@@ -277,4 +277,14 @@ describe('依赖边界（防静态导入环 / electron 进子进程静态图）'
     expect(specs).toContain('./remote-session-engine');
     expect(specs).toContain('./remote-session-engine-ports');
   });
+
+  it('生产端口的 ownProtoVer 返回协议包的 PROTOCOL_VERSION（自身版本预检读的是 pin 的版本，不写死数字）', () => {
+    // 验收缺陷 D6（2026-12-27）：引擎的自身版本预检只认本机协议包版本——生产端口必须是
+    // 协议包导出的 PROTOCOL_VERSION 本身：写死数字会让 pin 升级后预检与协议包脱节
+    const portsCode = readCode(PORTS_FILE);
+    expect(portsCode).toMatch(/ownProtoVer:\s*\(\)\s*=>\s*PROTOCOL_VERSION\b/);
+    expect(portsCode).not.toMatch(/ownProtoVer:\s*\(\)\s*=>\s*['"]/);
+    // 经 ./protocol 取（仓纪律：协议引用一律经 hub/protocol.ts）
+    expect(moduleSpecifiers(portsCode)).toContain('./protocol');
+  });
 });

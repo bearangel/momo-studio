@@ -29,11 +29,15 @@ import {
   updateRemoteBinding,
 } from '../storage/sessions/remote-bindings';
 import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
-import { getTask, taskOfSession } from '../storage/tasks/repo';
+import {
+  executionSessionOfDelegation,
+  getTask,
+  taskOfSession,
+} from '../storage/tasks/repo';
 import { applyFirstMessageTitle } from '../im/session-title';
 import { memberProtoVerOf } from './dispatch-submit';
 import { createGroupClient } from './groups';
-import { VIEW_RPC } from './protocol';
+import { PROTOCOL_VERSION, VIEW_RPC } from './protocol';
 import { replicateEvents } from './remote-session-replicator';
 import type { PeerSessionRow, RemoteSessionEnginePorts } from './remote-session-engine';
 
@@ -140,9 +144,12 @@ export function createRemoteSessionEnginePorts(hub: {
     getBinding: (sessionId) => getRemoteBinding(sessionId),
     listBindings: () => listRemoteBindings(),
     updateBinding: (sessionId, patch) => updateRemoteBinding(sessionId, patch),
+    // 两种 id 口径都认（验收缺陷 D1）：进度拍的 taskId 在 hub 事件里是委派 id（UUID），
+    // 不是本地任务 id（T-xxx）——先按本地任务 id 查，查不到再按 tasks.delegation_id 反查
     getTaskSession: (taskId) => {
-      const sessionId = getTask(taskId)?.executionSessionId ?? null;
-      return sessionId !== null && sessionId !== '' ? sessionId : null;
+      const byTaskId = getTask(taskId)?.executionSessionId ?? null;
+      if (byTaskId !== null && byTaskId !== '') return byTaskId;
+      return executionSessionOfDelegation(taskId);
     },
     taskOfSession: (sessionId) => taskOfSession(sessionId),
     listPeerSessions: async (input) => {
@@ -195,6 +202,9 @@ export function createRemoteSessionEnginePorts(hub: {
       return () => clearInterval(timer);
     },
     hubProtoVer: () => hub.hubProtoVer(),
+    // 自身协议版本预检（验收缺陷 D6）读的就是协议包的 PROTOCOL_VERSION——pin 未升到 1.15 时
+    // session.* 一个都不发（发出去必被 hub 拒）；不写死数字，pin 一升预检自动放行
+    ownProtoVer: () => PROTOCOL_VERSION,
     peerProtoVer: async (nodeId) => {
       let groups: Awaited<ReturnType<typeof listGroups>>;
       try {

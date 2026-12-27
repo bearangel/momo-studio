@@ -488,6 +488,28 @@ export function taskOfSession(
 }
 
 /**
+ * 按 hub 委派 id 反查外派任务（delegation_role='out'）的执行会话 id——远端会话的进度拍
+ * 定位用：hub 的 `task.progress` 事件里 taskId 是**委派 id**，不是本地任务 id（T-xxx）；
+ * 此前只按本地任务 id 查，恒 null（验收缺陷 D1，2026-12-27）。只认已建跟踪会话的行
+ * （execution_session_id 非空），多条取最近一条；没有 → null。
+ *
+ * 判向口径与 taskOfSession / backfillRemoteBindings 一致（delegation_role='out'）：绑定行
+ * 只给外派任务的跟踪会话建，承接行（'in'）与平行草稿接收行同委派 id 也不算。
+ */
+export function executionSessionOfDelegation(delegationId: string): string | null {
+  const row = getDb()
+    .prepare(
+      `SELECT execution_session_id FROM tasks
+         WHERE delegation_id = ? AND delegation_role = 'out'
+           AND execution_session_id IS NOT NULL AND execution_session_id <> ''
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+    )
+    .get(delegationId) as { execution_session_id: string } | undefined;
+  return row?.execution_session_id ?? null;
+}
+
+/**
  * 多维过滤 + 排序的任务列表。
  *
  * 过滤：workspaceId / status（单个或数组）/ assigneeAgentId / executionSessionId / sourceSessionId /

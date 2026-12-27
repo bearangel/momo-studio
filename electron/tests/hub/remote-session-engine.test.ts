@@ -233,6 +233,8 @@ function createHarness(
     hasStreaming?: boolean;
     hubProtoVer?: string | null;
     peerProtoVer?: string | null;
+    /** 本机协议包版本（生产 = 协议包的 PROTOCOL_VERSION）；缺省 1.15.0——自身版本预检（验收缺陷 D6）用 */
+    ownProtoVer?: string;
   } = {},
 ) {
   const bindings = new Map<string, RemoteBindingRow>();
@@ -247,6 +249,7 @@ function createHarness(
   let hubState = opts.hubState ?? 'online';
   let hubProto = opts.hubProtoVer === undefined ? '1.15.0' : opts.hubProtoVer;
   let peerProto = opts.peerProtoVer === undefined ? '1.15.0' : opts.peerProtoVer;
+  let ownProto = opts.ownProtoVer === undefined ? '1.15.0' : opts.ownProtoVer;
   let clock = 0;
   const timers: TimerEntry[] = [];
   const messages = new Map<string, MessageRow>();
@@ -303,6 +306,7 @@ function createHarness(
   const peerProtoVer = vi.fn<RemoteSessionEnginePorts['peerProtoVer']>(
     async () => peerProto,
   );
+  const ownProtoVer = vi.fn<RemoteSessionEnginePorts['ownProtoVer']>(() => ownProto);
   const getMessage = vi.fn<RemoteSessionEnginePorts['getMessage']>(
     (id: string) => messages.get(id) ?? null,
   );
@@ -342,6 +346,7 @@ function createHarness(
     setTimer,
     hubProtoVer,
     peerProtoVer,
+    ownProtoVer,
     getMessage,
     insertOwnMessage,
     pushMessageRow,
@@ -390,6 +395,9 @@ function createHarness(
     },
     setPeerProtoVer(value: string | null): void {
       peerProto = value;
+    },
+    setOwnProtoVer(value: string): void {
+      ownProto = value;
     },
   };
 }
@@ -500,18 +508,32 @@ describe('定位（对端清单补查）', () => {
     expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-deleg' });
   });
 
-  it('没有 delegationId 精确匹配 → 标题相同的那行；多条取 lastSeq 最大', async () => {
+  // 验收缺陷 D4（2026-12-27）：被婉拒的委派在 B 上没有会话，按标题兜底会命中 B 上同名的
+  // 其它委派会话——这次撞了唯一索引，对方会话尚未被绑定时就错绑到另一个任务上
+  it('已知委派 id 但对端清单里没有匹配 → 不绑（即使有多条同名会话，也不再按标题兜底）', async () => {
     const h = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
-      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '同名任务' } },
     });
     h.listPeerSessions.mockResolvedValueOnce([
-      { sessionId: 'rs-a', delegationId: 'd-2', title: '任务标题', lastSeq: 3 },
-      { sessionId: 'rs-b', delegationId: 'd-3', title: '任务标题', lastSeq: 9 },
+      { sessionId: 'rs-a', delegationId: 'd-2', title: '同名任务', lastSeq: 3 },
+      { sessionId: 'rs-b', delegationId: 'd-3', title: '同名任务', lastSeq: 9 },
       { sessionId: 'rs-c', delegationId: 'd-2', title: '别的', lastSeq: 100 },
     ]);
-    await expect(h.engine.locate('s-1')).resolves.toBe(true);
-    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-b' });
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+  });
+
+  it('已知委派 id、清单里恰有一条同名但委派 id 不同的会话 → 仍不绑（不跨任务错绑）', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '同名任务' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-other-task', delegationId: 'd-2', title: '同名任务', lastSeq: 9 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
   it('delegationId 精确匹配多条 → 取 lastSeq 最大', async () => {
@@ -538,6 +560,20 @@ describe('定位（对端清单补查）', () => {
     ]);
     await expect(h.engine.locate('s-1')).resolves.toBe(true);
     expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-b' });
+  });
+
+  // 验收缺陷 D4：标题兜底只在「没有委派 id 的手工委派」上成立，且恰好一个候选——两条同名分不出
+  it('任务 delegationId 为 null、标题相同的有两条 → 分不出是哪条，不绑', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: null, title: '任务标题' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-a', delegationId: null, title: '任务标题', lastSeq: 3 },
+      { sessionId: 'rs-b', delegationId: null, title: '任务标题', lastSeq: 9 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
   it('都没有匹配 → 不写绑定、返回 false', async () => {
@@ -624,6 +660,353 @@ describe('定位（对端清单补查）', () => {
     });
     await expect(h.engine.locate('s-1')).resolves.toBe(true);
     expect(h.listPeerSessions).not.toHaveBeenCalled();
+  });
+});
+
+// 验收缺陷 D2（2026-12-27）：任务在 A 首次打开之前就结束 → 里程碑行已进渲染层 store、不再调
+// getMessages（prepare 的唯一入口）→ 没人定位；onViewed(true) 对未定位绑定什么都不做，send 的
+// 预检直接抛 notReady。修法：打开即定位（每会话单飞）、控制类操作预检先定位（受 3 秒上限）。
+describe('打开即定位与控制前定位（验收缺陷 D2）', () => {
+  const UNLOCATED = {
+    bindings: [makeBinding({ remoteSessionId: null })],
+    taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+  };
+  const PEER_ROW: PeerSessionRow = {
+    sessionId: 'rs-located',
+    delegationId: 'd-1',
+    title: '任务标题',
+    lastSeq: 3,
+  };
+
+  it('onViewed(true) 对未定位绑定发起 locate：拉对端清单、写绑定、同步一轮并挂计时器', async () => {
+    const h = createHarness(UNLOCATED);
+    h.listPeerSessions.mockResolvedValueOnce([PEER_ROW]);
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+
+    h.engine.onViewed('s-1', true);
+    await drain();
+
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-located' });
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest.mock.calls[0]![0]).toBe('session.events');
+    expect((h.hubRequest.mock.calls[0]![1] as { sessionId: string }).sessionId).toBe(
+      'rs-located',
+    );
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.ms).toBe(REMOTE_POLL_MS);
+    expect(h.timers[0]!.cleared).toBe(false);
+  });
+
+  it('onViewed(true) 未定位、清单里没有匹配 → 不发 session.events、不挂计时器、不抛', async () => {
+    const h = createHarness(UNLOCATED);
+    expect(() => h.engine.onViewed('s-1', true)).not.toThrow();
+    await drain();
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it.each([
+    ['hub 不在线', (h: Harness) => h.setHubState('disconnected')],
+    ['对端离线', (h: Harness) => h.onlineNodes.delete('node-a')],
+  ] as Array<[string, (h: Harness) => void]>)(
+    'onViewed(true) 未定位、%s → 不拉清单（上线事件到达时再补查）',
+    async (_label, mutate) => {
+      const h = createHarness(UNLOCATED);
+      mutate(h);
+      h.engine.onViewed('s-1', true);
+      await drain();
+      expect(h.listPeerSessions).not.toHaveBeenCalled();
+      expect(h.timers).toHaveLength(0);
+    },
+  );
+
+  it('查看中、定位完成前切走 → 定位照常落绑定，但不挂计时器、不同步', async () => {
+    const h = createHarness(UNLOCATED);
+    const list = deferred<PeerSessionRow[]>();
+    h.listPeerSessions.mockReturnValueOnce(list.promise);
+
+    h.engine.onViewed('s-1', true);
+    h.engine.onViewed('s-1', false);
+    list.resolve([PEER_ROW]);
+    await drain();
+
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-located' });
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('locate 每会话单飞：onViewed(true) 两次 + prepare 同时要定位 → 清单只拉一次、绑定只写一次、只同步一轮', async () => {
+    const h = createHarness(UNLOCATED);
+    const list = deferred<PeerSessionRow[]>();
+    h.listPeerSessions.mockReturnValueOnce(list.promise);
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+
+    h.engine.onViewed('s-1', true);
+    const prepared = h.engine.prepare('s-1');
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+
+    list.resolve([PEER_ROW]);
+    await prepared;
+    await drain();
+
+    expect(
+      h.updateBinding.mock.calls.filter(([, patch]) => patch.remoteSessionId === 'rs-located'),
+    ).toHaveLength(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    // 轮询计时器恰一个且在挂；prepare 的 3 秒上限计时器随 prepare 返回已摘
+    const pollTimers = h.timers.filter((t) => t.ms === REMOTE_POLL_MS);
+    expect(pollTimers).toHaveLength(1);
+    expect(pollTimers[0]!.cleared).toBe(false);
+    expect(h.timers.filter((t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS).every((t) => t.cleared)).toBe(true);
+  });
+
+  it('send 预检：未定位 → 先 locate；定位成功后照常发 session.send（对端会话 id 取定位结果）', async () => {
+    const h = createHarness(UNLOCATED);
+    h.listPeerSessions.mockResolvedValueOnce([PEER_ROW]);
+    h.hubRequest.mockResolvedValueOnce({ accepted: true, mode: 'turn' });
+
+    await expect(h.engine.send('s-1', '你好')).resolves.toEqual({ mode: 'turn' });
+
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest.mock.calls[0]![0]).toBe('session.send');
+    expect(h.hubRequest.mock.calls[0]![1]).toMatchObject({
+      sessionId: 'rs-located',
+      body: '你好',
+    });
+    expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop 预检：未定位 → 先 locate；成功后照常发 session.stop', async () => {
+    const h = createHarness(UNLOCATED);
+    h.listPeerSessions.mockResolvedValueOnce([PEER_ROW]);
+    h.hubRequest.mockResolvedValueOnce({ ok: true });
+
+    await expect(h.engine.stop('s-1')).resolves.toBeUndefined();
+
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.hubRequest.mock.calls[0]![0]).toBe('session.stop');
+    expect((h.hubRequest.mock.calls[0]![1] as { sessionId: string }).sessionId).toBe(
+      'rs-located',
+    );
+  });
+
+  it('send 预检：未定位且清单悬着 → 到 3 秒上限（prepare 同款）抛 notReady；清单事后到达只完成定位、这次发送不补发', async () => {
+    const h = createHarness(UNLOCATED);
+    const list = deferred<PeerSessionRow[]>();
+    h.listPeerSessions.mockReturnValueOnce(list.promise);
+
+    const sending = h.engine.send('s-1', '你好');
+    // 先挂一个兜底的拒绝处理器：下面若在前置断言处先红，这次发送的拒绝不会变成进程级未处理事件
+    sending.catch(() => {});
+    await drain();
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    const capTimer = h.timers.find((t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS);
+    expect(capTimer).toBeDefined();
+
+    capTimer?.fn(); // 3 秒到点
+    await expect(sending).rejects.toThrow(REMOTE_SESSION_ERROR_TEXT.notReady);
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+
+    // 定位在后台照常收尾（绑定写上了），但这次发送已经拒绝、不补发
+    list.resolve([PEER_ROW]);
+    await drain();
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-located' });
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['hub 不在线', (h: Harness) => h.setHubState('disconnected')],
+    ['对端离线', (h: Harness) => h.onlineNodes.delete('node-a')],
+  ] as Array<[string, (h: Harness) => void]>)(
+    'send 预检：未定位且 %s → 离线文案（定位必失败，先说离线）、不拉清单',
+    async (_label, mutate) => {
+      const h = createHarness(UNLOCATED);
+      mutate(h);
+      await expect(h.engine.send('s-1', '你好')).rejects.toThrow(
+        REMOTE_SESSION_ERROR_TEXT.offline,
+      );
+      expect(h.listPeerSessions).not.toHaveBeenCalled();
+      expect(h.timers).toHaveLength(0);
+    },
+  );
+});
+
+// 验收缺陷 D5（2026-12-27）：B 退组后 hub 对每次 session.events 回 forbidden、每次记一条 warn
+//（约 20 秒 107 条），studio 仍每 500ms 重发。修法：拉事件被拒即摘计时器，直到下一次查看 /
+// hub 重连 / 节点上线；失败按（会话, code）只记一次。
+describe('被拒即停（验收缺陷 D5）', () => {
+  const FORBIDDEN_MESSAGE = '仅该会话所属委派的发起方可访问';
+  const forbiddenWarns = (): unknown[][] =>
+    vi
+      .mocked(logger.warn)
+      .mock.calls.filter(([msg]) => String(msg).includes('forbidden'));
+
+  it('session.events 回 forbidden → 摘掉轮询计时器、只记一条 warn；绑定不动（不标 gone）、不复制', async () => {
+    const h = createHarness();
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+
+    h.engine.onViewed('s-1', true);
+    await drain();
+
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(true);
+    expect(h.bindings.get('s-1')).toMatchObject({ gone: false, remoteSessionId: 'rs-1' });
+    expect(h.replicate).not.toHaveBeenCalled();
+    expect(forbiddenWarns()).toHaveLength(1);
+    expect(forbiddenWarns()[0]![1]).toMatchObject({ sessionId: 's-1', code: 'forbidden' });
+  });
+
+  it.each([
+    ['再次查看（onViewed true）', (h: Harness) => h.engine.onViewed('s-1', true)],
+    ['hub 重连（onHubOnline）', (h: Harness) => h.engine.onHubOnline()],
+    ['节点上线（onNodeOnline）', (h: Harness) => h.engine.onNodeOnline('node-a')],
+  ] as Array<[string, (h: Harness) => void]>)(
+    '%s → 恢复轮询：重发一次并重挂计时器；仍被拒就再摘、且不再记第二条 warn',
+    async (_label, resume) => {
+      const h = createHarness();
+      h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+      h.engine.onViewed('s-1', true);
+      await drain();
+      expect(h.timers[0]!.cleared).toBe(true);
+
+      resume(h);
+      await drain();
+
+      expect(h.hubRequest).toHaveBeenCalledTimes(2);
+      expect(h.timers).toHaveLength(2);
+      expect(h.timers[1]!.ms).toBe(REMOTE_POLL_MS);
+      expect(h.timers[1]!.cleared).toBe(true);
+      expect(forbiddenWarns()).toHaveLength(1);
+    },
+  );
+
+  it('摘计时器不动热状态：被拒之后发言成功 → 照常重挂轮询', async () => {
+    const h = createHarness();
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers[0]!.cleared).toBe(true);
+
+    h.hubRequest.mockResolvedValueOnce({ accepted: true, mode: 'turn' });
+    await expect(h.engine.send('s-1', '你好')).resolves.toEqual({ mode: 'turn' });
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+  });
+
+  it('边界：session.send 回 forbidden（子节点不受理发言，与拉事件的授权无关）→ 不摘轮询计时器', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false }));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers).toHaveLength(1);
+
+    h.hubRequest.mockRejectedValueOnce(
+      new RpcRemoteError('forbidden', '本节点已关闭任务委派接受，不受理远端会话消息'),
+    );
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow('不受理远端会话消息');
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(false);
+  });
+
+  it('对照：其它失败码（node_offline）照旧——计时器保留，下一拍继续', async () => {
+    const h = createHarness();
+    h.hubRequest.mockRejectedValueOnce(
+      new RpcRemoteError('node_offline', '对端节点不在线'),
+    );
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(false);
+  });
+});
+
+// 验收缺陷 D6（2026-12-27）：协议包 pin 在 1.14 的 studio 接 hub 1.15 时，引擎仍每 500ms 发一次
+// 必被拒的 session.events。修法：session.* 发出前按自身协议版本预检——同步轮直接跳过、
+// 不挂计时器，send / stop 回人话。文案钉字面值（不引用实现，免得常量缺失时断言空转）。
+describe('自身协议版本预检（验收缺陷 D6）', () => {
+  const OWN_TOO_OLD_TEXT = '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上';
+  const OWN_OLD = {
+    ownProtoVer: '1.14.0',
+    // 夹具里 hub 与对端都是 1.15（缺省）——只有自身旧
+  };
+
+  it('自身 1.14：onViewed(true) 的同步轮直接跳过——零 hubRequest、不挂计时器', async () => {
+    const h = createHarness(OWN_OLD);
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('自身 1.14：prepare / markSent / onProgress / hub 与节点上线事件都零 session.*、零轮询计时器', async () => {
+    const h = createHarness({ ...OWN_OLD, taskSessions: { 'T-1': 's-1' } });
+    await h.engine.prepare('s-1');
+    h.engine.markSent('s-1');
+    await h.engine.onProgress('T-1', 'rs-9');
+    h.engine.onHubOnline();
+    h.engine.onNodeOnline('node-a');
+    await drain();
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.timers.filter((t) => t.ms === REMOTE_POLL_MS)).toHaveLength(0);
+    // prepare 的 3 秒上限计时器随 prepare 返回即摘
+    expect(h.timers.every((t) => t.cleared)).toBe(true);
+  });
+
+  it('自身 1.14：send / stop 回人话「客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上」、零 hubRequest 零落库', async () => {
+    const h = createHarness(OWN_OLD);
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    await expect(h.engine.stop('s-1')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    expect(h.hubRequest).not.toHaveBeenCalled();
+    expect(h.insertOwnMessage).not.toHaveBeenCalled();
+    expect(h.timers).toHaveLength(0);
+  });
+
+  it('自身 1.14、未定位：send 仍先回版本人话（版本是本地可知的定论，不白跑一次定位）', async () => {
+    const h = createHarness({
+      ...OWN_OLD,
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    expect(h.listPeerSessions).not.toHaveBeenCalled();
+  });
+
+  it('自身 1.14：定位照常（view.sessions 是 1.13 的查看通道，不属于 session.*）', async () => {
+    const h = createHarness({
+      ...OWN_OLD,
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-1', delegationId: 'd-1', title: '任务标题', lastSeq: 3 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(true);
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', { remoteSessionId: 'rs-1' });
+  });
+
+  it('对照：自身 1.15 → 照常发 session.events 并挂计时器；hub 或对端旧才回「对方…版本过旧」', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.timers).toHaveLength(1);
+
+    const oldHub = createHarness({ hubProtoVer: '1.14.0' });
+    await expect(oldHub.engine.send('s-1', '你好')).rejects.toThrow(
+      REMOTE_SESSION_ERROR_TEXT.oldVersion,
+    );
   });
 });
 
@@ -1918,7 +2301,9 @@ describe('send / stop（远端会话发言与停止）', () => {
   const PRECHECK_CASES: Array<[string, (h: Harness) => void, string]> = [
     ['没有绑定行', (h) => h.bindings.clear(), REMOTE_SESSION_ERROR_TEXT.notReady],
     [
-      '未定位（remoteSessionId 为空）',
+      // 验收缺陷 D2 之后：未定位会先定位一次（清单里没有匹配才落到这里）——3 秒上限计时器随
+      // 定位返回即摘，所以下面断言的是「没有还挂着的计时器」而不是「从没建过计时器」
+      '未定位（remoteSessionId 为空、清单里也没有匹配）',
       (h) => h.bindings.set('s-1', makeBinding({ remoteSessionId: null })),
       REMOTE_SESSION_ERROR_TEXT.notReady,
     ],
@@ -1949,7 +2334,7 @@ describe('send / stop（远端会话发言与停止）', () => {
       expect(h.pushMessageRow).not.toHaveBeenCalled();
       expect(h.touchSession).not.toHaveBeenCalled();
       expect(h.applyTitle).not.toHaveBeenCalled();
-      expect(h.timers).toHaveLength(0);
+      expect(h.timers.filter((t) => !t.cleared)).toHaveLength(0);
     },
   );
 

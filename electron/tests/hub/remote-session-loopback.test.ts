@@ -453,8 +453,12 @@ interface Loopback {
  * opts.hubFromNodeId：假 hub 转发 session.* 时写进载荷的请求方节点 id（hub 权威置位，
  * 设计 2026-12-27 §4.3）——缺省 = MASTER_NODE_ID（登记表里的 owner，正例）；填错的值
  * 供「请求方核对」负例用例注入。
+ * opts.ownProtoVer：主节点的自身协议版本（自身版本预检，验收缺陷 D6）——缺省 1.15.0：当前
+ * pin（协议 1.14.0）下生产端口会报 1.14.0、session.* 一个都不发，回环要验的是链路。
  */
-function makeLoopback(opts: { clock?: { ms: number }; hubFromNodeId?: string } = {}): Loopback {
+function makeLoopback(
+  opts: { clock?: { ms: number }; hubFromNodeId?: string; ownProtoVer?: string } = {},
+): Loopback {
   const mem = makeMemoryRepo();
   const childPorts = sessionServerPorts();
   const stopSessionCalls: string[] = [];
@@ -505,6 +509,9 @@ function makeLoopback(opts: { clock?: { ms: number }; hubFromNodeId?: string } =
   };
   const ports = {
     ...createRemoteSessionEnginePorts(hub),
+    // 自身协议版本（验收缺陷 D6）：生产端口读协议包的 PROTOCOL_VERSION（当前 pin = 1.14.0，
+    // session.* 会被预检拦下）；回环缺省按 1.15.0 走通链路，负例显式传 1.14.0
+    ownProtoVer: () => opts.ownProtoVer ?? '1.15.0',
     now: () => Date.now() + clock.ms,
     // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 八成员）
     replicate: (binding: Parameters<typeof replicateEvents>[0], page: SessionEventsRes, opts: { firstSync: boolean }) =>
@@ -863,5 +870,30 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
       remoteSessionId: childId,
     });
     vi.mocked(logger.warn).mockClear();
+  });
+
+  it('自身协议版本预检（验收缺陷 D6）：主节点自身 1.14 时 session.* 一个都不发——子节点零请求、内存仓库零行、send 回版本人话', async () => {
+    const owner = seedChildOwnerRow('你好', 1000);
+    const agent = seedChildAgentTurn({ body: '同步不到的回复', createdAt: 2000 });
+    flushChildBuffer();
+    // 鉴别力：子节点此刻确有事件行，链路本身是通的（同夹具在自身 1.15 下能追平——上面的首同步用例）
+    expect(childEventStats().maxRowid).toBeGreaterThan(0);
+
+    const { engine, mem, eventsCalls, stopRequests } = makeLoopback({ ownProtoVer: '1.14.0' });
+    await engine.prepare(masterId);
+    engine.onViewed(masterId, true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(engine.send(masterId, '发言')).rejects.toThrow(
+      '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上',
+    );
+    await expect(engine.stop(masterId)).rejects.toThrow('客户端协议包版本过旧');
+    await expect(engine.syncForward(masterId)).resolves.toBe(0);
+
+    expect(eventsCalls).toHaveLength(0);
+    expect(stopRequests).toHaveLength(0);
+    expect(mem.getMessage(owner.id)).toBeNull();
+    expect(mem.getMessage(agent.id)).toBeNull();
+    expect(getRemoteBinding(masterId)!.lastRemoteSeq).toBe(0);
+    expect(getRemoteBinding(masterId)!.historyExhausted).toBe(false);
   });
 });

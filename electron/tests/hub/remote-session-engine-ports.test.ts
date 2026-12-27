@@ -359,6 +359,86 @@ describe('taskOfSession', () => {
   });
 });
 
+// 验收缺陷 D1（2026-12-27）：hub 的 task.progress 事件里 taskId 是委派 id（UUID），不是本地
+// 任务 id（T-001）；端口此前只按本地任务 id 查 → 恒 null → 进度拍定位在生产拓扑里走不通。
+// 进程内的假端口两边用同一个 id 建键，测不出——这里用真库让两个 id 不同。
+describe('getTaskSession（进度拍定位：本地任务 id 与委派 id 两种口径；验收缺陷 D1）', () => {
+  /** 生产形态的委派 id（hub 事件口径——与本地任务 id T-xxx 不同形） */
+  const DELEGATION_ID = '7845328e-af23-4258-bf99-25e2ffc28a6f';
+
+  function seedOutboundTask(opts: {
+    delegationId: string | null;
+    executionSessionId: string | null;
+    title?: string;
+    delegationRole?: 'out' | 'in' | null;
+    createdAt?: number;
+  }): string {
+    const task = insertTask({
+      workspaceId: 'ws-1',
+      title: opts.title ?? '外派任务',
+      creatorUserId: '@owner:home',
+      delegationId: opts.delegationId,
+      executionSessionId: opts.executionSessionId,
+    });
+    updateTask(task.id, { delegationRole: opts.delegationRole ?? 'out' });
+    if (opts.createdAt !== undefined) {
+      getDb().prepare('UPDATE tasks SET created_at = ? WHERE id = ?').run(opts.createdAt, task.id);
+    }
+    return task.id;
+  }
+
+  it('本地任务 id → 该任务的 execution_session_id；没有这个任务 → null', () => {
+    expect(makePorts().getTaskSession('T-404')).toBeNull();
+    const taskId = seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: sessionId });
+    expect(makePorts().getTaskSession(taskId)).toBe(sessionId);
+  });
+
+  it('委派 id（≠ 本地任务 id）→ 同一个跟踪会话；两个口径查到同一个会话', () => {
+    const taskId = seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: sessionId });
+    // 夹具前提：本地任务 id 与委派 id 确实是两个不同的值（假端口此前两边同值，测不出）
+    expect(taskId).toMatch(/^T-\d+$/);
+    expect(taskId).not.toBe(DELEGATION_ID);
+
+    const ports = makePorts();
+    expect(ports.getTaskSession(DELEGATION_ID)).toBe(sessionId);
+    expect(ports.getTaskSession(taskId)).toBe(sessionId);
+    // 不是任何任务、也不是任何委派的 id → null
+    expect(ports.getTaskSession('00000000-0000-4000-8000-000000000000')).toBeNull();
+  });
+
+  it('委派 id 只认外派行（delegation_role=out）：同一委派 id 的承接行不算', () => {
+    // 同库里的承接行（worker 侧形态：role='in'、有自己的执行会话、同一个委派 id）——
+    // 执行会话非空，只有判向过滤能把它挡在外面
+    const childSession = insertSession({ workspaceId: 'ws-1', title: '执行会话' }).id;
+    seedOutboundTask({
+      delegationId: DELEGATION_ID,
+      executionSessionId: childSession,
+      delegationRole: 'in',
+    });
+    expect(makePorts().getTaskSession(DELEGATION_ID)).toBeNull();
+
+    // 外派行出现 → 才是它的跟踪会话（不是承接行的执行会话）
+    seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: sessionId });
+    expect(makePorts().getTaskSession(DELEGATION_ID)).toBe(sessionId);
+  });
+
+  it('同一委派 id 有多条外派行 → 取最近一条已建跟踪会话的；执行会话为空的行跳过', () => {
+    const older = insertSession({ workspaceId: 'ws-1', title: '旧跟踪会话' }).id;
+    seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: older, createdAt: 100 });
+    seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: sessionId, createdAt: 200 });
+    expect(makePorts().getTaskSession(DELEGATION_ID)).toBe(sessionId);
+
+    // 更近的一条还没建跟踪会话（execution_session_id 为空）→ 跳过它，仍是 200 那条的
+    seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: null, createdAt: 300 });
+    expect(makePorts().getTaskSession(DELEGATION_ID)).toBe(sessionId);
+  });
+
+  it('外派行的执行会话为空（跟踪会话尚未建）→ null', () => {
+    seedOutboundTask({ delegationId: DELEGATION_ID, executionSessionId: null });
+    expect(makePorts().getTaskSession(DELEGATION_ID)).toBeNull();
+  });
+});
+
 describe('listPeerSessions', () => {
   it('参数映射成一次 view.sessions 请求并映射应答行；groupId 为 null 时不带该键', async () => {
     const hubRequest = vi.fn<(method: string, payload: unknown) => Promise<unknown>>(

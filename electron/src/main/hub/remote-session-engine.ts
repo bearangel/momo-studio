@@ -9,6 +9,8 @@
 // 日志只记会话 id、节点 id、序号与错误摘要，不记正文。
 // session.* 的请求超时按方法抬高到恒高于 hub 的转发超时（设计 2026-12-27 §6.6，见
 // SESSION_EVENTS_RPC_TIMEOUT_MS / SESSION_CONTROL_RPC_TIMEOUT_MS）。
+// 验收缺陷修复（2026-12-27 Task 11a）：打开即定位与控制前定位（D2，每会话单飞）、标题兜底
+// 只在没有委派 id 时成立（D4）、拉事件被拒即停轮询（D5）、session.* 按自身协议版本预检（D6）。
 import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
@@ -50,7 +52,11 @@ export interface RemoteSessionEnginePorts {
   getBinding(sessionId: string): RemoteBindingRow | null;
   listBindings(): RemoteBindingRow[];
   updateBinding(sessionId: string, patch: RemoteBindingPatch): void;
-  getTaskSession(taskId: string): string | null; // 任务的 execution_session_id（无 → null）
+  /**
+   * 任务的执行会话 id（无 → null）。两种 id 口径都认（验收缺陷 D1）：进度拍的 taskId 在
+   * hub 事件里是委派 id，不是本地任务 id。
+   */
+  getTaskSession(taskId: string): string | null;
   taskOfSession(sessionId: string): { delegationId: string | null; title: string } | null;
   listPeerSessions(input: {
     nodeId: string;
@@ -68,6 +74,7 @@ export interface RemoteSessionEnginePorts {
   now(): number;
   setTimer(fn: () => void, ms: number): () => void; // 测试注入；生产 = setInterval(...).unref() 的清理函数
   hubProtoVer(): string | null; // 生产 = hubGetStatus().hubProtoVer
+  ownProtoVer(): string; // 生产 = 协议包的 PROTOCOL_VERSION——session.* 的自身版本预检（验收缺陷 D6）
   peerProtoVer(nodeId: string): Promise<string | null>; // 对端 hello 上报的协议版本；未知 → null
   getMessage(id: string): MessageRow | null;
   insertOwnMessage(input: { sessionId: string; id: string; body: string }): MessageRow;
@@ -81,13 +88,20 @@ export interface RemoteSessionEngine {
    * 会话被看 / 不再被看。绑定行不存在时不记 viewed——绑定行稍后才建出来的会话不会自动变热，
    * 接线方需要在绑定出现后再调一次。绑定行 gone 时记 viewed，但不同步、不挂计时器；
    * gone 被清掉后（onProgress 换对端会话）由 onProgress 补挂。
+   * 未定位的绑定：打开即定位（验收缺陷 D2）——定位成功后被看着的同步一轮、挂计时器。
    */
   onViewed(sessionId: string, viewed: boolean): void;
   onHubOnline(): void;
   onNodeOnline(nodeId: string): void;
-  /** 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步） */
+  /**
+   * 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步）。
+   * taskId 是 hub 事件口径的委派 id（端口两种 id 都认——验收缺陷 D1）。
+   */
   onProgress(taskId: string, remoteSessionId: string): Promise<void>;
-  /** 未定位的绑定行：到对端的会话清单里按 delegationId / 标题找；返回是否绑上 */
+  /**
+   * 未定位的绑定行：到对端的会话清单里按 delegationId / 标题找；返回是否绑上。
+   * 每会话单飞——同时到来的多次定位共用一次清单往返。
+   */
   locate(sessionId: string): Promise<boolean>;
   /** 一轮向前同步（从 last_remote_seq 拉到 hasMore:false 或无进展）；返回本轮游标推进到的序号。离线 / 未定位 / gone → 0；中途失败返回此前已推进到的序号（未推进为 0） */
   syncForward(sessionId: string): Promise<number>;
@@ -135,6 +149,15 @@ export const REMOTE_SESSION_ERROR_TEXT = {
   gone: '对端会话已不存在',
 } as const;
 
+/**
+ * 自身协议版本过旧的人话（验收缺陷 D6）：本机协议包 < 1.15 时 session.* 一律不发——
+ * pin 未升的那段窗口里（旧 studio 接新 hub）发出去的每个请求都会被拒，此前提示说的是
+ * 「对方节点或 hub 版本过旧」，把原因归错了边。
+ */
+export function remoteOwnVersionTooOldText(ownProtoVer: string): string {
+  return `客户端协议包版本过旧（${ownProtoVer}），需升级到 1.${SESSION_RPC_REQUIRED_MINOR} 及以上`;
+}
+
 function errorSummary(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
@@ -180,6 +203,9 @@ export function createRemoteSessionEngine(
   const timers = new Map<string, () => void>();
   const prepareWaiters = new Set<() => void>();
   const inflight = new Map<string, Promise<number>>();
+  // 在途的定位（每会话单飞，验收缺陷 D2）：打开 / 首屏 / 控制前预检 / hub 与节点上线事件
+  // 可能同时要定位同一个会话——共用一次 view.sessions 往返
+  const locating = new Map<string, Promise<boolean>>();
   // 失败日志去重：按桶去重（RPC 按 code、非 RPC 按错误摘要、after_round 等阶段各一桶），
   // 同一会话同一桶只记一次直到桶变了；成功落库一页且 afterRound 没抛之后清桶，
   // 换对端会话（onProgress）时也清
@@ -196,6 +222,11 @@ export function createRemoteSessionEngine(
     if (lastFailureCode.get(sessionId) === bucketKey) return;
     lastFailureCode.set(sessionId, bucketKey);
     warnLog(message, { sessionId, code, ...meta });
+  }
+
+  /** 自身协议版本支持 session.* 吗（验收缺陷 D6）：不支持时同步轮跳过、不挂计时器、控制类操作回人话 */
+  function ownSupportsSessionRpc(): boolean {
+    return protocolSupports(ports.ownProtoVer(), SESSION_RPC_REQUIRED_MINOR);
   }
 
   function isLocated(
@@ -237,6 +268,8 @@ export function createRemoteSessionEngine(
   function armPollingIfHot(sessionId: string): void {
     if (destroyed || timers.has(sessionId)) return;
     try {
+      // 自身协议版本过旧（验收缺陷 D6）：轮询发出去的每个 session.events 都会被拒——不挂
+      if (!ownSupportsSessionRpc()) return;
       if (!isHot(sessionId)) return;
       const binding = ports.getBinding(sessionId);
       if (binding === null || binding.gone || !isLocated(binding)) return;
@@ -299,10 +332,16 @@ export function createRemoteSessionEngine(
         // 绑定行不存在时不记 viewed：绑定稍后才建出来的会话不会自动变热
         if (binding === null) return;
         viewed.add(sessionId);
-        if (!binding.gone && isLocated(binding)) {
+        if (binding.gone) return;
+        if (isLocated(binding)) {
           fireSync(sessionId);
           armPollingIfHot(sessionId);
+          return;
         }
+        // 未定位 → 打开即定位（验收缺陷 D2）：任务先跑完再打开时里程碑行已在界面 store 里、
+        // 不会再拉历史（prepare 的唯一入口），此前这里什么都不做，绑定行永远定位不了。
+        // hub / 对端此刻离线则不拉清单——上线事件到达时再补查（onHubOnline / onNodeOnline）
+        handleUnlocated(binding);
         return;
       }
       viewed.delete(sessionId);
@@ -349,6 +388,19 @@ export function createRemoteSessionEngine(
 
   async function locate(sessionId: string): Promise<boolean> {
     if (destroyed) return false;
+    // 每会话单飞（验收缺陷 D2）：在途的那次定位被后来者共用——清单只拉一次，成功后的
+    // 补挂计时器与同步也只由各自入口按需发起（挂计时器幂等、同步轮不叠加）
+    const inFlight = locating.get(sessionId);
+    if (inFlight !== undefined) return inFlight;
+    const attempt = locateInner(sessionId).finally(() => {
+      locating.delete(sessionId);
+    });
+    locating.set(sessionId, attempt);
+    return attempt;
+  }
+
+  async function locateInner(sessionId: string): Promise<boolean> {
+    if (destroyed) return false;
     const binding = ports.getBinding(sessionId);
     if (binding === null) return false;
     if (isLocated(binding)) return true;
@@ -378,12 +430,15 @@ export function createRemoteSessionEngine(
     const current = ports.getBinding(sessionId);
     if (current !== null && isLocated(current)) return true;
 
-    let candidates =
-      task.delegationId !== null
-        ? rows.filter((row) => row.delegationId === task.delegationId)
-        : [];
-    if (candidates.length === 0 && task.title !== '') {
-      candidates = rows.filter((row) => row.title === task.title);
+    let candidates: PeerSessionRow[];
+    if (task.delegationId !== null) {
+      // 已知委派 id：只认精确匹配。对端清单里没有就是没有（被婉拒的委派在 B 上没有会话）——
+      // 不按标题兜底：同名任务会跨任务错绑到别的委派的会话上（验收缺陷 D4）
+      candidates = rows.filter((row) => row.delegationId === task.delegationId);
+    } else {
+      // 没有委派 id（手工委派）才按标题兜底，且恰好一个候选才成立——同名的有多条分不出是哪条
+      const byTitle = task.title !== '' ? rows.filter((row) => row.title === task.title) : [];
+      candidates = byTitle.length === 1 ? byTitle : [];
     }
     if (candidates.length === 0) return false;
     let best = candidates[0];
@@ -400,6 +455,8 @@ export function createRemoteSessionEngine(
   async function syncForward(sessionId: string): Promise<number> {
     if (destroyed) return 0;
     if (ports.clientState() !== 'online') return 0;
+    // 自身协议版本过旧（验收缺陷 D6）：同步轮直接跳过——发出去的 session.events 必被拒
+    if (!ownSupportsSessionRpc()) return 0;
     const initial = ports.getBinding(sessionId);
     if (initial === null || initial.gone) return 0;
     if (!isLocated(initial)) return 0;
@@ -472,6 +529,17 @@ export function createRemoteSessionEngine(
               nodeId,
               remoteSessionId,
             });
+          } else if (err instanceof RpcRemoteError && err.code === 'forbidden') {
+            // 被拒即停（验收缺陷 D5）：hub 的授权锚不再放行（对端 / 本机退组、组解散）——
+            // 每 500ms 重发只会让 hub 每次记一条 warn。只摘计时器、不动热状态与绑定：
+            // 直到下一次 onViewed(true) / hub 重连 / 节点上线 / 发言成功才恢复
+            detachTimer(sessionId);
+            logFailureOnce(
+              sessionId,
+              'forbidden',
+              '拉取事件被拒（forbidden），已暂停轮询直到再次查看 / 重连 / 节点上线',
+              { nodeId, remoteSessionId },
+            );
           } else {
             const summary = errorSummary(err);
             const isRpc = err instanceof RpcRemoteError;
@@ -670,9 +738,29 @@ export function createRemoteSessionEngine(
   }
 
   async function precheckControl(sessionId: string): Promise<ControlTarget> {
-    const binding = ports.getBinding(sessionId);
-    if (binding === null || !isLocated(binding)) {
+    // 自身协议版本预检（验收缺陷 D6）排最前：本机可知的定论、不花往返——版本过旧时
+    // session.* 发出去必被拒，不必先白跑一次定位
+    if (!ownSupportsSessionRpc()) {
+      throw new Error(remoteOwnVersionTooOldText(ports.ownProtoVer()));
+    }
+    let binding = ports.getBinding(sessionId);
+    if (binding === null) {
       throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
+    }
+    if (!isLocated(binding)) {
+      // 未定位 → 先定位一次（验收缺陷 D2；受 prepare 同款 3 秒上限）。离线时定位必然失败，
+      // 先给离线文案（比「还没定位」更说明问题），也不白挂一次 3 秒上限
+      if (ports.clientState() !== 'online' || onlineNodeId(binding) === null) {
+        throw new Error(REMOTE_SESSION_ERROR_TEXT.offline);
+      }
+      await waitWithTimeout(locate(sessionId));
+      if (destroyed) {
+        throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
+      }
+      binding = ports.getBinding(sessionId);
+      if (binding === null || !isLocated(binding)) {
+        throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
+      }
     }
     if (ports.clientState() !== 'online') {
       throw new Error(REMOTE_SESSION_ERROR_TEXT.offline);
@@ -811,6 +899,7 @@ export function createRemoteSessionEngine(
     lastActivity.clear();
     lastRoundSeq.clear();
     inflight.clear();
+    locating.clear();
     lastFailureCode.clear();
   }
 
