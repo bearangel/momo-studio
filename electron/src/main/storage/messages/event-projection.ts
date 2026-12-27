@@ -33,7 +33,7 @@ export function projectEventsForWire(events: MessageEventRow[]): MessageEventRow
 // 在用户展开时按需拉取（session:getMessageThinking）。
 //
 // 契约（两端同 commit，见 stream-aggregator / stream.store.expandThinking）：
-// - 只对终态消息截断（final/status_change ∈ done|failed|aborted）——流式消息
+// - 只对终态消息截断（最终状态 ∈ done|failed|aborted，见 isTerminal）——流式消息
 //   的实时 thinking 不动（live 推送路径 stream-relay 不经过本截断）
 // - 截断 = 保留前 THINKING_WIRE_BUDGET 字符的 thinking 游程，丢弃其余，并在
 //   末尾追加合成 marker 事件 thinking_truncated（seq=THINKING_TRUNCATED_SEQ，
@@ -47,21 +47,26 @@ export const THINKING_WIRE_BUDGET = 2000;
 /** 合成 marker 的 seq——远离 DB 计数器分配的真实 seq 空间 */
 export const THINKING_TRUNCATED_SEQ = 1_000_000_000;
 
-/** 终态判定：与 renderer aggregateEvents 的 status 收敛口径一致（旧形状 final 无 status = done） */
+/**
+ * 终态判定：与 renderer aggregateEvents 的 status 收敛口径一致——扫到末尾取最终状态，
+ * status_change / final 的合法状态（streaming / done / failed / aborted）逐个覆盖，
+ * 旧形状 final 无 status 按 done，未知状态忽略；只有最终状态 ∈ {done, failed, aborted}
+ * 才为 true。不再「遇第一个终态即返回」：恢复续流（旧 final 后又 status_change=streaming）
+ * 的消息仍是流式，不能截断。软续期 budget_exhausted 的底层状态仍是 done/failed，
+ * 不影响终态判定（呈现层的 awaiting_renewal 覆盖只在渲染侧）。
+ */
 function isTerminal(events: MessageEventRow[]): boolean {
+  let status = 'streaming';
   for (const ev of events) {
-    if (ev.eventType === 'final') {
-      if (ev.payload.status === 'streaming') continue;
-      return true;
-    }
-    if (
-      ev.eventType === 'status_change' &&
-      (ev.payload.status === 'done' || ev.payload.status === 'failed' || ev.payload.status === 'aborted')
-    ) {
-      return true;
+    if (ev.eventType !== 'status_change' && ev.eventType !== 'final') continue;
+    const next = ev.payload.status;
+    if (next === 'streaming' || next === 'done' || next === 'failed' || next === 'aborted') {
+      status = next;
+    } else if (ev.eventType === 'final' && next === undefined) {
+      status = 'done';
     }
   }
-  return false;
+  return status === 'done' || status === 'failed' || status === 'aborted';
 }
 
 /**

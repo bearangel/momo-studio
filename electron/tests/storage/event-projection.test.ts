@@ -108,6 +108,53 @@ describe('truncateThinkingForWire', () => {
     const events = [ev('text_delta', { delta: '纯正文' }), ev('final', { status: 'done' })];
     expect(truncateThinkingForWire(events)).toBe(events);
   });
+
+  it('恢复续流（final{done} 后 status_change{streaming}）：不截断 thinking、不截断工具结果、不加 marker', () => {
+    const events = [
+      ev('thinking_delta', { delta: 'x'.repeat(THINKING_WIRE_BUDGET + 100) }),
+      ev('tool_call_result', { callId: 'c1', result: 'r'.repeat(TOOL_RESULT_WIRE_BUDGET + 100), success: true }),
+      ev('final', { status: 'done' }),
+      ev('status_change', { status: 'streaming' }),
+      ev('text_delta', { delta: '续流正文' }),
+    ];
+    const thinkingOut = truncateThinkingForWire(events);
+    expect(thinkingOut).toBe(events);
+    expect(thinkingOut.some((e) => e.eventType === 'thinking_truncated')).toBe(false);
+    expect(truncateToolResultsForWire(events)).toBe(events);
+  });
+
+  it('终态后翻回 streaming 又再终态（status_change{done}）：仍截断 thinking 与工具结果', () => {
+    const events = [
+      ev('thinking_delta', { delta: 'x'.repeat(THINKING_WIRE_BUDGET + 100) }),
+      ev('tool_call_result', { callId: 'c1', result: 'r'.repeat(TOOL_RESULT_WIRE_BUDGET + 100), success: true }),
+      ev('final', { status: 'done' }),
+      ev('status_change', { status: 'streaming' }),
+      ev('text_delta', { delta: '续流正文' }),
+      ev('status_change', { status: 'done' }),
+    ];
+    const thinkingOut = truncateThinkingForWire(events);
+    expect((thinkingOut[0]!.payload as { delta: string }).delta).toHaveLength(THINKING_WIRE_BUDGET);
+    expect(thinkingOut.at(-1)!.eventType).toBe('thinking_truncated');
+    const toolOut = truncateToolResultsForWire(events);
+    expect(toolOut[1]!.payload.truncated).toBe(true);
+    expect((toolOut[1]!.payload as { result: string }).result).toHaveLength(TOOL_RESULT_WIRE_BUDGET);
+  });
+
+  it('未知 final status 不覆盖之前状态（与聚合器收敛一致）', () => {
+    const bigThinking = 'y'.repeat(THINKING_WIRE_BUDGET + 1);
+    const streamingThenWeird = [
+      ev('thinking_delta', { delta: bigThinking }),
+      ev('status_change', { status: 'streaming' }),
+      ev('final', { status: 'weird-status' }),
+    ];
+    expect(truncateThinkingForWire(streamingThenWeird)).toBe(streamingThenWeird);
+    const doneThenWeird = [
+      ev('thinking_delta', { delta: bigThinking }),
+      ev('status_change', { status: 'done' }),
+      ev('final', { status: 'weird-status' }),
+    ];
+    expect(truncateThinkingForWire(doneThenWeird).at(-1)!.eventType).toBe('thinking_truncated');
+  });
 });
 
 describe('projectEventsForWire（I2 steer 剥离回归 + 与截断可组合）', () => {
@@ -180,5 +227,31 @@ describe('truncateToolResultsForWire', () => {
     expect(truncateToolResultsForWire(done)).toBe(done);
     const live = [ev('tool_call_result', { callId: 'a', result: 'z'.repeat(TOOL_RESULT_WIRE_BUDGET * 3) })];
     expect(truncateToolResultsForWire(live)).toBe(live);
+  });
+
+  it('恢复续流（final{done} 后 status_change{streaming}）：工具结果不截断', () => {
+    const events = [
+      ev('tool_call_result', { callId: 'a', result: 'r'.repeat(TOOL_RESULT_WIRE_BUDGET + 100), success: true }),
+      ev('final', { status: 'done' }),
+      ev('status_change', { status: 'streaming' }),
+      ev('text_delta', { delta: '续流正文' }),
+    ];
+    expect(truncateToolResultsForWire(events)).toBe(events);
+  });
+
+  it('未知 final status 不覆盖之前状态：streaming 后不截断、done 后截断', () => {
+    const bigResult = 'r'.repeat(TOOL_RESULT_WIRE_BUDGET + 1);
+    const streamingThenWeird = [
+      ev('tool_call_result', { callId: 'a', result: bigResult }),
+      ev('status_change', { status: 'streaming' }),
+      ev('final', { status: 'weird-status' }),
+    ];
+    expect(truncateToolResultsForWire(streamingThenWeird)).toBe(streamingThenWeird);
+    const doneThenWeird = [
+      ev('tool_call_result', { callId: 'a', result: bigResult }),
+      ev('status_change', { status: 'done' }),
+      ev('final', { status: 'weird-status' }),
+    ];
+    expect(truncateToolResultsForWire(doneThenWeird)[0]!.payload.truncated).toBe(true);
   });
 });
