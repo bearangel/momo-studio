@@ -83,6 +83,8 @@ it('线上上限常量与设计稿一致', () => {
 
 ### Task 2: `SessionRouter`——授权、校验、转发与对账
 
+> **实施期修订（2026-12-27，执行者回报后）：** `server.ts` 的构造选项接口实名 `CreateHubServerOpts`（计划写成 `HubServerOptions`）；授权 SQL 的占位符用匿名 `?`（better-sqlite3 位置数组绑定不认 `?1/?2/?3`，设计稿已改准）；`clientMessageId` 补长度上界 128（随 Task 3 落地）。
+
 **Files:**
 - Create: `packages/hub/src/session.ts`
 - Modify: `packages/hub/src/server.ts`（分发表登记、上行 `res` 分流、`onNodeOffline` 钩子、`HubServerOptions`）

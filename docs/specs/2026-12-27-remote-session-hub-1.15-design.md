@@ -159,7 +159,7 @@ export interface SessionEventsRes {
 
 ```sql
 SELECT 1 FROM delegations d
- WHERE d.session_id = ?1 AND d.target_node_id = ?2 AND d.by_node_id = ?3
+ WHERE d.session_id = ? AND d.target_node_id = ? AND d.by_node_id = ?
    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.by_node_id)
    AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = d.group_id AND m.node_id = d.target_node_id)
  LIMIT 1
@@ -172,7 +172,7 @@ SELECT 1 FROM delegations d
 - **不看组模式**：peer 组的发起方同样成立。
 - 目标与账本不符（`targetNodeId` 不是该委派的目标）同样 `forbidden`。
 
-载荷形状校验（`bad_request`）：`targetNodeId`、`sessionId` 非空字符串且有长度上界（64 / 128）；`send` 另要 `body` 为字符串且 UTF-8 ≤ `SESSION_SEND_BODY_MAX`、`clientMessageId` 非空字符串；`events` 另要 `afterSeq`（缺省 0）为非负安全整数、`limit` 为 [1, `SESSION_EVENTS_PAGE_MAX`] 内的整数。未知字段容忍（minor 向前兼容纪律）。hub 不校验应答。
+载荷形状校验（`bad_request`）：`targetNodeId`、`sessionId` 非空字符串且有长度上界（64 / 128）；`send` 另要 `body` 为字符串且 UTF-8 ≤ `SESSION_SEND_BODY_MAX`、`clientMessageId` 非空字符串且 ≤ 128（studio 生成的是 UUID；子节点对非 UUID 的值会换成随机 id，上界只是 hub 自己的载荷卫生——执行期裁定）；`events` 另要 `afterSeq`（缺省 0）为非负安全整数、`limit` 为 [1, `SESSION_EVENTS_PAGE_MAX`] 内的整数。未知字段容忍（minor 向前兼容纪律）。hub 不校验应答。
 
 ### 5.3 目标版本门
 
