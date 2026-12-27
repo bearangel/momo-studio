@@ -114,8 +114,10 @@ export interface SessionPageToFit {
  *   - 超预算（且事件多于一条）：从尾部丢事件，消息头重算成「被剩下的事件引用的」（没有事件引用的消息头
  *     一并丢），hasMore 翻成 true，pageMaxSeq = 已返回事件的原始序号的最大值；丢到达标为止，只剩一条时
  *     不再丢（每次至少前进一条——按构造这一页仍 < 3 MiB）；
- *   - 只剩一条或没有事件却仍超预算（生产不可达：消息头都是返回事件所属消息的行）：从尾部丢没有事件
- *     引用的消息头，游标不变（没有事件被丢）。
+ *   - 只剩一条或没有事件却仍超预算：从尾部丢没有事件引用的消息头，游标不变（没有事件被丢）。
+ *     生产里这一步基本恒为 no-op：头取自本页（清洗前）事件的 message_id，只有某消息在本页的事件
+ *     全是 thinking_truncated 时才有可丢的头；一条事件顶着 2 MiB、其消息头顶着 512 KiB 的例外页
+ *     会调到这里（那条头正被那条事件引用着，丢不了，页原样出去、仍 < 3 MiB）。
  * 返回对象的 events / messages / agents 里的元素是入参里的同一对象（不复制、不改写；入参不被改动）。
  */
 export function fitEventsPage(page: SessionPageToFit): SessionEventsRes {
@@ -171,9 +173,13 @@ export function fitEventsPage(page: SessionPageToFit): SessionEventsRes {
     // 为止」相同，只是不必每丢一条就把几 MiB 的载荷重新序列化一遍（那是子节点主进程的同步工作）。
     // k = 1 恒保留，哪怕它自己就超预算（每次至少前进一条）。
     let lo = 1;
-    // hi = n 标为不可行的依据是「整页（whole）放不下」——但 buildKept(n) 与 whole 不是同一个对象
-    // （hasMore 字面长 1 字节之差、游标 pageMaxSeq 的位数也可能不同），整页只超 1–2 字节且
-    // hasMore=false 时 buildKept(n) 其实放得下：此时最后一条事件被多推后一页（hasMore=true，无丢失）。
+    // hi = n 标为不可行的依据是「整页（whole）放不下」——但 buildKept(n) 与 whole 不是同一个对象：
+    // hasMore 恒为 true（whole 用 page.hasMore，为 false 时比 true 长 1 字节）、游标取 rawMaxUpTo(n)
+    // 而非 max(rawPageMaxSeq, …)（只在本页尾部事件被清洗掉时更小，位数差常态为 0）、消息头只留被
+    // 事件引用的（生产里基本没有未引用的头，见 dropUnreferencedHeads）。没有未引用的头时两者之差
+    // = hasMore=false 省的 1 字节 + 游标位数差，常态恰 1 字节。所以 whole 超出预算的量不超过这个差时
+    // buildKept(n) 其实放得下，而二分把 n 标成了不可行：此时最后一条事件被多推后一页
+    // （hasMore=true，无丢失）。
     let hi = cappedEvents.length;
     while (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
@@ -189,9 +195,11 @@ export function fitEventsPage(page: SessionPageToFit): SessionEventsRes {
 /**
  * 只剩一条 / 没有事件却仍超预算时的兜底：从尾部丢没有事件引用的消息头，直到达标或没有可丢的。
  * 有事件引用的头不动（每条返回事件的消息头必须与它同页——主节点靠消息头建行）。
- * 这个分支生产不可达（fitEventsPage 的消息头恒取自本页事件的 message_id——只剩一条事件时
- * 页 ≤ 2 MiB + 一条头 + 成员清单 < 3 MiB，没有事件时更小）：只为任意输入兜底，
- * 不参与上面的单调性与二分论证。
+ * 这个分支生产里基本恒为 no-op：头取自本页（清洗前）事件的 message_id，只有某消息在本页的事件
+ * 全是 thinking_truncated 时才有可丢的头；一条事件顶着 2 MiB（SESSION_EVENT_WIRE_MAX）、其消息头
+ * 顶着 512 KiB（SESSION_HEAD_BODY_MAX）的例外页会调到这里——单条上限之和已等于整页预算，加上信封
+ * 结构就超了，而那条头正被那条事件引用着、丢不了，页原样返回（仍 < 3 MiB）。所以它只为任意输入
+ * 兜底，不参与上面的单调性与二分论证。
  */
 function dropUnreferencedHeads(
   page: SessionEventsRes,

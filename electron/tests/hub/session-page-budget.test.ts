@@ -530,7 +530,8 @@ describe('fitEventsPage · 契约与防御', () => {
   });
 
   it('只剩一条 / 没有事件却仍超预算 → 从尾部丢没有事件引用的消息头，有事件引用的留着', () => {
-    // 生产里不可达（消息头都是返回事件所属消息的行）——这里是叶子函数对任意输入的兜底：
+    // 生产里这一步基本恒为 no-op（头取自本页清洗前事件的 message_id，只有某消息在本页的事件全是
+    // thinking_truncated 时才有可丢的头）——这里是叶子函数对任意输入的兜底：
     // 一条事件 + 它的头 + 8 个无引用的大头（各约 400 KiB）
     const keep = head('m-keep', 'k');
     const orphans = Array.from({ length: 8 }, (_, i) => head(`m-orphan-${i}`, 'o'.repeat(400 * KIB)));
