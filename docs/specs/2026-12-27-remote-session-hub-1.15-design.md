@@ -176,7 +176,7 @@ SELECT 1 FROM delegations d
 
 ### 5.3 目标版本门
 
-转发前按目标连接的 `peerProtoVer` 复核 minor ≥ 15（先例：`delegations.handleAnswer` 对目标 worker 的复核）；低于则不转发，回调用方 `unsupported_method{method, requiredMinor: 15}`，message 写明是目标节点版本。与 studio 主节点的预检（对端 < 1.15 不发）是两道独立的闸。
+转发前按目标连接的 `peerProtoVer` 复核 minor ≥ 15（先例：`delegations.handleAnswer` 对目标 worker 的复核）；低于则不转发，回调用方既有错误码 **`node_unsupported`**（M3.1 起：定向目标协议 minor 低于方法门槛），message 写明目标节点版本与所需版本。它与分发守卫对**调用方**版本回的 `unsupported_method{method, requiredMinor: 15}` 是两个码、两道闸；与 studio 主节点的预检（对端 < 1.15 不发）是第三道。
 
 ### 5.4 转发与对账
 
@@ -249,7 +249,7 @@ SELECT 1 FROM delegations d
 1. lf 组：L 委派 → W 上报 running 并回填会话 → L 调 `session.events`：W 收到的请求 `id` 与原 id 不同、`payload.fromNodeId === L`、其余字段原样；W 应答一页（含 `pageMaxSeq`）→ L 收到逐字段相同的应答。
 2. X 调同一会话 → `forbidden`，W 没收到任何请求；L 调账本里没有的会话 → `forbidden`；`targetNodeId` 与账本不符 → `forbidden`。
 3. W 离线 → `node_offline`；W 在途时掉线 → 立即 `node_offline`。
-4. W 协议 1.14（裸 ws 客户端报 1.14.0）→ L 收到 `unsupported_method{requiredMinor: 15}`，W 没收到请求。
+4. W 协议 1.14（裸 ws 客户端报 1.14.0）→ L 收到 `node_unsupported`（message 含双方版本），W 没收到请求。
 5. 调用方协议 1.14 → 分发守卫 `unsupported_method`（既有守卫对新方法生效）。
 6. L 伪造 `payload.fromNodeId = X` → W 收到的仍是 L。
 7. 形状校验：`limit` 0 / 501、`afterSeq` 负数、`body` 超限、缺 `sessionId` → `bad_request`，零转发。
