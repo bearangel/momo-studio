@@ -300,6 +300,52 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - [ ] **Step 14: 报告** — `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report.md`：pass / fail / blocked / n-a 逐项、缺陷编号与严重度、证据路径。缺陷按 `momo-debug-rules` 先复现后修——修复另立任务（不在本任务里顺手改产品代码）。
 - [ ] **Step 15: 还原临时指向** — `git diff --quiet -- electron/package.json pnpm-lock.yaml` 退 0；停掉 hub 与两个实例；清理临时目录（保留验收 profile 供复验）。
 
+---
+
+## D 部分 · 验收缺陷修复（Task 10 查出，2026-12-27 追加）
+
+### Task 11a: 主节点引擎——进度拍定位、打开即定位、标题兜底收紧、被拒即停、自身版本预检（D1 / D2 / D4 / D5 / D6）
+
+**Files:**
+- Modify: `electron/src/main/hub/remote-session-engine-ports.ts`（`getTaskSession` 端口）、`electron/src/main/storage/tasks/repo.ts`（按委派 id 找执行会话的查询）、`electron/src/main/hub/remote-session-engine.ts`（`onViewed`、`locate`、`precheckControl`、轮询与错误处理、自身版本预检）
+- Test: `electron/tests/hub/remote-session-engine.test.ts`、`electron/tests/hub/remote-session-engine-ports.test.ts`、`electron/tests/hub/remote-session-engine-wiring*.test.ts`
+
+**缺陷与修法（复现证据见 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report.md` §3）：**
+- **D1（P1）** 进度拍事件里的 `taskId` 是 hub 的委派 id，端口 `getTaskSession` 按本地任务 id 查 → 恒 null。修法：端口先按本地任务 id 查 `execution_session_id`，查不到再按 `tasks.delegation_id = ?` 查（新增仓库函数）；生产端口用真库锁「委派 id ≠ 本地任务 id 时 `onProgress` 仍能绑上」（此前测试两边同一个 id，测不出）。
+- **D2（P1）** `onViewed(sessionId, true)` 对「未定位、未 gone」的绑定什么都不做；`send / stop` 的预检（`precheckControl`）对未定位直接抛 `notReady`——任务先跑完再打开时里程碑行已在 store 里、不再调 `getMessages`，于是永远没人定位。修法：`onViewed(true)` 对未定位绑定发起 `locate`（每会话单飞；成功后 `fireSync` + `armPollingIfHot`）；`precheckControl` 在抛 `notReady` 之前先 `await locate(sessionId)` 一次（受 3 秒 `prepare` 同款上限）。
+- **D4（P2）** `locate` 的标题兜底在「已知委派 id 但对端清单里没有匹配」时仍生效，可跨任务错绑。修法：标题兜底只在 `task.delegationId === null` 且恰好一个候选时成立；已知委派 id 而无匹配 → 不绑。
+- **D5（P3）** hub 对被拒的 `session.events` 每次记一条 warn、studio 不退避。修法：`session.*` 的 RPC 以 `forbidden` 失败时，该绑定停轮询（摘计时器）直到下一次 `onViewed` 切换 / hub 重连 / 节点上线事件，失败只记一次。
+- **D6（P3）** 引擎在自身协议版本 < 1.15 时仍每 500ms 发被拒的 `session.events`。修法：`session.*` 发出前按自身协议版本预检（`minorOf(PROTOCOL_VERSION) < SESSION_RPC_REQUIRED_MINOR` → 不发；`send / stop` 回人话「客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上」；同步轮直接跳过）。
+
+- [ ] **Step 1: 写失败的测试**（每条缺陷先有红：D1 用真库造「本地任务 id ≠ 委派 id」的夹具；D2 `onViewed(true)` 未定位绑定 → `locate` 被调且成功后有一轮同步、`send` 在未定位时先定位；D4 两条同名会话、已知委派 id 无匹配 → 不绑；D5 `forbidden` 后计时器被摘、再次 `onViewed` 恢复；D6 自身版本 1.14 时零 `hubRequest`）
+- [ ] **Step 2: 跑测试确认失败**
+- [ ] **Step 3: 实现**
+- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub`；仓库根 typecheck / lint；改动的测试文件 eslint
+- [ ] **Step 5: Commit** — `fix(hub): 远端会话引擎——进度拍按委派 id 定位、打开与发送即定位、标题兜底收紧、被拒即停、自身版本预检（验收缺陷 D1 / D2 / D4 / D5 / D6）`
+
+### Task 11b: 本机渲染层出口不推 `direct_body`（D3，步 1 回归）
+
+**Files:**
+- Modify: `electron/src/main/storage/messages/event-projection.ts`（`projectEventsForWire` 等 renderer 出口）、`electron/src/main/im/events-pruning.ts`（历史拉取的 `eventsByMessage`）
+- Test: `electron/tests/storage/messages/*event-projection*`、`electron/tests/im/*`；渲染层防御锁 `renderer/src/components/im/MessageBubble.test.tsx`
+
+**缺陷与修法：** 子节点本机看执行会话时，任务书 / 发起方插话等 owner 行显示成**空气泡 +「处理中」**——`direct_body` 事件（只为远端通道服务）经全局事件缓冲被推给了本机渲染层，`MessageBubble` 见该消息有流就走 `AgentStreamBubble`。修法：renderer 出口（实时推送与历史 `eventsByMessage`）一律不推 `direct_body`（落库不动，`session.events` 照常读）；渲染层补一条防御锁——owner / system 行即使 stream store 里有流也不走 `AgentStreamBubble`。
+
+- [ ] **Step 1: 写失败的测试** — 主进程：`projectEventsForWire` 与历史出口都滤掉 `direct_body`、其它事件不受影响；渲染层：owner 行有流时仍渲染静态气泡
+- [ ] **Step 2: 跑测试确认失败**
+- [ ] **Step 3: 实现**
+- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/storage/messages tests/im`；`cd renderer && npx pnpm@9.0.0 vitest run src/components/im/MessageBubble.test.tsx`；typecheck / lint
+- [ ] **Step 5: Commit** — `fix(hub): 本机渲染层出口不推 direct_body——子节点本机看执行会话时 owner 行不再显示成空气泡（验收缺陷 D3，步 1 回归）`
+
+### Task 12: 定点复验（`momo-acceptance`，复用首轮隔离 profile）
+
+- [ ] 复验 #1「B 先跑完再打开」：不手动触发 `getMessages`，打开即出现内容
+- [ ] 复验 #4「peer 组草稿」：B 接管后 A 侧自动定位、可看可说
+- [ ] 复验 D3：B 本机看执行会话——任务书、发起方插话是正常气泡（非空气泡「处理中」）
+- [ ] 复验 D5 / D6：退组后 hub 日志不再每次一条 warn；旧 pin 组合零被拒轮询、发送得到人话提示
+- [ ] 回归冒烟：#2 / #3 / #7 / #8 各一遍
+- [ ] 报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report-recheck.md`
+
 ## 执行期裁量的留痕
 
 执行中做的每条 Ruling 都记在 `.superpowers/sdd/2026-12-27-remote-session-hub-1.15/progress.md`，要点已抄进设计稿附录 A（A12–A18）与各节。这里只记与计划原文的出入：
