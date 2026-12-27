@@ -5,7 +5,7 @@
 //   - 结构不成形 → { ok:false, code:'malformed', message }
 //   - eventType 任意非空字符串都接受（未知类型向前兼容）
 //   - 消息头 source 缺键或不在并集里 → 归一为非 hub（local）
-//   - 消息头 bodyTruncated 布尔或缺失合法（true 保留）、其它类型 → malformed（hub 1.15 任务 4）
+//   - 消息头 bodyTruncated 布尔或缺失合法（true / false 都原样保留）、其它类型（含 null）→ malformed（hub 1.15 任务 4）
 import { describe, expect, it } from 'vitest';
 import {
   parseSessionEventsResponse,
@@ -118,6 +118,21 @@ describe('parseSessionEventsResponse 合法输入', () => {
     });
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.page.messages[0]?.bodyTruncated).toBe(true);
+  });
+
+  it('消息头 bodyTruncated: false 合法且原样保留——键还在、值仍是 false（与缺键分得清，hub 1.15 任务 9a）', () => {
+    const head = {
+      id: 'm-1',
+      sender: 'agent-x',
+      source: 'hub' as const,
+      status: 'done' as const,
+      body: '正文',
+      createdAt: 1,
+      bodyTruncated: false,
+    };
+    const parsed = parseSessionEventsResponse({ events: [], messages: [head], agents: [], hasMore: false });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.messages).toEqual([head]);
   });
 
   it('消息头 source 缺键或非法值 → 归一为 local（非 hub）', () => {
@@ -274,6 +289,23 @@ describe('parseSessionEventsResponse 不成形', () => {
             body: 'x',
             createdAt: 1,
             bodyTruncated: 'yes',
+          },
+        ],
+      },
+    },
+    {
+      name: '消息头 bodyTruncated 为 null（不是「缺键」，hub 1.15 任务 9a）',
+      input: {
+        ...page(),
+        messages: [
+          {
+            id: 'm-1',
+            sender: 'owner',
+            source: 'local',
+            status: 'done',
+            body: 'x',
+            createdAt: 1,
+            bodyTruncated: null,
           },
         ],
       },
