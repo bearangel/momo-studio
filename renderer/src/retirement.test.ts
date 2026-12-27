@@ -4,6 +4,7 @@
 // hub/DelegationWizard、hub/ViewPanel）删除后，renderer/src 全量扫描断言零 import
 // 引用 + 文件本体已删除——防后续改动把死入口偷偷接回（死链接回归即红）。
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -15,8 +16,8 @@ const IMPORT_RE = new RegExp(
     `|import\\(\\s*['"][^'"]*(?:${RETIRED_MODULES.join('|')})['"]\\s*\\)`,
 );
 
-// vite 会转换 `new URL(字符串, import.meta.url)` 形态——这里走 fileURLToPath 手工取目录
-const SRC_ROOT = `${fileURLToPath(import.meta.url).replace(/[^/]+$/, '')}`;
+// 本文件就在 renderer/src 下：用 path 模块取它所在的目录，Windows 上也成立（不用正则切文件名）
+const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 
 function collectSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -34,9 +35,10 @@ function collectSourceFiles(dir: string): string[] {
 
 describe('M2.1 Task 5 组件退役回归锁', () => {
   it('renderer/src 全量扫描：四个退役模块零 import 引用', () => {
-    const offenders = collectSourceFiles(SRC_ROOT).filter((file) =>
-      IMPORT_RE.test(readFileSync(file, 'utf8')),
-    );
+    const files = collectSourceFiles(`${SRC_ROOT}/`);
+    // 钉住根：扫的就是 renderer/src 本身（本文件在其中）——根取错了这一句先红
+    expect(files.map((file) => file.slice(SRC_ROOT.length + 1))).toContain('retirement.test.ts');
+    const offenders = files.filter((file) => IMPORT_RE.test(readFileSync(file, 'utf8')));
     expect(offenders).toEqual([]);
   });
 
@@ -49,7 +51,7 @@ describe('M2.1 Task 5 组件退役回归锁', () => {
       'components/hub/DelegationWizard.tsx',
       'components/hub/ViewPanel.tsx',
       'components/hub/ViewPanel.test.tsx',
-    ].map((rel) => `${SRC_ROOT}${rel}`);
+    ].map((rel) => path.join(SRC_ROOT, rel));
     for (const file of retiredFiles) {
       expect(existsSync(file), `仍存在退役文件: ${file}`).toBe(false);
     }
