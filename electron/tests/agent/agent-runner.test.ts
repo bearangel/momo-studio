@@ -1192,12 +1192,6 @@ describe('AgentRunner 父→子发信护栏（EPIPE 死通道）', () => {
     runner.destroy();
   });
 
-  it('notifyWriteGrantDenied 打向死通道 → 不抛穿', async () => {
-    const { runner } = await startWithDeadChannel();
-    expect(() => runner.notifyWriteGrantDenied(['/ws/out'])).not.toThrow();
-    runner.destroy();
-  });
-
   it('abortStream 打向死通道 → 不抛穿（中断级联主路径）', async () => {
     const { runner } = await startWithDeadChannel();
     expect(() => runner.abortStream('ss-epipe')).not.toThrow();

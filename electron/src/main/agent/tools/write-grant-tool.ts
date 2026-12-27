@@ -11,7 +11,7 @@ import os from 'node:os';
 import { normalizeGrantDirs, isDirCovered, PROTECTED_WRITE_HINT } from './sandbox-write-hint';
 import { AutostartWriteError, AUTOSTART_WRITE_DENIED_PREFIX } from '../../files/workspace-fs';
 import { requestEffectiveNetwork } from './net-trust-bridge';
-import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
+import { formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import type { ToolContext } from './types';
 
 /**
@@ -32,7 +32,39 @@ const SYMLINK_ESCAPE = /符号链接逃逸: (.+)/;
 /** 轮次上限（spec §7：与 bash WRITE_WAIT_MAX_ROUNDS 同值——mv 双路径/patch 多根收敛） */
 const WRITE_TOOL_MAX_ROUNDS = 3;
 
-type WaitFn = typeof waitForWriteGrant;
+/** 旧文件工具过渡期等待出口（Task 9 将替换为统一文件权限闸；不再订阅 write-grant-denied 广播） */
+type LegacyWriteWaitOutcome = { kind: 'covered' } | { kind: 'denied' } | { kind: 'aborted' } | { kind: 'timeout' };
+interface LegacyWaitOpts {
+  dirs: string[];
+  isCovered: () => Promise<boolean>;
+  tickMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+const LEGACY_WAIT_TICK_MS = 2_000;
+const LEGACY_WAIT_TIMEOUT_MS = 10 * 60_000;
+function legacySleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = (): void => { clearTimeout(timer); resolve(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+async function legacyWaitForWriteGrant(opts: LegacyWaitOpts): Promise<LegacyWriteWaitOutcome> {
+  // 非 fork 环境（无主进程可应答）短路为拒绝收敛（与旧语义一致）
+  if (typeof process.send !== 'function') return { kind: 'denied' };
+  const tick = opts.tickMs ?? LEGACY_WAIT_TICK_MS;
+  const deadline = Date.now() + (opts.timeoutMs ?? LEGACY_WAIT_TIMEOUT_MS);
+  for (;;) {
+    if (opts.signal?.aborted) return { kind: 'aborted' };
+    if (await opts.isCovered()) return { kind: 'covered' };
+    await legacySleep(tick, opts.signal);
+    if (opts.signal?.aborted) return { kind: 'aborted' };
+    if (Date.now() >= deadline) return { kind: 'timeout' };
+  }
+}
+type WaitFn = (opts: LegacyWaitOpts) => Promise<LegacyWriteWaitOutcome>;
 type NetQueryFn = typeof requestEffectiveNetwork;
 let waitOverride: WaitFn | null = null;
 let netOverride: NetQueryFn | null = null;
@@ -54,7 +86,7 @@ export async function runWithWriteGrant<T>(
   op: () => Promise<T>,
 ): Promise<T | string> {
   const queryNet = netOverride ?? requestEffectiveNetwork;
-  const doWait = waitOverride ?? waitForWriteGrant;
+  const doWait = waitOverride ?? legacyWaitForWriteGrant;
   for (let round = 0; round < WRITE_TOOL_MAX_ROUNDS; round += 1) {
     let rawPath: string | null = null;
     try {

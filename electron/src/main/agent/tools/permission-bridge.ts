@@ -28,7 +28,10 @@ function aborted(): Error {
   error.name = 'AbortError';
   return error;
 }
-export function requestPermission(input: Omit<PermissionChildRequest, 'type'>, signal?: AbortSignal): Promise<PermissionDecision> {
+export function requestPermission(
+  input: Omit<PermissionChildRequest, 'type' | 'requestId'> & { requestId?: string },
+  signal?: AbortSignal,
+): Promise<PermissionDecision> {
   if (signal?.aborted) return Promise.reject(aborted());
   const message: PermissionChildRequest = { ...input, type: PERMISSION_REQUEST_TYPE, requestId: randomUUID() };
   if (requester) return requester(message, signal);

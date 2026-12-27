@@ -1,6 +1,10 @@
 // electron/tests/agent/write-grant-broadcast.test.ts
-// 写授权拒绝广播链（spec hard-gate §4.4）：registry 遍历 runner → 活跃流 child.send。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// 旧写授权拒绝广播链（spec hard-gate §4.4）已随权限桥上线退役（Phase 1）：
+// runtime-registry.broadcastWriteGrantDenied 保留导出供旧 IPC / hub 端口过渡，恒 no-op 返回 false；
+// 不再向子进程发 write-grant-denied 消息（runtime-entry 亦不再路由）。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   broadcastWriteGrantDenied,
   __clearRuntimeRegistryForTest,
@@ -11,14 +15,6 @@ import type { AgentRunner } from '../../src/main/agent/agent-runner';
 beforeEach(() => __clearRuntimeRegistryForTest());
 afterEach(() => __clearRuntimeRegistryForTest());
 
-/**
- * stub runner：只实现广播链消费的两个方法 + assignmentId 键
- * （结构 typing——AgentRunner 其余成员不参与本链路）。
- * Preflight Ruling 4：agentRunners Map 实际以 runner.assignmentId 为键
- * （真实 registerTaskDrivenRuntime：agentRunners.set(instanceId, runner)，
- * instanceId 即 AgentRunner.opts.agentAssignmentId，经 getter 暴露为 assignmentId），
- * 故 stub 必须自带唯一 assignmentId 字段以避免 Map.set 互相覆盖。
- */
 function stubRunner(active: number, id = `stub-${Math.random().toString(36).slice(2, 10)}`): AgentRunner {
   return {
     assignmentId: id,
@@ -27,28 +23,26 @@ function stubRunner(active: number, id = `stub-${Math.random().toString(36).slic
   } as unknown as AgentRunner;
 }
 
-describe('broadcastWriteGrantDenied（spec §4.4）', () => {
-  it('有活跃流的 runner → 推送；无活跃流跳过；返回命中', () => {
+describe('broadcastWriteGrantDenied（旧广播退役，兼容 no-op）', () => {
+  it('有活跃 runner 也返回 false（不推送 write-grant-denied）', () => {
     const busy = stubRunner(1, 'busy');
-    const idle = stubRunner(0, 'idle');
     __pushRunnerForTest(busy);
-    __pushRunnerForTest(idle);
-    const hit = broadcastWriteGrantDenied(['/d']);
-    expect(hit).toBe(true);
-    expect(busy.notifyWriteGrantDenied).toHaveBeenCalledWith(['/d']);
-    expect(idle.notifyWriteGrantDenied).not.toHaveBeenCalled();
+    expect(broadcastWriteGrantDenied(['/d'])).toBe(false);
+    expect(broadcastWriteGrantDenied([])).toBe(false);
+    expect((busy as unknown as { notifyWriteGrantDenied: ReturnType<typeof vi.fn> }).notifyWriteGrantDenied).not.toHaveBeenCalled();
   });
 
-  it('无 runner / 全空闲 → false', () => {
-    expect(broadcastWriteGrantDenied(['/d'])).toBe(false);
-    __pushRunnerForTest(stubRunner(0, 'idle'));
+  it('无 runner → false；不抛错', () => {
     expect(broadcastWriteGrantDenied(['/d'])).toBe(false);
   });
 
-  it('空 dirs 合法载荷（降级卡链路）——原样广播不拦截', () => {
-    const busy = stubRunner(1, 'busy-empty');
-    __pushRunnerForTest(busy);
-    broadcastWriteGrantDenied([]);
-    expect(busy.notifyWriteGrantDenied).toHaveBeenCalledWith([]);
+  it('runtime-entry 不再路由 write-grant-denied、agent-runner 不再持有旧广播方法（源码读取型锁）', () => {
+    const root = path.resolve(__dirname, '../../src/main/agent');
+    const entry = fs.readFileSync(path.join(root, 'runtime-entry.ts'), 'utf8');
+    const runner = fs.readFileSync(path.join(root, 'agent-runner.ts'), 'utf8');
+    expect(entry).not.toContain("m.type === 'write-grant-denied'");
+    expect(entry).not.toContain('notifyWriteGrantDenied');
+    expect(runner).not.toContain('notifyWriteGrantDenied');
+    expect(runner).not.toContain("type: 'write-grant-denied'");
   });
 });

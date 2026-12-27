@@ -23,7 +23,6 @@
 //     shell-background.ts）；退出码非 0 不抛错，让 LLM 看到 stderr 自我纠正。
 
 import fs from 'node:fs';
-import os from 'node:os';
 import { spawn } from 'node:child_process';
 import type { LLMToolDef } from '../llm-provider';
 import type { ToolContext, ToolModule } from './types';
@@ -32,15 +31,12 @@ import { OUTPUT_LIMITS } from './shared/output-truncate';
 import { createUtf8Collector } from './shared/stream-decode';
 import { parseStringArg } from './shared/arg-parse';
 import { getSandboxState } from '../../sandbox';
-import {
-  decideWriteBlock,
-  isDirCovered,
-  splitProtectedWrite,
-  WRITE_BLOCKED_HINT,
-  PROTECTED_WRITE_HINT,
-} from './sandbox-write-hint';
+import { HARD_GENERIC_HINT } from './sandbox-write-hint';
 import { openHintFor } from './sandbox-open-hint';
-import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
+import { formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
+import { requestPermission } from './permission-bridge';
+import type { PermissionDecision } from '../../sandbox/permissions/protocol';
+import type { PermissionPathAllow } from '../../sandbox/permissions/types';
 import { createMemoryTail } from './background-output';
 import { registerBgCommand, BG_READ_WAIT_MAX_MS, BG_DETECT_WINDOW_CHARS, type BgCommand } from './background-tasks';
 import { reportProcGroupRegister, reportProcGroupExit } from './proc-group-report';
@@ -48,8 +44,8 @@ import {
   prepareShellSpawn,
   killProcessGroup,
   spawnExplicitBackground,
-  netQuery,
   readBackground,
+  classifyBashDenial,
   type BgReadGateOutcome,
   type BashRunResult,
 } from './shell-background';
@@ -58,7 +54,7 @@ import {
 // 搬进了 shell-background.ts——只被那段消费。这两个名字的既有 import 路径用
 // re-export 保持（sandbox-env.test.ts / shell-tools.test.ts 不动），也避免
 // shell-background 反向 import 本模块形成双向依赖。
-export { buildSandboxEnv, __setNetQueryForTest } from './shell-background';
+export { buildSandboxEnv, __setNetQueryForTest, __setPermissionRequesterForTest, __resetPermissionBridgeForTest } from './shell-background';
 
 /**
  * 命令黑名单。每条 = 危险模式 + 命中后给 LLM 的理由。
@@ -121,13 +117,6 @@ function clamp(v: number, min: number, max: number): number {
  * 读取指引；后接 stdout / stderr / 截断标记。
  */
 // 类外常量（Tier 划分见 spec §3）：
-/** 测试钩子：等待循环替身（spec §12——单测注入受控 covered/timeout 序列） */
-type WriteWaitFn = typeof waitForWriteGrant;
-let writeWaitOverride: WriteWaitFn | null = null;
-export function __setBashWriteWaitForTest(o: { wait?: WriteWaitFn } | null): void {
-  writeWaitOverride = o?.wait ?? null;
-}
-
 /** 等待轮次上限（防病态多目录逐个拦导致 N×120s 拉长；正常两轮内收敛） */
 const WRITE_WAIT_MAX_ROUNDS = 3;
 
@@ -307,64 +296,60 @@ export class ShellTools implements ToolModule {
     // （timeoutMs 在这条路径下不起作用——忽略）。结果同样交给下面的写拦截等待
     // 循环：握手窗口内启动就退出且命中签名时 blocked: true，授权后的重执行
     // 也仍是显式后台。
-    const runOnce = (): Promise<BashRunResult> =>
+    const runOnce = (allows: PermissionPathAllow[] = []): Promise<BashRunResult> =>
       args.run_in_background === true
-        ? spawnExplicitBackground(command, ctx)
-        : this.bashOnce(command, timeoutMs, ctx);
+        ? spawnExplicitBackground(command, ctx, undefined, allows)
+        : this.bashOnce(command, timeoutMs, ctx, undefined, allows);
 
-    // spec hard-gate §5 硬门控等待：首轮被拦 → 上报主进程（弹授权卡）→ 无限等待
-    // （covered 原地重执行 / denied 即时返回 / aborted 随停止按钮）。
-    // queryNet 每轮现解析 override（等待回调里可能翻转替身——模拟授权落地）
+    // 写门控：首轮被拦（approvable）→ 经子进程权限桥请求审批 → allow 带 allows 重跑 /
+    // deny / timeout / readonly 返回文案 / abort 抛 AbortError（最多 WRITE_WAIT_MAX_ROUNDS 轮）。
     return this.runWriteGate(command, await runOnce(), ctx, runOnce);
   }
 
   /**
-   * 写拦截硬门控循环：上报 → 等待 → 放行则按 restart 重执行（最多
-   * WRITE_WAIT_MAX_ROUNDS 轮）。行为与抽出前的内联循环逐字一致；三条路径共用：
-   * 前台结束时、显式后台握手形态 A、后台命令已结束后的读取（gateEndedCommand）。
+   * 写门控循环（设计 2026-12-26 §8.4）：approvable 时调权限桥 requestPermission；
+   * allow → 以 decision.allows 按 restart 重执行（最多 WRITE_WAIT_MAX_ROUNDS 轮）；
+   * deny 按既有文案；hard 用硬边界固定提示；其余（readonly / no-window / 无效）用
+   * decision.message。三条路径共用：前台结束、显式后台握手形态 A、后台已结束读取。
    */
   private async runWriteGate(
     command: string,
     first: BashRunResult,
     ctx: ToolContext,
-    restart: () => Promise<BashRunResult>,
+    restart: (allows: PermissionPathAllow[]) => Promise<BashRunResult>,
   ): Promise<string> {
     let last = first;
-    for (let round = 0; last.blocked && round < WRITE_WAIT_MAX_ROUNDS; round += 1) {
-      // fire-and-forget 上报（proc-group:register 同形态；哨兵门外 no-op——见 internal-event.ts）
-      if (process.env.MOMO_RUNTIME_CHILD === '1') {
-        process.send?.({
-          type: 'write-blocked-report',
+    for (let round = 0; last.denial === 'approvable' && round < WRITE_WAIT_MAX_ROUNDS; round += 1) {
+      let decision: PermissionDecision;
+      try {
+        decision = await requestPermission({
           streamSessionId: ctx.streamSessionId,
           workspaceId: ctx.workspaceId,
-          dirs: last.dirs,
+          toolName: 'bash',
           command,
-        });
+          resource: { kind: 'file_write', targets: last.targets, command },
+        }, ctx.abortSignal);
+      } catch (err) {
+        if (ctx.abortSignal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          const e = new Error('bash 被中断');
+          e.name = 'AbortError';
+          throw e;
+        }
+        // 桥不可达（非 fork 直跑等）：按拒绝收敛（与旧非 fork 短路一致）
+        return formatWriteDeniedResult(last.dirs);
       }
-      const queryNet = netQuery();
-      const doWait = writeWaitOverride ?? waitForWriteGrant;
-      const wait = await doWait({
-        dirs: last.dirs,
-        signal: ctx.abortSignal,
-        isCovered: async () => {
-          try {
-            const eff = await queryNet(ctx.streamSessionId, ctx.workspaceId);
-            // spec hard-gate §4.2：toolchainOn 与被拦目录是否放行无关；
-            // P1-3：子路径包含（授权父目录覆盖其下路径，与 OS 沙箱 subpath 语义对齐）
-            return last.dirs.some((d) => isDirCovered(d, eff.extraDirs));
-          } catch {
-            return false;
-          }
-        },
-      });
-      if (wait.kind === 'aborted') {
+      if (ctx.abortSignal?.aborted) {
         const e = new Error('bash 被中断');
         e.name = 'AbortError';
         throw e;
       }
-      if (wait.kind === 'denied') return formatWriteDeniedResult(last.dirs);
-      if (wait.kind === 'timeout') return formatWriteTimeoutResult(last.dirs);
-      last = await restart();
+      if (decision.kind === 'deny') {
+        if (decision.reason === 'denied') return formatWriteDeniedResult(last.dirs);
+        if (decision.reason === 'timeout') return formatWriteTimeoutResult(last.dirs);
+        if (decision.reason === 'hard') return HARD_GENERIC_HINT;
+        return decision.message;
+      }
+      last = await restart(decision.allows);
     }
     return last.text;
   }
@@ -379,24 +364,28 @@ export class ShellTools implements ToolModule {
    * 追加固定提示——设计 §5.3「结果末尾附一句固定提示」，被拦的那几行输出与状态行照常交付）；
    * 其余写拦截 → replace（门控循环的结果作为这次读取的结果，与改前一致）。
    */
-  private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<BgReadGateOutcome> {
+  private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<BgReadGateOutcome | null> {
     const errWindow = cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS);
     const outWindow = cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS);
-    // 自启动位置（2026-12-19 设计 §5.3）：被拦路径只含它时不进授权循环——授权卡放不开它，
-    // 只在结果末尾附固定提示。判定调与前台、迟到兜底同一个核心（splitProtectedWrite）；
-    // 沙箱化 tag 的条件在入口——readBackground 只在 detectWriteBlocked(cmd.sandboxTag, …)
-    // 命中时才调这个回调，这里不另判
-    const core = splitProtectedWrite(cmd.command, `${errWindow}\n${outWindow}`, ctx.workspaceDir, os.homedir());
-    if (core.protectedOnly) return { kind: 'append', text: PROTECTED_WRITE_HINT };
+    const writeScope = /\/fdw(?:\/|$)/.test(cmd.sandboxTag) ? 'full-disk' as const : 'confined' as const;
+    // 与前台收尾同一个分类器：approvable 走权限桥门控按启动形态重启；hard / 写拒绝无目标
+    // 只在结果末尾追加固定提示（append，保留已交付输出）；not-write / 无签名不追加（null）。
+    const { denial, targets, hint } = classifyBashDenial(
+      cmd.sandboxTag, writeScope, cmd.command, errWindow, outWindow, ctx,
+    );
+    if (hint !== null && denial !== 'approvable') return { kind: 'append', text: hint };
+    if (denial !== 'approvable') return null;
     const blocked: BashRunResult = {
       text: '',
       blocked: true,
-      dirs: core.dirs,
+      dirs: targets.map((target) => target.canonical),
+      denial: 'approvable',
+      targets,
     };
-    const text = await this.runWriteGate(cmd.command, blocked, ctx, () =>
+    const text = await this.runWriteGate(cmd.command, blocked, ctx, (allows) =>
       cmd.mode === 'explicit'
-        ? spawnExplicitBackground(cmd.command, ctx, cmd.bgId)
-        : this.bashOnce(cmd.command, cmd.timeoutMs, ctx, cmd.bgId),
+        ? spawnExplicitBackground(cmd.command, ctx, cmd.bgId, allows)
+        : this.bashOnce(cmd.command, cmd.timeoutMs, ctx, cmd.bgId, allows),
     );
     return { kind: 'replace', text };
   }
@@ -411,11 +400,12 @@ export class ShellTools implements ToolModule {
     timeoutMs: number,
     ctx: ToolContext,
     restartOf?: string,
+    onceAllows?: PermissionPathAllow[],
   ): Promise<BashRunResult> {
     // 查有效网络态 → resolveShellSpawn → 环境变量 → PATH 合并：抽到
     // shell-background.ts 的 prepareShellSpawn（前台与显式后台共用一段），
     // blocked 在 spawn 之前抛错的语义不变
-    const { plan, env } = await prepareShellSpawn(command, ctx);
+    const { plan, env, writeScope } = await prepareShellSpawn(command, ctx, onceAllows);
     const isWin = process.platform === 'win32';
 
     return await new Promise<BashRunResult>((resolve, reject) => {
@@ -490,7 +480,7 @@ export class ShellTools implements ToolModule {
         ];
         if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
         if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
-        resolve({ text: parts.join('\n\n'), blocked: false, dirs: [] });
+        resolve({ text: parts.join('\n\n'), blocked: false, dirs: [], denial: 'none', targets: [] });
       };
 
       // 输出路由：转后台后新数据写进后台命令的尾缓冲（读取契约见 background-output），
@@ -532,7 +522,7 @@ export class ShellTools implements ToolModule {
             const parts = [`exit_code: null`, `(${reason}，进程组已杀 + 2s 兜底结束)`];
             if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(已截断)' : ''}`);
             if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(已截断)' : ''}`);
-            resolve({ text: parts.join('\n\n'), blocked: false, dirs: [] });
+            resolve({ text: parts.join('\n\n'), blocked: false, dirs: [], denial: 'none', targets: [] });
           });
         }, 2000);
       };
@@ -612,23 +602,25 @@ export class ShellTools implements ToolModule {
           if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
           if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
           if (!stdout && !stderr && code === 0) parts.push('(无输出)');
-          // 写拦截检测（spec §12）：命中则返回 blocked + 归一 dirs（execute 外层
-          // 负责上报与有界等待；hint 仍置尾——等待超时路径的 LLM 行动指引不变）。
-          // 被拦路径只含自启动位置时不算写拦截（授权卡放不开它），只附固定提示
-          //（2026-12-19 设计 §5.3；判定单点见 sandbox-write-hint 的 decideWriteBlock）
-          const decision = decideWriteBlock(plan.tag, command, stderr, stdout, ctx.workspaceDir, os.homedir());
-          if (decision.blocked) {
-            parts.push(WRITE_BLOCKED_HINT);
-          } else if (decision.protectedOnly) {
-            parts.push(PROTECTED_WRITE_HINT);
-          }
+          // 沙箱拒绝分类（单一分类器）：approvable → 等待审批提示 + execute 外层权限桥门控；
+          // hard → 硬边界固定提示不弹卡；写拒绝无目标 → 固定说明；D1 非写拒绝 → 原样输出。
+          const { denial, targets, hint: denialHint } = classifyBashDenial(
+            plan.tag, writeScope, command, stderr, stdout, ctx,
+          );
+          if (denialHint !== null) parts.push(denialHint);
           // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：未允许 + 命中系统拒绝签名
-          // 时追加在结果末尾（自启动位置提示之后）；判定单点见 sandbox-open-hint 的 openHintFor
+          // 时追加在结果末尾；判定单点见 sandbox-open-hint 的 openHintFor
           const openHint = openHintFor(plan.tag, stderr, stdout, 'bash');
           if (openHint !== null) parts.push(openHint);
           const text = parts.join('\n\n');
           // 永远 resolve——退出码非 0 不抛错，让 LLM 看到 stderr 自我纠正。
-          resolve({ text, blocked: decision.blocked, dirs: decision.dirs });
+          resolve({
+            text,
+            blocked: denial === 'approvable',
+            dirs: targets.map((target) => target.canonical),
+            denial,
+            targets,
+          });
         });
       });
 
@@ -638,7 +630,7 @@ export class ShellTools implements ToolModule {
           clearTimeout(timer);
           if (fallbackTimer) clearTimeout(fallbackTimer);
           if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
-          resolve({ text: `shell 启动失败: ${err.message}`, blocked: false, dirs: [] });
+          resolve({ text: `shell 启动失败: ${err.message}`, blocked: false, dirs: [], denial: 'none', targets: [] });
         });
       });
     });

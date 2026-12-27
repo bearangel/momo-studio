@@ -864,18 +864,14 @@ export function abortTasksBySessionEverywhere(
 }
 
 /**
- * 写授权拒绝广播入口（spec 2026-10-03 hard-gate §4.4）：sandbox:denyWrite IPC →
- * 遍历全部 runner 的活跃流推送。fire-and-forget：无活跃流返回 false。
+ * 旧写授权拒绝广播（spec 2026-10-03 hard-gate §4.4）已随权限桥上线退役（Phase 1）：
+ * 等待中的 bash / 文件工具由子进程 permission:result 直接结算，不再经
+ * write-grant-denied 消息推送。保留导出供旧 IPC（sandbox:denyWrite）与 hub 端口过渡，
+ * 恒 no-op 返回 false（无活跃等待方被广播命中）。
  */
 export function broadcastWriteGrantDenied(dirs: string[]): boolean {
-  let hit = false;
-  for (const runner of agentRunners.values()) {
-    if (runner.activeTaskCount() > 0) {
-      runner.notifyWriteGrantDenied(dirs);
-      hit = true;
-    }
-  }
-  return hit;
+  void dirs;
+  return false;
 }
 
 /** 任一 runner 在该会话上有活跃回合（chat / task 执行统一判定） */

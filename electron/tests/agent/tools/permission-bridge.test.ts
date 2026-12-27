@@ -67,6 +67,24 @@ describe('权限申请子进程桥', () => {
     await listener({ type: PERMISSION_RESULT_TYPE, requestId: id, decision });
     await expect(pending).resolves.toEqual(decision);
   });
+  it('输入可省略 requestId（桥始终生成新编号，供 Task 8/9 调用方直接传流/资源字段）', async () => {
+    const sent: Array<{ requestId: string }> = [];
+    process.send = function (this: unknown, value: unknown): boolean {
+      expect(this).toBe(process);
+      sent.push(value as { requestId: string });
+      return true;
+    } as NonNullable<typeof process.send>;
+    const pending = requestPermission({
+      streamSessionId: '流-1',
+      toolName: 'write_file',
+      resource: input.resource,
+    });
+    expect(sent).toHaveLength(1);
+    expect(typeof sent[0]?.requestId).toBe('string');
+    expect(sent[0]?.requestId).not.toBe('');
+    handlePermissionResult({ type: PERMISSION_RESULT_TYPE, requestId: sent[0]?.requestId, decision: { kind: 'deny', reason: 'denied', message: '拒绝' } });
+    await expect(pending).resolves.toEqual({ kind: 'deny', reason: 'denied', message: '拒绝' });
+  });
   it('测试替身收到真实请求并在重置后解除', async () => {
     const decision = { kind: 'deny' as const, reason: 'denied' as const, message: '拒绝' };
     const requester = vi.fn().mockResolvedValue(decision);

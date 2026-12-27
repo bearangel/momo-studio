@@ -11,7 +11,8 @@ import { getMessage } from '../storage/messages/repo';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession } from '../storage/sessions/repo';
 import { loadElectronApis } from '../electron-access';
-import { detectWriteBlocked, splitProtectedWrite } from '../agent/tools/sandbox-write-hint';
+import { classifySandboxDenial } from './permissions/denial-classifier';
+import { getWorkspace } from '../workspace/crud';
 import { __resetReadonlyForTest, isReadonlySession, recordReadonlyDenied } from './permissions/readonly';
 export { markSessionReadonly, isReadonlySession, consumeReadonlyDenied, __pushReadonlyDeniedForTest } from './permissions/readonly';
 import { insertToolGateRow } from './permissions/gate-rows';
@@ -42,6 +43,8 @@ let permissionHooks: {
   list: (sessionId: string) => WriteBlockedSignal[];
   grant: (scope: 'session' | 'workspace', key: string, dirs: string[]) => void;
   deny: (sessionId: string | null, dirs: string[]) => void;
+  /** 该流上已有统一权限服务的在途申请：旧上报链跳过（不重复插行 / 弹卡） */
+  hasPending?: (streamSessionId: string) => boolean;
 } | null = null;
 export function setPermissionPendingHooks(hooks: typeof permissionHooks): void { permissionHooks = hooks; }
 
@@ -310,7 +313,23 @@ function handleReadonlyDeny(signal: WriteBlockedSignal): boolean {
 }
 
 /** result 文本中的沙箱 tag 行（子进程 shell-tools 拼入 `sandbox: ${plan.tag}`）——主进程侧的沙箱化判定（终审 I2） */
-const SANDBOX_TAG_LINE = /^sandbox: (seatbelt|bwrap)\//m;
+const SANDBOX_TAG_LINE = /^sandbox: ((?:seatbelt|bwrap)\/[^\n]*)$/m;
+
+/** 安全解析工作空间目录（分类器需要 workspaceDir 判 .momo 硬边界与受保护 Git 路径） */
+function workspaceDirOf(workspaceId: string | null): string | undefined {
+  if (workspaceId === null) return undefined;
+  try {
+    return getWorkspace(workspaceId)?.directoryPath ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 该流上是否已有统一权限服务的在途申请（是则旧链跳过，不重复插行 / 弹卡） */
+function hasPendingForStream(streamSessionId: string | null): boolean {
+  if (streamSessionId === null) return false;
+  return permissionHooks?.hasPending?.(streamSessionId) === true;
+}
 
 /** 命令预览截断上限（spec §5.3，与旧 lastToolchainBlockedCommand 同档） */
 const COMMAND_PREVIEW_MAX = 200;
@@ -390,16 +409,11 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
     if (e.payload.toolName !== 'bash') continue;
     const result = e.payload.result;
     if (typeof result !== 'string') continue;
-    if (!SANDBOX_TAG_LINE.test(result)) continue;
+    const tagMatch = SANDBOX_TAG_LINE.exec(result);
+    if (tagMatch === null) continue;
+    const tag = tagMatch[1]!.trim();
     const callId = e.payload.callId;
     const command = typeof callId === 'string' ? commandByCallId.get(callId) ?? '' : '';
-    if (!detectWriteBlocked('seatbelt/x', result)) continue;
-    // 自启动位置（2026-12-19 设计 §5.3 实现约束二、附录 A R3）：上面用写死的 tag 检测、
-    // 不看写域，会把自启动位置的失败照弹成授权卡——授权卡放不开它。被拦路径只含它时
-    // 不产出信号；判定调与子进程三处收尾同一个核心（splitProtectedWrite），沙箱化 tag
-    // 的门是上面的 sandbox: tag 行。主进程没有工作空间语境，cwd 不传（相对 token 跳过）
-    const core = splitProtectedWrite(command, result, undefined, os.homedir());
-    if (core.protectedOnly) continue;
     // 3) 归属解析（resolveStreamContext——含子链行，2026-10-15 P1-1 修复）——
     //    异常降级 null，绝不阻断消息主路径
     const streamSessionId = (() => {
@@ -409,11 +423,25 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
         return null;
       }
     })();
+    // 统一权限服务的在途申请已覆盖该流：旧迟到兜底跳过（不重复插行 / 弹卡）
+    if (hasPendingForStream(streamSessionId)) continue;
     const ctx = resolveStreamContext(streamSessionId);
+    // 单一拒绝分类器（设计 2026-12-26 §6.4）：D1 非写拒绝 / hard 不产信号；受保护配置
+    // 是可审批资源（不再被剔除）；普通越界按最近存在目录归一。主进程无 cwd（相对 token 跳过）。
+    const classified = classifySandboxDenial({
+      tag,
+      command,
+      stderr: result,
+      stdout: '',
+      cwd: undefined,
+      home: os.homedir(),
+      workspaceDir: workspaceDirOf(ctx.workspaceId),
+    });
+    if (classified.kind !== 'approvable') continue;
     const signal: WriteBlockedSignal = {
       sessionId: ctx.sessionId,
       workspaceId: ctx.workspaceId,
-      dirs: core.dirs,
+      dirs: classified.targets.map((target) => target.canonical),
       command: command.length > COMMAND_PREVIEW_MAX ? command.slice(0, COMMAND_PREVIEW_MAX) : command,
       streamSessionId,
       sourceAgentName: ctx.sourceAgentName,
@@ -446,13 +474,37 @@ export function writeBlockedFromChildMsg(msg: unknown): boolean {
   if (typeof m.streamSessionId !== 'string' || m.streamSessionId === '') return false;
   if (!Array.isArray(m.dirs) || m.dirs.some((d) => typeof d !== 'string')) return false;
   if (typeof m.command !== 'string') return false;
+  // 统一权限服务的在途申请已覆盖该流：旧上报链跳过（不重复插行 / 弹卡）
+  if (hasPendingForStream(m.streamSessionId)) return true;
+  // 新形态载荷（可选字段）：子进程携带分类上下文 / 显式 denial 时同样经分类器把关；
+  // D1 非写拒绝 / hard 不产生信号；legacy 载荷（只有 dirs + command）原样回落。
+  const m2 = m as {
+    denial?: unknown; tag?: unknown; stderr?: unknown; stdout?: unknown; cwd?: unknown;
+  };
+  const allowedByDenialField = typeof m2.denial === 'string' && m2.denial === 'approvable';
+  if (typeof m2.denial === 'string' && !allowedByDenialField) return true;
+  const classified = typeof m2.tag === 'string'
+    ? classifySandboxDenial({
+        tag: m2.tag,
+        command: m.command,
+        stderr: typeof m2.stderr === 'string' ? m2.stderr : '',
+        stdout: typeof m2.stdout === 'string' ? m2.stdout : '',
+        cwd: typeof m2.cwd === 'string' ? m2.cwd : undefined,
+        home: os.homedir(),
+        workspaceDir: workspaceDirOf(typeof m.workspaceId === 'string' ? m.workspaceId : null),
+      })
+    : null;
+  if (classified !== null && classified.kind !== 'approvable') return true;
   // 归属解析（resolveStreamContext 含子链行——2026-10-15 P1-1：旧 getLatest
   // 对子链流恒 null，会话允许禁用 + covered 查不到 session 授权）
   const ctx = resolveStreamContext(m.streamSessionId);
+  // 若带分类上下文，用分类器归一后的目标作为 dirs（legacy 载荷保持来料 dirs）
   const signal: WriteBlockedSignal = {
     sessionId: ctx.sessionId,
     workspaceId: typeof m.workspaceId === 'string' ? m.workspaceId : ctx.workspaceId,
-    dirs: m.dirs,
+    dirs: classified !== null && classified.kind === 'approvable'
+      ? classified.targets.map((target) => target.canonical)
+      : m.dirs,
     command: m.command.length > 200 ? m.command.slice(0, 200) : m.command,
     streamSessionId: m.streamSessionId,
     sourceAgentName: ctx.sourceAgentName,

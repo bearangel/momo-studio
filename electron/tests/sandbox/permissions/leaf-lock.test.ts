@@ -24,7 +24,7 @@ describe('权限核心叶子依赖纪律', () => {
     }
     expect(forbiddenImports("import type { X } from './types'; import fs from 'node:fs';")).toEqual([]);
   });
-  for (const name of ['types', 'protocol', 'hard-boundaries', 'protected-configs', 'canonical-path']) {
+  for (const name of ['types', 'protocol', 'hard-boundaries', 'protected-configs', 'canonical-path', 'denial-classifier']) {
     it(`${name} 不引用主进程重模块`, () => {
       const source = fs.readFileSync(path.resolve(__dirname, `../../../src/main/sandbox/permissions/${name}.ts`), 'utf8');
       expect(forbiddenImports(source)).toEqual([]);

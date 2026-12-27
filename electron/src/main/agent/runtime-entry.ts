@@ -192,10 +192,6 @@ import { handlePermissionResult } from './tools/permission-bridge';
 import { PERMISSION_RESULT_TYPE } from '../sandbox/permissions/protocol';
 import { handleProcessOpResult } from './tools/process-bridge';
 import { handleTaskOpResult } from './tools/task-ipc-bridge';
-// 写授权硬门控拒绝广播（spec 2026-10-03 hard-gate §4.4）：主进程经
-// runtime-registry.broadcastWriteGrantDenied → child.send(write-grant-denied) →
-// runtime-entry 此分支路由至 write-grant-wait 的通知器。
-import { notifyWriteGrantDenied } from './tools/write-grant-wait';
 // v2.11 输入框上下文（spec 2026-09-16 §5.5）：task-config.context / steer.context
 // 经 renderTurnBody 包装进本轮用户正文；isExpandedContext 收窄 steer 载荷形状
 import { renderTurnBody, isExpandedContext } from './turn-context';
@@ -680,8 +676,6 @@ export function createTaskMessageListener(
       handleOpenExternalResult(msg);
     } else if (m.type === PERMISSION_RESULT_TYPE) {
       handlePermissionResult(msg);
-    } else if (m.type === 'write-grant-denied') {
-      notifyWriteGrantDenied(msg);
     } else if (m.type === 'process-op:result') {
       handleProcessOpResult(msg);
     } else if (m.type === 'file-io:resp') {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
-import { ShellTools } from '../../../src/main/agent/tools/shell-tools';
+import { ShellTools, __setPermissionRequesterForTest } from '../../../src/main/agent/tools/shell-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
@@ -35,7 +35,55 @@ describe('ShellTools abortSignal 响应', () => {
   afterEach(() => {
     __setSandboxSettingsForTest(null);
     __setSandboxStateForTest(null);
+    __setPermissionRequesterForTest(null);
   });
+
+  const itDarwin = process.platform === 'darwin' ? it : it.skip;
+
+  itDarwin('等待权限桥审批时 abortSignal 触发 → 抛 AbortError（不重跑）', async () => {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-shell-abort-perm-'));
+    const controller = new AbortController();
+    let requested = false;
+    __setPermissionRequesterForTest((_input, signal) => new Promise((_resolve, reject) => {
+      requested = true;
+      const fail = (): void => {
+        const err = new Error('权限申请已中断');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      if (signal?.aborted) fail();
+      else signal?.addEventListener('abort', fail, { once: true });
+    }));
+    const ctx: ToolContext = {
+      wsFs: new WorkspaceFS(tmpDir),
+      workspaceId: 'test-ws',
+      workspaceDir: tmpDir,
+      skillRegistry: { list: () => [] } as never,
+      streamSessionId: 'ssn',
+      roomId: '!r',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+      creatorUserId: '',
+      abortSignal: controller.signal,
+    };
+    try {
+      const pending = new ShellTools().execute('bash', {
+        command: `echo 'cp: /usr/local/momo-abort-probe/x: Operation not permitted' >&2; exit 1`,
+      }, ctx);
+      await vi.waitFor(() => expect(requested).toBe(true));
+      controller.abort();
+      const err = await pending.then(() => null).catch((e: Error) => e);
+      expect(err?.name).toBe('AbortError');
+      expect(err?.message).toMatch(/被中断/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 10_000);
 
   it('外部 abortSignal 触发时立即 SIGKILL bash 子进程', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-shell-abort-'));

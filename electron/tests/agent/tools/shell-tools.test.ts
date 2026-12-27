@@ -21,11 +21,19 @@ import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { ShellTools } from '../../../src/main/agent/tools/shell-tools';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
+import * as sandboxModule from '../../../src/main/sandbox';
 import {
-  __setBashWriteWaitForTest,
+  __setPermissionRequesterForTest,
   __setNetQueryForTest,
 } from '../../../src/main/agent/tools/shell-tools';
-import { WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import {
+  WRITE_BLOCKED_HINT,
+  HARD_SYSTEM_HINT,
+  NO_APPROVABLE_TARGET_HINT,
+} from '../../../src/main/agent/tools/sandbox-write-hint';
+import { formatWriteDeniedResult, formatWriteTimeoutResult } from '../../../src/main/agent/tools/write-grant-wait';
+import type { PermissionDecision } from '../../../src/main/sandbox/permissions/protocol';
+import type { PermissionChildRequest } from '../../../src/main/sandbox/permissions/protocol';
 import { OPEN_EXTERNAL_HINT } from '../../../src/main/agent/tools/sandbox-open-hint';
 import {
   findBgCommand,
@@ -89,6 +97,8 @@ afterEach(() => {
   // 沙箱钩子复位（模块级单例，防泄漏到其他测试文件外的用例）
   __setSandboxSettingsForTest(null);
   __setSandboxStateForTest(null);
+  __setPermissionRequesterForTest(null);
+  __setNetQueryForTest(null);
   // 后台命令表清表：转后台用例会往本流的表里登记，防串用例
   takeBgCommands(ctx.streamSessionId);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -432,47 +442,30 @@ const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation 
 // 落在系统根拒绝清单里）
 const AUTOSTART_FILE = path.join(os.homedir(), '.zshrc');
 const PROTECTED_ONLY_CMD = `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; exit 1`;
-const MIXED_AUTOSTART_CMD =
-  `echo '/bin/bash: ${AUTOSTART_FILE}: Operation not permitted' >&2; `
-  + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
-// 残留修复 R2（2026-12-22）：对自启动条目的祖先目录自身的操作被内核拒绝（祖先 literal deny，整分支评审
-// 修复波 A1），报错行给的是祖先路径。三种真实形态（原样取自 fix-wave-evidence/r2-probe-before.log，路径换成
-// 当前 home）——同样只回显、不写任何真文件。
-const AUTOSTART_ANCESTOR = path.join(os.homedir(), '.config');
-const ANCESTOR_ONLY_CMDS = [
-  `echo 'mkdir: ${AUTOSTART_ANCESTOR}: Operation not permitted' >&2; exit 1`,
-  `echo "xattr: [Errno 1] Operation not permitted: '${AUTOSTART_ANCESTOR}'" >&2; exit 1`,
-  // 真实形态是 `<home>/.`（`cp -Rp src/. ~/` 给家目录自身设时间戳）——`.` 是独立的路径段，不是 `<home>./`
-  `echo 'cp: utimensat: ${os.homedir()}/.: Operation not permitted' >&2; exit 1`,
-];
-const ANCESTOR_MIXED_CMD =
-  `echo 'mkdir: ${AUTOSTART_ANCESTOR}: Operation not permitted' >&2; `
-  + `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`;
 
 describe('bash HOME 写拦截提示层（spec §7）', () => {
-  itDarwin('沙箱 tag + EPERM 签名 + HOME 特征 → 结果尾部逐字追加 WRITE_BLOCKED_HINT', async () => {
+  function useDarwinSeatbelt(): void {
     // strict + seatbelt 可用 + 网络回退推导 allow（非 fork 环境桥不可用）→ wrapped seatbelt/net-on
     __setSandboxSettingsForTest(settings('strict', 'allow'));
     __setSandboxStateForTest({
       platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
       available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
     });
-    // spec hard-gate §5 等待循环：非 fork 环境 process.send 缺省 → wait 短路 denied →
-    // 走 formatWriteDeniedResult 分支，bashOnce 文本不可见。此处注入 wait 替身返
-    // 回 covered 让等待循环正常推进；bashOnce 仍持续被拦 → MAX_ROUNDS 后落出，
-    // 末轮 last.text 仍带 sandbox tag + hint（bashOnce 自身负责追加 hint）。
-    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'covered' as const }) });
-    try {
-      const tools = new ShellTools();
-      const result = await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
-      expect(result).toContain('sandbox: seatbelt/net-on');
-      // 提示逐字追加在结果尾部（最后一段——LLM 最后看到，行动指引优先级最高）
-      expect(result.endsWith(WRITE_BLOCKED_HINT)).toBe(true);
-      expect(result).toContain('工作空间外路径写入被沙箱拦截');
-      expect(result).toContain('请勿用临时目录或缓存重定向绕过');
-    } finally {
-      __setBashWriteWaitForTest(null);
-    }
+  }
+
+  itDarwin('沙箱 tag + 可审批写拒绝 → 结果尾部逐字追加 WRITE_BLOCKED_HINT（权限桥放行但仍被拦，轮次耗尽的末轮文本）', async () => {
+    useDarwinSeatbelt();
+    // 权限桥替身恒放行（不带 allow）：每次重跑仍被沙箱拦 → 3 轮后落出末轮文本，仍带 hint
+    const requester = vi.fn(async () => ({ kind: 'allow' as const, scope: 'once' as const, allows: [] }));
+    __setPermissionRequesterForTest(requester);
+    const tools = new ShellTools();
+    const result = await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
+    expect(requester).toHaveBeenCalledTimes(3);
+    expect(result).toContain('sandbox: seatbelt/net-on');
+    // 提示逐字追加在结果尾部（最后一段——LLM 最后看到，行动指引优先级最高）
+    expect(result.endsWith(WRITE_BLOCKED_HINT)).toBe(true);
+    expect(result).toContain('工作空间外路径写入被沙箱拦截');
+    expect(result).toContain('请勿用临时目录或缓存重定向绕过');
   });
 
   it('非沙箱 tag（permissive 降级 unsandboxed）→ 同签名不追加提示（负控制）', async () => {
@@ -483,18 +476,56 @@ describe('bash HOME 写拦截提示层（spec §7）', () => {
     expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
   });
 
-  // 2026-12-21 控制者裁定：自启动位置的提示只针对沙箱拒绝。宽松模式（unsandboxed:*）下
-  // 没有沙箱，同样的 EPERM 是真实的文件系统权限——「沙箱始终不允许 Agent 写入」是假话，
-  // 不附。判定层的锁见 sandbox-write-hint.test.ts（decideWriteBlock 的非沙箱 tag 用例），
-  // 这里锁 bashOnce 收尾在非沙箱 tag 下的真跑接线。
-  it('非沙箱 tag → 自启动位置的同形输出不附 PROTECTED_WRITE_HINT（负控制：没有沙箱，EPERM 是真实权限）', async () => {
-    // beforeEach 的 permissive + 不可用 → plain 直跑；结果里只有回显的那一行错误
+  // 提示只针对沙箱拒绝。宽松模式（unsandboxed:*）下没有沙箱，同样的 EPERM 是真实的文件系统权限，
+  // 不附任何沙箱提示，也不调权限桥。
+  it('非沙箱 tag → 受保护配置的同形输出不附替代提示、不调权限桥（负控制：没有沙箱，EPERM 是真实权限）', async () => {
+    const requester = vi.fn(async () => ({ kind: 'deny' as const, reason: 'denied' as const, message: '拒绝' }));
+    __setPermissionRequesterForTest(requester);
     const tools = new ShellTools();
     const result = await tools.execute('bash', { command: PROTECTED_ONLY_CMD }, ctx);
     expect(result).toContain('sandbox: unsandboxed:bwrap 未安装');
     expect(result).toContain(`${AUTOSTART_FILE}: Operation not permitted`);
-    expect(result).not.toContain(PROTECTED_WRITE_HINT);
-    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
+    expect(result).not.toContain(HARD_SYSTEM_HINT);
+    expect(result).not.toContain(WRITE_BLOCKED_HINT);
+    expect(requester).not.toHaveBeenCalled();
+  });
+
+  it('D1 非写拒绝（ps / kill）→ 保留原输出、不调权限桥、不等待、无提示', async () => {
+    useDarwinSeatbelt();
+    const requester = vi.fn(async () => ({ kind: 'deny' as const, reason: 'denied' as const, message: '拒绝' }));
+    __setPermissionRequesterForTest(requester);
+    const tools = new ShellTools();
+    for (const cmd of [
+      `echo '/bin/bash: /bin/ps: Operation not permitted' >&2; exit 1`,
+      `echo '/bin/bash: line 0: kill: (1) - Operation not permitted' >&2; exit 1`,
+    ]) {
+      const result = await tools.execute('bash', { command: cmd }, ctx);
+      expect(result, cmd).toContain('Operation not permitted');
+      expect(result, cmd).not.toContain(WRITE_BLOCKED_HINT);
+      expect(result, cmd).not.toContain(HARD_SYSTEM_HINT);
+      expect(result, cmd).not.toContain(NO_APPROVABLE_TARGET_HINT);
+    }
+    expect(requester).not.toHaveBeenCalled();
+  });
+
+  it('full-disk tag（/fdw）下普通路径写拒绝 → 无授权卡请求（无孤儿卡），附「无目标」提示；非写拒绝仍无提示', async () => {
+    useDarwinSeatbelt();
+    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'full-disk' }));
+    const requester = vi.fn(async () => ({ kind: 'deny' as const, reason: 'denied' as const, message: '拒绝' }));
+    __setPermissionRequesterForTest(requester);
+    const tools = new ShellTools();
+    const ordinary = await tools.execute('bash', {
+      command: `echo 'cp: ${path.join(os.homedir(), '.cargo')}/registry/a: Operation not permitted' >&2; exit 1`,
+    }, ctx);
+    expect(ordinary).toContain('sandbox: seatbelt/net-on/fdw');
+    expect(ordinary).toContain(NO_APPROVABLE_TARGET_HINT);
+    expect(ordinary).not.toContain(WRITE_BLOCKED_HINT);
+    const d1 = await tools.execute('bash', {
+      command: `echo 'kill: (1) - Operation not permitted' >&2; exit 1`,
+    }, ctx);
+    expect(d1).not.toContain(NO_APPROVABLE_TARGET_HINT);
+    expect(d1).not.toContain(WRITE_BLOCKED_HINT);
+    expect(requester).not.toHaveBeenCalled();
   });
 });
 
@@ -610,218 +641,185 @@ describe('bash 进程组上报（proc-group:register）', () => {
 
 
 // ═══ 写授权硬门控等待（spec 2026-10-03 hard-gate §5）═══
-describe('bash 写授权硬门控等待（spec hard-gate §5）', () => {
-  const HOME_TARGET = path.join(os.homedir(), `.momo-wait-verify-${process.pid}`);
-  const REAL_BLOCKED_CMD = `echo granted >> ${HOME_TARGET}`;
-
-  const capturedSends: Array<Record<string, unknown>> = [];
-  const realSend = process.send;
-
-  beforeEach(() => {
-    capturedSends.length = 0;
-    Object.defineProperty(process, 'send', {
-      value: (msg: unknown): boolean => {
-        capturedSends.push(msg as Record<string, unknown>);
-        return true;
-      },
-      configurable: true,
+// ═══ bash 写门控走权限桥（设计 2026-12-26 §6.4 / §8.4）═══
+// approvable → 调子进程权限桥 requestPermission（测试经共享钩子注入替身）；
+// allow 带 allows → 按该次授权合并进 spawn opts 重跑（最多 3 轮）；deny / timeout /
+// readonly → 返回对应文案、不重跑；abort → 抛 AbortError；once allow 不跨调用保留。
+// D1（ps / kill）与 full-disk 无 orphan 卡在上方 HOME 提示层用例已锁。
+describe('bash 写门控走权限桥（Phase 1）', () => {
+  function useDarwinSeatbelt(): void {
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
     });
-  });
+  }
+  const gateDirs: string[] = [];
+  function mkGateDir(): string {
+    const base = process.platform === 'darwin' ? '/private/var/tmp' : os.tmpdir();
+    const dir = fs.mkdtempSync(path.join(base, 'momo-shell-gate-'));
+    gateDirs.push(dir);
+    return dir;
+  }
   afterEach(() => {
-    Object.defineProperty(process, 'send', { value: realSend, configurable: true });
-    __setBashWriteWaitForTest(null);
-    __setNetQueryForTest(null);
-    try { fs.rmSync(HOME_TARGET, { force: true }); } catch { /* best-effort */ }
+    for (const dir of gateDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  itDarwin('真被拦 → 上报 write-blocked-report → covered 后重执行成功（无缝续跑）', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'deny'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+  itDarwin('命中 approvable → 调权限桥；allow 带 allows → 重跑成功（spawn opts 带该 allow）', async () => {
+    useDarwinSeatbelt();
+    const dir = mkGateDir();
+    // 真实 realpath：/private/var/tmp 无符号链接，mkdir 后 fs.realpathSync 同值
+    const realDir = fs.realpathSync(dir);
+    const file = path.join(dir, 'granted.txt');
+    const cmd = `echo granted >> ${file}`;
+    const requests: PermissionChildRequest[] = [];
+    __setPermissionRequesterForTest(async (input) => {
+      requests.push(input as PermissionChildRequest);
+      return {
+        kind: 'allow', scope: 'once',
+        allows: input.resource.targets.map((target) => ({ path: target.canonical, match: target.match })),
+      };
     });
-    // 桥替身：首查无授权（真拦截），等待回调翻转 extraDirs（= 用户点了授权卡）
-    __setNetQueryForTest(async () => ({ netOn: false, extraDirs: [], writePolicy: 'confined' }));
-    __setBashWriteWaitForTest({
-      wait: async (o) => {
-        // 模拟授权落地：下一次 effective 返回已授权目录
-        __setNetQueryForTest(async () => ({ netOn: false, extraDirs: [path.join(os.homedir(), path.basename(HOME_TARGET))], writePolicy: 'confined' }));
-        void o.isCovered();
-        return { kind: 'covered' as const };
-      },
-    });
-    const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: REAL_BLOCKED_CMD }, ctx);
-    // 上报形状（fire-and-forget，照 proc-group:register 形态）
-    const report = capturedSends.find((m) => m.type === 'write-blocked-report');
-    expect(report).toBeDefined();
-    expect(report?.dirs).toEqual([HOME_TARGET]);
-    expect(report?.command).toBe(REAL_BLOCKED_CMD);
-    // 重执行成功：exit 0、无提示段、文件真写入
-    expect(result).toContain('exit_code: 0');
-    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
-    expect(fs.existsSync(HOME_TARGET)).toBe(true);
-  });
-
-  itDarwin('denied → 返回统一拒绝文案（无 hint、无重执行）', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'deny'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    __setNetQueryForTest(async () => ({ netOn: false, extraDirs: [], writePolicy: 'confined' }));
-    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
-    const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
-    // dirs 形态取决于 WRITE_BLOCKED_CMD 的路径提取——锁前缀语义，不锁具体目录
-    expect(result).toMatch(/^用户已拒绝授权（目录：.+）。请勿重试同一目标；如确需写入请与用户协商其他方案。$/);
-    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
-    expect(capturedSends.filter((m) => m.type === 'write-blocked-report')).toHaveLength(1);
-  });
-
-  itDarwin('covered 但重执行仍被拦（新目录）→ 循环再等待；denied 收敛', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'deny'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    __setNetQueryForTest(async () => ({ netOn: false, extraDirs: [], writePolicy: 'confined' }));
-    let waitCalls = 0;
-    __setBashWriteWaitForTest({
-      wait: async () => {
-        waitCalls += 1;
-        return waitCalls <= 1 ? { kind: 'covered' as const } : { kind: 'denied' as const };
-      },
-    });
-    const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
-    expect(waitCalls).toBe(2);
-    expect(result).toContain('用户已拒绝授权');
-    expect(capturedSends.filter((m) => m.type === 'write-blocked-report').length).toBeGreaterThanOrEqual(2);
-  });
-
-  itDarwin('回归锁 bug ①：被拦目录不在 extraDirs → isCovered 必须为 false（纯成员判定）', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'deny'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    // v2.5 工具链机制移除后 net-trust payload 仅 {netOn, extraDirs}——无 toolchainOn
-    // 字段。被拦目录不在 extraDirs 时 isCovered 必须为 false（纯成员判定），否则
-    // 任何被拦目录都会瞬判 covered 零询问用户（bug ① 的根因形态）。
-    __setNetQueryForTest(async () => ({ netOn: false, extraDirs: [], writePolicy: 'confined' }));
-    let probe: boolean | undefined;
-    __setBashWriteWaitForTest({
-      wait: async (o) => {
-        probe = await o.isCovered();
-        return { kind: 'denied' as const };
-      },
-    });
-    const tools = new ShellTools();
-    await tools.execute('bash', { command: WRITE_BLOCKED_CMD }, ctx);
-    expect(probe).toBe(false); // 旧代码此处为 true（toolchainOn || 短路）——瞬判 covered 零等待
-  });
-
-  // 2026-12-19 设计 §5.3：自启动位置（LaunchAgents / shell 启动文件）两种写域下都拒写、
-  // 没有授权出口——只含它的写失败不弹授权卡（授权卡放不开它，弹了只会空转到轮次上限）。
-  // 判定纯函数 decideWriteBlock 的矩阵见 sandbox-write-hint.test.ts；这里锁 bashOnce 收尾
-  // 在真沙箱 tag 下的接线（命令与负控制见上方「HOME 写拦截提示层」的 PROTECTED_ONLY_CMD）。
-
-  itDarwin('自启动位置：只含它 → 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'allow'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    // netOn: true → tag 是 seatbelt/net-on（断言踩在真沙箱 tag 上：提示只针对沙箱拒绝）
-    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    let waitCalls = 0;
-    __setBashWriteWaitForTest({
-      wait: async () => {
-        waitCalls += 1;
-        return { kind: 'denied' as const };
-      },
-    });
-    const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: PROTECTED_ONLY_CMD }, ctx);
-    expect(result).toContain('sandbox: seatbelt/net-on');
-    // 固定提示逐字追加在结果尾部；写拦截提示不出现
-    expect(result.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
-    expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
-    // 不上报（不弹卡）、不进等待循环
-    expect(waitCalls).toBe(0);
-    expect(capturedSends.filter((m) => m.type === 'write-blocked-report')).toHaveLength(0);
-  });
-
-  itDarwin('自启动位置：混有普通路径 → 照常上报与等待，dirs 只有普通路径、不附自启动提示', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'allow'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
-    const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: MIXED_AUTOSTART_CMD }, ctx);
-    const reports = capturedSends.filter((m) => m.type === 'write-blocked-report');
-    expect(reports).toHaveLength(1);
-    // 只有普通路径（HOME 一级归并；归一走 realpath，目录存在时取真实路径）
-    const cargoDir = path.join(os.homedir(), '.cargo');
-    expect(reports[0]?.dirs).toEqual([fs.existsSync(cargoDir) ? fs.realpathSync(cargoDir) : cargoDir]);
-    expect(result).toContain('用户已拒绝授权');
-    expect(result).not.toContain(PROTECTED_WRITE_HINT);
-  });
-
-  // 残留修复 R2（2026-12-22）：整分支评审修复波 A1 给祖先目录加了 literal 写 deny，对祖先目录自身的操作被
-  // 内核拒绝、报错行给的是祖先路径；提示层修前不认它——默认写域下判成普通越界、弹 ~/.config 或 ~ 的授权卡并
-  // 进等待循环，用户放行后 allow 排在 literal deny 之前、仍 EPERM，空转到轮次上限（修前〔A1 之前〕这张卡放得开，
-  // 是修复波自己引入的回归）。判定级的锁见 sandbox-write-hint.test.ts（祖先目录形态）；这里锁 bashOnce 收尾
-  // 在真沙箱 tag 下的接线。
-  itDarwin('祖先目录：只含它（mkdir / xattr / cp utimensat 三种报错行）→ 不上报、不进等待循环，结果尾部逐字附 PROTECTED_WRITE_HINT', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'allow'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
-    });
-    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    let waitCalls = 0;
-    __setBashWriteWaitForTest({
-      wait: async () => {
-        waitCalls += 1;
-        return { kind: 'denied' as const };
-      },
-    });
-    const tools = new ShellTools();
-    for (const command of ANCESTOR_ONLY_CMDS) {
-      const result = await tools.execute('bash', { command }, ctx);
-      expect(result, command).toContain('sandbox: seatbelt/net-on');
-      expect(result.endsWith(PROTECTED_WRITE_HINT), command).toBe(true);
-      expect(result, command).not.toContain('工作空间外路径写入被沙箱拦截');
-      // 修前：进等待循环、被替身拒绝后结果被换成拒绝文案（那张卡放不开）
-      expect(result, command).not.toContain('用户已拒绝授权');
+    const spy = vi.spyOn(sandboxModule, 'resolveShellSpawn');
+    try {
+      const result = await new ShellTools().execute('bash', { command: cmd }, ctx);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        type: 'permission:request',
+        streamSessionId: 'test-stream',
+        workspaceId: 'test-ws',
+        toolName: 'bash',
+        command: cmd,
+        resource: {
+          kind: 'file_write',
+          command: cmd,
+          targets: [{ display: realDir, canonical: realDir, match: 'subtree' }],
+        },
+      });
+      // 重跑那次的 resolveShellSpawn opts 带该 allow（渲染在受保护 deny 之后、硬边界之前）
+      const lastOpts = spy.mock.calls.at(-1)?.[2] as { protectedAllowPaths?: Array<{ path: string; match: string }> } | undefined;
+      expect(lastOpts?.protectedAllowPaths).toEqual(expect.arrayContaining([{ path: realDir, match: 'subtree' }]));
+      expect(result).toContain('exit_code: 0');
+      expect(result).not.toContain(WRITE_BLOCKED_HINT);
+      expect(fs.readFileSync(file, 'utf8')).toBe('granted\n');
+    } finally {
+      spy.mockRestore();
     }
-    expect(waitCalls).toBe(0);
-    expect(capturedSends.filter((m) => m.type === 'write-blocked-report')).toHaveLength(0);
-  });
+  }, 20_000);
 
-  itDarwin('祖先目录：混有普通路径 → 照常上报与等待，dirs 只有普通路径（没有祖先目录）、不附自启动提示', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'allow'));
-    __setSandboxStateForTest({
-      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
-      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+  itDarwin('denied / timeout / readonly → 返回对应文案、不重跑', async () => {
+    useDarwinSeatbelt();
+    const dir = mkGateDir();
+    const realDir = fs.realpathSync(dir);
+    const marker = path.join(dir, 'should-not-exist.txt');
+    const cmd = `echo x >> ${marker}`;
+    const cases: Array<{ decision: PermissionDecision; expected: string }> = [
+      { decision: { kind: 'deny', reason: 'denied', message: '用户拒绝' }, expected: formatWriteDeniedResult([realDir]) },
+      { decision: { kind: 'deny', reason: 'timeout', message: '权限申请已超时' }, expected: formatWriteTimeoutResult([realDir]) },
+      { decision: { kind: 'deny', reason: 'readonly', message: '只读会话不能申请权限' }, expected: '只读会话不能申请权限' },
+    ];
+    for (const item of cases) {
+      const requester = vi.fn(async () => item.decision);
+      __setPermissionRequesterForTest(requester);
+      const result = await new ShellTools().execute('bash', { command: cmd }, ctx);
+      expect(result, item.decision.kind).toBe(item.expected);
+      expect(requester, item.decision.kind).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(marker), item.decision.kind).toBe(false);
+    }
+  }, 20_000);
+
+  itDarwin('等待审批时 abort → 抛 AbortError（不重跑）', async () => {
+    useDarwinSeatbelt();
+    const dir = mkGateDir();
+    const ctrl = new AbortController();
+    const c: ToolContext = { ...ctx, abortSignal: ctrl.signal };
+    let called = false;
+    __setPermissionRequesterForTest((_input, signal) => new Promise((_resolve, reject) => {
+      called = true;
+      const fail = (): void => {
+        const err = new Error('权限申请已中断');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      if (signal?.aborted) fail();
+      else signal?.addEventListener('abort', fail, { once: true });
+    }));
+    const pending = new ShellTools().execute('bash', { command: `echo x >> ${path.join(dir, 'aborted.txt')}` }, c);
+    await vi.waitFor(() => expect(called).toBe(true));
+    ctrl.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  }, 15_000);
+
+  itDarwin('最多 3 轮（allow 后重跑仍被拦）→ 返回末轮文本（带 WRITE_BLOCKED_HINT）', async () => {
+    useDarwinSeatbelt();
+    const dir = mkGateDir();
+    const requester = vi.fn(async () => ({ kind: 'allow' as const, scope: 'once' as const, allows: [] }));
+    __setPermissionRequesterForTest(requester);
+    const result = await new ShellTools().execute('bash', { command: `echo x >> ${path.join(dir, 'loop.txt')}` }, ctx);
+    expect(requester).toHaveBeenCalledTimes(3);
+    expect(result.endsWith(WRITE_BLOCKED_HINT)).toBe(true);
+  }, 20_000);
+
+  itDarwin('once 的 allows 不进入下一次调用（下一次仍重新请求，且不会因上次 allow 写成）', async () => {
+    useDarwinSeatbelt();
+    const dir = mkGateDir();
+    const realDir = fs.realpathSync(dir);
+    const file = path.join(dir, 'once.txt');
+    const cmd = `echo x >> ${file}`;
+    const requests: PermissionChildRequest[] = [];
+    let call = 0;
+    __setPermissionRequesterForTest(async (input) => {
+      requests.push(input as PermissionChildRequest);
+      call += 1;
+      if (call === 1) {
+        return {
+          kind: 'allow', scope: 'once',
+          allows: input.resource.targets.map((target) => ({ path: target.canonical, match: target.match })),
+        };
+      }
+      return { kind: 'deny', reason: 'denied', message: '第二次拒绝' };
     });
-    __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
     const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: ANCESTOR_MIXED_CMD }, ctx);
-    const reports = capturedSends.filter((m) => m.type === 'write-blocked-report');
-    expect(reports).toHaveLength(1);
-    // 修前 dirs 是 [~/.config, ~/.cargo]——第一项是放不开的死卡
-    const cargoDir = path.join(os.homedir(), '.cargo');
-    expect(reports[0]?.dirs).toEqual([fs.existsSync(cargoDir) ? fs.realpathSync(cargoDir) : cargoDir]);
-    expect(result).toContain('用户已拒绝授权');
-    expect(result).not.toContain(PROTECTED_WRITE_HINT);
-  });
+    const first = await tools.execute('bash', { command: cmd }, ctx);
+    expect(first).toContain('exit_code: 0');
+    expect(fs.readFileSync(file, 'utf8')).toBe('x\n');
+    const second = await tools.execute('bash', { command: cmd }, ctx);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.resource.targets).toEqual([
+      { display: realDir, canonical: realDir, match: 'subtree' },
+    ]);
+    expect(second).toBe(formatWriteDeniedResult([realDir]));
+  }, 20_000);
+
+  itDarwin('受保护配置 ~/.zshrc → approvable，target 为条目自身 exact；allow 后按 literal 授权写入成功', async () => {
+    const tmpHome = fs.mkdtempSync(process.platform === 'darwin' ? '/private/var/tmp/momo-shell-home-' : path.join(os.tmpdir(), 'momo-shell-home-'));
+    const prevHome = process.env.HOME;
+    process.env.HOME = tmpHome;
+    try {
+      useDarwinSeatbelt();
+      const target = path.join(tmpHome, '.zshrc');
+      const cmd = `echo rc >> ${target}`;
+      const requests: PermissionChildRequest[] = [];
+      __setPermissionRequesterForTest(async (input) => {
+        requests.push(input as PermissionChildRequest);
+        return {
+          kind: 'allow', scope: 'once',
+          allows: input.resource.targets.map((item) => ({ path: item.canonical, match: item.match })),
+        };
+      });
+      const result = await new ShellTools().execute('bash', { command: cmd }, ctx);
+      expect(requests).toHaveLength(1);
+      const expectedCanonical = path.join(fs.realpathSync(tmpHome), '.zshrc');
+      expect(requests[0]?.resource.targets).toEqual([
+        { display: target, canonical: expectedCanonical, match: 'exact' },
+      ]);
+      expect(result).toContain('exit_code: 0');
+      expect(fs.readFileSync(target, 'utf8')).toBe('rc\n');
+    } finally {
+      process.env.HOME = prevHome;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
 
 // ═══ 对自启动条目的祖先目录自身的操作走真实链路（残留修复 R2，2026-12-22）═══
@@ -846,45 +844,38 @@ describe('bash 对祖先目录自身的操作走真实链路（残留修复 R2�
     }
   });
   afterEach(() => {
-    __setBashWriteWaitForTest(null);
+    __setPermissionRequesterForTest(null);
     __setNetQueryForTest(null);
   });
 
-  itDarwin('真实 seatbelt 下 mkdir ~/.config（不存在时）与 xattr -w ~/.config 被拒 → 逐字附固定提示，不上报、不进等待循环', async () => {
+  itDarwin('真实 seatbelt 下 mkdir ~/.config（不存在时）与 xattr -w ~/.config 被拒 → 逐字附 HARD_SYSTEM_HINT，不调权限桥', async () => {
     __setSandboxSettingsForTest(settings('strict', 'allow'));
     __setSandboxStateForTest({
       platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
       available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
     });
     __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    let waitCalls = 0;
-    __setBashWriteWaitForTest({
-      wait: async () => {
-        waitCalls += 1;
-        return { kind: 'denied' as const };
-      },
-    });
+    const requester = vi.fn(async () => ({ kind: 'deny' as const, reason: 'denied' as const, message: '拒绝' }));
+    __setPermissionRequesterForTest(requester);
     const tools = new ShellTools();
     // ① ~/.config 不存在：mkdir -p 要创建它自己——被祖先 literal deny 拒绝（报错行给的是 ~/.config）
     fs.rmSync(path.join(tmpHome, '.config'), { recursive: true, force: true });
     const r1 = await tools.execute('bash', { command: 'mkdir -p "$HOME/.config/momo-probe"' }, ctx);
     expect(r1).toContain('sandbox: seatbelt/net-on');
     expect(r1).toMatch(/mkdir: .*\/\.config: Operation not permitted/);
-    // 修前：进等待循环、被替身拒绝后结果被换成拒绝文案（目录：…/.config——放不开的卡）
-    expect(r1.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    // 祖先结构性保护属硬边界：固定提示，不弹卡、不进权限申请
+    expect(r1.endsWith(HARD_SYSTEM_HINT)).toBe(true);
     expect(r1).not.toContain(WRITE_BLOCKED_HINT);
-    expect(r1).not.toContain('用户已拒绝授权');
     expect(fs.existsSync(path.join(tmpHome, '.config'))).toBe(false);
     // ② ~/.config 存在：对它自身设扩展属性——同样被祖先 literal deny 拒绝
     fs.mkdirSync(path.join(tmpHome, '.config'));
     const r2 = await tools.execute('bash', { command: 'xattr -w com.momo.probe 1 "$HOME/.config"' }, ctx);
     expect(r2).toContain('sandbox: seatbelt/net-on');
     expect(r2).toMatch(/xattr: \[Errno 1\] Operation not permitted: '.*\/\.config'/);
-    expect(r2.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(r2.endsWith(HARD_SYSTEM_HINT)).toBe(true);
     expect(r2).not.toContain(WRITE_BLOCKED_HINT);
-    expect(r2).not.toContain('用户已拒绝授权');
-    // 不进等待循环
-    expect(waitCalls).toBe(0);
+    // 不调权限桥
+    expect(requester).not.toHaveBeenCalled();
   }, 15_000);
 });
 
@@ -917,15 +908,13 @@ describe('bash 参数表', () => {
   });
 });
 
-// ═══ Node 形态的报错行走真实链路（整分支评审修复波 A11，2026-12-22）═══
-// bash 里跑 node 写自启动位置：node 的报错行是 `Error: EPERM: operation not permitted, open '<路径>'`。
-// 提取器此前把 `Error` 当成工具错误格式（`<路径>: <errno>`）里冒号前的路径、按工作空间归一成 <工作空间>/Error
-// ——自启动位置写失败时 protectedOnly 判不成，给工作空间目录弹授权卡而不是附固定提示。这里用真实 seatbelt +
-// 真实 node 锁整条链：被拒 → 结果尾部逐字附固定提示 → 不上报、不进等待循环。判定级的锁见
-// sandbox-write-hint.test.ts（Node 形态只提出引号里的路径）。
+// ═══ Node 形态的报错行走真实链路（整分支评审修复波 A11，2026-12-22；Phase 1 改成受保护可审批）═══
+// bash 里跑 node 写受保护配置 ~/.zshrc：node 的报错行是 `Error: EPERM: operation not permitted, open '<路径>'`。
+// 提取器不把 `Error` 当路径；受保护条目是可审批资源——调权限桥（target 为条目自身 exact），
+// 批准后按 literal 授权重跑写入成功。判定级的锁见 denial-classifier.test.ts。
 // **HOME 指到临时目录**：profile 的清单、子进程的 os.homedir() 与判定的 home 都读它——探针指向 <临时 HOME>/.zshrc，
 // 不是真实的。建在 /private/var/tmp 而不是 os.tmpdir()：后者在 confined 可写面里（seatbelt-behavior 同款理由）。
-describe('bash 跑 node 写自启动位置——Node 形态的报错行（整分支评审修复波 A11）', () => {
+describe('bash 跑 node 写受保护配置——Node 形态的报错行（整分支评审修复波 A11）', () => {
   const itDarwinNode = process.platform === 'darwin' && nodeOk ? it : it.skip;
   let tmpHome = '';
   let origHome: string | undefined;
@@ -943,35 +932,36 @@ describe('bash 跑 node 写自启动位置——Node 形态的报错行（整分
     }
   });
   afterEach(() => {
-    __setBashWriteWaitForTest(null);
+    __setPermissionRequesterForTest(null);
     __setNetQueryForTest(null);
   });
 
-  itDarwinNode('真实 seatbelt 下 node 的 EPERM 报错 → 结果尾部逐字附固定提示，不上报、不进等待循环', async () => {
+  itDarwinNode('真实 seatbelt 下 node 的 EPERM 报错 → 受保护配置可审批（target exact），allow 后写入成功', async () => {
     __setSandboxSettingsForTest(settings('strict', 'allow'));
     __setSandboxStateForTest({
       platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
       available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
     });
     __setNetQueryForTest(async () => ({ netOn: true, extraDirs: [], writePolicy: 'confined' }));
-    let waitCalls = 0;
-    __setBashWriteWaitForTest({
-      wait: async () => {
-        waitCalls += 1;
-        return { kind: 'denied' as const };
-      },
+    const requests: PermissionChildRequest[] = [];
+    __setPermissionRequesterForTest(async (input) => {
+      requests.push(input as PermissionChildRequest);
+      return {
+        kind: 'allow', scope: 'once',
+        allows: input.resource.targets.map((target) => ({ path: target.canonical, match: target.match })),
+      };
     });
     const result = await new ShellTools().execute('bash', {
       command: `node -e "require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')"`,
     }, ctx);
     expect(result).toContain('sandbox: seatbelt/net-on');
-    expect(result).toMatch(/EPERM: operation not permitted/);
-    // 固定提示逐字追加在结果尾部；写拦截提示不出现
-    expect(result.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
+    expect(result).toContain('exit_code: 0');
     expect(result).not.toContain(WRITE_BLOCKED_HINT);
-    expect(result).not.toContain('用户已拒绝授权');
-    // 不进等待循环
-    expect(waitCalls).toBe(0);
-    expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
+    expect(requests).toHaveLength(1);
+    const expectedCanonical = path.join(fs.realpathSync(tmpHome), '.zshrc');
+    expect(requests[0]?.resource.targets).toEqual([
+      { display: path.join(tmpHome, '.zshrc'), canonical: expectedCanonical, match: 'exact' },
+    ]);
+    expect(fs.readFileSync(path.join(tmpHome, '.zshrc'), 'utf8')).toContain('evil');
   }, 15_000);
 });

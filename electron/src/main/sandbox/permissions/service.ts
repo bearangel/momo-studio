@@ -639,6 +639,7 @@ function bindIntegrationHooks(): void {
         })),
     grant: clearPendingPermissionOnGrant,
     deny: clearPendingPermissionOnDeny,
+    hasPending: hasPendingPermissionForStream,
   });
 }
 

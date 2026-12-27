@@ -24,6 +24,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { ToolContext } from './types';
+import type { PermissionPathAllow, PermissionPathTarget } from '../../sandbox/permissions/types';
+import {
+  classifySandboxDenial,
+  hasSandboxDenialOutput,
+} from '../../sandbox/permissions/denial-classifier';
+import type { SandboxDenial } from '../../sandbox/permissions/denial-classifier';
 import type { BgReadChunk } from './background-output';
 import { createFileTail, readFileHead } from './background-output';
 import { OUTPUT_LIMITS } from './shared/output-truncate';
@@ -34,12 +40,8 @@ import {
   requestEffectiveNetwork,
   type EffectiveNetworkDecision,
 } from './net-trust-bridge';
-import {
-  decideWriteBlock,
-  detectWriteBlocked,
-  WRITE_BLOCKED_HINT,
-  PROTECTED_WRITE_HINT,
-} from './sandbox-write-hint';
+import { hintForDenial, hardHintFor } from './sandbox-write-hint';
+export { __setPermissionRequesterForTest, __resetPermissionBridgeForTest } from './permission-bridge';
 import { openHintFor } from './sandbox-open-hint';
 import {
   bgReadLimitReached,
@@ -158,7 +160,8 @@ type SpawnablePlan = Exclude<SpawnPlan, { kind: 'blocked' }>;
 export async function prepareShellSpawn(
   command: string,
   ctx: ToolContext,
-): Promise<{ plan: SpawnablePlan; env: NodeJS.ProcessEnv }> {
+  onceAllows?: PermissionPathAllow[],
+): Promise<{ plan: SpawnablePlan; env: NodeJS.ProcessEnv; writeScope: 'confined' | 'full-disk' }> {
   const queryNet = netQuery();
   // v2.4.x 网络态查询（2026-09-13 修订 B 双态化）：spawn 前经 IPC 桥问主进程
   // 有效策略 netOn = (networkPolicy === 'allow')——设置读取在主进程 DB 单例，
@@ -170,6 +173,13 @@ export async function prepareShellSpawn(
   } catch {
     net = null;
   }
+  // 一次性 allow（权限桥 allow 返回的 allows）合并进 protectedAllowPaths：渲染在
+  // 受保护配置 deny 之后、硬边界之前；与底层 effective 的列表去重合并，仅本次 spawn 生效。
+  const mergedAllows: PermissionPathAllow[] = [];
+  for (const item of [...(net?.protectedAllowPaths ?? []), ...(onceAllows ?? [])]) {
+    if (!mergedAllows.some((old) => old.path === item.path && old.match === item.match)) mergedAllows.push(item);
+  }
+  const protectedAllowPaths = mergedAllows.length > 0 ? mergedAllows : undefined;
   // v2.4：OS 沙箱接入（spec §5.2）——三态决策替换平台硬编码。
   // blocked（strict 且沙箱不可用）必须在 spawn 之前抛错：
   // 错误信息含安装指引，由调用方转成 tool result 反馈给 LLM 自行处理。
@@ -179,8 +189,9 @@ export async function prepareShellSpawn(
     net === null ? {
       // 桥故障（非 fork 环境 / 超时）：开放外部应用一律关（宁可打不开，不可默认放行，
       // 2026-12-24 设计 §5.3）——显式给 false 压过 settings 的 always 推导；网络与写域
-      // 不传，照旧由 resolveShellSpawn 读设置推导。
+      // 不传，照旧由 resolveShellSpawn 读设置推导。一次性 allow 仍透传（权限桥同进程可达）。
       openExternal: false,
+      ...(protectedAllowPaths === undefined ? {} : { protectedAllowPaths }),
     } : {
       networkEnabled: net.netOn,
       // 动态授权目录（extraDirs，两层合成）——授权卡放行后下一次 spawn 立即生效
@@ -190,7 +201,7 @@ export async function prepareShellSpawn(
       writeScope: net.writePolicy,
       // 打开外部应用过桥（2026-12-24 设计 §5.3）：主进程有效态单点判定后显式传入
       openExternal: net.openExternal === true,
-      protectedAllowPaths: net.protectedAllowPaths,
+      protectedAllowPaths,
       grantWriteAllowPaths: net.grantWriteAllowPaths,
       workspaceProtectedPaths: net.workspaceProtectedPaths,
       ruleWriteAllowPaths: net.ruleWriteAllowPaths,
@@ -198,6 +209,7 @@ export async function prepareShellSpawn(
     },
   );
   if (plan.kind === 'blocked') throw new Error(plan.reason);
+  const writeScope: 'confined' | 'full-disk' = net?.writePolicy ?? (/\/fdw(?:\/|$)/.test(plan.tag) ? 'full-disk' : 'confined');
   // wrapped 模式叠加沙箱 env 增量（npm/pip 缓存重定向到 tmp，写剖面自洽）
   const env = { ...buildSandboxEnv(ctx), ...(plan.kind === 'wrapped' ? plan.envAdditions : {}) };
   // 工具链可见性（2026-11-04）：GUI 启动的最小 PATH 看不见 ~/.sdkman、
@@ -208,7 +220,7 @@ export async function prepareShellSpawn(
   if (env.PATH !== undefined) {
     env.PATH = mergePathEntries(env.PATH, await resolveLoginShellPath());
   }
-  return { plan, env };
+  return { plan, env, writeScope };
 }
 
 /** 杀整个进程组（bash + 所有子进程）。SIGKILL 不可被捕获/忽略。（原 shell-tools.ts；bashOnce 与显式后台共用） */
@@ -276,8 +288,83 @@ export function killProcessGroupSync(
 
 // ---- 显式后台与读取 ----
 
-/** bash 一次执行（前台或形态 B 结算）的结果：text 给模型，blocked 供写拦截等待循环 */
-export interface BashRunResult { text: string; blocked: boolean; dirs: string[] }
+/** bash 一次执行（前台或形态 B 结算）的结果：text 给模型；blocked/dirs 为旧夹具兼容字段 */
+export type BashDenialKind = 'none' | 'approvable' | 'hard' | 'not-write';
+export interface BashRunResult {
+  text: string;
+  /** = denial === 'approvable'（兼容旧夹具） */
+  blocked: boolean;
+  /** = targets.map(t => t.canonical)（兼容旧夹具） */
+  dirs: string[];
+  denial: BashDenialKind;
+  targets: PermissionPathTarget[];
+}
+
+/** SandboxDenial → BashRunResult 的 denial 判别值 */
+function toBashDenialKind(denial: SandboxDenial): BashDenialKind {
+  switch (denial.kind) {
+    case 'approvable':
+      return 'approvable';
+    case 'hard-forbidden':
+      return 'hard';
+    case 'not-write':
+      return 'not-write';
+    case 'none':
+      return 'none';
+  }
+}
+
+/**
+ * bash 收尾与读取门控共用的分类入口：把 plan.tag / 写域 / 命令 / 输出 / 上下文交给
+ * 单一分类器 denial-classifier，产出兼容字段与固定提示（approvable 等待审批 / hard
+ * 硬边界提示 / 写拒绝无目标固定说明 / not-write 无提示）。
+ */
+export function classifyBashDenial(
+  tag: string,
+  writeScope: 'confined' | 'full-disk' | 'read-only',
+  command: string,
+  stderr: string,
+  stdout: string,
+  ctx: ToolContext,
+): { denial: BashDenialKind; targets: PermissionPathTarget[]; hint: string | null; classified: SandboxDenial } {
+  const classified = classifySandboxDenial({
+    tag,
+    command,
+    stderr,
+    stdout,
+    cwd: ctx.workspaceDir,
+    home: os.homedir(),
+    workspaceDir: ctx.workspaceDir,
+    writeScope,
+  });
+  const signatureMatched = hasSandboxDenialOutput(tag, stderr, stdout);
+  return {
+    denial: toBashDenialKind(classified),
+    targets: classified.kind === 'approvable' ? classified.targets : [],
+    hint: hintForDenial(classified, signatureMatched),
+    classified,
+  };
+}
+
+/** 从 tag 推导写域（后台命令登记时只带 tag；/fdw 即 full-disk） */
+function writeScopeFromTag(tag: string): 'confined' | 'full-disk' {
+  return /\/fdw(?:\/|$)/.test(tag) ? 'full-disk' : 'confined';
+}
+
+/** 从 denied 结果拼 bash 语义（旧夹具兼容字段齐备） */
+function denialResult(
+  text: string,
+  denial: BashDenialKind,
+  targets: PermissionPathTarget[],
+): BashRunResult {
+  return {
+    text,
+    blocked: denial === 'approvable',
+    dirs: targets.map((target) => target.canonical),
+    denial,
+    targets,
+  };
+}
 
 /** 等待轮询间隔（毫秒）：新输出 / 结束 / abort 的探测节奏 */
 const BG_READ_POLL_MS = 50;
@@ -306,8 +393,8 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * restartOf：写拦截放行后的重执行传入原命令编号——形态 C 的括号一段以
  * 「已获得授权并重新启动（原编号 …）。」开头（重执行另拿新编号、新日志目录）。
  */
-export async function spawnExplicitBackground(command: string, ctx: ToolContext, restartOf?: string): Promise<BashRunResult> {
-  const { plan, env } = await prepareShellSpawn(command, ctx);
+export async function spawnExplicitBackground(command: string, ctx: ToolContext, restartOf?: string, onceAllows?: PermissionPathAllow[]): Promise<BashRunResult> {
+  const { plan, env, writeScope } = await prepareShellSpawn(command, ctx, onceAllows);
   const isWin = process.platform === 'win32';
 
   // 日志目录独占创建：编号先于登记生成（newBgId 单点生成、随登记透传——设计
@@ -487,7 +574,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     // spawn 失败：照 bashOnce 的 error 路径结算成说明文本，不登记后台命令，
     // 日志目录用不上——删掉
     removeLogDir();
-    return { text: `shell 启动失败: ${spawnErrorMsg ?? '未知错误'}`, blocked: false, dirs: [] };
+    return denialResult(`shell 启动失败: ${spawnErrorMsg ?? '未知错误'}`, 'none', []);
   }
 
   // 窗口内启动进程退出：探进程组（win32 探不了进程组，groupAlive 恒 false →
@@ -507,26 +594,16 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
     if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
     if (!stdout && !stderr && exitCode === 0) parts.push('(无输出)');
-    // 写拦截检测：命中则返回 blocked + 归一 dirs（execute 外层负责上报与有界等待；
-    // hint 仍置尾——等待超时路径的 LLM 行动指引不变）。被拦路径只含自启动位置时不算
-    // 写拦截（授权卡放不开它），只附固定提示（2026-12-19 设计 §5.3；判定单点见
-    // sandbox-write-hint 的 decideWriteBlock，与 bashOnce 的 close 守卫体同一换法）
-    const decision = decideWriteBlock(plan.tag, command, stderr, stdout, ctx.workspaceDir, os.homedir());
-    if (decision.blocked) {
-      parts.push(WRITE_BLOCKED_HINT);
-    } else if (decision.protectedOnly) {
-      parts.push(PROTECTED_WRITE_HINT);
-    }
+    // 沙箱拒绝分类（单一分类器）：approvable → 等待审批提示并由 execute 外层走权限桥；
+    // hard → 硬边界固定提示不弹卡；写拒绝无目标 → 固定说明；D1 非写拒绝 → 原样输出。
+    const { denial, targets, hint } = classifyBashDenial(plan.tag, writeScope, command, stderr, stdout, ctx);
+    if (hint !== null) parts.push(hint);
     // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：与 bashOnce 的 close 守卫体
     // 同一换法——未允许 + 命中系统拒绝签名时追加在结果末尾（判定单点见 sandbox-open-hint）
     const openHint = openHintFor(plan.tag, stderr, stdout, 'bash');
     if (openHint !== null) parts.push(openHint);
     removeLogDir();
-    return {
-      text: parts.join('\n\n'),
-      blocked: decision.blocked,
-      dirs: decision.dirs,
-    };
+    return denialResult(parts.join('\n\n'), denial, targets);
   }
 
   // 形态 C：登记后台命令并返回编号与日志路径。不做写拦截检测——命令还在跑
@@ -562,7 +639,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   ];
   if (outHead.text) parts.push(`stdout:\n${outHead.text}${truncated ? '\n…(stdout 已截断)' : ''}`);
   if (errHead.text) parts.push(`stderr:\n${errHead.text}${truncated ? '\n…(stderr 已截断)' : ''}`);
-  return { text: parts.join('\n\n'), blocked: false, dirs: [] };
+  return denialResult(parts.join('\n\n'), 'none', []);
 }
 
 /**
@@ -673,12 +750,11 @@ export async function readBackground(
   let gateOutcome: BgReadGateOutcome | null = null;
   if (cmd.status === 'ended' && !cmd.endedChecked) {
     cmd.endedChecked = true;
-    const hit = detectWriteBlocked(
+    if (hasSandboxDenialOutput(
       cmd.sandboxTag,
       cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
       cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
-    );
-    if (hit) {
+    )) {
       gateOutcome = await gate(cmd);
       if (gateOutcome !== null && gateOutcome.kind === 'replace') return gateOutcome.text;
     }
@@ -708,12 +784,27 @@ export async function readBackground(
   // 运行中的读取（设计 §6.4）：命令未结束而输出里认得出签名时，段尾只追加一句
   // 提示——不置 endedChecked、不上报、不杀进程。检测对象与结束时同一口径：只看
   // 两条流的检测窗口（含 seedWindow 补进来的转后台之前那一段），不看命令文本。
-  if (cmd.status !== 'ended' && detectWriteBlocked(
-    cmd.sandboxTag,
-    cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
-    cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
-  )) {
-    text = `${text}\n\n${BG_RUNNING_WRITE_HINT}`;
+  if (cmd.status !== 'ended') {
+    const errWin = cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS);
+    const outWin = cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS);
+    if (hasSandboxDenialOutput(cmd.sandboxTag, errWin, outWin)) {
+      const classified = classifySandboxDenial({
+        tag: cmd.sandboxTag,
+        command: cmd.command,
+        stderr: errWin,
+        stdout: outWin,
+        cwd: ctx.workspaceDir,
+        home: os.homedir(),
+        workspaceDir: ctx.workspaceDir,
+        writeScope: writeScopeFromTag(cmd.sandboxTag),
+      });
+      if (classified.kind === 'hard-forbidden') {
+        text = `${text}\n\n${hardHintFor(classified.hard)}`;
+      } else if (classified.kind === 'approvable' || classified.kind === 'none') {
+        // 运行中只追加提示，不置 endedChecked、不调桥、不杀进程（D1 not-write 不附提示）
+        text = `${text}\n\n${BG_RUNNING_WRITE_HINT}`;
+      }
+    }
   }
   // 自启动位置的固定提示恒在末尾（设计 §5.3「结果末尾附一句固定提示」；整分支评审 M1）
   if (gateOutcome !== null) text = `${text}\n\n${gateOutcome.text}`;

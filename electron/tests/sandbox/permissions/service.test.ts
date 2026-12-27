@@ -6,7 +6,7 @@ import { __setElectronApisForTest } from '../../../src/main/electron-access';
 import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
 import { getHumanRequest, listPendingBySession } from '../../../src/main/storage/tasks/human-requests-repo';
 import { appendUserRule, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
-import { listPendingWriteBlocked, markSessionReadonly, setPermissionPendingHooks } from '../../../src/main/sandbox/write-blocked-emit';
+import { inspectEventBatch, listPendingWriteBlocked, markSessionReadonly, setPermissionPendingHooks } from '../../../src/main/sandbox/write-blocked-emit';
 import { PERMISSION_REQUEST_TYPE, PERMISSION_RESULT_TYPE, PERMISSION_WAIT_MS } from '../../../src/main/sandbox/permissions/protocol';
 import { setToolGateHumanSink, setToolGateRowSink, insertToolGateRow } from '../../../src/main/sandbox/permissions/gate-rows';
 import { clearSessionGrants } from '../../../src/main/sandbox/write-grant';
@@ -263,6 +263,24 @@ describe('权限服务', () => {
     await expect(promise).resolves.toMatchObject({ kind: 'deny' });
     expect(listSessionGrants('session-1')).toEqual([]);
     expect(listPendingPermissions('session-1')).toEqual([]);
+  });
+  it('在途权限申请使旧迟到兜底链跳过（hasPendingPermissionForStream 装配）', async () => {
+    addWindow();
+    registerPermissionIpc();
+    const promise = requestPermission(input());
+    expect(hasPendingPermissionForStream('stream-1')).toBe(true);
+    const start = { id: 'ev-start', messageId: 'message-1', seq: 1, eventType: 'tool_call_start', payload: { callId: 'call-1', toolName: 'bash', args: { command: 'true >> ~/.zshrc' } }, createdAt: Date.now() };
+    const result = {
+      id: 'ev-result', messageId: 'message-1', seq: 2, eventType: 'tool_call_result',
+      payload: {
+        callId: 'call-1', toolName: 'bash', success: false,
+        result: 'exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n/bin/bash: /tmp/none/.zshrc: Operation not permitted',
+      },
+      createdAt: Date.now(),
+    };
+    expect(inspectEventBatch([start, result] as unknown as Parameters<typeof inspectEventBatch>[0])).toBeNull();
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(promise).resolves.toMatchObject({ kind: 'deny' });
   });
   it('所有窗口推送失败时拒绝并过期请求行', async () => {
     windows.push({ isDestroyed: () => false, webContents: { send: vi.fn(() => { throw new Error('窗口已关闭'); }) } });
