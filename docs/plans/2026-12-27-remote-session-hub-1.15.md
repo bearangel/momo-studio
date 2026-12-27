@@ -49,7 +49,7 @@
 **Interfaces:**
 - Produces（全部从 `momo-hub-protocol` 导出，名字与数值逐字照设计稿 §4.2）：
   - `SESSION_RPC = { send: 'session.send', stop: 'session.stop', events: 'session.events' } as const`、`RPC.session`
-  - `SESSION_RPC_REQUIRED_MINOR = 15`、`SESSION_SEND_BODY_MAX = 32 * 1024`、`SESSION_EVENTS_PAGE_MAX = 500`、`SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024`、`SESSION_EVENTS_PAGE_ENVELOPE_MAX = 2_621_440`、`SESSION_HEAD_BODY_MAX = 512 * 1024`、`SESSION_EVENT_WIRE_MAX = 2 * 1024 * 1024`、`SESSION_AGENTS_MAX = 64`
+  - `SESSION_RPC_REQUIRED_MINOR = 15`、`SESSION_SEND_BODY_MAX = 32 * 1024`、`SESSION_EVENTS_PAGE_MAX = 500`、`SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024`、`SESSION_EVENTS_PAGE_ENVELOPE_MAX = 2_621_440`、`SESSION_HEAD_BODY_MAX = 512 * 1024`、`SESSION_EVENT_WIRE_MAX = 2 * 1024 * 1024`、`SESSION_AGENTS_MAX = 64`、`SESSION_EVENTS_FORWARD_TIMEOUT_MS = 30_000`、`SESSION_CONTROL_FORWARD_TIMEOUT_MS = 15_000`（hub 转发 `session.events` / `send·stop` 的缺省超时；studio 引擎的请求超时按它推导，见 Task 8）
   - 类型 `SessionRemoteAgent`、`SessionFromNode`、`SessionSendReq / Res`、`SessionStopReq / Res`、`SessionEventsReq / Res`、`SessionEventWire`、`SessionMessageHead`（含 `bodyTruncated?: boolean`）
   - `METHOD_REQUIRED_MINOR[RPC.session.send | stop | events] = 15`；`PROTOCOL_VERSION = '1.15.0'`
 
@@ -70,6 +70,8 @@ it('线上上限常量与设计稿一致', () => {
   expect(SESSION_EVENT_WIRE_MAX).toBe(2 * 1024 * 1024);
   expect(SESSION_AGENTS_MAX).toBe(64);
   expect(SESSION_SEND_BODY_MAX).toBe(32 * 1024);
+  expect(SESSION_EVENTS_FORWARD_TIMEOUT_MS).toBe(30_000);
+  expect(SESSION_CONTROL_FORWARD_TIMEOUT_MS).toBe(15_000);
 });
 ```
 并在 `protocol-catalog.test.ts` 增一条**既有门槛快照锁**：`METHOD_REQUIRED_MINOR` 里去掉三个 `session.*` 键后，与改前全表逐项相等（改前先跑一段脚本把当前表打印出来，原样贴进测试当快照）。
@@ -99,7 +101,7 @@ it('线上上限常量与设计稿一致', () => {
   }
   export function isSessionRpcMethod(method: string): boolean
   ```
-  `HubServerOptions` 加 `sessionForwardTimeoutMs?: number`。缺省超时：`session.events` 30_000，`send / stop` 15_000（具名常量导出供测试断言）。
+  `HubServerOptions` 加 `sessionForwardTimeoutMs?: number`。缺省超时取协议常量 `SESSION_EVENTS_FORWARD_TIMEOUT_MS`（30 秒）与 `SESSION_CONTROL_FORWARD_TIMEOUT_MS`（15 秒）；测试注入的 `forwardTimeoutMs` 同时覆盖两者。
 
 - [ ] **Step 1: 写失败的测试**（`session.test.ts`；夹具：L 组长建 lf 组、W 入组；L `task.delegate` 给 W；W `report(taskId, { status: 'running', sessionId, progress: {...} })` 回填会话）
 
@@ -166,8 +168,8 @@ it('日志不带正文：授权失败 / 超时 / 离线结算三条 warn 的参�
 - Test: `electron/tests/hub/session-events-parse.test.ts`（增补）、`electron/tests/hub/session-wire-sync.test.ts`（新建）
 
 **Interfaces:**
-- Produces（与 Task 1 逐字一致）：`SESSION_EVENTS_PAGE_ENVELOPE_MAX`、`SESSION_HEAD_BODY_MAX`、`SESSION_EVENT_WIRE_MAX`、`SESSION_AGENTS_MAX`；`SessionSendReq / SessionStopReq / SessionEventsReq` 加 `fromNodeId?: string`；`SessionMessageHead` 加 `bodyTruncated?: boolean`（解析器：布尔或缺失，其它类型 → malformed）。
-- `session-wire-sync.test.ts`：从 `'momo-hub-protocol'` 动态取上述常量与 `SESSION_RPC / SESSION_RPC_REQUIRED_MINOR / SESSION_EVENTS_PAGE_MAX / SESSION_EVENTS_PAGE_BYTES_MAX / SESSION_SEND_BODY_MAX`，任一取不到（pin < 1.15）→ 整文件 `describe.skip` 并 `console.info` 一行说明；取得到则逐项 `toBe` 镜像值。
+- Produces（与 Task 1 逐字一致）：`SESSION_EVENTS_PAGE_ENVELOPE_MAX`、`SESSION_HEAD_BODY_MAX`、`SESSION_EVENT_WIRE_MAX`、`SESSION_AGENTS_MAX`、`SESSION_EVENTS_FORWARD_TIMEOUT_MS`、`SESSION_CONTROL_FORWARD_TIMEOUT_MS`；`SessionSendReq / SessionStopReq / SessionEventsReq` 加 `fromNodeId?: string`；`SessionMessageHead` 加 `bodyTruncated?: boolean`（解析器：布尔或缺失，其它类型 → malformed）。
+- `session-wire-sync.test.ts`：从 `'momo-hub-protocol'` 动态取上述常量（含两个转发超时）与 `SESSION_RPC / SESSION_RPC_REQUIRED_MINOR / SESSION_EVENTS_PAGE_MAX / SESSION_EVENTS_PAGE_BYTES_MAX / SESSION_SEND_BODY_MAX`，任一取不到（pin < 1.15）→ 整文件 `describe.skip` 并 `console.info` 一行说明；取得到则逐项 `toBe` 镜像值。
 
 - [ ] **Step 1: 写失败的测试** — 解析器：`bodyTruncated: true` 通过且字段保留；`bodyTruncated: 'yes'` → `malformed`。同步锁文件在当前 pin 下 skip（跑一遍确认是 skip 不是 fail）。
 - [ ] **Step 2: 跑测试确认失败** — `cd electron && node scripts/test.mjs tests/hub/session-events-parse.test.ts`。
@@ -249,7 +251,7 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 
 **Interfaces:**
 - `RemoteSessionEnginePorts.hubRequest(method: string, payload: unknown, timeoutMs?: number): Promise<unknown>`
-- 导出常量 `SESSION_EVENTS_RPC_TIMEOUT_MS = 35_000`、`SESSION_CONTROL_RPC_TIMEOUT_MS = 20_000`（住 `remote-session-engine.ts`）。
+- 导出常量 `SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000`（35 秒）、`SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000`（20 秒）——住 `remote-session-engine.ts`，按 `session-wire.ts` 镜像的协议常量推导，不写死数字（「studio 恒高于 hub」是机械关系）。
 
 - [ ] **Step 1: 写失败的测试** — `session.events` 的调用第三参为 35_000，`session.send / stop` 为 20_000；假计时器下 34 秒返回的页不算超时。
 - [ ] **Step 2: 跑测试确认失败**。
