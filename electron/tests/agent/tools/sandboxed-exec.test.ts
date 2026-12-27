@@ -14,6 +14,8 @@ import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings'
 import { execSandboxed } from '../../../src/main/agent/tools/shared/sandboxed-exec';
 import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import { OPEN_EXTERNAL_HINT_RUN_JS } from '../../../src/main/agent/tools/sandbox-open-hint';
+import { closeDb, runMigrations } from '../../../src/main/storage/db';
+import { appendUserRule } from '../../../src/main/sandbox/permissions/store';
 
 // 登录 shell PATH 探测替身（进程边界 mock，momo-test-rules）：探测结果钉为
 // 确定目录，mergePathEntries 保留真实实现（与 shell-tools.test.ts 同形）。
@@ -27,8 +29,14 @@ const NODE = process.execPath;
 // electron 二进制，该 env 使其以 node 模式启动——协议由本测试锁定。
 const ENV = { ELECTRON_RUN_AS_NODE: '1' };
 const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-sbxexec-'));
+let dataDir = '';
+let previousDataDir: string | undefined;
 
 beforeEach(() => {
+  previousDataDir = process.env.AP_USER_DATA_DIR;
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-sbxexec-data-'));
+  process.env.AP_USER_DATA_DIR = dataDir;
+  runMigrations();
   __setSandboxSettingsForTest({ mode: 'permissive', networkPolicy: 'deny', writePolicy: 'confined' });
   __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测钉 plain', windowsShell: null, executionPolicy: null, probedAt: 0 });
 });
@@ -36,6 +44,10 @@ beforeEach(() => {
 afterEach(() => {
   __setSandboxStateForTest(null);
   __setSandboxSettingsForTest(null);
+  closeDb();
+  if (previousDataDir === undefined) delete process.env.AP_USER_DATA_DIR;
+  else process.env.AP_USER_DATA_DIR = previousDataDir;
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe('execSandboxed（plain 路径行为锁）', () => {
@@ -186,7 +198,7 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
 
 // ═══ 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）═══
 // run_js 通道在 stderr 尾部附只指向设置的变体（OPEN_EXTERNAL_HINT_RUN_JS）——结果形状不变。
-// 本通道没有会话上下文，是否已允许只看全局 openExternalPolicy === 'always'（tag 带 /open）。
+// 本通道没有会话上下文，是否已允许只看全局权限规则（tag 带 /open）。
 describe('execSandboxed × 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）', () => {
   const itSeatbelt = process.platform === 'darwin' ? it : it.skip;
   beforeEach(() => {
@@ -207,8 +219,8 @@ describe('execSandboxed × 打开外部应用未获同意的提示（2026-12-24 
     expect(r.stderr.indexOf('kLSNoExecutableErr')).toBeLessThan(r.stderr.indexOf(OPEN_EXTERNAL_HINT_RUN_JS));
   });
 
-  itSeatbelt('run_js：已允许（全局 always，tag 带 /open）且 stderr 命中 → 不追加', async () => {
-    __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always' });
+  itSeatbelt('run_js：全局规则允许（tag 带 /open）且 stderr 命中 → 不追加', async () => {
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     const r = await run(HIT_SCRIPT);
     expect(r.spawnTag).toContain('seatbelt/net-off/open');
     expect(r.stderr).toContain('kLSNoExecutableErr');

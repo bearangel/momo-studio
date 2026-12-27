@@ -11,7 +11,7 @@
 import { logger } from '../logger';
 import { loadElectronApis } from '../electron-access';
 import { getSandboxSettings } from './settings';
-import { updateGlobalSettings } from '../settings/crud';
+import { appendUserRule, readUserRulesDoc } from './permissions/store';
 import { grantSessionOpen, isSessionOpenGranted } from './open-grant';
 import { isOpenExternalAllowed } from './open-state';
 import { isReadonlySession } from './write-blocked-emit';
@@ -131,7 +131,8 @@ function deliverResult(
 
 function isGlobalAlways(): boolean {
   try {
-    return getSandboxSettings().openExternalPolicy === 'always';
+    getSandboxSettings();
+    return isOpenExternalAllowed(null);
   } catch (err) {
     // 读失败按「需要时询问」处理（fail-safe 方向：仍然弹卡，不让请求静默放行）
     logger.warn('打开外部应用申请读取沙箱设置失败', { error: errorText(err) });
@@ -159,7 +160,7 @@ function safeGetSession(sessionId: string): SessionRow | null {
 
 function safeSessionGranted(sessionId: string): boolean {
   try {
-    return isSessionOpenGranted(sessionId);
+    return isSessionOpenGranted(sessionId) && isOpenExternalAllowed(sessionId);
   } catch (err) {
     logger.warn('打开外部应用申请读取会话授权失败', { sessionId, error: errorText(err) });
     return false;
@@ -205,10 +206,11 @@ function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenEx
  * allowed/always/already 且不写第二份状态。写入失败时抛出（调用方不结算，在途保留可重试）。
  */
 function outcomeForChoice(e: PendingEntry, choice: OpenExternalChoice): OpenExternalOutcome {
+  if (readUserRulesDoc().rules.some((rule) => rule.type === 'open_external' && rule.effect === 'deny')) return failure('denied', '打开外部应用已被权限规则拒绝。');
   if (isGlobalAlways()) return allowed('always', true);
   if (choice === 'deny') return failure('denied');
   if (choice === 'always') {
-    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     return allowed('always', false);
   }
   // choice === 'session'：只在会话归属解析成功时可用
@@ -290,6 +292,16 @@ export async function handleOpenExternalRequest(
   const canSession = sessionId !== null;
 
   // 3. 已经允许就不再弹卡
+  try {
+    if (readUserRulesDoc().rules.some((rule) => rule.type === 'open_external' && rule.effect === 'deny')) {
+      deliverResult(send, requestId, failure('denied', '打开外部应用已被权限规则拒绝。'));
+      return true;
+    }
+  } catch (err) {
+    logger.warn('打开外部应用申请读取拒绝规则失败', { error: errorText(err) });
+    deliverResult(send, requestId, failure('denied', '无法读取权限规则，已按拒绝处理。'));
+    return true;
+  }
   if (isGlobalAlways()) {
     deliverResult(send, requestId, allowed('always', true));
     return true;

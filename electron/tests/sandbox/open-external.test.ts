@@ -56,6 +56,7 @@ import {
   listSessionOpenGrants,
 } from '../../src/main/sandbox/open-grant';
 import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
+import { appendUserRule, ensureLegacyPermissionMigration, readUserRulesDoc, removeUserRuleById } from '../../src/main/sandbox/permissions/store';
 import { getSandboxSettings } from '../../src/main/sandbox/settings';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { markSessionReadonly } from '../../src/main/sandbox/write-blocked-emit';
@@ -195,7 +196,7 @@ describe('open-external-protocol 归属与规范化边界（控制者裁定）',
 });
 
 describe('isOpenExternalAllowed 有效态单点（M3）', () => {
-  it('全局 always → true（含 null 会话）；request 下只看该会话的授权键', () => {
+  it('迁移完成后旧全局字段不再决定授权', () => {
     expect(isOpenExternalAllowed(null)).toBe(false);
     expect(isOpenExternalAllowed('sess-1')).toBe(false);
     grantSessionOpen('sess-1');
@@ -203,8 +204,22 @@ describe('isOpenExternalAllowed 有效态单点（M3）', () => {
     expect(isOpenExternalAllowed('sess-2')).toBe(false);
     expect(isOpenExternalAllowed(null)).toBe(false);
     updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    expect(isOpenExternalAllowed(null)).toBe(false);
+    expect(isOpenExternalAllowed('sess-2')).toBe(false);
+  });
+  it('迁移后永久批准写规则，撤销规则后不再允许', async () => {
+    ensureLegacyPermissionMigration();
+    expect(readUserRulesDoc().rules).toEqual([]);
+    addWindow();
+    seedChat('ss-1', 'sess-1');
+    await handleOpenExternalRequest(commitRequest(), CTX, vi.fn());
+    await __resolveOpenForTest('req-1', 'always');
+    const rule = readUserRulesDoc().rules.find((r) => r.type === 'open_external' && r.effect === 'allow');
+    expect(rule?.id).toBeTruthy();
     expect(isOpenExternalAllowed(null)).toBe(true);
-    expect(isOpenExternalAllowed('sess-2')).toBe(true);
+    if (!rule?.id) throw new Error('永久规则缺失');
+    expect(removeUserRuleById(rule.id)).toBe(true);
+    expect(isOpenExternalAllowed(null)).toBe(false);
   });
 });
 
@@ -246,6 +261,17 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     await handleOpenExternalRequest(commitRequest(), CTX, send);
     expect(w.webContents.send).not.toHaveBeenCalled();
     expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: true });
+  });
+
+  it('显式拒绝优先于已有会话授权，不得静默回报已允许', async () => {
+    seedChat('ss-1', 'sess-1');
+    grantSessionOpen('sess-1');
+    appendUserRule({ type: 'open_external', effect: 'deny' });
+    const w = addWindow();
+    const send = vi.fn();
+    await handleOpenExternalRequest(commitRequest(), CTX, send);
+    expect(lastResult(send).outcome).toMatchObject({ ok: false, reason: 'denied' });
+    expect(w.webContents.send).not.toHaveBeenCalled();
   });
 
   it('只读委派会话 → 回 readonly，不弹卡', async () => {
@@ -313,14 +339,14 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     expect('reason' in card).toBe(false);
   });
 
-  it('点「永久允许」→ 全局设置变 always，会话键不写', async () => {
+  it('点「永久允许」→ 写全局规则，会话键不写', async () => {
     seedChat('ss-1', 'sess-1');
     addWindow();
     const send = vi.fn();
     await handleOpenExternalRequest(commitRequest(), CTX, send);
     await expect(__resolveOpenForTest('req-1', 'always')).resolves.toEqual({ skipped: false });
     expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'always', already: false });
-    expect(getSandboxSettings().openExternalPolicy).toBe('always');
+    expect(isOpenExternalAllowed(null)).toBe(true);
     expect(isSessionOpenGranted('sess-1')).toBe(false);
     expect(kvCountLike('sandbox_open_grant_session_')).toBe(0);
   });
@@ -365,7 +391,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     // 第二次答复（换成 always）必须被忽略，且不得写全局设置
     await expect(__resolveOpenForTest('req-1', 'always')).resolves.toEqual({ skipped: true });
     expect(getSandboxSettings().openExternalPolicy).toBe('request');
-    expect(kvCountLike('sandbox_open_grant_session_')).toBe(1);
+    expect(kvCountLike('permission_grant_session_')).toBe(1);
     // 只有一次结果回写
     const results = send.mock.calls.filter(
       (c) => (c[0] as { type?: unknown } | undefined)?.type === OPEN_EXTERNAL_RESULT_TYPE,
@@ -534,7 +560,7 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     await handleOpenExternalRequest(commitRequest({ requestId: 'req-1', streamSessionId: 'ss-1' }), CTX, send1);
     await handleOpenExternalRequest(commitRequest({ requestId: 'req-2', streamSessionId: 'ss-2' }), CTX, send2);
     await handleOpenExternalRequest(commitRequest({ requestId: 'req-3', streamSessionId: 'ss-3' }), CTX, send3);
-    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     // 无论点哪个按钮，都按真实状态回 allowed/always/already，不写会话键
     await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
     await expect(__resolveOpenForTest('req-2', 'deny')).resolves.toEqual({ skipped: false });
@@ -557,20 +583,21 @@ describe('handleOpenExternalRequest 处理顺序与授权落地', () => {
     grantSessionOpen('sess-1');
     getDb()
       .prepare("UPDATE kv_store SET updated_at = '2000-01-01 00:00:00' WHERE key = ?")
-      .run('sandbox_open_grant_session_sess-1');
+      .run('permission_grant_session_sess-1');
     const before = getDb()
       .prepare('SELECT value, updated_at FROM kv_store WHERE key = ?')
-      .get('sandbox_open_grant_session_sess-1');
-    expect(before).toEqual({ value: '1', updated_at: '2000-01-01 00:00:00' });
+      .get('permission_grant_session_sess-1') as { value: string; updated_at: string };
+    expect(JSON.parse(before.value)).toMatchObject([{ resource: { kind: 'open_external' } }]);
+    expect(before.updated_at).toBe('2000-01-01 00:00:00');
 
     await expect(__resolveOpenForTest('req-1', 'session')).resolves.toEqual({ skipped: false });
     expect(lastResult(send).outcome).toEqual({ ok: true, kind: 'allowed', scope: 'session', already: true });
     const after = getDb()
       .prepare('SELECT value, updated_at FROM kv_store WHERE key = ?')
-      .get('sandbox_open_grant_session_sess-1');
+      .get('permission_grant_session_sess-1');
     // 幂等：已授权不再 upsert，updated_at 保持原值（不再刷新授权时间）
     expect(after).toEqual(before);
-    expect(kvCountLike('sandbox_open_grant_session_')).toBe(1);
+    expect(kvCountLike('permission_grant_session_')).toBe(1);
     expect(settledPayloads(w)).toEqual([{ requestId: 'req-1' }]);
   });
 

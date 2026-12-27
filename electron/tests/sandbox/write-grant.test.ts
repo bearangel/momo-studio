@@ -60,9 +60,9 @@ describe('write-grant 存储（spec §3/§4）', () => {
   it('KV 持久：落库形状为 JSON 数组（重启语义）', () => {
     grantWriteDirs('session', 's-1', ['/tmp/x']);
     const row = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key = 'sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key = 'permission_grant_session_s-1'")
       .get() as { value: string };
-    expect(JSON.parse(row.value)).toEqual(['/tmp/x']);
+    expect(JSON.parse(row.value)).toMatchObject([{ effect: 'allow', resource: { kind: 'file_write', path: '/tmp/x' }, match: 'subtree' }]);
   });
 
   it('listWorkspaceGrants 列出全部工作空间授权', () => {

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getSandboxState } from './probe';
 import { getSandboxSettings } from './settings';
+import { isOpenExternalAllowed } from './open-state';
 import { buildPolicy } from './policy';
 import { buildBwrapArgs } from './linux';
 import { renderSeatbeltProfile } from './macos';
@@ -123,9 +124,8 @@ export function resolveShellSpawn(
 export function resolveSandboxedSpawn(workspaceDir: string, argv: string[]): SpawnPlan {
   if (argv.length === 0) throw new Error('resolveSandboxedSpawn: argv 不能为空');
   const settings = getSandboxSettings();
-  // 打开外部应用（2026-12-24 设计 §5.3）：run_js 通道没有会话上下文，只跟随全局
-  // always（会话授权不在本通道生效）
-  const allowOpenExternal = settings.openExternalPolicy === 'always';
+  // run_js 没有会话或工作空间上下文，只按全局权限规则决定。
+  const allowOpenExternal = isOpenExternalAllowed(null, null);
   const policy = buildPolicy(workspaceDir, false, [], settings.writePolicy, allowOpenExternal);
   if (process.platform === 'win32') {
     // Windows 无 OS 沙箱（与 resolveShellSpawn win32 分支同基线）：直跑 + tag 标注

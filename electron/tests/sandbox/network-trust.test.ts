@@ -32,6 +32,7 @@ import {
 } from '../../src/main/sandbox/write-grant';
 import { grantSessionOpen } from '../../src/main/sandbox/open-grant';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { addPermissionGrant } from '../../src/main/sandbox/permissions/store';
 
 /** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined）；
  * 2026-12-24 起含 openExternalPolicy（默认 request） */
@@ -229,10 +230,23 @@ describe('effective extraDirs 子链流合成（P1-3，2026-10-15）', () => {
   });
 });
 
-// === 2026-12-24 打开外部应用同意（设计 §5.1/§5.3）：有效态 = 全局 always ∪ 会话授权 ===
+// 打开外部应用有效态：用户规则与会话授权。
 describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
-  it('全局 always → openExternal: true', async () => {
-    __setSandboxSettingsForTest(settings('strict', 'allow', 'always'));
+  it('工作空间授权经真实会话归属或载荷回退传递，其他空间不受影响', async () => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('ws-open', '测试', '/tmp/none', 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s-ws-open', 'ws-open', '测试', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('m-ws-open', 's-ws-open', 'agent-x', 'message', '', 'ss-ws-open', Date.now(), Date.now());
+    addPermissionGrant('workspace', 'ws-open', { effect: 'allow', resource: { kind: 'open_external' } });
+    const call = (streamSessionId: string, workspaceId?: string) => handleNetTrustOp({ type: 'net-trust-op', requestId: 'ws-open', op: 'effective', streamSessionId, ...(workspaceId ? { workspaceId } : {}) });
+    expect(await call('ss-ws-open')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await call('ss-missing', 'ws-open')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await call('ss-missing', 'ws-other')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await call('ss-ws-open', 'ws-other')).toMatchObject({ ok: true, payload: { openExternal: true } });
+  });
+  it('全局允许规则 → openExternal: true', async () => {
+    const { appendUserRule } = await import('../../src/main/sandbox/permissions/store');
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     const r = await handleNetTrustOp({
       type: 'net-trust-op', requestId: 'open-always', op: 'effective', streamSessionId: SSN,
     });

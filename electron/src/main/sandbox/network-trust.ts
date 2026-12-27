@@ -18,14 +18,13 @@
 // 子进程执行，策略读取必须代理回主进程（子进程不可见 DB 单例）。
 //
 // 2026-12-24 打开外部应用同意（设计 §5.1/§5.3）：effective 载荷新增 openExternal。
-// 有效态单一判定点：允许 = 全局 openExternalPolicy === 'always'，或该命令所属的
-// 聊天会话有会话授权（isSessionOpenGranted；子链流经 resolveStreamOwner 解析到同一
-// 聊天会话，所以「本会话允许」覆盖它派发的子 agent）。
+// 有效态单一判定点按全局规则、会话授权与工作空间授权求值。
 import { getSandboxSettings } from './settings';
 import type { SandboxWritePolicy } from './types';
 import { getGrantedDirs } from './write-grant';
 import { isOpenExternalAllowed } from './open-state';
 import { resolveStreamOwner } from '../storage/messages/repo';
+import { getSession } from '../storage/sessions/repo';
 
 export type { NetworkPolicy } from './settings';
 export type { SandboxWritePolicy } from './types';
@@ -84,8 +83,11 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // resolveStreamOwner 对 dispatch 子链流也能解出 sessionId，子链的 covered
     // 轮询才能查到 session 层授权（旧 getLatest 对子链恒 null → 授权了也白授）。
     let sessionId: string | null = null;
+    let workspaceId = parsed.workspaceId ?? null;
     try {
-      sessionId = resolveStreamOwner(parsed.streamSessionId)?.sessionId ?? null;
+      const owner = resolveStreamOwner(parsed.streamSessionId);
+      sessionId = owner?.sessionId ?? null;
+      if (sessionId) workspaceId = getSession(sessionId)?.workspaceId ?? owner?.workspaceId ?? workspaceId;
     } catch {
       sessionId = null;
     }
@@ -93,10 +95,8 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // hard-gate §4.1 的三层合成回退两层——会话 ∪ 工作空间。授权卡按实际
     // 被拦目录授权，预置机制无存在必要）。字段形状不变。
     const extraDirs = getGrantedDirs(sessionId, parsed.workspaceId ?? null);
-    // 打开外部应用有效态（2026-12-24 设计 §5.1 单点判定）：全局 always ∪ 会话授权
-    // （sandbox/open-state.ts 的 isOpenExternalAllowed——与 open-external.ts 共用）。
-    // 会话解析失败（streamSessionId 查不到消息行）时 sessionId 为 null → 只看全局。
-    const openExternal = isOpenExternalAllowed(sessionId);
+    // 优先采用真实会话的工作空间；无会话归属时兼容请求载荷中的工作空间。
+    const openExternal = isOpenExternalAllowed(sessionId, workspaceId);
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
     return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal } };
   } catch (err) {

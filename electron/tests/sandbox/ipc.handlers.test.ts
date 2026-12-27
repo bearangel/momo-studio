@@ -242,14 +242,14 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     const grant = ipcHandlers.get('sandbox:grantWrite') as (e: unknown, a: unknown) => void;
     grant(null, { scope: 'session', key: 's-1', dirs: ['/tmp/grant-a'] });
     const row = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_s-1'")
       .get() as { value: string };
-    expect(JSON.parse(row.value)).toEqual(['/tmp/grant-a']);
+    expect(JSON.parse(row.value)).toMatchObject([{ resource: { kind: 'file_write', path: '/tmp/grant-a' }, match: 'subtree' }]);
     const revoke = ipcHandlers.get('sandbox:revokeWrite') as (e: unknown, a: unknown) => void;
     revoke(null, { scope: 'session', key: 's-1', dir: '/tmp/grant-a' });
     // revoke 是数组过滤写回——行以 '[]' 残留（空行无害，授权读取语义等价空）
     const after = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_s-1'")
       .get() as { value: string };
     expect(JSON.parse(after.value)).toEqual([]);
   });
@@ -260,7 +260,7 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     expect(() => grant(null, { scope: 'session', key: '', dirs: ['/tmp/a'] })).toThrow();
     expect(() => grant(null, { scope: 'session', key: 'k', dirs: ['/tmp/a', 42] })).toThrow();
     expect(
-      getDb().prepare("SELECT COUNT(*) c FROM kv_store WHERE key LIKE 'sandbox_write_grant_%'").get(),
+      getDb().prepare("SELECT COUNT(*) c FROM kv_store WHERE key LIKE 'sandbox_write_grant_%' OR key LIKE 'permission_grant_%'").get(),
     ).toEqual({ c: 0 });
   });
 
@@ -286,9 +286,9 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     // 授权本身照常落 KV（恢复路径交给等待循环轮询）
     expect(
       JSON.parse(
-        (getDb().prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_sess-wake'").get() as { value: string }).value,
+        (getDb().prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_sess-wake'").get() as { value: string }).value,
       ),
-    ).toEqual(['/tmp/wake-a']);
+    ).toMatchObject([{ resource: { kind: 'file_write', path: '/tmp/wake-a' }, match: 'subtree' }]);
   });
 
   it('sandbox:listWriteGrants 列出全部工作空间持久授权（spec §8）', () => {
