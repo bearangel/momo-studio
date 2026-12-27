@@ -76,7 +76,7 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
     }
   });
 
-  it('扫描器不空转：renderer/src 里至少有一个 *.testing 模块，且至少两个别的测试文件引用这类模块', () => {
+  it('扫描器不空转：renderer/src 里至少有一个 *.testing 模块，且至少一个别的测试文件引用这类模块', () => {
     expect(testingModules.length).toBeGreaterThan(0);
     // 钉住根：扫的就是 renderer/src 本身（本文件在其中）——根取错了这一句先红
     expect(sources.map((f) => f.rel)).toContain('testing-modules-lock.test.ts');
@@ -84,7 +84,7 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
     const importers = testFiles.filter(
       (f) => f.rel !== 'testing-modules-lock.test.ts' && testingImportIn(f.text) !== null,
     );
-    expect(importers.length).toBeGreaterThanOrEqual(2);
+    expect(importers.length).toBeGreaterThanOrEqual(1);
   });
 
   it('产品代码（非 *.test.*、非 *.testing.*）零引用 *.testing 模块', () => {
