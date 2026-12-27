@@ -27,7 +27,7 @@ describe('受保护配置', () => {
     fs.rmSync(isolatedHome, { recursive: true, force: true });
   });
   it('固定清单与祖先顺序不变，文件和目录各有匹配模式', () => {
-    const home = '/home/test';
+    const home = '/private/tmp/momo-protected-home-test';
     const parts = ['Library/LaunchAgents', '.zshenv', '.zprofile', '.zshrc', '.zlogin', '.zlogout', '.bashrc', '.bash_profile', '.bash_login', '.profile', '.kshrc', '.tcshrc', '.cshrc', '.login', '.config/fish/config.fish', '.config/fish/conf.d', '.config/fish/functions', '.config/fish/completions', '.curlrc', '.inputrc', '.xonshrc', '.config/nushell'];
     expect(autostartProtectedPaths(home)).toEqual(parts.map((p) => path.join(home, ...p.split('/'))));
     expect(autostartProtectedAncestorDirs(home)).toEqual([home, path.join(home, 'Library'), path.join(home, '.config'), path.join(home, '.config/fish')]);
@@ -54,15 +54,15 @@ describe('受保护配置', () => {
       expect(resolveWorkspaceGitProtectedPaths(repo)).toEqual([path.join(realRepo, 'custom-hooks'), path.join(realRepo, '.git/config')]);
       git('config', 'core.hooksPath', 'config');
       const missing = resolveWorkspaceGitProtectedPaths(repo);
-      expect(protectedConfigEntries('/home/test', missing)).toContainEqual({ path: path.join(realRepo, 'config'), match: 'subtree' });
-      expect(isProtectedConfigPath(path.join(realRepo, 'config', 'pre-commit'), '/home/test', missing)).toBe(true);
+      expect(protectedConfigEntries('/private/tmp/momo-protected-home-test', missing)).toContainEqual({ path: path.join(realRepo, 'config'), match: 'subtree' });
+      expect(isProtectedConfigPath(path.join(realRepo, 'config', 'pre-commit'), '/private/tmp/momo-protected-home-test', missing)).toBe(true);
       fs.mkdirSync(path.join(repo, 'config'));
       const paths = resolveWorkspaceGitProtectedPaths(repo);
       expect(paths).toEqual([path.join(realRepo, 'config'), path.join(realRepo, '.git/config')]);
-      const entries = protectedConfigEntries('/home/test', paths);
+      const entries = protectedConfigEntries('/private/tmp/momo-protected-home-test', paths);
       expect(entries).toContainEqual({ path: path.join(realRepo, 'config'), match: 'subtree' });
       expect(entries).toContainEqual({ path: path.join(realRepo, '.git/config'), match: 'exact' });
-      expect(isProtectedConfigPath(path.join(realRepo, 'config', 'pre-commit'), '/home/test', paths)).toBe(true);
+      expect(isProtectedConfigPath(path.join(realRepo, 'config', 'pre-commit'), '/private/tmp/momo-protected-home-test', paths)).toBe(true);
       expect(resolveWorkspaceGitProtectedPaths(tmp)).toEqual([]);
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
@@ -98,7 +98,7 @@ describe('受保护配置', () => {
   });
 
   it('受保护配置祖先 / 根目录（Critical 1）：autostartProtectedAncestorDirs 规范路径 + `/`，精确相等匹配', () => {
-    const home = '/home/test';
+    const home = '/private/tmp/momo-protected-home-test';
     expect(protectedConfigAncestorPaths(home)).toEqual([
       canonicalPath(home),
       canonicalPath(path.join(home, 'Library')),
@@ -116,7 +116,7 @@ describe('受保护配置', () => {
   });
 
   it('workspaceProtectedPaths 不参与反向判定：git 仓库工作空间根不是受保护条目/祖先（Critical 1）', () => {
-    const home = '/home/test';
+    const home = '/private/tmp/momo-protected-home-test';
     const ws = '/repo/project';
     const protectedPaths = [`${ws}/.git/hooks`, `${ws}/.git/config`];
     expect(isProtectedConfigPath(ws, home, protectedPaths)).toBe(false);
