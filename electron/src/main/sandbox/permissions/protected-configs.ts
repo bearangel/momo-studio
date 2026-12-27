@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { foldForCompare } from './hard-boundaries';
+import { canonicalPath } from './canonical-path';
 
 export interface ProtectedConfigEntry { path: string; match: 'exact' | 'subtree' }
 export function autostartProtectedPaths(home: string): string[] {
@@ -45,17 +46,16 @@ export function protectedConfigEntries(home: string, workspaceProtectedPaths: st
 }
 function workspaceMatch(p: string): 'exact' | 'subtree' {
   try { return fs.statSync(p).isDirectory() ? 'subtree' : 'exact'; } catch {
-    // 不存在时字符串接口不含用途：名为 config 的 hooks 目录无法与配置文件区分。
-    return path.basename(p) === 'config' ? 'exact' : 'subtree';
+    // 路径不存在或不可访问时无法区分用途，保守保护整棵子树。
+    return 'subtree';
   }
 }
-function canonical(p: string): string { try { return fs.realpathSync(p); } catch { return path.resolve(p); } }
 export function isProtectedConfigPath(raw: string, home: string, workspaceProtectedPaths: string[] = []): boolean {
-  const p = foldForCompare(canonical(raw));
-  const realHome = canonical(home);
+  const p = foldForCompare(canonicalPath(raw));
+  const realHome = canonicalPath(home);
   const homes = realHome === home ? [home] : [home, realHome];
   return homes.some((h) => protectedConfigEntries(h, workspaceProtectedPaths).some((entry) => {
-    const x = foldForCompare(entry.path);
+    const x = foldForCompare(canonicalPath(entry.path));
     return p === x || (entry.match === 'subtree' && p.startsWith(x + path.sep)) || x.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
   }));
 }
@@ -64,7 +64,7 @@ export function resolveWorkspaceGitProtectedPaths(workspaceDir: string): string[
   for (const item of ['hooks', 'config']) {
     const run = spawnSync('git', ['-C', workspaceDir, 'rev-parse', '--git-path', item], { encoding: 'utf8', timeout: 1000, windowsHide: true });
     if (run.status !== 0 || !run.stdout.trim()) return [];
-    result.push(canonical(path.resolve(canonical(workspaceDir), run.stdout.trim())));
+    result.push(canonicalPath(path.resolve(canonicalPath(workspaceDir), run.stdout.trim())));
   }
   return result;
 }

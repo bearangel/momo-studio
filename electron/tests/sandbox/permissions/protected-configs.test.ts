@@ -2,10 +2,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { autostartProtectedPaths, autostartProtectedAncestorDirs, protectedConfigEntries, isProtectedConfigPath, resolveWorkspaceGitProtectedPaths } from '../../../src/main/sandbox/permissions/protected-configs';
 
 describe('受保护配置', () => {
+  let isolatedHome: string;
+  let savedEnv: NodeJS.ProcessEnv;
+  beforeEach(() => {
+    isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-git-home-'));
+    savedEnv = { ...process.env };
+    for (const key of Object.keys(process.env)) if (key.startsWith('GIT_') || key === 'XDG_CONFIG_HOME') delete process.env[key];
+    process.env.HOME = isolatedHome;
+    process.env.XDG_CONFIG_HOME = path.join(isolatedHome, 'xdg');
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    process.env.GIT_CONFIG_GLOBAL = path.join(isolatedHome, 'gitconfig');
+    process.env.GIT_CONFIG_SYSTEM = path.join(isolatedHome, 'system-config');
+    process.env.GIT_TEMPLATE_DIR = path.join(isolatedHome, 'template');
+    fs.mkdirSync(process.env.GIT_TEMPLATE_DIR);
+  });
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) if (key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') delete process.env[key];
+    for (const [key, value] of Object.entries(savedEnv)) if ((key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') && value !== undefined) process.env[key] = value;
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
+  });
   it('固定清单与祖先顺序不变，文件和目录各有匹配模式', () => {
     const home = '/home/test';
     const parts = ['Library/LaunchAgents', '.zshenv', '.zprofile', '.zshrc', '.zlogin', '.zlogout', '.bashrc', '.bash_profile', '.bash_login', '.profile', '.kshrc', '.tcshrc', '.cshrc', '.login', '.config/fish/config.fish', '.config/fish/conf.d', '.config/fish/functions', '.config/fish/completions', '.curlrc', '.inputrc', '.xonshrc', '.config/nushell'];
@@ -15,7 +34,7 @@ describe('受保护配置', () => {
     expect(entries).toHaveLength(25);
     expect(entries).toContainEqual({ path: path.join(home, '.gitconfig'), match: 'exact' });
     expect(entries).toContainEqual({ path: '/repo/.git/hooks', match: 'subtree' });
-    expect(entries).toContainEqual({ path: '/repo/.git/config', match: 'exact' });
+    expect(entries).toContainEqual({ path: '/repo/.git/config', match: 'subtree' });
     expect(isProtectedConfigPath('/repo/.git/hooks/pre-commit', home, ['/repo/.git/hooks'])).toBe(true);
     expect(isProtectedConfigPath('/home/test/.gitconfig.bak', home)).toBe(false);
   });
@@ -32,8 +51,11 @@ describe('受保护配置', () => {
       expect(resolveWorkspaceGitProtectedPaths(wt)).toEqual([path.join(realRepo, '.git/hooks'), path.join(realRepo, '.git/config')]);
       git('config', 'core.hooksPath', 'custom-hooks');
       expect(resolveWorkspaceGitProtectedPaths(repo)).toEqual([path.join(realRepo, 'custom-hooks'), path.join(realRepo, '.git/config')]);
-      fs.mkdirSync(path.join(repo, 'config'));
       git('config', 'core.hooksPath', 'config');
+      const missing = resolveWorkspaceGitProtectedPaths(repo);
+      expect(protectedConfigEntries('/home/test', missing)).toContainEqual({ path: path.join(realRepo, 'config'), match: 'subtree' });
+      expect(isProtectedConfigPath(path.join(realRepo, 'config', 'pre-commit'), '/home/test', missing)).toBe(true);
+      fs.mkdirSync(path.join(repo, 'config'));
       const paths = resolveWorkspaceGitProtectedPaths(repo);
       expect(paths).toEqual([path.join(realRepo, 'config'), path.join(realRepo, '.git/config')]);
       const entries = protectedConfigEntries('/home/test', paths);
@@ -55,6 +77,22 @@ describe('受保护配置', () => {
       execFileSync('git', ['-C', parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', child, 'sub'], { stdio: 'pipe' });
       const gitdir = path.join(fs.realpathSync(parent), '.git', 'modules', 'sub');
       expect(resolveWorkspaceGitProtectedPaths(path.join(parent, 'sub'))).toEqual([path.join(gitdir, 'hooks'), path.join(gitdir, 'config')]);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+  it.skipIf(process.platform === 'win32')('受保护文件和目录的符号链接目标与条目使用同一规范路径', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-config-link-'));
+    try {
+      const home = path.join(tmp, 'home'); const targets = path.join(tmp, 'targets');
+      fs.mkdirSync(path.join(home, 'Library'), { recursive: true }); fs.mkdirSync(targets);
+      fs.writeFileSync(path.join(targets, 'gitconfig'), '');
+      fs.symlinkSync(path.join(targets, 'gitconfig'), path.join(home, '.gitconfig'));
+      fs.symlinkSync(path.join(targets, 'missing-zsh'), path.join(home, '.zshrc'));
+      fs.mkdirSync(path.join(targets, 'agents'));
+      fs.symlinkSync(path.join(targets, 'agents'), path.join(home, 'Library', 'LaunchAgents'));
+      expect(isProtectedConfigPath(path.join(targets, 'gitconfig'), home)).toBe(true);
+      expect(isProtectedConfigPath(path.join(targets, 'missing-zsh'), home)).toBe(true);
+      expect(isProtectedConfigPath(path.join(targets, 'agents', 'new.plist'), home)).toBe(true);
+      expect(isProtectedConfigPath(path.join(targets, 'unrelated'), home)).toBe(false);
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 });
