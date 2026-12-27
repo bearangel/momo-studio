@@ -450,3 +450,127 @@ typecheck、lint（新文件与改名后的模块都在扫描面内）、rendere
 ### F.4 门禁
 
 typecheck、lint（electron 的 lint 只扫 `src/`，新测试文件另做一次手工 eslint）；renderer 全量（文件数与用例数不变：335 / 5565——只加断言）；electron 跑新锁文件一遍与全量一遍（新增 1 个测试文件 4 条用例）。数字回填到 §8 与 `AGENTS.md`。
+
+## 附录 G：第五批——13 条候选一次过清理与生产端聚合快照（2026-12-27）
+
+分支 `fix/stream-event-followups-5`（基线 `main@5dc33686`，alpha.107）。第四批收尾时还开着的 13 条候选一次处理完：6 条测试锁边角、2 条文档措辞、1 条提交 scope 约定、4 条主修复留下的后续项。其中第 13 条「打开含巨型消息的会话仍一次拉回全部事件」是设计 §7 的后续项——负责人选定方案 A，本批按「生产端提供可续流的聚合快照，中途打开只取快照、不取原始事件」落地（新增线协议字段与一条展开懒拉 IPC 通道）。
+
+### G.1 目标 / 非目标 / 反目标
+
+- 目标：
+  - 测试锁边角 6 条：electron 测试边界锁补 `require.resolve`、以 `..` 开头的目录名、`@vitest/`、深度 3–4 的文件钉点、`fork` / `spawn` 等以相对路径字符串字面量指向 `tests/` 的形态；渲染层辅助模块锁把读盘从 `describe` 体内移到用例里惰性读。
+  - 文档措辞 2 条：设计稿 F.1「任何文件」改准、F.2 ④ (c) 与锁文件头补 `.js` / `.cjs` 夹具脚本半句；`AGENTS.md` 架构关键点的约定句补同一半句。
+  - 提交 scope 约定 1 条：两个 workspace 的测试提交统一写 `test(renderer)` / `test(electron)`，记进 `docs/dev/testing.md`。
+  - 主修复遗留 3 条：`<secrecy>` 剥离改增量状态机；主进程 `isTerminal` 改为按最终状态判定；断网检测在一次性标志置位后不再扫描、tag 只在 `exit_code` / `sandbox` 头部匹配。
+  - 第 13 条（方案 A）：`session:getMessages` / `session:loadOlder` 对单消息事件数超过 `FULL_EVENTS_PER_MESSAGE_CAP`（2000）的「巨型消息」只发 `streamSnapshots`、不发 `eventsByMessage`；主进程镜像聚合器产出可续流快照；渲染层原样导入后既能显示、也能继续吃实时批次；展开 thinking / 工具结果经新通道 `session:getMessageEvents` 按需懒拉该消息的 wire 事件后走既有展开路径。
+- 非目标：
+  - 不把聚合快照落库（不加迁移、不新增持久化表——设计 §7 的「以段为持久化单位」仍在后续）；流式巨型消息构建快照时主进程仍要读一次 DB 原始事件并压缩。
+  - 不改非巨型消息的 wire 形态（`eventsByMessage` 照旧；`buildEventsByMessage` 的既有行为与测试契约不变）。
+  - 不改压缩快照算法（`event-compaction.ts` 零改动）、不改 wire 截断预算（thinking 2000 / 工具结果 800）、不改 `eventsByMessage` 在 `session.store` 的存法、不改远端复制语义。
+  - 不把「渲染层产品代码 import `*.test.*` / `test-setup.ts` / `import type`」纳入锁（第四批已裁定范围外）。
+  - 不改 UI 布局 / 视觉（展开按钮与样式不变，只换数据来源）。
+- 反目标：
+  - 快照与渲染层各写一套聚合语义——主进程状态必须能被渲染层既有折叠原样导入、续推与重聚合逐字段相等；不得另起一个「只供显示」的精简聚合。
+  - 巨型消息快照在 `eventsByMessage` 里也留一份（两份同时出现）；
+  - 快照水合后直接丢掉先到的实时批次（必须按 `coveredThroughSeq` 合并尾部）；
+  - 用「丢失首条前的事件」的日志重建（快照基线模式下日志只有尾部事件，任何回退重建都必须先有完整事件——守卫不让这种情形发生）；
+  - 快照改写 `electron/src` 与 `renderer/src` 的导入环基线（新模块不进任何环）；
+  - 给 `<secrecy>` 增量剥离留「按全文重跑」的后备路径；
+  - 把断网检测改到历史回放里（`hydrateFromEvents` / 快照水合也不检测，原语义不变）。
+
+### G.2 设计与取舍
+
+| 项 | 做法 | 放弃的做法与理由 |
+|---|---|---|
+| ① electron 锁 `require.resolve` | `SPECIFIER_RE` 的 `require` 一支扩成 `\brequire\s*(?:\.\s*resolve\s*)?\(\s*`；匹配器样本补 `require.resolve('../../tests/agent/fake-llm-sse')`；盲区注释删掉 `require.resolve` | 不改——`require.resolve` 是真实可解析进 `tests/` 的形态 |
+| ② electron 锁 `..` 开头目录名 | `resolvesIntoTests` 改为 `rel === '' || (!(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)))`；判据样本补 `../../tests/..helpers/a` → true | 维持 `!rel.startsWith('..')`——`tests/` 下名字以 `..` 开头的目录会被错当外部 |
+| ③ electron 锁 `@vitest/` | 抽 `isVitestRef(specifier)`：`vitest` / `vitest/…` / `@vitest/…`；样本正反各一；全量扫描判据改调它 | 不判——仓库依赖今天用不到，但判据不应依赖包布局；成本一行 |
+| ④ electron 锁更深钉点 | 自检再多钉一个深度 3–4 的真实文件（`main/oauth/protocol/authorize.ts`，两层深的 `main/agent/runtime-entry.ts` 保留） | 只钉两层——递归在三四层失效时扫不到却全绿；多钉一处即够（不为 172 个文件全列清单） |
+| ⑤ 渲染层锁读盘时机 | `testing-modules-lock.test.ts` 的 `collectSourceFiles` / `readFileSync` 从 `describe` 体移进一个惰性加载函数（首次调用缓存），三条 `it` 里取用；断言与样本一字不动 | 留在 `describe` 体——三把先例都在 `it` 里惰性读，收集阶段读盘会报成收集失败 |
+| ⑥ electron 锁 fork/spawn 路径字面量 | 新匹配器 `RELATIVE_PATH_LITERAL_RE = /['"](\.\.?\/[^'"\n]*)['"]/g`，把相对路径字符串字面量按所在文件目录解析，落进 `tests/` 即违规（覆盖 `fork(...)` / `spawn(...)` / `path.join(...)` 等字符串传路径形态）；样本正反各几行，全量扫描断言 offenders 为空；注释里带引号的相对路径也会命中（方向安全，已知） | 只匹配 `fork(` / `spawn(` 调用——括号嵌套（`fork(path.join(...))`）正则切不准；按字面量扫更广且现有 `electron/src` 零命中（实查过） |
+| ⑦ 文档措辞两处 | 设计稿 F.1「`electron/src` 的任何文件」→「`electron/src` 下全部 `.ts` 文件」；F.2 ④ (c) / 锁文件头 / `AGENTS.md` 架构关键点约定句补「`.js` / `.cjs` 夹具脚本同理」与路径字面量扫描；`docs/dev/testing.md` 加提交 scope 约定一条（`test(renderer)` / `test(electron)`） | 只改代码不改文档——读者会把锁当成比实际更宽或更窄 |
+| ⑧ `<secrecy>` 增量剥离 | `renderer/src/lib/text-hygiene.ts` 新增 `HiddenContextStripper`（流式状态机：外部态持有 ≤8 字符的待定后缀识别 9 字符开标签 `<secrecy>`；内部态持有 ≤9 字符尾串识别 10 字符闭标签 `</secrecy>`——窗口按「标签长度 − 1」的最长真前缀推，含 `</secrecy` + `>` 跨批切开这一刀；`append(delta)` O(delta)，`value()` 返回当前剥离结果；语义与 `stripHiddenContext(全文)` 逐字符等价）。聚合器的段 `meta` 与平铺 `text` 首次检测到开标签时用当前全文构造 stripper，其后只 `append`；`stripped` / 平铺结果缓存清空改由 append 失效；`projectSegment` / `snapshot()` 读缓存。等价锁：随机片段（完整标签、被切开的 `<sec` / `cy>` / `</secrecy` / `</secrecy`+`>` 片段、多块、未闭合尾段、嵌套、杂散闭标签）差分对照 `stripHiddenContext(拼接全文)`；聚合器随机差分既有黄金参照照跑；工作锁：含标签追加多批后快照不再调用 `stripHiddenContext` | 每次快照重跑全文正则（已知成本随正文增长，800 万字符约 5ms）；靠「按 Δ 做正则替换」——跨增量边界的标签与状态需要状态机，不能用无状态正则 |
+| ⑨ 主进程 `isTerminal` | `event-projection.ts` 的 `isTerminal(events)` 改为扫到末尾的最终状态：`status_change` / `final` 的合法状态覆盖（`final` 无 `status` 按 `done`；其他未知状态忽略，与 renderer aggregateEvents 收敛口径一致），只有最终状态 ∈ {done, failed, aborted} 才返回 true。`truncateThinkingForWire` 与 `truncateToolResultsForWire` 自动受益 | 遇第一个终态即返回（当前实现）——恢复续流（旧 final 之后 `status_change=streaming`、后续又有新事件）的流式消息一被历史加载就截断 thinking / 工具结果并带 marker |
+| ⑩ 断网检测扫描 | `detectNetBlocked` 的 tag 判定改成锚定头部：`^exit_code: [^\n]*\n\nsandbox: (?:seatbelt|bwrap)\/net-off`（与 shell 工具「tag 紧跟 exit_code 行」的生产契约绑定，不再对整段巨型输出跑找不到匹配的正则）；`applyEventBatch` 用 `(set, get)`，`netBlockedSeen` 已为真时跳过整批扫描 | 只加 `includes` 预筛——对 net-on 的巨型输出仍是 O(全文)；不跳过已置位批次——一次性标志每 app 运行至多置一次，置位后再扫无意义 |
+| ⑪ 提交 scope | 新提交测试一律 `test(renderer)` / `test(electron)`；`docs/dev/testing.md` 记一句 | 继续 `test(stream)`——第四批终审记为不一致项，统一到 workspace 口径 |
+
+#### G.2.13 生产端聚合快照（第 13 条，方案 A）
+
+**协议（两端成对改，`momo-boundary-rules`）**
+
+- `session:getMessages` 与 `session:loadOlder` 的返回新增**可选** `streamSnapshots?: Record<string, StreamSnapshot>`（空对象时省略该 key，旧消费者不受影响）。对「巨型消息」（该消息原始事件数 > `perMessageCap`，缺省 `FULL_EVENTS_PER_MESSAGE_CAP` = 2000；**流式与终态一视同仁**）：
+  - `eventsByMessage` 中**没有**该消息的 key；
+  - `streamSnapshots[messageId]` 给快照；两者互斥（契约锁）。
+  - 非巨型消息照旧走 `eventsByMessage`（最近窗口全量 / 更早终态压缩快照 / 流式全量——旧行为）。
+- `StreamSnapshot` 形状（声明镜像：主进程 `electron/src/main/im/stream-snapshot.ts` 与 `renderer/src/ipc/types.d.ts`，preload 三处对齐）：
+  - `coveredThroughSeq: number` ——快照覆盖到的消息**原始事件最大真实 seq**（不含合成标记；终态快照不取压缩事件的游程锚点、流式快照压缩前取最大值；由 `events-repo` 的 `MAX(seq)` 分组查询给出）；续流去重与快进判据的基线，也是「旧日志里 ≤ 它的事件已被快照覆盖」的判据。
+  - `firstCreatedAt: number | null` ——该消息第一条事件 `createdAt`（`startedAt` 用；无事件 null）。
+  - `state: StreamSnapshotState` ——可直接导入渲染层折叠的内部状态，全部 JSON 可序列化（Map 用 `[key, value][]` 数组）：
+    - 标量 / 聚合字段：`thinking`、`text`、`status`、`streamError?`、`thinkingTruncated`、`thinkingFullChars?`、`todos`、`thinkingPlaceholder`；
+    - 内部配对表：`toolStarts`、`toolResults`、`dispatchStarts`、`dispatchStatuses`；
+    - 段与时间线：`segs`（**原始未剥离**正文的 `StreamSegment[]`，与折叠内部同形）、`timeline`、`markers`、`realMonotonic`、`markersMonotonic`、`processedCount`。
+    - **不传**派生元数据：`meta` 的 `hasHiddenTag` / `tail` / `exposed` / `stripped` / stripper、平铺正文的同类状态，由渲染层导入时从原始文本重建（`hasHiddenTag = text.includes('<secrecy>')`、`tail = 末 8 字符`、有标签则 `new HiddenContextStripper(text)`；`exposed = false`）。
+- 新 IPC `session:getMessageEvents(messageId): { events: MessageEventRow[] }`（仅展开路径调用）：返回该消息按**旧事件路径**裁出的 wire 事件（终态巨型走压缩快照 + 截断；非巨型照旧；`buildEventsByMessage([message], { fullRecentCount: 1 })` 结果里该消息的 events）。参数非字符串抛错；消息不存在抛中文错误。preload 与 `types.d.ts` 同步加方法。
+- 新增 `session:getMessages` / `loadOlder` 返回类型的 `streamSnapshots` 字段与 `getMessageEvents` 方法都落进 `renderer/src/ipc/types.d.ts` 的 `SessionApiSurface`；preload 的 `api` 按 `ApiSurface` 类型检查，两端一起 typecheck。
+
+**主进程镜像聚合器（`electron/src/main/im/stream-snapshot.ts`）**
+
+- 导出 `buildStreamSnapshotState(events: MessageEventRow[]): StreamSnapshotState`：把给定事件流逐条按渲染层 `StreamAggregatorImpl.push` 的**同一语义**折成原始状态（raw 正文、不剥离 secrecy、不收敛终态——收敛与剥离是渲染层 `snapshot()` 的投影）。必须覆盖：thinking/thinking_delta（含 `mirror` 占位分支与 legacy `thinking` 忽略）、text_delta、tool_call_start（含 `isDispatch` 分流）、tool_call_result（含 `subStatus` 派发回执、`truncated/fullLength` 透传）、todo_update、dispatch_start、dispatch_result、segment_boundary、thinking_truncated、status_change、final（含旧形状无 status 兜底、`budget_exhausted` → awaiting_renewal）、以及合成标记序号判定（用主进程既有 `THINKING_TRUNCATED_SEQ`，不写字面量）。
+- 模块只依赖 `events-repo` 的类型、`event-projection` 的常量与主进程 `TodoItem` 类型（叶子化，不 import `hub/index` / `router-bootstrap` 等重模块，确保导入环不新增成员）。
+- 契约锁（electron 测试可 import 渲染层——先例 `event-compaction.test.ts`）：用同一份事件集（含全事件类型、畸形 payload、secrecy 被切开的增量——含开标签与 `</secrecy` + `>` 闭标签两种切法、镜像占位、合成标记、多条派发、截断标志），断言
+  1. `createStreamAggregatorFromState(buildStreamSnapshotState(events)).snapshot()` 与 `createStreamAggregator()` 逐条 push 后的 `snapshot()` **整对象深相等**（含 `events` 时间线）；
+  2. JSON 往返（`JSON.parse(JSON.stringify(state))`）后导入仍深相等（无 undefined/Map 漏网）；
+  3. **可续流**：`fromState(buildState(prefix))` 再 push suffix，与一次 push `prefix+suffix` 的 snapshot 深相等；
+  4. **压缩等价**（流式巨型所用形态）：`fromState(buildState(compactEventDeltas(prefix)))` 再 push suffix，与一次 push `prefix+suffix` 在渲染消费字段（thinking/text/status/error/toolCalls/dispatches/todos/segments/thinkingTruncated/thinkingFullChars/hasThinkingPlaceholder）逐项相等——沿用 `event-compaction.test.ts` 的口径（不比较 `events` 时间线：压缩后 seq 是游程锚点）。
+
+**主进程事件裁剪（`events-pruning.ts` + `session.ipc.handlers.ts` + preload）**
+
+- 既有 `buildEventsByMessage(messages, opts)` **行为与签名不变**（强制事件路径；既有测试零改动）。新增 `buildWireEventsAndSnapshots(messages, opts): Promise<{ eventsByMessage; streamSnapshots }>`：`countEventsByMessage` 覆盖全部消息（不只最近窗口），超过 `perMessageCap` 的进 `snapshotIds`（不论流式 / 终态）；其余消息分类同旧规则。
+  - 终态快照：复用 `backfillCompactSnapshots`（分片让出）取压缩事件 → 过 `projectEventsForWire` → `truncateThinkingForWire` → `truncateToolResultsForWire` → `compactEventDeltas`（幂等）→ `buildStreamSnapshotState`；`coveredThroughSeq` = **压缩前**该消息在 `message_events` 的原始最大真实 seq（`MAX(seq)` 分组查询——压缩事件的游程锚点不取；否则「消息从普通长成巨型」或末段是 delta 游程时，旧日志里锚点之后已被快照覆盖的事件会被误当尾部重放、正文 / thinking 重复）；`firstCreatedAt = events[0]?.createdAt ?? null`（压缩不改变首事件 createdAt）。
+  - 流式快照：`listEventsForMessages` 取原始事件 → 同一投影/截断管线（`isTerminal` 修好后恢复续流的流式不截断；若事件最终状态为终态则按终态截断，与旧路径一致）→ **压缩** `compactEventDeltas` → `buildStreamSnapshotState`；`coveredThroughSeq` = **压缩前**原始 wire 事件真实事件最大 seq（不是压缩锚点）；`firstCreatedAt` 同。
+  - 输出里 `streamSnapshots` 只在非空时有意义；`eventsByMessage` 省略快照消息 key；零事件消息照旧省略。`buildWireEventsAndSnapshots` 的测试须带「末尾是 delta 游程（最后一个原始事件被游程锚点取代）」的终态巨型样本，断言快照的 `coveredThroughSeq` 等于原始最大真实 seq（不是游程锚点 seq）、且 `hydrateFromSnapshot` 不重放已被快照覆盖的事件。
+- `withEvents`（`session.ipc.handlers.ts` 内）改为调 `buildWireEventsAndSnapshots`，返回 `{ messages, eventsByMessage, ...(有快照 ? { streamSnapshots } : {}) }`；`session:getMessages` 与 `session:loadOlder` 同享。`session:getMessageEvents` handler：校验 `messageId` 为字符串、`getMessage(messageId)` 存在（不存在抛「消息不存在：<id>」），调 `buildEventsByMessage([message], { fullRecentCount: 1 })` 返回 `{ events: eventsByMessage[messageId] ?? [] }`。
+- preload 加 `getMessageEvents(messageId)`；`ipc/types.d.ts` 的 `SessionApiSurface.getMessages` / `loadOlder` 返回类型加 `streamSnapshots?: Record<string, StreamSnapshot>`，`getMessageEvents` 声明，并加 `StreamSnapshot` / `StreamSnapshotState` / `StreamSnapshotSegment` 的本地声明（types.d.ts 不 import renderer 其他源码——既有约束）。
+
+**渲染层（`stream-aggregator.ts` + `stream.store.ts` + `session.store.ts` + 两个展开组件）**
+
+- `stream-aggregator.ts` 新导出 `createStreamAggregatorFromState(state: StreamAggregatorState): StreamAggregator`（类型与 `types.d.ts` 的 `StreamSnapshotState` 结构一致）：把状态原样装回 `StreamAggregatorImpl`（Maps 重建、段元数据从原始文本重建——带 secrecy 标签的段/平铺正文构造增量 stripper）；之后 `push` / `snapshot` 与从头折叠完全一致，`size`/`processed` = `processedCount`。
+- `stream.store.ts`：
+  - 模块级 `snapshotBases: Map<messageId, { baseSize: number; lastRealSeq: number; startedAt: number }>`（与 `eventLogByMessage` / `aggregators` 同生命周期）；`fallbackBodyByMessage: Map<messageId, string | undefined>` 记录水合时的正文回退（`hydrateFromEvents` 与 `hydrateFromSnapshot` 在传入 `fallbackBody !== undefined` 时写入；`hydrateFromEvents` 缺省 `fallbackBody` 时取用该表里已存值——展开懒拉重建时 ToolCallChip 不传 fallback 也能保住正文回退）。
+  - 新 action `hydrateFromSnapshot(messageId, snapshot, fallbackBody?)`：构造折叠 → 保留先到的尾部（`eventLogByMessage` 既有事件里真实事件且 `seq > coveredThroughSeq`，按 seq 升序去重）→ 逐条 push 尾部进折叠 → `eventLogByMessage.set(messageId, tail)`、`aggregators.set`（登记 `builtEpochs` 代数）、`snapshotBases.set(messageId, { baseSize: snapshot.state.processedCount, lastRealSeq: tail 最后 seq 或 coveredThroughSeq, startedAt: snapshot.firstCreatedAt ?? Date.now() })` → `set` 写 stream（与 `hydrateFromEvents` 同款 fallback 逻辑、`lastEventAt` 保留既有值）。不触发断网检测。
+  - `applyEventBatch`：`create` 改 `(set, get)`；断网检测见 ⑩。分组后每条消息：
+    - 若 `snapshotBases.has(msgId) && aggregators.get(msgId)`：快照基线分支——批内真实事件里 `seq > lastRealSeq` 的才收（≤ 已覆盖的视为重复丢弃；同 seq 首见胜出），按 seq 升序 push 进尾部日志与折叠并更新 `lastRealSeq`；`active = agg`；`startedAt` 用 `snapshotBases` 记的值（不用尾部首事件）。维护不变量 `agg.size === baseSize + log.length`（尾部日志只存快照之后事件）。
+    - 其余照旧走既有快路径 / 回退（`canAppendIncrementally` 等一行不改）。
+  - `hydrateFromEvents`：`snapshotBases.delete(messageId)`（完整事件权威覆盖快照基线），其余逻辑不变；`expandThinking` / `expandToolResults` 在 `snapshotBases.has(messageId)` 时早退（尚未懒拉原始事件，防用尾部日志重聚合；组件先懒拉再调）。`reset()` 清 `snapshotBases` 与 `fallbackBodyByMessage`。导出模块函数 `isSnapshotHydrated(messageId): boolean` 供组件判断。
+  - `hydrateFromEvents` 的 body 回退：`const effectiveFallback = fallbackBody ?? fallbackBodyByMessage.get(messageId)`，`fallbackBody !== undefined` 时记入表（既有调用传 fallback 的行为不变）。
+- `session.store.ts`：`selectSession` / `loadOlder` / `reloadMessages` 三处把响应里的 `streamSnapshots ?? {}` 逐个调 `hydrateFromSnapshot(msgId, snap, bodyById.get(msgId))`；`eventsByMessage` 新表不写快照消息；`reloadMessages` 对 `streamSnapshots` 的 msgId 从 `evMap` 删除旧条目（消息从普通变巨型时不留陈旧事件表）。其余 store 逻辑不动。
+- 展开组件：
+  - `ThinkingSection.loadFullThinking`：先取 `getMessageThinking`；若 `isSnapshotHydrated(messageId)` → `const { events } = await ipc.session.getMessageEvents(messageId)` → `hydrateFromEvents(messageId, events, fallbackBody)` → 再 `expandThinking(messageId, runs, fallbackBody)`。失败落既有 `fetchError` 重试。
+  - `ToolCallChip.loadFullResults`：同理，`isSnapshotHydrated` 时取 `getMessageEvents` → `hydrateFromEvents(messageId, events)`（用表里存的 fallback）→ `expandToolResults(messageId, results)`。
+  - 快照消息没有折叠日志时点展开先懒拉；非快照消息行为一字不变。
+
+**边界与竞态（写进测试）**
+
+- 实时批次先于快照响应到达：`hydrateFromSnapshot` 的尾部重放把它补进快照基底（快照未覆盖 `seq > coveredThroughSeq`）；结果等于一次折完全部。尾部重放里合成标记丢弃（快照状态已含自己的时间线标记）。
+- 快照响应先到、同一批的旧事件（≤ covered）后到：`applyEventBatch` 丢掉已覆盖项不重复计入；不含新事件时不改显示。
+- `reloadMessages` 再次拿快照：新快照替换旧基底、仍保留旧尾部里未被新快照覆盖的事件；**消息从「普通事件路径」长成巨型后重载**——旧日志里快照游程锚点之后、但 ≤ `coveredThroughSeq`（原始 MAX(seq)）的事件不得被误当尾部重放（否则正文重复）；`hydrateFromEvents`（非快照路径）清掉旧快照基底。
+- 快照消息的 `eventsByMessage` 绝不出现（互斥）；`streamSnapshots` 只为超阈值消息出现；`buildEventsByMessage` 旧语义一格不动。
+- 压缩等价口径只承诺渲染消费字段（`events` 时间线在流式巨型快照里是压缩锚点序——生产上无消费者，沿用既有 `event-compaction` 契约口径并写进设计已知限制）。
+- 已知限制：流式巨型消息建快照仍需主进程读一次 DB 原始事件并压缩（没有持久化段快照表）；`session:getMessageEvents` 对恢复续流中的流式巨型消息会走旧事件路径（量大，但只有出现截断标志、用户点展开时才触发；流式快照本就不截断，正常不触发）。
+
+### G.3 不变项
+
+- 实时显示与重启后显示完全一致：渲染层折叠仍是唯一聚合真相源；快照状态导入后续推、重聚合、实时批次继续增量折叠与从头折叠逐字段相等（契约锁见 G.2.13）。
+- `buildEventsByMessage` 的既有签名、行为与测试（`events-pruning.test.ts` 现有用例）零改动；`event-compaction.ts`、`export-aggregator.ts` 零改动。
+- wire 截断预算、`THINKING_TRUNCATED_SEQ`（两侧同步锁）、`<secrecy>` 可见面投影语义（事件库原文保真、UI 投影剥离）不变。
+- 断网检测的既有双条件与豁免（仅实时批次、仅 `tool_call_result`、`mirror` 豁免、`reset()` 不清标志）不变。
+- 存储侧零迁移；`electron/dist` 的静态导入环基线不新增成员/环内边；真实库只读核对前后一致。
+- 提交 scope 本批起统一 `test(renderer)` / `test(electron)`。
+
+### G.4 门禁与验收
+
+- 每任务小门禁 + 变异自证（改坏实现 → 对应锁定用例逐条点名红 → 恢复后复跑全绿；记录在实现者报告与控制者核实里）。
+- 全量门禁（收尾时、先重建 `electron/dist` 与 `renderer/dist`、两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；renderer 全量；electron 全量（已知环境失败 `tests/sandbox/win-process-view.test.ts › 真实链路：拿 node 顶替 shell 时参数不被接受…` 单列；已知计时偶红单跑判别）；新测试文件手工 eslint 0；导入环静态口径四个既有环成员不变、新模块不入环；真实库 `immutable` 只读核对一致；无孤儿 worker。
+- 消费面矩阵 `.omo/feature-matrices/2026-12-27-stream-snapshot-and-followups.md`（W1–W5：技能无新入口，但数据通路新增 `streamSnapshots` / `hydrateFromSnapshot` / `getMessageEvents` / `createStreamAggregatorFromState`，按「会话首载 / 翻页 / 重载 / 实时续流 / 展开 thinking / 展开工具结果 / 非巨型消息 / 零事件消息 / 存量旧消息 / 远端镜像 / 重置登出」逐面裁定并回填证据）。
+- 待负责人：Windows 真机验收（主批事项；本批新增路径可重点看展开与续流）、推送决定、alibaba 套餐状态。
+
