@@ -10,7 +10,7 @@ import { useState } from 'react';
 import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
 import { MarkdownBody } from './MarkdownBody';
 import { ipc } from '../../ipc/client';
-import { useStreamStore } from '../../stores/stream.store';
+import { useStreamStore, isSnapshotHydrated } from '../../stores/stream.store';
 
 interface Props {
   content: string;
@@ -65,6 +65,11 @@ export function ThinkingSection({
     setFetchError(false);
     try {
       const { runs } = await ipc.session.getMessageThinking(messageId);
+      if (isSnapshotHydrated(messageId)) {
+        // 快照水合的巨型消息没有折叠事件日志（设计 §G.2.13）：先懒拉 wire 事件重建完整折叠
+        const { events } = await ipc.session.getMessageEvents(messageId);
+        useStreamStore.getState().hydrateFromEvents(messageId, events, fallbackBody);
+      }
       useStreamStore.getState().expandThinking(messageId, runs, fallbackBody);
     } catch {
       setFetchError(true); // 失败保留截断预览，可重试

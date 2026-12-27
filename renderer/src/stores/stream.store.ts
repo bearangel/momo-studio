@@ -17,10 +17,11 @@
 //   - 删除 init() / clearCompleted()（聚合由 events 驱动，不再需要手动清理）
 //   - StreamState extends AggregatedStream（共用聚合输出类型）
 import { create } from 'zustand';
-import type { MessageEventRow } from '../ipc/types';
+import type { MessageEventRow, StreamSnapshot } from '../ipc/types';
 import {
   aggregateEvents,
   createStreamAggregator,
+  createStreamAggregatorFromState,
   isSyntheticMarkerSeq,
   type AggregatedStream,
   type StreamAggregator,
@@ -117,6 +118,14 @@ interface StreamStoreState {
    */
   hydrateFromEvents: (messageId: string, events: MessageEventRow[], fallbackBody?: string) => void;
   /**
+   * 生产端聚合快照水合（2026-12-27 第五批 Task 7，设计 §G.2.13）：巨型消息在
+   * getMessages / loadOlder 改走 streamSnapshots——把主进程折叠状态原样导入
+   * （createStreamAggregatorFromState），并入先到的实时尾部（既有日志里真实事件且
+   * seq > coveredThroughSeq，按 seq 升序去重）并逐条 push；此后该消息可继续吃实时批次
+   * （快照基线分支）。与 hydrateFromEvents 同款正文回退逻辑，不触发断网检测。
+   */
+  hydrateFromSnapshot: (messageId: string, snapshot: StreamSnapshot, fallbackBody?: string) => void;
+  /**
    * thinking 全量展开（2026-10-14 P0-2，wire 截断配套）：用 getMessageThinking
    * 拉回的全量游程（seq 与截断版同源）替换 eventLog 里的截断 thinking 与
    * marker，重新聚合——截断标志自然消失，交错顺序（seq 序）保真。
@@ -165,6 +174,30 @@ const aggregators = new Map<string, StreamAggregator>();
 let aggregatorEpoch = 0;
 /** 折叠对象 → 它被重建时的代数。以对象为键，所以不需要随 aggregators.delete 清理。 */
 const builtEpochs = new WeakMap<StreamAggregator, number>();
+
+/**
+ * 生产端聚合快照基线（设计 §G.2.13）：该消息由快照水合而来时记下。
+ * 快照模式下 eventLogByMessage 只存尾部事件（seq > coveredThroughSeq 且非合成标记），
+ * 折叠大小 = baseSize + log.length；lastRealSeq 随尾部推进（重复批丢弃的判据）。
+ * 与 eventLogByMessage / aggregators 同生命周期，hydrateFromEvents 与 reset 清除。
+ */
+interface SnapshotBase {
+  baseSize: number;
+  lastRealSeq: number;
+  startedAt: number;
+}
+const snapshotBases = new Map<string, SnapshotBase>();
+/**
+ * 每条消息最近一次水合传入的正文回退（hydrateFromEvents / hydrateFromSnapshot 在
+ * fallbackBody !== undefined 时记录）：展开懒拉重建不传 fallbackBody 时也能保住
+ * 零 text_delta 终态消息的正文回退。reset 清空。
+ */
+const fallbackBodyByMessage = new Map<string, string | undefined>();
+
+/** 该消息当前是否处于快照基线模式（组件展开前据此先懒拉 wire 事件）。 */
+export function isSnapshotHydrated(messageId: string): boolean {
+  return snapshotBases.has(messageId);
+}
 
 /** 测试钩子：读某条消息折叠的计数与重建代数（没有折叠时返回 undefined）。 */
 export function __aggregatorStatsForTest(
@@ -255,8 +288,28 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     for (const [msgId, events] of grouped) {
       const log = eventLogByMessage.get(msgId) ?? [];
       const agg = aggregators.get(msgId);
+      const snapBase = snapshotBases.get(msgId);
       let active: StreamAggregator;
-      if (agg !== undefined && canAppendIncrementally(agg, log, events)) {
+      if (snapBase !== undefined && agg !== undefined) {
+        // 快照基线分支（设计 §G.2.13）：只收批内真实事件且 seq > lastRealSeq 的（≤ 已覆盖
+        // 的视为重复丢弃；同 seq 首见胜出），按 seq 升序推进尾部日志与折叠并抬高 lastRealSeq。
+        // 维护不变量 agg.size === baseSize + log.length（尾部日志只存快照之后事件）。
+        const freshBySeq = new Map<number, MessageEventRow>();
+        for (const e of events) {
+          if (isSyntheticMarkerSeq(e.seq) || e.seq <= snapBase.lastRealSeq) continue;
+          if (!freshBySeq.has(e.seq)) freshBySeq.set(e.seq, e);
+        }
+        const fresh = [...freshBySeq.values()].sort((a, b) => a.seq - b.seq);
+        if (fresh.length > 0) {
+          if (!eventLogByMessage.has(msgId)) eventLogByMessage.set(msgId, log);
+          for (const e of fresh) {
+            log.push(e);
+            agg.push(e);
+          }
+          snapBase.lastRealSeq = fresh[fresh.length - 1]!.seq;
+        }
+        active = agg;
+      } else if (agg !== undefined && canAppendIncrementally(agg, log, events)) {
         // 快路径：不扫描、不排序，只把本批新事件推进日志与折叠
         for (const e of events) {
           log.push(e);
@@ -296,10 +349,12 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
       const newStreams = new Map(state.streams);
       for (const [msgId, aggregated] of snapshots) {
         const events = eventLogByMessage.get(msgId) ?? [];
+        // 快照基线模式用记下的 startedAt（尾部日志首事件不是消息起点）
+        const snapStartedAt = snapshotBases.get(msgId)?.startedAt;
         newStreams.set(msgId, {
           ...aggregated,
           messageId: msgId,
-          startedAt: events[0]?.createdAt ?? Date.now(),
+          startedAt: snapStartedAt ?? events[0]?.createdAt ?? Date.now(),
           // D8 最后活动：实时批即活动；终态后冻结（保留此前值）
           lastEventAt:
             aggregated.status === 'streaming'
@@ -320,6 +375,12 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     // aggregateEvents([]) 的默认 status 是 'streaming'，写入会让 MessageBubble
     // 把静态消息渲染成空的"流式中"气泡，消息文本不可见。
     if (events.length === 0) return;
+    // 完整事件权威覆盖快照基线（设计 §G.2.13）：展开懒拉拿回 wire 事件后退出快照模式
+    snapshotBases.delete(messageId);
+    // 正文回退表：缺省 fallbackBody 时取用该消息最近一次水合记下的值（展开懒拉重建
+    // 不传 fallbackBody 也能保住零 text_delta 终态消息的静态正文）
+    const effectiveFallbackBody = fallbackBody ?? fallbackBodyByMessage.get(messageId);
+    if (fallbackBody !== undefined) fallbackBodyByMessage.set(messageId, fallbackBody);
     // 按 seq 归并而非整体覆盖（2026-09-26 任务框丢失 P0）：同 seq 以 hydrate
     // （DB 权威）为准；已积累的更大 seq 实时事件保留——截断载荷（如流中快照）
     // 不得抹掉实时视图
@@ -337,13 +398,13 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
       // segments 末尾补 text 段（AgentStreamBubble 按 segments 线性渲染）。
       // 仅终态生效：流式消息正文以 delta 为准，回退会盖掉进行中的空窗。
       const useFallback =
-        fallbackBody !== undefined &&
-        fallbackBody.trim() !== '' &&
+        effectiveFallbackBody !== undefined &&
+        effectiveFallbackBody.trim() !== '' &&
         aggregated.status !== 'streaming' &&
         aggregated.text === '';
-      const text = useFallback ? fallbackBody : aggregated.text;
+      const text = useFallback ? effectiveFallbackBody : aggregated.text;
       const segments = useFallback
-        ? [...aggregated.segments, { kind: 'text' as const, text: fallbackBody }]
+        ? [...aggregated.segments, { kind: 'text' as const, text: effectiveFallbackBody }]
         : aggregated.segments;
       newStreams.set(messageId, {
         ...aggregated,
@@ -358,9 +419,73 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     });
   },
 
+  hydrateFromSnapshot: (messageId, snapshot, fallbackBody) => {
+    // 畸形快照状态防御（设计 §G.2.13 闭环裁定）：线协议载荷不可信——构造失败时只告警、
+    // 不建快照基线、不写 stream（该消息回退静态气泡），其余消息水合不受影响
+    let agg: StreamAggregator;
+    let baseSize: number;
+    try {
+      const state = snapshot.state;
+      if (state === null || typeof state !== 'object' || Array.isArray(state)) {
+        throw new Error('快照状态不是对象');
+      }
+      agg = createStreamAggregatorFromState(state);
+      baseSize = state.processedCount;
+      if (typeof baseSize !== 'number' || !Number.isFinite(baseSize)) {
+        throw new Error('快照 processedCount 非法');
+      }
+    } catch (err) {
+      console.warn('快照状态畸形，跳过水合（消息保持静态气泡）', err);
+      return;
+    }
+    // 保留先到的尾部：既有日志里真实事件且 seq > coveredThroughSeq，按 seq 升序、同 seq 保首见
+    const existing = eventLogByMessage.get(messageId) ?? [];
+    const tailBySeq = new Map<number, MessageEventRow>();
+    for (const e of existing) {
+      if (isSyntheticMarkerSeq(e.seq) || e.seq <= snapshot.coveredThroughSeq) continue;
+      if (!tailBySeq.has(e.seq)) tailBySeq.set(e.seq, e);
+    }
+    const tail = [...tailBySeq.values()].sort((a, b) => a.seq - b.seq);
+    for (const e of tail) agg.push(e);
+    const lastRealSeq = tail.length > 0 ? tail[tail.length - 1]!.seq : snapshot.coveredThroughSeq;
+    eventLogByMessage.set(messageId, tail);
+    aggregators.set(messageId, agg);
+    aggregatorEpoch += 1;
+    builtEpochs.set(agg, aggregatorEpoch);
+    const startedAt = snapshot.firstCreatedAt ?? Date.now();
+    snapshotBases.set(messageId, { baseSize, lastRealSeq, startedAt });
+    if (fallbackBody !== undefined) fallbackBodyByMessage.set(messageId, fallbackBody);
+    set((state) => {
+      const newStreams = new Map(state.streams);
+      const aggregated = agg.snapshot();
+      const effectiveFallback = fallbackBody ?? fallbackBodyByMessage.get(messageId);
+      const useFallback =
+        effectiveFallback !== undefined &&
+        effectiveFallback.trim() !== '' &&
+        aggregated.status !== 'streaming' &&
+        aggregated.text === '';
+      const text = useFallback ? effectiveFallback : aggregated.text;
+      const segments = useFallback
+        ? [...aggregated.segments, { kind: 'text' as const, text: effectiveFallback }]
+        : aggregated.segments;
+      newStreams.set(messageId, {
+        ...aggregated,
+        text,
+        segments,
+        messageId,
+        startedAt,
+        // D8：历史回放不算实时活动——保留实时路径积累的值，不刷新
+        lastEventAt: state.streams.get(messageId)?.lastEventAt,
+      });
+      return { streams: newStreams };
+    });
+  },
+
   expandThinking: (messageId, runs, fallbackBody) => {
     const log = eventLogByMessage.get(messageId);
     if (!log || runs.length === 0) return;
+    // 快照基线模式下日志只有尾部事件，尚未懒拉完整事件（组件展开前先 hydrateFromEvents）
+    if (snapshotBases.has(messageId)) return;
     // seq → createdAt 保留映射：全量游程不携带 createdAt，沿用截断版的对应值
     const createdAtBySeq = new Map(log.map((e) => [e.seq, e.createdAt]));
     const lastCreatedAt = log[log.length - 1]?.createdAt ?? Date.now();
@@ -409,6 +534,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
   expandToolResults: (messageId, results) => {
     const log = eventLogByMessage.get(messageId);
     if (!log || results.length === 0) return;
+    // 快照基线模式下日志只有尾部事件，尚未懒拉完整事件（组件展开前先 hydrateFromEvents）
+    if (snapshotBases.has(messageId)) return;
     // seq → 全量替换事件：payload 从原事件继承兄弟字段（success 等），
     // 剥掉 truncated/fullLength 截断键——重聚合后标志自然消失
     const oldBySeq = new Map(log.map((e) => [e.seq, e]));
@@ -456,6 +583,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
   reset: () => {
     eventLogByMessage.clear();
     aggregators.clear();
+    snapshotBases.clear();
+    fallbackBodyByMessage.clear();
     // 刻意不清 netBlockedSeen：一次性标志每 app 运行至多置一次，workspace 切换不重置
     set({ streams: new Map() });
   },

@@ -4,7 +4,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ToolCallChip } from './ToolCallChip';
-import { useStreamStore } from '../../stores/stream.store';
+import { useStreamStore, isSnapshotHydrated } from '../../stores/stream.store';
+import type { MessageEventRow, StreamSnapshot } from '../../ipc/types';
 
 describe('ToolCallChip — 摘要行', () => {
   it('渲染工具名 + 智能摘要（read_file 只显文件名）+ 耗时', () => {
@@ -165,5 +166,137 @@ describe('ToolCallChip — 结果截断展开', () => {
     fireEvent.click(screen.getByText('bash'));
     expect(screen.queryByText('展开完整结果')).not.toBeInTheDocument();
     expect(getToolResultsMock).not.toHaveBeenCalled();
+  });
+});
+
+// === 快照水合懒拉（2026-12-27 第五批 Task 7，设计 §G.2.13）===
+// 快照水合的巨型消息没有折叠事件日志：点「展开完整结果」先经 session:getMessageEvents
+// 懒拉 wire 事件、hydrateFromEvents 重建折叠，再 expandToolResults 按 seq 替换。
+describe('ToolCallChip — 快照水合懒拉（生产端聚合快照）', () => {
+  const getToolResultsMock = vi.fn();
+  const getMessageEventsMock = vi.fn();
+
+  beforeEach(() => {
+    getToolResultsMock.mockReset();
+    getMessageEventsMock.mockReset();
+    (globalThis as unknown as { window: { api: unknown } }).window.api = {
+      session: {
+        getMessageToolResults: getToolResultsMock,
+        getMessageEvents: getMessageEventsMock,
+      },
+    };
+    useStreamStore.getState().reset();
+  });
+
+  function toolSnapshot(): StreamSnapshot {
+    const preview = '预'.repeat(800);
+    return {
+      coveredThroughSeq: 2,
+      firstCreatedAt: 10,
+      state: {
+        thinking: '',
+        text: '',
+        status: 'done',
+        thinkingTruncated: false,
+        todos: [],
+        thinkingPlaceholder: false,
+        toolStarts: [['c1', { toolName: 'bash', args: {} }]],
+        toolResults: [['c1', { result: preview, success: true, resultTruncated: true, resultFullLength: 3000 }]],
+        dispatchStarts: [],
+        dispatchStatuses: [],
+        segs: [
+          {
+            kind: 'tool_call',
+            callId: 'c1',
+            toolName: 'bash',
+            args: {},
+            result: preview,
+            success: true,
+            resultTruncated: true,
+            resultFullLength: 3000,
+          },
+        ],
+        timeline: [
+          { seq: 0, type: 'tool_call_start' },
+          { seq: 1, type: 'tool_call_result' },
+          { seq: 2, type: 'final' },
+        ],
+        markers: [],
+        realMonotonic: true,
+        markersMonotonic: true,
+        processedCount: 3,
+      },
+    };
+  }
+
+  function wireEvents(): MessageEventRow[] {
+    return [
+      { id: 'w0', messageId: 'm-snap-chip', seq: 0, eventType: 'tool_call_start', payload: { callId: 'c1', toolName: 'bash', args: {} }, createdAt: 1 },
+      { id: 'w1', messageId: 'm-snap-chip', seq: 1, eventType: 'tool_call_result', payload: { callId: 'c1', result: '预'.repeat(800), success: true, truncated: true, fullLength: 3000 }, createdAt: 2 },
+      { id: 'w2', messageId: 'm-snap-chip', seq: 2, eventType: 'final', payload: { status: 'done' }, createdAt: 3 },
+    ];
+  }
+
+  it('快照水合：点展开先拉全量结果 + 懒拉事件，最终 result 全量与段均无 resultTruncated', async () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-snap-chip', toolSnapshot());
+    expect(isSnapshotHydrated('m-snap-chip')).toBe(true);
+    getToolResultsMock.mockResolvedValueOnce({ results: [{ seq: 1, callId: 'c1', result: 'F'.repeat(3000) }] });
+    getMessageEventsMock.mockResolvedValueOnce({ events: wireEvents() });
+    render(
+      <ToolCallChip toolName="bash" args={{}} result={'预'.repeat(800)} success={true}
+        resultTruncated messageId="m-snap-chip" />,
+    );
+    fireEvent.click(screen.getByText('bash'));
+    fireEvent.click(screen.getByText('展开完整结果'));
+
+    await waitFor(() => expect(getToolResultsMock).toHaveBeenCalledWith('m-snap-chip'));
+    await waitFor(() => expect(getMessageEventsMock).toHaveBeenCalledWith('m-snap-chip'));
+    await waitFor(() => {
+      const s = useStreamStore.getState().streams.get('m-snap-chip')!;
+      expect(s.toolCalls[0]?.result).toHaveLength(3000);
+      expect(s.toolCalls[0]?.resultTruncated).toBeUndefined();
+      const seg = s.segments.find((x) => x.kind === 'tool_call');
+      expect(seg?.kind === 'tool_call' ? seg.result : '').toHaveLength(3000);
+      expect(seg?.kind === 'tool_call' ? seg.resultTruncated : undefined).toBeUndefined();
+    });
+    expect(getMessageEventsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('懒拉事件失败 → 重试提示、预览保留且可重试成功', async () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-snap-chip', toolSnapshot());
+    getToolResultsMock.mockResolvedValueOnce({ results: [{ seq: 1, callId: 'c1', result: 'F'.repeat(3000) }] });
+    getMessageEventsMock.mockRejectedValueOnce(new Error('IPC down'));
+    render(
+      <ToolCallChip toolName="bash" args={{}} result={'预'.repeat(800)} success={true}
+        resultTruncated messageId="m-snap-chip" />,
+    );
+    fireEvent.click(screen.getByText('bash'));
+    fireEvent.click(screen.getByText('展开完整结果'));
+    expect(await screen.findByText('加载失败，点击重试')).toBeInTheDocument();
+    expect(isSnapshotHydrated('m-snap-chip')).toBe(true);
+    expect(useStreamStore.getState().streams.get('m-snap-chip')?.toolCalls[0]?.result).toBe('预'.repeat(800));
+
+    getToolResultsMock.mockResolvedValueOnce({ results: [{ seq: 1, callId: 'c1', result: 'F'.repeat(3000) }] });
+    getMessageEventsMock.mockResolvedValueOnce({ events: wireEvents() });
+    fireEvent.click(screen.getByText('加载失败，点击重试'));
+    await waitFor(() => {
+      expect(useStreamStore.getState().streams.get('m-snap-chip')?.toolCalls[0]?.result).toHaveLength(3000);
+    });
+    expect(getMessageEventsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('非快照水合（普通事件路径）：展开不调 getMessageEvents', async () => {
+    useStreamStore.getState().hydrateFromEvents('m-chip', wireEvents());
+    getToolResultsMock.mockResolvedValueOnce({ results: [{ seq: 1, callId: 'c1', result: 'F'.repeat(3000) }] });
+    render(
+      <ToolCallChip toolName="bash" args={{}} result={'预'.repeat(800)} success={true}
+        resultTruncated messageId="m-chip" />,
+    );
+    fireEvent.click(screen.getByText('bash'));
+    fireEvent.click(screen.getByText('展开完整结果'));
+    await waitFor(() => {
+      expect(useStreamStore.getState().streams.get('m-chip')?.toolCalls[0]?.result).toHaveLength(3000);
+    });
+    expect(getMessageEventsMock).not.toHaveBeenCalled();
   });
 });
