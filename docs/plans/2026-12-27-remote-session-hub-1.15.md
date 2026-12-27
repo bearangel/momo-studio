@@ -53,7 +53,7 @@
   - 类型 `SessionRemoteAgent`、`SessionFromNode`、`SessionSendReq / Res`、`SessionStopReq / Res`、`SessionEventsReq / Res`、`SessionEventWire`、`SessionMessageHead`（含 `bodyTruncated?: boolean`）
   - `METHOD_REQUIRED_MINOR[RPC.session.send | stop | events] = 15`；`PROTOCOL_VERSION = '1.15.0'`
 
-- [ ] **Step 1: 写失败的测试**（`protocol-session.test.ts`，并在 `protocol-catalog.test.ts` 增补）
+- [x] **Step 1: 写失败的测试**（`protocol-session.test.ts`，并在 `protocol-catalog.test.ts` 增补）
 
 ```ts
 it('PROTOCOL_VERSION 升到 1.15.0', () => { expect(PROTOCOL_VERSION).toBe('1.15.0'); });
@@ -76,10 +76,10 @@ it('线上上限常量与设计稿一致', () => {
 ```
 并在 `protocol-catalog.test.ts` 增一条**既有门槛快照锁**：`METHOD_REQUIRED_MINOR` 里去掉三个 `session.*` 键后，与改前全表逐项相等（改前先跑一段脚本把当前表打印出来，原样贴进测试当快照）。
 
-- [ ] **Step 2: 跑测试确认失败** — `cd packages/hub && npx pnpm@9.0.0 exec vitest run tests/protocol-session.test.ts`，预期因导出不存在而失败。
-- [ ] **Step 3: 实现** — `src/session.ts` 写 §4.2 的常量与类型（注释中文，每个常量一句用途）；`methods.ts` 里 `RPC` 加 `session: SESSION_RPC`，`METHOD_REQUIRED_MINOR` 三行 = 15，带一行注释「1.15.0：session.* 三方法 minor-15——低版本调用方由分发守卫回 unsupported_method」；`index.ts` 导出；`version.ts` 改 `'1.15.0'` 并在版本注释块顶部加一行 1.15.0 的说明（照既有格式）。
-- [ ] **Step 4: 跑测试确认通过** — 全量 `npx pnpm@9.0.0 test`、`typecheck`、`lint` 退 0。
-- [ ] **Step 5: Commit** — `feat(protocol): 1.15.0——session.send/stop/events 三方法、线上上限常量与门槛登记`
+- [x] **Step 2: 跑测试确认失败** — `cd packages/hub && npx pnpm@9.0.0 exec vitest run tests/protocol-session.test.ts`，预期因导出不存在而失败。
+- [x] **Step 3: 实现** — `src/session.ts` 写 §4.2 的常量与类型（注释中文，每个常量一句用途）；`methods.ts` 里 `RPC` 加 `session: SESSION_RPC`，`METHOD_REQUIRED_MINOR` 三行 = 15，带一行注释「1.15.0：session.* 三方法 minor-15——低版本调用方由分发守卫回 unsupported_method」；`index.ts` 导出；`version.ts` 改 `'1.15.0'` 并在版本注释块顶部加一行 1.15.0 的说明（照既有格式）。
+- [x] **Step 4: 跑测试确认通过** — 全量 `npx pnpm@9.0.0 test`、`typecheck`、`lint` 退 0。
+- [x] **Step 5: Commit** — `feat(protocol): 1.15.0——session.send/stop/events 三方法、线上上限常量与门槛登记`
 
 ### Task 2: `SessionRouter`——授权、校验、转发与对账
 
@@ -105,7 +105,7 @@ it('线上上限常量与设计稿一致', () => {
   ```
   `HubServerOptions` 加 `sessionForwardTimeoutMs?: number`。缺省超时取协议常量 `SESSION_EVENTS_FORWARD_TIMEOUT_MS`（30 秒）与 `SESSION_CONTROL_FORWARD_TIMEOUT_MS`（15 秒）；测试注入的 `forwardTimeoutMs` 同时覆盖两者。
 
-- [ ] **Step 1: 写失败的测试**（`session.test.ts`；夹具：L 组长建 lf 组、W 入组；L `task.delegate` 给 W；W `report(taskId, { status: 'running', sessionId, progress: {...} })` 回填会话）
+- [x] **Step 1: 写失败的测试**（`session.test.ts`；夹具：L 组长建 lf 组、W 入组；L `task.delegate` 给 W；W `report(taskId, { status: 'running', sessionId, progress: {...} })` 回填会话）
 
 ```ts
 it('发起方调 session.events：W 收到换过 id 的请求、载荷带 fromNodeId=L、其余字段原样；应答逐字段透传（含 pageMaxSeq）', …)
@@ -121,16 +121,16 @@ it('迟到 / 重复的 res 被静默忽略（W 回两次，L 只收到一次应�
 it('退组即收回：W 退组后 L 调 → forbidden；L 退组后调 → forbidden；组解散后 → forbidden', …)
 ```
 
-- [ ] **Step 2: 跑测试确认失败** — `npx pnpm@9.0.0 exec vitest run tests/session.test.ts`，预期 `unknown_method`（方法未登记）。
-- [ ] **Step 3: 实现 `SessionRouter`**
+- [x] **Step 2: 跑测试确认失败** — `npx pnpm@9.0.0 exec vitest run tests/session.test.ts`，预期 `unknown_method`（方法未登记）。
+- [x] **Step 3: 实现 `SessionRouter`**
   - `handleSession` 的校验序：载荷形状（设计稿 §5.2 的 `bad_request` 条目）→ 授权 SQL（§5.2：`delegations.session_id = sessionId AND target_node_id = targetNodeId AND by_node_id = ctx.nodeId` + 两个 `group_members` 存在性判断；不命中 `forbidden`「仅该会话所属委派的发起方可访问」）→ 目标在线（`sendTo` 回 `'offline'` → `node_offline`）→ 转发。
   - 转发：`{ v:1, kind:'req', id: randomUUID(), method, payload: { ...(载荷对象), fromNodeId: ctx.nodeId } }`；挂起表 `Map<id, { method, callerNodeId, targetNodeId, settle, timer }>`；超时回 `internal`「目标节点响应超时」。
   - `acceptSessionRes`：挂起项存在且 `targetNodeId === fromNodeId` 才结算 `{ ok: res.ok, payload: res.payload }`。
   - `onNodeOffline(nodeId)`：目标或调用方为 `nodeId` 的挂起项都以 `node_offline` 结算。
   - `server.ts`：三方法登记 → `(ctx, payload) => sessionRouter.handleSession(ctx, <method>, payload)`；`session.*` **不进** `LEADER_ONLY_METHODS`；`res` 分流在 `isViewRpcMethod` 之后、镜像回执兜底之前加 `else if (isSessionRpcMethod(env.method)) sessionRouter.acceptSessionRes(session.nodeId, env)`；close 处理器里加 `sessionRouter.onNodeOffline(session.nodeId)`。
   - 日志：授权失败 / 超时 / 离线结算各一条 `logger.warn`，字段只有 `method / callerNodeId / targetNodeId / sessionId`。
-- [ ] **Step 4: 跑测试确认通过** — 定向 + 全量 `test`、`typecheck`、`lint`。
-- [ ] **Step 5: Commit** — `feat(hub): session.* 定向透传——授权锚定委派发起方并复核同组、换 id 转发、挂起对账`
+- [x] **Step 4: 跑测试确认通过** — 定向 + 全量 `test`、`typecheck`、`lint`。
+- [x] **Step 5: Commit** — `feat(hub): session.* 定向透传——授权锚定委派发起方并复核同组、换 id 转发、挂起对账`
 
 ### Task 3: 目标版本门、WS 上限 4 MiB、大页与伪造请求方、peer 组、CHANGELOG
 
@@ -142,7 +142,7 @@ it('退组即收回：W 退组后 L 调 → forbidden；L 退组后调 → forbi
 **Interfaces:**
 - Produces: `HUB_WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024`；目标协议 minor < 15 → `node_unsupported`（message 含目标版本与所需版本）。
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 ```ts
 it('W 协议 1.14.0（connect 时报旧版本）→ L 收到 node_unsupported（message 含 1.14.0 与 1.15），W 没收到请求', …)
@@ -154,10 +154,10 @@ it('日志不带正文：授权失败 / 超时 / 离线结算三条 warn 的参�
 ```
 （`HUB_WS_MAX_PAYLOAD_BYTES` 需从 `server.ts` 导出供断言。）
 
-- [ ] **Step 2: 跑测试确认失败** — 预期：目标版本门用例收到的是透传结果而非 `node_unsupported`；关系锁因 1 MiB 上限红。
-- [ ] **Step 3: 实现** — `handleSession` 在授权之后、转发之前取 `registry.get(targetNodeId)?.peerProtoVer`，`minorOf` 低于 15 则不转发并回 `node_unsupported`（照 `delegations.handleAnswer` 的目标版本复核写法）；`HUB_WS_MAX_PAYLOAD_BYTES` 改 4 MiB，注释改准（设计稿 §5.5 的上界证明一句带过）；`CHANGELOG.md` 顶部加 `## 0.7.8（未发布，协议 1.14.0 → 1.15.0）`——三方法、授权锚与复核同组、`fromNodeId`、**WS 上限 1 → 4 MiB 是安全参数变化请负责人知悉**、引用设计稿路径 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md`（studio 仓）。
-- [ ] **Step 4: 跑测试确认通过** — 全量 `test`、`typecheck`、`lint` 退 0。
-- [ ] **Step 5: Commit** — `feat(hub): session.* 目标版本门与 4 MiB 信封上限；peer 组发起方放行；CHANGELOG 0.7.8 未发布`
+- [x] **Step 2: 跑测试确认失败** — 预期：目标版本门用例收到的是透传结果而非 `node_unsupported`；关系锁因 1 MiB 上限红。
+- [x] **Step 3: 实现** — `handleSession` 在授权之后、转发之前取 `registry.get(targetNodeId)?.peerProtoVer`，`minorOf` 低于 15 则不转发并回 `node_unsupported`（照 `delegations.handleAnswer` 的目标版本复核写法）；`HUB_WS_MAX_PAYLOAD_BYTES` 改 4 MiB，注释改准（设计稿 §5.5 的上界证明一句带过）；`CHANGELOG.md` 顶部加 `## 0.7.8（未发布，协议 1.14.0 → 1.15.0）`——三方法、授权锚与复核同组、`fromNodeId`、**WS 上限 1 → 4 MiB 是安全参数变化请负责人知悉**、引用设计稿路径 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md`（studio 仓）。
+- [x] **Step 4: 跑测试确认通过** — 全量 `test`、`typecheck`、`lint` 退 0。
+- [x] **Step 5: Commit** — `feat(hub): session.* 目标版本门与 4 MiB 信封上限；peer 组发起方放行；CHANGELOG 0.7.8 未发布`
 
 ---
 
@@ -173,11 +173,11 @@ it('日志不带正文：授权失败 / 超时 / 离线结算三条 warn 的参�
 - Produces（与 Task 1 逐字一致）：`SESSION_EVENTS_PAGE_ENVELOPE_MAX`、`SESSION_HEAD_BODY_MAX`、`SESSION_EVENT_WIRE_MAX`、`SESSION_AGENTS_MAX`、`SESSION_EVENTS_FORWARD_TIMEOUT_MS`、`SESSION_CONTROL_FORWARD_TIMEOUT_MS`；`SessionSendReq / SessionStopReq / SessionEventsReq` 加 `fromNodeId?: string`；`SessionMessageHead` 加 `bodyTruncated?: boolean`（解析器：布尔或缺失，其它类型 → malformed）。
 - `session-wire-sync.test.ts`：从 `'momo-hub-protocol'` 动态取上述常量（含两个转发超时）与 `SESSION_RPC / SESSION_RPC_REQUIRED_MINOR / SESSION_EVENTS_PAGE_MAX / SESSION_EVENTS_PAGE_BYTES_MAX / SESSION_SEND_BODY_MAX`，任一取不到（pin < 1.15）→ 整文件 `describe.skip` 并 `console.info` 一行说明；取得到则逐项 `toBe` 镜像值。
 
-- [ ] **Step 1: 写失败的测试** — 解析器：`bodyTruncated: true` 通过且字段保留；`bodyTruncated: 'yes'` → `malformed`。同步锁文件在当前 pin 下 skip（跑一遍确认是 skip 不是 fail）。
-- [ ] **Step 2: 跑测试确认失败** — `cd electron && node scripts/test.mjs tests/hub/session-events-parse.test.ts`。
-- [ ] **Step 3: 实现** — 常量与类型加进 `session-wire.ts`（每个常量一句注释，与协议包同文）；解析器认 `bodyTruncated`。
-- [ ] **Step 4: 跑测试确认通过** — 定向 + `npx pnpm@9.0.0 typecheck`。
-- [ ] **Step 5: Commit** — `feat(hub): session-wire 镜像对齐协议 1.15——线上上限四常量、fromNodeId、bodyTruncated；协议包同步锁（升 pin 后生效）`
+- [x] **Step 1: 写失败的测试** — 解析器：`bodyTruncated: true` 通过且字段保留；`bodyTruncated: 'yes'` → `malformed`。同步锁文件在当前 pin 下 skip（跑一遍确认是 skip 不是 fail）。
+- [x] **Step 2: 跑测试确认失败** — `cd electron && node scripts/test.mjs tests/hub/session-events-parse.test.ts`。
+- [x] **Step 3: 实现** — 常量与类型加进 `session-wire.ts`（每个常量一句注释，与协议包同文）；解析器认 `bodyTruncated`。
+- [x] **Step 4: 跑测试确认通过** — 定向 + `npx pnpm@9.0.0 typecheck`。
+- [x] **Step 5: Commit** — `feat(hub): session-wire 镜像对齐协议 1.15——线上上限四常量、fromNodeId、bodyTruncated；协议包同步锁（升 pin 后生效）`
 
 ### Task 5: 页信封预算——四层防线与游标
 
@@ -197,7 +197,7 @@ it('日志不带正文：授权失败 / 超时 / 离线结算三条 warn 的参�
   ```
   `rawSeqs[i]` = `events[i]` 对应的原始行序号（与 `events` 等长）。`fitEventsPage` 的游标规则：没丢事件 → `pageMaxSeq = rawPageMaxSeq`；丢了 → `pageMaxSeq = rawSeqs` 的最大值；`events` 为空 → `rawPageMaxSeq`。
 
-- [ ] **Step 1: 写失败的测试**（`session-page-budget.test.ts`）
+- [x] **Step 1: 写失败的测试**（`session-page-budget.test.ts`）
 
 ```ts
 it('单条事件序列化 > 2 MiB → payload 换成占位、其余字段不变；≤ 上限的原样', …)
@@ -209,10 +209,10 @@ it('只剩一条事件时不丢（至少前进一条），且该页序列化 < 3
 ```
 接线用例（`session-server.test.ts`）：经 `handleSessionRequest(SESSION_RPC.events)` 返回的页，`wireBytes(payload) ≤ SESSION_EVENTS_PAGE_ENVELOPE_MAX`，或只剩一条事件时 `< 3 MiB`。
 
-- [ ] **Step 2: 跑测试确认失败** — 模块不存在而失败。
-- [ ] **Step 3: 实现** — 叶子函数照接口注释；`session-server.ts` 的 events 分支：清洗循环里并行记 `rawSeqs`（清洗后为 null 的行不记），`pageMaxSeq` 改记原始最大 `rawPageMaxSeq`，最后 `return { ok: true, payload: fitEventsPage({ events, rawSeqs, messages, agents, hasMore: page.hasMore, rawPageMaxSeq }) }`。**变异自证**：把 `fitEventsPage` 换成恒等函数 → 「整页 > 2.5 MiB」与「只剩一条 < 3 MiB」两条必红，原始输出贴报告，然后还原。
-- [ ] **Step 4: 跑测试确认通过** — 定向：`node scripts/test.mjs tests/hub/session-page-budget.test.ts tests/hub/session-server.test.ts tests/hub/session-server-ports.test.ts tests/hub/remote-session-loopback.test.ts`；仓库根 typecheck / lint。
-- [ ] **Step 5: Commit** — `fix(hub): 子节点事件页按序列化字节做四层预算——单条事件/正文/整页/成员清单；丢尾部事件时游标落在最后返回事件`
+- [x] **Step 2: 跑测试确认失败** — 模块不存在而失败。
+- [x] **Step 3: 实现** — 叶子函数照接口注释；`session-server.ts` 的 events 分支：清洗循环里并行记 `rawSeqs`（清洗后为 null 的行不记），`pageMaxSeq` 改记原始最大 `rawPageMaxSeq`，最后 `return { ok: true, payload: fitEventsPage({ events, rawSeqs, messages, agents, hasMore: page.hasMore, rawPageMaxSeq }) }`。**变异自证**：把 `fitEventsPage` 换成恒等函数 → 「整页 > 2.5 MiB」与「只剩一条 < 3 MiB」两条必红，原始输出贴报告，然后还原。
+- [x] **Step 4: 跑测试确认通过** — 定向：`node scripts/test.mjs tests/hub/session-page-budget.test.ts tests/hub/session-server.test.ts tests/hub/session-server-ports.test.ts tests/hub/remote-session-loopback.test.ts`；仓库根 typecheck / lint。
+- [x] **Step 5: Commit** — `fix(hub): 子节点事件页按序列化字节做四层预算——单条事件/正文/整页/成员清单；丢尾部事件时游标落在最后返回事件`
 
 ### Task 6: 子节点核对载荷里的请求方
 
@@ -223,15 +223,15 @@ it('只剩一条事件时不丢（至少前进一条），且该页序列化 < 3
 **Interfaces:**
 - `SessionServerPorts` 加 `remoteOwnerOf(sessionId: string): string | null`（生产 = `getRemoteOwner(sessionId)?.ownerNodeId ?? null`）。既有测试的假 ports 补这一项。
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 ```ts
 it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与未登记同码）；缺失 → 维持只校验已登记', …)   // 三个方法各一遍
 ```
 回环：假 hub 转发时 `payload.fromNodeId = <绑定行的 ownerNodeId>`（正例照常通过）；增补一条「假 hub 填错的 fromNodeId → 主节点那一轮同步失败、游标不推进」。
-- [ ] **Step 2: 跑测试确认失败** — 填错的 `fromNodeId` 现在被放行。
-- [ ] **Step 3: 实现** — `handleSessionRequest` 开头取 `p.fromNodeId`，三个分支在 `isRemoteOwnedSession` 之后核对；不等回 `not_found`（`SESSION_ERROR_TEXT.notFound`，不泄露）。
-- [ ] **Step 4: 跑测试确认通过** — 定向 + typecheck。
-- [ ] **Step 5: Commit** — `feat(hub): 子节点核对 session.* 载荷里的请求方（hub 权威置位的 fromNodeId）`
+- [x] **Step 2: 跑测试确认失败** — 填错的 `fromNodeId` 现在被放行。
+- [x] **Step 3: 实现** — `handleSessionRequest` 开头取 `p.fromNodeId`，三个分支在 `isRemoteOwnedSession` 之后核对；不等回 `not_found`（`SESSION_ERROR_TEXT.notFound`，不泄露）。
+- [x] **Step 4: 跑测试确认通过** — 定向 + typecheck。
+- [x] **Step 5: Commit** — `feat(hub): 子节点核对 session.* 载荷里的请求方（hub 权威置位的 fromNodeId）`
 
 ### Task 7: 平行草稿接管执行时登记所有者
 
@@ -239,11 +239,11 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - Modify: `electron/src/main/hub/delegation-runner.ts`（`adoptDraftExecution`）
 - Test: `electron/tests/hub/delegation-runner.test.ts`（增补到平行草稿接管的既有用例旁）
 
-- [ ] **Step 1: 写失败的测试** — 「平行草稿被接管执行后 `registerRemoteOwner` 立刻被调、参数为该草稿的 `byNode / groupId / 新建会话 id`」（现有用例应断言未调，改前先红）。
-- [ ] **Step 2: 跑测试确认失败** — `node scripts/test.mjs tests/hub/delegation-runner.test.ts`。
-- [ ] **Step 3: 实现** — `adoptDraftExecution` 里 `store.upsert` 之前加 `ports.registerRemoteOwner?.({ sessionId, ownerNodeId: record.byNode, groupId: record.groupId ?? null })`（幂等；注释写明「不登记则远端会话一打开就被回 not_found、绑定标 gone」）。
-- [ ] **Step 4: 跑测试确认通过** — 定向 + typecheck。
-- [ ] **Step 5: Commit** — `fix(hub): 平行草稿接管执行时登记远端会话所有者——此前只有重启回填才补`
+- [x] **Step 1: 写失败的测试** — 「平行草稿被接管执行后 `registerRemoteOwner` 立刻被调、参数为该草稿的 `byNode / groupId / 新建会话 id`」（现有用例应断言未调，改前先红）。
+- [x] **Step 2: 跑测试确认失败** — `node scripts/test.mjs tests/hub/delegation-runner.test.ts`。
+- [x] **Step 3: 实现** — `adoptDraftExecution` 里 `store.upsert` 之前加 `ports.registerRemoteOwner?.({ sessionId, ownerNodeId: record.byNode, groupId: record.groupId ?? null })`（幂等；注释写明「不登记则远端会话一打开就被回 not_found、绑定标 gone」）。
+- [x] **Step 4: 跑测试确认通过** — 定向 + typecheck。
+- [x] **Step 5: Commit** — `fix(hub): 平行草稿接管执行时登记远端会话所有者——此前只有重启回填才补`
 
 ### Task 8: 引擎的请求超时按方法抬高
 
@@ -255,11 +255,11 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - `RemoteSessionEnginePorts.hubRequest(method: string, payload: unknown, timeoutMs?: number): Promise<unknown>`
 - 导出常量 `SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000`（35 秒）、`SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000`（20 秒）——住 `remote-session-engine.ts`，按 `session-wire.ts` 镜像的协议常量推导，不写死数字（「studio 恒高于 hub」是机械关系）。
 
-- [ ] **Step 1: 写失败的测试** — `session.events` 的调用第三参为 35_000，`session.send / stop` 为 20_000；假计时器下 34 秒返回的页不算超时。
-- [ ] **Step 2: 跑测试确认失败**。
-- [ ] **Step 3: 实现** — 签名加参并透传三处；引擎在 `SESSION_RPC.events` 调用传 `SESSION_EVENTS_RPC_TIMEOUT_MS`，`send / stop` 传 `SESSION_CONTROL_RPC_TIMEOUT_MS`。
-- [ ] **Step 4: 跑测试确认通过** — 定向：`node scripts/test.mjs tests/hub/remote-session-engine.test.ts tests/hub/remote-session-engine-ports.test.ts tests/hub/remote-session-engine-wiring.test.ts tests/hub/remote-session-loopback.test.ts`；typecheck。
-- [ ] **Step 5: Commit** — `fix(hub): 远端会话引擎的请求超时按方法抬高到高于 hub 转发超时（events 35s / send·stop 20s）`
+- [x] **Step 1: 写失败的测试** — `session.events` 的调用第三参为 35_000，`session.send / stop` 为 20_000；假计时器下 34 秒返回的页不算超时。
+- [x] **Step 2: 跑测试确认失败**。
+- [x] **Step 3: 实现** — 签名加参并透传三处；引擎在 `SESSION_RPC.events` 调用传 `SESSION_EVENTS_RPC_TIMEOUT_MS`，`send / stop` 传 `SESSION_CONTROL_RPC_TIMEOUT_MS`。
+- [x] **Step 4: 跑测试确认通过** — 定向：`node scripts/test.mjs tests/hub/remote-session-engine.test.ts tests/hub/remote-session-engine-ports.test.ts tests/hub/remote-session-engine-wiring.test.ts tests/hub/remote-session-loopback.test.ts`；typecheck。
+- [x] **Step 5: Commit** — `fix(hub): 远端会话引擎的请求超时按方法抬高到高于 hub 转发超时（events 35s / send·stop 20s）`
 
 ### Task 9: 文档回填与两仓全量门禁
 
@@ -267,10 +267,10 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - Modify: `AGENTS.md`（项目概述加「远端会话 · hub 1.15」一条；关键文档两行）、`CHANGELOG.md`（alpha.107 的远端会话小节补一段）、`docs/specs/2026-12-27-remote-session-hub-1.15-design.md`（状态行「已实施」、附录 A 补执行期裁定）、本计划（复选框、文末「执行期裁量的留痕」）
 - 读：`.superpowers/sdd/2026-12-27-remote-session-hub-1.15/progress.md`（台账，gitignored）
 
-- [ ] **Step 1: hub 全量门禁** — 仓根 `typecheck` / `lint` / `test`，汇总行抄进报告（预期 23 文件上下 / 用例数按实际）。
-- [ ] **Step 2: studio 全量门禁** — 先 `cd electron && npx pnpm@9.0.0 build`，两个 workspace 依次各跑一遍（renderer 也跑——确认零影响）；仓库根 typecheck / lint；改动的 electron 测试文件逐个 eslint；`node electron/scripts/import-cycle-scan.mjs` 环规模仍 `38 / 8 / 3 / 2`（新叶子 `session-page-budget.ts` 不得入环）；真实库只读核对（`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT name FROM workspaces"`）前后一致；无孤儿 vitest worker。
-- [ ] **Step 3: 文档** — 照台账里的每条 Ruling 回填设计稿附录 A；AGENTS.md 条目写清：hub 侧三方法与授权锚、WS 上限 4 MiB 是安全参数变化、studio 四处配套、门禁数字、「hub 未发版、studio 未升 pin 时远端会话只读」。
-- [ ] **Step 4: Commit** — `docs: 远端会话 hub 1.15——文档回填与两仓门禁`
+- [x] **Step 1: hub 全量门禁** — 仓根 `typecheck` / `lint` / `test`，汇总行抄进报告（预期 23 文件上下 / 用例数按实际）。
+- [x] **Step 2: studio 全量门禁** — 先 `cd electron && npx pnpm@9.0.0 build`，两个 workspace 依次各跑一遍（renderer 也跑——确认零影响）；仓库根 typecheck / lint；改动的 electron 测试文件逐个 eslint；`node electron/scripts/import-cycle-scan.mjs` 环规模仍 `38 / 8 / 3 / 2`（新叶子 `session-page-budget.ts` 不得入环）；真实库只读核对（`sqlite3 'file:'"$HOME"'/.momo-studio/state.db?immutable=1' "SELECT name FROM workspaces"`）前后一致；无孤儿 vitest worker。
+- [x] **Step 3: 文档** — 照台账里的每条 Ruling 回填设计稿附录 A；AGENTS.md 条目写清：hub 侧三方法与授权锚、WS 上限 4 MiB 是安全参数变化、studio 四处配套、门禁数字、「hub 未发版、studio 未升 pin 时远端会话只读」。
+- [x] **Step 4: Commit** — `docs: 远端会话 hub 1.15——文档回填与两仓门禁`
 
 ---
 
@@ -299,3 +299,15 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
   12. 不链协议包的实例（studio 报 1.14）→ 远端会话只读、提示升级、不崩。
 - [ ] **Step 14: 报告** — `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report.md`：pass / fail / blocked / n-a 逐项、缺陷编号与严重度、证据路径。缺陷按 `momo-debug-rules` 先复现后修——修复另立任务（不在本任务里顺手改产品代码）。
 - [ ] **Step 15: 还原临时指向** — `git diff --quiet -- electron/package.json pnpm-lock.yaml` 退 0；停掉 hub 与两个实例；清理临时目录（保留验收 profile 供复验）。
+
+## 执行期裁量的留痕
+
+执行中做的每条 Ruling 都记在 `.superpowers/sdd/2026-12-27-remote-session-hub-1.15/progress.md`，要点已抄进设计稿附录 A（A12–A18）与各节。这里只记与计划原文的出入：
+
+- **协议常量多了两个**（预检裁定）：hub 的两个转发超时 `SESSION_EVENTS_FORWARD_TIMEOUT_MS` / `SESSION_CONTROL_FORWARD_TIMEOUT_MS` 进了协议包与 studio 镜像，Task 8 的两个请求超时常量按「协议常量 + 余量」推导；余量在 Task 9a 由 5 秒抬到 60 秒（events 90 秒、send·stop 75 秒——计划原文写的 35 / 20 秒已作废）。
+- **Task 2**：`server.ts` 的构造选项接口实名 `CreateHubServerOpts`（计划写成 `HubServerOptions`）；授权 SQL 的占位符用匿名 `?`；`clientMessageId` 补长度上界 128（随 Task 3 落地）。
+- **Task 3 并入八条前置小项**（Task 1 的三条、Task 2 的四条、上界）；**Task 5 并入一条**（`SESSION_EVENTS_PAGE_BYTES_MAX` 注释口径）；**Task 6 并入三条**（Task 5 的注释）；**Task 8 并入四条**（Task 6 的 `onRequesterMismatch` 端口与两处测试打磨、Task 7 的 `isRemoteOwnedSession` 断言）。
+- **Task 5**：超出 Files 清单的改动——设计 §6.1 第 1 条的 warn 经可选端口 `onEventCapped` 落地（动到 `session-server-ports.ts` 一行）；第 3 层用二分而非逐条丢（结果等价，371ms → 9ms）。
+- **Task 6**：回环夹具的 owner 行原本填错（注释写「主节点 id」而值是子节点 id），修正为 `MASTER_NODE_ID`；owner 投影读不到而登记判据为真时 fail-closed。
+- **Task 9 拆成 9a（实现者：两仓代码收口 + 两仓全量门禁）与 9b（控制者：文档）**；9a 未按字面做 S5（生产透传恒转发三个实参，钉实参个数无行为意义）。
+- **并入 main**：`main@5dc33686`（另一会话的「测试边界锁」小批）在 Task 9a 之后并入 studio 分支（合并提交 `49577290`，零重叠），全量门禁在并入后的树上重取。

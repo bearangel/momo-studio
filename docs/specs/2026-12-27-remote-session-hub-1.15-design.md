@@ -1,7 +1,7 @@
 # 远端会话 · hub 1.15（步 4 · 步 1 部分）——设计
 
 - 日期：2026-12-27
-- 状态：定稿。按负责人授权（「按照你的方式推进项目，任务开始」）由设计者按推荐方案裁定，未逐项请示；实现者评审（2026-12-27）的四条问题已分诊并写入（§3.1、§5.2、§5.5、§6.1、§6.5、§6.6），裁定清单见附录 A。负责人可随时纠正。
+- 状态：**已实施**（2026-12-27）。按负责人授权（「按照你的方式推进项目，任务开始」）由设计者按推荐方案裁定，未逐项请示；实现者评审的四条问题已分诊并写入（§3.1、§5.2、§5.5、§6.1、§6.5、§6.6），裁定清单见附录 A（A1–A11 为设计裁定，A12–A18 为执行期裁定）。hub 侧 `feat/session-rpc-1.15@033febc`（未推送、未打标签、未发包、版本号未动）；studio 侧 `feat/remote-session-hub-1.15`（已并入 `main@5dc33686`，合并提交 `49577290`）。双节点真机验收的结果见 §8 末尾。负责人可随时纠正。
 - 上游：`docs/specs/2026-12-25-remote-session-parity-design.md`（下称「步 1 设计」）——它的 §6 是写给 hub 仓的原始契约，但附录 B 换道后 hub 侧的范围变了：帧白名单放行与按订阅者版本剥除**作废**（同步通道不再走帧），新增 `session.events`（原始事件复制）。本稿重列步 1 真正需要的 hub 侧范围，并补上 studio 侧的配套改动与验收。
 - 涉及的仓：
   - **momo-hub**（`~/dev/AiProject/momo-hub`，`main@a036434` = `v0.7.7`，协议 1.14.0）：本地分支 `feat/session-rpc-1.15`，**不推送、不打标签、不发包**，发不发由负责人定。改动前基线：typecheck / lint 退 0，测试 21 文件 / 464 用例全绿。
@@ -74,7 +74,7 @@
 4. **hub 包版本号不动**（0.7.7 → 0.7.8 的发版提交与 tag 留给负责人），CHANGELOG 先写「0.7.8 未发布」；验收时 studio 实例临时把协议包指向本地 hub 检出（不提交）——否则 studio 节点在 hello 里报 1.14.0，会被 hub 的调用方版本守卫挡在 `session.*` 外面。
 5. **草稿接管时登记所有者纳入本稿**——不修则 peer 组的远端会话在真机上一打开就永久失效（§6.5）。
 6. **线上大小一律按序列化后的字节计**，单条事件上限 2 MiB、消息头正文上限 512 KiB、页预算 2.5 MiB——按构造任何一页 < 3 MiB，hub 4 MiB 之下留 1 MiB 余量（§5.5、§6.1）。
-7. **studio 的请求超时按方法抬高到高于 hub 的转发超时**——让 hub 的明确错误先到，慢链路上的大页不会每次都在 studio 侧先超时（§6.6）。
+7. **studio 的请求超时按方法抬高到高于 hub 的转发超时**——按「协议转发超时 + 60 秒余量」推导（events 90 秒、`send / stop` 75 秒），让 hub 的明确错误先到；余量盖的是应答回传的时间，慢链路上一页最多 2.5 MiB 也不会每次都在 studio 侧先超时（§6.6；首版余量 5 秒只盖「hub 转发超时先到」，执行期订正）。
 
 ## 4. 协议增量 1.15.0（hub 仓根 `src/`，协议包）
 
@@ -236,11 +236,11 @@ SELECT 1 FROM delegations d
 
 ### 6.5 接管草稿执行时登记所有者（步 1 缺陷）
 
-`delegation-runner.ts` 的 `adoptDraftExecution` 补调 `ports.registerRemoteOwner?.({ sessionId, ownerNodeId: <该委派的发起方>, groupId: <该委派的组> })`——与两条非草稿路径同一口径（幂等：已有行不动）。补 `delegation-runner` 用例：平行草稿被接管后登记表里立刻有该会话的 owner（不必等重启回填）；回环或单测里「接管后立刻 `session.events` → 不是 `not_found`」。
+`delegation-runner.ts` 的 `adoptDraftExecution` 补调 `ports.registerRemoteOwner?.({ sessionId, ownerNodeId: <该委派的发起方>, groupId: <该委派的组> })`——与两条非草稿路径同一口径（幂等：已有行不动）。补 `delegation-runner` 用例：平行草稿被接管后登记表里立刻有该会话的 owner（不必等重启回填）；`m2-integration` 在真端口 + 真库上断言 `isRemoteOwnedSession` 为真（「接管后立刻 `session.events` → 不是 `not_found`」的完整回环由 §8 第 4 项真机验收盖住）。登记调的是与两条非草稿路径同一个 live 端口（`upsertRemoteOwner`：同键 upsert、同值重写）——「只补缺不覆盖」是启动回填的语义，不是这个端口的（执行期订正）。
 
 ### 6.6 请求超时按方法抬高
 
-主节点引擎调 `session.events` 的请求超时 35 秒、`send / stop` 20 秒（具名常量，恒高于 hub 的转发超时 30 / 15 秒——hub 的明确错误先到）。引擎的 `prepare` 3 秒上限与「每会话至多一轮在途」不变。补用例：假计时器下 30 秒内返回的页不算超时。
+主节点引擎调 `session.events` 的请求超时 90 秒、`send / stop` 75 秒——`SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS`、`SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + SESSION_RPC_TRANSMIT_MARGIN_MS`，余量 `SESSION_RPC_TRANSMIT_MARGIN_MS = 60_000`（具名常量、不写死数字；协议常量两边逐字一致、同步锁覆盖——「studio 恒高于 hub」是机械关系）。余量盖两件事：hub 转发超时先到（30 / 15 秒，hub 的明确错误先到）与应答回传（慢链路上一页最多 2.5 MiB）；hub 挂住不回话时该会话的同步最长停 90 秒（只影响这一个会话——每会话至多一轮在途）。引擎的 `prepare` 3 秒上限与「每会话至多一轮在途」不变。补用例：假计时器下 hub 转发超时内返回的页不算超时、到 90 秒才按超时收尾（游标不推进、不标 `gone`）。
 
 ## 7. 测试与回归锁
 
@@ -295,6 +295,11 @@ SELECT 1 FROM delegations d
 - **单条巨型事件 / 超长正文 / 超大团队在线上是有损的**（占位 / 截断 / 截断）：主节点副本在极端情形下不是逐字节副本；主节点本机库里的事件不受影响。
 - **主节点 ws 客户端没设 `maxPayload`**（ws 默认 100 MiB）：既有，本稿不动。
 - 步 1 设计 §11 的已知限制全部仍然成立。
+- **「恒高于 hub」只对协议常量的缺省值成立**（执行期知悉）：hub 的 `sessionForwardTimeoutMs` 可配（仅测试注入）；它被调高后 studio 又会先超时。更慢的链路（2.5 MiB 回传超过 60 秒）同样 studio 先超时——不推进游标、下轮重试，安全但追不平。
+- **请求方不匹配的两端留痕**（执行期知悉）：子节点侧 `onRequesterMismatch` 记一条 warn（只带 method / sessionId / fromNodeId，不去重——主节点收到 `not_found` 即标 `gone`、轮询入口见 `gone` 就返回，每轮至多一条）；主节点侧的 warn 是「对端会话不存在（not_found），标记 gone」，`gone` 后同步停止、直到换了对端会话 id 才清（步 1 设计 §11 的「`locate` 标题兜底选错后无自愈」同根）。真出现 hub 账本与子节点登记表不一致时，要靠子节点那条 warn 定位真因。
+- **hub 仓的 typecheck / lint 不覆盖 `tests/`**（仓的既有缺口，记给负责人）：本计划各任务靠评审者与收口步骤手工 tsc（strict + `noUncheckedIndexedAccess` + `noUnusedLocals`）补；是否把 `tests/` 纳入仓的门禁由负责人定。
+- **`adoptDraftExecution` 的登记是裸调**（与同函数里 `watchTurn` / `store.upsert` / `wireLifecycleV2` 一致，不加防御）：接管时会话行必然存在（`startTask` 同事务先建会话行再写 executionSessionId；UI 删除被 `assertSessionDeletable` 挡住）；`superviseDrafts()` 在 tick 里无 try/catch 是既有结构。
+- **占位事件每次被拉到都记一次 warn**（重连 / 二次首同步会重复）；hub 对超限帧的关闭码（1006 / 1009）不可控，测试只锁「连接被断」。
 
 ## 附录 A 设计者裁定（按推荐方案，负责人可纠正）
 
@@ -308,6 +313,13 @@ SELECT 1 FROM delegations d
 | A6 | 验收用临时 `link:` 指向本地 hub 检出，不提交 | studio 节点要报 1.15.0 才过得了 hub 的调用方守卫 | 忘记还原会让 `package.json` / 锁文件带脏改动（以 `git diff --quiet` 把关） |
 | A7 | 不看委派状态（终态也放行），但每次复核双方仍在组 | 步 1 的核心场景是任务结束后接着聊；组关系是访问权限的生命周期，按最小权限 | 已取消但未退组的委派，其执行会话发起方仍可访问；退组后想继续看的会话被收回 |
 | A8 | 线上大小一律按序列化字节计：单条事件 2 MiB / 正文 512 KiB / 页 2.5 MiB，按构造任何页 < 3 MiB | 原始字节的度量会被 JSON 转义打穿（实现者评审查出首版算术不成立） | 超过 2 MiB 的单条事件在线上只剩占位；超过 512 KiB 的正文在线上被截断 |
-| A9 | 超时：hub 侧 events 30 秒、send / stop 15 秒；studio 侧 35 / 20 秒 | 让 hub 的明确错误先到；一页最多 2.5 MiB，广域网要留够 | 挂住的 RPC 让该会话的同步最长停 35 秒（只影响这一个会话） |
+| A9 | 超时：hub 侧 events 30 秒、send / stop 15 秒；studio 侧 = 协议转发超时 + 60 秒余量（90 / 75 秒，执行期由首版的 5 秒余量订正） | 让 hub 的明确错误先到，余量还要盖应答回传；一页最多 2.5 MiB，广域网要留够 | 挂住的 RPC 让该会话的同步最长停 90 秒（只影响这一个会话） |
 | A10 | hub 不校验、不改写应答 | 应答是两端的事；hub 只认 `ok` | 畸形应答由主节点解析器判 malformed（已有） |
 | A11 | 草稿接管时登记所有者纳入本稿 | 不修则 peer 草稿的远端会话一打开就永久失效（实现者评审查出） | 无（纯补漏） |
+| A12 | （执行期）hub 的两个转发超时也放进协议常量，studio 引擎的请求超时按「协议常量 + 余量」推导 | 「studio 恒高于 hub」由文档约定变成机械关系（计划预检裁定） | 协议包多两个常量（它们本是 hub 的实现参数） |
+| A13 | （执行期）授权 SQL 的占位符用匿名 `?`；`clientMessageId` 补长度上界 128 | better-sqlite3 位置数组绑定不认 `?1/?2/?3`；上界只是 hub 自己的载荷卫生（子节点对非 UUID 会换随机 id） | 极端长的自定义 id 被 hub 拒（本就不会有） |
+| A14 | （执行期）`pageMaxSeq` 的落点写成三条规则 | 首版「取实际返回事件的最大序号」在整页被清洗掉时会让游标卡死（Task 5 实现者指出） | 无 |
+| A15 | （执行期）请求超时余量 5 秒 → 60 秒 | 评审指出 5 秒只盖「hub 转发超时先到」、不盖应答回传 | hub 挂住不回话时该会话的同步最长停 90 秒 |
+| A16 | （执行期）各任务评审的 minor 按「同文件、便宜」并入后续任务作前置小项，其余留台账给整分支终审 | 不值得单独立项、又不该悄悄丢 | 后续任务的派单变长；留台账的那些要靠终审分诊 |
+| A17 | （执行期）hub 三段对无害重构会误红的源码读取型锁删掉（保留导出名集合与两条计数断言） | 它们锁的是写法（中文数词、`[^}]*` 方法体、`Object.values` 形态），不是行为 | 少三段「写法锁」；行为锁仍在 |
+| A18 | （执行期）验收时让 studio 节点报 1.15.0 的办法：换 node_modules 里协议包的编译产物（备份 → 拷入 hub 的 `dist` → 验收后换回），不改 `package.json`、不 `pnpm install` | 比设计 §6.4 的 `link:` 方案少动两个受版本控制的文件与整个 `node_modules` 布局 | 换入期间 `node_modules` 与锁文件声明的版本不一致（仅验收装置，`git status` 看不出来，靠台账与收尾自检把关） |
