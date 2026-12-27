@@ -9,12 +9,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  isSessionOpenGranted,
-  grantSessionOpen,
-  clearSessionOpenGrant,
-  listSessionOpenGrants,
-} from '../../src/main/sandbox/open-grant';
+import { clearSessionOpenGrant, grantSessionOpen, isSessionOpenGranted, listSessionOpenGrants } from '../../src/main/sandbox/open-grant';
+import { addPermissionGrant, listSessionGrants } from '../../src/main/sandbox/permissions/store';
+import { consumeOnceOpenExternal, grantOnceOpenExternal, __resetPermissionServiceForTest } from '../../src/main/sandbox/permissions/service';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `open-grant-test-${Date.now()}`);
@@ -25,6 +22,7 @@ beforeEach(() => {
   runMigrations();
 });
 afterEach(() => {
+  __resetPermissionServiceForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -49,19 +47,18 @@ describe('open-grant 会话级打开外部应用授权', () => {
     expect(list[0]?.sessionId).toBe('s-1');
     expect(typeof list[0]?.grantedAt).toBe('string');
 
-    // 落库形状：键名固定、值 '1'、updated_at 即授权时间
+    // 授权时间记录在新授权条目中。
     const row = getDb()
-      .prepare("SELECT value, updated_at FROM kv_store WHERE key = 'sandbox_open_grant_session_s-1'")
+      .prepare("SELECT value, updated_at FROM kv_store WHERE key = 'permission_grant_session_s-1'")
       .get() as { value: string; updated_at: string | null } | undefined;
-    expect(row?.value).toBe('1');
-    expect(row?.updated_at).toBe(list[0]?.grantedAt);
+    expect(JSON.parse(row?.value ?? '[]')).toMatchObject([{ effect: 'allow', resource: { kind: 'open_external' }, createdAt: list[0]?.grantedAt }]);
 
     // 重复授权：仍是一条（ON CONFLICT 更新，不是追加）
     grantSessionOpen('s-1');
     grantSessionOpen('s-1');
     const count = getDb()
       .prepare(
-        "SELECT COUNT(*) AS c FROM kv_store WHERE key LIKE 'sandbox_open_grant_session_%'",
+        "SELECT COUNT(*) AS c FROM kv_store WHERE key LIKE 'permission_grant_session_%'",
       )
       .get() as { c: number };
     expect(count.c).toBe(1);
@@ -93,7 +90,11 @@ describe('open-grant 会话级打开外部应用授权', () => {
     grantSessionOpen('s-tie-a');
     const db = getDb();
     const setTime = (sid: string, at: string) => {
-      db.prepare('UPDATE kv_store SET updated_at = ? WHERE key = ?').run(at, `sandbox_open_grant_session_${sid}`);
+      const key = `permission_grant_session_${sid}`;
+      const row = db.prepare('SELECT value FROM kv_store WHERE key = ?').get(key) as { value: string };
+      const items = JSON.parse(row.value) as Array<{ createdAt: string }>;
+      for (const item of items) item.createdAt = at;
+      db.prepare('UPDATE kv_store SET value = ?, updated_at = ? WHERE key = ?').run(JSON.stringify(items), at, key);
     };
     setTime('s-old', '2026-12-24 10:00:00');
     setTime('s-new', '2026-12-24 12:00:00');
@@ -108,27 +109,26 @@ describe('open-grant 会话级打开外部应用授权', () => {
     ]);
   });
 
-  it('重复授权刷新授权时间（同一行 updated_at 更新，列表降序随之变化）', () => {
+  it('重复授权保持首次授权时间与顺序', () => {
     grantSessionOpen('s-a');
     grantSessionOpen('s-b');
     grantSessionOpen('s-a');
     const db = getDb();
     db.prepare('UPDATE kv_store SET updated_at = ? WHERE key = ?').run(
       '2020-01-01 00:00:00',
-      'sandbox_open_grant_session_s-a',
+      'permission_grant_session_s-a',
     );
     db.prepare('UPDATE kv_store SET updated_at = ? WHERE key = ?').run(
       '2021-01-01 00:00:00',
-      'sandbox_open_grant_session_s-b',
+      'permission_grant_session_s-b',
     );
     // 刷新前：s-b 更新，排在前
     expect(listSessionOpenGrants().map((g) => g.sessionId)).toEqual(['s-b', 's-a']);
 
-    grantSessionOpen('s-a'); // 重新授权 → datetime('now')（远晚于 2021 年）
+    const before = listSessionOpenGrants();
+    grantSessionOpen('s-a');
     const list = listSessionOpenGrants();
-    expect(list.map((g) => g.sessionId)).toEqual(['s-a', 's-b']);
-    expect(list[0]?.grantedAt).not.toBe('2020-01-01 00:00:00');
-    expect(list[1]?.grantedAt).toBe('2021-01-01 00:00:00');
+    expect(list).toEqual(before);
   });
 
   it('脏值（非 \'1\'）按未授权处理、不进列表（fail-closed）', () => {
@@ -137,5 +137,31 @@ describe('open-grant 会话级打开外部应用授权', () => {
       .run('sandbox_open_grant_session_s-bad', '0');
     expect(isSessionOpenGranted('s-bad')).toBe(false);
     expect(listSessionOpenGrants()).toEqual([]);
+  });
+
+  it('清除打开应用授权只移除 open_external，不误删同会话其他授权', () => {
+    grantSessionOpen('s-mix');
+    addPermissionGrant('session', 's-mix', {
+      effect: 'allow',
+      resource: { kind: 'file_write', path: '/tmp/x' },
+      match: 'subtree',
+    });
+    expect(listSessionGrants('s-mix').map((g) => g.resource.kind).sort()).toEqual([
+      'file_write',
+      'open_external',
+    ]);
+    clearSessionOpenGrant('s-mix');
+    expect(isSessionOpenGranted('s-mix')).toBe(false);
+    const remaining = listSessionGrants('s-mix');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.resource.kind).toBe('file_write');
+  });
+
+  it('清除会话打开应用授权同时作废 once 租约', () => {
+    grantSessionOpen('s-lease');
+    grantOnceOpenExternal('s-lease');
+    clearSessionOpenGrant('s-lease');
+    expect(consumeOnceOpenExternal('s-lease')).toBe(false);
+    expect(isSessionOpenGranted('s-lease')).toBe(false);
   });
 });

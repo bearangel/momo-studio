@@ -27,6 +27,7 @@ import { broadcastWriteGrantDenied } from '../agent/runtime-registry';
 import { setToolGateHandler, setHumanAnswerDelivery } from '../task/lifecycle-runs';
 import { deliverHumanAnswer } from '../task/human-answer-inject';
 import type { SandboxMode, SandboxOpenExternalPolicy, SandboxWritePolicy } from './types';
+import { resolvePermissionToolGate } from './permissions/service';
 
 export interface SandboxInfo {
   state: SandboxProbeState | null;
@@ -124,7 +125,7 @@ export function registerSandboxIpc(): void {
   // Task 13：写授权卡答复接线——answerHuman 的 tool_gate 分派（面板 / sweeper
   // 答复）→ 授权/拒绝原语。注册在主进程 IPC 装配点：write-blocked-emit 为子进程
   // 可达模块，不可顶层依赖 lifecycle-runs（runtime-child-electron-isolation 隔离锁）
-  setToolGateHandler(handleToolGateAnswer);
+  setToolGateHandler((rowId, answer) => resolvePermissionToolGate(rowId, answer) || handleToolGateAnswer(rowId, answer));
   // Task 14：question / manual_action 答复注入接线——answerHuman 的【人工答复】
   // 系统消息 + 会话投递（P1 Task 10：经 routeUserChat 注入分流，不再无条件开新
   // 回合）。lifecycle-runs 不可顶层依赖 human-answer-inject（重运行时

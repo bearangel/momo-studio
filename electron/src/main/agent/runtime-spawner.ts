@@ -31,6 +31,8 @@ import { getPluginBus } from '../plugin/bus-instance';
 import { handleResourceOpMessage, childKeyFor } from './resource-ops-bridge';
 import { handleOpenExternalRequest } from '../sandbox/open-external';
 import { OPEN_EXTERNAL_REQUEST_TYPE } from '../sandbox/open-external-protocol';
+import { handleChildPermissionRequest, resolvePendingByChildExit as resolvePendingPermissionByChildExit } from '../sandbox/permissions/service';
+import { PERMISSION_REQUEST_TYPE } from '../sandbox/permissions/protocol';
 import { handleFileIoRequestMsg } from '../files/file-io/main-bridge';
 import { detectClientInstalled, resolveEffectiveMode, resolveFileIoSettings } from '../files/file-io/file-io-settings';
 import { getGlobalSettings } from '../settings/crud';
@@ -580,6 +582,16 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     // 打开外部应用申请（2026-12-24 设计 §5.4 / §7）：workspaceId 取 spawn 闭包、
     // 不信任消息体（资源桥同纪律）；childKey 与资源桥同源（childKeyFor 单点派生）；
     // 回写复用 sendMcpResponse 的通道关闭防御。异步处理内等待用户答复，不阻塞消息循环。
+    if (m.type === PERMISSION_REQUEST_TYPE) {
+      void handleChildPermissionRequest(m, {
+        workspaceId: runtimeConfig.workspaceId,
+        agentName: runtimeConfig.botName ?? runtimeConfig.agentUserId,
+        childKey: childKeyFor(assignmentId, child),
+      }, (response) => sendMcpResponse(response as McpBridgeResponse)).catch((error) => {
+        logger.warn('权限申请处理失败', { error: String(error) });
+      });
+      return;
+    }
     if (m.type === OPEN_EXTERNAL_REQUEST_TYPE && typeof m.requestId === 'string') {
       void handleOpenExternalRequest(
         m,
@@ -646,6 +658,8 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     readyGate.settle(
       new Error(`runtime 子进程在启动握手完成前退出（exit code=${code ?? 'null'}）`),
     );
+    // 权限申请在途随请求方运行时退出按 runtime-exit 拒绝（childKey 与请求侧同源）
+    resolvePendingPermissionByChildExit(childKeyFor(assignmentId, child));
     onExit(code);
   };
   child.on('exit', exitHandler);

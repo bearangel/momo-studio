@@ -6,12 +6,15 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { randomUUID } from 'node:crypto';
 import { runMigrations, closeDb } from '../../../src/main/storage/db';
 import { FileTools } from '../../../src/main/agent/tools/file-tools';
 import { ReadTracker } from '../../../src/main/agent/tools/shared/read-tracker';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
 import { SkillRegistry } from '../../../src/main/skill/registry';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 let tmpDir: string;
@@ -38,9 +41,16 @@ beforeEach(() => {
     readTracker: new ReadTracker(),
   };
   tools = new FileTools();
+  // 权限闸边界：工作空间内写入默认放行（本文件测 Read-before-Edit 守门）
+  __setPermissionRequesterForTest(async (input) => ({
+    kind: 'allow',
+    scope: 'once',
+    allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+  }));
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   closeDb();
   delete process.env.AP_USER_DATA_DIR;
   fs.rmSync(tmpDir, { recursive: true, force: true });

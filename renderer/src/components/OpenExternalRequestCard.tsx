@@ -1,22 +1,25 @@
 // renderer/src/components/OpenExternalRequestCard.tsx
 //
-// 「申请打开外部应用」卡片（2026-12-24 设计 §5.5 / 附录 C 预览定值）：
+// 「申请打开外部应用」卡片（2026-12-24 设计 §5.5 / 附录 C 预览定值；2026-12-27 四粒度）：
 // 主进程 open-external:card 广播 → 队列 store（先进先出）→ 本卡渲染队首一张。
 // 壳与纪律照 AgentOpConfirmCard：遮罩消费 ui/Dialog 的 OVERLAY_CLASS；role="alertdialog"、
-// 挂载即聚焦、点遮罩 / Esc 均不消散（裁决必须显式：三按钮或 10 分钟超时主进程侧拒绝）；
+// 挂载即聚焦、点遮罩 / Esc 均不消散（裁决必须显式：五按钮或 10 分钟超时主进程侧拒绝）；
 // 每秒对表 expiresAt 清扫。
-// 定值清单（.superpowers/sdd/2026-12-24-sandbox-open-external-consent/preview-values.md）：
+// 预览定值（.superpowers/sdd/2026-12-27-sandbox-permission-model-p1/preview-confirmed.md）：
 // 卡宽 440 / 内边距 16 / 圆角 8 / 标题行 14px 600 + 徽标 11px / 来源行 12px /
 // 内容框标签列 72px、值 13px / 范围说明 warning 底 + 35% 边框 + TriangleAlert 16px /
-// 脚注 11px / 按钮右对齐间距 8px（拒绝 · 本会话允许 · 永久允许，都不带图标）。
-// 附录 C 取值：图标 ExternalLink 16px（标题行）/ MessageSquare 13px（来源行）；「想打开」
-// 折行用 break-words（与 min-w-0 同在）；sessionTitle 为 null 时来源行只显示 agent 名；
-// canSession=false 时「本会话允许」禁用、按钮下方常驻一行小字（不用悬停提示）。
+// 脚注 11px / 按钮右对齐间距 8px、高至少 32px、放不下可换行（拒绝 / 只这一次 / 本会话 /
+// 本工作空间 / 永久，都不带图标）。一次性说明常驻；不可用粒度禁用并在按钮下方以 11px
+// text-tertiary 说明（canSession / canWorkspace 与 scopes 共同决定可用性）。
 import { useEffect, useRef } from 'react';
 import { ExternalLink, MessageSquare, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { useOpenExternalStore } from '../stores/open-external.store';
 import { Button } from './ui/Button';
 import { OVERLAY_CLASS } from './ui/Dialog';
+import {
+  OPEN_EXTERNAL_ONCE_NOTE,
+  permissionUnavailableNote,
+} from '../lib/permission-display';
 
 const SCOPE_NOTE =
   '允许后，agent 的命令可以让系统打开应用、文件和网址——这相当于允许它在沙箱外运行程序。';
@@ -45,6 +48,14 @@ export function OpenExternalRequestCard() {
   if (!head) return null;
 
   const sourceLine = head.sessionTitle === null ? head.agentName : `${head.agentName} · ${head.sessionTitle}`;
+  const scopes = head.scopes ?? (['once', 'session', 'workspace', 'forever'] as const);
+  const hasSession = head.canSession && scopes.includes('session');
+  const hasWorkspace = head.canWorkspace && scopes.includes('workspace');
+  const unavailableNote = permissionUnavailableNote(hasSession, hasWorkspace);
+  const disabledBtn =
+    'disabled:border-subtle disabled:bg-surface-2 disabled:text-disabled disabled:opacity-100';
+  const neutralBtn = 'min-h-8 border border-strong bg-surface-1 px-[10px] py-[6px] text-primary';
+  const primaryBtn = 'min-h-8 px-[10px] py-[6px]';
 
   return (
     <>
@@ -102,34 +113,50 @@ export function OpenExternalRequestCard() {
           <div>{`请求 #${head.requestId.slice(0, 8)} · 10 分钟内未处置将自动拒绝`}</div>
           {queuedAfter > 0 && <div>{`后面还有 ${queuedAfter} 项申请`}</div>}
         </div>
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button
             variant="ghost"
-            className="border border-subtle bg-surface-2 px-4 py-1.5 text-primary"
+            className={neutralBtn}
             onClick={() => void reply('deny')}
           >
             拒绝
           </Button>
           <Button
             variant="primary"
-            className="px-4 py-1.5"
-            disabled={!head.canSession}
-            onClick={() => void reply('session')}
+            className={`${primaryBtn} ${disabledBtn}`}
+            disabled={!scopes.includes('once')}
+            onClick={() => void reply('once')}
           >
-            本会话允许
+            只这一次
           </Button>
           <Button
-            variant="secondary"
-            className="px-4 py-1.5"
-            onClick={() => void reply('always')}
+            variant="ghost"
+            className={`${neutralBtn} ${disabledBtn}`}
+            disabled={!hasSession}
+            onClick={() => void reply('session')}
           >
-            永久允许
+            本会话
+          </Button>
+          <Button
+            variant="ghost"
+            className={`${neutralBtn} ${disabledBtn}`}
+            disabled={!hasWorkspace}
+            onClick={() => void reply('workspace')}
+          >
+            本工作空间
+          </Button>
+          <Button
+            variant="ghost"
+            className={`${neutralBtn} ${disabledBtn}`}
+            disabled={!scopes.includes('forever')}
+            onClick={() => void reply('forever')}
+          >
+            永久
           </Button>
         </div>
-        {!head.canSession && (
-          <div className="mt-1.5 text-[11px] text-tertiary">
-            无法确定这条命令属于哪个会话
-          </div>
+        <div className="mt-2 text-[11px] leading-[1.6] text-tertiary">{OPEN_EXTERNAL_ONCE_NOTE}</div>
+        {unavailableNote !== null && (
+          <div className="mt-0.5 text-[11px] leading-[1.6] text-tertiary">{unavailableNote}</div>
         )}
       </div>
     </>

@@ -70,6 +70,12 @@ const mockApi = {
     listOpenGrants: vi.fn().mockResolvedValue([]),
     revokeOpenGrant: vi.fn(),
   },
+  permissions: {
+    listGrants: vi.fn().mockResolvedValue({ sessions: [], workspaces: [], rules: [] }),
+    revokeGrant: vi.fn(),
+    revokeRule: vi.fn(),
+    setOpenExternalPolicy: vi.fn(),
+  },
   memory: {
     list: vi.fn().mockResolvedValue([]),
     save: vi.fn(),

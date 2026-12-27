@@ -5,9 +5,10 @@
 // 设计要点：
 //   - 工具的路径参数都是相对 workspace 根目录；实际沙箱校验由 WorkspaceFS
 //     .assertInWorkspace() 完成（含路径穿越 / 符号链接逃逸 / .git 保护）。
-//   - 写工具（write_file / edit_file / rm / mv）的第一道 assertInWorkspace 是写意图预检，走
-//     写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError、由
-//     runWithWriteGrant 回固定提示（设计 §5.3）。read_file 那一道只取 readTracker 的键，读模式。
+//   - 写工具（write_file / edit_file / mkdir / rm / mv）先过统一权限闸 ensureFilePermission
+//     （设计 2026-12-26 §11）：受保护配置 / 普通越界经权限桥审批放行、硬边界与 .git 非受保护
+//     内部直接拒绝；allow 后写意图预检仍走写模式（protected / .git meta 由 permissionAllows 放行）。
+//     read_file 不接权限闸（H1 读由 WorkspaceFS 硬边界拦截；external_directory 留 Phase 2）。
 //   - 执行失败时抛错，由调用方（tool registry 的 execute 路由）捕获并转成
 //     tool result 文本回传给 LLM，使 LLM 能看到错误并自我纠正，而不是中断
 //     整轮对话。
@@ -29,7 +30,13 @@ import {
   recordRenameTreeSafe,
 } from './shared/change-journal';
 import { assertNotCipher, readJournalSnapshot } from './shared/cipher-gate';
-import { runWithWriteGrant } from './write-grant-tool';
+import {
+  ensureFilePermission,
+  isApprovedFileTarget,
+  safeReadTextPreviewForDiff,
+  buildWriteFileDiff,
+  buildEditFileDiff,
+} from './permission-gate';
 
 /** 返回所有文件工具的声明（read_file / write_file / list_files / edit_file / mkdir / rm / mv / exists） */
 export function getFileToolDefs(): LLMToolDef[] {
@@ -191,40 +198,64 @@ export async function executeFileTool(
     case 'write_file': {
       const filePath = parseStringArg(args.path, 'path');
       const content = parseStringArg(args.content, 'content');
-      // 硬门控（spec hard-gate §7）：越界 → 弹卡等待；covered 刷新 extra 根后重执行本体
-      return runWithWriteGrant(ctx, 'write_file', filePath, async () => {
-        // 写意图预检走写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError——
-        // 排在记账之前，不留下没发生的变更条目
-        const abs = wsFs.assertInWorkspace(filePath, { write: true });
-        const existed = fs.existsSync(abs);
-        // v2.5 变更账本：写前记账（write-ahead）——覆盖场景取旧内容为 before；
-        // 记账失败不阻塞工具执行（Safe 包装内部降级）。
-        // B 方案收口：旧内容经通道读取；密文（EENCRYPTED / 魔数自检）→ null
-        // 快照优雅降级，写入照常；守门指纹用同一份字节（与 read_file 记账同源）
-        const beforeBuf = existed ? await readJournalSnapshot(wsFs, filePath) : null;
-        const before = beforeBuf === null ? null : beforeBuf.toString('utf-8');
-        if (existed) {
-          // v2.3 Read-before-Edit：仅对已存在文件（覆盖场景）生效；新文件豁免。
-          // 键用 abs（归一化绝对路径，review M4）——与 read_file 的标记键一致
-          ctx.readTracker?.assertRead(
-            ctx.roomId,
-            ctx.parentStreamSessionId,
-            abs,
-            beforeBuf ?? undefined,
-          );
+      // 审批 diff（设计 2026-12-26 §8.3）：能读到旧内容 → 旧/新 diff；读不到且盘上不存在 → 新建 diff；
+      // 存在但读不了（密文 / 二进制 / 目录）→ 无 diff。
+      let diff: { text: string; truncated: boolean } | null = null;
+      try {
+        const previous = (await wsFs.readFile(filePath)).toString('utf-8');
+        diff = buildWriteFileDiff(previous, content);
+      } catch {
+        const canonical = wsFs.resolveCanonicalPath(filePath);
+        if (!fs.existsSync(canonical)) {
+          diff = buildWriteFileDiff(null, content);
+        } else {
+          // D2：外部 / 受保护配置走只读预览兜底（硬边界与 .git 非受保护内部仍 null）
+          const previous = await safeReadTextPreviewForDiff(ctx, filePath);
+          diff = previous === null ? null : buildWriteFileDiff(previous, content);
         }
-        recordChangeSafe(
-          buildRecordCtx('write_file', ctx),
-          toJournalRelPath(ctx, filePath),
-          existed ? 'modify' : 'create',
-          before,
-          content,
-        );
-        await wsFs.writeFile(filePath, content);
-        // 写入成功后标记已读（让后续 edit_file 通过守门；content 即 agent 已知内容）
-        ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, content);
-        return `文件已写入: ${filePath}`;
+      }
+      const perm = await ensureFilePermission(ctx, {
+        toolName: 'write_file',
+        targets: [{ path: filePath }],
+        diff,
       });
+      if (!perm.allowed) return perm.message;
+      // 写意图预检走写模式：受保护配置 / .git meta 已由权限闸 allow 写入 WorkspaceFS
+      const abs = wsFs.assertInWorkspace(filePath, { write: true });
+      const existed = fs.existsSync(abs);
+      // v2.5 变更账本：写前记账（write-ahead）——覆盖场景取旧内容为 before；
+      // 记账失败不阻塞工具执行（Safe 包装内部降级）。
+      // B 方案收口：旧内容经通道读取；密文（EENCRYPTED / 魔数自检）→ null
+      // 快照优雅降级，写入照常；守门指纹用同一份字节（与 read_file 记账同源）
+      const beforeBuf = existed ? await readJournalSnapshot(wsFs, filePath) : null;
+      const before = beforeBuf === null ? null : beforeBuf.toString('utf-8');
+      if (existed) {
+        // D1：受保护配置 / 工作空间外目标经用户审批放行时，read_file 往往读不到它们——用刚
+        // 读到的旧字节为本次审批目标种子读账本，再走原 Read-before-Edit 守门（普通工作空间
+        // 文件不种子，未读照旧被拒）。
+        if (isApprovedFileTarget(perm, wsFs, abs)) {
+          ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, beforeBuf ?? undefined);
+        }
+        // v2.3 Read-before-Edit：仅对已存在文件（覆盖场景）生效；新文件豁免。
+        // 键用 abs（归一化绝对路径，review M4）——与 read_file 的标记键一致
+        ctx.readTracker?.assertRead(
+          ctx.roomId,
+          ctx.parentStreamSessionId,
+          abs,
+          beforeBuf ?? undefined,
+        );
+      }
+      recordChangeSafe(
+        buildRecordCtx('write_file', ctx),
+        toJournalRelPath(ctx, filePath),
+        existed ? 'modify' : 'create',
+        before,
+        content,
+      );
+      await wsFs.writeFile(filePath, content);
+      // 写入成功后标记已读（让后续 edit_file 通过守门；content 即 agent 已知内容）
+      ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, content);
+      return `文件已写入: ${filePath}`;
     }
     case 'list_files': {
       const dirPath = typeof args.path === 'string' ? args.path : '.';
@@ -238,125 +269,151 @@ export async function executeFileTool(
       const filePath = parseStringArg(args.path, 'path');
       const oldStr = parseStringArg(args.oldString, 'oldString');
       const newStr = parseStringArg(args.newString, 'newString');
-      // 硬门控（spec hard-gate §7）：越界 → 弹卡等待；covered 刷新 extra 根后重执行本体
-      return runWithWriteGrant(ctx, 'edit_file', filePath, async () => {
-        if (oldStr === newStr) throw new Error('oldString 与 newString 相同，无操作');
-
-        // 写意图预检走写模式（2026-12-21 裁定 1）：自启动位置在这里就抛 AutostartWriteError
-        const abs = wsFs.assertInWorkspace(filePath, { write: true });
-        if (!fs.existsSync(abs)) throw new Error(`文件不存在: ${filePath}`);
-
-        // B 方案收口：原内容经通道读取 + 密文安全闸（宁报错不毁文件——密文
-        // utf-8 乱码下 oldString 永不命中，旧实现还会把乱码写回盘）
-        const originalBuf = await wsFs.readFile(filePath);
-        assertNotCipher(originalBuf, filePath);
-        const original = originalBuf.toString('utf-8');
-
-        // v2.3 Read-before-Edit：强阻塞守门。键用 abs（归一化绝对路径，review M4）；
-        // 指纹用刚读到的字节（与 read_file 记账同源）
-        ctx.readTracker?.assertRead(
-          ctx.roomId,
-          ctx.parentStreamSessionId,
-          abs,
-          originalBuf,
-        );
-
-        const firstIdx = original.indexOf(oldStr);
-        if (firstIdx === -1) {
-          // v2.3 失败信息增强：formatEditError 含原文 5KB 快照 + 首次不一致行号 + read_file 建议
-          throw formatEditError('not_found', filePath, oldStr, original);
-        }
-        const lastIdx = original.lastIndexOf(oldStr);
-        if (firstIdx !== lastIdx) {
-          const count = original.split(oldStr).length - 1;
-          throw formatEditError('not_unique', filePath, oldStr, original, count);
-        }
-
-        const updated = original.slice(0, firstIdx) + newStr + original.slice(lastIdx + oldStr.length);
-        // v2.5 变更账本：全部校验通过后、写盘前记账（校验失败不产生孤儿条目；
-        // 写盘失败的孤儿由 revert 的 no-op 守卫兜底）
-        recordChangeSafe(
-          buildRecordCtx('edit_file', ctx),
-          toJournalRelPath(ctx, filePath),
-          'modify',
-          original,
-          updated,
-        );
-        // B 方案收口：写入经内容通道（修复裸 fs.promises.writeFile 旁路——
-        // proxy 模式下旁路写 = 明文落盘 DLP 违规）
-        await wsFs.writeFile(filePath, updated);
-        // 写后注册新指纹（agent 知晓写后内容——后续编辑免重读）
-        ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, updated);
-
-        const beforeLines = original.slice(0, firstIdx).split('\n');
-        const startLine = Math.max(0, beforeLines.length - 2);
-        return `已编辑 ${filePath}（第 ${startLine + 1} 行附近）`;
+      // 纯校验错误先于权限闸（不该为无操作 / 文件不存在弹审批卡）：
+      // oldString === newString 直接报错；目标文件不存在直接报错（resolveCanonicalPath 不抛越界，
+      // 越界 / 硬边界仍交 gate 按硬边界提示或拒绝文案处理——存在的外部目标照常进 gate）。
+      if (oldStr === newStr) throw new Error('oldString 与 newString 相同，无操作');
+      const canonicalTarget = wsFs.resolveCanonicalPath(filePath);
+      if (!fs.existsSync(canonicalTarget)) throw new Error(`文件不存在: ${filePath}`);
+      // 审批 diff：先读旧内容尝试生成替换片段（读不到 / oldStr 不在原文 → 无 diff）
+      let diff: { text: string; truncated: boolean } | null = null;
+      try {
+        const previous = (await wsFs.readFile(filePath)).toString('utf-8');
+        diff = buildEditFileDiff(previous, oldStr, newStr);
+      } catch {
+        // D2：外部 / 受保护配置文本文件走只读预览兜底生成真实替换 diff
+        const previous = await safeReadTextPreviewForDiff(ctx, filePath);
+        diff = previous === null ? null : buildEditFileDiff(previous, oldStr, newStr);
+      }
+      const perm = await ensureFilePermission(ctx, {
+        toolName: 'edit_file',
+        targets: [{ path: filePath }],
+        diff,
       });
+      if (!perm.allowed) return perm.message;
+
+      // 写意图预检走写模式：受保护配置 / .git meta 已由权限闸 allow 写入 WorkspaceFS
+      const abs = wsFs.assertInWorkspace(filePath, { write: true });
+      if (!fs.existsSync(abs)) throw new Error(`文件不存在: ${filePath}`);
+
+      // B 方案收口：原内容经通道读取 + 密文安全闸（宁报错不毁文件——密文
+      // utf-8 乱码下 oldString 永不命中，旧实现还会把乱码写回盘）
+      const originalBuf = await wsFs.readFile(filePath);
+      assertNotCipher(originalBuf, filePath);
+      const original = originalBuf.toString('utf-8');
+
+      // D1：受保护配置 / 外部目标经用户审批放行时自动种子读账本（普通工作空间仍要先读）
+      if (isApprovedFileTarget(perm, wsFs, abs)) {
+        ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, originalBuf);
+      }
+      // v2.3 Read-before-Edit：强阻塞守门。键用 abs（归一化绝对路径，review M4）；
+      // 指纹用刚读到的字节（与 read_file 记账同源）
+      ctx.readTracker?.assertRead(
+        ctx.roomId,
+        ctx.parentStreamSessionId,
+        abs,
+        originalBuf,
+      );
+
+      const firstIdx = original.indexOf(oldStr);
+      if (firstIdx === -1) {
+        // v2.3 失败信息增强：formatEditError 含原文 5KB 快照 + 首次不一致行号 + read_file 建议
+        throw formatEditError('not_found', filePath, oldStr, original);
+      }
+      const lastIdx = original.lastIndexOf(oldStr);
+      if (firstIdx !== lastIdx) {
+        const count = original.split(oldStr).length - 1;
+        throw formatEditError('not_unique', filePath, oldStr, original, count);
+      }
+
+      const updated = original.slice(0, firstIdx) + newStr + original.slice(lastIdx + oldStr.length);
+      // v2.5 变更账本：全部校验通过后、写盘前记账（校验失败不产生孤儿条目；
+      // 写盘失败的孤儿由 revert 的 no-op 守卫兜底）
+      recordChangeSafe(
+        buildRecordCtx('edit_file', ctx),
+        toJournalRelPath(ctx, filePath),
+        'modify',
+        original,
+        updated,
+      );
+      // B 方案收口：写入经内容通道（修复裸 fs.promises.writeFile 旁路——
+      // proxy 模式下旁路写 = 明文落盘 DLP 违规）
+      await wsFs.writeFile(filePath, updated);
+      // 写后注册新指纹（agent 知晓写后内容——后续编辑免重读）
+      ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, updated);
+
+      const beforeLines = original.slice(0, firstIdx).split('\n');
+      const startLine = Math.max(0, beforeLines.length - 2);
+      return `已编辑 ${filePath}（第 ${startLine + 1} 行附近）`;
     }
     case 'mkdir': {
       const dirPath = parseStringArg(args.path, 'path');
-      // 硬门控（spec hard-gate §7）：越界 → 弹卡等待；covered 刷新 extra 根后重执行本体
-      return runWithWriteGrant(ctx, 'mkdir', dirPath, async () => {
-        await wsFs.createDir(dirPath);
-        return `目录已创建: ${dirPath}`;
+      const perm = await ensureFilePermission(ctx, {
+        toolName: 'mkdir',
+        targets: [{ path: dirPath }],
       });
+      if (!perm.allowed) return perm.message;
+      await wsFs.createDir(dirPath);
+      return `目录已创建: ${dirPath}`;
     }
     case 'rm': {
       const targetPath = parseStringArg(args.path, 'path');
-      // 硬门控（spec hard-gate §7）：越界抛在下面第一道写意图预检（写模式，2026-12-21 裁定 1），
-      // 先于记账——不越界记账铁律由包装 + 原语句顺序共同保证；自启动位置同样在这里就抛
-      // AutostartWriteError（toJournalRelPath 里的那道是读模式、只取账本键，不负责判）
-      return runWithWriteGrant(ctx, 'rm', targetPath, async () => {
-        wsFs.assertInWorkspace(targetPath, { write: true });
-        // v2.5 变更账本：删除前记账（删后内容不可再读，写前记账是唯一时机）。
-        // recordDeleteTree 自辨单文件/目录（单文件 1 条、目录逐文件 delete）；
-        // 目标不存在时 walker 短路返回空——实际删除仍由 deletePath 原样抛错
-        recordDeleteTreeSafe(
-          buildRecordCtx('rm', ctx),
-          ctx.workspaceDir,
-          toJournalRelPath(ctx, targetPath),
-        );
-        await wsFs.deletePath(targetPath);
-        return `已删除: ${targetPath}`;
+      const perm = await ensureFilePermission(ctx, {
+        toolName: 'rm',
+        targets: [{ path: targetPath }],
       });
+      if (!perm.allowed) return perm.message;
+      // 写意图预检走写模式（权限闸 allow 后放行）——先于记账，不越界记账铁律由顺序保证
+      wsFs.assertInWorkspace(targetPath, { write: true });
+      // v2.5 变更账本：删除前记账（删后内容不可再读，写前记账是唯一时机）。
+      // recordDeleteTree 自辨单文件/目录（单文件 1 条、目录逐文件 delete）；
+      // 目标不存在时 walker 短路返回空——实际删除仍由 deletePath 原样抛错
+      recordDeleteTreeSafe(
+        buildRecordCtx('rm', ctx),
+        ctx.workspaceDir,
+        toJournalRelPath(ctx, targetPath),
+      );
+      await wsFs.deletePath(targetPath);
+      return `已删除: ${targetPath}`;
     }
     case 'mv': {
       const src = parseStringArg(args.src, 'src');
       const dst = parseStringArg(args.dst, 'dst');
-      // 硬门控（spec hard-gate §7）：src/dst 任一越界均捕获（pathArg 双路径合并展示）。
-      // 两端的预检都是写模式（2026-12-21 裁定 1）：目标是自启动位置、或把自启动文件移走，都抛
-      // AutostartWriteError——与 deletePath 拒绝对齐（移走也是改动自启动状态）
-      return runWithWriteGrant(ctx, 'mv', `${src} → ${dst}`, async () => {
-        // v2.5 变更账本：移动前记账。rename(2) 语义：目标文件已存在时被静默覆盖
-        // ——先为被覆盖目标叠一条 modify（before=目标旧内容, after=源内容）再记
-        // rename 本体；撤销逆序（created_at DESC）先逆 rename（目标移回源）再逆
-        // modify（重建目标旧内容），端态双文件均正确。目录移动逐文件记 rename
-        const rc = buildRecordCtx('mv', ctx);
-        const srcAbs = wsFs.assertInWorkspace(src, { write: true });
-        const dstAbs = wsFs.assertInWorkspace(dst, { write: true });
-        const srcRel = toJournalRelPath(ctx, src);
-        const dstRel = toJournalRelPath(ctx, dst);
-        if (!fs.existsSync(srcAbs)) {
-          // 源不存在：不记账，由 wsFs.rename 原样抛 ENOENT（既有行为不变）
-        } else if (fs.statSync(srcAbs).isDirectory()) {
-          await recordRenameTreeSafe(rc, ctx.workspaceDir, srcRel, dstRel, (p) =>
-            readJournalSnapshot(wsFs, p),
-          );
-        } else {
-          // B 方案收口：内容快照经通道读取；密文 → null 快照（rename 照常——
-          // wsFs.rename 是元数据操作，天然安全）
-          const srcBuf = await readJournalSnapshot(wsFs, src);
-          const srcContent = srcBuf === null ? null : srcBuf.toString('utf-8');
-          if (fs.existsSync(dstAbs) && !fs.statSync(dstAbs).isDirectory()) {
-            const dstBuf = await readJournalSnapshot(wsFs, dst);
-            const dstOld = dstBuf === null ? null : dstBuf.toString('utf-8');
-            recordChangeSafe(rc, dstRel, 'modify', dstOld, srcContent);
-          }
-          recordChangeSafe(rc, dstRel, 'rename', srcContent, null, srcRel);
-        }
-        await wsFs.rename(src, dst);
-        return `已移动: ${src} → ${dst}`;
+      // 多目标一次审批（src / dst 任一受保护 / 越界都进同一张卡；硬边界任意命中整次拒绝）
+      const perm = await ensureFilePermission(ctx, {
+        toolName: 'mv',
+        targets: [{ path: src }, { path: dst }],
       });
+      if (!perm.allowed) return perm.message;
+      // v2.5 变更账本：移动前记账。rename(2) 语义：目标文件已存在时被静默覆盖
+      // ——先为被覆盖目标叠一条 modify（before=目标旧内容, after=源内容）再记
+      // rename 本体；撤销逆序（created_at DESC）先逆 rename（目标移回源）再逆
+      // modify（重建目标旧内容），端态双文件均正确。目录移动逐文件记 rename
+      const rc = buildRecordCtx('mv', ctx);
+      const srcAbs = wsFs.assertInWorkspace(src, { write: true });
+      const dstAbs = wsFs.assertInWorkspace(dst, { write: true });
+      const srcRel = toJournalRelPath(ctx, src);
+      const dstRel = toJournalRelPath(ctx, dst);
+      if (!fs.existsSync(srcAbs)) {
+        // 源不存在：不记账，由 wsFs.rename 原样抛 ENOENT（既有行为不变）
+      } else if (fs.statSync(srcAbs).isDirectory()) {
+        await recordRenameTreeSafe(rc, ctx.workspaceDir, srcRel, dstRel, (p) =>
+          readJournalSnapshot(wsFs, p),
+        );
+      } else {
+        // B 方案收口：内容快照经通道读取；密文 → null 快照（rename 照常——
+        // wsFs.rename 是元数据操作，天然安全）
+        const srcBuf = await readJournalSnapshot(wsFs, src);
+        const srcContent = srcBuf === null ? null : srcBuf.toString('utf-8');
+        if (fs.existsSync(dstAbs) && !fs.statSync(dstAbs).isDirectory()) {
+          const dstBuf = await readJournalSnapshot(wsFs, dst);
+          const dstOld = dstBuf === null ? null : dstBuf.toString('utf-8');
+          recordChangeSafe(rc, dstRel, 'modify', dstOld, srcContent);
+        }
+        recordChangeSafe(rc, dstRel, 'rename', srcContent, null, srcRel);
+      }
+      await wsFs.rename(src, dst);
+      return `已移动: ${src} → ${dst}`;
     }
     case 'exists': {
       const checkPath = parseStringArg(args.path, 'path');

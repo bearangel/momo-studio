@@ -7,6 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { ApplyPatchTools } from '../../../src/main/agent/tools/apply-patch-tools';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 // electron 环境隔离说明（v2.1.0-alpha.9 打包回归）：apply-patch-tools 在 runtime
@@ -33,9 +37,25 @@ beforeEach(() => {
     creatorUserId: 'test-user',
   };
   tools = new ApplyPatchTools();
+  // 权限闸边界：仅临时工作空间内的目标允许（越界 → 拒绝文案用例）
+  __setPermissionRequesterForTest(async (input) => {
+    const root = fs.realpathSync(tmpDir);
+    const inside = input.resource.targets.every(
+      (t) => t.canonical === root || t.canonical.startsWith(root + path.sep),
+    );
+    if (!inside) return { kind: 'deny', reason: 'denied', message: '权限规则拒绝此请求' };
+    return {
+      kind: 'allow',
+      scope: 'once',
+      allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+    };
+  });
 });
 
-afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+afterEach(() => {
+  __resetPermissionBridgeForTest();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
 
 describe('ApplyPatchTools — 密文安全闸（B 方案收口）', () => {
   const CIPHER_HEAD = Buffer.from(
@@ -187,12 +207,6 @@ describe('execute — 多文件原子性', () => {
 
   it('原子失败回滚：第二个 op 失败时还原第一个 op', async () => {
     fs.writeFileSync(path.join(tmpDir, 'keep.ts'), 'original');
-    const patch = `*** Update File: keep.ts
-@@ anchor
--old
-+new
-*** Delete File: nonexistent.ts
-`;
     // nonexistent.ts 不存在但 delete 不应该失败 — 这里我们故意构造 update 失败
     // 重新构造：update anchor 找不到
     const badPatch = `*** Update File: keep.ts

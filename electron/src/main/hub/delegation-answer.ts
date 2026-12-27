@@ -4,14 +4,16 @@
 // task.answer req → 复用本机代答原语（sandbox:grantWrite / sandbox:denyWrite 同一
 // API 面，零新机制）解除写授权等待 → res {ok, disposition, sessionId}。
 //
+// 统一权限服务（sandbox/permissions/service.ts）适配：
 //   - approve：聚合该会话全部未决条目的 dirs（去重）→ grantWriteDirs('session')
-//     一次 + 逐条 clearPendingOnGrant——子进程经 covered 轮询（≤2s）原地重执行。
+//     落新权限存储（一次）+ 逐条 clearGranted（走 PermissionService / 旧登记包装）——
+//     子进程经 permission result 立即重试，旧路径经 covered 轮询（≤2s）原地重执行。
 //   - deny：broadcastWriteGrantDenied（聚合 dirs——子进程侧按目录相交匹配等待
-//     登记）+ clearPendingOnDeny(sessionId, [])（空 dirs=整会话拒绝）。
+//     登记）+ clearDenied(sessionId)（空 dirs=整会话拒绝，走服务清在途 pending）。
 //   - stale（幂等口径）：本地无此委派 / 无 sessionId / 未决登记为空（已处置或
 //     TTL 清扫）——不报错，hub 侧决策列仍记最新。
-//   - message 仅留痕（审计日志），不上报子进程——approve 走 covered 轮询原地
-//     重执行、deny 走标准拒绝文本，两条既有路径均无注入点（一义一名不扩义）。
+//   - message 仅留痕（审计日志），不上报子进程——approve 走等待方直接结算 / 旧
+//     covered 轮询原地重执行、deny 走标准拒绝文本，两条既有路径均无注入点（一义一名不扩义）。
 //
 // 纯端口注入（momo-test-rules #5）：DB / 登记面 / 广播 / 日志全经 ports，
 // 生产接线在 hub/index.ts（taskAnswerPorts），tests/hub 注入 fake。

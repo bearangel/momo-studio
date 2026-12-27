@@ -33,6 +33,7 @@ import { TASK_ANSWER_WIRE, EVT_CONTINUED } from './delegation-wire';
 import { handleTaskAnswerRequest, type TaskAnswerPorts } from './delegation-answer';
 import { grantWriteDirs } from '../sandbox/write-grant';
 import { clearPendingOnDeny, clearPendingOnGrant, listPendingWriteBlocked } from '../sandbox/write-blocked-emit';
+import { clearPendingPermissionOnDeny, clearPendingPermissionOnGrant, listPendingPermissions } from '../sandbox/permissions/service';
 import { broadcastWriteGrantDenied } from '../agent/runtime-registry';
 import { createHubDelegationSettingsStore, type HubDelegationSettings } from './delegation-settings';
 import { createHubWorkspaceDirStore, type HubWorkspaceDirView } from './workspace-dir-settings';
@@ -491,10 +492,36 @@ export function hubRequest<T>(method: string, payload: unknown, timeoutMs?: numb
 function taskAnswerPorts(): TaskAnswerPorts {
   return {
     findDelegationSession: (taskId) => createHubDelegationStore(getDb()).get(taskId)?.sessionId ?? null,
-    listPending: (sessionId) => listPendingWriteBlocked(sessionId),
+    listPending: (sessionId) => {
+      // 统一权限服务的在途申请（写类资源映射成旧 dirs 投影）+ 旧写授权登记兜底；
+      // 两边都按 dirs 去重合并，Phase 1 双路径过渡期远程代答都能命中。
+      const seen = new Set<string>();
+      const out: Array<{ dirs: string[] }> = [];
+      for (const view of listPendingPermissions(sessionId)) {
+        if (view.resource.kind !== 'file_write' && view.resource.kind !== 'external_directory') continue;
+        const dirs = view.resource.targets.map((target) => target.display);
+        const key = dirs.join('\0');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ dirs });
+      }
+      for (const signal of listPendingWriteBlocked(sessionId)) {
+        const key = signal.dirs.join('\0');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ dirs: signal.dirs });
+      }
+      return out;
+    },
     grantDirs: (sessionId, dirs) => grantWriteDirs('session', sessionId, dirs),
-    clearGranted: (sessionId, dirs) => clearPendingOnGrant('session', sessionId, dirs),
-    clearDenied: (sessionId) => clearPendingOnDeny(sessionId, []),
+    clearGranted: (sessionId, dirs) => {
+      clearPendingPermissionOnGrant('session', sessionId, dirs);
+      clearPendingOnGrant('session', sessionId, dirs);
+    },
+    clearDenied: (sessionId) => {
+      clearPendingPermissionOnDeny(sessionId, []);
+      clearPendingOnDeny(sessionId, []);
+    },
     broadcastDenied: (dirs) => broadcastWriteGrantDenied(dirs),
     logAnswered: (info) => logger.info('远程代答处置', info),
   };

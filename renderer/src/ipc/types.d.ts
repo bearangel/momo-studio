@@ -801,6 +801,8 @@ export interface HumanAnswerInput {
   selected?: string[];
   completed?: boolean;
   reason?: string;
+  /** 四粒度授权范围（2026-12-27 权限模型）：approve 时按此落地；省略时保持旧语义（默认 session） */
+  scope?: PermissionScope;
 }
 
 /** 人工请求种类（与 human-requests-repo 的 HumanRequestKind 同步） */
@@ -2621,6 +2623,77 @@ export type SandboxWritePolicy = 'confined' | 'full-disk';
 /** 打开外部应用策略，与 electron 端 sandbox/types.ts 的 SandboxOpenExternalPolicy 对齐（2026-12-24） */
 export type SandboxOpenExternalPolicy = 'request' | 'always';
 
+/**
+ * 权限模型四粒度（2026-12-27 沙箱权限模型设计 §8.2）：镜像 electron 端
+ * sandbox/permissions/types.ts 的 PermissionScope / PermissionResourceKind。
+ */
+export type PermissionScope = 'once' | 'session' | 'workspace' | 'forever';
+export type PermissionResourceKind =
+  | 'file_read'
+  | 'file_write'
+  | 'external_directory'
+  | 'command'
+  | 'network'
+  | 'open_external';
+
+export interface ToolGatePermissionTarget {
+  display: string;
+  canonical: string;
+  match: 'exact' | 'subtree';
+}
+
+/** tool_gate 行 payloadJson.permission 段（统一权限申请视图；镜像 permission 扩展载荷） */
+export interface ToolGatePermissionView {
+  requestId: string;
+  resource: {
+    kind: PermissionResourceKind;
+    targets: ToolGatePermissionTarget[];
+    command?: string;
+    diff?: { text: string; truncated: boolean };
+    host?: string;
+  };
+  scopes: PermissionScope[];
+  expiresAt: number;
+}
+
+/** permissions:listGrants 单条授权视图（镜像主进程 service.ts grantView） */
+export interface PermissionGrantView {
+  id: string;
+  kind: string;
+  display: string;
+  match?: string;
+  createdAt: string;
+}
+
+/** permissions:listGrants 单条用户规则视图（镜像主进程 service.ts rules 投影） */
+export interface PermissionRuleView {
+  id?: string;
+  type: string;
+  effect: string;
+  summary?: string;
+}
+
+/** permissions:listGrants 返回（按会话 / 工作空间 / 用户规则分组） */
+export interface PermissionGrantsListing {
+  sessions: Array<{ sessionId: string; title: string | null; grants: PermissionGrantView[] }>;
+  workspaces: Array<{ workspaceId: string; name: string | null; grants: PermissionGrantView[] }>;
+  rules: PermissionRuleView[];
+}
+
+/** 打开外部应用全局策略（permissions:setOpenExternalPolicy 的取值） */
+export type OpenExternalPolicy = 'request' | 'always';
+
+/**
+ * 统一权限管理通道（IPC 命名空间 permissions:*，2026-12-27 设计 §8.2 / §12.2）：
+ * 列出会话 / 工作空间授权与用户规则、逐条撤销、切换打开外部应用策略。
+ */
+export interface PermissionsApiSurface {
+  listGrants(): Promise<PermissionGrantsListing>;
+  revokeGrant(arg: { scope: 'session' | 'workspace'; key: string; grantId: string }): Promise<void>;
+  revokeRule(arg: { ruleId: string }): Promise<void>;
+  setOpenExternalPolicy(arg: { policy: OpenExternalPolicy }): Promise<void>;
+}
+
 /** 文件访问模式（与 electron 端 file-io/types.ts 对齐，spec 2026-11-11 §5） */
 export type FileIoMode = 'direct' | 'proxy' | 'auto';
 
@@ -2741,8 +2814,12 @@ export interface OpenExternalCardPayload {
   target: string;
   /** 为什么（卡上「理由」；未提供则省略） */
   reason?: string;
-  /** 会话归属解析成功才为 true；false 时「本会话允许」禁用 */
+  /** 会话归属解析成功才为 true；false 时「本会话」禁用 */
   canSession: boolean;
+  /** 工作空间可达才为 true；false 时「本工作空间」禁用（2026-12-27 四粒度） */
+  canWorkspace: boolean;
+  /** 可用粒度：无会话不含 once / session，无工作空间不含 workspace；forever 恒在 */
+  scopes: PermissionScope[];
   /** 处置截止（epoch ms）——到期未裁决主进程侧超时拒绝，卡面同步清扫 */
   expiresAt: number;
 }
@@ -2756,8 +2833,8 @@ export interface OpenExternalSettledPayload {
   requestId: string;
 }
 
-/** 卡片三按钮的取值：拒绝 / 本会话允许 / 永久允许（OpenExternalChoice 镜像） */
-export type OpenExternalChoice = 'deny' | 'session' | 'always';
+/** 卡片五按钮的取值：拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久；'always' 为旧版永久别名（协议镜像） */
+export type OpenExternalChoice = 'deny' | 'once' | 'session' | 'workspace' | 'forever' | 'always';
 
 /**
  * sandbox:writeBlocked 事件载荷（spec 2026-10-03 §5.3）——主进程 write-blocked-emit
@@ -3537,6 +3614,8 @@ export interface ApiSurface {
   memory: MemoryApiSurface;
   /** v2.4：OS 沙箱通道（sandbox/ipc.handlers.ts） */
   sandbox: SandboxApiSurface;
+  /** 统一权限管理通道（sandbox/permissions/service.ts，2026-12-27 权限模型） */
+  permissions: PermissionsApiSurface;
   /** 文件访问通道（file-io/ipc.handlers.ts，spec 2026-11-11 §5.6） */
   fileIo: FileIoApiSurface;
   /** v2.5：变更账本通道（journal/ipc.handlers.ts） */

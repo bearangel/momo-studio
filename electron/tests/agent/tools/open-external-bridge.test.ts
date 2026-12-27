@@ -278,6 +278,28 @@ describe('open-external 桥（子进程侧）', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('应答接受四粒度 scope（once / session / workspace / always）；scope 非法仍按畸形拒绝', async () => {
+    vi.useFakeTimers();
+    installSendMock();
+    const p1 = requestOpenExternal({ streamSessionId: 'ssn-1', target: '打开 A' });
+    const p2 = requestOpenExternal({ streamSessionId: 'ssn-2', target: '打开 B' });
+    const p3 = requestOpenExternal({ streamSessionId: 'ssn-3', target: '打开 C' });
+    const p4 = requestOpenExternal({ streamSessionId: 'ssn-4', target: '打开 D' });
+    await Promise.resolve();
+    expect(sent).toHaveLength(4);
+    reply(sentRequestId(0), { ok: true, kind: 'allowed', scope: 'workspace', already: false });
+    reply(sentRequestId(1), { ok: true, kind: 'allowed', scope: 'once', already: false });
+    await expect(p1).resolves.toEqual({ ok: true, kind: 'allowed', scope: 'workspace', already: false });
+    await expect(p2).resolves.toEqual({ ok: true, kind: 'allowed', scope: 'once', already: false });
+    // 对外的永久 scope 是 always，forever 不是合法 outcome 值
+    reply(sentRequestId(2), { ok: true, kind: 'allowed', scope: 'forever', already: false });
+    reply(sentRequestId(3), { ok: true, kind: 'allowed', scope: 'device', already: false });
+    await expect(p3).rejects.toThrow('打开外部应用申请应答格式非法');
+    await expect(p4).rejects.toThrow('打开外部应用申请应答格式非法');
+    expect(__pendingOpenExternalCountForTest()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('createTaskMessageListener 把 open-external:result 分发到桥（真实监听器）', async () => {
     installSendMock();
     const p = requestOpenExternal({ streamSessionId: 'ssn-ipc', target: '打开 Safari' });

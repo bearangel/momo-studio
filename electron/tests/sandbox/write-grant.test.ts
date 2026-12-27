@@ -15,6 +15,10 @@ import {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { deleteSession } from '../../src/main/storage/sessions/repo';
 import { deleteWorkspace } from '../../src/main/workspace/crud';
+import { addPermissionGrant, listSessionGrants } from '../../src/main/sandbox/permissions/store';
+import { evaluatePermission } from '../../src/main/sandbox/permissions/rules';
+import { renderSeatbeltProfile } from '../../src/main/sandbox/macos';
+import { buildPolicy } from '../../src/main/sandbox/policy';
 
 const tmpRoot = path.join(os.tmpdir(), `write-grant-test-${Date.now()}`);
 
@@ -31,6 +35,20 @@ afterEach(() => {
 });
 
 describe('write-grant 存储（spec §3/§4）', () => {
+  it('精确授权不进入旧子树接口或 seatbelt profile，但规则求值仍保留精确授权', () => {
+    addPermissionGrant('session', 's-1', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/exact-grant' }, match: 'exact' });
+    addPermissionGrant('session', 's-1', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/subtree-grant' }, match: 'subtree' });
+    const dirs = getGrantedDirs('s-1', null);
+    expect(dirs).toEqual(['/tmp/subtree-grant']);
+    const sessionGrants = listSessionGrants('s-1');
+    const evaluate = (target: string) => evaluatePermission({ home: os.homedir(), preset: 'workspace', resource: { kind: 'file_write', path: target }, sessionGrants }).effect;
+    expect(evaluate('/tmp/exact-grant')).toBe('allow');
+    expect(evaluate('/tmp/exact-grant/child')).toBe('ask');
+    const policy = buildPolicy('/tmp/test-workspace', false, dirs);
+    const profile = renderSeatbeltProfile(policy);
+    expect(profile).not.toContain('(subpath "/tmp/exact-grant")');
+    expect(profile).toContain('(subpath "/tmp/subtree-grant")');
+  });
   it('grantWriteDirs 归一化存储：~/ 前缀展开 + 去重', () => {
     const home = os.homedir();
     grantWriteDirs('session', 's-1', ['~/.cargo', `${home}/.cargo`, '/opt/local/lib']);
@@ -60,9 +78,9 @@ describe('write-grant 存储（spec §3/§4）', () => {
   it('KV 持久：落库形状为 JSON 数组（重启语义）', () => {
     grantWriteDirs('session', 's-1', ['/tmp/x']);
     const row = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key = 'sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key = 'permission_grant_session_s-1'")
       .get() as { value: string };
-    expect(JSON.parse(row.value)).toEqual(['/tmp/x']);
+    expect(JSON.parse(row.value)).toMatchObject([{ effect: 'allow', resource: { kind: 'file_write', path: '/tmp/x' }, match: 'subtree' }]);
   });
 
   it('listWorkspaceGrants 列出全部工作空间授权', () => {

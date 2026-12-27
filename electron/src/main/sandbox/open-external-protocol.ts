@@ -4,6 +4,7 @@
 // 通道名、消息类型、等待与文本上限、结果联合类型与两个文本规范化函数。
 // 零依赖叶子——主进程（sandbox/open-external.ts）、子进程桥（agent/tools/open-external-bridge.ts）、
 // 申请工具与界面共用同一份契约；不得 import electron 或任何主进程模块（子进程可达）。
+import type { PermissionScope } from './permissions/types';
 
 export const REQUEST_OPEN_EXTERNAL_TOOL_NAME = 'request_open_external';
 
@@ -26,8 +27,20 @@ export const OPEN_TARGET_MAX = 200;
 /** reason 最大码点数 */
 export const OPEN_REASON_MAX = 300;
 
-/** 卡片三个按钮的取值：拒绝 / 本会话允许 / 永久允许 */
-export type OpenExternalChoice = 'deny' | 'session' | 'always';
+/** 卡片按钮的取值：拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久；'always' 为旧版永久别名 */
+export type OpenExternalChoice = 'deny' | 'once' | 'session' | 'workspace' | 'forever' | 'always';
+
+/**
+ * 规范化用户选择：四粒度 + 拒绝原样返回；旧版 'always' 归一为 'forever'（对外 outcome
+ * 仍用 'always' 表示永久）；其它输入一律 null（非法）。
+ */
+export function normalizeOpenExternalChoice(raw: unknown): OpenExternalChoice | null {
+  if (raw === 'deny' || raw === 'once' || raw === 'session' || raw === 'workspace' || raw === 'forever') {
+    return raw;
+  }
+  if (raw === 'always') return 'forever';
+  return null;
+}
 
 /**
  * 合法的失败原因集合（M5 单点真相源——零依赖叶子，子进程桥与主进程共用；
@@ -55,11 +68,32 @@ export function isOpenExternalFailureReason(value: unknown): value is OpenExtern
 }
 
 export type OpenExternalOutcome =
-  | { ok: true; kind: 'allowed'; scope: 'session' | 'always'; already: boolean }
+  | { ok: true; kind: 'allowed'; scope: 'once' | 'session' | 'workspace' | 'always'; already: boolean }
   | { ok: true; kind: 'not-applicable' }
   | { ok: false; reason: OpenExternalFailureReason; message: string };
 
-/** 主进程推送给界面的申请卡载荷（设计 §5.5） */
+/** 判定一个值是否为合法 outcome（子进程桥消费主进程应答时用；主进程与测试同源） */
+export function isOpenExternalOutcome(value: unknown): value is OpenExternalOutcome {
+  if (typeof value !== 'object' || value === null) return false;
+  const o = value as Record<string, unknown>;
+  if (o['ok'] === true) {
+    if (o['kind'] === 'not-applicable') return true;
+    if (o['kind'] === 'allowed') {
+      const scope = o['scope'];
+      return (
+        (scope === 'once' || scope === 'session' || scope === 'workspace' || scope === 'always') &&
+        typeof o['already'] === 'boolean'
+      );
+    }
+    return false;
+  }
+  if (o['ok'] === false) {
+    return isOpenExternalFailureReason(o['reason']) && typeof o['message'] === 'string';
+  }
+  return false;
+}
+
+/** 主进程推送给界面的申请卡载荷（四粒度：可用项由 can* / scopes 表达） */
 export interface OpenExternalCardPayload {
   requestId: string;
   agentName: string;
@@ -67,6 +101,9 @@ export interface OpenExternalCardPayload {
   target: string;
   reason?: string;
   canSession: boolean;
+  canWorkspace: boolean;
+  /** 可用粒度：无会话不含 once/session，无工作空间不含 workspace；forever 恒在 */
+  scopes: PermissionScope[];
   expiresAt: number;
 }
 

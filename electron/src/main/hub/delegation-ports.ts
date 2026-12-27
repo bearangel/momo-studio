@@ -22,6 +22,7 @@ import { startRun } from '../task/lifecycle-runs';
 import { submitRun } from '../task/lifecycle-runs';
 import { clearSessionGrants, grantWriteDirs } from '../sandbox/write-grant';
 import { listPendingWriteBlocked } from '../sandbox/write-blocked-emit';
+import { listPendingPermissions } from '../sandbox/permissions/service';
 import { createGroupBindingStore } from './group-binding-store';
 import { planRunPolicy, type PermissionTier } from './run-policy';
 import { findTaskByDelegationId } from './remote-intervene-bridge';
@@ -246,13 +247,16 @@ export function applyRunPolicyProduct(sessionId: string, tier: PermissionTier): 
  */
 export function sessionWaitingProduct(sessionId: string): { waiting: boolean; summary: string } {
   try {
-    const pending = listPendingWriteBlocked(sessionId);
-    if (pending.length === 0) return { waiting: false, summary: '' };
+    const pending = listPendingPermissions(sessionId);
+    const legacy = pending.length === 0 ? listPendingWriteBlocked(sessionId) : [];
+    if (pending.length === 0 && legacy.length === 0) return { waiting: false, summary: '' };
     const row = latestAgentStreamRow(sessionId, 0);
     if (!row || row.status !== 'streaming') return { waiting: false, summary: '' };
-    const s = pending[0]!;
-    const who = s.sourceAgentName !== null ? `${s.sourceAgentName} 等待写授权` : '等待写授权';
-    const what = s.command !== '' ? s.command : s.dirs.join('、');
+    const s = pending[0];
+    const name = s?.agentName ?? legacy[0]?.sourceAgentName ?? null;
+    const who = name !== null ? `${name} 等待写授权` : '等待写授权';
+    const command = s?.command ?? legacy[0]?.command ?? '';
+    const what = command !== '' ? command : s ? s.resource.targets.map((target) => target.display).join('、') : legacy[0]!.dirs.join('、');
     return { waiting: true, summary: `${who}：${what}` };
   } catch (err) {
     logger.warn('等待信号查询失败（降级不检测）', {

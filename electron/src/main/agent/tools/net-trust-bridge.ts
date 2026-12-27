@@ -8,8 +8,12 @@
 // （三态时代的 wait 阻塞询问 op 已随 ask 信任门机制全链下线。）
 //
 // 线协议（两端同 commit 修改——momo-boundary-rules 生产者消费者成对）：
-//   child → main: { type: 'net-trust-op', requestId, op: 'effective', streamSessionId, workspaceId? }
+//   child → main: { type: 'net-trust-op', requestId, op: 'effective', streamSessionId, workspaceId?, consumeOpenOnce? }
 //   main → child: { type: 'net-trust-op:result', requestId, ok, payload? | error }
+// 2026-12-27 打开外部应用 once 租约：可选 consumeOpenOnce——只有 spawn 前那一次
+// effective 查询（prepareShellSpawn）传 true，表示允许主进程消耗一次性命令租约；
+// 其它 effective 查询（如审批后刷新 WorkspaceFS）不传，绝不误消耗。字段仅在 true
+// 时序列化（缺省 = 不消费，兼容旧主进程 / 旧子进程）。
 // v2.5（2026-10-01）：payload 扩展双字段 { netOn, toolchainOn }；请求载荷新增
 // 可选 workspaceId（undefined 时省略键——JSON 序列化自然丢，主进程按旧载荷
 // 处理：grant 按 false，向后兼容旧子进程）。只加字段，不改既有字段含义。
@@ -21,6 +25,7 @@
 //     2.0.0 主机验收 P0-1 教训：解构裸调用在严格模式下直接抛错）
 import { randomUUID } from 'node:crypto';
 import type { SandboxWritePolicy } from '../../sandbox/types';
+import type { PermissionPathAllow } from '../../sandbox/permissions/types';
 
 /** 超时中文文案（同时覆盖「主进程未接线」情形——两态对子进程不可区分） */
 const TIMEOUT_MESSAGE = '网络策略 IPC 无响应（主进程未接线或超时）';
@@ -44,6 +49,18 @@ export interface EffectiveNetworkDecision {
    *  按 payload.openExternal === true 规范化后恒填布尔；旧主进程应答缺键/脏值 → false
    *  （宁可打不开，不可默认放行）。类型上可选避免既有测试夹具逐个补字段；消费方一律 === true 判定。 */
   openExternal?: boolean;
+  protectedAllowPaths?: PermissionPathAllow[];
+  grantWriteAllowPaths?: PermissionPathAllow[];
+  workspaceProtectedPaths?: string[];
+  ruleWriteAllowPaths?: PermissionPathAllow[];
+  ruleWriteDenyPaths?: PermissionPathAllow[];
+}
+
+function normalizePaths(value: unknown): PermissionPathAllow[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is PermissionPathAllow => typeof item === 'object' && item !== null
+    && typeof item.path === 'string' && item.path.length > 0 && !item.path.includes('\0')
+    && (item.match === 'exact' || item.match === 'subtree'));
 }
 
 interface PendingEntry {
@@ -61,7 +78,7 @@ const pending = new Map<string, PendingEntry>();
  */
 function sendNetTrustOp(
   op: 'effective',
-  payload: { streamSessionId: string; workspaceId?: string },
+  payload: { streamSessionId: string; workspaceId?: string; consumeOpenOnce?: boolean },
   timeoutMs: number,
 ): Promise<unknown> {
   return new Promise<unknown>((resolve, reject) => {
@@ -93,13 +110,21 @@ function sendNetTrustOp(
  * spawn 前查询有效网络态（每条 bash 命令一次往返——IPC 开销远小于进程 spawn 本身）。
  * v2.5：可选 workspaceId——会话级工具链 grant 的键控 ID（跨模块 ID 单点透传，
  * 来自 ToolContext.workspaceId）；undefined 时省略键，主进程按旧载荷处理。
+ * 2026-12-27：options.consumeOpenOnce 仅 spawn 调用方传 true（消耗 once 打开外部应用
+ * 租约）；缺省 / false 时请求载荷不带该键，旧调用方两参形式零改动。
  */
 export function requestEffectiveNetwork(
   streamSessionId: string,
   workspaceId?: string,
+  options?: { consumeOpenOnce?: boolean },
 ): Promise<EffectiveNetworkDecision> {
+  const payload: { streamSessionId: string; workspaceId?: string; consumeOpenOnce?: boolean } = {
+    streamSessionId,
+    workspaceId,
+  };
+  if (options?.consumeOpenOnce === true) payload.consumeOpenOnce = true;
   // 应答规范化（两端混跑安全）：旧主进程应答缺 extraDirs / 布尔字段异常时兜底
-  return sendNetTrustOp('effective', { streamSessionId, workspaceId }, EFFECTIVE_BRIDGE_TIMEOUT_MS)
+  return sendNetTrustOp('effective', payload, EFFECTIVE_BRIDGE_TIMEOUT_MS)
     .then((payload) => {
       const p = payload as Partial<EffectiveNetworkDecision>;
       return {
@@ -111,6 +136,11 @@ export function requestEffectiveNetwork(
         // 打开外部应用（2026-12-24 设计 §5.3）：两端混跑安全——旧主进程应答缺键 → false；
         // 只有严格布尔 true 才算允许（脏值如字符串 'true' 一律按关）
         openExternal: p.openExternal === true,
+        protectedAllowPaths: normalizePaths(p.protectedAllowPaths),
+        grantWriteAllowPaths: normalizePaths(p.grantWriteAllowPaths),
+        workspaceProtectedPaths: Array.isArray(p.workspaceProtectedPaths) ? p.workspaceProtectedPaths.filter((d): d is string => typeof d === 'string' && d.length > 0 && !d.includes('\0')) : [],
+        ruleWriteAllowPaths: normalizePaths(p.ruleWriteAllowPaths),
+        ruleWriteDenyPaths: normalizePaths(p.ruleWriteDenyPaths),
       };
     });
 }

@@ -2,6 +2,17 @@
 // OS 沙箱类型定义（v2.4 重建）。ShellSandboxPolicy 是 platform 无关的策略对象，
 // 由 macos.ts / linux.ts 各自渲染成实际隔离参数；SpawnPlan 是 resolveShellSpawn
 // 的三态产物，shell-tools.ts 是唯一消费者。
+import type { PermissionPathAllow } from './permissions/types';
+
+export interface PolicyProtectionOptions {
+  protectedAllowPaths?: PermissionPathAllow[];
+  workspaceProtectedPaths?: string[];
+  grantWriteAllowPaths?: PermissionPathAllow[];
+  ruleWriteAllowPaths?: PermissionPathAllow[];
+  ruleWriteDenyPaths?: PermissionPathAllow[];
+  hardOperationDenies?: { sysctlWrite: boolean; machPrivTaskPort: boolean };
+  ancestorMode?: 'literal';
+}
 
 export type SandboxMode = 'strict' | 'permissive';
 
@@ -21,7 +32,16 @@ export interface ShellSandboxPolicy {
   sensitiveDirs: string[];
   /** 自启动位置，两种写域下都拒写、不做存在性过滤（2026-12-19 设计 §5.3）；
    * 清单见 policy.ts 的 autostartProtectedPaths */
-  protectedWritePaths: string[];
+  protectedConfigPaths: string[];
+  protectedConfigAllowPaths: PermissionPathAllow[];
+  protectedConfigParentPaths: string[];
+  grantWriteAllowPaths: PermissionPathAllow[];
+  ruleWriteAllowPaths: PermissionPathAllow[];
+  ruleWriteDenyPaths: PermissionPathAllow[];
+  projectRulesDir: string;
+  projectRulesTargetDir: string;
+  ancestorMode: 'literal';
+  hardOperationDenies: { sysctlWrite: boolean; machPrivTaskPort: boolean };
   /** protectedWritePaths 各条目的真祖先目录（由那份清单派生，见 policy.ts 的
    * autostartProtectedAncestorDirs）：seatbelt 对每个祖先各渲染一条 literal 写 deny，
    * 堵「把备好的目录改名到父 / 祖先目录上」的落位（2026-12-22 整分支评审 I1）；bwrap 不消费 */
