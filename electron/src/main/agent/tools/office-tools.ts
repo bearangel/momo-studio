@@ -14,7 +14,7 @@ import { parseStringArg } from './shared/arg-parse';
 import { OUTPUT_LIMITS, truncateString } from './shared/output-truncate';
 import { buildRecordCtx, recordChangeSafe, toJournalRelPath } from './shared/change-journal';
 import { assertNotCipher, readJournalSnapshot } from './shared/cipher-gate';
-import { ensureFilePermission } from './permission-gate';
+import { ensureFilePermission, isApprovedFileTarget } from './permission-gate';
 import { assertOfficeFormat, type OfficeFormat } from './office/format';
 import { readXlsxCells, readXlsxPreview } from './office/excel';
 import { readDocx } from './office/docx';
@@ -192,7 +192,13 @@ export class OfficeTools implements ToolModule {
         // 目标旧内容快照经通道读取（journal before；密文 → null 优雅降级），
         // 守门指纹复用同一份字节
         const before = existed ? await readJournalSnapshot(ctx.wsFs, toRel) : null;
-        if (existed) assertReadForOffice(ctx, toAbs, before ?? undefined);
+        if (existed) {
+          // D1：受保护配置 / 外部目标经审批放行时自动种子读账本（普通工作空间目标仍要先读）
+          if (isApprovedFileTarget(perm, ctx.wsFs, toAbs)) {
+            ctx.readTracker?.add(ctx.roomId, toAbs, ctx.parentStreamSessionId, before ?? undefined);
+          }
+          assertReadForOffice(ctx, toAbs, before ?? undefined);
+        }
         recordChangeSafe(
           buildRecordCtx('office_copy', ctx),
           toJournalRelPath(ctx, toRel),

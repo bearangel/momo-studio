@@ -15,6 +15,7 @@ import {
   buildEditFileDiff,
   buildPatchDiff,
   formatPermissionDenied,
+  safeReadTextPreviewForDiff,
 } from '../../../src/main/agent/tools/permission-gate';
 import {
   __setPermissionRequesterForTest,
@@ -22,6 +23,8 @@ import {
 } from '../../../src/main/agent/tools/permission-bridge';
 import { FileTools } from '../../../src/main/agent/tools/file-tools';
 import { ApplyPatchTools } from '../../../src/main/agent/tools/apply-patch-tools';
+import { OfficeTools } from '../../../src/main/agent/tools/office-tools';
+import { ReadTracker } from '../../../src/main/agent/tools/shared/read-tracker';
 import { canonicalPath } from '../../../src/main/sandbox/permissions/canonical-path';
 import {
   formatWriteDeniedResult,
@@ -123,7 +126,8 @@ describe('ensureFilePermission × 受保护配置（可审批）', () => {
       targets: [{ path: targetPath }],
       diff,
     });
-    expect(result).toEqual({ allowed: true });
+    expect(result.allowed).toBe(true);
+    if (result.allowed) expect(result.approvedCanonicals).toEqual([canonicalPath(targetPath)]);
     expect(requests).toHaveLength(1);
     const req = requests[0]!;
     expect(req.toolName).toBe('write_file');
@@ -163,7 +167,8 @@ describe('ensureFilePermission × 受保护配置（可审批）', () => {
       toolName: 'write_file',
       targets: [{ path: hookPath }],
     });
-    expect(r1).toEqual({ allowed: true });
+    expect(r1.allowed).toBe(true);
+    if (r1.allowed) expect(r1.approvedCanonicals).toEqual([canonicalPath(hookPath)]);
     const req1 = requests[0]!;
     expect(req1.resource.targets).toEqual([
       {
@@ -180,7 +185,8 @@ describe('ensureFilePermission × 受保护配置（可审批）', () => {
       toolName: 'write_file',
       targets: [{ path: configPath }],
     });
-    expect(r2).toEqual({ allowed: true });
+    expect(r2.allowed).toBe(true);
+    if (r2.allowed) expect(r2.approvedCanonicals).toEqual([canonicalPath(configPath)]);
     const req2 = requests[1]!;
     expect(req2.resource.targets).toEqual([
       { display: canonicalPath(configPath), canonical: canonicalPath(configPath), match: 'exact' },
@@ -267,7 +273,8 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
       toolName: 'write_file',
       targets: [{ path: targetPath }],
     });
-    expect(result).toEqual({ allowed: true });
+    expect(result.allowed).toBe(true);
+    if (result.allowed) expect(result.approvedCanonicals).toEqual([canonicalPath(targetPath)]);
     const req = requests[0]!;
     expect(req.resource.targets).toEqual([
       { display: canonicalPath(foo), canonical: canonicalPath(foo), match: 'subtree' },
@@ -285,7 +292,10 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
       toolName: 'mv',
       targets: [{ path: hookPath }, { path: outsidePath }, { path: hookPath }],
     });
-    expect(result).toEqual({ allowed: true });
+    expect(result.allowed).toBe(true);
+    if (result.allowed) {
+      expect(result.approvedCanonicals).toEqual([canonicalPath(hookPath), canonicalPath(outsidePath)]);
+    }
     expect(requests).toHaveLength(1);
     expect(requests[0]!.resource.targets).toEqual([
       {
@@ -336,7 +346,10 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
       toolName: 'write_file',
       targets: [{ path: path.join(other, 'a.txt') }],
     });
-    expect(result).toEqual({ allowed: true });
+    expect(result.allowed).toBe(true);
+    if (result.allowed) {
+      expect(result.approvedCanonicals).toEqual([canonicalPath(path.join(other, 'a.txt'))]);
+    }
     await expect(wsFs.writeFile(path.join(other, 'a.txt'), 'ok')).resolves.toBeUndefined();
     await expect(wsFs.writeFile(path.join(confDir, 'evil.fish'), 'ok')).resolves.toBeUndefined();
     // 刷新查询（审批后刷新 WorkspaceFS）不带第三参 consumeOpenOnce：绝不消耗 once 租约
@@ -565,7 +578,7 @@ describe('评审修复：受保护配置祖先 / 根目录硬边界（Critical 1
       toolName: 'move',
       targets: [{ path: workspace }],
     });
-    expect(result).toEqual({ allowed: true });
+    expect(result).toEqual({ allowed: true, approvedCanonicals: [] });
     expect(requests).toHaveLength(1);
     expect(requests[0]!.resource.targets).toEqual([
       { display: canonicalPath(workspace), canonical: canonicalPath(workspace), match: 'exact' },
@@ -581,7 +594,8 @@ describe('评审修复：普通越界改为最近存在目录（Important 2）',
     fs.mkdirSync(codeDir, { recursive: true });
     const targetPath = path.join(codeDir, 'settings.json');
     const result = await ensureFilePermission(ctx, { toolName: 'write_file', targets: [{ path: targetPath }] });
-    expect(result).toEqual({ allowed: true });
+    expect(result.allowed).toBe(true);
+    if (result.allowed) expect(result.approvedCanonicals).toEqual([canonicalPath(targetPath)]);
     expect(requests[0]!.resource.targets).toEqual([
       { display: canonicalPath(codeDir), canonical: canonicalPath(codeDir), match: 'subtree' },
     ]);
@@ -636,5 +650,127 @@ describe('评审修复：apply_patch 受保护目标 allow→write / 别名 cano
     } finally {
       fs.rmSync(alias, { force: true });
     }
+  });
+});
+
+describe('Task 12 缺陷回归锁：D1 审批放行后 Read-before-Edit + D2 真实 diff', () => {
+  it('D1 edit_file .git/config：fresh session 经 gate allow 后自动 seed readTracker，编辑成功', async () => {
+    const configPath = path.join(workspace, '.git', 'config');
+    fs.writeFileSync(configPath, '[core]\n\tbare = false\n');
+    const tracker = new ReadTracker();
+    const c = { ...ctx, readTracker: tracker } as ToolContext;
+    const r = await new FileTools().execute('edit_file', {
+      path: configPath,
+      oldString: 'bare = false',
+      newString: 'bare = false\n\tfilemode = true',
+    }, c);
+    expect(r).toContain('已编辑');
+    expect(fs.readFileSync(configPath, 'utf8')).toContain('filemode = true');
+  });
+
+  it('D1 write_file 覆盖已存在 ~/.zshrc：fresh session 经 gate allow 后自动 seed readTracker，写入成功', async () => {
+    const zshrc = path.join(home, '.zshrc');
+    fs.writeFileSync(zshrc, 'export OLD=1\n');
+    const tracker = new ReadTracker();
+    const c = { ...ctx, readTracker: tracker } as ToolContext;
+    const r = await new FileTools().execute('write_file', { path: zshrc, content: 'export NEW=1\n' }, c);
+    expect(r).toBe(`文件已写入: ${zshrc}`);
+    expect(fs.readFileSync(zshrc, 'utf8')).toBe('export NEW=1\n');
+  });
+
+  it('D1 普通工作空间文件未读取：write_file 仍被 Read-before-Edit 拦截', async () => {
+    const p = path.join(workspace, 'ordinary.txt');
+    fs.writeFileSync(p, 'old\n');
+    const tracker = new ReadTracker();
+    const c = { ...ctx, readTracker: tracker } as ToolContext;
+    await expect(new FileTools().execute('write_file', { path: 'ordinary.txt', content: 'new\n' }, c))
+      .rejects.toThrow(/未读取/);
+    expect(fs.readFileSync(p, 'utf8')).toBe('old\n');
+  });
+
+  it('D1 apply_patch 更新受保护 ~/.zshrc：fresh session 经 gate allow 后自动 seed readTracker，patch 成功', async () => {
+    const zshrc = path.join(home, '.zshrc');
+    fs.writeFileSync(zshrc, 'old-line\n');
+    const tracker = new ReadTracker();
+    const patch = `*** Update File: ${zshrc}\n@@ old-line\n-old-line\n+new-line\n`;
+    const r = await new ApplyPatchTools().execute('apply_patch', { patch }, { ...ctx, readTracker: tracker } as ToolContext);
+    expect(r).toContain('已应用');
+    expect(fs.readFileSync(zshrc, 'utf8')).toBe('new-line\n');
+  });
+
+  it('D1 office_copy 覆盖已存在的受保护目标：fresh session 经 gate allow 后自动 seed readTracker，复制成功', async () => {
+    fs.writeFileSync(path.join(workspace, 'src.xlsx'), 'fake-xlsx-bytes');
+    const target = path.join(home, '.zshrc');
+    fs.writeFileSync(target, 'old\n');
+    const tracker = new ReadTracker();
+    const r = await new OfficeTools().execute('office_copy', { from: 'src.xlsx', to: target }, { ...ctx, readTracker: tracker } as ToolContext);
+    expect(r).toContain('已复制');
+    expect(fs.readFileSync(target, 'utf8')).toBe('fake-xlsx-bytes');
+  });
+
+  it('D2 已存在 ~/.zshrc 的 write_file 审批卡带真实文本 diff（-old/+new）', async () => {
+    const zshrc = path.join(home, '.zshrc');
+    fs.writeFileSync(zshrc, 'old-content\n');
+    requests = [];
+    const r = await new FileTools().execute('write_file', { path: zshrc, content: 'new-content\n' }, ctx);
+    expect(r).toContain('已写入');
+    expect(requests).toHaveLength(1);
+    const diff = requests[0]!.resource.diff;
+    expect(diff).toBeDefined();
+    expect(diff?.text).toContain('-old-content');
+    expect(diff?.text).toContain('+new-content');
+    expect(diff?.truncated).toBe(false);
+  });
+
+  it('D2 .git/config 的 edit_file 审批卡带真实文本 diff', async () => {
+    const configPath = path.join(workspace, '.git', 'config');
+    fs.writeFileSync(configPath, '[core]\n\teditor = vim\n');
+    requests = [];
+    const r = await new FileTools().execute('edit_file', {
+      path: configPath,
+      oldString: 'editor = vim',
+      newString: 'editor = nano',
+    }, ctx);
+    expect(r).toContain('已编辑');
+    expect(requests).toHaveLength(1);
+    const diff = requests[0]!.resource.diff;
+    expect(diff?.text).toContain('-\teditor = vim');
+    expect(diff?.text).toContain('+\teditor = nano');
+    expect(fs.readFileSync(configPath, 'utf8')).toContain('editor = nano');
+  });
+
+  it('D1 子 agent（parentStreamSessionId 非空）：审批放行的受保护目标也不种子读账本，仍被拒', async () => {
+    const zshrc = path.join(home, '.zshrc');
+    fs.writeFileSync(zshrc, 'export OLD=1\n');
+    const tracker = new ReadTracker();
+    const c = {
+      ...ctx,
+      readTracker: tracker,
+      parentStreamSessionId: 'parent-stream',
+    } as ToolContext;
+    await expect(new FileTools().execute('write_file', { path: zshrc, content: 'export NEW=1\n' }, c))
+      .rejects.toThrow(/未读取/);
+    expect(fs.readFileSync(zshrc, 'utf8')).toBe('export OLD=1\n');
+  });
+
+  it('D2 safe raw preview：硬边界 / .git 非受保护内部返回 null；受保护配置与外部文本返回内容', async () => {
+    fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.ssh', 'config'), 'secret\n');
+    fs.mkdirSync(path.join(workspace, '.momo'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.momo', 'x'), 'rules\n');
+    fs.writeFileSync(path.join(workspace, '.git', 'index'), 'idx\n');
+    fs.writeFileSync(path.join(home, '.zshrc'), 'old\n');
+    fs.writeFileSync(path.join(workspace, 'bin.dat'), Buffer.from([0x41, 0x00, 0x42]));
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(home, '.ssh', 'config'))).toBeNull();
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, '.momo', 'x'))).toBeNull();
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, '.git', 'index'))).toBeNull();
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, 'bin.dat'))).toBeNull();
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, '.git', 'config'))).toContain('[core]');
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(home, '.zshrc'))).toBe('old\n');
+    // 非法 UTF-8 与超过 512KiB 的文件不预览
+    fs.writeFileSync(path.join(workspace, 'bad-utf8.dat'), Buffer.from([0x41, 0xff, 0xfe, 0x42]));
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, 'bad-utf8.dat'))).toBeNull();
+    fs.writeFileSync(path.join(workspace, 'big.txt'), 'a'.repeat(512 * 1024 + 1));
+    expect(await safeReadTextPreviewForDiff(ctx, path.join(workspace, 'big.txt'))).toBeNull();
   });
 });

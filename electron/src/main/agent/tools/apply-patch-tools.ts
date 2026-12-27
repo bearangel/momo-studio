@@ -17,7 +17,7 @@ import {
   recordChangeSafe,
 } from './shared/change-journal';
 import { assertNotCipher } from './shared/cipher-gate';
-import { ensureFilePermission, buildPatchDiff } from './permission-gate';
+import { ensureFilePermission, isApprovedCanonical, buildPatchDiff } from './permission-gate';
 
 // 类外常量（Tier 划分见 spec §3）：
 const APPLY_PATCH_CATALOG_META: Record<string, ToolMeta> = {
@@ -71,11 +71,15 @@ export class ApplyPatchTools implements ToolModule {
       diff: buildPatchDiff(patchText),
     });
     if (!perm.allowed) return perm.message;
-    return executePatch(patchText, ctx);
+    return executePatch(patchText, ctx, perm.approvedCanonicals);
   }
 }
 
-async function executePatch(patchText: string, ctx: ToolContext): Promise<string> {
+async function executePatch(
+  patchText: string,
+  ctx: ToolContext,
+  approvedCanonicals: readonly string[] = [],
+): Promise<string> {
   const ast = parsePatch(patchText);
 
   // 1. 路径校验：所有 op 路径走 assertInWorkspace——写意图预检、写模式：受保护配置 / .git meta
@@ -100,6 +104,11 @@ async function executePatch(patchText: string, ctx: ToolContext): Promise<string
         cur = await ctx.wsFs.readFile(op.path);
         assertNotCipher(cur, op.path);
         currentBuffers.set(op.path, cur);
+      }
+      // D1：非 add 的既有目标若经用户审批放行（受保护配置 / 外部路径），用当前字节种子读账本；
+      // 普通工作空间目标不种子（混合 patch 里仍未读仍被拒）；解析失败路径不带审批列表也不种子。
+      if (cur !== null && isApprovedCanonical(approvedCanonicals, ctx.wsFs, abs)) {
+        ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, cur);
       }
       ctx.readTracker?.assertRead(ctx.roomId, ctx.parentStreamSessionId, abs, cur ?? undefined);
     }

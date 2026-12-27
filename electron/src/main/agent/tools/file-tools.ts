@@ -32,6 +32,8 @@ import {
 import { assertNotCipher, readJournalSnapshot } from './shared/cipher-gate';
 import {
   ensureFilePermission,
+  isApprovedFileTarget,
+  safeReadTextPreviewForDiff,
   buildWriteFileDiff,
   buildEditFileDiff,
 } from './permission-gate';
@@ -204,7 +206,13 @@ export async function executeFileTool(
         diff = buildWriteFileDiff(previous, content);
       } catch {
         const canonical = wsFs.resolveCanonicalPath(filePath);
-        diff = fs.existsSync(canonical) ? null : buildWriteFileDiff(null, content);
+        if (!fs.existsSync(canonical)) {
+          diff = buildWriteFileDiff(null, content);
+        } else {
+          // D2：外部 / 受保护配置走只读预览兜底（硬边界与 .git 非受保护内部仍 null）
+          const previous = await safeReadTextPreviewForDiff(ctx, filePath);
+          diff = previous === null ? null : buildWriteFileDiff(previous, content);
+        }
       }
       const perm = await ensureFilePermission(ctx, {
         toolName: 'write_file',
@@ -222,6 +230,12 @@ export async function executeFileTool(
       const beforeBuf = existed ? await readJournalSnapshot(wsFs, filePath) : null;
       const before = beforeBuf === null ? null : beforeBuf.toString('utf-8');
       if (existed) {
+        // D1：受保护配置 / 工作空间外目标经用户审批放行时，read_file 往往读不到它们——用刚
+        // 读到的旧字节为本次审批目标种子读账本，再走原 Read-before-Edit 守门（普通工作空间
+        // 文件不种子，未读照旧被拒）。
+        if (isApprovedFileTarget(perm, wsFs, abs)) {
+          ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, beforeBuf ?? undefined);
+        }
         // v2.3 Read-before-Edit：仅对已存在文件（覆盖场景）生效；新文件豁免。
         // 键用 abs（归一化绝对路径，review M4）——与 read_file 的标记键一致
         ctx.readTracker?.assertRead(
@@ -267,7 +281,9 @@ export async function executeFileTool(
         const previous = (await wsFs.readFile(filePath)).toString('utf-8');
         diff = buildEditFileDiff(previous, oldStr, newStr);
       } catch {
-        diff = null;
+        // D2：外部 / 受保护配置文本文件走只读预览兜底生成真实替换 diff
+        const previous = await safeReadTextPreviewForDiff(ctx, filePath);
+        diff = previous === null ? null : buildEditFileDiff(previous, oldStr, newStr);
       }
       const perm = await ensureFilePermission(ctx, {
         toolName: 'edit_file',
@@ -286,6 +302,10 @@ export async function executeFileTool(
       assertNotCipher(originalBuf, filePath);
       const original = originalBuf.toString('utf-8');
 
+      // D1：受保护配置 / 外部目标经用户审批放行时自动种子读账本（普通工作空间仍要先读）
+      if (isApprovedFileTarget(perm, wsFs, abs)) {
+        ctx.readTracker?.add(ctx.roomId, abs, ctx.parentStreamSessionId, originalBuf);
+      }
       // v2.3 Read-before-Edit：强阻塞守门。键用 abs（归一化绝对路径，review M4）；
       // 指纹用刚读到的字节（与 read_file 记账同源）
       ctx.readTracker?.assertRead(

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { TextDecoder } from 'node:util';
 import type { ToolContext } from './types';
 import { requestPermission } from './permission-bridge';
 import { requestEffectiveNetwork } from './net-trust-bridge';
@@ -42,7 +43,13 @@ export interface FilePermissionRequest {
   targets: Array<{ path: string }>;
   diff?: { text: string; truncated: boolean } | null;
 }
-export type FilePermissionResult = { allowed: true } | { allowed: false; message: string };
+export type FilePermissionResult =
+  | { allowed: true; approvedCanonicals: string[] }
+  | { allowed: false; message: string };
+
+/** 审批 diff 的原始文本预览读取上限（D2：外部 / 受保护文本文件卡片读不到内容时的安全兜底） */
+export const DIFF_PREVIEW_MAX_BYTES = 512 * 1024;
+const DIFF_PREVIEW_HEAD_BYTES = 8 * 1024;
 
 /** 审批 diff 上限 8KB（设计 §8.3）；超限截断并标 truncated */
 const DIFF_MAX_BYTES = 8 * 1024;
@@ -230,6 +237,89 @@ function hardFallbackMessage(
 }
 
 /**
+ * 审批 diff 的原始文本预览读取（D2，仅用于卡片展示旧内容，**不是读取通路**）：
+ * - 硬边界（H1 凭据读、H2 系统目录写、H4 .momo 写）命中 → null；
+ * - 工作空间 `.git` 内部非受保护条目（如 .git/index / HEAD / objects）→ null；
+ * - 只接受已存在的普通文件、≤512KiB、前 8KB 无 NUL 且整文件合法 UTF-8 → 返回文本，否则 null；
+ * - 永远走 fs.promises.readFile，不经内容通道 / 不写盘。
+ */
+export async function safeReadTextPreviewForDiff(
+  ctx: ToolContext,
+  filePath: string,
+): Promise<string | null> {
+  const home = os.homedir();
+  const workspaceDir = ctx.workspaceDir;
+  const wsFs = ctx.wsFs;
+  let canonical: string;
+  try {
+    canonical = wsFs.resolveCanonicalPath(filePath);
+  } catch {
+    return null;
+  }
+  try {
+    if (isHardForbiddenPath(canonical, 'read', { home, workspaceDir }) !== null) return null;
+    if (isHardForbiddenPath(canonical, 'write', { home, workspaceDir }) !== null) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const workspaceCanonical = wsFs.resolveCanonicalPath(workspaceDir);
+    if (foldWithin(path.join(workspaceCanonical, '.git'), canonical)) {
+      const protectedPaths = safeWorkspaceProtectedPaths(ctx);
+      let match: ReturnType<typeof matchProtectedConfigEntry> = null;
+      try {
+        match = matchProtectedConfigEntry(canonical, home, protectedPaths);
+      } catch {
+        match = null;
+      }
+      if (match === null) return null;
+    }
+  } catch {
+    return null;
+  }
+  try {
+    const stat = await fs.promises.stat(canonical);
+    if (!stat.isFile() || stat.size > DIFF_PREVIEW_MAX_BYTES) return null;
+    const buf = await fs.promises.readFile(canonical);
+    if (buf.length > DIFF_PREVIEW_MAX_BYTES) return null;
+    if (buf.subarray(0, DIFF_PREVIEW_HEAD_BYTES).includes(0)) return null;
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      return null;
+    }
+    return buf.toString('utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/** 审批结果里的 target 是否属于本次需要用户授权后才放行的 canonical（D1 readTracker seed 判定） */
+export function isApprovedCanonical(
+  approvedCanonicals: readonly string[],
+  wsFs: ToolContext['wsFs'],
+  targetPath: string,
+): boolean {
+  let canonical: string;
+  try {
+    canonical = wsFs.resolveCanonicalPath(targetPath);
+  } catch {
+    return false;
+  }
+  const folded = foldForCompare(canonical, process.platform);
+  return approvedCanonicals.some((p) => foldForCompare(p, process.platform) === folded);
+}
+
+export function isApprovedFileTarget(
+  perm: FilePermissionResult,
+  wsFs: ToolContext['wsFs'],
+  targetPath: string,
+): boolean {
+  if (!perm.allowed) return false;
+  return isApprovedCanonical(perm.approvedCanonicals, wsFs, targetPath);
+}
+
+/**
  * 文件工具权限闸（单点；设计 2026-12-26 §11）：
  * 1. 逐 target canonical；任一硬边界或受保护配置祖先 / 根目录命中 → 直接回固定硬边界提示；
  * 2. 工作空间 `.git` 内部非受保护条目（hooks / config 之外）→ 直接回「禁止操作 .git 目录」；
@@ -276,14 +366,20 @@ export async function ensureFilePermission(
     canonicalTargets.push({ original: target.path, canonical });
   }
 
-  // 3) 组装 resource targets（去重保序）
+  // 3) 组装 resource targets（去重保序）；approvedCanonicals 记录需要用户授权才放行的 canonical 目标
   const targets: PermissionPathTarget[] = [];
+  const approvedCanonicals: string[] = [];
   const seen = new Set<string>();
   const addTarget = (target: PermissionPathTarget): void => {
     const key = `${foldForCompare(target.canonical, process.platform)}|${target.match}`;
     if (seen.has(key)) return;
     seen.add(key);
     targets.push(target);
+  };
+  const addApproved = (canonical: string): void => {
+    const folded = foldForCompare(canonical, process.platform);
+    if (approvedCanonicals.some((p) => foldForCompare(p, process.platform) === folded)) return;
+    approvedCanonicals.push(canonical);
   };
   for (const item of canonicalTargets) {
     let protectedMatch: ReturnType<typeof matchProtectedConfigEntry> = null;
@@ -293,6 +389,8 @@ export async function ensureFilePermission(
       protectedMatch = null;
     }
     if (protectedMatch !== null) {
+      // 受保护配置 forward 命中：用户授权才放行（D1 种子读账本用实际目标 canonical）
+      addApproved(item.canonical);
       addTarget({
         display: protectedMatch.canonical,
         canonical: protectedMatch.canonical,
@@ -316,6 +414,7 @@ export async function ensureFilePermission(
     } catch {
       return { allowed: false, message: NO_APPROVABLE_TARGET_HINT };
     }
+    addApproved(item.canonical);
     addTarget({ display: dir, canonical: dir, match: 'subtree' });
   }
 
@@ -372,5 +471,5 @@ export async function ensureFilePermission(
   } catch {
     ctx.wsFs.setPermissionAllows([...allows]);
   }
-  return { allowed: true };
+  return { allowed: true, approvedCanonicals };
 }
