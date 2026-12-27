@@ -50,13 +50,42 @@ function workspaceMatch(p: string): 'exact' | 'subtree' {
     return 'subtree';
   }
 }
+export interface MatchedProtectedConfigEntry { path: string; canonical: string; match: 'exact' | 'subtree' }
+/** 安全规范路径：循环链接 / 异常退化 path.resolve，不抛到调用方 */
+function safeCanonical(p: string): string {
+  try { return canonicalPath(p); } catch { return path.resolve(p); }
+}
+/** 命中受保护条目的正向匹配（target 落在条目自身 / subtree 子树内）；返回条目自身规范路径与 match */
+export function matchProtectedConfigEntry(
+  raw: string,
+  home: string,
+  workspaceProtectedPaths: string[] = [],
+  platform: NodeJS.Platform = process.platform,
+): MatchedProtectedConfigEntry | null {
+  const target = foldForCompare(safeCanonical(raw), platform);
+  const realHome = safeCanonical(home);
+  const homes = realHome === home ? [home] : [home, realHome];
+  for (const h of homes) {
+    for (const entry of protectedConfigEntries(h, workspaceProtectedPaths)) {
+      const entryCanonical = safeCanonical(entry.path);
+      const root = foldForCompare(entryCanonical, platform);
+      const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+      if (target === root || (entry.match === 'subtree' && target.startsWith(prefix))) {
+        return { path: entry.path, canonical: entryCanonical, match: entry.match };
+      }
+    }
+  }
+  return null;
+}
 export function isProtectedConfigPath(raw: string, home: string, workspaceProtectedPaths: string[] = []): boolean {
-  const p = foldForCompare(canonicalPath(raw));
-  const realHome = canonicalPath(home);
+  const p = foldForCompare(safeCanonical(raw));
+  const realHome = safeCanonical(home);
   const homes = realHome === home ? [home] : [home, realHome];
   return homes.some((h) => protectedConfigEntries(h, workspaceProtectedPaths).some((entry) => {
-    const x = foldForCompare(canonicalPath(entry.path));
-    return p === x || (entry.match === 'subtree' && p.startsWith(x + path.sep)) || x.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+    const x = foldForCompare(safeCanonical(entry.path));
+    const prefix = x.endsWith(path.sep) ? x : `${x}${path.sep}`;
+    const pPrefix = p.endsWith(path.sep) ? p : `${p}${path.sep}`;
+    return p === x || (entry.match === 'subtree' && p.startsWith(prefix)) || x.startsWith(pPrefix);
   }));
 }
 export function resolveWorkspaceGitProtectedPaths(workspaceDir: string): string[] {

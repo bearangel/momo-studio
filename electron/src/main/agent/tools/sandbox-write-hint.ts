@@ -41,9 +41,6 @@ export const NO_APPROVABLE_TARGET_HINT =
 export const NO_SESSION_APPROVAL_HINT =
   '⚠ 沙箱拒绝了这次写入；当前通道没有会话上下文，不会弹出授权卡。请与用户协商，或请用户在设置中调整权限 / 写入范围后再试。';
 
-/** 兼容别名（旧文件工具 / office 通道引用；指向通用硬边界提示） */
-export const PROTECTED_WRITE_HINT = HARD_GENERIC_HINT;
-
 /** 硬边界命中类别 → 固定提示文案 */
 export function hardHintFor(hit: HardForbiddenHit): string {
   switch (hit.kind) {

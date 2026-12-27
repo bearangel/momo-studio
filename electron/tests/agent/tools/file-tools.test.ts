@@ -23,6 +23,10 @@ import {
   getDispatchToolDefs,
 } from '../../../src/main/agent/builtin-tools';
 import { SkillRegistry } from '../../../src/main/skill/registry';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-file-tools-test-${Date.now()}`);
@@ -47,9 +51,23 @@ beforeEach(() => {
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: 'test-user',
   };
+  // 权限闸边界：仅临时工作空间内的目标允许；越界目标拒绝（旧路径越界 → 拒绝文案用例）
+  __setPermissionRequesterForTest(async (input) => {
+    const root = fs.realpathSync(tmpDir);
+    const inside = input.resource.targets.every(
+      (t) => t.canonical === root || t.canonical.startsWith(root + path.sep),
+    );
+    if (!inside) return { kind: 'deny', reason: 'denied', message: '权限规则拒绝此请求' };
+    return {
+      kind: 'allow',
+      scope: 'once',
+      allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+    };
+  });
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -230,10 +248,10 @@ describe('agent/tools/file-tools 安全与错误', () => {
     expect(fs.existsSync(path.normalize(path.join(tmpDir, '../../evil.txt')))).toBe(false);
   });
 
-  it('.git 目录操作被拒绝', async () => {
-    await expect(
-      executeFileTool('write_file', { path: '.git/config', content: 'evil' }, ctx),
-    ).rejects.toThrow();
+  it('.git 非受保护内部操作被拒绝（权限闸预拒文案，不调桥）', async () => {
+    const r = await executeFileTool('write_file', { path: '.git/config', content: 'evil' }, ctx);
+    expect(r).toContain('禁止操作 .git 目录');
+    expect(fs.existsSync(path.join(tmpDir, '.git', 'config'))).toBe(false);
   });
 
   it('未知工具抛错', async () => {

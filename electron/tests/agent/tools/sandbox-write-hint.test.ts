@@ -12,7 +12,6 @@ import {
   isDirCovered,
   normalizeGrantDirs,
   WRITE_BLOCKED_HINT,
-  PROTECTED_WRITE_HINT,
   HARD_CREDENTIAL_HINT,
   HARD_SYSTEM_HINT,
   HARD_PROJECT_RULES_HINT,
@@ -50,9 +49,8 @@ describe('固定提示文案（2026-12-26 §6.3 / §6.4）', () => {
     );
   });
 
-  it('自启动位置不可授权旧文案已移除（兼容别名指向通用硬边界提示）', () => {
-    expect(PROTECTED_WRITE_HINT).toBe(HARD_GENERIC_HINT);
-    for (const text of [WRITE_BLOCKED_HINT, PROTECTED_WRITE_HINT, HARD_CREDENTIAL_HINT, HARD_SYSTEM_HINT, HARD_PROJECT_RULES_HINT, HARD_GENERIC_HINT, NO_APPROVABLE_TARGET_HINT]) {
+  it('自启动位置不可授权旧文案已移除（旧 PROTECTED_WRITE_HINT 别名已删除）', () => {
+    for (const text of [WRITE_BLOCKED_HINT, HARD_CREDENTIAL_HINT, HARD_SYSTEM_HINT, HARD_PROJECT_RULES_HINT, HARD_GENERIC_HINT, NO_APPROVABLE_TARGET_HINT]) {
       expect(text).not.toContain('自启动位置');
       expect(text).not.toContain('授权卡也放不开');
     }

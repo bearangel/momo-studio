@@ -4,7 +4,7 @@
 // 已下线，能力由 office-pro 插件（run_js 代码工坊）承接；写路径统一模式与记账
 // 随之下迁插件侧（声明式 outputs 记账）。
 // 读路径：沙箱断言 → 读取（预算截断）→ 标记已读。
-// office_copy 的目标端是写意图：预检走 WorkspaceFS 的写模式，自启动位置直接回固定提示（设计 §5.3）。
+// office_copy 的目标端是写意图：经统一权限闸（受保护 / 普通越界交审批；硬边界直接拒）。
 
 import fs from 'node:fs';
 import type { LLMToolDef } from '../llm-provider';
@@ -14,8 +14,7 @@ import { parseStringArg } from './shared/arg-parse';
 import { OUTPUT_LIMITS, truncateString } from './shared/output-truncate';
 import { buildRecordCtx, recordChangeSafe, toJournalRelPath } from './shared/change-journal';
 import { assertNotCipher, readJournalSnapshot } from './shared/cipher-gate';
-import { PROTECTED_WRITE_HINT } from './sandbox-write-hint';
-import { AutostartWriteError } from '../../files/workspace-fs';
+import { ensureFilePermission } from './permission-gate';
 import { assertOfficeFormat, type OfficeFormat } from './office/format';
 import { readXlsxCells, readXlsxPreview } from './office/excel';
 import { readDocx } from './office/docx';
@@ -172,18 +171,17 @@ export class OfficeTools implements ToolModule {
       case 'office_copy': {
         const fromRel = parseStringArg(args.from, 'from');
         const toRel = parseStringArg(args.to, 'to');
+        // 源端是读（H1 硬边界由 WorkspaceFS 读模式拦截；不接权限闸——external_directory 留 Phase 2）
         const fromAbs = ctx.wsFs.assertInWorkspace(fromRel);
-        // 目标端是写意图，预检走写模式（修复环第 1 轮，发现 3），排在读源与记账之前：自启动位置
-        // 没有授权卡出口，命中直接回固定提示——不留没发生的账本条目、不弹卡。office_copy 不经
-        // runWithWriteGrant（它从来不为普通越界弹卡），所以在这里自己接类型化错误；普通越界照旧
-        // 原样上抛。源端是读，读模式。
-        let toAbs: string;
-        try {
-          toAbs = ctx.wsFs.assertInWorkspace(toRel, { write: true });
-        } catch (err) {
-          if (err instanceof AutostartWriteError) return PROTECTED_WRITE_HINT;
-          throw err;
-        }
+        // 目标端是写意图：统一权限闸（只审目标，不读源；受保护 / 普通越界 / 硬边界由闸判定），
+        // 排在读源与记账之前——拒绝不产生账本条目、不落盘。
+        const perm = await ensureFilePermission(ctx, {
+          toolName: 'office_copy',
+          targets: [{ path: toRel }],
+        });
+        if (!perm.allowed) return perm.message;
+        // 写意图预检保持（受保护 / .git meta 已由权限闸 allow 写入 WorkspaceFS）
+        const toAbs = ctx.wsFs.assertInWorkspace(toRel, { write: true });
         if (!fs.existsSync(fromAbs)) throw new Error(`源文件不存在: ${fromRel}`);
         assertOfficeFormat(fromRel);
         // B 方案收口：源字节经通道读取 + 密文安全闸——密文源拒绝复制

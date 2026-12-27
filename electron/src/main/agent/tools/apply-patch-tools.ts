@@ -17,7 +17,7 @@ import {
   recordChangeSafe,
 } from './shared/change-journal';
 import { assertNotCipher } from './shared/cipher-gate';
-import { runWithWriteGrant } from './write-grant-tool';
+import { ensureFilePermission, buildPatchDiff } from './permission-gate';
 
 // 类外常量（Tier 划分见 spec §3）：
 const APPLY_PATCH_CATALOG_META: Record<string, ToolMeta> = {
@@ -55,22 +55,31 @@ export class ApplyPatchTools implements ToolModule {
   async execute(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     if (name !== 'apply_patch') throw new Error(`未知 apply_patch 工具: ${name}`);
     const patchText = typeof args.patch === 'string' ? args.patch : '';
-    // 首个 op 路径作上报预览（解析失败留空——非法 patch 由 executePatch 原样抛）
-    let firstPath = '';
+    // 解析失败不进门控：交给 executePatch 原样抛解析错误（与既有行为逐字一致）
+    let targets: Array<{ path: string }>;
     try {
-      firstPath = parsePatch(patchText).ops[0]?.path ?? '';
+      const ast = parsePatch(patchText);
+      targets = [...new Set(ast.ops.map((op) => op.path))].map((p) => ({ path: p }));
     } catch {
-      /* 非法 patch：不进门控，直接走原执行路径抛解析错误 */
+      return executePatch(patchText, ctx);
     }
-    return runWithWriteGrant(ctx, 'apply_patch', firstPath, () => executePatch(patchText, ctx));
+    // 统一权限闸在 executePatch 之前（设计 2026-12-26 §11）：多目标一次审批、diff = patch 文本；
+    // 任一硬边界 / deny 整次拒绝 → 不进入执行体，无部分写。
+    const perm = await ensureFilePermission(ctx, {
+      toolName: 'apply_patch',
+      targets,
+      diff: buildPatchDiff(patchText),
+    });
+    if (!perm.allowed) return perm.message;
+    return executePatch(patchText, ctx);
   }
 }
 
 async function executePatch(patchText: string, ctx: ToolContext): Promise<string> {
   const ast = parsePatch(patchText);
 
-  // 1. 路径校验：所有 op 路径走 assertInWorkspace——写意图预检、写模式（2026-12-21 裁定 1）：
-  //    自启动位置在这里就抛 AutostartWriteError（add / update / delete 都是对该路径的写）。
+  // 1. 路径校验：所有 op 路径走 assertInWorkspace——写意图预检、写模式：受保护配置 / .git meta
+  //    已由权限闸 allow 写入 WorkspaceFS；硬边界在前一步已被权限闸拒绝（纵深防御仍会抛）。
   //    Add File 目标已存在 → 整个 patch 拒绝（V4A 语义，对齐 Codex：Add 只创建新文件）。
   //    必须在执行阶段之前拦截——否则 add-overwrite 成功后若后续 op 失败，回滚的
   //    addedFiles 清理会删掉被覆盖的原文件且无备份（终审 I1 回滚洞）

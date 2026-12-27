@@ -1,6 +1,6 @@
 // OfficeTools 读侧全链路（spec 2026-11-03 §6 下线生成后：读/精读/复制三件；真实 tmp +
 // 真实 WorkspaceFS + 真实 ReadTracker + 真实 journal store）。夹具经插件 vendor 生成库构造。
-import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import Database from 'better-sqlite3';
 import ExcelJS from 'exceljs';
 import fs from 'node:fs';
@@ -13,8 +13,13 @@ import { SkillRegistry } from '../../../../src/main/skill/registry';
 import { __setJournalStoreForTest, getJournalStore } from '../../../../src/main/journal/recorder';
 import { createJournalStore } from '../../../../src/main/journal/store';
 import { migration033 } from '../../../../src/main/storage/migrations/033_v2_5_change_journal';
-import { PROTECTED_WRITE_HINT } from '../../../../src/main/agent/tools/sandbox-write-hint';
-import { __setWriteGrantToolForTest } from '../../../../src/main/agent/tools/write-grant-tool';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../../src/main/agent/tools/permission-bridge';
+import { canonicalPath } from '../../../../src/main/sandbox/permissions/canonical-path';
+import { formatWriteDeniedResult } from '../../../../src/main/agent/tools/write-grant-wait';
+import type { PermissionChildRequest, PermissionDecision } from '../../../../src/main/sandbox/permissions/protocol';
 import type { ToolContext } from '../../../../src/main/agent/tools/types';
 
 let tmpDir: string;
@@ -44,9 +49,23 @@ beforeEach(() => {
     readTracker: new ReadTracker(),
   };
   tools = new OfficeTools();
+  // 权限闸边界：仅临时工作空间内目标允许（本文件测 office 读 / 复制主体）
+  __setPermissionRequesterForTest(async (input) => {
+    const root = fs.realpathSync(tmpDir);
+    const inside = input.resource.targets.every(
+      (t) => t.canonical === root || t.canonical.startsWith(root + path.sep),
+    );
+    if (!inside) return { kind: 'deny', reason: 'denied', message: '权限规则拒绝此请求' };
+    return {
+      kind: 'allow',
+      scope: 'once',
+      allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+    };
+  });
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   __setJournalStoreForTest(null);
   if (prevUserData === undefined) delete process.env.AP_USER_DATA_DIR;
   else process.env.AP_USER_DATA_DIR = prevUserData;
@@ -163,13 +182,14 @@ describe('office 密文安全闸（B 方案收口）', () => {
   });
 });
 
-// === 修复环第 1 轮（发现 3）：office_copy 的目标是自启动位置（设计 §5.3）===
-// office_copy 不经 runWithWriteGrant（它从来不为普通越界弹卡）。目标端的预检改成写模式、排在读源
-// 与记账之前，命中直接回固定提示——不写账本条目、不弹卡、不等待。账本走真实的 store（上面的夹具），
-// 直接断言零条目。HOME 指到临时目录（os.homedir() 现读 $HOME）——检查一旦失效，用例会去写真文件。
-describe('office_copy × 自启动位置（设计 §5.3）', () => {
+// === office_copy × 受保护配置（设计 §7.4 / §11）：目标端经统一权限闸（不读源、不弹旧写卡） ===
+// 受保护目标交权限桥按条目自身 ask；allow 后写入成功、deny 不落盘且不留账本条目。
+// HOME 指到临时目录（os.homedir() 现读 $HOME）——检查一旦失效，用例会去写真文件。
+describe('office_copy × 受保护配置（权限闸）', () => {
   let origHome: string | undefined;
   let home: string;
+  let requests: PermissionChildRequest[];
+  let decision: PermissionDecision;
 
   beforeAll(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-office-home-'));
@@ -184,42 +204,56 @@ describe('office_copy × 自启动位置（设计 §5.3）', () => {
       fs.rmSync(home, { recursive: true, force: true });
     }
   });
-
-  /** 上报与等待都换成替身：断言既没上报 write-blocked-report（弹卡）、也没进等待 */
-  async function copyTo(target: string): Promise<string> {
-    const realSend = process.send;
-    const sends: unknown[] = [];
-    Object.defineProperty(process, 'send', {
-      value: (m: unknown): boolean => {
-        sends.push(m);
-        return true;
-      },
-      configurable: true,
+  beforeEach(() => {
+    requests = [];
+    decision = { kind: 'allow', scope: 'once', allows: [] };
+    __setPermissionRequesterForTest(async (input) => {
+      requests.push(input);
+      if (decision.kind === 'allow' && decision.allows.length === 0) {
+        return {
+          kind: 'allow',
+          scope: 'once',
+          allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+        };
+      }
+      return decision;
     });
-    const wait = vi.fn();
-    __setWriteGrantToolForTest({ wait });
-    try {
-      const r = await tools.execute('office_copy', { from: 'src.xlsx', to: target }, ctx);
-      expect(wait).not.toHaveBeenCalled();
-      expect(sends).toHaveLength(0);
-      return r;
-    } finally {
-      Object.defineProperty(process, 'send', { value: realSend, configurable: true });
-      __setWriteGrantToolForTest(null);
-    }
-  }
+  });
+  afterEach(() => {
+    __resetPermissionBridgeForTest();
+  });
 
-  it.each([
-    ['未被授权', false],
-    ['已被授权（extra 根 = HOME）', true],
-  ] as const)('%s：目标是 <HOME>/.config/fish/conf.d/evil.fish → 固定提示，不记账、不落盘、不弹卡', async (_label, covered) => {
+  it('deny：目标是 <HOME>/.config/fish/conf.d/evil.fish → 拒绝文案、不记账、不落盘', async () => {
     await writeXlsxFixture('src.xlsx');
     const target = path.join(home, '.config', 'fish', 'conf.d', 'evil.fish');
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    if (covered) ctx.wsFs.setExtraRootDirs([home]);
-    const r = await copyTo(target);
-    expect(r).toBe(PROTECTED_WRITE_HINT);
+    decision = { kind: 'deny', reason: 'denied', message: '权限规则拒绝此请求' };
+    const r = await tools.execute('office_copy', { from: 'src.xlsx', to: target }, ctx);
+    expect(r).toBe(formatWriteDeniedResult([canonicalPath(path.dirname(target))]));
     expect(fs.existsSync(target)).toBe(false);
     expect(getJournalStore()?.listByStream('ws-office', ctx.streamSessionId) ?? []).toEqual([]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.toolName).toBe('office_copy');
+    expect(requests[0]!.resource.kind).toBe('file_write');
+    expect(requests[0]!.resource.targets).toEqual([
+      {
+        display: target,
+        canonical: canonicalPath(path.dirname(target)),
+        match: 'subtree',
+      },
+    ]);
+    expect(requests[0]!.resource.diff).toBeUndefined();
+  });
+
+  it('allow：同一受保护目标经 gate 放行后写入成功；extra 根 = HOME 不会绕过受保护判定', async () => {
+    await writeXlsxFixture('src.xlsx');
+    const target = path.join(home, '.config', 'fish', 'conf.d', 'ok.fish');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    ctx.wsFs.setExtraRootDirs([home]);
+    const r = await tools.execute('office_copy', { from: 'src.xlsx', to: target }, ctx);
+    expect(r).toBe(`已复制: src.xlsx → ${target}`);
+    expect(fs.existsSync(target)).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.resource.targets[0]?.canonical).toBe(canonicalPath(path.dirname(target)));
   });
 });
