@@ -141,6 +141,15 @@ describe('权限服务', () => {
     expect(listSessionGrants('session-1')).toEqual([]);
     call('permissions:revokeGrant', { scope: 'workspace', key: 'ws-1', grantId: listing.workspaces[0]!.grants[0]!.id });
     expect(listWorkspaceGrants('ws-1')).toEqual([]);
+    // D3：撤销最后一条授权后，IPC 列表不再返回空的会话 / 工作空间组（规则仍返回）
+    const afterRevokeListing = call('permissions:listGrants') as {
+      sessions: Array<{ sessionId: string; grants: unknown[] }>;
+      workspaces: Array<{ workspaceId: string; grants: unknown[] }>;
+      rules: unknown[];
+    };
+    expect(afterRevokeListing.sessions.some((item) => item.sessionId === 'session-1')).toBe(false);
+    expect(afterRevokeListing.workspaces.some((item) => item.workspaceId === 'ws-1')).toBe(false);
+    expect(afterRevokeListing.rules).toHaveLength(1);
     // 撤销后下一次同资源不再直接 allow（回到审批 pending）
     const afterRevoke = requestPermission(input('req-after-revoke', workspaceTarget));
     expect(listPendingPermissions('session-1')).toHaveLength(1);

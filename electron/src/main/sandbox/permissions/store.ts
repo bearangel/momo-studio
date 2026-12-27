@@ -141,6 +141,8 @@ export function revokePermissionGrant(scope: Scope, key: string, id: string): bo
   const grants = rawGrants(scope, key);
   const rest = grants.filter((g) => g.id !== id);
   if (rest.length === grants.length) return false;
+  // 写回 '[]'（既有 ipc.handlers 测试锁定空行写回口径，且旧键保留供回滚安全）；
+  // 列表读取侧在 listAllPermissionGrants 过滤空组（D3）——不删除新键行。
   write(keyOf(scope, key), JSON.stringify(rest)); return true;
 }
 export function listAllPermissionGrants(): { sessions: Array<{ sessionId: string; grants: PermissionGrant[] }>; workspaces: Array<{ workspaceId: string; grants: PermissionGrant[] }>; rules: PermissionRule[] } {
@@ -155,9 +157,13 @@ export function listAllPermissionGrants(): { sessions: Array<{ sessionId: string
     if (!entry) continue;
     const id = row.key.slice(entry[0].length); const identity = `${entry[1]}:${id}`;
     if (seen.has(identity)) continue;
+    // D3：撤销最后一条授权后 kv 行保留为 '[]'（历史遗留空行同此）——空数组不得生成
+    // 会话 / 工作空间空组；未命中非空授权前不占 seen，避免挡住同身份仍含授权的行。
+    const grants = entry[1] === 'session' ? listSessionGrants(id) : listWorkspaceGrants(id);
+    if (grants.length === 0) continue;
     seen.add(identity);
-    if (entry[1] === 'session') sessions.push({ sessionId: id, grants: listSessionGrants(id) });
-    else workspaces.push({ workspaceId: id, grants: listWorkspaceGrants(id) });
+    if (entry[1] === 'session') sessions.push({ sessionId: id, grants });
+    else workspaces.push({ workspaceId: id, grants });
   }
   return { sessions, workspaces, rules: readUserRulesDoc().rules };
 }

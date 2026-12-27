@@ -40,6 +40,16 @@ const NETWORK_POLICY_OPTIONS: readonly { value: NetworkPolicy; label: string; hi
 
 const EMPTY_LISTING: PermissionGrantsListing = { sessions: [], workspaces: [], rules: [] };
 
+// D3 防御归一：空 grants 的会话 / 工作空间组永远不进状态（历史空行或旧主进程返回空组时
+// 界面仍只显示空态文案，不出现孤零零的组标题）；规则原样保留。
+function normalizeListing(listing: PermissionGrantsListing): PermissionGrantsListing {
+  return {
+    ...listing,
+    sessions: listing.sessions.filter((group) => group.grants.length > 0),
+    workspaces: listing.workspaces.filter((group) => group.grants.length > 0),
+  };
+}
+
 type PendingRevoke =
   | {
       kind: 'grant';
@@ -141,13 +151,19 @@ export function SandboxSettingsPanel() {
   const settledSeq = useOpenExternalStore((s) => s.settledSeq);
 
   const refreshGrants = (): void => {
-    void ipc.permissions.listGrants().then(setGrantListing).catch(() => {});
+    void ipc.permissions
+      .listGrants()
+      .then((listing) => setGrantListing(normalizeListing(listing)))
+      .catch(() => {});
   };
 
   useEffect(() => {
     const reload = (): void => {
       void ipc.sandbox.getState().then(setInfo).catch(() => {});
-      void ipc.permissions.listGrants().then(setGrantListing).catch(() => {});
+      void ipc.permissions
+        .listGrants()
+        .then((listing) => setGrantListing(normalizeListing(listing)))
+        .catch(() => {});
     };
     reload();
     // 2026-12-24 设计 §5.6 / 2026-12-27：卡片结算会改全局策略与会话授权——订阅结算信号
@@ -291,6 +307,9 @@ export function SandboxSettingsPanel() {
           ? 'Windows：无系统级防护'
           : `暂不可用：${st.unavailableReason ?? '未知'}`;
   const listing = grantListing ?? EMPTY_LISTING;
+  // 渲染期再兜底过滤一次（正常路径已在 normalizeListing 归一）
+  const sessionGroups = listing.sessions.filter((group) => group.grants.length > 0);
+  const workspaceGroups = listing.workspaces.filter((group) => group.grants.length > 0);
   const openExternalAlways = listing.rules.some(isOpenExternalAllowRule);
   const revokeDialog = pendingRevoke !== null ? revokeDialogContent(pendingRevoke) : null;
 
@@ -407,10 +426,10 @@ export function SandboxSettingsPanel() {
 
       <section className="flex flex-col gap-2">
         <h3 className="text-[13px] font-medium text-primary">会话级授权</h3>
-        {listing.sessions.length === 0 ? (
+        {sessionGroups.length === 0 ? (
           <p className="text-xs text-tertiary">暂无会话级授权</p>
         ) : (
-          listing.sessions.map((group) => (
+          sessionGroups.map((group) => (
             <GrantGroup key={group.sessionId} title={group.title ?? group.sessionId}>
               {group.grants.map((grant) => {
                 const display = permissionGrantDisplay(grant.kind, grant.display);
@@ -441,10 +460,10 @@ export function SandboxSettingsPanel() {
 
       <section className="flex flex-col gap-2">
         <h3 className="text-[13px] font-medium text-primary">工作空间级授权</h3>
-        {listing.workspaces.length === 0 ? (
+        {workspaceGroups.length === 0 ? (
           <p className="text-xs text-tertiary">暂无工作空间级授权</p>
         ) : (
-          listing.workspaces.map((group) => {
+          workspaceGroups.map((group) => {
             const groupName = group.name ?? group.workspaceId;
             return (
               <GrantGroup key={group.workspaceId} title={`工作空间 · ${groupName}`}>

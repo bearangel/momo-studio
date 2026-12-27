@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
-import { appendUserRule, ensureLegacyPermissionMigration, getPermissionMode, listSessionGrants, listWorkspaceGrants, listAllPermissionGrants, readUserRulesDoc, revokePermissionGrant, KV_LEGACY_MIGRATED, KV_USER_RULES } from '../../../src/main/sandbox/permissions/store';
+import { appendUserRule, addPermissionGrant, ensureLegacyPermissionMigration, getPermissionMode, listSessionGrants, listWorkspaceGrants, listAllPermissionGrants, readUserRulesDoc, revokePermissionGrant, KV_LEGACY_MIGRATED, KV_USER_RULES } from '../../../src/main/sandbox/permissions/store';
 import { getGrantedDirs } from '../../../src/main/sandbox/write-grant';
 
 let dir: string;
@@ -53,6 +53,8 @@ it('迁移后撤销不再从旧键复活', () => {
   revokePermissionGrant('session', 's', first.id);
   expect(getGrantedDirs('s', null)).toEqual([]);
   expect(db.prepare('SELECT value FROM kv_store WHERE key = ?').get('sandbox_write_grant_session_s')).toBeDefined();
+  // D3：迁移来的授权撤销最后一条后不再产生空的会话组；旧的旧键仍保留（回滚安全）
+  expect(listAllPermissionGrants().sessions.find((x) => x.sessionId === 's')).toBeUndefined();
 });
 it('迁移失败时不置标记，旧授权仍可列出，恢复后重试', () => {
   const db = getDb();
@@ -124,4 +126,33 @@ it('旧版本已置迁移标记但没有新模式时不再读旧写域', () => {
   db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run(KV_LEGACY_MIGRATED, '1');
   db.prepare('INSERT OR REPLACE INTO kv_store (key,value) VALUES (?,?)').run('global_settings', JSON.stringify({ sandboxWritePolicy: 'full-disk' }));
   expect(getPermissionMode()).toBe('workspace');
+});
+it('D3：撤销最后一条会话 / 工作空间授权后，listAllPermissionGrants 不再返回空组；剩余组与规则保留', () => {
+  const db = getDb();
+  ensureLegacyPermissionMigration();
+  addPermissionGrant('session', 's-empty', { effect: 'allow', resource: { kind: 'open_external' } });
+  addPermissionGrant('session', 's-keep', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/keep' }, match: 'subtree' });
+  addPermissionGrant('workspace', 'w-empty', { effect: 'allow', resource: { kind: 'open_external' } });
+  addPermissionGrant('workspace', 'w-keep', { effect: 'allow', resource: { kind: 'file_write', path: '/tmp/wkeep' }, match: 'subtree' });
+  appendUserRule({ type: 'command', prefix: 'echo ok', effect: 'allow' });
+  const sEmpty = listSessionGrants('s-empty')[0];
+  const wEmpty = listWorkspaceGrants('w-empty')[0];
+  if (!sEmpty || !wEmpty) throw new Error('缺少待撤销授权');
+  expect(listAllPermissionGrants().sessions.map((g) => g.sessionId).sort()).toEqual(['s-empty', 's-keep']);
+  expect(listAllPermissionGrants().workspaces.map((g) => g.workspaceId).sort()).toEqual(['w-empty', 'w-keep']);
+  expect(revokePermissionGrant('session', 's-empty', sEmpty.id)).toBe(true);
+  expect(revokePermissionGrant('workspace', 'w-empty', wEmpty.id)).toBe(true);
+  const after = listAllPermissionGrants();
+  expect(after.sessions.map((g) => g.sessionId)).toEqual(['s-keep']);
+  expect(after.workspaces.map((g) => g.workspaceId)).toEqual(['w-keep']);
+  expect(after.rules).toEqual([expect.objectContaining({ type: 'command', prefix: 'echo ok', effect: 'allow' })]);
+  // 历史遗留的空数组行（撤销写回 '[]' 或旧版本残留）同样不得生成空组
+  db.prepare('INSERT INTO kv_store (key,value) VALUES (?,?)').run('permission_grant_session_ghost', '[]');
+  db.prepare('INSERT INTO kv_store (key,value) VALUES (?,?)').run('permission_grant_workspace_ghost', '[]');
+  const withGhost = listAllPermissionGrants();
+  expect(withGhost.sessions.map((g) => g.sessionId)).toEqual(['s-keep']);
+  expect(withGhost.workspaces.map((g) => g.workspaceId)).toEqual(['w-keep']);
+  // revoke 仍以 '[]' 行保留新键（既有 ipc.handlers 测试锁定的写回口径；旧键不删）
+  const emptyRow = db.prepare('SELECT value FROM kv_store WHERE key = ?').get('permission_grant_workspace_w-empty') as { value: string } | undefined;
+  expect(emptyRow && JSON.parse(emptyRow.value)).toEqual([]);
 });

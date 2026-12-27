@@ -488,6 +488,133 @@ describe('SandboxSettingsPanel：按范围分组的授权与用户规则（Phase
     expect(screen.queryByTestId(/grant-revoke-/)).toBeNull();
   });
 
+  it('D3：IPC 返回空 grants 的会话 / 工作空间组（历史遗留空行）→ 不渲染组标题，显示两份空态文案', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listGrantsMock.mockResolvedValue({
+      sessions: [{ sessionId: 's-empty', title: '空会话标题', grants: [] }],
+      workspaces: [{ workspaceId: 'w-empty', name: '空工作空间名', grants: [] }],
+      rules: [],
+    });
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('已启用 · 2600.0');
+    await waitFor(() => expect(listGrantsMock).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('空会话标题')).not.toBeInTheDocument();
+    expect(screen.queryByText('工作空间 · 空工作空间名')).not.toBeInTheDocument();
+    expect(screen.getByText('暂无会话级授权')).toBeInTheDocument();
+    expect(screen.getByText('暂无工作空间级授权')).toBeInTheDocument();
+    expect(screen.getByText('暂无用户规则')).toBeInTheDocument();
+  });
+
+  it('D3 回归：撤销最后一条会话 / 工作空间授权后 reload 返回空 grants 组 → 组标题消失、空态文案出现', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    const initial: PermissionGrantsListing = {
+      sessions: [
+        {
+          sessionId: 's-only',
+          title: '唯一会话',
+          grants: [
+            { id: 'g-s', kind: 'open_external', display: '打开外部应用', createdAt: '2026-12-27T10:00:00.000Z' },
+          ],
+        },
+      ],
+      workspaces: [
+        {
+          workspaceId: 'w-only',
+          name: '唯一空间',
+          grants: [
+            { id: 'g-w', kind: 'open_external', display: '打开外部应用', createdAt: '2026-12-27T10:01:00.000Z' },
+          ],
+        },
+      ],
+      rules: [],
+    };
+    const afterS: PermissionGrantsListing = {
+      sessions: [{ sessionId: 's-only', title: '唯一会话', grants: [] }],
+      workspaces: initial.workspaces,
+      rules: [],
+    };
+    const afterW: PermissionGrantsListing = {
+      sessions: [{ sessionId: 's-only', title: '唯一会话', grants: [] }],
+      workspaces: [{ workspaceId: 'w-only', name: '唯一空间', grants: [] }],
+      rules: [],
+    };
+    let resolveAfterS!: (value: PermissionGrantsListing) => void;
+    let resolveAfterW!: (value: PermissionGrantsListing) => void;
+    listGrantsMock
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(
+        new Promise<PermissionGrantsListing>((resolve) => {
+          resolveAfterS = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<PermissionGrantsListing>((resolve) => {
+          resolveAfterW = resolve;
+        }),
+      );
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('唯一会话');
+    expect(screen.getByText('工作空间 · 唯一空间')).toBeInTheDocument();
+
+    // 撤销最后一条会话授权：乐观移除后 reload 返回「空 grants 组」——组标题不得复活
+    fireEvent.click(screen.getByTestId('grant-revoke-g-s'));
+    fireEvent.click(screen.getByRole('button', { name: '撤销授权' }));
+    await waitFor(() => expect(revokeGrantMock).toHaveBeenCalledWith({ scope: 'session', key: 's-only', grantId: 'g-s' }));
+    expect(screen.getByText('暂无会话级授权')).toBeInTheDocument();
+    await act(async () => {
+      resolveAfterS(afterS);
+    });
+    expect(screen.queryByText('唯一会话')).not.toBeInTheDocument();
+    expect(screen.getByText('暂无会话级授权')).toBeInTheDocument();
+    // 工作空间授权仍在（含授权的组保留）
+    expect(screen.getByText('工作空间 · 唯一空间')).toBeInTheDocument();
+
+    // 撤销最后一条工作空间授权：reload 返回空组 → 组标题消失、空态出现
+    fireEvent.click(screen.getByTestId('grant-revoke-g-w'));
+    fireEvent.click(screen.getByRole('button', { name: '撤销授权' }));
+    await waitFor(() => expect(revokeGrantMock).toHaveBeenCalledWith({ scope: 'workspace', key: 'w-only', grantId: 'g-w' }));
+    await act(async () => {
+      resolveAfterW(afterW);
+    });
+    expect(screen.queryByText('工作空间 · 唯一空间')).not.toBeInTheDocument();
+    expect(screen.getByText('暂无工作空间级授权')).toBeInTheDocument();
+    expect(screen.getByText('暂无会话级授权')).toBeInTheDocument();
+  });
+
+  it('D3：混合场景（一个空组 + 一个含授权组）→ 只渲染含授权的组，空组不出现', async () => {
+    getStateMock.mockResolvedValue(makeMacInfo());
+    listGrantsMock.mockResolvedValue({
+      sessions: [
+        { sessionId: 's-empty', title: '空会话标题', grants: [] },
+        {
+          sessionId: 's-keep',
+          title: '有授权的会话',
+          grants: [
+            { id: 'g-keep', kind: 'open_external', display: '打开外部应用', createdAt: '2026-12-27T10:00:00.000Z' },
+          ],
+        },
+      ],
+      workspaces: [
+        { workspaceId: 'w-empty', name: '空工作空间名', grants: [] },
+        {
+          workspaceId: 'w-keep',
+          name: '有授权的空间',
+          grants: [
+            { id: 'g-wkeep', kind: 'open_external', display: '打开外部应用', createdAt: '2026-12-27T10:00:00.000Z' },
+          ],
+        },
+      ],
+      rules: [],
+    });
+    render(<SandboxSettingsPanel />);
+    await screen.findByText('有授权的会话');
+    expect(screen.queryByText('空会话标题')).not.toBeInTheDocument();
+    expect(screen.queryByText('工作空间 · 空工作空间名')).not.toBeInTheDocument();
+    expect(screen.getByText('工作空间 · 有授权的空间')).toBeInTheDocument();
+    expect(screen.queryByText('暂无会话级授权')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无工作空间级授权')).not.toBeInTheDocument();
+  });
+
   it('撤销会话授权：二次确认弹窗（宽 400 / 内距 16 / 圆角 8 / 标题 14px / 取消·撤销授权）→ 确认后调 revokeGrant 并乐观移除', async () => {
     getStateMock.mockResolvedValue(makeMacInfo());
     listGrantsMock.mockResolvedValueOnce(makePopulatedListing()).mockResolvedValue(makePopulatedListing());
