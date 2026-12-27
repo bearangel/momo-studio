@@ -14,11 +14,14 @@ import { buildWindowsCommandLine } from './windows';
 import type { PolicyProtectionOptions, SandboxWritePolicy, SpawnPlan } from './types';
 import { resolveWorkspaceGitProtectedPaths } from './permissions/protected-configs';
 
-/** wrapped 模式缓存 env：npm/pip 缓存重定向到 tmp（写剖面自洽，spec §5.7） */
+/** wrapped 模式缓存 env：npm / pip / clang / Swift 模块缓存重定向到 tmp（写剖面自洽，spec §5.7；
+ *  Swift 编译器默认把 clang ModuleCache 写到用户缓存目录 /var/folders/…/C/clang/ModuleCache，落在仅工作空间沙箱外，
+ *  会把 workspace 内的一次 Swift 编译误变成「请求写入系统缓存目录」的授权卡） */
 function cacheEnvAdditions(tmpDir: string): Record<string, string> {
   return {
     npm_config_cache: path.join(tmpDir, 'npm-cache'),
     PIP_CACHE_DIR: path.join(tmpDir, 'pip-cache'),
+    CLANG_MODULE_CACHE_PATH: path.join(tmpDir, 'clang-module-cache'),
   };
 }
 
