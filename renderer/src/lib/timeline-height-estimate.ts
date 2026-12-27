@@ -39,6 +39,8 @@ export interface HeightEstimateStream {
   dispatches: StreamState['dispatches'];
   todos: StreamState['todos'];
   segments: StreamSegment[];
+  /** 远端镜像思考占位段在场（Task 10 步 1；占位段不写 thinking 平铺字段，单列一项） */
+  hasThinkingPlaceholder?: boolean;
 }
 
 export interface HeightEstimateOptions {
@@ -310,7 +312,9 @@ function estimateStreamContentBlocksCached(
   return blocks;
 }
 
-/** 与 AgentReplyGroup/MessageBubble 的 AgentStreamBubble 分流口径一致（hasStreamContent） */
+/** 与 AgentReplyGroup/MessageBubble 的 AgentStreamBubble 分流口径一致（hasStreamContent）：
+ * 远端思考占位段（hasThinkingPlaceholder，任务 11 前置小项 D 跟上）也算流内容——
+ * 占位段不写 thinking 平铺字段，只有占位、正文为空的行仍走流渲染（ThinkingSection 占位行） */
 function hasStreamContent(stream: HeightEstimateStream | undefined): stream is HeightEstimateStream {
   return (
     stream !== undefined &&
@@ -319,7 +323,8 @@ function hasStreamContent(stream: HeightEstimateStream | undefined): stream is H
       stream.error !== undefined ||
       stream.thinking.length > 0 ||
       stream.toolCalls.length > 0 ||
-      stream.dispatches.length > 0)
+      stream.dispatches.length > 0 ||
+      stream.hasThinkingPlaceholder === true)
   );
 }
 

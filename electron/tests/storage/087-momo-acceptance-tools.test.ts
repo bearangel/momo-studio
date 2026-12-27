@@ -18,7 +18,7 @@ import {
   migration087,
   MOMO_P2_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/087_momo_acceptance_tools';
-// 末位哨兵已随迁移 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）移交：
+// 冻结名单断言已随迁移 099（Momo 看板任务修改 / 取消工具回填，64 → 66，update_task / cancel_task）改指：
 // 用例 D 的「与 ALL_BUILTIN_TOOLS 全集一致」改指 099 冻结名单（经 098：Momo 技能包安装工具回填，
 // 63 → 64；经 090：Momo 验收工具删除，65 → 63，派发链摘出任务看板 P2）；本文件 65 项名单与 SQL
 // 保持冻结——用例 A-C 仍锁 087 自身行为

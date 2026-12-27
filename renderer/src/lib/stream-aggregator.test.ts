@@ -668,6 +668,152 @@ describe('aggregateEvents：非终态 dispatched（派发不等待）', () => {
   });
 });
 
+// ── 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）──
+// 思考正文永远不出子节点（出口清洗后镜像思考事件载荷只剩 mirror 标记，无 delta）——
+// 聚合器对这类事件取或建「当前思考段」并标 placeholder，UI 给「远端未传输」占位。
+describe('aggregateEvents：远端镜像思考占位（mirror）', () => {
+  it('thinking_delta { mirror: true, remoteSeq }（无 delta）→ 一段空思考占位段', () => {
+    const result = aggregateEvents([ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it('其后再来一条同形镜像事件 → 不增段（取或建当前思考段）', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'thinking_delta', { mirror: true, remoteSeq: 13 }),
+    ]);
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it('占位段之后镜像 text_delta → 新增文本段 text===\'a\'（mirror / remoteSeq 键不进段）', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'text_delta', { delta: 'a', mirror: true, remoteSeq: 13 }),
+    ]);
+    expect(result.text).toBe('a');
+    expect(result.segments).toEqual([
+      { kind: 'thinking', text: '', placeholder: true },
+      { kind: 'text', text: 'a' },
+    ]);
+  });
+
+  it('本地 thinking_delta（载荷没有 mirror）→ 现有行为不变：正文追加、段没有 placeholder', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'thinking_delta', { delta: '想' }),
+    ]);
+    expect(result.thinking).toBe('想想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想想' }]);
+    const seg = result.segments[0]!;
+    if (seg.kind === 'thinking') expect(seg.placeholder).toBeUndefined();
+  });
+
+  it('占位段之后紧跟一条本地思考事件 → 并入同一占位段、保持 placeholder', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+      ev(2, 'thinking_delta', { delta: '想' }),
+    ]);
+    expect(result.thinking).toBe('想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想', placeholder: true }]);
+  });
+
+  it("镜像 'thinking' 事件（步 1 线协议形态：出口清洗对 thinking 与 thinking_delta 同分支）→ 同款占位段", () => {
+    const result = aggregateEvents([ev(1, 'thinking', { mirror: true, remoteSeq: 1 })]);
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+
+  it("legacy 'thinking'（非 mirror）维持现状：不产段、不进正文（不处理）", () => {
+    const result = aggregateEvents([ev(1, 'thinking', { delta: '旧形态' })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([]);
+  });
+
+  it('hasThinkingPlaceholder：占位段在场 → true；本地 thinking 回合（无占位段）→ false', () => {
+    const remote = aggregateEvents([
+      ev(1, 'thinking_delta', { mirror: true, remoteSeq: 1 }),
+      ev(2, 'text_delta', { delta: 'a', mirror: true, remoteSeq: 2 }),
+    ]);
+    expect(remote.hasThinkingPlaceholder).toBe(true);
+    const local = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'text_delta', { delta: 'a' }),
+    ]);
+    expect(local.hasThinkingPlaceholder).toBe(false);
+  });
+
+  // ── 与流式事件增量聚合（main，2026-12-25）的交互锁：占位逻辑搬进 push 之后 ──
+  // 新结构里段可能已被快照对外暴露（对象身份规则：暴露过的段不就地修改）；增量标志
+  // hasThinkingPlaceholder 取自私有布尔而不是每次扫段——下面几条把等价性钉住。
+
+  it('本地思考段之后来一条镜像思考事件 → 取当前思考段标占位、已累积的文字保留', () => {
+    const result = aggregateEvents([
+      ev(1, 'thinking_delta', { delta: '想' }),
+      ev(2, 'thinking_delta', { mirror: true, remoteSeq: 12 }),
+    ]);
+    expect(result.thinking).toBe('想');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '想', placeholder: true }]);
+    expect(result.hasThinkingPlaceholder).toBe(true);
+  });
+
+  it('增量路径：快照已暴露的本地思考段再被镜像事件标占位 → 写时复制，旧快照不变、新快照标占位', () => {
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'thinking_delta', { delta: '想' }));
+    const s1 = agg.snapshot();
+    expect(s1.hasThinkingPlaceholder).toBe(false);
+    agg.push(ev(1, 'thinking_delta', { mirror: true, remoteSeq: 5 }));
+    const s2 = agg.snapshot();
+    // 旧快照未被就地修改（与「折叠快照的对象身份」同一规则）
+    expect(s1.segments[0]).toEqual({ kind: 'thinking', text: '想' });
+    expect(s1.hasThinkingPlaceholder).toBe(false);
+    // 走了克隆：新快照的段是新对象，带占位标记、文字保留
+    expect(s2.segments[0]).not.toBe(s1.segments[0]);
+    expect(s2.segments[0]).toEqual({ kind: 'thinking', text: '想', placeholder: true });
+    expect(s2.hasThinkingPlaceholder).toBe(true);
+  });
+
+  it('增量路径与全量路径对镜像序列一致（逐事件 push + 快照 == aggregateEvents）', () => {
+    const events = [
+      ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 }),
+      ev(1, 'text_delta', { delta: '甲', mirror: true, remoteSeq: 2 }),
+      ev(2, 'thinking', { mirror: true, remoteSeq: 3 }),
+      ev(3, 'text_delta', { delta: '乙', mirror: true, remoteSeq: 4 }),
+      ev(4, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {}, mirror: true, remoteSeq: 5 }),
+      ev(5, 'tool_call_result', { callId: 'c1', result: '出', success: true, mirror: true, remoteSeq: 6 }),
+      ev(6, 'final', { status: 'done', mirror: true, remoteSeq: 7 }),
+    ];
+    const full = aggregateEvents(events);
+    expect(full.hasThinkingPlaceholder).toBe(true);
+    expect(full.segments.map((s) => s.kind)).toEqual(['thinking', 'text', 'thinking', 'text', 'tool_call']);
+    // 每条事件单独一块（每次 push 之间都有快照——走的是「已暴露的段再被改」的路径）
+    expect(foldOf(events.map((e) => [e]))).toEqual(full);
+  });
+
+  it('hasThinkingPlaceholder 与「段里有 placeholder 思考段」恒等（增量标志的等价锁，含 false 一侧）', () => {
+    const sequences: MessageEventRow[][] = [
+      [],
+      [ev(0, 'text_delta', { delta: '甲' })],
+      [ev(0, 'thinking_delta', { delta: '想' })],
+      [ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 })],
+      [ev(0, 'thinking_delta', { mirror: true, remoteSeq: 1 }), ev(1, 'text_delta', { delta: '甲' })],
+      [ev(0, 'text_delta', { delta: '甲' }), ev(1, 'thinking', { mirror: true, remoteSeq: 2 })],
+    ];
+    for (const events of sequences) {
+      const stream = aggregateEvents(events);
+      const anyPlaceholder = stream.segments.some((s) => s.kind === 'thinking' && s.placeholder === true);
+      expect(stream.hasThinkingPlaceholder, JSON.stringify(events)).toBe(anyPlaceholder);
+      // 恒产出：字段总在（不是 undefined）
+      expect(typeof stream.hasThinkingPlaceholder, JSON.stringify(events)).toBe('boolean');
+    }
+  });
+
+  it('镜像思考事件即使带了 delta 也不进正文（占位分支先行——思考正文不出子节点）', () => {
+    const result = aggregateEvents([ev(1, 'thinking_delta', { delta: '不该出现', mirror: true, remoteSeq: 1 })]);
+    expect(result.thinking).toBe('');
+    expect(result.segments).toEqual([{ kind: 'thinking', text: '', placeholder: true }]);
+  });
+});
+
 // 这里读主进程源码而不 import 主进程模块：主进程依赖原生模块（better-sqlite3 / keytar 等），
 // 渲染层测试环境加载不了；同步锁只比对常量声明行本身（理由同 member-status.test.ts 文件头）。
 describe('合成标记阈值（镜像主进程 event-projection.ts）', () => {
@@ -994,10 +1140,23 @@ function foldOf(chunks: MessageEventRow[][]): AggregatedStream {
   return agg.snapshot();
 }
 
+/**
+ * 黄金参照 + 现行折叠恒产出的 `hasThinkingPlaceholder`（远端会话 · 步 1 任务 10）。
+ *
+ * 黄金参照取自 52a67d1f——远端镜像思考占位落地之前的实现，不产出该字段；黄金参照函数
+ * 本身按约定不改。本文件的黄金参照用例（含随机差分）都不含镜像思考事件——镜像事件是
+ * 有意偏离黄金参照的新行为（见上方「远端镜像思考占位」块），所以对这些输入
+ * 现行折叠 = 黄金参照 + `hasThinkingPlaceholder: false`。写成包装而不是在各比对点散写：
+ * 比对仍是逐字段的精确相等（不放宽任何既有字段），并且把新字段钉死为 false（不是忽略）。
+ */
+function golden(events: MessageEventRow[]): AggregatedStream {
+  return { ...legacyAggregateEvents(events), hasThinkingPlaceholder: false };
+}
+
 describe('折叠与全量等价（黄金参照）', () => {
   it('空序列：折叠与全量都等于黄金参照', () => {
-    expect(foldOf([])).toEqual(legacyAggregateEvents([]));
-    expect(aggregateEvents([])).toEqual(legacyAggregateEvents([]));
+    expect(foldOf([])).toEqual(golden([]));
+    expect(aggregateEvents([])).toEqual(golden([]));
   });
 
   it('交错序列分三块推进，等于黄金参照', () => {
@@ -1008,8 +1167,8 @@ describe('折叠与全量等价（黄金参照）', () => {
       ev(3, 'text_delta', { delta: '正文' }),
       ev(4, 'final', { status: 'done' }),
     ];
-    expect(foldOf([events.slice(0, 2), events.slice(2, 4), events.slice(4)])).toEqual(legacyAggregateEvents(events));
-    expect(aggregateEvents(events)).toEqual(legacyAggregateEvents(events));
+    expect(foldOf([events.slice(0, 2), events.slice(2, 4), events.slice(4)])).toEqual(golden(events));
+    expect(aggregateEvents(events)).toEqual(golden(events));
   });
 
   it('终态收敛：aborted 终态带未配对工具与派发，等于黄金参照', () => {
@@ -1018,7 +1177,7 @@ describe('折叠与全量等价（黄金参照）', () => {
       ev(1, 'tool_call_start', { callId: 'c2', toolName: 'dispatch:bg', args: { task: 'x' }, isDispatch: true, subStreamSessionId: 's1', subAgentName: '甲' }),
       ev(2, 'final', { status: 'aborted' }),
     ];
-    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(legacyAggregateEvents(events));
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
   });
 
   it('终态后翻回 streaming 再来事件：收敛不得写回内部状态（每次快照都等于黄金参照）', () => {
@@ -1032,20 +1191,20 @@ describe('折叠与全量等价（黄金参照）', () => {
     const agg = createStreamAggregator();
     agg.push(events[0]!);
     agg.push(events[1]!);
-    expect(agg.snapshot()).toEqual(legacyAggregateEvents(events.slice(0, 2)));
+    expect(agg.snapshot()).toEqual(golden(events.slice(0, 2)));
     agg.push(events[2]!);
     agg.push(events[3]!);
-    expect(agg.snapshot()).toEqual(legacyAggregateEvents(events.slice(0, 4)));
+    expect(agg.snapshot()).toEqual(golden(events.slice(0, 4)));
     agg.push(events[4]!);
-    expect(agg.snapshot()).toEqual(legacyAggregateEvents(events));
+    expect(agg.snapshot()).toEqual(golden(events));
     expect(agg.size).toBe(5);
     expect(agg.processed).toBe(5);
   });
 
   it('乱序到达：折叠输出与全量对同一到达序的输出一致（防御性排序）', () => {
     const events = [ev(2, 'text_delta', { delta: '丙' }), ev(0, 'text_delta', { delta: '甲' }), ev(1, 'text_delta', { delta: '乙' })];
-    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(legacyAggregateEvents(events));
-    expect(aggregateEvents(events)).toEqual(legacyAggregateEvents(events));
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
+    expect(aggregateEvents(events)).toEqual(golden(events));
   });
 
   it('合成标记夹在两批真实事件之间：时间线上标记在末尾，等于黄金参照', () => {
@@ -1056,7 +1215,7 @@ describe('折叠与全量等价（黄金参照）', () => {
       ev(2, 'text_delta', { delta: '续写' }),
     ];
     const out = foldOf([events.slice(0, 2), events.slice(2, 3), events.slice(3)]);
-    expect(out).toEqual(legacyAggregateEvents(events));
+    expect(out).toEqual(golden(events));
     expect(out.events.map((e) => e.seq)).toEqual([0, 1, 2, THINKING_TRUNCATED_SEQ]);
   });
 
@@ -1065,7 +1224,7 @@ describe('折叠与全量等价（黄金参照）', () => {
       ev(0, 'text_delta', { delta: '可见<secrecy>隐藏</secrecy>后续' }),
       ev(1, 'text_delta', { delta: '结尾<secrecy>未闭合' }),
     ];
-    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(legacyAggregateEvents(events));
+    expect(foldOf([events.slice(0, 1), events.slice(1)])).toEqual(golden(events));
   });
 });
 
@@ -1283,7 +1442,7 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     const events = ['可见<sec', 're', 'cy>隐藏</secrecy>续写'].map((delta, i) => ev(i, 'text_delta', { delta }));
     const out = foldOf(events.map((e) => [e]));
     expect(out.text).toBe('可见续写');
-    expect(out).toEqual(legacyAggregateEvents(events));
+    expect(out).toEqual(golden(events));
   });
 
   it('payload.delta 不是字符串（畸形载荷）：忽略、不抛错、尾部串不被污染', () => {
@@ -1295,7 +1454,7 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     agg.push(ev(4, 'text_delta', { delta: 'cy>隐藏' }));
     const out = agg.snapshot();
     expect(out.text).toBe('甲');
-    expect(out).toEqual(legacyAggregateEvents([
+    expect(out).toEqual(golden([
       ev(0, 'text_delta', { delta: '甲<sec' }),
       ev(1, 'text_delta', { delta: 42 }),
       ev(2, 'text_delta', {}),
@@ -1313,7 +1472,7 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     agg.push(ev(1, 'text_delta', { delta: '更多</secrecy>后续' }));
     const out = agg.snapshot();
     expect(out.text).toBe('可见后续');
-    expect(out).toEqual(legacyAggregateEvents([
+    expect(out).toEqual(golden([
       ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }),
       ev(1, 'text_delta', { delta: '更多</secrecy>后续' }),
     ]));
@@ -1331,7 +1490,7 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     expect(s2.segments[0]).toEqual({ kind: 'text', text: '可见续写' });
     expect(s2.text).toBe('可见续写');
     expect(s1.text).toBe('可见<sec');
-    expect(s2).toEqual(legacyAggregateEvents([
+    expect(s2).toEqual(golden([
       ev(0, 'text_delta', { delta: '可见<sec' }),
       ev(1, 'text_delta', { delta: 're' }),
       ev(2, 'text_delta', { delta: 'cy>隐藏</secrecy>续写' }),
@@ -1407,15 +1566,15 @@ describe('折叠与全量等价（随机差分，固定种子）', () => {
         // 之后的 push 不得改动已对外暴露的段对象（写时复制）——先回查上一份快照
         if (prev !== null) {
           expect(withoutEvents(prev), `seed=${seed} 前缀 ${prevN} 在推入 ${n} 个事件之后`).toEqual(
-            withoutEvents(legacyAggregateEvents(events.slice(0, prevN))),
+            withoutEvents(golden(events.slice(0, prevN))),
           );
         }
         prev = agg.snapshot();
         prevN = n;
         // 每块之后快照：之后的 push 会走到「已暴露的段被修改 → 先克隆」这条分支
-        expect(prev, `seed=${seed} 前缀 ${n}`).toEqual(legacyAggregateEvents(events.slice(0, n)));
+        expect(prev, `seed=${seed} 前缀 ${n}`).toEqual(golden(events.slice(0, n)));
       }
-      expect(aggregateEvents(events), `seed=${seed}`).toEqual(legacyAggregateEvents(events));
+      expect(aggregateEvents(events), `seed=${seed}`).toEqual(golden(events));
     }
   });
 });

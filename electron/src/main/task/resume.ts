@@ -68,12 +68,16 @@ export interface InterruptedTaskInfo {
  *
  * 错误隔离：单行收尾失败 log warn 跳过继续；SELECT 失败（DB 未就绪）整体
  * 返回 0 不抛错——调用方是 boot 链，绝不阻断启动。
+ *
+ * 镜像行（source='hub'）不参与清扫：镜像行的流式态由子节点决定——session.events 应答里的
+ * 消息头就是正本（复制器 remote-session-replicator.ts 让镜像行的 status 只朝终态走），重启后
+ * 随补拉对齐；主节点重启不能把它们标成「进程中断」失败。
  */
 export function sweepStaleStreaming(): number {
   let staleIds: string[];
   try {
     const rows = getDb()
-      .prepare(`SELECT id FROM messages WHERE status = 'streaming'`)
+      .prepare(`SELECT id FROM messages WHERE status = 'streaming' AND source <> 'hub'`)
       .all() as Array<{ id: string }>;
     staleIds = rows.map((r) => r.id);
   } catch (err) {

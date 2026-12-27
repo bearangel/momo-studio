@@ -3,7 +3,8 @@
 // 空会话顶栏对象胶囊快切（spec 2026-12-14 §3.3，Task 6）：
 //   - 普通会话与任务执行会话都展示（2026-12-24 负责人反馈：任务委派生成的会话标题旁的标签要能点开
 //     成员列表）。任务执行会话恒为只读态（canSwitch 要求 kind === 'chat'），点击调 onOpenMembers；
-//     无成员无团队的会话（如委派跟踪）仍返回 null；
+//     远端绑定会话渲染只读「节点 · 工作空间」胶囊（任务 11，设计 §9 第 1 项，在无成员早退之前）；
+//     其余无成员无团队的会话仍返回 null；
 //   - 可切换态：kind === 'chat' && !readOnly && lastMessageAt === null && loadedMessageCount === 0
 //     （以已加载消息数与 lastMessageAt 双重判定，防消息拉取中误闪切换态）；
 //     末尾带 ChevronDown，点击按按钮锚点展开单选版 SessionLauncher(mode="switch")，
@@ -11,9 +12,10 @@
 //   - 只读态：去掉 ChevronDown，保留轻量只读展示（挂团保留团队名与所属团队 title，单成员显示
 //     emoji + 名称，无团多人显示叠放头像 + leaderName 等 N 人），点击打开右侧成员浮层。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
-import { Bot, ChevronDown, Users } from 'lucide-react';
+import { Bot, ChevronDown, Monitor, Users } from 'lucide-react';
 import type { CollabTarget, SessionMemberInfo, SessionSummary } from '../../ipc/types';
 import { cn } from '../../lib/cn';
+import { isRemoteSession, shortNodeId } from '../../lib/remote-session';
 import { targetKeyOf } from '../../lib/session-launcher-prefs';
 import { useSessionStore } from '../../stores/session.store';
 import { useUiStore } from '../../stores/ui.store';
@@ -123,6 +125,34 @@ export function SessionTargetCapsule({
 
   const members = session.members ?? [];
   const hasTeam = Boolean(session.teamName);
+
+  // 远端绑定会话（远端会话 · 步 1 任务 11，设计 §9 第 1 项）：只读胶囊「{节点名} · {工作空间名}」——
+  // 对端成员不在本地账本（members 是本地镜像、通常为空），不参与可切判定、不走下方的
+  // 团队 / 成员形态。定值：Monitor 12、border-subtle、bg-surface-2、text-secondary、12px、
+  // 高 24（h-6）、圆角 6（rounded-md）、gap 6（gap-1.5）、px 8（px-2）；无下拉箭头；
+  // 点击打开成员浮层，不调 updateSessionTarget（对端成员不可换）。
+  // 必须渲染在「无团队且无成员」的早退之前——远端会话正是这个形态。
+  if (isRemoteSession(session)) {
+    const remote = session.remote ?? null;
+    const nodeLabel =
+      remote?.nodeName ??
+      (remote?.nodeId !== null && remote?.nodeId !== undefined ? shortNodeId(remote.nodeId) : '未知节点');
+    return (
+      <button
+        type="button"
+        data-testid="session-target-capsule"
+        data-switchable="false"
+        title={`运行在节点「${nodeLabel}」的工作空间「${remote?.workspaceName ?? ''}」（点击查看会话成员）`}
+        onClick={onOpenMembers}
+        className="inline-flex h-6 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2 text-xs whitespace-nowrap text-secondary transition-colors hover:bg-surface-3 hover:text-primary"
+      >
+        <Monitor size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
+        <span className="min-w-0 truncate">
+          {nodeLabel} · {remote?.workspaceName ?? ''}
+        </span>
+      </button>
+    );
+  }
 
   // 无团队且无成员的不可切换会话不渲染空胶囊（避免存量空成员会话出现占位标签）
   if (!hasTeam && members.length === 0 && !canSwitch) {

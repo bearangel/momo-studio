@@ -128,10 +128,26 @@ export interface AggregatedStream {
    * UI 据此线性渲染（先想 → 再调工具 → 后说话），而非按类型分块堆叠。
    */
   segments: StreamSegment[];
+  /**
+   * 远端镜像思考占位在场（远端会话 · 步 1 任务 10 修复波）：占位段不写 thinking
+   * 平铺字段（mirror 思考事件无 delta 载荷）——门控（MessageBubble / AgentReplyGroup
+   * 的 hasStreamContent）据此在流终态后仍走流渲染，占位段不因 done 被静态正文吞掉。
+   * 可选：手搓流夹具（测试）缺省 = 无占位；聚合器恒产出真值。
+   */
+  hasThinkingPlaceholder?: boolean;
 }
 
 export type StreamSegment =
-  | { kind: 'thinking'; text: string }
+  | {
+      kind: 'thinking';
+      text: string;
+      /**
+       * 远端镜像思考占位（远端会话 · 步 1 任务 10，spec §7.7）：载荷带 mirror 的
+       * thinking_delta 取或建本段——思考正文不出子节点，占位段给「远端未传输」；
+       * 本地思考事件并入本段时只追加文字、不改本标记。
+       */
+      placeholder?: boolean;
+    }
   | { kind: 'text'; text: string }
   | {
       kind: 'tool_call';
@@ -186,6 +202,11 @@ class StreamAggregatorImpl implements StreamAggregator {
   private thinkingTruncated = false;
   private thinkingFullChars: number | undefined;
   private todos: TodoItem[] = [];
+  /**
+   * 远端镜像思考占位在场（远端会话 · 步 1 任务 10）：只在 push 的镜像思考分支置真、
+   * 不清——与「段里存在 placeholder 思考段」恒等（占位标记只加不删，写时复制原样带上）
+   */
+  private thinkingPlaceholder = false;
 
   // tool_call / dispatch 按 callId 暂存 start payload，再被 result 配对
   private toolStarts = new Map<string, { toolName: string; args: Record<string, unknown> }>();
@@ -268,7 +289,29 @@ class StreamAggregatorImpl implements StreamAggregator {
     const p = event.payload;
     switch (event.eventType) {
       case 'thinking_delta':
-        if (typeof p.delta === 'string') {
+      case 'thinking':
+        // 两种事件共用镜像占位分支：步 1 线协议对 thinking / thinking_delta 的出口
+        // 清洗同分支（载荷整体替换成 { mirror: true }，无 delta）——镜像复制可带来
+        // 旧 schema 的 'thinking' 行，渲染层静默丢弃就是两端契约不对齐
+        if (p.mirror === true) {
+          // 远端镜像思考事件：取或建「当前思考段」并标占位——思考正文不出子节点
+          // （spec §7.7），mirror / remoteSeq 键不进段；其后镜像 text_delta 走既有
+          // 路径自然另起新文本段。改已有段走写时复制（已暴露的段不就地修改）。
+          // 镜像载荷没有 delta：本分支先于本地正文累加，不会被喂进 thinking / 段正文
+          const lastIndex = this.segs.length - 1;
+          const last = this.segs[lastIndex];
+          if (last !== undefined && last.kind === 'thinking') {
+            const seg = this.segForWrite(lastIndex);
+            if (seg.kind === 'thinking') seg.placeholder = true;
+          } else {
+            this.pushSegment({ kind: 'thinking', text: '', placeholder: true });
+          }
+          // 占位只置不清：标志恒等于「段里有 placeholder 思考段」
+          this.thinkingPlaceholder = true;
+          break;
+        }
+        // 非 mirror：thinking_delta 走本地正文追加；legacy 'thinking' 维持现状不处理
+        if (event.eventType === 'thinking_delta' && typeof p.delta === 'string') {
           this.thinking += p.delta;
           this.appendTextSegment('thinking', p.delta);
         }
@@ -571,6 +614,9 @@ class StreamAggregatorImpl implements StreamAggregator {
       ...(this.thinkingTruncated ? { thinkingTruncated: true, thinkingFullChars: this.thinkingFullChars } : {}),
       events,
       segments,
+      // 占位段在场即真（远端回合 done 后 thinking 平铺字段为空，门控靠它认出占位回合）；
+      // 恒产出布尔值，取自增量标志
+      hasThinkingPlaceholder: this.thinkingPlaceholder,
     };
   }
 }

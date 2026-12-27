@@ -109,8 +109,9 @@ const CONTINUED_LABEL = '已收到你的补充，回应见下方';
 
 /**
  * 行有流内容（富内容）判定：与 MessageBubble 的 AgentStreamBubble 分流口径一致
- * （streaming / failed / 带错误 / thinking / 工具 / 派发段任一在场）——done 的
- * 纯文本流不算（走静态正文渲染，呈现不变）。
+ * （streaming / failed / 带错误 / thinking / 工具 / 派发段 / 远端思考占位任一在场）——
+ * done 的纯文本流不算（走静态正文渲染，呈现不变）。占位段不写 thinking 平铺字段，
+ * hasThinkingPlaceholder 单列一项（远端回合 done 后占位行仍挂 ThinkingSection）。
  */
 function hasStreamContent(stream: StreamState | undefined): stream is StreamState {
   return (
@@ -120,7 +121,8 @@ function hasStreamContent(stream: StreamState | undefined): stream is StreamStat
       stream.error !== undefined ||
       stream.thinking.length > 0 ||
       stream.toolCalls.length > 0 ||
-      stream.dispatches.length > 0)
+      stream.dispatches.length > 0 ||
+      stream.hasThinkingPlaceholder === true)
   );
 }
 
@@ -192,10 +194,12 @@ export const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineEr
             stream.error && <StreamErrorBox error={stream.error} />}
           {/* 变更 chip（AL-R30）：与改动前的气泡同位同行级——该行内容底部、
               下一行之前；条件与气泡一致（不在输出中且非 aborted）。纯正文行
-              走静态气泡口径，不挂（气泡今天的静态分支同样不挂） */}
-          {stream.status !== 'streaming' && stream.status !== 'aborted' && (
-            <ChangesChip message={message} />
-          )}
+              走静态气泡口径，不挂（气泡今天的静态分支同样不挂）。镜像行
+              （source='hub'，任务 12）不挂——镜像行的变更账在对端，本机恒空，
+              省一次 journal.list 懒查 */}
+          {message.source !== 'hub' &&
+            stream.status !== 'streaming' &&
+            stream.status !== 'aborted' && <ChangesChip message={message} />}
         </>
       ) : (
         // 静态正文走 A3 懒渲染（spec 2026-12-13 §2.4 A3）：纯文本降级 → 视口命中
@@ -322,15 +326,15 @@ export function useReplyGroupDerivations(
   const rolledStreamIds = derivs.rolledStreamIds;
 
   // 组内行流引用（判空 / 组态判定共用）。key 门控覆盖判空谓词全部输入
-  // （status/error 布尔/三段长度）——输入不变 selector 返回同串，streams 非响应
-  // 式读取不重算（P1-1 惯例）
+  // （status/error 布尔/三段长度/远端思考占位标志）——输入不变 selector 返回同串，
+  // streams 非响应式读取不重算（P1-1 惯例）
   const blankKey = useStreamStore((s) => {
     let key = '';
     for (const m of agentRows) {
       const st = s.streams.get(m.id);
       key += st === undefined
         ? `${m.id}:-;`
-        : `${m.id}:${st.status}:${st.error !== undefined ? 1 : 0}:${st.thinking.length}:${st.toolCalls.length}:${st.dispatches.length};`;
+        : `${m.id}:${st.status}:${st.error !== undefined ? 1 : 0}:${st.thinking.length}:${st.toolCalls.length}:${st.dispatches.length}:${st.hasThinkingPlaceholder === true ? 1 : 0};`;
     }
     return key;
   });

@@ -2009,6 +2009,13 @@ export interface MessageEventRow {
   seq: number;
   eventType:
     | 'thinking_delta'
+    // 步 1 线协议携带的 legacy 思考事件（子节点出口清洗对 thinking 与 thinking_delta
+    // 走同一分支、整体替换成 { mirror: true }——electron/src/main/hub/session-server.ts
+    // sanitizeEventForWire）：镜像复制可带来旧 schema 的 event_type='thinking' 行，
+    // 渲染层联合与之对齐，聚合器按镜像占位处理（非 mirror 的该形态维持现状不处理）。
+    // 与主进程 events-repo.MessageEventRow 的并集由同步锁绑定
+    // （electron/tests/storage/messages/event-type-sync.test.ts）
+    | 'thinking'
     | 'text_delta'
     | 'tool_call_start'
     | 'tool_call_result'
@@ -2024,7 +2031,9 @@ export interface MessageEventRow {
     | 'steer'
     // wire-only 合成 marker（不落库）：thinking wire 截断标志——历史加载时终态
     // 消息 thinking 超预算被截，展开经 session:getMessageThinking 按需取全量
-    | 'thinking_truncated';
+    | 'thinking_truncated'
+    // 直落行事件化（登记会话 owner / system 行；载荷 { body }）
+    | 'direct_body';
   payload: Record<string, unknown>;
   createdAt: number;
 }
@@ -2137,8 +2146,8 @@ export interface SessionSummary {
    */
   delegationRole: 'in' | 'out' | null;
   /**
-   * 只读态（P1 唯一只读源）：= delegationRole === 'out'——委派跟踪会话
-   * 输入框禁用，用户操作收敛到任务详情/验收流。
+   * 只读态（P1 唯一只读源）：= delegationRole === 'out' 且不是远端绑定会话——
+   * 未绑定的委派跟踪会话输入框禁用；已绑定的远端会话由对端承载对话。
    */
   readOnly: boolean;
   /**
@@ -2146,7 +2155,27 @@ export interface SessionSummary {
    * 同会话多任务时取 created_at 最大的非终态行（任务详情跳转消费）。
    */
   taskId: string | null;
+  /**
+   * 远端会话投影（远端会话 · 步 1，spec 2026-12-25-remote-session-parity §7.3）：
+   * 主节点上绑定到子节点会话的本地会话带一份；本地会话为 null / 缺省。
+   */
+  remote?: SessionRemoteInfo | null;
   members: SessionMemberInfo[];
+}
+
+/**
+ * 远端会话摘要投影（主进程 im/remote-session-summary.ts 的 SessionRemoteInfo 镜像）。
+ */
+export interface SessionRemoteInfo {
+  origin: 'delegation' | 'direct';
+  /** 对端组 id（节点直连路由为空串） */
+  groupId: string;
+  nodeId: string | null;
+  nodeName: string | null;
+  workspaceName: string;
+  /** pending = 还没定位到对端会话；live = 已定位；gone = 对端会话已不存在 */
+  state: 'pending' | 'live' | 'gone';
+  agents: Array<{ slug: string; name: string; isLeader: boolean; modelName: string | null }>;
 }
 
 /**
@@ -2333,6 +2362,11 @@ export interface SessionApiSurface {
    * 全部流 aborted + 全部在途链 cancelled + 待投递回执队列清空。
    */
   stopAll(sessionId: string): Promise<{ stoppedStreams: number; cancelledChains: number }>;
+  /**
+   * 远端会话观看登记（远端会话 · 步 1，通道 session:setRemoteViewed）：界面上正看着
+   * 该远端会话时传 true、离开时传 false——引擎据此判断会话是否「热」（轮询同步）。
+   */
+  setRemoteViewed(sessionId: string, viewed: boolean): Promise<void>;
   /**
    * 置顶切换（spec 2026-10-22 §7，通道 session:setPinned）：true=写置顶时间戳
    * （重置顶可上浮置顶区）/ false=取消置顶。与分组互不影响——删组不解除置顶。

@@ -41,6 +41,18 @@ import { useAgentStore } from './agent.store';
 import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
 import { presetFromTarget, recordRecentPreset } from '../lib/session-launcher-prefs';
 import { deriveCloneTarget } from '../lib/session-launcher-model';
+import {
+  isRemoteSession,
+  peerProtoVerOf,
+  remoteOnline,
+  remoteSendCapable,
+  REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR,
+  REMOTE_SESSION_OFFLINE_ERROR,
+  REMOTE_SESSION_TOO_OLD_ERROR,
+  REMOTE_STEER_REQUIRED_MINOR,
+} from '../lib/remote-session';
+import { groupListWithTimeout } from '../lib/hub-snapshot';
+import { hubSupportsMinor } from '../lib/hub-capability';
 
 /**
  * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
@@ -54,9 +66,34 @@ export type SessionReadOnlyReason = 'empty' | 'unavailable';
  * 只读原因：空清单 → 'empty'；非空 → 'unavailable'（非空却只读 = 全部不可用，只读本身由
  * sessionMembersReadOnly 对同一份成员判定）。selectSession 的乐观分片与 loadMembers 的权威分片
  * 都调它——两处若各看各的成员，切会话时「成员尚未重拉」的窗口里提示会按上一个会话的成员算错变体。
+ * 远端会话的只读**布尔**在四处调用点被豁免为 false（对话由对端承载，本地成员清单不参与
+ * 只读判定——远端会话 · 步 1 任务 10，不新增只读原因值）；此时布尔为假，原因字段无消费方。
  */
 function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason {
   return members.length === 0 ? 'empty' : 'unavailable';
+}
+
+/**
+ * 任意非空对象（远端会话的「引用上下文」判定）：与主进程 session.ipc.handlers.ts 的
+ * hasNonEmptyContext 同一表达式（跨进程无共享模块，两端各自成对——改这里要同步那边）。
+ * 数组不算（context 是对象形状）、null / undefined / 空对象不算。
+ */
+function hasNonEmptyContext(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
+  return Object.keys(raw).length > 0;
+}
+
+/**
+ * 时间线行序键比较：(createdAt, rowId) 复合序（createdAt 升序、同值按 rowId 升序；与主进程
+ * 列消息的排序键同口径）。a 在 b 之前 → 负数、相等 → 0、之后 → 正数。
+ * loadOlder 的游标推导与 receiveMessage 新行的插入点共用这一把——不另立排序规则
+ * （时间线虚拟化 Task 3 的复合游标口径；远端会话终审修复波 F2 起插入点也走它）。
+ */
+function compareTimelineOrder(
+  a: Pick<ImMessage, 'createdAt' | 'rowId'>,
+  b: Pick<ImMessage, 'createdAt' | 'rowId'>,
+): number {
+  return a.createdAt - b.createdAt || a.rowId - b.rowId;
 }
 
 /**
@@ -446,7 +483,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set({
       activeSessionId: sessionId,
       loading: true,
-      activeSessionReadOnly: sessionMembersReadOnly(summaryMembers),
+      // 远端会话只读豁免（远端会话 · 步 1 任务 10）：对话由对端承载，本地成员清单
+      // 不参与只读判定——恒 false；原因字段照既有口径算出（只在只读时有意义）
+      activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(summaryMembers),
       activeSessionReadOnlyReason: readOnlyVariant(summaryMembers),
     });
     // 仅当 store 内没有该会话消息时才拉取（首次进入）。
@@ -500,13 +539,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 已载入行的最小 (createdAt, rowId)——同毫秒并列行靠 rowId 分出次序，
     // 严格按 createdAt 翻页会漏掉与边界行同毫秒、rowId 更小的行。
     // 渲染层游标推导单源（Task 6 的游标推导消费同款口径）；wire 只送游标
-    // 本体两个字段，不带整行。
-    const cursorRow = existing.reduce(
-      (min, m) =>
-        m.createdAt < min.createdAt || (m.createdAt === min.createdAt && m.rowId < min.rowId)
-          ? m
-          : min,
-    );
+    // 本体两个字段，不带整行。比较函数与 receiveMessage 的插入点同一把
+    // （compareTimelineOrder）。
+    const cursorRow = existing.reduce((min, m) => (compareTimelineOrder(m, min) < 0 ? m : min));
     const before = { createdAt: cursorRow.createdAt, rowId: cursorRow.rowId };
 
     // 触发重试前清空旧错误——避免前一次失败提示在成功后仍然残留
@@ -586,12 +621,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const { members } = await ipc.session.get(sessionId);
       // 没有可用成员 → 会话只读（spec §7）：成员为空（JOIN 过滤后失效），或全部不可用
       // （所属插件在本工作空间已停用——被挂起的成员保留 lastRunning = true，不能按它判）。
-      // 只读原因与只读态按同一份成员算出（同 selectSession）
+      // 只读原因与只读态按同一份成员算出（同 selectSession）；远端会话豁免（同上——
+      // 对话由对端承载，本地成员清单不参与只读判定）
+      const summary = get().sessions.find((s) => s.id === sessionId);
       set({
         members,
         membersSessionId: sessionId,
         membersError: null,
-        activeSessionReadOnly: sessionMembersReadOnly(members),
+        activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(members),
         activeSessionReadOnlyReason: readOnlyVariant(members),
       });
     } catch (err) {
@@ -663,7 +700,23 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         map.set(msg.sessionId, next);
         return { messagesBySession: map, streamingSessions, readSeqMap };
       }
-      map.set(msg.sessionId, [...existing, msg]);
+      // 新行按 (createdAt, rowId) 就位（远端会话终审修复波 F2）：插在最后一个不大于它的
+      // 行之后。store 里的数组由 getMessages / loadOlder / 本地推送维持行序——本地会话的
+      // 新行时间最大、插入点恒在末尾，仍走 [...existing, msg]（行为逐字不变）。远端会话的
+      // 首同步超过 prepare 上限（3 秒）时，整轮被触碰的行（含比 getMessages 最近 50 行更早
+      // 的）在应答之后一次推送：此前无条件追加到末尾，更早的行夹在最近 50 行之后、乱序
+      // 位置就此固定（loadOlder 的游标已是 t1，再翻只会得到空页），直到重启才恢复。
+      // 从末尾往前找插入点：本地会话第一次比较即停，成本 O(1)。
+      let rowInsertAt = existing.length;
+      while (rowInsertAt > 0 && compareTimelineOrder(existing[rowInsertAt - 1]!, msg) > 0) {
+        rowInsertAt -= 1;
+      }
+      map.set(
+        msg.sessionId,
+        rowInsertAt === existing.length
+          ? [...existing, msg]
+          : [...existing.slice(0, rowInsertAt), msg, ...existing.slice(rowInsertAt)],
+      );
       // 列表实时性（2026-09-08 主机 bug）：非当前打开会话来消息（如任务在
       // 其他会话执行）时列表毫无动静——切走切回重拉才更新。顺带同步目标
       // 会话的 lastMessageAt 并上浮置顶。sessionId 不在列表（未加载会话）
@@ -730,6 +783,62 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   sendMessage: async (body, mentionedInstanceIds, context) => {
     const { activeSessionId } = get();
     if (!activeSessionId) return undefined;
+    const summary = get().sessions.find((s) => s.id === activeSessionId);
+    // 远端会话分支（远端会话 · 步 1 任务 10）：不做 / 命令拦截与 // 转义——正文原样
+    // 发给对端（斜杠命令是本机操作；对端的 session.send 应答器也不解释命令，文字照常
+    // 落为用户消息）。直发要求 hub 与对端 ≥ 1.15（对端版本未知不拦，交给 RPC）；不可
+    // 直发时降级走任务 steer（hub ≥ 1.12 且关联非终态 out 任务），否则人话抛错——
+    // MentionInput 既有的「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
+    // 回包 readOnly 按本地成员口径算出，不写只读布尔（见下方本地路径的对称豁免）。
+    if (summary !== undefined && isRemoteSession(summary)) {
+      const remote = summary.remote ?? null;
+      // 远端分支不读 hub store：nodes / status / groups 只有工作组、设置、看板等视图
+      // 挂载时才有人维护（useHubStore.init 的调用方），会话视图不碰——没开过那些页的
+      // 运行里 store 恒空，会把在线对端误判离线、steer 降级成死路（先例：DelegatedTaskCard
+      // 的「不 init 则 hubProtoVer 恒 null」——生效性 ≠ 可见性）。发送时现取三份快照。
+      // groupList 是 hub WS 往返（主进程默认 10 秒超时）：hub 在线但组清单失败 / 超时
+      // 不挡本来能直发的消息——2 秒短超时 + 失败兜底（lib/hub-snapshot 的
+      // groupListWithTimeout，输入框远端模式与状态胶囊共用同一份语义）。
+      // getStatus / getNodes 是本地读，失败照旧原话抛出。
+      const [status, nodes, groupList] = await Promise.all([
+        ipc.hub.getStatus(),
+        ipc.hub.getNodes(),
+        groupListWithTimeout(),
+      ]);
+      // 组清单不可得（失败 / 超时）→ 对端版本未知，不调 peerProtoVerOf（未知不拦直发，
+      // 交给 RPC；hub 真离线时下方离线分支兜住）
+      const peerProtoVer = groupList === null ? null : peerProtoVerOf(remote, groupList.groups);
+      if (remoteSendCapable(status.hubProtoVer, peerProtoVer)) {
+        // 可直发不做离线判定——主进程预检会抛同一句离线文案
+        return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
+      }
+      // 不可直发：hub 或对端节点不在线 → 离线文案（真实原因优先——离线时 steer 通道
+      // 同样不可达，不再落到版本文案）。online = hub 连接在线 且 对端在 getNodes 应答里
+      //（remoteOnline 内含 remote 为空 / nodeId 为 null → 假）
+      if (
+        !remoteOnline(summary, {
+          online: status.state === 'online',
+          nodeIds: new Set(nodes.map((n) => n.nodeId)),
+        })
+      ) {
+        throw new Error(REMOTE_SESSION_OFFLINE_ERROR);
+      }
+      if (
+        summary.delegationRole === 'out' &&
+        summary.taskId !== null &&
+        hubSupportsMinor(status.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
+      ) {
+        // steer 通道只带正文：引用上下文不会到达对端（直发路径由主进程 session:send
+        // 拒，steer 路径主进程不校验）——带引用时人话拒绝、不调 steer；@ 提及同样不随
+        // steer 到达对端（Task 11 的远端输入框不渲染 @ 按钮）
+        if (hasNonEmptyContext(context)) {
+          throw new Error(REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR);
+        }
+        await ipc.task.steer(summary.taskId, body);
+        return { readOnly: false };
+      }
+      throw new Error(REMOTE_SESSION_TOO_OLD_ERROR);
+    }
     // / 命令拦截（spec §5.4 / 2026-09-17 §3）：仅纯命令形态
     // ^\/[A-Za-z0-9-]+\s*$（整串命令 + 可选尾空白）才拦截，混排体（如
     // '/compact @PM-agent …'）当普通消息发送。命令白名单在主进程 commands.ts
@@ -773,6 +882,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 发送在途时用户已切走会话则不置位：旧会话回的只读布尔不该写到新会话上——true 落到可写会话
     // 会让编辑面一直禁用到下一次 loadMembers，false 落到只读会话则反过来放开输入
     if (get().activeSessionId === activeSessionId) {
+      // 远端会话不会走到这里（上方远端分支已返回）——远端会话恒可写，回包 readOnly
+      // 按本地成员口径算出，不写只读布尔（远端会话 · 步 1 任务 10）
       set({ activeSessionReadOnly: result.readOnly });
       // 上面只翻布尔、不写只读原因，两者在这里会分叉——新增原因字段后唯一的分叉点。只读为真时
       // 重拉一次，让布尔与原因按最新成员一起落定，不另加第二个写原因的地方。
@@ -850,7 +961,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
             sessions,
             members: updated.members,
             membersSessionId: updated.id,
-            activeSessionReadOnly: sessionMembersReadOnly(updated.members),
+            // 远端会话只读豁免（远端会话 · 步 1 任务 10，同 selectSession / loadMembers）
+            activeSessionReadOnly: isRemoteSession(updated) ? false : sessionMembersReadOnly(updated.members),
             activeSessionReadOnlyReason: readOnlyVariant(updated.members),
           };
         }
@@ -871,6 +983,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((state) => {
         // 列表行里的成员也换成回包：头部芯片在「详情成员尚未重拉」的窗口里按它显示（切走再切回不闪旧值）
         const sessions = state.sessions.map((s) => (s.id === sessionId ? { ...s, members } : s));
+        // 远端会话只读豁免（远端会话 · 步 1 任务 10，同 selectSession / loadMembers）
+        const summary = state.sessions.find((s) => s.id === sessionId);
         // 在途期间切走了会话：旧会话的成员不写进当前会话
         if (state.activeSessionId !== sessionId) return { sessions };
         return {
@@ -878,7 +992,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           members,
           membersSessionId: sessionId,
           membersError: null,
-          activeSessionReadOnly: sessionMembersReadOnly(members),
+          activeSessionReadOnly: isRemoteSession(summary) ? false : sessionMembersReadOnly(members),
           activeSessionReadOnlyReason: readOnlyVariant(members),
         };
       });

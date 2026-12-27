@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import type { EventEnvelope } from '../../src/main/hub/protocol';
 import type { DelegationRecord } from '../../src/main/hub/delegation-store';
+import type { RemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine';
 import {
   isTrustedDownloadUrl,
   registerTrustedDownloadOrigin,
@@ -141,6 +142,38 @@ vi.mock('../../src/main/logger', () => ({
 
 // db 仅被 config-store 消费，而 config-store 已被替身接管——mock 掉避免加载 native 绑定。
 vi.mock('../../src/main/storage/db', () => ({ getDb: () => ({}) }));
+
+// 远端会话引擎端口替身（任务 8b 修复轮）：db 是 {} 空壳，真实端口碰库会在
+// online / hello 快照 / task.progress 路径上抛错——这里整体接管端口层（引擎纯逻辑
+// 仍走真件），让本文件的用例不依赖 safelyRunRemoteSessionHook / .catch 吞掉的异常；
+// 端口的真实语义由 remote-session-engine-ports.test.ts / remote-session-engine-wiring.test.ts 锁。
+vi.mock('../../src/main/hub/remote-session-engine-ports', () => ({
+  createRemoteSessionEnginePorts: () => ({
+    clientState: () => 'online',
+    hubRequest: async () => ({}),
+    getBinding: () => null,
+    listBindings: () => [],
+    updateBinding: () => {},
+    getTaskSession: () => null,
+    taskOfSession: () => null,
+    listPeerSessions: async () => [],
+    replicate: () => ({ maxSeq: 0, touchedMessageIds: [] }),
+    afterRound: () => {},
+    hasStreamingRows: () => false,
+    nodeOnline: () => false,
+    now: () => Date.now(),
+    setTimer: () => () => {},
+    hubProtoVer: () => '1.15.0',
+    peerProtoVer: async () => null,
+    getMessage: () => null,
+    insertOwnMessage: () => {
+      throw new Error('manager 测试端口替身未实现 insertOwnMessage');
+    },
+    pushMessageRow: () => {},
+    touchSession: () => {},
+    applyTitle: () => {},
+  } satisfies RemoteSessionEnginePorts),
+}));
 
 // delegation-store 内存替身（DB 边界——委派账本本质是 kv JSON 映射，内存 Map
 // 即可复刻读写语义）：db 已是 {} 空壳，若不接管，onStateChange('online') →

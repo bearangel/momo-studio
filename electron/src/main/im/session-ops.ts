@@ -77,6 +77,11 @@ import {
   markSessionsDeleted,
 } from '../agent/stream-relay';
 import { listSessionMessageIds, purgeSessionRows } from '../storage/workspace-teardown';
+// 远端会话 · 步 1：绑定表判定 + 会话摘要的 remote 投影（叶子模块，无回边）
+import { isRemoteBoundSession, listRemoteBindings } from '../storage/sessions/remote-bindings';
+import { remoteInfoFromBinding, type SessionRemoteInfo } from './remote-session-summary';
+// 占位标题抽到叶子模块（远端会话引擎端口可静态引用而不入导入环）
+import { PLACEHOLDER_TITLE } from './session-title';
 
 /** 协作会话目标（spec §4.4 + 2026-10-22 §5.1）：
  *  单 agent / 团队快照展开 / 建会临时组队（members 多选 + 主 agent） */
@@ -85,8 +90,7 @@ export type CollabTarget =
   | { type: 'team'; teamId: string }
   | { type: 'members'; instanceIds: string[]; leaderInstanceId: string };
 
-/** 快速/协作会话留空时的占位标题（Task 8 命名服务接管前的默认，spec D4） */
-export const PLACEHOLDER_TITLE = '新会话';
+export { PLACEHOLDER_TITLE } from './session-title';
 
 /**
  * workspace 未设置默认会话 agent（spec §4.4）。
@@ -158,8 +162,9 @@ export interface SessionSummary {
    */
   delegationRole: 'in' | 'out' | null;
   /**
-   * 只读态（P1 唯一只读源）：= delegationRole === 'out'——委派跟踪会话
-   * 输入框禁用，用户操作收敛到任务详情/验收流。
+   * 只读态（P1 唯一只读源）：= delegationRole === 'out' 且不是远端绑定会话——
+   * 未绑定的委派跟踪会话输入框禁用；已绑定的远端会话由对端承载对话（远端会话 ·
+   * 步 1 §7.3 翻转）。
    */
   readOnly: boolean;
   /**
@@ -174,6 +179,12 @@ export interface SessionSummary {
   teamId: string | null;
   /** 所属团队名（2026-12-01 团队作用域设计 §8——会话头部徽标）；团队不存在 → null */
   teamName: string | null;
+  /**
+   * 远端会话投影（远端会话 · 步 1，spec 2026-12-25-remote-session-parity §7.3）：
+   * 主节点上绑定到子节点会话的本地会话带一份；本地会话为 null。
+   * 可选只为兼容旧载荷与存量夹具（缺省 = 非远端）。
+   */
+  remote?: SessionRemoteInfo | null;
   members: SessionMemberInfo[];
 }
 
@@ -579,8 +590,15 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
     }
   }
 
+  // 远端投影批量取：一次读全量绑定行建 Map，避免逐会话 N+1（几千条会话是常态）
+  const bindingsBySession = new Map(
+    listRemoteBindings().map((row) => [row.sessionId, row] as const),
+  );
+
   return sessions.map((s) => {
     const task = latestTask.get(s.id);
+    const binding = bindingsBySession.get(s.id);
+    const remote = binding === undefined ? null : remoteInfoFromBinding(binding);
     return {
       id: s.id,
       workspaceId: s.workspaceId,
@@ -593,10 +611,12 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
       groupName: s.groupName ?? null,
       sessionType: s.sessionType,
       delegationRole: task?.delegationRole ?? null,
-      readOnly: task?.delegationRole === 'out',
+      // 远端会话没有本地成员，但对话由对端承载——只读语义翻转（远端会话 · 步 1 §7.3）
+      readOnly: task?.delegationRole === 'out' && remote === null,
       taskId: task?.id ?? null,
       teamId: s.teamId,
       teamName: s.teamName,
+      remote,
       members: getSessionMembersInfo(s.id),
     };
   });
@@ -683,8 +703,10 @@ export interface SetSessionModelOverrideInput {
 
 /**
  * 委派跟踪会话（只读）：与 getSessionsForWorkspace 派生 readOnly 同口径——该会话最新的
- * 非终态任务的 delegation_role === 'out'。这里是单会话的点查（列表是批量 IN 查询），
- * 两处口径由 tests/im/set-model-override.test.ts 的契约用例绑在一起。
+ * 非终态任务的 delegation_role === 'out'（且不是远端绑定会话；远端绑定会话由
+ * setSessionModelOverride 前的 isRemoteBoundSession 先拦，见远端会话 · 步 1 §7.3）。
+ * 这里是单会话的点查（列表是批量 IN 查询），两处口径由
+ * tests/im/set-model-override.test.ts 的契约用例绑在一起。
  */
 function isDelegationTrackingSession(sessionId: string): boolean {
   const row = getDb()
@@ -747,7 +769,8 @@ function assertSessionModelOverrideInput(input: SetSessionModelOverrideInput): v
  *
  * 校验（全部通过才写）：载荷形状（sessionId 非空字符串、instanceIds 成员 id 数组、model 为
  * null 或 { providerId, modelName }——IPC 载荷不可信，人话报错而不是裸 TypeError）、会话存在、
- * 不是只读（委派跟踪）会话、instanceIds 非空且都是该会话成员；设置时供应商
+ * 不是远端绑定会话（模型由对端配置决定）、不是只读（委派跟踪）会话、instanceIds 非空且都是
+ * 该会话成员；设置时供应商
  * 须存在（清除时只要求会话与成员匹配——供应商已被删的残留临时行也要清得掉）。
  * 会话 kind 不限（2026-12-24 负责人反馈起本地任务执行会话也可切会话临时模型，原先的
  * kind === 'chat' 校验已去掉；委派跟踪的只读会话由 isDelegationTrackingSession 拒）。
@@ -774,6 +797,8 @@ export function setSessionModelOverride(input: SetSessionModelOverrideInput): Se
   const tx = getDb().transaction((): SessionMemberInfo[] => {
     const session = getSession(sessionId);
     if (!session) throw new Error(`会话不存在: ${sessionId}`);
+    // 远端会话 · 步 1 §7.3：闸的判据是「远端绑定会话（任意状态）」——模型由对端配置决定
+    if (isRemoteBoundSession(sessionId)) throw new Error('远端会话的模型由对端配置决定，不能切换');
     // 2026-12-24 负责人反馈：任务执行会话也可切会话临时模型（只读委派跟踪会话仍拒，下一行）
     if (isDelegationTrackingSession(sessionId)) throw new Error('只读会话（委派跟踪）不支持切换模型');
     if (requested.length === 0) throw new Error('请至少选择一个成员');

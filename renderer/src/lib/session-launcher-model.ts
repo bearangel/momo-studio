@@ -16,6 +16,7 @@ import type {
   WorkspaceAgentMember,
 } from '../ipc/types';
 import { availableMembers, isMemberOnline } from './member-status';
+import { isRemoteSession } from './remote-session';
 import {
   fuzzyFilterRecords,
   normalizeSearchText,
@@ -462,6 +463,12 @@ export function deriveCloneTarget(
 ): { ok: true; target: CollabTarget; groupId: string | null } | { ok: false; error: string } {
   if (session.kind === 'task_execution') {
     return { ok: false, error: '任务执行会话不支持用相同成员新开会话' };
+  }
+
+  // 远端绑定会话（任务 12，设计 §7.7）：成员在对端节点，本机没有可复制的班底。
+  // 列表右键菜单已隐藏该项，这里是 store 入口的兜底（主进程建会闸之外的第二道）
+  if (isRemoteSession(session)) {
+    return { ok: false, error: '远端会话不支持用相同成员新开会话' };
   }
 
   const availMemberById = new Map<string, WorkspaceAgentMember>(

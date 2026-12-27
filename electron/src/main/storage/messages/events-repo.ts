@@ -13,6 +13,11 @@ export interface MessageEventRow {
   seq: number;
   eventType:
     | 'thinking_delta'
+    // 步 1 线协议携带的 legacy 思考事件（子节点出口清洗对 thinking 与 thinking_delta
+    // 走同一分支、整体替换成 { mirror: true }——hub/session-server.ts 的
+    // sanitizeEventForWire）：镜像复制可带来旧 schema 的 event_type='thinking' 行。
+    // 与渲染层 types.d.ts 的并集对齐（同步锁 tests/storage/messages/event-type-sync.test.ts）
+    | 'thinking'
     | 'text_delta'
     | 'tool_call_start'
     | 'tool_call_result'
@@ -29,7 +34,9 @@ export interface MessageEventRow {
     | 'steer'
     // wire-only 合成事件（不落库）：thinking wire 截断的 marker——历史加载路径
     // truncateThinkingForWire 追加，renderer 聚合出 thinkingTruncated 标志
-    | 'thinking_truncated';
+    | 'thinking_truncated'
+    // 直落行事件化：登记会话的 owner / system 行落库后追加（载荷 { body }）
+    | 'direct_body';
   payload: Record<string, unknown>;
   createdAt: number;
 }
@@ -177,6 +184,24 @@ export function nextSeqForMessage(messageId: string): number {
   const db = getDb();
   const row = db.prepare('SELECT COALESCE(MAX(seq), -1) + 1 AS next FROM message_events WHERE message_id = ?').get(messageId) as { next: number } | undefined;
   return row?.next ?? 0;
+}
+
+/**
+ * 某条消息已落库镜像事件的最大对端序号（payload.remoteSeq）——远端事件复制器
+ * 判「同一条消息只落 remoteSeq 更大事件」的只读水位；没有带 remoteSeq 的事件 → null。
+ * remoteSeq 在对端事件载荷的 JSON 里，用 json_extract 取（不加索引，单消息行数有限）。
+ */
+export function lastRemoteSeqOf(messageId: string): number | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT MAX(json_extract(payload_json, '$.remoteSeq')) AS max_seq
+         FROM message_events
+        WHERE message_id = ?
+          AND json_extract(payload_json, '$.remoteSeq') IS NOT NULL`,
+    )
+    .get(messageId) as { max_seq: unknown } | undefined;
+  return typeof row?.max_seq === 'number' ? row.max_seq : null;
 }
 
 /**

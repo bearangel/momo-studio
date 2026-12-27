@@ -28,6 +28,7 @@ import type { StreamState, StreamSegment } from '../../stores/stream.store';
 import type { ImMessage, JournalEntryView, LaneStatus, MessageEventRow, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 import { groupTimelineRows } from '../../lib/reply-group';
 import { flattenTimeline } from '../../lib/timeline-items';
+import { aggregateEvents } from '../../lib/stream-aggregator';
 import { deriveGroupRunState } from './AgentReplyGroup';
 import { AgentReplyRow } from './AgentReplyRow';
 import { AgentStreamSegments, StreamStatusRow } from './AgentStreamBubble';
@@ -515,9 +516,10 @@ describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
     };
   }
 
-  /** 有富内容的终态行（走 AgentStreamSegments 分支——chip 的挂载语境，条件与气泡同源） */
-  function richRow(id: string, ssi: string, status: 'done' | 'streaming' | 'aborted', text: string): ImMessage {
-    const row = makeMsg({ id, body: '', streamSessionId: ssi, workspaceId: 'ws-1' });
+  /** 有富内容的终态行（走 AgentStreamSegments 分支——chip 的挂载语境，条件与气泡同源）；
+   *  source 覆盖（默认 local）供镜像行用例构造 source='hub' 的行 */
+  function richRow(id: string, ssi: string, status: 'done' | 'streaming' | 'aborted', text: string, source: ImMessage['source'] = 'local'): ImMessage {
+    const row = makeMsg({ id, body: '', streamSessionId: ssi, workspaceId: 'ws-1', source });
     useStreamStore.setState({
       streams: new Map([
         ...Array.from(useStreamStore.getState().streams.entries()),
@@ -561,6 +563,16 @@ describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
     const aborted = richRow('m-a', 'ss-a', 'aborted', '被中断');
     renderGroup([streaming, aborted]);
     await new Promise((r) => setTimeout(r, 0));
+    expect(journalListMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
+  });
+
+  it('镜像行（source=hub）终态 → 不渲染 chip、journal.list 零调用（镜像行恒空账，省一次懒查；任务 12）', async () => {
+    journalListMock.mockResolvedValue([makeJournalEntry()]);
+    const mirror = richRow('m-hub', 'ss-hub', 'done', '镜像正文', 'hub');
+    renderGroup([mirror]);
+    // 让微任务队列走完——若挂载了 chip，懒查会在这窗口里发出
+    await waitFor(() => expect(screen.getByText('镜像正文')).toBeInTheDocument());
     expect(journalListMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
   });
@@ -1295,5 +1307,47 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
       ]);
     });
     expect(getByTestId('reply-group-status')).toHaveTextContent('已调用工具 2 次');
+  });
+});
+
+// ── 远端镜像思考占位（远端会话 · 步 1 任务 10 修复波）──
+// 占位段不写 stream.thinking——回复组的 hasStreamContent 门控若只看平铺字段，
+// done 后行切到静态正文，「思考过程 · 远端未传输」整行消失。门控并入门控后，
+// 远端回合 done 后占位行仍挂 ThinkingSection。流按真实 aggregateEvents 产出。
+describe('回复组远端镜像思考占位（done 后占位仍可见）', () => {
+  function aggStream(messageId: string, events: MessageEventRow[]): StreamState {
+    return { ...aggregateEvents(events), messageId, startedAt: 1 };
+  }
+
+  it('远端回合（mirror thinking_delta + text_delta + final done）→ done 后行内渲染「远端未传输」', () => {
+    const row = agentRow('m-remote', '远端正文');
+    useStreamStore.setState({
+      streams: new Map([
+        ['m-remote', aggStream('m-remote', [
+          { id: 'e1', messageId: 'm-remote', seq: 1, eventType: 'thinking_delta', payload: { mirror: true, remoteSeq: 1 }, createdAt: 1 },
+          { id: 'e2', messageId: 'm-remote', seq: 2, eventType: 'text_delta', payload: { delta: '远端正文', mirror: true, remoteSeq: 2 }, createdAt: 2 },
+          { id: 'e3', messageId: 'm-remote', seq: 3, eventType: 'final', payload: { status: 'done' }, createdAt: 3 },
+        ])],
+      ]),
+    });
+    renderGroup([row]);
+    expect(screen.getByText('远端未传输')).toBeInTheDocument();
+    expect(screen.getByText('远端正文')).toBeInTheDocument();
+  });
+
+  it('反向锁：本地纯文本回合（无占位段）done → 正文走静态行、不挂 ThinkingSection（改前相同）', () => {
+    const row = agentRow('m-local', '本地正文');
+    useStreamStore.setState({
+      streams: new Map([
+        ['m-local', aggStream('m-local', [
+          { id: 'e1', messageId: 'm-local', seq: 1, eventType: 'text_delta', payload: { delta: '本地正文' }, createdAt: 1 },
+          { id: 'e2', messageId: 'm-local', seq: 2, eventType: 'final', payload: { status: 'done' }, createdAt: 2 },
+        ])],
+      ]),
+    });
+    renderGroup([row]);
+    expect(screen.getByText('本地正文')).toBeInTheDocument();
+    expect(screen.queryByText('远端未传输')).not.toBeInTheDocument();
+    expect(screen.queryByText(/思考过程/)).not.toBeInTheDocument();
   });
 });

@@ -279,6 +279,8 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
 
   // 流式中 OR 已完成但带富信息 OR 失败带错误文本：用 AgentStreamBubble 渲染——
   // 否则错误（含失败的具体原因）会被静态气泡吞掉不可见（2.0.0 主机验收 P0-3）。
+  // hasThinkingPlaceholder：远端镜像思考占位段不写 thinking 平铺字段——done 后靠
+  // 它认出占位回合，仍走流渲染（占位段不因终态被静态正文吞掉，修复波）
   if (
     stream &&
     (stream.status === 'streaming' ||
@@ -286,7 +288,8 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compac
       stream.error !== undefined ||
       stream.thinking.length > 0 ||
       stream.toolCalls.length > 0 ||
-      stream.dispatches.length > 0)
+      stream.dispatches.length > 0 ||
+      stream.hasThinkingPlaceholder === true)
   ) {
     return <AgentStreamBubble stream={stream} message={message} senderName={senderName} compact={compact} />;
   }

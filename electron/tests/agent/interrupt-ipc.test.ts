@@ -116,20 +116,78 @@ describe('registerInterruptIpc 契约（spec §7.2 三通道）', () => {
   });
 
   describe('session:stopAll', () => {
-    it('合法载荷：透传 + 返回值回传', () => {
+    it('合法载荷：透传 + 返回值回传', async () => {
       const deps = mkDeps();
       registerInterruptIpc(deps);
-      expect(handler('session:stopAll')(undefined, { sessionId: 'sess-1' })).toEqual({
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-1' }),
+      ).resolves.toEqual({
         stoppedStreams: 2,
         cancelledChains: 3,
       });
       expect(deps.stopAll).toHaveBeenCalledWith('sess-1');
     });
 
-    it('缺 sessionId 抛错且不触达 deps', () => {
+    it('缺 sessionId 抛错且不触达 deps', async () => {
       const deps = mkDeps();
       registerInterruptIpc(deps);
-      expect(() => handler('session:stopAll')(undefined, {})).toThrow('sessionId 非法');
+      await expect(handler('session:stopAll')(undefined, {})).rejects.toThrow('sessionId 非法');
+      expect(deps.stopAll).not.toHaveBeenCalled();
+    });
+
+    it('远端绑定会话：调 remoteStop 并返回 0/0，不调本机 stopAll', async () => {
+      const deps = {
+        ...mkDeps(),
+        isRemoteSession: vi.fn((_sessionId: string) => true),
+        remoteStop: vi.fn(async (_sessionId: string) => {}),
+      };
+      registerInterruptIpc(deps);
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-remote' }),
+      ).resolves.toEqual({ stoppedStreams: 0, cancelledChains: 0 });
+      expect(deps.isRemoteSession).toHaveBeenCalledWith('sess-remote');
+      expect(deps.remoteStop).toHaveBeenCalledWith('sess-remote');
+      expect(deps.stopAll).not.toHaveBeenCalled();
+    });
+
+    it('未绑定会话：走既有 stopAll、不调 remoteStop', async () => {
+      const deps = {
+        ...mkDeps(),
+        isRemoteSession: vi.fn((_sessionId: string) => false),
+        remoteStop: vi.fn(async (_sessionId: string) => {}),
+      };
+      registerInterruptIpc(deps);
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-1' }),
+      ).resolves.toEqual({ stoppedStreams: 2, cancelledChains: 3 });
+      expect(deps.remoteStop).not.toHaveBeenCalled();
+      expect(deps.stopAll).toHaveBeenCalledWith('sess-1');
+    });
+
+    it('远端停止失败：错误原样传播', async () => {
+      const deps = {
+        ...mkDeps(),
+        isRemoteSession: vi.fn((_sessionId: string) => true),
+        remoteStop: vi.fn(async (_sessionId: string) => {
+          throw new Error('远端停止失败');
+        }),
+      };
+      registerInterruptIpc(deps);
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-remote' }),
+      ).rejects.toThrow('远端停止失败');
+      expect(deps.stopAll).not.toHaveBeenCalled();
+    });
+
+    it('远端绑定会话但 remoteStop 未装配 → 抛「远端会话急停通道未装配」，不静默 0/0', async () => {
+      const deps = {
+        ...mkDeps(),
+        isRemoteSession: vi.fn((_sessionId: string) => true),
+      };
+      registerInterruptIpc(deps);
+      await expect(
+        handler('session:stopAll')(undefined, { sessionId: 'sess-remote' }),
+      ).rejects.toThrow('远端会话急停通道未装配');
       expect(deps.stopAll).not.toHaveBeenCalled();
     });
   });

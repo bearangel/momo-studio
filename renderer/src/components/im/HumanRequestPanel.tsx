@@ -1097,10 +1097,8 @@ function StackHead({ rows, now }: { rows: HumanRequestRow[]; now: number }) {
 
 // ── 面板主体 ────────────────────────────────────────────────────────────────
 
-export function HumanRequestPanel({ sessionId, onAcceptanceFullscreenChange, excludeKinds }: {
+export function HumanRequestPanel({ sessionId, excludeKinds }: {
   sessionId: string;
-  /** 验收卡满屏态上抛（面板据此把流域让位给卡片——方案 V1） */
-  onAcceptanceFullscreenChange?: (expanded: boolean) => void;
   /**
    * 不在此会话面板呈现的 kind（2026-11-19）：本机任务执行会话排除 acceptance
    * ——本地执行无跨节点交付审查语义，裁决归看板任务详情（TaskDetailPanel #21）；
@@ -1116,7 +1114,7 @@ export function HumanRequestPanel({ sessionId, onAcceptanceFullscreenChange, exc
   const [expandedId, setExpandedId] = useState<string | null>(null);
   // S6 远端验收/打回通知失败人话（面板级——卡片随重拉消失，警示条跨重拉存活）
   const [remoteWarning, setRemoteWarning] = useState<string | null>(null);
-  // 验收卡满屏（V1：覆盖流域，标题行保留）；不持久化，换卡即还原
+  // 验收卡满屏态（面板持有、经 prop 传给卡片的展开态——「满屏查看 / 还原」按钮 + Esc 退出）；不持久化，换卡即还原
   const [fullscreen, setFullscreen] = useState(false);
 
   // 订阅只装一次（幂等）；会话切换重拉 pending
@@ -1143,9 +1141,6 @@ export function HumanRequestPanel({ sessionId, onAcceptanceFullscreenChange, exc
     return found ?? pending[0] ?? null;
   }, [pending, expandedId]);
 
-  useEffect(() => {
-    onAcceptanceFullscreenChange?.(fullscreen);
-  }, [fullscreen, onAcceptanceFullscreenChange]);
   useEffect(() => {
     setFullscreen(false);
   }, [expanded?.id]);

@@ -50,6 +50,11 @@
 //   - 发送失败提示（插件总闸 spec 2026-12-05-plugin-master-switch-agents R10）：发送失败时把
 //     主进程返回的原因逐字显示在输入框正上方（如队长所属插件停用被拒）；下一次发送时清掉、
 //     切换会话时也清掉。只读提示按 store 的只读原因换文案（成员全部不可用 vs 全部移出）
+//   - 远端模式（远端会话 · 步 1 任务 11，spec 2026-12-25-remote-session-parity §7.6）：
+//     远端绑定会话渲染本地同款输入框——不挂 InputToolbar 与文件导入（引用上下文到不了
+//     对端）、不解析菜单触发符（/ @ # 作为正文原样发送）；占位按 gone → 离线 → 旧版
+//     优先级禁用渲染（lib/remote-session 文案常量单源）；停止按钮加「对端在线」条件；
+//     挂载登记观看（session:setRemoteViewed），切换 / 卸载解除
 import { Fragment, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import {
   Bot,
@@ -72,9 +77,17 @@ import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
 import { boardOrigins } from '../../lib/board';
+import { hubSupportsMinor } from '../../lib/hub-capability';
 import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isMemberOnline } from '../../lib/member-status';
+import {
+  REMOTE_SESSION_GONE_ERROR,
+  REMOTE_SESSION_OFFLINE_ERROR,
+  REMOTE_SESSION_TOO_OLD_ERROR,
+  REMOTE_STEER_REQUIRED_MINOR,
+} from '../../lib/remote-session';
+import { useRemoteSessionHub, type RemoteSessionHubState } from '../../lib/use-remote-session-hub';
 import { IconButton } from '../ui/IconButton';
 import { InputToolbar } from './InputToolbar';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
@@ -97,6 +110,7 @@ import type {
   FileSearchOptions,
   SearchHit,
   SessionMemberInfo,
+  SessionRemoteInfo,
   SessionSummary,
   TaskSearchHit,
   TaskStatus,
@@ -259,6 +273,40 @@ function useElapsedSeconds(active: boolean): number {
   return sec;
 }
 
+/** 远端占位（编辑面位置禁用渲染）的形状：testid 挂在悬浮卡上，文案走 data-placeholder */
+interface RemotePlaceholder {
+  testid: string;
+  text: string;
+}
+
+/**
+ * 远端占位判定（远端会话 · 步 1 任务 11，设计 §9 第 7 项；文案常量单源 lib/remote-session）：
+ * 优先级 gone → 离线 → 旧版；null = 可写、正常占位。「旧版」= 不可直发且 steer 降级通道
+ * 也不可达（steer 可达时输入框保持可写——消息走降级通道，与 session.store 远端分支同口径）。
+ * gone 是摘要本地字段，不依赖 hub 快照、立即可判；离线 / 旧版需要快照——首份本地读
+ * （getStatus / getNodes）到达前状态未知，不按离线禁用（评审 Important 1：不把「还不知道」
+ * 渲染成「节点离线」——本地读毫秒级，期间可写，真离线时发送由 store 的人话兜住）。
+ */
+function resolveRemotePlaceholder(
+  remote: SessionRemoteInfo,
+  hub: RemoteSessionHubState,
+  steerPossible: boolean,
+): RemotePlaceholder | null {
+  if (remote.state === 'gone') {
+    return { testid: 'composer-remote-gone', text: REMOTE_SESSION_GONE_ERROR };
+  }
+  if (!hub.loaded) {
+    return null;
+  }
+  if (!hub.online) {
+    return { testid: 'composer-remote-offline', text: REMOTE_SESSION_OFFLINE_ERROR };
+  }
+  if (!hub.sendCapable && !steerPossible) {
+    return { testid: 'composer-remote-oldversion', text: REMOTE_SESSION_TOO_OLD_ERROR };
+  }
+  return null;
+}
+
 export function MentionInput() {
   const [menuType, setMenuType] = useState<MenuKind | null>(null);
   const [query, setQuery] = useState('');
@@ -334,6 +382,46 @@ export function MentionInput() {
   const sessionsHydrating =
     useSessionStore((s) => s.loading) && sessions.length === 0 && activeSessionId !== null;
   const inputFocusTick = useSessionStore((s) => s.inputFocusTick);
+
+  // ── 远端模式（远端会话 · 步 1 任务 11，spec §7.6 / 预览定值 §9 第 5-7 项）──
+  // 远端绑定会话渲染本地同款输入框：无工具按钮与文件导入（引用上下文到不了对端）、
+  // 不解析菜单触发符（/ @ # 作为正文原样发送——store 与主进程已处理斜杠与引用）、
+  // 占位按 gone → 离线 → 旧版 优先级禁用渲染。判定数据 = 活动会话摘要 + hub 实时
+  // 快照（useRemoteSessionHub 专用 hook：现取 + 订阅推送 + 聚焦刷新——不读
+  // useHubStore，会话视图下不新鲜，Task 10 评审查出）。
+  const activeSession = useSessionStore((s) =>
+    s.activeSessionId !== null ? (s.sessions.find((x) => x.id === s.activeSessionId) ?? null) : null,
+  );
+  const remoteInfo = activeSession?.remote ?? null;
+  const remoteMode = remoteInfo !== null;
+  const remoteHub = useRemoteSessionHub(remoteInfo);
+  // steer 降级通道可达（与 session.store 远端分支同一判定：关联非终态 out 任务〔taskId
+  // 只对非终态任务回填〕且 hub ≥ 1.12）——不可直发也保持可写，消息走降级通道
+  const steerPossible =
+    remoteInfo !== null &&
+    activeSession !== null &&
+    activeSession.delegationRole === 'out' &&
+    activeSession.taskId !== null &&
+    hubSupportsMinor(remoteHub.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR);
+  const remotePlaceholder = remoteInfo !== null ? resolveRemotePlaceholder(remoteInfo, remoteHub, steerPossible) : null;
+  const remoteBlocked = remotePlaceholder !== null;
+
+  // 观看登记（通道 session:setRemoteViewed，spec §7.5）：远端会话挂载即登记「正看着」
+  // （主进程开 500ms 拉取同步），切换 / 卸载由 cleanup 解除；同一会话绑定补齐（remote
+  // 从无到有）也触发。失败只 warn——登记是尽力而为的同步信号，不阻塞输入
+  useEffect(() => {
+    if (activeSessionId === null || !remoteMode) return undefined;
+    const id = activeSessionId;
+    void ipc.session.setRemoteViewed(id, true).catch((err: unknown) => {
+      console.warn('[MentionInput] 远端会话观看登记失败', err);
+    });
+    return () => {
+      void ipc.session.setRemoteViewed(id, false).catch((err: unknown) => {
+        console.warn('[MentionInput] 远端会话观看登记解除失败', err);
+      });
+    };
+  }, [activeSessionId, remoteMode]);
+
   // 工具条选择按钮触发信号（2026-11-05）：InputToolbar 五按钮 bump
   const mentionTrigger = useSessionStore((s) => s.mentionTrigger);
   // 按钮限定菜单的组：null=手动键入统一菜单（路径不变）
@@ -355,11 +443,14 @@ export function MentionInput() {
   // ── 停止按钮（P2 停止切片，spec 2026-11-24 §8——会话级急停唯一入口）──
   // 显隐 = activeSessionId 在场 && 非只读 && useSessionRunning（任一流 streaming
   // 或周期未闭合）；只读跟踪会话输入区整体替换（上方分支）自然不在场。
+  // 远端会话（任务 11）再加「对端在线」：对端回合一侧由对端停，主节点离线时
+  // stopAll 到不了对端——主进程对远端绑定会话走 session.stop（Task 9）。
   // Enter 仍是发送（不动现有按键处理）——停止不占用键盘路径。
   const [stopping, setStopping] = useState(false);
   const stopTimerRef = useRef<number | null>(null);
   const sessionRunning = useSessionRunning(activeSessionId);
-  const stopVisible = activeSessionId !== null && !readOnly && sessionRunning;
+  const stopVisible =
+    activeSessionId !== null && !readOnly && sessionRunning && (!remoteMode || remoteHub.online);
 
   const handleStop = (): void => {
     if (activeSessionId === null || stopping) return;
@@ -1578,10 +1669,14 @@ export function MentionInput() {
         </div>
       ) : (
       <div
+        data-testid={remotePlaceholder?.testid}
         className={`relative rounded-xl border bg-surface-2 shadow-lg dark:shadow-[0_12px_24px_-6px_rgba(0,0,0,0.55),0_4px_8px_-4px_rgba(0,0,0,0.45)] focus-within:border-focus transition-colors ${
           dragOver ? 'border-dashed border-focus' : 'border-subtle'
         }`}
         onDragEnter={(e) => {
+          // 远端模式无文件入口（评审小项 ⑤，设计 §7.5 第一道）：拖入不出强调框——
+          // 导入管线把文件复制进本机工作空间 imports/ 并插 pill，发送时才被拒
+          if (remoteMode) return;
           if (!hasFiles(e.dataTransfer)) return;
           dragDepthRef.current += 1;
           setDragOver(true);
@@ -1592,7 +1687,30 @@ export function MentionInput() {
           if (dragDepthRef.current === 0) setDragOver(false);
         }}
         onDragOver={(e) => e.preventDefault()}
-        onDrop={endDragVisual}
+        onDrop={(e) => {
+          // 卡片级 drop 的放行面收窄到「非文件 + 落点在编辑面内」（任务 13a 修复波
+          // Important 2——上一轮只看 files 的收窄把 text/uri-list 重新放行了：从
+          // VS Code 资源管理器拖入本地文件链接时 files 为空、路径在 uri-list 里，
+          // 落在底行按钮 / 内边距上 Chromium 的默认行为是导航，而主进程 will-navigate
+          // 对 file: 放行，正是要堵的那条）：
+          //   - 文件落在任何位置（含编辑面——RichComposer 自己的管线已 preventDefault +
+          //     导入，冒泡到这里再拦一次幂等）→ preventDefault；
+          //   - 非文件（文字 / URL）落在编辑面内 → 放行：编辑面的原生插入靠浏览器默认
+          //     行为（RichComposer 对非文件 drop 不 preventDefault，main 既有可用行为）；
+          //   - 非文件落在非编辑面 → preventDefault：文字在非编辑面本就没有默认行为，
+          //     拦了无损；URL 的默认行为是导航，拦掉。
+          // 早退（放行）分支也要复位拖拽视觉：dragEnter 按 types 含 Files 点亮虚线框，
+          // 而某些来源的 drop files 为空——不复位会留到下一次 onDragEnd。
+          const hasFiles = e.dataTransfer.files.length > 0;
+          const target = e.target as HTMLElement | null;
+          const inEditor = target !== null && target.closest('[role="textbox"]') !== null;
+          if (!hasFiles && inEditor) {
+            endDragVisual();
+            return;
+          }
+          e.preventDefault();
+          endDragVisual();
+        }}
         onDragEnd={endDragVisual}
       >
         {/* Kimi 式单一容器（v3）：RichComposer 编辑面无边框置顶，pill 内联取代
@@ -1614,26 +1732,49 @@ export function MentionInput() {
         )}
         <RichComposer
           ref={composerRef}
-          disabled={!activeSessionId || readOnly}
+          disabled={!activeSessionId || readOnly || remoteBlocked}
           placeholder={
-            readOnly
-              ? '会话只读'
-              : activeSessionId
-                ? '有什么可以帮你的？Enter 发送，Shift+Enter 换行'
-                : '请先选择房间'
+            remotePlaceholder !== null
+              ? remotePlaceholder.text
+              : readOnly
+                ? '会话只读'
+                : activeSessionId
+                  ? '有什么可以帮你的？Enter 发送，Shift+Enter 换行'
+                  : '请先选择房间'
           }
           ariaLabel="消息输入框"
-          onInputText={(before) => detectTrigger(before)}
+          onInputText={(before) => {
+            // 远端模式不解析菜单触发符（/ @ # 一律不触发）——触发符作为正文原样发给
+            // 对端（store 与主进程已处理斜杠与引用）；占位行的镜像 pill 路径仍需刷新
+            if (remoteMode) {
+              syncImageHint();
+              return;
+            }
+            detectTrigger(before);
+          }}
           onSegmentsChange={(segs) => {
             segsRef.current = segs;
           }}
           onNavigate={handleNavigate}
-          onPasteImage={(files) => {
-            void handlePasteImages(files);
-          }}
-          onDropFiles={(files) => {
-            void importExternalFiles(files);
-          }}
+          // 远端模式无文件入口（评审小项 ⑤ + 修复 N-1，设计 §7.5 第一道）：传空函数
+          // 而不是 undefined——RichComposer 对缺省 prop 直接放行（不 preventDefault），
+          // drop 会落到浏览器默认动作（主窗口导航到 file://…）、粘贴图片会落默认粘贴
+          // 在编辑面插 <img>。空函数让 handlePaste / handleDrop 走 preventDefault 分支
+          // 再交给 no-op——事件被取消、管线不跑
+          onPasteImage={
+            remoteMode
+              ? () => {}
+              : (files) => {
+                  void handlePasteImages(files);
+                }
+          }
+          onDropFiles={
+            remoteMode
+              ? () => {}
+              : (files) => {
+                  void importExternalFiles(files);
+                }
+          }
           onEnter={() => {
             // 菜单有可选条目：Enter = 选中高亮项（不发送）；无条目/未开：正常发送。
             // IME/Shift+Enter 守卫在 RichComposer 内
@@ -1653,16 +1794,20 @@ export function MentionInput() {
         />
         <div className="flex items-end gap-1 px-2.5 pb-2.5">
           {/* 工具按钮组（2026-12-25）：五个仅图标选择按钮 + Tooltip 悬停名称；
-              无成员按钮（标题胶囊开成员浮层）、无回形针（文件菜单底部「从电脑导入…」） */}
-          <InputToolbar disabled={!activeSessionId} />
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            data-testid="import-file-input"
-            onChange={handleImportChange}
-          />
+              无成员按钮（标题胶囊开成员浮层）、无回形针（文件菜单底部「从电脑导入…」）。
+              远端会话不挂（任务 11，spec §11：引用上下文到不了对端——文件路径、任务编号、
+              会话记录都是主节点本地的） */}
+          {!remoteMode && <InputToolbar disabled={!activeSessionId} />}
+          {!remoteMode && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              data-testid="import-file-input"
+              onChange={handleImportChange}
+            />
+          )}
           {/* 停止按钮（P2 停止切片）：底行最右端 ml-auto
               IconButton（ghost / 28px）+ Square 16/1.75，不带文字；hover 经
               className 覆盖 ghost 的 hover:text-primary 转状态红（预览合同

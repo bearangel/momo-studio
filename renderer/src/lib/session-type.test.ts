@@ -97,5 +97,8 @@ describe('isRunPanelAvailable（运行面板可得性：协作会话 + 协作型
     expect(
       isRunPanelAvailable(mk({ kind: 'task_execution', sessionType: null, members: members(0) })),
     ).toBe(false);
+    // 远端绑定会话（chat、无成员——反向锁，任务 12）：不因后续对 isRunPanelAvailable
+    // 的放宽而拿到运行面板（远端会话没有本机周期与派发链）
+    expect(isRunPanelAvailable(mk({ kind: 'chat', sessionType: null, members: members(0) }))).toBe(false);
   });
 });

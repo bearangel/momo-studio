@@ -47,6 +47,7 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertRemoteBinding } from '../../src/main/storage/sessions/remote-bindings';
 import { insertMessage, listMessagesBySession, type MessageRow } from '../../src/main/storage/messages/repo';
 import { insertTask, updateTask } from '../../src/main/storage/tasks/repo';
 import {
@@ -527,6 +528,54 @@ describe('setModelOverride 校验（报错且零写入、无系统行）', () =>
     const summaries = getSessionsForWorkspace(WS);
     expect(summaries.find((s) => s.id === roSid)?.readOnly).toBe(true);
     expect(summaries.find((s) => s.id === sid)?.readOnly).toBe(false);
+  });
+
+  it('远端绑定会话：切模型抛远端文案、零写入（即使无 out 任务）', () => {
+    const remote = createCollabSession(WS, '远端会话', { type: 'agent', instanceId: M_MOMO }).id;
+    insertRemoteBinding({
+      sessionId: remote,
+      origin: 'delegation',
+      nodeId: 'node-w',
+      groupId: 'g-1',
+      workspaceName: 'WS',
+    });
+
+    expect(() =>
+      setSessionModelOverride({ sessionId: remote, instanceIds: [M_MOMO], model: GPT }),
+    ).toThrow('远端会话的模型由对端配置决定，不能切换');
+    expect(tempRowsOf(remote)).toEqual([]);
+    expect(systemBodies(remote)).toEqual([]);
+    expect(pushed).toEqual([]);
+  });
+
+  it('远端绑定会话同时关联非终态 out 任务：抛远端文案（而不是旧的只读委派跟踪文案）；列表 readOnly=false', () => {
+    const remote = createCollabSession(WS, '远端跟踪会话', { type: 'agent', instanceId: M_MOMO }).id;
+    insertRemoteBinding({
+      sessionId: remote,
+      origin: 'delegation',
+      nodeId: 'node-w',
+      groupId: 'g-1',
+      workspaceName: 'WS',
+    });
+    const task = insertTask({
+      workspaceId: WS,
+      title: '外派任务',
+      creatorUserId: '@owner:s',
+      executionSessionId: remote,
+      status: 'in_progress',
+    });
+    updateTask(task.id, { delegationRole: 'out' });
+
+    expect(() =>
+      setSessionModelOverride({ sessionId: remote, instanceIds: [M_MOMO], model: GPT }),
+    ).toThrow('远端会话的模型由对端配置决定，不能切换');
+    expect(tempRowsOf(remote)).toEqual([]);
+    expect(systemBodies(remote)).toEqual([]);
+    expect(pushed).toEqual([]);
+
+    const summary = getSessionsForWorkspace(WS).find((s) => s.id === remote)!;
+    expect(summary.readOnly).toBe(false);
+    expect(summary.remote).not.toBeNull();
   });
 });
 

@@ -37,6 +37,8 @@ vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
   // UX rev2 ③：链卡头 agent 名解析（instanceId → agentName）
   useAgentNameByInstance: () => nameMapHolder.map,
+  // MessageFrame 的镜像头像解析（RunPanel 链卡展开体触达——桩恒 null 走哈希回落）
+  useRemoteSenderAvatar: () => null,
 }));
 // UX rev2 ②：宽度域持久化走 browser settings（hook 内消费，桩化 IPC）
 vi.mock('../../ipc/client', () => ({

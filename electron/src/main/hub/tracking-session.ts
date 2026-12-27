@@ -20,6 +20,14 @@ import { broadcastSessionListChanged } from '../im/session-service';
 import { createSession } from '../im/session-ops';
 import { outRowWorkerNodeId } from './remote-intervene-bridge';
 import type { TaskRow } from '../storage/tasks/repo';
+// 远端会话 · 步 1 任务 6：建跟踪会话时写绑定行；启动回填补升级前的绑定
+import { getDb } from '../storage/db';
+import { getWorkspace } from '../workspace/crud';
+import { getSession } from '../storage/sessions/repo';
+import {
+  getRemoteBinding,
+  insertRemoteBinding,
+} from '../storage/sessions/remote-bindings';
 
 /** 网络边界端口（唯一 mock 面）：组清单（目标节点名解析；不可达 → 标题降级） */
 export interface TrackingSessionPorts {
@@ -31,6 +39,54 @@ export interface TrackingSessionPorts {
 /** 跟踪会话标题（CONTRACT #6 简化行）：`#T-<id> · → <节点名>`；节点名缺失 → 远端节点 */
 export function trackingSessionTitle(taskId: string, nodeName: string | null): string {
   return `#${taskId} · → ${nodeName ?? '远端节点'}`;
+}
+
+/** 任务 routing 的组 id（group / node 变体带；local 路由为空串） */
+function routingGroupIdOf(task: TaskRow): string {
+  const r = task.routing;
+  return r.mode === 'group' || r.mode === 'node' ? r.groupId : '';
+}
+
+/** 任务所在工作空间的名字（工作空间缺失兜底空串，不抛） */
+function workspaceNameOf(task: TaskRow): string {
+  return getWorkspace(task.workspaceId)?.name ?? '';
+}
+
+/**
+ * 写一条委派来源的远端绑定行（幂等：已有行不动）。新建跟踪会话与复用既有
+ * （升级前建的）会话两条路径都调——重试派发会复用升级前的跟踪会话，只在新建
+ * 路径写会让这类会话永远绑不上。
+ *
+ * 只给仍存在且 kind === 'task_execution' 的会话写：`#T` 激活会把聊天会话写成
+ * 任务的 execution_session_id，绑上带本地历史的聊天会话会被四道本机闸整体闸死；
+ * 复用路径遇悬空的 execution_session_id（跟踪会话已解散但任务未置空，既有行为）
+ * 不能因为写绑定而抛错。不满足 → 记 warn、返回 false。
+ * 返回值 = 本次是否真正写入（回填按它计数，不重复查绑定行）。
+ */
+export function ensureRemoteBinding(input: {
+  sessionId: string;
+  nodeId: string | null;
+  groupId: string;
+  workspaceName: string;
+}): boolean {
+  if (getRemoteBinding(input.sessionId) !== null) return false;
+  const session = getSession(input.sessionId);
+  if (session === null || session.kind !== 'task_execution') {
+    logger.warn('远端绑定未写入：会话不存在或不是任务执行会话', {
+      sessionId: input.sessionId,
+      reason: session === null ? 'session_missing' : 'not_task_execution',
+      ...(session !== null ? { kind: session.kind } : {}),
+    });
+    return false;
+  }
+  insertRemoteBinding({
+    sessionId: input.sessionId,
+    origin: 'delegation',
+    nodeId: input.nodeId,
+    groupId: input.groupId,
+    workspaceName: input.workspaceName,
+  });
+  return true;
 }
 
 /**
@@ -45,7 +101,14 @@ export async function ensureTrackingSession(
   const task = getTask(input.taskId);
   if (task === null || task.delegationRole !== 'out') return null;
   if (task.executionSessionId !== null && task.executionSessionId !== '') {
-    return task.executionSessionId; // 幂等复用（retryDispatch 不重建）
+    // 幂等复用（retryDispatch 不重建）；升级前建的会话没有绑定行，在此补上
+    ensureRemoteBinding({
+      sessionId: task.executionSessionId,
+      nodeId: input.targetNodeId,
+      groupId: routingGroupIdOf(task),
+      workspaceName: workspaceNameOf(task),
+    });
+    return task.executionSessionId;
   }
   let nodeName: string | null = null;
   if (input.targetNodeId !== null) {
@@ -64,6 +127,14 @@ export async function ensureTrackingSession(
     kind: 'task_execution',
   });
   updateTask(task.id, { executionSessionId: session.id });
+  // 远端会话 · 步 1 §7.5：跟踪会话建好即写绑定行（origin='delegation'、对端会话
+  // id 待定位）；与新建会话同刻落库。
+  ensureRemoteBinding({
+    sessionId: session.id,
+    nodeId: input.targetNodeId,
+    groupId: routingGroupIdOf(task),
+    workspaceName: workspaceNameOf(task),
+  });
   // K10 通道接线（spec §12.1）：停留 IM 视图的侧栏即时见到新跟踪会话——
   // 不广播则用户须切走再切回（面板直连的入口可见性依赖此推送）
   broadcastSessionListChanged();
@@ -89,6 +160,57 @@ export async function backfillTrackingSessions(ports: TrackingSessionPorts): Pro
     } catch (err) {
       logger.warn('跟踪会话回填单任务失败（继续）', {
         taskId: task.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return created;
+}
+
+/**
+ * 启动对账回填（hub init）：给升级前就有的外派行执行会话补绑定行——范围是
+ * delegation_role='out'、execution_session_id 仍存在且 kind === 'task_execution'
+ * （悬空链接 / 聊天会话不进入，免得每次启动都撞外键各记一条 warn）、没有绑定行、
+ * 且执行节点能定（outRowWorkerNodeId 非 null）的任务（含终态行：对端会话仍可
+ * 继续对话）。已有绑定行不动；单行失败不断链（warn 继续）。返回实际补写行数。
+ */
+export function backfillRemoteBindings(): number {
+  const rows = getDb()
+    .prepare(
+      `SELECT t.id FROM tasks t
+        WHERE t.delegation_role = 'out'
+          AND t.execution_session_id IS NOT NULL
+          AND t.execution_session_id <> ''
+          AND EXISTS (
+            SELECT 1 FROM sessions s
+             WHERE s.id = t.execution_session_id AND s.kind = 'task_execution'
+          )
+        ORDER BY t.created_at ASC`,
+    )
+    .all() as Array<{ id: string }>;
+  let created = 0;
+  for (const r of rows) {
+    const task = getTask(r.id);
+    if (task === null) continue;
+    const sessionId = task.executionSessionId;
+    if (sessionId === null || sessionId === '') continue;
+    const nodeId = outRowWorkerNodeId(task);
+    if (nodeId === null) continue;
+    try {
+      if (
+        ensureRemoteBinding({
+          sessionId,
+          nodeId,
+          groupId: routingGroupIdOf(task),
+          workspaceName: workspaceNameOf(task),
+        })
+      ) {
+        created += 1;
+      }
+    } catch (err) {
+      logger.warn('远端会话绑定回填单任务失败（继续）', {
+        taskId: task.id,
+        sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
     }

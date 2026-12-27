@@ -6,6 +6,39 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 远端会话 · 步 1「看与说」（alpha.107 打包；2026-12-27）
+
+依据 `docs/specs/2026-12-25-remote-session-parity-design.md`（附录 B 实施期换道「数据通道从帧改为原始事件复制」、附录 B5 执行期裁定 82 条）与 `docs/plans/2026-12-25-remote-session-parity-step1.md`（分支 `feat/remote-session-parity`，快进合入 main）。
+
+### 改动
+
+- 主节点上委派任务的执行会话从只读面板（`RemoteSessionPanel` + `RemoteSteerComposer`）变成本地同款：`MessageList` + 悬浮输入框，任务结束后能在同一个会话里接着聊；旧面板 8 个文件删除。
+- 子节点是正本：新增 `session.send / stop / events` 三个应答器（hub 1.15 才转发；hub 或对端 < 1.15 时远端会话只读），出口清洗单点 `sanitizeEventForWire`——思考内容不出子节点、`steer.context` 与派发嵌套标记剥掉、载荷带 `mirror: true`，应答带 `pageMaxSeq`。
+- 主节点按事件序号（子节点 `message_events.rowid`）把原始事件复制成本地消息行：复制器 `hub/remote-session-replicator.ts`（按行 id 幂等、`status` 只朝终态走、首次同步用对端真实时间）与引擎 `hub/remote-session-engine.ts`（定位、拉取同步〔被看着时每 500ms〕、发送、停止）；迁移 100（`session_remote_bindings` / `session_remote_owners`）；直落行事件化（owner / system 行追加 `direct_body`）。
+- 渲染层远端模式：判定单源 `lib/remote-session.ts`、hub 状态 hook `lib/use-remote-session-hub.ts`（本地读先到先应用，首帧不误显离线）、成员浮层只读、名字解析、思考占位、镜像事件不触发断网检测。
+- 实施期换道：原设计的「帧」通道是给只读查看器的显示投影，当复制日志用每修一刀冒出下一处；改为原始事件复制（设计附录 B）。帧页按序号开窗的修复保留给既有「查看节点工作空间」查看器。
+- 整分支终审修复波：子节点 `session.events` 读查询改有界写法（稳态 5.9ms → 0.17ms〔20 万事件的会话〕；不采纳评审建议的 `CROSS JOIN`——被看着的会话闲置时成本随时间只增不减）、页字节上限按 UTF-8 字节；渲染层 `receiveMessage` 对新行按 `(createdAt, rowId)` 就位（首同步超 3 秒时更早的镜像行不再被追加到最近 50 行之后）；远端 `session:send` 在本机校验正文（两端共用校验单点）；hub 快照随对端切换重置。
+
+### 防线
+
+- 复制通道：按行 id 幂等、游标只在整页落库后推进、应答不成形不推进（引擎与复制器单测 + 回环集成测试 `electron/tests/hub/remote-session-loopback.test.ts`——子节点真库 + 主节点内存仓库）。
+- 出口清洗：`session.events` 应答里思考事件载荷恰为 `{ mirror: true, remoteSeq }`（单测 + 回环精确相等）。
+- 读查询：结果集与改前查询逐行等价（参照查询留在等价锁里）+ `EXPLAIN QUERY PLAN` 计划锁（`electron/tests/hub/session-server-ports.test.ts`）。
+- 导入环门禁机械化：`electron/tests/scripts/import-cycle-lock.test.ts`——环成员与环内有向边只减不增、环数 ≤ 4（源码口径四个环 38 / 8 / 3 / 2）。
+- 事件类型并集两端同步锁 `electron/tests/storage/messages/event-type-sync.test.ts`；归属审计锁覆盖迁移 100 的两张新表；开机清扫跳过 `source='hub'` 的行（变异自证）。
+
+### 验证
+
+- 合并门禁（2026-12-27 在 alpha.107 打包提交上取数——快进合并、树与分支顶端相同，先重建 dist，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 845 文件 / 10633 用例〔842 文件 / 10613 用例通过，3 文件 / 20 用例为平台条件跳过；零失败〕、renderer 338 文件 / 5677 用例全绿；导入环 38 / 8 / 3 / 2；真实库只读核对前后一致、无孤儿 worker。
+- 整分支终审（With fixes → 一波修复 → 范围内复审全部已修、无新的 Critical / Important）；消费面矩阵 `.omo/feature-matrices/2026-12-25-remote-session-parity.md`（W5 已回填自动化证据，真机列待验；gitignored）。
+
+### 已知限制与待负责人
+
+- **hub 1.15 尚未发布**：hub 不透传 `session.*`，远端会话在真机上恒只读；真机验收（隔离实例界面、长会话首同步超 3 秒后的时间线顺序、被看着的大会话期间子节点主进程 CPU、对端离线时的头部胶囊节点名、Windows 实机）待 hub 1.15 之后做。
+- 子节点读查询：追平阶段的每页与「单条巨型消息在流式时」仍是 O(本会话事件数)（一次性 / 与改前同级）；依赖「同一消息内 seq 与 rowid 同向」（三处写者都经 `nextSeqForMessage` 追加）。
+- 步 2（请求转发）与步 3（直接新建）尚未开始；帧聚合器 `ext` 能力（零消费者）保留到步 2 / 步 3 的设计定去留。
+- 其余已知限制见设计 §11（同步靠主节点每 500ms 拉取、对端团队会话里子 agent 回复平铺、`locate` 标题兜底选错后 `gone` 无自愈、镜像行参与启动期压缩快照回填等）。
+
 ## [未发布] — 沙箱自启动保护清单扩充（fish 函数 / 补全、curlrc、inputrc；2026-12-26）
 
 依据 `docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md`（七项待定事项第 2 项「自启动清单是否扩」的 2026-12-26 负责人裁定）与 `docs/plans/2026-12-26-sandbox-autostart-list-expand.md`。

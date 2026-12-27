@@ -32,6 +32,7 @@ import { formatHHmm } from '../../lib/time';
 import { isReceiptRow } from '../../lib/receipt-meta';
 import type { ImMessage } from '../../ipc/types';
 import { useStreamStore } from '../../stores/stream.store';
+import { useRemoteSenderAvatar } from '../../lib/useBotNames';
 import { avatarEmoji, shortName } from './avatars';
 import { ReceiptRow } from './ReceiptRow';
 import {
@@ -105,6 +106,9 @@ function RowFrame({ message, group, senderName, isFirst, isLast, children }: Gro
   children: ReactNode;
 }): JSX.Element {
   const single = isFirst && isLast;
+  // 镜像行头像（任务 12，设计 §7.7）：远端发送者取本地同 slug 成员的 iconEmoji，
+  // 取不到回落 avatarEmoji 的稳定哈希——hook 先于任何条件渲染（rules of hooks）
+  const senderAvatar = useRemoteSenderAvatar(group.sender);
   return (
     <div
       data-ml-row
@@ -116,7 +120,7 @@ function RowFrame({ message, group, senderName, isFirst, isLast, children }: Gro
     >
       {isFirst ? (
         <div className="w-8 h-8 shrink-0 rounded-full bg-surface-2 flex items-center justify-center text-base select-none">
-          {avatarEmoji(group.sender)}
+          {senderAvatar ?? avatarEmoji(group.sender)}
         </div>
       ) : (
         /* 头像列占位（不设固定高度——行高由内容列决定，组内行自然流动） */

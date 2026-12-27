@@ -11,7 +11,7 @@
 //
 // 覆盖：098 终态库上的真实升级路径（64 → 66，两工具紧跟 create_task）、
 // 非目标行零改动、重复重放幂等、冻结名单与 ALL_BUILTIN_TOOLS 全集一致（含顺序——
-// 顺序即落库顺序）且逐字等于「098 的 64 项 + update_task / cancel_task」、099 注册为末位迁移、
+// 顺序即落库顺序）且逐字等于「098 的 64 项 + update_task / cancel_task」、099 注册在迁移链中、
 // YAML 与冻结名单一致且版本 2.7.0。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -135,9 +135,9 @@ describe('migration 099 Momo 看板任务修改 / 取消工具回填（64 → 66
     expect(MOMO_TASK_EDIT_ALL_BUILTIN_TOOL_REFS[idx + 1]).toBe('cancel_task');
   });
 
-  it('用例 E：099 注册为顺延迁移（末位哨兵）', () => {
+  it('用例 E：099 注册在迁移链中（末位哨兵已随迁移 100 移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(99);
+    expect(versions).toContain(99);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

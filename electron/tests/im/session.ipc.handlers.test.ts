@@ -23,6 +23,8 @@ const {
   agentCrudMocks,
   workspaceCrudMocks,
   tasksRepoMocks,
+  remoteBindingsMocks,
+  remoteSummaryMocks,
 } = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
   const newSessionRow = {
@@ -44,14 +46,25 @@ const {
       getSessionsForWorkspace: vi.fn<() => unknown[]>(() => []),
       createQuickSession: vi.fn<() => unknown>(() => ({ ...newSessionRow })),
       createCollabSession: vi.fn<() => unknown>(() => ({ ...newSessionRow })),
+      updateEmptySessionTarget: vi.fn<() => unknown>(() => ({ ...newSessionRow })),
       renameSession: vi.fn<() => void>(() => undefined),
       deleteSessionOp: vi.fn<() => void>(() => undefined),
       getSessionMembersInfo: vi.fn<() => unknown[]>(() => []),
       // 2026-12-01 团队作用域：toSummary 的团队名点查（挂团会话才非 null）
       lookupTeamName: vi.fn<(teamId: string | null) => string | null>(() => null),
+      lookupGroupName: vi.fn<(groupId: string | null) => string | null>(() => null),
     },
     sessionServiceMocks: {
       sendUserMessage: vi.fn(),
+      handleSessionCommand: vi.fn(),
+    },
+    // 远端会话 · 步 1 任务 6：绑定表与摘要投影是 DB 边界（真实 SQL 语义由
+    // remote-session-summary.test.ts 对真实 SQLite 锁定，此处 mock 边界）
+    remoteBindingsMocks: {
+      isRemoteBoundSession: vi.fn<(sessionId: string) => boolean>(() => false),
+    },
+    remoteSummaryMocks: {
+      remoteInfoOf: vi.fn<(sessionId: string) => unknown>(() => null),
     },
     sessionsRepoMocks: {
       getSession: vi.fn<() => unknown>(() => null),
@@ -124,9 +137,18 @@ vi.mock('../../src/main/im/markdown-exporter', () => exporterMocks);
 vi.mock('../../src/main/agent/crud', () => agentCrudMocks);
 vi.mock('../../src/main/workspace/crud', () => workspaceCrudMocks);
 vi.mock('../../src/main/storage/tasks/repo', () => tasksRepoMocks);
+vi.mock('../../src/main/storage/sessions/remote-bindings', () => remoteBindingsMocks);
+vi.mock('../../src/main/im/remote-session-summary', () => remoteSummaryMocks);
 
-import { registerSessionIpcHandlers, sanitizeMessageContext } from '../../src/main/im/session.ipc.handlers';
+import {
+  registerSessionIpcHandlers,
+  sanitizeMessageContext,
+  setRemoteSessionHooks,
+} from '../../src/main/im/session.ipc.handlers';
+import { SESSION_ERROR_TEXT } from '../../src/main/hub/session-server';
+import { SESSION_SEND_BODY_MAX } from '../../src/main/hub/session-wire';
 import { NoDefaultAgentError } from '../../src/main/im/session-ops';
+import { logger } from '../../src/main/logger';
 import type { SessionRow } from '../../src/main/storage/sessions/repo';
 import type { MessageRow } from '../../src/main/storage/messages/repo';
 
@@ -168,6 +190,22 @@ const msgRow: MessageRow = {
   rowId: 7,
 };
 
+/** 截出从 `name(` 起按圆括号计数到闭合的整段调用文本；找不到 → 空串 */
+function extractCallExpression(src: string, name: string): string {
+  const at = src.indexOf(`${name}(`);
+  if (at < 0) return '';
+  const open = at + name.length;
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '(') depth += 1;
+    else if (src[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return src.slice(at, i + 1);
+    }
+  }
+  return '';
+}
+
 beforeEach(() => {
   ipcHandlers.clear();
   Object.values(sessionOpsMocks).forEach((m) => m.mockClear());
@@ -182,6 +220,12 @@ beforeEach(() => {
   Object.values(agentCrudMocks).forEach((m) => m.mockClear());
   Object.values(workspaceCrudMocks).forEach((m) => m.mockClear());
   Object.values(tasksRepoMocks).forEach((m) => m.mockClear());
+  Object.values(remoteBindingsMocks).forEach((m) => m.mockClear());
+  remoteBindingsMocks.isRemoteBoundSession.mockReset();
+  remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => false);
+  Object.values(remoteSummaryMocks).forEach((m) => m.mockClear());
+  vi.mocked(logger.warn).mockClear();
+  setRemoteSessionHooks(null);
   registerSessionIpcHandlers();
 });
 
@@ -198,6 +242,7 @@ describe('session/ipc.handlers 注册', () => {
       'session:getMessages',
       'session:loadOlder',
       'session:exportMessages',
+      'session:setRemoteViewed',
     ];
     for (const ch of expected) expect(ipcHandlers.has(ch), ch).toBe(true);
     // 泛化 session:create 退役零残留锁（spec §5）
@@ -276,6 +321,8 @@ describe('session:createQuick handler', () => {
       // 团队名点查——mock 的 lookupTeamName 恒 null（快速会话 teamId 本就为 null）
       teamId: null,
       teamName: null,
+      // 远端会话 · 步 1 任务 6：本地会话 remote 投影为 null
+      remote: null,
       members: [
         { instanceId: 'inst-default', agentName: '默认Agent', iconEmoji: '🤖', isLeader: true, lastRunning: true, vision: false },
       ],
@@ -1130,5 +1177,371 @@ describe('session:getMessageToolResults（wire 截断第二刀）', () => {
     };
     expect(res.results).toEqual([{ seq: 0, callId: 'k1', result: '原始结果' }]);
     expect(() => ipcHandlers.get('session:getMessageToolResults')!({} as never, null)).toThrow('参数非法');
+  });
+});
+
+// ─── 远端会话 · 步 1 任务 6：toSummary 的 remote 投影与 updateTarget / command 闸 ───
+
+describe('远端会话：updateTarget / command 闸与 toSummary.remote', () => {
+  it('session:updateTarget：绑定会话抛「远端会话不能更换对象」，不触达 updateEmptySessionTarget', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValueOnce(true);
+
+    await expect(
+      ipcHandlers.get('session:updateTarget')!({} as never, 'sess-remote', {
+        type: 'agent',
+        instanceId: 'inst-1',
+      }),
+    ).rejects.toThrow('远端会话不能更换对象');
+    expect(remoteBindingsMocks.isRemoteBoundSession).toHaveBeenCalledWith('sess-remote');
+    expect(sessionOpsMocks.updateEmptySessionTarget).not.toHaveBeenCalled();
+  });
+
+  it('session:updateTarget：未绑定会话照常委托 updateEmptySessionTarget 并返回 SessionSummary', async () => {
+    sessionOpsMocks.updateEmptySessionTarget.mockReturnValueOnce({ ...sessionRow, id: 'sess-target' });
+
+    const res = await ipcHandlers.get('session:updateTarget')!({} as never, 'sess-target', {
+      type: 'agent',
+      instanceId: 'inst-1',
+    });
+
+    expect(sessionOpsMocks.updateEmptySessionTarget).toHaveBeenCalledWith('sess-target', {
+      type: 'agent',
+      instanceId: 'inst-1',
+    });
+    expect(res).toMatchObject({ id: 'sess-target', remote: null });
+  });
+
+  it('session:command：绑定会话抛「远端会话不支持斜杠命令」，不触达 handleSessionCommand', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValueOnce(true);
+
+    await expect(
+      ipcHandlers.get('session:command')!({} as never, 'sess-remote', 'compact'),
+    ).rejects.toThrow('远端会话不支持斜杠命令');
+    expect(remoteBindingsMocks.isRemoteBoundSession).toHaveBeenCalledWith('sess-remote');
+    expect(sessionServiceMocks.handleSessionCommand).not.toHaveBeenCalled();
+  });
+
+  it('session:command：未绑定会话照常委托 handleSessionCommand', async () => {
+    sessionServiceMocks.handleSessionCommand.mockResolvedValueOnce({ ok: true, message: '已压缩' });
+
+    const res = await ipcHandlers.get('session:command')!({} as never, 'sess-1', 'compact');
+
+    expect(sessionServiceMocks.handleSessionCommand).toHaveBeenCalledWith({
+      sessionId: 'sess-1',
+      command: 'compact',
+    });
+    expect(res).toEqual({ ok: true, message: '已压缩' });
+  });
+
+  it('toSummary 带 remote 投影：remoteInfoOf 返回非空时照带（与 getSessionsForWorkspace 同源）', async () => {
+    const remote = {
+      origin: 'delegation' as const,
+      groupId: 'g-1',
+      nodeId: 'node-w',
+      nodeName: '研发工作站',
+      workspaceName: 'WS',
+      state: 'live' as const,
+      agents: [{ slug: 'momo', name: 'Momo', isLeader: true, modelName: 'glm-4.7' }],
+    };
+    remoteSummaryMocks.remoteInfoOf.mockReturnValueOnce(remote);
+    sessionOpsMocks.createQuickSession.mockReturnValueOnce({ ...sessionRow, id: 'sess-remote-q' });
+
+    const res = await ipcHandlers.get('session:createQuick')!({} as never, 'ws-1');
+
+    expect(remoteSummaryMocks.remoteInfoOf).toHaveBeenCalledWith('sess-remote-q');
+    expect(res).toMatchObject({ remote });
+  });
+
+  it('nodeName provider 装配锁：数据源是 hubGetPresenceNodes()，按 nodeId 找、取 nodeName', () => {
+    const ipcSrc = fsSync.readFileSync(
+      path.join(__dirname, '../../src/main/ipc/index.ts'),
+      'utf-8',
+    );
+    const call = extractCallExpression(ipcSrc, 'setRemoteNodeNameProvider');
+    expect(call).not.toBe('');
+    expect(call).toContain('hubGetPresenceNodes()');
+    expect(call).toContain('.find(');
+    expect(call).toContain('nodeId');
+    expect(call).toContain('.nodeName');
+  });
+});
+
+// ─── 远端会话 · 步 1 任务 9：发送 / 读取 / 解散 / 急停 / 观看登记的远端分支 ───
+
+function makeRemoteHooks() {
+  return {
+    prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => {}),
+    send: vi.fn<
+      (sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>
+    >(async () => ({})),
+    setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+  };
+}
+
+describe('远端会话：session:send 远端分支', () => {
+  it('绑定会话 → 不调 sendUserMessage、调 hooks.send，返回 { readOnly:false }', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValueOnce(true);
+    const hooks = makeRemoteHooks();
+    hooks.send.mockResolvedValueOnce({ mode: 'steer' });
+    setRemoteSessionHooks(hooks);
+
+    const res = await ipcHandlers.get('session:send')!(
+      {} as never,
+      'sess-remote',
+      '你好',
+      ['inst-1'],
+    );
+
+    expect(res).toEqual({ readOnly: false });
+    expect(hooks.send).toHaveBeenCalledWith('sess-remote', '你好');
+    expect(sessionServiceMocks.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it('绑定会话带 context（任意非空对象）→ 抛不支持引用，不调 hooks.send（空对象不算引用）', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '看文件', undefined, {
+        anything: 1,
+      }),
+    ).rejects.toThrow('远端会话暂不支持引用，请只发文字');
+    expect(hooks.send).not.toHaveBeenCalled();
+    expect(sessionServiceMocks.sendUserMessage).not.toHaveBeenCalled();
+
+    const res = await ipcHandlers.get('session:send')!(
+      {} as never,
+      'sess-remote',
+      '纯文字',
+      undefined,
+      {},
+    );
+    expect(res).toEqual({ readOnly: false });
+    expect(hooks.send).toHaveBeenCalledWith('sess-remote', '纯文字');
+  });
+
+  it('未绑定会话 → 仍走 sendUserMessage（行为不变）、不调 hooks', async () => {
+    sessionServiceMocks.sendUserMessage.mockResolvedValueOnce({ readOnly: false });
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    const res = await ipcHandlers.get('session:send')!({} as never, 'sess-1', '你好');
+
+    expect(res).toEqual({ readOnly: false });
+    expect(sessionServiceMocks.sendUserMessage).toHaveBeenCalledWith({
+      sessionId: 'sess-1',
+      body: '你好',
+      mentionedInstanceIds: undefined,
+    });
+    expect(hooks.send).not.toHaveBeenCalled();
+  });
+
+  // 终审修复波 F6：正文校验单点（hub/session-wire 的 validateSessionSendBody）——主节点在
+  // 发 RPC 之前本机拒绝，不再让空白 / 超限的正文白跑一次 RPC、把子节点的原话显示在输入框上方
+  it('绑定会话正文非法（全空白 / 超 32 KiB / 汉字按 UTF-8 字节超限）→ 本机人话拒绝、与子节点应答器同文；不调 hooks.send（零 RPC、零落库）', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '  \n\t '),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyInvalid);
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', 'a'.repeat(SESSION_SEND_BODY_MAX + 1)),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyTooLarge);
+    // 上限按 UTF-8 字节：10923 个汉字 = 32769 字节
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '汉'.repeat(10923)),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyTooLarge);
+    expect(hooks.send).not.toHaveBeenCalled();
+    expect(sessionServiceMocks.sendUserMessage).not.toHaveBeenCalled();
+
+    // 合法正文（上限处：32768 个 ASCII）→ 照常走 hooks.send
+    const atMax = 'a'.repeat(SESSION_SEND_BODY_MAX);
+    const res = await ipcHandlers.get('session:send')!({} as never, 'sess-remote', atMax);
+    expect(res).toEqual({ readOnly: false });
+    expect(hooks.send).toHaveBeenCalledTimes(1);
+    expect(hooks.send).toHaveBeenCalledWith('sess-remote', atMax);
+  });
+
+  it('绑定会话正文非法先于「通道未装配」报错（输入校验不依赖装配状态）', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    setRemoteSessionHooks(null);
+    await expect(
+      ipcHandlers.get('session:send')!({} as never, 'sess-remote', '   '),
+    ).rejects.toThrow(SESSION_ERROR_TEXT.bodyInvalid);
+  });
+});
+
+describe('远端会话：session:getMessages / loadOlder 远端分支', () => {
+  it('绑定会话 getMessages → 先 await hooks.prepare 再读本地', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValueOnce(true);
+    const hooks = makeRemoteHooks();
+    const order: string[] = [];
+    hooks.prepare.mockImplementation(async () => {
+      order.push('prepare');
+    });
+    messagesRepoMocks.listRecentMessagesBySession.mockImplementationOnce(() => {
+      order.push('read');
+      return [msgRow];
+    });
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map());
+    setRemoteSessionHooks(hooks);
+
+    await ipcHandlers.get('session:getMessages')!({} as never, 'sess-remote');
+
+    expect(hooks.prepare).toHaveBeenCalledWith('sess-remote');
+    expect(order).toEqual(['prepare', 'read']);
+  });
+
+  it('未绑定会话 getMessages → 不调 hooks.prepare', async () => {
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1');
+
+    expect(hooks.prepare).not.toHaveBeenCalled();
+  });
+
+  it('绑定会话 loadOlder → 只翻本地行、不调任何 hook；本地翻完回空页', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+    messagesRepoMocks.listOlderMessages.mockReturnValueOnce([]);
+
+    const res = await ipcHandlers.get('session:loadOlder')!(
+      {} as never,
+      'sess-remote',
+      { createdAt: 500, rowId: 100 },
+      50,
+    );
+
+    expect(messagesRepoMocks.listOlderMessages).toHaveBeenCalledWith(
+      'sess-remote',
+      { createdAt: 500, rowId: 100 },
+      50,
+    );
+    expect(res).toEqual({ messages: [], eventsByMessage: {}, hasMore: false });
+    expect(hooks.prepare).not.toHaveBeenCalled();
+    expect(hooks.send).not.toHaveBeenCalled();
+    expect(hooks.setViewed).not.toHaveBeenCalled();
+  });
+});
+
+describe('远端会话：session:delete 退订与装配', () => {
+  it('绑定会话 delete → 先 setViewed(false)、再停流、再删行', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    const stopSessionStreams = vi.fn<(sessionId: string) => void>();
+    const order: string[] = [];
+    hooks.setViewed.mockImplementation(() => {
+      order.push('setViewed');
+    });
+    stopSessionStreams.mockImplementation(() => {
+      order.push('stopStreams');
+    });
+    sessionOpsMocks.deleteSessionOp.mockImplementation(() => {
+      order.push('delete');
+    });
+    setRemoteSessionHooks(hooks);
+    registerSessionIpcHandlers({ stopSessionStreams });
+
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
+
+    expect(res).toEqual({ ok: true });
+    expect(hooks.setViewed).toHaveBeenCalledWith('sess-remote', false);
+    expect(order).toEqual(['setViewed', 'stopStreams', 'delete']);
+  });
+
+  it('绑定会话 delete：setViewed 抛错只 warn、不挡删除', async () => {
+    remoteBindingsMocks.isRemoteBoundSession.mockReturnValue(true);
+    const hooks = makeRemoteHooks();
+    hooks.setViewed.mockImplementation(() => {
+      throw new Error('退订失败');
+    });
+    setRemoteSessionHooks(hooks);
+
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
+
+    expect(res).toEqual({ ok: true });
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ sessionId: 'sess-remote', error: '退订失败' }),
+    );
+  });
+
+  it('未绑定会话 delete → 不调 hooks', async () => {
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await ipcHandlers.get('session:delete')!({} as never, 'sess-1');
+
+    expect(hooks.setViewed).not.toHaveBeenCalled();
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-1');
+  });
+
+  it('session:setRemoteViewed → hooks.setViewed(sessionId, viewed)', async () => {
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', true);
+    await ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', false);
+
+    expect(hooks.setViewed).toHaveBeenNthCalledWith(1, 's1', true);
+    expect(hooks.setViewed).toHaveBeenNthCalledWith(2, 's1', false);
+  });
+
+  it('session:setRemoteViewed 参数非法 → 抛错且不调 hooks', async () => {
+    const hooks = makeRemoteHooks();
+    setRemoteSessionHooks(hooks);
+
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, '', true),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 42 as never, true),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', 'yes' as never),
+    ).rejects.toThrow('session:setRemoteViewed 参数非法');
+    expect(hooks.setViewed).not.toHaveBeenCalled();
+  });
+
+  it('session:setRemoteViewed 钩子未装配 → 抛「远端会话通道未装配」', async () => {
+    setRemoteSessionHooks(null);
+    await expect(
+      ipcHandlers.get('session:setRemoteViewed')!({} as never, 's1', true),
+    ).rejects.toThrow('远端会话通道未装配');
+  });
+
+  it('装配源码锁：ipc/index.ts 装 setRemoteSessionHooks（绑 remoteSessionEngine 方法）与急停远端依赖', () => {
+    const ipcSrc = fsSync.readFileSync(
+      path.join(__dirname, '../../src/main/ipc/index.ts'),
+      'utf-8',
+    );
+    const hooksCall = extractCallExpression(ipcSrc, 'setRemoteSessionHooks');
+    expect(hooksCall).not.toBe('');
+    expect(hooksCall).toContain('remoteSessionEngine()');
+    expect(hooksCall).toContain('.prepare(');
+    expect(hooksCall).toContain('.send(');
+    expect(hooksCall).not.toContain('.stop(');
+    expect(hooksCall).toContain('.onViewed(');
+
+    const interruptCall = extractCallExpression(ipcSrc, 'registerInterruptIpc');
+    expect(interruptCall).not.toBe('');
+    expect(interruptCall).toContain('remoteStop');
+    expect(interruptCall).toContain('remoteSessionEngine()');
+    expect(interruptCall).toContain('.stop(');
+    expect(interruptCall).toContain('isRemoteSession');
+    expect(interruptCall).toContain('isRemoteBoundSession');
+
+    // 裁定：interrupt-ipc 不 import im/*（远端停止走依赖注入）
+    const interruptSrc = fsSync.readFileSync(
+      path.join(__dirname, '../../src/main/agent/interrupt-ipc.ts'),
+      'utf-8',
+    );
+    expect(interruptSrc).not.toMatch(/\bfrom\s*['"][^'"]*\/im\//);
   });
 });

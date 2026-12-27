@@ -12,7 +12,13 @@
 // Task 11（2026-11-26-autonomous-leader-continuous-reply §7.4）：动作簇整组
 // 一份时，复制文本取整组正文——copyText 可选参数缺省 message.body（既有
 // 调用点零变化）。
+// 远端会话（任务 12，设计 §7.7）：撤回是本机的整组事务——镜像行撤的是对端
+// 的数据，远端会话整组不渲染撤回入口（复制照常）。canUndo 的全部计算点
+// （AgentReplyGroup 等待 / 已结束两个挂载点、AgentStreamBubble 终态挂载点）
+// 都经本组件出闸，判定单源 lib/remote-session。
+import { useSessionStore } from '../../stores/session.store';
 import type { ImMessage } from '../../ipc/types';
+import { isRemoteSession } from '../../lib/remote-session';
 import { CopyButton } from '../ui/CopyButton';
 import { TurnUndoButton } from './TurnUndoButton';
 
@@ -25,9 +31,14 @@ interface Props {
 }
 
 export function BubbleToolbar({ message, canUndo, copyText }: Props) {
+  // 远端闸：消息所属会话带 remote 投影 → 撤回入口不渲染（布尔 selector，翻转才重渲染；
+  // sessions 未载入的轻量语境按非远端处理——?. 兜底）
+  const remoteSession = useSessionStore((s) =>
+    isRemoteSession(s.sessions?.find((x) => x.id === message.sessionId)),
+  );
   return (
     <div className="ml-auto flex items-center gap-1.5" data-testid="bubble-toolbar">
-      {canUndo && <TurnUndoButton message={message} />}
+      {canUndo && !remoteSession && <TurnUndoButton message={message} />}
       <CopyButton text={copyText ?? message.body} className="hover:border-strong hover:text-primary" />
     </div>
   );

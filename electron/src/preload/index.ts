@@ -509,6 +509,9 @@ const api: ApiSurface = {
       invoke<{ filename: string; content: string }>('session:exportMessages', sessionId, limit),
     // 三级中断·会话级急停（spec 2026-10-13 §7.5）：全部流 + 全链 + 待投递回执清空
     stopAll: (sessionId: string) => invoke('session:stopAll', { sessionId }),
+    // 远端会话观看登记（远端会话 · 步 1）：界面上正看着 / 不再看着该会话
+    setRemoteViewed: (sessionId: string, viewed: boolean) =>
+      invoke('session:setRemoteViewed', sessionId, viewed),
     // 置顶切换（spec 2026-10-22 §7）：true=写时间戳 / false=取消。handler 同址在
     // im/session-group.ipc.handlers.ts（与分组校验耦合，通道名属 session 命名空间）
     setPinned: (sessionId: string, pinned: boolean) => invoke('session:setPinned', sessionId, pinned),

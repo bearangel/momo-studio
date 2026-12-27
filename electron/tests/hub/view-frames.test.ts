@@ -11,6 +11,7 @@
 //   tail 伴生    aggregateTail 输出 openStarts（未终态帧 → 帧首 rowid）
 import { beforeEach, describe, expect, it } from 'vitest';
 import { aggregateFrames, aggregateTail, type FrameEventRow } from '../../src/main/hub/view-frames';
+import { aggregateFramesDetailed } from '../../src/main/hub/view-frames';
 
 let rowSeq = 0;
 beforeEach(() => { rowSeq = 0; });
@@ -339,5 +340,232 @@ describe('aggregateTail 伴生输出', () => {
     expect(openStarts.get('c1')).toBe(rows[1]!.seq);
     expect(openStarts.has('mB')).toBe(false);
     expect(frames.filter((f) => f.streaming)).toHaveLength(1);
+  });
+});
+
+describe('帧增量（ext）', () => {
+  it('ext 缺省：既有帧对象逐字段不变，无新帧种、无新字段键；firstRowids 旁路覆盖每个帧', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', messageId: 'mThink', source: 'local', payload: { delta: '秘密思考' } }),
+      row({ eventType: 'text_delta', messageId: 'm1', source: 'local', payload: { delta: '你' } }),
+      row({ eventType: 'text_delta', messageId: 'm1', source: 'local', payload: { delta: '好' } }),
+      row({ eventType: 'final', messageId: 'm1', source: 'local', payload: { status: 'done' } }),
+      row({ eventType: 'tool_call_start', messageId: 'm1', source: 'local', payload: { callId: 'c1', toolName: 'bash', args: 'ls' } }),
+      row({ eventType: 'tool_call_result', messageId: 'm1', source: 'local', payload: { callId: 'c1', result: 'ok', success: true } }),
+      row({ eventType: 'steer', messageId: 'm1', source: 'local', payload: { body: '插话' } }),
+      row({ eventType: 'direct_body', messageId: 'mO', sender: 'owner', source: 'hub', payload: { body: '问' } }),
+      row({ eventType: 'direct_body', messageId: 'mS', sender: 'system', source: 'local', payload: { body: '【发起方指令】x' } }),
+    ];
+    const expected = [
+      { frameId: 'm1', seq: rows[2]!.seq, at: rows[2]!.at, role: 'assistant', kind: 'text', content: '你好' },
+      {
+        frameId: 'c1', seq: rows[5]!.seq, at: rows[5]!.at, role: 'assistant', kind: 'tool',
+        tool: { name: 'bash', argsExcerpt: 'ls', result: 'ok', success: true },
+      },
+      {
+        frameId: `m1:steer:${rows[6]!.seq}`, seq: rows[6]!.seq, at: rows[6]!.at,
+        role: 'user', kind: 'steer', content: '插话',
+      },
+      { frameId: 'mO', seq: rows[7]!.seq, at: rows[7]!.at, role: 'user', kind: 'user', content: '问' },
+      { frameId: 'mS', seq: rows[8]!.seq, at: rows[8]!.at, role: 'assistant', kind: 'text', content: '【发起方指令】x' },
+    ];
+    const frames = aggregateFrames(rows);
+    expect(frames).toEqual(expected);
+    expect(aggregateFrames(rows, { ext: false })).toEqual(expected);
+    expect(aggregateTail(rows).frames).toEqual(expected);
+
+    for (const f of frames) {
+      expect(f.kind).not.toBe('message');
+      expect(f.kind).not.toBe('thinking');
+      const keys = Object.keys(f);
+      for (const k of ['messageId', 'senderSlug', 'senderName', 'origin', 'system', 'status', 'error', 'firstRowid']) {
+        expect(keys).not.toContain(k);
+      }
+      expect(JSON.stringify(f)).not.toContain('秘密思考');
+    }
+
+    const firstRowidByFrame: Record<string, number> = {
+      m1: rows[1]!.seq,
+      c1: rows[4]!.seq,
+      [`m1:steer:${rows[6]!.seq}`]: rows[6]!.seq,
+      mO: rows[7]!.seq,
+      mS: rows[8]!.seq,
+    };
+    const tail = aggregateTail(rows);
+    expect(tail.firstRowids.size).toBe(expected.length);
+    for (const [frameId, firstRowid] of Object.entries(firstRowidByFrame)) {
+      expect(tail.firstRowids.get(frameId)).toBe(firstRowid);
+    }
+    const detailed = aggregateFramesDetailed(rows);
+    expect(detailed).toHaveLength(expected.length);
+    for (const [i, f] of detailed.entries()) {
+      const { firstRowid, ...wire } = f;
+      expect(firstRowid).toBe(firstRowidByFrame[wire.frameId]);
+      expect(wire).toEqual(expected[i]);
+    }
+  });
+
+  it('ext 打开：thinking_delta → text_delta → final 产 message / thinking 帧，思考正文不外泄', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', payload: { delta: '秘密思考片段' } }),
+      row({ eventType: 'text_delta', payload: { delta: '回答' } }),
+      row({ eventType: 'final', payload: { status: 'done' } }),
+    ];
+    const frames = aggregateFrames(rows, { ext: true });
+    const message = frames.find((f) => f.kind === 'message');
+    const thinking = frames.find((f) => f.kind === 'thinking');
+    if (message === undefined) throw new Error('缺 message 帧');
+    if (thinking === undefined) throw new Error('缺 thinking 帧');
+    expect(message).toMatchObject({ frameId: 'msg:m1', messageId: 'm1', status: 'done', role: 'assistant' });
+    expect('content' in message).toBe(false);
+    expect(thinking).toMatchObject({
+      frameId: 'think:m1', messageId: 'm1', streaming: false, seq: rows[0]!.seq, role: 'assistant',
+    });
+    expect('content' in thinking).toBe(false);
+    for (const f of frames) expect(JSON.stringify(f)).not.toContain('秘密思考片段');
+  });
+
+  it('ext 打开：思考后出正文但无 final → message 帧 streaming、thinking 帧 streaming=false，思考帧仍在 openStarts', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', payload: { delta: '想' } }),
+      row({ eventType: 'text_delta', payload: { delta: '正文' } }),
+    ];
+    const { frames, openStarts } = aggregateTail(rows, { ext: true });
+    const message = frames.find((f) => f.kind === 'message');
+    const thinking = frames.find((f) => f.kind === 'thinking');
+    expect(message?.status).toBe('streaming');
+    expect(thinking?.streaming).toBe(false);
+    // 未终态的思考帧恒进 openStarts（否则正文开始后思考事件滑出重读窗口）
+    expect(openStarts.get('think:m1')).toBe(rows[0]!.seq);
+  });
+
+  it('ext 打开：只有 thinking_delta → thinking 帧 streaming=true 且 openStarts 锚定首条思考事件；终态后不再进 openStarts', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', payload: { delta: '想一' } }),
+      row({ eventType: 'thinking_delta', payload: { delta: '想二' } }),
+    ];
+    const tail = aggregateTail(rows, { ext: true });
+    const message = tail.frames.find((f) => f.kind === 'message');
+    const thinking = tail.frames.find((f) => f.kind === 'thinking');
+    expect(message?.status).toBe('streaming');
+    expect(thinking?.streaming).toBe(true);
+    expect(thinking?.seq).toBe(rows[1]!.seq);
+    expect(tail.firstRowids.get('think:m1')).toBe(rows[0]!.seq);
+    expect(tail.firstRowids.get('msg:m1')).toBe(rows[0]!.seq);
+    expect(tail.openStarts.get('think:m1')).toBe(rows[0]!.seq);
+
+    const terminalRows = [
+      row({ eventType: 'thinking_delta', payload: { delta: '想一' } }),
+      row({ eventType: 'thinking_delta', payload: { delta: '想二' } }),
+      row({ eventType: 'final', payload: { status: 'done' } }),
+    ];
+    const terminalTail = aggregateTail(terminalRows, { ext: true });
+    expect(terminalTail.frames.find((f) => f.kind === 'thinking')?.streaming).toBe(false);
+    expect(terminalTail.openStarts.has('think:m1')).toBe(false);
+    expect(terminalTail.openStarts.has('msg:m1')).toBe(false);
+  });
+
+  it('ext 打开：final failed 带 error 进 message 帧；status_change 终态同口径；未知 status 回落 done', () => {
+    const failedRows = [
+      row({ eventType: 'text_delta', payload: { delta: '半截' } }),
+      row({ eventType: 'final', payload: { status: 'failed', error: '模型未配置' } }),
+    ];
+    const failed = aggregateFrames(failedRows, { ext: true }).find((f) => f.kind === 'message');
+    expect(failed).toMatchObject({ frameId: 'msg:m1', status: 'failed', error: '模型未配置' });
+
+    const abortedRows = [
+      row({ eventType: 'text_delta', payload: { delta: '半截' } }),
+      row({ eventType: 'status_change', payload: { status: 'aborted' } }),
+    ];
+    expect(aggregateFrames(abortedRows, { ext: true }).find((f) => f.kind === 'message'))
+      .toMatchObject({ status: 'aborted' });
+
+    const fallbackRows = [
+      row({ eventType: 'final', payload: { status: 'unexpected' } }),
+    ];
+    const fallback = aggregateFrames(fallbackRows, { ext: true }).find((f) => f.kind === 'message');
+    expect(fallback?.status).toBe('done');
+    expect(fallback?.error).toBeUndefined();
+  });
+
+  it('ext 打开：工具帧带 messageId；agentLabel 给 agent 帧带发言者字段，返回 null 不带', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', payload: { delta: '想' } }),
+      row({ eventType: 'text_delta', payload: { delta: '答' } }),
+      row({ eventType: 'tool_call_start', payload: { callId: 'c1', toolName: 'bash' } }),
+      row({ eventType: 'tool_call_result', payload: { callId: 'c1', result: 'ok', success: true } }),
+      row({ eventType: 'final', payload: { status: 'done' } }),
+    ];
+    const labeled = aggregateFrames(rows, {
+      ext: true,
+      agentLabel: () => ({ slug: 'architect', name: '架构师' }),
+    });
+    expect(labeled.find((f) => f.kind === 'tool')?.messageId).toBe('m1');
+    for (const kind of ['message', 'thinking', 'text', 'tool'] as const) {
+      expect(labeled.find((f) => f.kind === kind)).toMatchObject({
+        senderSlug: 'architect', senderName: '架构师',
+      });
+    }
+
+    const unlabeled = aggregateFrames(rows, { ext: true, agentLabel: () => null });
+    for (const f of unlabeled) {
+      expect(Object.keys(f)).not.toContain('senderSlug');
+      expect(Object.keys(f)).not.toContain('senderName');
+    }
+    const noLabelOption = aggregateFrames(rows, { ext: true });
+    for (const f of noLabelOption) {
+      expect(Object.keys(f)).not.toContain('senderSlug');
+      expect(Object.keys(f)).not.toContain('senderName');
+    }
+  });
+
+  it('ext 打开：owner 的 direct_body 成 user 帧带 origin（hub→owner / local→local）；system 行带 system 标记', () => {
+    const rows = [
+      row({ eventType: 'direct_body', messageId: 'u1', sender: 'owner', source: 'hub', payload: { body: '你好' } }),
+      row({ eventType: 'direct_body', messageId: 'u2', sender: 'owner', source: 'local', payload: { body: '本机说' } }),
+      row({ eventType: 'direct_body', messageId: 's1', sender: 'system', source: 'local', payload: { body: '【系统】提示' } }),
+    ];
+    const frames = aggregateFrames(rows, { ext: true });
+    expect(frames).toHaveLength(3);
+    expect(frames.find((f) => f.frameId === 'u1')).toMatchObject({
+      kind: 'user', role: 'user', origin: 'owner', content: '你好',
+    });
+    expect(frames.find((f) => f.frameId === 'u2')).toMatchObject({
+      kind: 'user', origin: 'local', content: '本机说',
+    });
+    const sys = frames.find((f) => f.frameId === 's1');
+    expect(sys).toMatchObject({ kind: 'text', role: 'assistant', system: true, content: '【系统】提示' });
+    expect(sys && Object.keys(sys)).not.toContain('origin');
+    expect(frames.some((f) => f.kind === 'message' || f.kind === 'thinking')).toBe(false);
+  });
+
+  it('ext 打开：aggregateFramesDetailed 与 aggregateTail().firstRowids 给出每帧首事件 rowid（含 message / thinking）', () => {
+    const rows = [
+      row({ eventType: 'thinking_delta', messageId: 'm1', payload: { delta: '想' } }),
+      row({ eventType: 'text_delta', messageId: 'm1', payload: { delta: '答' } }),
+      row({ eventType: 'tool_call_start', messageId: 'm1', payload: { callId: 'c1', toolName: 'bash' } }),
+      row({ eventType: 'tool_call_result', messageId: 'm1', payload: { callId: 'c1', result: 'ok', success: true } }),
+      row({ eventType: 'final', messageId: 'm1', payload: { status: 'done' } }),
+      row({ eventType: 'direct_body', messageId: 'u1', sender: 'owner', source: 'hub', payload: { body: '你好' } }),
+    ];
+    const expected: Record<string, number> = {
+      'msg:m1': rows[0]!.seq,
+      'think:m1': rows[0]!.seq,
+      m1: rows[1]!.seq,
+      c1: rows[2]!.seq,
+      u1: rows[5]!.seq,
+    };
+    const tail = aggregateTail(rows, { ext: true });
+    const detailed = aggregateFramesDetailed(rows, { ext: true });
+    expect(tail.frames).toHaveLength(Object.keys(expected).length);
+    expect(detailed).toHaveLength(tail.frames.length);
+    expect(tail.firstRowids.size).toBe(tail.frames.length);
+    for (const [i, f] of detailed.entries()) {
+      const { firstRowid, ...wire } = f;
+      expect(firstRowid).toBe(expected[wire.frameId]);
+      expect(wire).toEqual(tail.frames[i]);
+      expect(tail.firstRowids.get(wire.frameId)).toBe(firstRowid);
+    }
+    for (const f of tail.frames) expect(Object.keys(f)).not.toContain('firstRowid');
   });
 });

@@ -10,18 +10,20 @@
 // ③ 原「发送即贴底」两条 scrollTo 断言（jsdom 驱不了虚拟滚动）迁移到
 // MessageList.scroll-contract.test.tsx 的 followOutput / forceSticky 数据层锁。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, type RenderResult } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, type RenderResult } from '@testing-library/react';
 import { VirtuosoMockContext } from 'react-virtuoso';
-import type { ImMessage, LaneStatus, MessageEventRow, TaskRow } from '../../ipc/types';
+import type { AgentDefinition, ImMessage, LaneStatus, MessageEventRow, SessionSummary, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useRightDockStore } from '../../stores/right-dock.store';
+import { useAgentStore } from '../../stores/agent.store';
 import { aggregateEvents } from '../../lib/stream-aggregator';
 
 // vi.hoisted 保证 store 状态在 vi.mock 工厂注册前完成初始化（工厂内只定义函数，
 // 实际 state 访问延迟到 render 期，但 hoisted 可规避 TS「used before declaration」告警）。
-const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.hoisted(() => ({
+const { sessionState, taskState, laneState, streamState, legacyLockFlags, remoteNameFlags } = vi.hoisted(() => ({
   sessionState: {
     activeSessionId: 'sess-room' as string | null,
+    sessions: [] as SessionSummary[],
     messagesBySession: new Map<string, ImMessage[]>(),
     loading: false,
     loadingOlderBySession: new Map<string, boolean>(),
@@ -45,6 +47,9 @@ const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.
   // AgentStreamBubble → SubAgentEntry / SystemEventCard），其余用例维持
   // MessageBubble 桩（过滤断言锚在 data-testid="bubble"）——开关按用例放行
   legacyLockFlags: { useRealBubble: false },
+  // 远端镜像行名字解析（任务 12）：该用例需真实 useBotNameMap / useRemoteSenderAvatar
+  //（远端名字与头像的接线正是被测对象），其余用例维持空 Map 桩——开关按用例放行
+  remoteNameFlags: { useRealNames: false },
 }));
 
 vi.mock('../../stores/session.store', () => ({
@@ -78,12 +83,21 @@ vi.mock('../../stores/stream.store', () => ({
     },
   ),
 }));
-vi.mock('../../lib/useBotNames', () => ({
-  useBotNameMap: () => new Map(),
-  // 锁 12 迁移用例经真实 AgentStreamBubble 消费（instanceId → agent 名解析）；
-  // MessageList 本体不读——历史会话用例成员表为空，返回空 Map 即生产口径
-  useAgentNameByInstance: () => new Map(),
-}));
+vi.mock('../../lib/useBotNames', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/useBotNames')>('../../lib/useBotNames');
+  return {
+    // 远端镜像行名字解析用例（remoteNameFlags.useRealNames）走真实 hook——
+    // 名字与头像的 store 接线正是被测对象；其余用例维持空 Map 桩（生产口径：
+    // 历史会话用例成员表为空）
+    useBotNameMap: () => (remoteNameFlags.useRealNames ? actual.useBotNameMap() : new Map()),
+    // 锁 12 迁移用例经真实 AgentStreamBubble 消费（instanceId → agent 名解析）；
+    // MessageList 本体不读——历史会话用例成员表为空，返回空 Map 即生产口径
+    useAgentNameByInstance: () => new Map(),
+    // MessageFrame / AgentReplyRow 的镜像头像解析（真实渲染链才触达）
+    useRemoteSenderAvatar: (sender: string) =>
+      remoteNameFlags.useRealNames ? actual.useRemoteSenderAvatar(sender) : null,
+  };
+});
 
 // 桩 MessageBubble：渲染 body + data-event-type/data-msg-id，便于断言通过过滤的消息
 // v2.0 A 子系统：改读 m.id / m.body（不再读 eventId / content.body）
@@ -131,6 +145,32 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     updatedAt: 0,
     rowId: 1,
     ...overrides,
+  };
+}
+
+/**
+ * 成员定义夹具工厂（任务 13a 前置小项 ⑤，SessionLauncher.test 的 makeDef 同款）：
+ * 全部必填字段给中性缺省，测试只覆写关心的字段——取代 `as never` 断言，
+ * store 注入处不再需要任何类型断言。
+ */
+function makeDef(id: string, name: string, extra: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    id,
+    name,
+    slug: id,
+    version: '1.0.0',
+    runtime: 'declarative',
+    systemPrompt: '',
+    defaultTools: [],
+    source: 'custom',
+    description: '',
+    iconEmoji: '🤖',
+    defaultMcps: [],
+    defaultSkills: [],
+    workspaceId: null,
+    modelProviderId: null,
+    modelName: '',
+    ...extra,
   };
 }
 
@@ -1266,5 +1306,83 @@ describe('MessageList 加载态与时间线生命周期', () => {
     renderListSync();
     expect(screen.getByText('未选择会话')).toBeInTheDocument();
     expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
+  });
+});
+
+// ── 远端镜像行名字与头像解析（任务 12，设计 §7.7）─────────────────────────
+// 镜像行 sender（remote-agent: / remote-operator:）的显示名经 useBotNameMap 的
+// 远端登记（lib/remote-names 单源），头像经 useRemoteSenderAvatar 取本地同 slug
+// 成员的 iconEmoji。用例走真实 hook（remoteNameFlags 放行）——接线正是被测对象。
+describe('MessageList — 远端镜像行名字与头像解析（任务 12）', () => {
+  const remoteSummary = {
+    id: 'sess-room',
+    workspaceId: 'ws-1',
+    title: '远端会话',
+    kind: 'chat',
+    sessionType: null,
+    members: [],
+    remote: {
+      origin: 'delegation',
+      groupId: 'g-1',
+      nodeId: 'n1',
+      nodeName: '办公机',
+      workspaceName: '投标项目部',
+      state: 'live',
+      agents: [
+        { slug: 'architect', name: '架构师', isLeader: true, modelName: null },
+        { slug: 'researcher', name: '研究员', isLeader: false, modelName: null },
+      ],
+    },
+  } as unknown as SessionSummary;
+
+  // 本地定义 / 成员的名字与对端给的 name（「架构师」）刻意不同——「本地名优先」
+  // 失效（回落对端名）时下面的断言会红（任务 13a 前置小项 ③）
+  const architectDef = makeDef('def-1', '本地架构师', { slug: 'architect', iconEmoji: '🧭' });
+
+  beforeEach(() => {
+    remoteNameFlags.useRealNames = true;
+    sessionState.sessions = [remoteSummary];
+    useAgentStore.setState({
+      definitions: [architectDef],
+      members: [
+        {
+          instanceId: 'inst-1', workspaceId: 'ws-1', agentDefinitionId: 'def-1',
+          agentUserId: '@architect:local', agentName: '本地架构师', iconEmoji: '🧭',
+          hasApiKeyOverride: false, lastRunning: true, createdAt: '',
+        },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    remoteNameFlags.useRealNames = false;
+    // 先卸载再复位 store：组件还挂载时 setState 会让 zustand 订阅者在测试外重渲染
+    cleanup();
+    sessionState.sessions = [];
+    useAgentStore.setState({ members: [], definitions: [] });
+  });
+
+  it('remote-agent:<slug> 行头部显示本地同 slug 成员的名字；头像取本地成员的 iconEmoji', async () => {
+    await renderWith([makeMsg({ id: 'm-1', sender: 'remote-agent:architect', body: '远端回复甲' })]);
+    // 本地名与对端 name 刻意不同（本地「本地架构师」对对端「架构师」——任务 13a
+    // 前置小项 ③，「本地名优先」失效时这条断言会红）；对端给的 name 不出现在行头
+    expect(screen.getByText('本地架构师')).toBeInTheDocument();
+    expect(screen.queryByText('架构师')).not.toBeInTheDocument();
+    const row = screen.getByText('本地架构师').closest('[data-ml-row]')!;
+    expect(row.querySelector('.w-8')?.textContent).toBe('🧭');
+  });
+
+  it('本地没有同 slug 成员（对端独有智能体）→ 用对端 name，头像回落稳定哈希', async () => {
+    await renderWith([makeMsg({ id: 'm-1', sender: 'remote-agent:researcher', body: '远端回复乙' })]);
+    expect(screen.getByText('研究员')).toBeInTheDocument();
+    const row = screen.getByText('研究员').closest('[data-ml-row]')!;
+    const avatar = row.querySelector('.w-8')?.textContent ?? '';
+    expect(avatar).not.toBe('');
+    expect(avatar).not.toBe('🧭');
+  });
+
+  it('remote-operator:<nodeId> 行显示节点名（remote.nodeName）', async () => {
+    await renderWith([makeMsg({ id: 'm-1', sender: 'remote-operator:n1', body: '对端操作者消息' })]);
+    expect(screen.getByText('办公机')).toBeInTheDocument();
   });
 });

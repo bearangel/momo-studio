@@ -85,6 +85,8 @@ vi.mock('../../stores/stream.store', () => ({
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
   useAgentNameByInstance: () => new Map(),
+  // MessageFrame / AgentReplyRow 的镜像头像解析（真实渲染链才触达——桩恒 null 走哈希回落）
+  useRemoteSenderAvatar: () => null,
 }));
 
 import { MessageList } from './MessageList';
@@ -245,6 +247,17 @@ async function settleTimeline(): Promise<void> {
  *  退役，闭合由数据相位模拟） */
 const mockApi = {
   sessionGroup: { list: vi.fn().mockResolvedValue([]) },
+  // hub 快照桩（任务 12：列表层 useHubPresence 挂载即取快照——本场景全部会话是
+  // 本机会话，快照缺省离线不影响任何判定面，只是别让 IPC 桩面缺成员而抛错）
+  hub: {
+    getStatus: vi.fn().mockResolvedValue({
+      configured: true, state: 'disconnected', hubUrl: null, nodeName: '主节点',
+      nodeId: 'n0', lastError: null, lastErrorCode: null, hubProtoVer: null,
+    }),
+    getNodes: vi.fn().mockResolvedValue([]),
+    onStateChanged: vi.fn().mockReturnValue(() => {}),
+    onNodePresence: vi.fn().mockReturnValue(() => {}),
+  },
   // UX rev2 ②：RunPanel 宽度域读取 browser settings（getSettings/updateSettings）
   browser: {
     getSettings: vi.fn().mockResolvedValue({ sidebarWidth: 350 }),

@@ -10,7 +10,7 @@
 // （置顶区 → 分组 → 未分组）、组头折叠、色板面板、置顶/移动工具条。既有
 // 「无成员图标」断言语义不变——类型图标恰好每行一枚成为新的锁定面。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import type {
   SessionAttention,
   SessionGroupRow,
@@ -205,6 +205,17 @@ beforeEach(() => {
         rename: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         setColor: vi.fn().mockResolvedValue(undefined),
+      },
+      // hub 快照桩（任务 12：列表层「执行中」脉冲对远端会话按对端在线判定）。
+      // 缺省离线——远端行不显示脉冲，本机行不受影响（判定只对远端行生效）
+      hub: {
+        getStatus: vi.fn().mockResolvedValue({
+          configured: true, state: 'disconnected', hubUrl: null, nodeName: '主节点',
+          nodeId: 'n0', lastError: null, lastErrorCode: null, hubProtoVer: null,
+        }),
+        getNodes: vi.fn().mockResolvedValue([]),
+        onStateChanged: vi.fn().mockReturnValue(() => {}),
+        onNodePresence: vi.fn().mockReturnValue(() => {}),
       },
     },
   });
@@ -1602,5 +1613,90 @@ describe('RoomList — D10 执行中 / 未读标识', () => {
     expect(
       document.querySelector('[data-session-id="s-task"] [data-testid="row-streaming-dot"]'),
     ).not.toBeNull();
+  });
+});
+
+// ── 远端会话的列表闸（任务 12，设计 §7.7）────────────────────────────────
+// 「用相同成员新开会话」菜单项对远端会话不出现；「执行中」脉冲只在 hub 在线且
+// 对端在线时显示（streaming 镜像行在对端离线时照旧存在，脉冲不闪谎报）。
+describe('RoomList — 远端会话的列表闸（任务 12）', () => {
+  function makeRemoteSession(id: string, title: string): SessionSummary {
+    return makeSession({
+      id,
+      title,
+      kind: 'chat',
+      remote: {
+        origin: 'delegation',
+        groupId: 'g-1',
+        nodeId: 'node-peer',
+        nodeName: '办公机',
+        workspaceName: '投标项目部',
+        state: 'live',
+        agents: [],
+      },
+    }) as SessionSummary;
+  }
+
+  /** 在线 hub 快照（对端 node-peer 在权威在线集合里） */
+  function armHubOnline(): void {
+    const hub = (window as unknown as { api: { hub: { getStatus: ReturnType<typeof vi.fn>; getNodes: ReturnType<typeof vi.fn>; onStateChanged: ReturnType<typeof vi.fn> } } }).api.hub;
+    hub.getStatus.mockResolvedValue({
+      configured: true, state: 'online', hubUrl: 'http://x', nodeName: '主节点',
+      nodeId: 'n0', lastError: null, lastErrorCode: null, hubProtoVer: '1.15.0',
+    });
+    hub.getNodes.mockResolvedValue([{ nodeId: 'node-peer', nodeName: '办公机' }]);
+  }
+
+  it('远端绑定会话右键不出现「用相同成员新开会话」', () => {
+    sessionState.sessions = [makeRemoteSession('s-remote', '远端会话')];
+    render(<RoomList />);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /远端会话/ }));
+    expect(screen.getByText('置顶')).toBeInTheDocument();
+    expect(screen.queryByText('用相同成员新开会话')).not.toBeInTheDocument();
+  });
+
+  it('远端会话执行中 + hub 在线且对端在线 → 绿色脉冲点；hub 断开推送后消失', async () => {
+    sessionState.sessions = [makeRemoteSession('s-remote', '远端会话')];
+    sessionState.streamingSessions = new Set(['s-remote']);
+    armHubOnline();
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    const hub = (window as unknown as { api: { hub: { onStateChanged: ReturnType<typeof vi.fn> } } }).api.hub;
+    hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    render(<RoomList />);
+    // 首份快照到达后（loaded 未知窗口不显示）脉冲点亮
+    await waitFor(() => {
+      expect(document.querySelector('[data-session-id="s-remote"] [data-testid="row-streaming-dot"]')).not.toBeNull();
+    });
+    // hub 断线 → 脉冲消失（对端离线则不显示执行中）
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    expect(document.querySelector('[data-session-id="s-remote"] [data-testid="row-streaming-dot"]')).toBeNull();
+  });
+
+  it('本机行的执行中不受 hub 状态影响（对照：判定只对远端行生效）', () => {
+    sessionState.sessions = [makeSession({ id: 's-local', title: '本机会话' })];
+    sessionState.streamingSessions = new Set(['s-local']);
+    render(<RoomList />);
+    expect(document.querySelector('[data-session-id="s-local"] [data-testid="row-streaming-dot"]')).not.toBeNull();
+  });
+
+  it('远端会话执行中但对端不在线（hub 在线）→ 不显示脉冲点', async () => {
+    sessionState.sessions = [makeRemoteSession('s-remote', '远端会话')];
+    sessionState.streamingSessions = new Set(['s-remote']);
+    const hub = (window as unknown as { api: { hub: { getStatus: ReturnType<typeof vi.fn>; getNodes: ReturnType<typeof vi.fn> } } }).api.hub;
+    hub.getStatus.mockResolvedValue({
+      configured: true, state: 'online', hubUrl: 'http://x', nodeName: '主节点',
+      nodeId: 'n0', lastError: null, lastErrorCode: null, hubProtoVer: '1.15.0',
+    });
+    hub.getNodes.mockResolvedValue([{ nodeId: 'node-other', nodeName: '别人' }]);
+    render(<RoomList />);
+    // 等权威快照应用（getNodes 应答已取）再断言缺席
+    await waitFor(() => expect(hub.getNodes).toHaveBeenCalled());
+    await act(async () => {});
+    expect(document.querySelector('[data-session-id="s-remote"] [data-testid="row-streaming-dot"]')).toBeNull();
   });
 });

@@ -481,4 +481,22 @@ describe('deriveCloneTarget（Review Focus #5）', () => {
     });
     expect(deriveCloneTarget(taskSession, [a], []).ok).toBe(false);
   });
+
+  it('远端绑定会话（remote 投影在场）→ ok: false 且带明确错误文案（菜单项已隐藏，这是兜底；任务 12）', () => {
+    const remoteSession = mkSession({
+      members: [],
+      remote: {
+        origin: 'delegation',
+        groupId: 'g-1',
+        nodeId: 'n1',
+        nodeName: '办公机',
+        workspaceName: '投标项目部',
+        state: 'live',
+        agents: [],
+      },
+    } as Partial<SessionSummary>);
+    const res = deriveCloneTarget(remoteSession, [], []);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe('远端会话不支持用相同成员新开会话');
+  });
 });

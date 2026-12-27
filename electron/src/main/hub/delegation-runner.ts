@@ -88,6 +88,12 @@ export interface DelegationRunPorts {
     members?: Array<{ instanceId: string; isLeader: boolean }>;
   }): string;
   /**
+   * 建会之后登记本机委派会话的远端归属（远端会话 · 步 1）：
+   * session_remote_owners 一行，ownerNodeId = 派单节点（byNode）、groupId = 组归属。
+   * 可选端口（旧 fake / 旧装配不提供时跳过）。
+   */
+  registerRemoteOwner?(input: { sessionId: string; ownerNodeId: string; groupId: string | null }): void;
+  /**
    * L0 权限档位预配（T10 契约签名）：createDelegatedSession 后、startTurn 前调用。
    * 三档语义单源在 run-policy.ts（readonly=零写授权+prompt 只读约束段 /
    * sandbox=预授予镜像工作空间目录 / confirm=不动授权面）。readonly 的行为约束
@@ -835,6 +841,11 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
           title: evt.task.title,
           members: resolved,
         });
+        ports.registerRemoteOwner?.({
+          sessionId,
+          ownerNodeId: evt.byNode,
+          groupId: evt.groupId ?? null,
+        });
         kickoffMentions = [resolved.find((m) => m.isLeader)!.instanceId];
       } else {
         const instanceId = ports.resolveAgentInstance(ws.id, evt.task.agentSlug);
@@ -851,6 +862,11 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
           workspaceId: ws.id,
           title: evt.task.title,
           memberInstanceId: instanceId,
+        });
+        ports.registerRemoteOwner?.({
+          sessionId,
+          ownerNodeId: evt.byNode,
+          groupId: evt.groupId ?? null,
         });
       }
       // T10 档位预配：createSession 后、startTurn（startRun 内）前——授权面先于回合注入

@@ -1,0 +1,301 @@
+// electron/src/main/hub/session-server.ts
+//
+// 子节点远端会话应答器（远端会话 · 步 1，设计 2026-12-25 附录 B2）——纯逻辑，
+// 端口注入（不 import electron / agent / im / storage 的运行期模块；类型可用 import type）。
+// 三个方法：session.send（发言 / 插话）、session.stop（停止当前回合）、
+// session.events（按 seq 向前分页拉原始事件 + 消息头 + 成员快照）。
+//
+// 写侧校验顺序（send）：登记（session_remote_owners）→ acceptTasks → 正文（校验单点
+// validateSessionSendBody 在 hub/session-wire——主节点 session:send 的远端分支发 RPC 之前调同一个函数）；
+// 读侧顺序（events）：登记 → allowGroupView → 参数归一 → 读取 → 清洗 → 成头 → 成员快照。
+import { randomUUID } from 'node:crypto';
+import type { RequestEnvelope, RpcErrorPayload } from './protocol';
+import type { HubResponderResult } from './client';
+import type { MessageRow } from '../storage/messages/repo';
+import {
+  SESSION_EVENTS_PAGE_MAX,
+  SESSION_RPC,
+  SESSION_SEND_BODY_INVALID_TEXT,
+  SESSION_SEND_BODY_TOO_LARGE_TEXT,
+  validateSessionSendBody,
+  type SessionEventWire,
+  type SessionMessageHead,
+  type SessionRemoteAgent,
+} from './session-wire';
+
+/** 事件读取的原始行（端口返回，未清洗） */
+export interface SessionRawEvent {
+  seq: number;
+  messageId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+/** 消息头读取的原始行（端口返回，未投影） */
+export interface SessionRawMessage {
+  id: string;
+  sender: string;
+  source: string;
+  status: 'streaming' | 'done' | 'failed' | 'aborted';
+  body: string;
+  createdAt: number;
+}
+
+/** 应答器端口（生产实现在 session-server-ports.ts；测试注入 fake） */
+export interface SessionServerPorts {
+  acceptTasks(): boolean;
+  allowGroupView(): boolean;
+  isRemoteOwnedSession(sessionId: string): boolean;
+  /** 生产 = isLaneOccupied（内存活跃流 ∪ DB in_progress 兜底） */
+  isTurnInFlight(sessionId: string): boolean;
+  agentLabel(sender: string): { slug?: string; name?: string } | null;
+  /** 会话成员快照（队长 + 成员） */
+  sessionAgents(sessionId: string): SessionRemoteAgent[];
+  sendRemoteMessage(input: { sessionId: string; body: string; messageId: string }): Promise<void>;
+  stopSession(sessionId: string): void;
+  /** 清洗前的读取；会话不存在 → null */
+  readEvents(input: { sessionId: string; afterSeq: number; limit: number }): {
+    events: SessionRawEvent[];
+    messages: SessionRawMessage[];
+    hasMore: boolean;
+  } | null;
+}
+
+export const SESSION_ERROR_TEXT = {
+  acceptOff: '本节点已关闭任务委派接受，不受理远端会话消息',
+  notFound: '会话不存在或不受理远端会话消息',
+  viewOff: '本节点已关闭「允许本组查看」，不提供远端会话内容',
+  // 正文两条是校验单点（validateSessionSendBody）的返回值——主节点本机拒绝同文
+  bodyInvalid: SESSION_SEND_BODY_INVALID_TEXT,
+  bodyTooLarge: SESSION_SEND_BODY_TOO_LARGE_TEXT,
+} as const;
+
+const DEFAULT_EVENTS_LIMIT = 200;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 剥掉指定键后加 mirror: true（复制载荷） */
+function copyPayloadWithout(
+  payload: Record<string, unknown>,
+  strip: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!strip.has(k)) out[k] = v;
+  }
+  out.mirror = true;
+  return out;
+}
+
+const TOOL_CALL_START_STRIP: ReadonlySet<string> = new Set([
+  'isDispatch',
+  'subStreamSessionId',
+  'subAgentName',
+  'subAgentAvatar',
+]);
+const TOOL_CALL_RESULT_STRIP: ReadonlySet<string> = new Set(['subStatus']);
+const STEER_KEEP_KEYS = ['body', 'respond', 'receipt'] as const;
+
+/**
+ * 出口清洗（设计附录 B2）：思考事件只留类型与镜像标记；thinking_truncated 整行不发；
+ * steer 剥 context；工具事件剥派发嵌套标记；保留下来的事件载荷一律加 mirror: true。
+ * 返回新对象，入参不被改动。
+ *
+ * seq 语义 = 子节点 message_events 的事件全序键（rowid，由 session-server-ports 的
+ * readEvents 投影而来）。
+ */
+export function sanitizeEventForWire(evt: SessionRawEvent): SessionEventWire | null {
+  if (evt.eventType === 'thinking_truncated') return null;
+  const payload = (evt.payload ?? {}) as Record<string, unknown>;
+  let nextPayload: Record<string, unknown>;
+  if (evt.eventType === 'thinking_delta' || evt.eventType === 'thinking') {
+    // 思考内容永远不出子节点：载荷整体替换，只留镜像标记
+    nextPayload = { mirror: true };
+  } else if (evt.eventType === 'steer') {
+    nextPayload = {};
+    for (const key of STEER_KEEP_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(payload, key)) nextPayload[key] = payload[key];
+    }
+    nextPayload.mirror = true;
+  } else if (evt.eventType === 'tool_call_start') {
+    nextPayload = copyPayloadWithout(payload, TOOL_CALL_START_STRIP);
+  } else if (evt.eventType === 'tool_call_result') {
+    nextPayload = copyPayloadWithout(payload, TOOL_CALL_RESULT_STRIP);
+  } else {
+    nextPayload = copyPayloadWithout(payload, new Set());
+  }
+  return {
+    seq: evt.seq,
+    messageId: evt.messageId,
+    eventType: evt.eventType,
+    payload: nextPayload,
+    createdAt: evt.createdAt,
+  };
+}
+
+/** 消息行 → 消息头：agent 发送者经 agentLabel 解析 slug / name（返回 null 则两键都不带） */
+export function projectMessageHeads(
+  messages: readonly SessionRawMessage[],
+  agentLabel: (sender: string) => { slug?: string; name?: string } | null,
+): SessionMessageHead[] {
+  return messages.map((m) => {
+    const source: SessionMessageHead['source'] =
+      m.source === 'local' || m.source === 'matrix' || m.source === 'hub' ? m.source : 'local';
+    const head: SessionMessageHead = {
+      id: m.id,
+      sender: m.sender,
+      source,
+      status: m.status,
+      body: m.body,
+      createdAt: m.createdAt,
+    };
+    if (m.sender !== 'owner' && m.sender !== 'system') {
+      const label = agentLabel(m.sender);
+      if (label !== null) {
+        if (typeof label.slug === 'string') head.senderSlug = label.slug;
+        if (typeof label.name === 'string') head.senderName = label.name;
+      }
+    }
+    return head;
+  });
+}
+
+function normalizeAfterSeq(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  const n = Math.floor(raw);
+  return n > 0 ? n : 0;
+}
+
+function normalizeLimit(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) return DEFAULT_EVENTS_LIMIT;
+  return Math.min(raw, SESSION_EVENTS_PAGE_MAX);
+}
+
+function err(code: RpcErrorPayload['code'], message: string): HubResponderResult {
+  return { ok: false, payload: { code, message } satisfies RpcErrorPayload };
+}
+
+export function createSessionServer(ports: SessionServerPorts): {
+  handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult>;
+} {
+  /**
+   * 请求方鉴权依赖 hub：RequestEnvelope 不带请求方节点 id，子节点无法核对
+   * session_remote_owners.owner_node_id——三个方法只校验会话已登记，
+   * 请求方身份与组长 → 组员权限信任 hub 的授权。
+   */
+  async function handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult> {
+    const p = (req.payload ?? {}) as Record<string, unknown>;
+    const sessionId = typeof p.sessionId === 'string' ? p.sessionId : '';
+    switch (req.method) {
+      case SESSION_RPC.send: {
+        if (!ports.isRemoteOwnedSession(sessionId)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        if (!ports.acceptTasks()) {
+          return err('forbidden', SESSION_ERROR_TEXT.acceptOff);
+        }
+        const body = typeof p.body === 'string' ? p.body : '';
+        // 正文校验单点（主节点 session:send 的远端分支发 RPC 之前调同一个函数）
+        const bodyError = validateSessionSendBody(body);
+        if (bodyError !== null) {
+          return err('bad_request', bodyError);
+        }
+        const rawClientId = typeof p.clientMessageId === 'string' ? p.clientMessageId : '';
+        const messageId = UUID_PATTERN.test(rawClientId) ? rawClientId : randomUUID();
+        // mode 在发送之前算：发送之后车道状态就变了
+        const mode: 'turn' | 'steer' = ports.isTurnInFlight(sessionId) ? 'steer' : 'turn';
+        try {
+          await ports.sendRemoteMessage({ sessionId, body, messageId });
+        } catch (e) {
+          return err('internal', e instanceof Error ? e.message : String(e));
+        }
+        return { ok: true, payload: { accepted: true, mode } };
+      }
+      case SESSION_RPC.stop: {
+        if (!ports.isRemoteOwnedSession(sessionId)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        ports.stopSession(sessionId);
+        return { ok: true, payload: { ok: true } };
+      }
+      case SESSION_RPC.events: {
+        if (!ports.isRemoteOwnedSession(sessionId)) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        if (!ports.allowGroupView()) {
+          return err('forbidden', SESSION_ERROR_TEXT.viewOff);
+        }
+        const afterSeq = normalizeAfterSeq(p.afterSeq);
+        const limit = normalizeLimit(p.limit);
+        const page = ports.readEvents({ sessionId, afterSeq, limit });
+        if (page === null) {
+          return err('not_found', SESSION_ERROR_TEXT.notFound);
+        }
+        const events: SessionEventWire[] = [];
+        let pageMaxSeq = 0;
+        for (const raw of page.events) {
+          if (raw.seq > pageMaxSeq) pageMaxSeq = raw.seq;
+          const cleaned = sanitizeEventForWire(raw);
+          if (cleaned !== null) events.push(cleaned);
+        }
+        const messages = projectMessageHeads(page.messages, (sender) => ports.agentLabel(sender));
+        const agents: SessionRemoteAgent[] = ports.sessionAgents(sessionId).map((a) => ({
+          slug: a.slug,
+          name: a.name,
+          isLeader: a.isLeader,
+          modelName: a.modelName,
+        }));
+        return {
+          ok: true,
+          payload: { events, messages, agents, hasMore: page.hasMore, pageMaxSeq },
+        };
+      }
+      default:
+        return err('unknown_method', `节点不支持的会话方法: ${req.method}`);
+    }
+  }
+  return { handleSessionRequest };
+}
+
+/**
+ * 直落行挂钩：登记会话的 owner / system 行落库后追加一条 direct_body 事件
+ * （载荷 { body }）。消息行是正本，事件只给它 rowid 位置。
+ */
+export function createDirectRowSink(deps: {
+  isRemoteOwnedSession(sessionId: string): boolean;
+  appendEvent(evt: { messageId: string; eventType: 'direct_body'; payload: { body: string } }): void;
+}): (msg: MessageRow) => void {
+  return (msg: MessageRow) => {
+    if (msg.sender !== 'owner' && msg.sender !== 'system') return;
+    if (!deps.isRemoteOwnedSession(msg.sessionId)) return;
+    deps.appendEvent({
+      messageId: msg.id,
+      eventType: 'direct_body',
+      payload: { body: msg.body },
+    });
+  };
+}
+
+/**
+ * 启动回填：把既有委派记录（sessionId 非空）登记为远端归属会话；返回写入条数。
+ * 只补缺不覆盖：已登记的会话（isRegistered 为真）直接跳过、不计入返回值——
+ * 否则无 groupId 的账本记录会把 live 路径写对的 group_id 覆写成 NULL。
+ */
+export function backfillRemoteOwnersFromDelegations(
+  records: ReadonlyArray<{ sessionId: string; byNode: string; groupId?: string }>,
+  upsert: (input: { sessionId: string; ownerNodeId: string; groupId: string | null }) => void,
+  isRegistered?: (sessionId: string) => boolean,
+): number {
+  let count = 0;
+  for (const record of records) {
+    if (!record.sessionId) continue;
+    if (isRegistered?.(record.sessionId)) continue;
+    upsert({
+      sessionId: record.sessionId,
+      ownerNodeId: record.byNode,
+      groupId: record.groupId ?? null,
+    });
+    count += 1;
+  }
+  return count;
+}

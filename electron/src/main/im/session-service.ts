@@ -40,6 +40,8 @@ import type { LLMMessage } from '../agent/llm-provider';
 import { detectConflict } from '../task/conflict-detector';
 import { activateMentionedTasks } from '../task/activation';
 import { listTasks, getTask, hasActiveOutboundTask } from '../storage/tasks/repo';
+// 远端会话 · 步 1 任务 6：远端绑定会话的发送闸（主节点副本不能在本机发消息）
+import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
 import { applyFirstMessageTitle } from './session-naming';
 import {
   getSessionMembersInfo,
@@ -373,7 +375,20 @@ export async function sendUserMessage(input: {
    * 随 P2P 广播与 routeUserChat 透传（RouterService 展开后下发子进程）。
    */
   context?: MessageContext;
+  /** 指定落库消息 id（远端会话 session.send 用对端 clientMessageId；缺省随机 UUID） */
+  messageId?: string;
+  /**
+   * 远端来源（session.send 经 hub 发来）：消息行 source='hub'；跳过冲突检测与
+   * #T 激活两个用户语义钩子（与 systemKickoff 同款跳过），路由照常发生。
+   */
+  remoteOrigin?: boolean;
 }): Promise<SendUserMessageResult> {
+  // 远端会话 · 步 1 §7.3：闸的判据是「远端绑定会话（任意状态）」——主节点副本
+  // 不能本机路由（没有本地成员），消息经远端会话引擎的 session.send 走。
+  // 登记会话不在绑定表里，子节点应答器路径（remoteOrigin:true）不受此闸影响。
+  if (isRemoteBoundSession(input.sessionId)) {
+    throw new Error('远端会话不能在本机发送');
+  }
   const session = getSession(input.sessionId);
   if (!session) throw new Error(`会话不存在: ${input.sessionId}`);
 
@@ -409,11 +424,13 @@ export async function sendUserMessage(input: {
   const targetUnavailable = targetMember?.unavailableReason != null;
 
   const msg = insertMessage({
+    ...(input.messageId !== undefined ? { id: input.messageId } : {}),
     sessionId: input.sessionId,
     sender: 'owner', // 单用户应用：本地用户消息统一 sender='owner'（取代 Matrix user id；
     // 该字面量与 session-naming 的 firstUser 过滤条件构成契约，测试锁死）
     eventType: 'm.room.message', // 事件类型字符串保留（renderer 渲染分支依赖；P2 收敛命名）
     body: input.body,
+    ...(input.remoteOrigin ? { source: 'hub' as const } : {}),
     workspaceId: session.workspaceId,
     // kickoff 行携带来源任务 id（renderer locateTaskExecution 锚点）；用户手输
     // 消息 sourceTaskId 恒缺省 → null，行为不变。与 agent 回复行的 chainTaskId
@@ -437,7 +454,8 @@ export async function sendUserMessage(input: {
   // 冲突检测（沿用 im:send 的保护语义：失败不阻塞消息发送）。
   // systemKickoff：executor 注入的系统消息不做冲突检测——kickoff 正文自带
   // #T 任务 id，检测必然命中「会话内 in_progress + mention 其他任务」误报
-  if (!input.systemKickoff) {
+  // remoteOrigin：对端经 session.send 发来的消息同样跳过（用户语义钩子只认本机输入）
+  if (!input.systemKickoff && !input.remoteOrigin) {
     try {
       const conflict = detectConflict(input.sessionId, input.body, {
         findInProgressTaskByRoom: (sessionId) =>
@@ -464,8 +482,9 @@ export async function sendUserMessage(input: {
 
   // #T mention 激活（v2.3）：可激活任务拉到本会话执行（spec §6）。
   // systemKickoff：同上跳过——kickoff 描述里的 #T 引用是上下文不是用户意图。
+  // remoteOrigin：同上跳过（远端消息里的 #T 不激活本机看板任务）。
   // activateMentionedTasks 内部逐任务 try/catch——此处再包一层防御。
-  if (!input.systemKickoff) {
+  if (!input.systemKickoff && !input.remoteOrigin) {
     try {
       activateMentionedTasks(input.sessionId, input.body);
     } catch (err) {

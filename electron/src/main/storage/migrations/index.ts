@@ -72,6 +72,7 @@ import { migration096 } from './096_model_providers_stream_idle_timeout';
 import { migration097 } from './097_member_session_model_override';
 import { migration098 } from './098_momo_install_skill_tool';
 import { migration099 } from './099_momo_task_edit_tools';
+import { migration100 } from './100_session_remote_parity';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1400,6 +1401,12 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 099_momo_task_edit_tools.ts（约定同 032-098）。
     version: migration099.version,
     sql: migration099.sql,
+  },
+  {
+    // 远端会话绑定表 / 归属登记表与 human_requests.remote_session_ref（远端会话 · 步 1）。
+    // SQL 住在独立模块 100_session_remote_parity.ts（约定同 032-099）。
+    version: migration100.version,
+    sql: migration100.sql,
   },
 ];
 

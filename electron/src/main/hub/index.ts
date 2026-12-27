@@ -66,8 +66,20 @@ import { ViewServer } from './view-server';
 import { createHubViewSettingsStore, type HubViewSettings } from './view-settings';
 import { VIEW_WIRE } from './view-wire';
 import { VIEW_RPC } from './protocol';
+import { SESSION_RPC } from './session-wire';
+import { createSessionServer } from './session-server';
+import {
+  bootRemoteSessionChildSide,
+  loadRemoteSessionChildDeps,
+  sessionServerPorts,
+} from './session-server-ports';
 import { isPermissionTier } from './run-policy';
-import { backfillTrackingSessions } from './tracking-session';
+import { backfillTrackingSessions, backfillRemoteBindings } from './tracking-session';
+import {
+  createRemoteSessionEngine,
+  type RemoteSessionEngine,
+} from './remote-session-engine';
+import { createRemoteSessionEnginePorts } from './remote-session-engine-ports';
 
 export interface HubStatus {
   configured: boolean;
@@ -295,6 +307,44 @@ function ensureViewServer(): ViewServer {
   return viewServer;
 }
 
+// 远端会话应答器模块级单例（session.* 三方法）：无内存态，ports 每次取用现读设置。
+let sessionServer: ReturnType<typeof createSessionServer> | null = null;
+
+function ensureSessionServer(): ReturnType<typeof createSessionServer> {
+  if (sessionServer) return sessionServer;
+  sessionServer = createSessionServer(sessionServerPorts());
+  return sessionServer;
+}
+
+// 远端会话引擎模块级单例（远端会话 · 步 1 任务 8b）：hub 层能力在装配点传入，
+// 端口模块不 import 本文件（避免环）；懒构造，stopHub 里销毁。
+let remoteSessionEngineInstance: RemoteSessionEngine | null = null;
+
+/** 远端会话引擎（hub 事件接线与 IPC 装配层共用同一实例） */
+export function remoteSessionEngine(): RemoteSessionEngine {
+  if (remoteSessionEngineInstance) return remoteSessionEngineInstance;
+  remoteSessionEngineInstance = createRemoteSessionEngine(
+    createRemoteSessionEnginePorts({
+      clientState: () => hubGetStatus().state,
+      hubRequest: (method, payload) => hubRequest<unknown>(method, payload),
+      nodeOnline: (nodeId) => hubGetPresenceNodes().some((n) => n.nodeId === nodeId),
+      hubProtoVer: () => hubGetStatus().hubProtoVer,
+    }),
+  );
+  return remoteSessionEngineInstance;
+}
+
+/** 远端会话引擎同步钩子的异常守卫：DB 不可用等失败只记 warn，不冒到 hub 事件分发 */
+function safelyRunRemoteSessionHook(label: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    logger.warn(`远端会话引擎事件处理失败（${label}，忽略）`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 /** view.consent 上行（hello 后/重连/开关变更三入口共用）——非 online 静默跳过。 */
 function reportViewConsent(): Promise<void> {
   if (!client || client.state() !== 'online') return Promise.resolve();
@@ -487,6 +537,15 @@ async function handleHubRequest(req: RequestEnvelope): Promise<HubResponderResul
   if ((Object.values(VIEW_RPC) as readonly string[]).includes(req.method)) {
     return ensureViewServer().handleViewRequest(req);
   }
+  // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器。
+  // 分发前先等启动期重依赖预加载（幂等；请求早于预加载完成时在此等它）。预加载失败则
+  // 这里的 await 直接 reject，由 client.ts 的应答分发（dispatchRequest 的 catch）收成
+  // `internal: 节点处理失败: …` 的错误应答——走不到下面的应答器与端口实现；失败会清掉
+  // 在途 Promise，下一个 session.* 请求进来时再试一次预加载。
+  if ((Object.values(SESSION_RPC) as readonly string[]).includes(req.method)) {
+    await loadRemoteSessionChildDeps();
+    return ensureSessionServer().handleSessionRequest(req);
+  }
   // task.answer 转发（M3.1 HITL L2 远程代答）：worker 侧应答——复用本机代答原语
   // 解除写授权等待（delegation-answer.ts 纯处理器 + taskAnswerPorts 生产装配）
   if (req.method === TASK_ANSWER_WIRE) {
@@ -664,6 +723,15 @@ function startClient(
               : undefined;
           // T9 外派投影：进度拍先回写本地行（摘要 + running 映射），再桥 renderer
           ensureDelegationSync().handleProgress({ taskId: p.taskId, lastSeq: p.lastSeq, excerpt: p.excerpt, kind });
+          // 远端会话 · 步 1：进度拍带对端会话 id → 绑到任务执行会话（换了对端会话从头同步）
+          void remoteSessionEngine()
+            .onProgress(p.taskId, p.sessionId)
+            .catch((err: unknown) => {
+              logger.warn('远端会话进度拍处理失败（忽略）', {
+                taskId: p.taskId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
           broadcast('hub:taskProgress', {
             taskId: p.taskId, sessionId: p.sessionId, lastSeq: p.lastSeq, excerpt: p.excerpt,
             ...(kind !== undefined ? { kind } : {}),
@@ -709,6 +777,8 @@ function startClient(
         if (presenceSeed && p.nodeId !== nodeId) {
           presenceSeed = [...presenceSeed.filter((n) => n.nodeId !== p.nodeId), { nodeId: p.nodeId, nodeName: p.nodeName }];
         }
+        // 远端会话 · 步 1：对端上线 → 该节点名下未定位 / 被看的绑定行补查补同步
+        safelyRunRemoteSessionHook('节点上线', () => remoteSessionEngine().onNodeOnline(p.nodeId));
       } else if (evt.method === EVT.nodeOffline) {
         const p = evt.payload as { nodeId: string };
         broadcast('hub:nodePresence', { kind: 'offline', ...p });
@@ -809,6 +879,11 @@ function startClient(
     onHelloSnapshot(nodes) {
       presenceSeed = nodes.filter((n) => n.nodeId !== nodeId);
       broadcastPresenceSeed(presenceSeed);
+      // 远端会话 · 步 1：对端在线集合到这里才就绪（client 先 setState('online') 再调
+      // 本回调；在线节点快照只在这里写入）——onHubOnline 必须放在这里：放在 online
+      // 分支时 nodeOnline(对端) 恒假，未定位绑定行的补查永不发生（对端开机时已在线
+      // 不会再发 node.online 事件）。hubProtoVer 在 client 内先于 online 落值。
+      safelyRunRemoteSessionHook('hub 上线', () => remoteSessionEngine().onHubOnline());
     },
     // 目标节点侧被动应答（M2c 镜像链）：mirror.apply → 应用器 → mirror.receipt
     onRequest: handleHubRequest,
@@ -874,6 +949,26 @@ export async function initHub(): Promise<void> {
         error: err instanceof Error ? err.message : String(err),
       });
     });
+
+  // 远端会话 · 步 1 任务 6：给升级前就有的外派行执行会话补绑定行（已有绑定不动）。
+  // 启动期回填的失败绝不挡后面的 startClient——与上方跟踪会话回填同纪律。
+  try {
+    const bindCount = backfillRemoteBindings();
+    if (bindCount > 0) logger.info('远端会话绑定回填完成', { count: bindCount });
+  } catch (err: unknown) {
+    logger.warn('远端会话绑定回填失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 远端会话 · 步 1：预加载子节点重依赖后装直落行挂钩 + 归属回填 + 存量直落行补
+  // direct_body。启动期动态 import 预加载（这五个模块静态导入会闭合大环）——
+  // fire-and-forget 不挡 startClient（与上方跟踪会话回填同纪律）。
+  void bootRemoteSessionChildSide().catch((err: unknown) => {
+    logger.warn('远端会话子节点侧装配失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
 
   const cfg = configStore().read();
   if (!cfg) return;
@@ -991,4 +1086,6 @@ export function stopHub(): void {
   delegationRunner = null;
   viewServer?.destroy();
   viewServer = null;
+  remoteSessionEngineInstance?.destroy();
+  remoteSessionEngineInstance = null;
 }

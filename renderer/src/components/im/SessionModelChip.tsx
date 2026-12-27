@@ -7,6 +7,9 @@
 //     临时显示模型名 +「临时」+ ✕；成员未配置模型显示「未配置」（旧载荷缺键同）——临时指定正是它的出路
 //   - 只在非只读的会话渲染：普通会话与本地任务执行会话都渲染（2026-12-24 负责人反馈起开放任务执行会话；
 //     委派跟踪只读会话不出），没有成员就没有可切换的对象。渲染位置的闸在 MiddlePanel，这里再守一道
+//   - 远端绑定会话（任务 11，设计 §9 第 3 项）：只读芯片——文案 = remote.agents 里 isLeader
+//     那位的 modelName（对端成员不在本地账本，三层取值链够不到）；无按钮无下拉箭头；
+//     agents 为空或主智能体模型名缺省不渲染
 //   - 点芯片主体开两级联动浮层（portal；锚是整块芯片，落点 = 芯片左缘、芯片底 + 4px）；✕ 与浮层里的
 //     「恢复默认」= [主智能体] + null
 //   - 浮层里选了模型 → 先以 [主智能体] 调用；还有可同步的其余成员（可用、非主智能体）再弹
@@ -27,6 +30,7 @@ import { Cpu, ChevronDown, X } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useUiStore } from '../../stores/ui.store';
 import { cn } from '../../lib/cn';
+import { isRemoteSession } from '../../lib/remote-session';
 import {
   effectiveModelRef,
   leaderOf,
@@ -140,6 +144,41 @@ export function SessionModelChip({ session }: SessionModelChipProps): ReactEleme
   const handleReset = (): void => {
     if (leader !== null) void applyOverride(session.id, [leader.instanceId], null);
   };
+
+  // 远端绑定会话（远端会话 · 步 1 任务 11，设计 §9 第 3 项）：只读芯片——显示对端
+  // 主智能体实际生效的模型名（remote.agents 里 isLeader 那位的 modelName）。对端成员
+  // 不在本地成员账本，本地的三层取值链够不到它；无主体按钮、无下拉箭头（不可切换）。
+  // agents 为空或主智能体模型名缺省 → 不渲染。必须渲染在既有 readOnly / leader 早退
+  // 之前——远端会话 members 是本地镜像（通常为空），leaderOf 落空。
+  if (isRemoteSession(session)) {
+    const leaderAgent = (session.remote?.agents ?? []).find((a) => a.isLeader) ?? null;
+    // 模型名空串按「没有」（本分支既定口径，评审小项 ⑧）——不渲染而不是显示空芯片
+    if (leaderAgent === null || leaderAgent.modelName === null || leaderAgent.modelName === '') {
+      return null;
+    }
+    return (
+      <span
+        data-testid="session-model-chip"
+        data-state="remote"
+        title={`对端模型：${leaderAgent.modelName}（子节点上实际生效，只读）`}
+        className="inline-flex h-6 max-w-[220px] shrink-[0.01] items-center gap-1.5 whitespace-nowrap rounded-md border border-subtle bg-surface-2 px-2 text-xs text-secondary"
+      >
+        <Cpu size={12} strokeWidth={1.75} className="shrink-0 text-tertiary" aria-hidden />
+        {/* 模型名网格轨道与隐形垫片与本地芯片同构（同源注释见下方本地分支）——只读芯片
+            同样参与头部收缩，下限由固定项自动得出 */}
+        <span className="grid grid-cols-[minmax(16px,auto)]">
+          <span data-testid="session-model-chip-name" className="min-w-0 truncate">
+            {leaderAgent.modelName}
+          </span>
+        </span>
+        <span
+          data-testid="session-model-chip-slack"
+          aria-hidden="true"
+          className="w-1 min-w-0 shrink-[10000] -ml-2.5"
+        />
+      </span>
+    );
+  }
 
   // 只读（委派跟踪）会话不渲染；没有成员就没有可切换的对象（普通会话与本地任务执行会话都渲染）
   if (session.readOnly || leader === null || member === null || state === null) {
