@@ -188,6 +188,8 @@ import { handleNetTrustOpResult } from './tools/net-trust-bridge';
 // 经 createTaskMessageListener 分发到 handleOpenExternalResult；类型常量用协议叶子
 import { handleOpenExternalResult } from './tools/open-external-bridge';
 import { OPEN_EXTERNAL_RESULT_TYPE } from '../sandbox/open-external-protocol';
+import { handlePermissionResult } from './tools/permission-bridge';
+import { PERMISSION_RESULT_TYPE } from '../sandbox/permissions/protocol';
 import { handleProcessOpResult } from './tools/process-bridge';
 import { handleTaskOpResult } from './tools/task-ipc-bridge';
 // 写授权硬门控拒绝广播（spec 2026-10-03 hard-gate §4.4）：主进程经
@@ -676,6 +678,8 @@ export function createTaskMessageListener(
       handleNetTrustOpResult(msg);
     } else if (m.type === OPEN_EXTERNAL_RESULT_TYPE) {
       handleOpenExternalResult(msg);
+    } else if (m.type === PERMISSION_RESULT_TYPE) {
+      handlePermissionResult(msg);
     } else if (m.type === 'write-grant-denied') {
       notifyWriteGrantDenied(msg);
     } else if (m.type === 'process-op:result') {
