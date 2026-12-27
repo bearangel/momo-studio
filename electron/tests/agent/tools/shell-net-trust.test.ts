@@ -194,12 +194,12 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
       expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/granted"))');
     }
   });
-  it('effective 桥以 ctx.streamSessionId + ctx.workspaceId 查询（跨模块 ID 单点透传；grant 键控）', async () => {
+  it('effective 桥以 ctx.streamSessionId + ctx.workspaceId + consumeOpenOnce:true 查询（spawn 才可消费 once 租约）', async () => {
     effectiveMock.mockResolvedValue({ netOn: false, extraDirs: [], writePolicy: 'confined' });
     const tools = new ShellTools();
     const p = tools.execute('bash', { command: 'echo hi' }, ctx);
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
-    expect(effectiveMock).toHaveBeenCalledWith('ssn-net-1', 'ws');
+    expect(effectiveMock).toHaveBeenCalledWith('ssn-net-1', 'ws', { consumeOpenOnce: true });
     (spawnMock.mock.results[0]!.value as ReturnType<typeof mkFakeChild>).emitClose(0);
     await p;
   });

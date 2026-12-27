@@ -169,7 +169,8 @@ export async function prepareShellSpawn(
   // resolveShellSpawn 的设置双态推导，bash 主路径绝不因查询故障挂死。
   let net: EffectiveNetworkDecision | null = null;
   try {
-    net = await queryNet(ctx.streamSessionId, ctx.workspaceId);
+    // spawn 前这一次 effective 查询允许消耗「只这一次」打开外部应用租约
+    net = await queryNet(ctx.streamSessionId, ctx.workspaceId, { consumeOpenOnce: true });
   } catch {
     net = null;
   }

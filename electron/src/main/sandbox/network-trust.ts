@@ -45,6 +45,8 @@ interface NetTrustOpMsg {
   streamSessionId: string;
   /** v2.5：可选 workspaceId——动态授权按该键查表；缺省按空（向后兼容旧子进程） */
   workspaceId?: string;
+  /** 2026-12-27：可选——仅 spawn 前那次 effective 查询传 true 才消耗 open_external once 租约 */
+  consumeOpenOnce?: boolean;
 }
 
 export type NetTrustOpResult =
@@ -73,6 +75,8 @@ function parseNetTrustOpMsg(msg: unknown): NetTrustOpMsg | null {
   if (typeof m.streamSessionId !== 'string' || m.streamSessionId === '') return null;
   // workspaceId 可选——缺省/非字符串一律视为未传（向后兼容旧子进程载荷）
   if (m.workspaceId !== undefined && typeof m.workspaceId !== 'string') return null;
+  // consumeOpenOnce 可选布尔（缺省 = 不消耗；旧子进程载荷兼容）
+  if (m.consumeOpenOnce !== undefined && typeof m.consumeOpenOnce !== 'boolean') return null;
   return m as NetTrustOpMsg;
 }
 
@@ -145,9 +149,13 @@ export async function handleNetTrustOp(msg: unknown): Promise<NetTrustOpResult> 
     // 通配规则无法安全翻译为 Seatbelt 路径过滤器，仅在工具层求值。
     const extraDirs = getGrantedDirs(sessionId, workspaceId).filter((dir) => !isProtectedTarget(normalized(dir)));
     // 优先采用真实会话的工作空间；无会话归属时兼容请求载荷中的工作空间。
-    // 「只这一次」租约查询即消费（对应下一条 bash spawn；无会话不参与也不消耗）；
-    // 即便同时存在持久 allow 也先消费一次租约。
-    const once = sessionId !== null ? consumeOnceOpenExternal(sessionId) : false;
+    // 「只这一次」租约只在 spawn 前那一次 effective 查询（consumeOpenOnce === true）
+    // 时查询即消费（对应下一条 bash spawn；无会话不参与也不消耗）；审批后的刷新查询
+    // 不带该标志，绝不误消耗。即便同时存在持久 allow 也先消费一次租约。
+    const once =
+      sessionId !== null && parsed.consumeOpenOnce === true
+        ? consumeOnceOpenExternal(sessionId)
+        : false;
     const openExternal = isOpenExternalAllowed(sessionId, workspaceId) || once;
     // writePolicy（spec §5.5 写域过桥）：settings 单点下行，子进程桥规范化兜底 confined
     return { ok: true, payload: { netOn, extraDirs, writePolicy: settings.writePolicy, openExternal, protectedAllowPaths, grantWriteAllowPaths, workspaceProtectedPaths, ruleWriteAllowPaths, ruleWriteDenyPaths } };

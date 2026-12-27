@@ -99,6 +99,31 @@ describe('net-trust 桥（子进程侧）', () => {
     });
   });
 
+  it('consumeOpenOnce 载荷锁：仅 options.consumeOpenOnce===true 时序列化该键为 true；缺省 / false 不带键', async () => {
+    installSendMock();
+    const p1 = requestEffectiveNetwork('ssn-flag-1', 'ws-flag', { consumeOpenOnce: true });
+    const p2 = requestEffectiveNetwork('ssn-flag-2', 'ws-flag');
+    const p3 = requestEffectiveNetwork('ssn-flag-3', 'ws-flag', { consumeOpenOnce: false });
+    await Promise.resolve();
+    expect(sent).toHaveLength(3);
+    const msg1 = sent[0] as Record<string, unknown>;
+    expect(Object.keys(msg1).sort()).toEqual([
+      'consumeOpenOnce', 'op', 'requestId', 'streamSessionId', 'type', 'workspaceId',
+    ]);
+    expect(msg1['consumeOpenOnce']).toBe(true);
+    const msg2 = sent[1] as Record<string, unknown>;
+    expect('consumeOpenOnce' in msg2).toBe(false);
+    const msg3 = sent[2] as Record<string, unknown>;
+    expect('consumeOpenOnce' in msg3).toBe(false);
+    for (const [i, p] of [p1, p2, p3].entries()) {
+      handleNetTrustOpResult({
+        type: 'net-trust-op:result', requestId: sentRequestId(i), ok: true,
+        payload: { netOn: false, extraDirs: [], writePolicy: 'confined' },
+      });
+      await expect(p).resolves.toMatchObject({ netOn: false, openExternal: false });
+    }
+  });
+
   it('规范化：旧主进程应答缺 writePolicy → 兜底 confined（混跑安全，绝不放大写域）', async () => {
     installSendMock();
     await expect(replyWith({ netOn: true, extraDirs: [] })).resolves.toEqual({

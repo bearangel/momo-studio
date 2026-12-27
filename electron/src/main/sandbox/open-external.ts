@@ -15,11 +15,14 @@ import {
   deleteOpenExternalPending,
   getOpenExternalPending,
   grantOnceOpenExternal,
+  isPendingRequestId,
   listAllOpenExternalPending,
   listOpenExternalPendingByChild,
   listOpenExternalPendingBySession,
+  listOpenExternalPendingByWorkspace,
   registerOpenExternalPending,
   setOpenExternalSessionCleanupHook,
+  setOpenExternalWorkspaceCleanupHook,
   type OpenExternalPendingRecord,
 } from './permissions/service';
 import type { PermissionScope } from './permissions/types';
@@ -27,6 +30,7 @@ import { evaluateOpenExternal } from './open-state';
 import { isReadonlySession } from './write-blocked-emit';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
+import { getWorkspace } from '../workspace/crud';
 import {
   OPEN_EXTERNAL_CARD_CHANNEL,
   OPEN_EXTERNAL_REPLY_INVOKE,
@@ -152,6 +156,16 @@ function safeGetSession(sessionId: string): SessionRow | null {
   }
 }
 
+/** 安全读取工作空间行；不存在 / 读取异常均按不可达处理（不提供 workspace 粒度） */
+function safeGetWorkspace(workspaceId: string): { id: string } | null {
+  try {
+    return getWorkspace(workspaceId);
+  } catch (err) {
+    logger.warn('打开外部应用申请读取工作空间行失败', { workspaceId, error: errorText(err) });
+    return null;
+  }
+}
+
 /**
  * 先到先得结算：清定时器、移出在途表、记日志、向界面广播撤回、回写结果。
  * 已结算 / 不存在的 id 静默 no-op（不广播撤回——未入在途表的路径没有卡可撤）。
@@ -239,6 +253,10 @@ function outcomeForChoice(e: OpenExternalPendingRecord, choice: OpenExternalChoi
     if (e.workspaceId === null || !e.payload.canWorkspace) {
       return failure('bad-request', '无法确定这条申请属于哪个工作空间，不能授予本工作空间授权。');
     }
+    // 落地前复核：工作空间已不存在（拆除 / 删除）→ 不写工作空间授权（否则留下孤儿键）
+    if (safeGetWorkspace(e.workspaceId) === null) {
+      return failure('bad-request', '工作空间已不存在，不能授予本工作空间授权。');
+    }
     addPermissionGrant('workspace', e.workspaceId, {
       effect: 'allow',
       resource: { kind: 'open_external' },
@@ -291,8 +309,8 @@ export async function handleOpenExternalRequest(
     return true;
   }
 
-  // 同一 requestId 已在途：拒绝新请求，不覆盖在途表
-  if (getOpenExternalPending(requestId)) {
+  // 同一 requestId 已在途（含 tool_gate 等其它 kind）：拒绝新请求，不覆盖在途表
+  if (isPendingRequestId(requestId)) {
     logger.warn('打开外部应用申请 requestId 重复', { requestId });
     deliverResult(send, requestId, failure('bad-request', '请求编号重复。'));
     return true;
@@ -313,8 +331,9 @@ export async function handleOpenExternalRequest(
   }
   const sessionTitle = session?.title ?? null;
   const canSession = sessionId !== null;
-  // 工作空间可达才提供 workspace 粒度（一键登录 / 测试空串时不可用）
-  const pendingWorkspaceId = ctx.workspaceId !== '' ? ctx.workspaceId : null;
+  // 工作空间可达且仍存在才提供 workspace 粒度（空串 / 已删除工作空间不可用）
+  const pendingWorkspaceId =
+    ctx.workspaceId !== '' && safeGetWorkspace(ctx.workspaceId) !== null ? ctx.workspaceId : null;
   const canWorkspace = pendingWorkspaceId !== null;
   // 可用粒度：无会话不含 once/session（无键可绑一次性租约）；无工作空间不含 workspace；forever 恒在
   const scopes: PermissionScope[] = [
@@ -331,7 +350,14 @@ export async function handleOpenExternalRequest(
   }
   if (decision.effect === 'allow') {
     const already = alreadyAllowedOutcome(sessionId, pendingWorkspaceId);
-    deliverResult(send, requestId, already ?? allowed('session', true));
+    if (already !== null) {
+      deliverResult(send, requestId, already);
+    } else if (sessionId !== null && safeGetSession(sessionId) === null) {
+      // 已允许仅来自会话授权但会话行已不存在：不谎报 allowed/session/already
+      deliverResult(send, requestId, failure('session-gone'));
+    } else {
+      deliverResult(send, requestId, allowed('session', true));
+    }
     return true;
   }
 
@@ -447,5 +473,12 @@ export function __resetOpenPendingForTest(): void {
 setOpenExternalSessionCleanupHook((sessionId) => {
   for (const e of listOpenExternalPendingBySession(sessionId)) {
     settle(e.requestId, failure('session-gone'));
+  }
+});
+
+// 工作空间清理（工作空间拆除）：该工作空间的 open_external 在途按 bad-request 结算（不留下孤儿申请）
+setOpenExternalWorkspaceCleanupHook((workspaceId) => {
+  for (const e of listOpenExternalPendingByWorkspace(workspaceId)) {
+    settle(e.requestId, failure('bad-request', '工作空间已不存在，申请已取消，按拒绝处理。'));
   }
 });

@@ -397,7 +397,9 @@ describe('effective openExternal 有效态（2026-12-24 §5.1/§5.3）', () => {
   });
 });
 
-// 一次性命令租约（2026-12-26 设计 §8.2）：effective 查询即消费，对应下一条 bash spawn。
+// 一次性命令租约（2026-12-26 设计 §8.2 / 2026-12-27 修复）：
+// 只有 spawn 前那次 effective 查询带 consumeOpenOnce=true 才消费租约（对应下一条 bash spawn）；
+// 无 flag / false 的 effective 查询（审批后刷新等）绝不消耗。
 describe('effective openExternal 一次性租约（once）', () => {
   function seedStream(streamSessionId: string, sessionId: string, workspaceId = 'ws-once'): void {
     const db = getDb();
@@ -405,64 +407,90 @@ describe('effective openExternal 一次性租约（once）', () => {
     db.prepare('INSERT OR IGNORE INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run(sessionId, workspaceId, '一次性会话', 'chat', Date.now(), Date.now());
     db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(`m-${streamSessionId}`, sessionId, 'agent-x', 'message', '', streamSessionId, Date.now(), Date.now());
   }
-  const effective = (streamSessionId: string, workspaceId?: string) =>
+  const effective = (streamSessionId: string, workspaceId?: string, consumeOpenOnce?: boolean) =>
     handleNetTrustOp({
       type: 'net-trust-op',
       requestId: 'once-effective',
       op: 'effective',
       streamSessionId,
       ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(consumeOpenOnce === undefined ? {} : { consumeOpenOnce }),
     });
 
-  it('once 租约：首次 effective 为 true 并消费，第二次 false；不同聊天会话互不影响', async () => {
+  it('once 租约：带 consumeOpenOnce 的首次 effective 为 true 并消费，第二次 false；不同聊天会话互不影响', async () => {
     seedStream('ss-once-a', 's-once-a');
     seedStream('ss-once-b', 's-once-b');
     grantOnceOpenExternal('s-once-a');
-    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: true } });
-    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: false } });
-    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-a', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-a', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-b', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
     grantOnceOpenExternal('s-once-b');
-    expect(await effective('ss-once-a')).toMatchObject({ ok: true, payload: { openExternal: false } });
-    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: true } });
-    expect(await effective('ss-once-b')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-a', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-b', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-b', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
   });
 
-  it('持久 allow 同时存在也先消费一次 once 租约', async () => {
+  it('无 flag / consumeOpenOnce=false 的 effective 不消耗租约，随后 flag=true 才消费一次', async () => {
+    seedStream('ss-once-nocon', 's-once-nocon');
+    grantOnceOpenExternal('s-once-nocon');
+    expect(await effective('ss-once-nocon')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-once-nocon', undefined, false)).toMatchObject({ ok: true, payload: { openExternal: false } });
+    // 前两次都没消耗：带 flag 的第一次仍拿到 true，再下一次才 false
+    expect(await effective('ss-once-nocon', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-nocon', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
+  });
+
+  it('持久 allow 同时存在时带 flag 也先消费一次 once 租约；不带 flag 的刷新查询不消耗租约', async () => {
     seedStream('ss-once-p', 's-once-p');
     addPermissionGrant('session', 's-once-p', { effect: 'allow', resource: { kind: 'open_external' } });
     grantOnceOpenExternal('s-once-p');
+    // 刷新查询（无 flag）：openExternal 来自持久 allow，租约保持未消费
     expect(await effective('ss-once-p')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-p', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
+    // 带 flag 的 spawn 查询已消费租约
     expect(consumeOnceOpenExternal('s-once-p')).toBe(false);
-    expect(await effective('ss-once-p')).toMatchObject({ ok: true, payload: { openExternal: true } });
+    expect(await effective('ss-once-p', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
     expect(consumeOnceOpenExternal('s-once-p')).toBe(false);
   });
 
-  it('租约 2 分钟过期后 effective 为 false', async () => {
+  it('租约 2 分钟过期后带 flag 的 effective 为 false', async () => {
     vi.useFakeTimers();
     try {
       seedStream('ss-once-exp', 's-once-exp');
       grantOnceOpenExternal('s-once-exp');
       vi.advanceTimersByTime(120_000);
-      expect(await effective('ss-once-exp')).toMatchObject({ ok: true, payload: { openExternal: false } });
+      expect(await effective('ss-once-exp', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
       expect(consumeOnceOpenExternal('s-once-exp')).toBe(false);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('流解析不到会话时不消耗任何租约（run_js 无会话同口径）', async () => {
+  it('流解析不到会话时带 flag 也不消耗任何租约（run_js 无会话同口径）', async () => {
     seedStream('ss-once-u', 's-once-u');
     grantOnceOpenExternal('s-once-u');
-    expect(await effective('ss-unknown')).toMatchObject({ ok: true, payload: { openExternal: false } });
+    expect(await effective('ss-unknown', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: false } });
     expect(consumeOnceOpenExternal('s-once-u')).toBe(true);
   });
 
-  it('工作空间授权经流归属仍生效；同时有租约时也先消费一次 lease', async () => {
+  it('consumeOpenOnce 非布尔 → ok:false（形状防线，不消耗租约）', async () => {
+    seedStream('ss-once-bad', 's-once-bad');
+    grantOnceOpenExternal('s-once-bad');
+    const r = await handleNetTrustOp({
+      type: 'net-trust-op', requestId: 'once-bad', op: 'effective', streamSessionId: 'ss-once-bad', consumeOpenOnce: 'yes',
+    });
+    expect(r.ok).toBe(false);
+    expect(consumeOnceOpenExternal('s-once-bad')).toBe(true);
+  });
+
+  it('工作空间授权经流归属仍生效；带 flag 且同时有租约时也先消费一次 lease', async () => {
     seedStream('ss-once-w', 's-once-w', 'ws-once-grant');
     addPermissionGrant('workspace', 'ws-once-grant', { effect: 'allow', resource: { kind: 'open_external' } });
     grantOnceOpenExternal('s-once-w');
+    // 不带 flag 的查询不消耗租约
     expect(await effective('ss-once-w')).toMatchObject({ ok: true, payload: { openExternal: true } });
-    // 持久 allow 已允许，但按查询即消费口径租约仍被这次 effective 消耗
+    expect(await effective('ss-once-w', undefined, true)).toMatchObject({ ok: true, payload: { openExternal: true } });
+    // 持久 allow 已允许，但带 flag 的 spawn 查询仍先消费租约
     expect(consumeOnceOpenExternal('s-once-w')).toBe(false);
   });
 

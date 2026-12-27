@@ -16,6 +16,7 @@ import {
   OPEN_EXTERNAL_WAIT_MS,
   REQUEST_OPEN_EXTERNAL_TOOL_NAME,
   type OpenExternalCardPayload,
+  type OpenExternalOutcome,
 } from '../open-external-protocol';
 import { insertPermissionRequestRow, notifyToolGateHuman } from './gate-rows';
 import { resolveWorkspaceGitProtectedPaths } from './protected-configs';
@@ -32,6 +33,7 @@ import {
   removeUserRuleById,
   revokePermissionGrant,
   setPermissionSessionCleanupHook,
+  setPermissionWorkspaceCleanupHook,
 } from './store';
 import {
   PERMISSION_RESULT_TYPE,
@@ -133,6 +135,13 @@ export function registerOpenExternalPending(input: {
   onTimeout: () => void;
 }): void {
   const prior = entriesByRequest.get(input.requestId);
+  if (prior !== undefined && prior.kind !== 'open_external') {
+    // 跨 kind 同 requestId：不得覆盖既有 tool_gate 在途申请（调用方应先判冲突）
+    logger.warn('打开外部应用申请 requestId 与在途权限申请冲突，忽略登记', {
+      requestId: input.requestId,
+    });
+    return;
+  }
   if (prior?.kind === 'open_external') {
     clearTimeout(prior.record.timer);
     entriesByRequest.delete(input.requestId);
@@ -190,6 +199,15 @@ export function listOpenExternalPendingBySession(sessionId: string): OpenExterna
   return allOpenExternalPending().filter((record) => record.sessionId === sessionId);
 }
 
+export function listOpenExternalPendingByWorkspace(workspaceId: string): OpenExternalPendingRecord[] {
+  return allOpenExternalPending().filter((record) => record.workspaceId === workspaceId);
+}
+
+/** requestId 是否已被任一 kind 的在途申请占用（跨 kind 冲突守卫） */
+export function isPendingRequestId(requestId: string): boolean {
+  return entriesByRequest.has(requestId);
+}
+
 /** 下发「只这一次」租约（聊天会话键；2 分钟内有效） */
 export function grantOnceOpenExternal(sessionId: string): void {
   onceOpenExternalLeases.set(sessionId, Date.now() + OPEN_EXTERNAL_ONCE_TTL_MS);
@@ -207,31 +225,35 @@ export function clearOnceOpenExternal(sessionId: string): void {
   onceOpenExternalLeases.delete(sessionId);
 }
 
-/** 会话清理时 open_external 在途结算钩子（open-external.ts 装载时注册；未注册时用本模块兜底） */
+/** 会话 / 工作空间清理时 open_external 在途结算钩子（open-external.ts 装载时注册；未注册时用本模块兜底） */
 let openExternalSessionCleanupHook: ((sessionId: string) => void) | null = null;
+let openExternalWorkspaceCleanupHook: ((workspaceId: string) => void) | null = null;
 export function setOpenExternalSessionCleanupHook(fn: ((sessionId: string) => void) | null): void {
   openExternalSessionCleanupHook = fn;
 }
+export function setOpenExternalWorkspaceCleanupHook(fn: ((workspaceId: string) => void) | null): void {
+  openExternalWorkspaceCleanupHook = fn;
+}
 
-/** 未注册钩子时（或钩子未覆盖时）的直接结算：回写 session-gone 并广播撤回 */
-function settleOrphanOpenExternalPendingForSession(sessionId: string): void {
-  for (const record of listOpenExternalPendingBySession(sessionId)) {
+/** 未注册钩子时（或钩子未覆盖时）的直接结算：回写指定失败结果并广播撤回 */
+function settleOrphanOpenExternalPending(
+  records: OpenExternalPendingRecord[],
+  choiceTag: string,
+  outcome: Extract<OpenExternalOutcome, { ok: false }>,
+): void {
+  for (const record of records) {
     clearTimeout(record.timer);
     deleteOpenExternalPending(record.requestId);
     logger.info('打开外部应用申请结算', {
       requestId: record.requestId,
-      choice: 'session-cleanup',
-      result: 'session-gone',
+      choice: choiceTag,
+      result: outcome.reason,
     });
     try {
       record.send({
         type: OPEN_EXTERNAL_RESULT_TYPE,
         requestId: record.requestId,
-        outcome: {
-          ok: false,
-          reason: 'session-gone',
-          message: '会话已不存在，无法记录「本会话允许」，已按拒绝处理。',
-        },
+        outcome,
       });
     } catch (error) {
       logger.warn('打开外部应用申请结果回写失败（通道已关闭）', {
@@ -249,6 +271,15 @@ function settleOrphanOpenExternalPendingForSession(sessionId: string): void {
         });
       }
     }
+  }
+}
+
+/** 安全读取会话行是否存在（DB 异常时保守视为仍存在，不误结算在途申请） */
+function safeSessionExists(sessionId: string): boolean {
+  try {
+    return getSession(sessionId) !== null;
+  } catch {
+    return true;
   }
 }
 
@@ -437,6 +468,11 @@ async function request(input: PermissionAskInput, agentName: string | null): Pro
   if ('denied' in owner) return owner.denied;
   const sessionId = owner.sessionId;
   const workspaceId = input.workspaceId ?? null;
+
+  // requestId 已被其它 kind 的在途申请占用（跨 kind 冲突）：不得覆盖，直接拒绝
+  if (entriesByRequest.has(input.requestId)) {
+    return denied('invalid', '权限请求编号重复');
+  }
 
   // readonly 会话（hub 只读委派）：所有申请直接拒绝，不弹卡不落行
   if (sessionId !== null && isReadonlySession(sessionId)) {
@@ -818,7 +854,37 @@ function bindIntegrationHooks(): void {
     clearOnceOpenExternal(sessionId);
     openExternalSessionCleanupHook?.(sessionId);
     // 兜底：open-external.ts 未装载（或无钩子）时也把该会话的 open_external pending 结算掉
-    settleOrphanOpenExternalPendingForSession(sessionId);
+    settleOrphanOpenExternalPending(
+      listOpenExternalPendingBySession(sessionId),
+      'session-cleanup',
+      {
+        ok: false,
+        reason: 'session-gone',
+        message: '会话已不存在，无法记录「本会话允许」，已按拒绝处理。',
+      },
+    );
+  });
+  setPermissionWorkspaceCleanupHook((workspaceId) => {
+    // 工作空间内已删会话的在途 tool_gate 一并结算（工作空间拆除后无会话可答复）
+    for (const entry of [...entriesByKey.values()]) {
+      if (entry.view.workspaceId !== workspaceId) continue;
+      if (entry.view.sessionId !== null && safeSessionExists(entry.view.sessionId)) continue;
+      settle(entry, denied('runtime-exit', '工作空间已不存在，权限申请已取消'), true);
+    }
+    // 工作空间内 open_external 在途：关联会话的一次性租约同清，再结算申请并广播撤回
+    for (const record of listOpenExternalPendingByWorkspace(workspaceId)) {
+      if (record.sessionId !== null) clearOnceOpenExternal(record.sessionId);
+    }
+    // 已不存在会话残留的 once 租约一并清掉（拆除后会话行已删）
+    for (const sessionId of [...onceOpenExternalLeases.keys()]) {
+      if (!safeSessionExists(sessionId)) clearOnceOpenExternal(sessionId);
+    }
+    openExternalWorkspaceCleanupHook?.(workspaceId);
+    settleOrphanOpenExternalPending(listOpenExternalPendingByWorkspace(workspaceId), 'workspace-cleanup', {
+      ok: false,
+      reason: 'bad-request',
+      message: '工作空间已不存在，申请已取消，按拒绝处理。',
+    });
   });
   setPermissionPendingHooks({
     list: (sessionId) =>

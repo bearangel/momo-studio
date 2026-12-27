@@ -6,7 +6,7 @@ import path from 'node:path';
 import { __setElectronApisForTest } from '../../../src/main/electron-access';
 import { closeDb, getDb, runMigrations } from '../../../src/main/storage/db';
 import { getHumanRequest, listPendingBySession } from '../../../src/main/storage/tasks/human-requests-repo';
-import { addPermissionGrant, appendUserRule, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
+import { addPermissionGrant, appendUserRule, clearPermissionWorkspaceData, listSessionGrants, listWorkspaceGrants, readUserRulesDoc } from '../../../src/main/sandbox/permissions/store';
 import { inspectEventBatch, listPendingWriteBlocked, markSessionReadonly, setPermissionPendingHooks } from '../../../src/main/sandbox/write-blocked-emit';
 import { PERMISSION_REQUEST_TYPE, PERMISSION_RESULT_TYPE, PERMISSION_WAIT_MS } from '../../../src/main/sandbox/permissions/protocol';
 import { setToolGateHumanSink, setToolGateRowSink, insertToolGateRow } from '../../../src/main/sandbox/permissions/gate-rows';
@@ -442,6 +442,140 @@ describe('权限服务', () => {
     expect(getOpenExternalPending('open-reset')).toBeUndefined();
     expect(consumeOnceOpenExternal('session-1')).toBe(false);
     expect(listPendingPermissions()).toEqual([]);
+  });
+
+  it('open_external pending 不污染 tool_gate 的展示 / 拒绝清理 / 流等待判定', async () => {
+    addWindow();
+    const sendOpen = vi.fn();
+    registerOpenExternalPending({
+      requestId: 'open-only',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: 'session-1',
+      payload: {
+        requestId: 'open-only',
+        agentName: '成员',
+        sessionTitle: '会话一',
+        target: '打开 Safari',
+        canSession: true,
+        canWorkspace: true,
+        scopes: ['once', 'session', 'workspace', 'forever'],
+        expiresAt: Date.now() + 600_000,
+      },
+      send: sendOpen,
+      onTimeout: vi.fn(),
+    });
+    // 只有 open_external pending 时流等待判定不把流视为 tool_gate 在途
+    expect(hasPendingPermissionForStream('stream-1')).toBe(false);
+    const gatePromise = requestPermission(input('req-gate-mixed'));
+    expect(listPendingPermissions('session-1').map((item) => item.kind).sort()).toEqual([
+      'open_external',
+      'tool_gate',
+    ]);
+    expect(hasPendingPermissionForStream('stream-1')).toBe(true);
+    // 旧写授权拒绝 / 授权清理只动 tool_gate，不动 open_external pending
+    clearPendingPermissionOnDeny('session-1', []);
+    await expect(gatePromise).resolves.toMatchObject({ kind: 'deny' });
+    expect(getOpenExternalPending('open-only')?.requestId).toBe('open-only');
+    expect(sendOpen).not.toHaveBeenCalled();
+    expect(listPendingPermissions('session-1').map((item) => item.kind)).toEqual(['open_external']);
+  });
+
+  it('requestId 跨 kind 冲突：tool_gate 申请不覆盖 open_external pending，open_external 登记不覆盖 tool_gate', async () => {
+    addWindow();
+    const sendOpen = vi.fn();
+    registerOpenExternalPending({
+      requestId: 'req-collide',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: 'session-1',
+      payload: {
+        requestId: 'req-collide',
+        agentName: '成员',
+        sessionTitle: '会话一',
+        target: '打开 Safari',
+        canSession: true,
+        canWorkspace: true,
+        scopes: ['once', 'session', 'workspace', 'forever'],
+        expiresAt: Date.now() + 600_000,
+      },
+      send: sendOpen,
+      onTimeout: vi.fn(),
+    });
+    // tool_gate 用相同 requestId：拒绝且不覆盖 open_external 记录
+    await expect(requestPermission(input('req-collide'))).resolves.toMatchObject({
+      kind: 'deny',
+      reason: 'invalid',
+    });
+    expect(getOpenExternalPending('req-collide')?.sessionId).toBe('session-1');
+    expect(sendOpen).not.toHaveBeenCalled();
+
+    // 反向：已有 tool_gate pending 时登记同 requestId 的 open_external 被忽略
+    const gatePromise = requestPermission(input('req-gate-only'));
+    registerOpenExternalPending({
+      requestId: 'req-gate-only',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: 'session-1',
+      payload: {
+        requestId: 'req-gate-only',
+        agentName: '成员',
+        sessionTitle: '会话一',
+        target: '打开 Safari',
+        canSession: true,
+        canWorkspace: true,
+        scopes: ['once', 'session', 'workspace', 'forever'],
+        expiresAt: Date.now() + 600_000,
+      },
+      send: vi.fn(),
+      onTimeout: vi.fn(),
+    });
+    expect(getOpenExternalPending('req-gate-only')).toBeUndefined();
+    expect(listPendingPermissions('session-1').find((item) => item.requestId === 'req-gate-only')?.kind).toBe('tool_gate');
+    resolvePermissionToolGate(rowId(), { decision: 'deny' });
+    await expect(gatePromise).resolves.toMatchObject({ kind: 'deny' });
+  });
+
+  it('工作空间清理 hook 结算该空间的 open_external pending（无会话）与已删会话的 tool_gate，并清租约', async () => {
+    addWindow();
+    const sendOpen = vi.fn();
+    registerOpenExternalPending({
+      requestId: 'open-ws-1',
+      childKey: 'child-open',
+      workspaceId: 'ws-1',
+      sessionId: null,
+      payload: {
+        requestId: 'open-ws-1',
+        agentName: '成员',
+        sessionTitle: null,
+        target: '打开 Safari',
+        canSession: false,
+        canWorkspace: true,
+        scopes: ['workspace', 'forever'],
+        expiresAt: Date.now() + 600_000,
+      },
+      send: sendOpen,
+      onTimeout: vi.fn(),
+    });
+    grantOnceOpenExternal('session-1');
+    // 先挂一个 tool_gate（会话仍在 → 不应被工作空间清理结算），随后删会话行模拟拆除级联
+    const gatePromise = requestPermission(input('req-ws-gate'));
+    expect(listPendingPermissions().map((item) => item.kind).sort()).toEqual([
+      'open_external',
+      'tool_gate',
+    ]);
+    getDb().prepare('DELETE FROM sessions WHERE id = ?').run('session-1');
+    clearPermissionWorkspaceData('ws-1');
+    await expect(gatePromise).resolves.toMatchObject({ kind: 'deny', reason: 'runtime-exit' });
+    expect(getOpenExternalPending('open-ws-1')).toBeUndefined();
+    expect(sendOpen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: 'open-ws-1',
+        outcome: expect.objectContaining({ ok: false, reason: 'bad-request' }),
+      }),
+    );
+    expect(listPendingPermissions()).toEqual([]);
+    expect(consumeOnceOpenExternal('session-1')).toBe(false);
   });
 
   it('git 仓库受保护 hooks 不被宽 workspace grant 自动放行（Important 2），精确规则 / 条目 grant 才放行', async () => {

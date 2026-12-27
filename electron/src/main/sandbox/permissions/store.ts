@@ -162,6 +162,8 @@ export function listAllPermissionGrants(): { sessions: Array<{ sessionId: string
   return { sessions, workspaces, rules: readUserRulesDoc().rules };
 }
 let cleanupHook: ((sessionId: string) => void) | null = null;
+let workspaceCleanupHook: ((workspaceId: string) => void) | null = null;
 export function setPermissionSessionCleanupHook(fn: ((sessionId: string) => void) | null): void { cleanupHook = fn; }
+export function setPermissionWorkspaceCleanupHook(fn: ((workspaceId: string) => void) | null): void { workspaceCleanupHook = fn; }
 export function clearPermissionSessionData(sessionId: string): void { getDb().prepare('DELETE FROM kv_store WHERE key = ?').run(grantSessionKey(sessionId)); cleanupHook?.(sessionId); }
-export function clearPermissionWorkspaceData(workspaceId: string): void { getDb().prepare('DELETE FROM kv_store WHERE key IN (?, ?)').run(grantWorkspaceKey(workspaceId), projectTrustKey(workspaceId)); }
+export function clearPermissionWorkspaceData(workspaceId: string): void { getDb().prepare('DELETE FROM kv_store WHERE key IN (?, ?)').run(grantWorkspaceKey(workspaceId), projectTrustKey(workspaceId)); workspaceCleanupHook?.(workspaceId); }

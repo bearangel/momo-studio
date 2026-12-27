@@ -339,6 +339,8 @@ describe('ensureFilePermission × 普通越界与多目标', () => {
     expect(result).toEqual({ allowed: true });
     await expect(wsFs.writeFile(path.join(other, 'a.txt'), 'ok')).resolves.toBeUndefined();
     await expect(wsFs.writeFile(path.join(confDir, 'evil.fish'), 'ok')).resolves.toBeUndefined();
+    // 刷新查询（审批后刷新 WorkspaceFS）不带第三参 consumeOpenOnce：绝不消耗 once 租约
+    expect(effectiveMock).toHaveBeenLastCalledWith('ss-gate', 'ws-gate');
     // 失败时（默认 mock reject）回退 decision.allows 已在上一组 allow 用例覆盖
   });
 

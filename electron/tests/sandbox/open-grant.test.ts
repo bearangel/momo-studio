@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { clearSessionOpenGrant, grantSessionOpen, isSessionOpenGranted, listSessionOpenGrants } from '../../src/main/sandbox/open-grant';
 import { addPermissionGrant, listSessionGrants } from '../../src/main/sandbox/permissions/store';
+import { consumeOnceOpenExternal, grantOnceOpenExternal, __resetPermissionServiceForTest } from '../../src/main/sandbox/permissions/service';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `open-grant-test-${Date.now()}`);
@@ -21,6 +22,7 @@ beforeEach(() => {
   runMigrations();
 });
 afterEach(() => {
+  __resetPermissionServiceForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -153,5 +155,13 @@ describe('open-grant 会话级打开外部应用授权', () => {
     const remaining = listSessionGrants('s-mix');
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.resource.kind).toBe('file_write');
+  });
+
+  it('清除会话打开应用授权同时作废 once 租约', () => {
+    grantSessionOpen('s-lease');
+    grantOnceOpenExternal('s-lease');
+    clearSessionOpenGrant('s-lease');
+    expect(consumeOnceOpenExternal('s-lease')).toBe(false);
+    expect(isSessionOpenGranted('s-lease')).toBe(false);
   });
 });
