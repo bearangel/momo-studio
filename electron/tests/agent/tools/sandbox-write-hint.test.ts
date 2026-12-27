@@ -460,15 +460,15 @@ describe('splitProtectedPaths / decideWriteBlock（自启动位置不弹卡，�
 // decideWriteBlock 的函数体逐字同形——任何一份单独演化都无声（LaunchAgents 目录形态下
 // 顺序被换掉，当时的全部锁照绿）。收敛成 splitProtectedWrite 之后用这把锁钉住：自启动
 // 位置剔除的两个原语（splitProtectedPaths / autostartProtectedPaths）只许在判定模块与
-// 清单模块（policy.ts 的定义与 buildPolicy）里被调，调用点一律经 splitProtectedWrite /
+// 清单模块（permissions/protected-configs.ts 的定义与派生、policy.ts 的 buildPolicy）里被调，调用点一律经 splitProtectedWrite /
 // decideWriteBlock。新增合法调用点要同步改 ALLOWED。
 // 文件写侧用的是 policy.ts 里的 isProtectedWritePath——叶子模块，import 不了本文件（会成环），
 // 由 WorkspaceFS 的写模式调用；命中规则在那里另有一份，两份由 tests/sandbox/policy.test.ts 的
 // 同步锁钉成同一个答案。
 describe('判定只住在一处（源码读取型锁）', () => {
   const SRC_MAIN = path.resolve(__dirname, '../../../src/main');
-  /** 允许直接调原语的文件（相对 src/main，正斜杠）：判定模块本体；清单模块的定义与 buildPolicy */
-  const ALLOWED = new Set(['agent/tools/sandbox-write-hint.ts', 'sandbox/policy.ts']);
+  /** 允许直接调原语的文件：判定模块本体、清单叶子及 buildPolicy */
+  const ALLOWED = new Set(['agent/tools/sandbox-write-hint.ts', 'sandbox/policy.ts', 'sandbox/permissions/protected-configs.ts']);
   const PRIMITIVES = ['splitProtectedPaths(', 'autostartProtectedPaths('];
 
   function listTs(dir: string): string[] {

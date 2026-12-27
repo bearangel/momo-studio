@@ -5,6 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { SandboxWritePolicy, ShellSandboxPolicy } from './types';
+import { hardCredentialPaths } from './permissions/hard-boundaries';
+import { autostartProtectedPaths, autostartProtectedAncestorDirs, protectedConfigEntries } from './permissions/protected-configs';
+import { foldForCompare } from './permissions/hard-boundaries';
+export { nfcIfDarwin, HARD_SYSTEM_WRITE_DIRS_DARWIN as FULL_DISK_WRITE_DENY_DARWIN, HARD_SYSTEM_WRITE_DIRS_LINUX as FULL_DISK_WRITE_DENY_LINUX, HARD_SYSTEM_WRITE_REALLOW as FULL_DISK_WRITE_REALLOW } from './permissions/hard-boundaries';
+export { autostartProtectedPaths, autostartProtectedAncestorDirs } from './permissions/protected-configs';
 
 /**
  * 全盘可写模式下仍禁写的 OS 核心目录（spec 2026-11-05 §5.3 定案，不得增删）：
@@ -13,14 +18,6 @@ import type { SandboxWritePolicy, ShellSandboxPolicy } from './types';
  * darwin 同时列 /etc 与 /private/etc（symlink 双形态双保险）。
  * 导出供单测直接断言清单形态（sensitiveCandidates 先例）。
  */
-export const FULL_DISK_WRITE_DENY_DARWIN = [
-  '/System', '/bin', '/sbin', '/usr', '/etc', '/private/etc', '/Library',
-] as const;
-export const FULL_DISK_WRITE_DENY_LINUX = [
-  '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot',
-] as const;
-/** 核心目录中的用户工具链例外（Intel homebrew / 手装工具惯常位置）——平台渲染层后置 re-allow */
-export const FULL_DISK_WRITE_REALLOW = '/usr/local';
 
 /**
  * 打开外部应用拒绝服务清单（2026-12-24 设计 §5.2，Task 1 探针定稿）：数组顺序即 macos.ts 的
@@ -49,16 +46,7 @@ function realpath(p: string): string {
  * 导出供单测直接断言清单形态（DEFAULT_MAX_DEPTH 先例）。
  */
 export function sensitiveCandidates(home: string): string[] {
-  const base = [
-    path.join(home, '.ssh'),
-    path.join(home, '.gnupg'),
-    path.join(home, '.aws'),
-    path.join(home, '.config', 'gcloud'),
-    path.join(home, '.kube'),
-    path.join(home, '.netrc'),
-  ];
-  if (process.platform === 'darwin') base.push(path.join(home, 'Library', 'Keychains'));
-  return base;
+  return hardCredentialPaths(home);
 }
 
 /**
@@ -70,32 +58,6 @@ export function sensitiveCandidates(home: string): string[] {
  * （见 docs/specs/2026-12-26-sandbox-autostart-list-expand-design.md）。
  * 导出供单测直接断言清单形态（sensitiveCandidates 先例）。
  */
-export function autostartProtectedPaths(home: string): string[] {
-  return [
-    path.join(home, 'Library', 'LaunchAgents'),
-    path.join(home, '.zshenv'),
-    path.join(home, '.zprofile'),
-    path.join(home, '.zshrc'),
-    path.join(home, '.zlogin'),
-    path.join(home, '.zlogout'),
-    path.join(home, '.bashrc'),
-    path.join(home, '.bash_profile'),
-    path.join(home, '.bash_login'),
-    path.join(home, '.profile'),
-    path.join(home, '.kshrc'),
-    path.join(home, '.tcshrc'),
-    path.join(home, '.cshrc'),
-    path.join(home, '.login'),
-    path.join(home, '.config', 'fish', 'config.fish'),
-    path.join(home, '.config', 'fish', 'conf.d'),
-    path.join(home, '.config', 'fish', 'functions'),
-    path.join(home, '.config', 'fish', 'completions'),
-    path.join(home, '.curlrc'),
-    path.join(home, '.inputrc'),
-    path.join(home, '.xonshrc'),
-    path.join(home, '.config', 'nushell'),
-  ];
-}
 
 /**
  * 自启动条目的真祖先目录（2026-12-22 整分支评审 I1）：由上面的清单**派生**，不另写一份。
@@ -110,32 +72,6 @@ export function autostartProtectedPaths(home: string): string[] {
  * Linux 的 buildBwrapArgs 不消费本清单（设计 §7 的第三处不对齐，待 Linux 实机验证后才做）。
  * 导出供单测直接断言派生形态（autostartProtectedPaths 先例）。
  */
-export function autostartProtectedAncestorDirs(home: string): string[] {
-  const base = path.resolve(home);
-  const basePrefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
-  const seen = new Set<string>();
-  /** 深度 → 该深度上首次出现的祖先（保持首次出现的次序） */
-  const byDepth = new Map<number, string[]>();
-  for (const entry of autostartProtectedPaths(home)) {
-    // 不在 home 之下的条目（当前清单没有）：它的祖先不属于这份清单
-    if (!entry.startsWith(basePrefix)) continue;
-    let cur = path.dirname(entry);
-    for (;;) {
-      if (!seen.has(cur)) {
-        seen.add(cur);
-        const depth = cur.split(path.sep).filter((seg) => seg.length > 0).length;
-        const bucket = byDepth.get(depth);
-        if (bucket !== undefined) bucket.push(cur);
-        else byDepth.set(depth, [cur]);
-      }
-      if (cur === base) break;
-      const parent = path.dirname(cur);
-      if (parent === cur) break; // 到根仍没遇到 home（拼写异常）——不让循环悬空
-      cur = parent;
-    }
-  }
-  return [...byDepth.entries()].sort(([a], [b]) => a - b).flatMap(([, dirs]) => dirs);
-}
 
 /**
  * 文件写侧的自启动位置判定（2026-12-19 设计 §5.3；Task 4b 裁定）：一条路径是不是自启动
@@ -181,21 +117,15 @@ export function autostartProtectedAncestorDirs(home: string): string[] {
  *（与大小写折叠叠在一起）与 bash 侧的提示判定（agent/tools/sandbox-write-hint.ts 的 splitProtectedPaths）
  * ——同一个判法，由 tests/sandbox/policy.test.ts 的同步锁钉成同一个答案。
  */
-export function nfcIfDarwin(s: string): string {
-  return process.platform === 'darwin' ? s.normalize('NFC') : s;
-}
-
 export function isProtectedWritePath(rawPath: string, home: string): boolean {
-  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
-  // Unicode 归一化见 nfcIfDarwin（bash 侧的 splitProtectedPaths 同做）；这里再叠上大小写折叠
-  const fold = (s: string): string => nfcIfDarwin(caseInsensitive ? s.toLowerCase() : s);
+  const fold = foldForCompare;
   const p = fold(realpath(rawPath));
   const realHome = realpath(home);
   const homes = realHome === home ? [home] : [home, realHome];
   const pPrefix = p.endsWith('/') ? p : `${p}/`;
   return homes.some((h) =>
-    autostartProtectedPaths(h).some((entry) => {
-      const x = fold(entry);
+    protectedConfigEntries(h).filter((entry) => entry.path !== path.join(h, '.gitconfig')).some((entry) => {
+      const x = fold(entry.path);
       return p === x || p.startsWith(`${x}/`) || x.startsWith(pPrefix);
     }),
   );
