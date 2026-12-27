@@ -1,7 +1,7 @@
 # 沙箱权限模型重构（三层权限模型）设计
 
 - 日期：2026-12-26
-- 状态：**设计稿（Builder Check 后待负责人批准）**
+- 状态：**已批准（2026-12-27）；Phase 0–1 实施计划见 `docs/plans/2026-12-27-sandbox-permission-model-p1.md`（Phase 2 / 3 另案计划）**
 - 分支：`feat/sandbox-permission-model`（基于 main `9118c755`）
 - 上游与相关设计：
   - `docs/specs/2026-12-19-sandbox-default-allow-core-deny-design.md` — 现行核心「默认放行、只拒四条核心」（本设计在其上重排：硬核心收窄为三类不可协商硬边界，其余改为可审批）
