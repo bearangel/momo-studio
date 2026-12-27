@@ -74,6 +74,8 @@ const {
       listRecentMessagesBySession: vi.fn<() => unknown[]>(() => []),
       listOlderMessages: vi.fn<() => unknown[]>(() => []),
       listMessagesByStreamSessionId: vi.fn<() => unknown[]>(() => []),
+      // session:getMessageEvents 展开懒拉：按 messageId 点查消息行（默认不存在）
+      getMessage: vi.fn<() => unknown>(() => null),
     },
     eventsRepoMocks: {
       listEventsByMessage: vi.fn<() => unknown[]>(() => []),
@@ -82,6 +84,8 @@ const {
       // events-pruning.test.ts + event-compaction.test.ts 对真实 DB 锁定）
       listEventsForMessages: vi.fn<() => unknown>(() => new Map()),
       countEventsByMessage: vi.fn<() => unknown>(() => new Map()),
+      // 生产端聚合快照（2026-12-27 Task 6）：coveredThroughSeq 取压缩前原始最大 seq
+      maxEventSeqByMessage: vi.fn<() => unknown>(() => new Map()),
     },
     compactionMocks: {
       backfillCompactSnapshots: vi.fn<() => unknown>(() => new Map()),
@@ -131,8 +135,17 @@ vi.mock('../../src/main/storage/sessions/repo', () => sessionsRepoMocks);
 vi.mock('../../src/main/storage/messages/repo', () => messagesRepoMocks);
 vi.mock('../../src/main/storage/messages/events-repo', () => eventsRepoMocks);
 // C 方案：压缩快照模块是 getMessages 读路径的 DB 边界（真实规则由
-// event-compaction.test.ts 对真实 SQLite 锁定，此处 mock 边界）
-vi.mock('../../src/main/storage/messages/event-compaction', () => compactionMocks);
+// event-compaction.test.ts 对真实 SQLite 锁定，此处 mock 边界）。
+// 回填是 DB 边界桩；纯函数 compactEventDeltas 保留真实实现（生产端聚合快照
+// 管线复用同一压缩语义，见 2026-12-27 Task 6 设计 §G.2.13）。
+vi.mock('../../src/main/storage/messages/event-compaction', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/main/storage/messages/event-compaction')>();
+  return {
+    ...actual,
+    backfillCompactSnapshots: compactionMocks.backfillCompactSnapshots,
+  };
+});
 vi.mock('../../src/main/im/markdown-exporter', () => exporterMocks);
 vi.mock('../../src/main/agent/crud', () => agentCrudMocks);
 vi.mock('../../src/main/workspace/crud', () => workspaceCrudMocks);
@@ -241,6 +254,7 @@ describe('session/ipc.handlers 注册', () => {
       'session:send',
       'session:getMessages',
       'session:loadOlder',
+      'session:getMessageEvents',
       'session:exportMessages',
       'session:setRemoteViewed',
     ];
@@ -861,19 +875,38 @@ describe('session:getMessages handler', () => {
     });
   });
 
-  it('更早消息经压缩快照回填返回（backfillCompactSnapshots 批量）', async () => {
+  it('更早/巨型消息经压缩快照回填为生产端快照（backfillCompactSnapshots 批量）', async () => {
     messagesRepoMocks.listRecentMessagesBySession.mockReturnValueOnce([msgRow]);
-    // 单消息但事件数超 cap（巨型路径）→ msg-1 走降级集合 → 压缩快照
+    // 单消息但事件数超 cap（巨型路径）→ msg-1 走生产端聚合快照（不进 eventsByMessage）
     eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 99999]]));
+    eventsRepoMocks.maxEventSeqByMessage.mockReturnValueOnce(new Map([['msg-1', 99999]]));
     compactionMocks.backfillCompactSnapshots.mockReturnValueOnce(
-      new Map([['msg-1', [{ id: 'evt-c', messageId: 'msg-1', seq: 0, eventType: 'text_delta', payload: { delta: '压缩正文' } }]]]),
+      new Map([[
+        'msg-1',
+        [{
+          id: 'evt-c', messageId: 'msg-1', seq: 0,
+          eventType: 'text_delta', payload: { delta: '压缩正文' }, createdAt: 1700000000000,
+        }],
+      ]]),
     );
-    const res = await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1');
+    const res = await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1') as {
+      messages: unknown[];
+      eventsByMessage: Record<string, unknown>;
+      streamSnapshots: Record<
+        string,
+        { coveredThroughSeq: number; firstCreatedAt: number | null; state: { segs: Array<{ kind: string; text?: string }> } }
+      >;
+    };
     expect(compactionMocks.backfillCompactSnapshots).toHaveBeenCalledWith(['msg-1']);
-    expect(res).toEqual({
-      messages: [msgRow],
-      eventsByMessage: { 'msg-1': [{ id: 'evt-c', messageId: 'msg-1', seq: 0, eventType: 'text_delta', payload: { delta: '压缩正文' } }] },
-    });
+    expect(res.messages).toEqual([msgRow]);
+    expect(res.eventsByMessage).toEqual({});
+    const snap = res.streamSnapshots['msg-1'];
+    expect(snap).toBeDefined();
+    // coveredThroughSeq 取压缩前原始最大 seq（MAX(seq) 分组查询），不是压缩后锚点
+    expect(snap!.coveredThroughSeq).toBe(99999);
+    expect(snap!.firstCreatedAt).toBe(1700000000000);
+    expect(snap!.state.segs.some((s) => s.kind === 'text' && s.text === '压缩正文')).toBe(true);
+    expect(eventsRepoMocks.maxEventSeqByMessage).toHaveBeenCalledWith(['msg-1']);
   });
 
   // === I2 契约锁：getMessages / loadOlder 的 steer 事件 egress 剥离 context ===
@@ -1177,6 +1210,95 @@ describe('session:getMessageToolResults（wire 截断第二刀）', () => {
     };
     expect(res.results).toEqual([{ seq: 0, callId: 'k1', result: '原始结果' }]);
     expect(() => ipcHandlers.get('session:getMessageToolResults')!({} as never, null)).toThrow('参数非法');
+  });
+});
+
+describe('session:getMessageEvents（展开懒拉通道，2026-12-27 Task 6）', () => {
+  it('参数非字符串 / 空串 → 中文错误，不触库', async () => {
+    const handler = ipcHandlers.get('session:getMessageEvents')!;
+    await expect(handler({} as never, 123)).rejects.toThrow(
+      'session:getMessageEvents 参数非法：需要 (messageId: string)',
+    );
+    await expect(handler({} as never, '')).rejects.toThrow(
+      'session:getMessageEvents 参数非法：需要 (messageId: string)',
+    );
+    await expect(handler({} as never, null)).rejects.toThrow(
+      'session:getMessageEvents 参数非法：需要 (messageId: string)',
+    );
+    expect(messagesRepoMocks.getMessage).not.toHaveBeenCalled();
+    expect(eventsRepoMocks.countEventsByMessage).not.toHaveBeenCalled();
+  });
+
+  it('消息不存在 → 抛「消息不存在：<id>」', async () => {
+    messagesRepoMocks.getMessage.mockReturnValueOnce(null);
+    await expect(
+      ipcHandlers.get('session:getMessageEvents')!({} as never, 'msg-404'),
+    ).rejects.toThrow('消息不存在：msg-404');
+    expect(messagesRepoMocks.getMessage).toHaveBeenCalledWith('msg-404');
+    expect(eventsRepoMocks.countEventsByMessage).not.toHaveBeenCalled();
+  });
+
+  it('有效小消息走旧事件路径：返回投影后的 wire 事件（buildEventsByMessage([message], { fullRecentCount: 1 })）', async () => {
+    messagesRepoMocks.getMessage.mockReturnValueOnce(msgRow);
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 2]]));
+    eventsRepoMocks.listEventsForMessages.mockReturnValueOnce(
+      new Map([[
+        'msg-1',
+        [
+          {
+            id: 'evt-steer', messageId: 'msg-1', seq: 0, eventType: 'steer',
+            payload: { body: '补充', context: { skills: [{ slug: 's', name: 'n', body: '全文' }], files: [] } },
+            createdAt: 1,
+          },
+          {
+            id: 'evt-text', messageId: 'msg-1', seq: 1, eventType: 'text_delta',
+            payload: { delta: 'x' }, createdAt: 2,
+          },
+        ],
+      ]]),
+    );
+    const res = await ipcHandlers.get('session:getMessageEvents')!({} as never, 'msg-1');
+    expect(messagesRepoMocks.getMessage).toHaveBeenCalledWith('msg-1');
+    expect(eventsRepoMocks.listEventsForMessages).toHaveBeenCalledWith(['msg-1']);
+    // steer 的 context 全文被 wire 投影剥离，形状与旧 eventsByMessage 一致
+    expect(res).toEqual({
+      events: [
+        { id: 'evt-steer', messageId: 'msg-1', seq: 0, eventType: 'steer', payload: { body: '补充' }, createdAt: 1 },
+        { id: 'evt-text', messageId: 'msg-1', seq: 1, eventType: 'text_delta', payload: { delta: 'x' }, createdAt: 2 },
+      ],
+    });
+  });
+
+  it('巨型终端消息走压缩快照 + 截断（不返回快照状态）', async () => {
+    messagesRepoMocks.getMessage.mockReturnValueOnce(msgRow);
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 99999]]));
+    compactionMocks.backfillCompactSnapshots.mockReturnValueOnce(
+      new Map([[
+        'msg-1',
+        [
+          { id: 'e0', messageId: 'msg-1', seq: 0, eventType: 'thinking_delta', payload: { delta: '思'.repeat(3000) }, createdAt: 1 },
+          {
+            id: 'e1', messageId: 'msg-1', seq: 1, eventType: 'tool_call_result',
+            payload: { callId: 'c1', result: 'A'.repeat(5000), success: true }, createdAt: 2,
+          },
+          { id: 'e2', messageId: 'msg-1', seq: 2, eventType: 'final', payload: { status: 'done' }, createdAt: 3 },
+        ],
+      ]]),
+    );
+    const res = await ipcHandlers.get('session:getMessageEvents')!({} as never, 'msg-1') as {
+      events: Array<{ eventType: string; seq: number; payload: Record<string, unknown> }>;
+    };
+    expect(compactionMocks.backfillCompactSnapshots).toHaveBeenCalledWith(['msg-1']);
+    const thinking = res.events.find((e) => e.eventType === 'thinking_delta')!;
+    expect(thinking.payload.delta).toBe('思'.repeat(2000));
+    const marker = res.events.find((e) => e.eventType === 'thinking_truncated');
+    expect(marker?.payload.fullChars).toBe(3000);
+    const tool = res.events.find((e) => e.eventType === 'tool_call_result')!;
+    expect(tool.payload.result).toHaveLength(800);
+    expect(tool.payload.truncated).toBe(true);
+    expect(tool.payload.fullLength).toBe(5000);
+    expect(res.events.some((e) => e.eventType === 'final')).toBe(true);
+    expect(res).not.toHaveProperty('streamSnapshots');
   });
 });
 

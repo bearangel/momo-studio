@@ -50,6 +50,7 @@ import {
   countOwnerMessages,
   listMessagesByStreamSessionId,
   deleteMessages,
+  getMessage,
   type MessageRow,
 } from '../storage/messages/repo';
 import {
@@ -57,7 +58,12 @@ import {
   type MessageEventRow,
 } from '../storage/messages/events-repo';
 import { backfillCompactSnapshots } from '../storage/messages/event-compaction';
-import { buildEventsByMessage, INITIAL_MESSAGES_RECENT } from './events-pruning';
+import {
+  buildEventsByMessage,
+  buildWireEventsAndSnapshots,
+  INITIAL_MESSAGES_RECENT,
+} from './events-pruning';
+import type { StreamSnapshot } from './stream-snapshot';
 import { exportAggregateEvents } from './export-aggregator';
 import { formatRoomToMarkdown, renderSubMessage, type ExportMessage } from './markdown-exporter';
 import { listMembers, getAgentDefinition } from '../agent/crud';
@@ -492,6 +498,23 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
     },
   );
 
+  // 单消息 wire 事件懒拉（2026-12-27 第五批 Task 6，设计 §G.2.13）：巨型消息在
+  // getMessages / loadOlder 改走生产端聚合快照（eventLogByMessage 为空），用户展开
+  // thinking / 工具结果时先经本通道按旧事件路径取回 wire 事件重建完整折叠（终态巨型
+  // 仍走压缩快照 + 截断；非巨型照旧全量）。参数非法 / 消息不存在抛中文错误。
+  ipcMain.handle(
+    'session:getMessageEvents',
+    async (_evt, messageId: string): Promise<{ events: MessageEventRow[] }> => {
+      if (typeof messageId !== 'string' || messageId === '') {
+        throw new Error('session:getMessageEvents 参数非法：需要 (messageId: string)');
+      }
+      const message = getMessage(messageId);
+      if (!message) throw new Error(`消息不存在：${messageId}`);
+      const eventsByMessage = await buildEventsByMessage([message], { fullRecentCount: 1 });
+      return { events: eventsByMessage[messageId] ?? [] };
+    },
+  );
+
   // 逐层撤回（turn undo）的消息删除面：按会话归属过滤物理删除（事件级联 +
   // 压缩快照清理 + last_message_at 重算在 repo 内）。返回实际删除的 id——
   // renderer 据此判断删除是否生效（部分 id 不属于本会话时静默跳过）。
@@ -661,18 +684,25 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
   logger.info('Session IPC handlers 已注册');
 }
 
-/** messages 批 → { messages, eventsByMessage }（事件裁剪：最近窗口全量 /
- *  巨型与更早消息走压缩快照——thinking/正文/工具卡全量保序，见
- *  events-pruning.ts 契约注释）。I2 egress 投影（steer 剥离 context）在
- *  buildEventsByMessage 内统一执行。async：快照回填按片让出事件循环。 */
+/** messages 批 → { messages, eventsByMessage, streamSnapshots? }（事件裁剪：最近窗口
+ *  全量 / 更早消息走压缩快照；巨型消息（> perMessageCap，流式与终态一视同仁）改走
+ *  生产端聚合快照，见 events-pruning.ts 契约注释）。I2 egress 投影（steer 剥离 context）
+ *  在 events-pruning 内统一执行。streamSnapshots 仅在有快照时携带——空表省略该 key，
+ *  旧消费者与既有 toEqual 契约零变动。async：快照回填按片让出事件循环。 */
 async function withEvents(
   messages: MessageRow[],
   opts?: { fullRecentCount?: number },
 ): Promise<{
   messages: MessageRow[];
   eventsByMessage: Record<string, MessageEventRow[]>;
+  streamSnapshots?: Record<string, StreamSnapshot>;
 }> {
-  return { messages, eventsByMessage: await buildEventsByMessage(messages, opts) };
+  const { eventsByMessage, streamSnapshots } = await buildWireEventsAndSnapshots(messages, opts);
+  return {
+    messages,
+    eventsByMessage,
+    ...(Object.keys(streamSnapshots).length > 0 ? { streamSnapshots } : {}),
+  };
 }
 
 /**

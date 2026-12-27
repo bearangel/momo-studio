@@ -2042,6 +2042,101 @@ export interface MessageEventRow {
 export type MessageEventBatch = MessageEventRow[];
 
 /**
+ * 生产端聚合快照状态的段联合（2026-12-27 第五批 Task 6，设计 §G.2.13）：
+ * 与 lib/stream-aggregator.ts 的 StreamSegment 同形（原始未剥离正文；types.d.ts
+ * 不 import 渲染层其它源码，手抄镜像；同形由 Task 7 消费点类型检查约束）。
+ */
+export type StreamSnapshotSegment =
+  | { kind: 'thinking'; text: string; placeholder?: boolean }
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'tool_call';
+      callId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      result: string | null;
+      success: boolean | null;
+      resultTruncated?: boolean;
+      resultFullLength?: number;
+    }
+  | {
+      kind: 'dispatch';
+      callId: string;
+      toolName: string;
+      subStreamSessionId: string;
+      subAgentName: string;
+      subAgentAvatar?: string;
+      task: string;
+      status:
+        | 'queued'
+        | 'executing'
+        | 'completed'
+        | 'failed'
+        | 'timeout'
+        | 'aborted'
+        | 'delegated'
+        | 'dispatched';
+    };
+
+/**
+ * 生产端聚合快照状态（镜像 electron/src/main/im/stream-snapshot.ts 的 StreamSnapshotState
+ * 与 lib/stream-aggregator.ts 的 StreamAggregatorState，逐字段同形）：可直接导入渲染层
+ * 折叠的内部状态，全部字段可 JSON 序列化（Map 用 [key, value][] 数组保插入序）。
+ * 不做 secrecy 剥离与终态收敛（那些是渲染层 snapshot() 的投影）。
+ */
+export interface StreamSnapshotState {
+  thinking: string;
+  text: string;
+  status: 'streaming' | 'done' | 'failed' | 'aborted' | 'awaiting_renewal';
+  streamError?: string;
+  thinkingTruncated: boolean;
+  thinkingFullChars?: number;
+  todos: TodoItem[];
+  thinkingPlaceholder: boolean;
+  toolStarts: Array<[string, { toolName: string; args: Record<string, unknown> }]>;
+  toolResults: Array<
+    [
+      string,
+      { result: string; success: boolean; resultTruncated?: boolean; resultFullLength?: number },
+    ]
+  >;
+  dispatchStarts: Array<
+    [
+      string,
+      {
+        callId: string;
+        toolName: string;
+        subStreamSessionId: string;
+        subAgentName: string;
+        subAgentAvatar?: string;
+        task: string;
+      },
+    ]
+  >;
+  dispatchStatuses: Array<
+    [
+      string,
+      'queued' | 'executing' | 'completed' | 'failed' | 'timeout' | 'aborted' | 'delegated' | 'dispatched',
+    ]
+  >;
+  segs: StreamSnapshotSegment[];
+  timeline: Array<{ seq: number; type: string; content?: string }>;
+  markers: Array<{ seq: number; type: string; content?: string }>;
+  realMonotonic: boolean;
+  markersMonotonic: boolean;
+  processedCount: number;
+}
+
+/** 消息级生产端快照（设计 §G.2.13）：渲染层导入 state 后再补尾部事件。 */
+export interface StreamSnapshot {
+  /** 快照覆盖到的消息原始事件最大真实 seq（不含合成标记；压缩前 MAX(seq)） */
+  coveredThroughSeq: number;
+  /** 该消息第一条事件的 createdAt（startedAt 用；无事件 null） */
+  firstCreatedAt: number | null;
+  state: StreamSnapshotState;
+}
+
+/**
  * v2.0 P1 会话内核：会话类型。chat=普通会话；task_execution=任务执行会话。
  * 与 electron 端 storage/sessions/repo.ts 的 SessionRow['kind'] 对齐。
  */
@@ -2306,10 +2401,18 @@ export interface SessionApiSurface {
    *   getMessageToolResults 按需取全量
    * - 快照缺失（历史数据）由主进程就地回填并落库（首访一次付出）
    * - 零事件消息省略 eventsByMessage key（静态气泡渲染 body）
+   * - **生产端聚合快照（2026-12-27 第五批 Task 6）**：巨型消息（原始事件数 > 2000，
+   *   流式与终态一视同仁）不进 eventsByMessage，改由 streamSnapshots[messageId]
+   *   携带 { coveredThroughSeq, firstCreatedAt, state }——渲染层导入 state 续推；
+   *   可选字段，无快照时省略该 key
    */
   getMessages(
     sessionId: string,
-  ): Promise<{ messages: ImMessage[]; eventsByMessage: Record<string, MessageEventRow[]> }>;
+  ): Promise<{
+    messages: ImMessage[];
+    eventsByMessage: Record<string, MessageEventRow[]>;
+    streamSnapshots?: Record<string, StreamSnapshot>;
+  }>;
   /**
    * thinking 全量按需拉取（2026-10-14 P0-2，wire 截断配套）：返回该消息全部
    * thinking 游程（seq 升序，与 wire 截断版同 seq 源）。renderer expandThinking
@@ -2327,6 +2430,13 @@ export interface SessionApiSurface {
   getMessageToolResults(
     messageId: string,
   ): Promise<{ results: Array<{ seq: number; callId: string; result: string }> }>;
+  /**
+   * 单消息 wire 事件懒拉（2026-12-27 第五批 Task 6，设计 §G.2.13）：巨型消息在
+   * getMessages / loadOlder 改走生产端聚合快照后无折叠事件日志，用户展开 thinking /
+   * 工具结果前先经本通道按旧事件路径取回该消息的 wire 事件（终态巨型仍走压缩快照 +
+   * 截断；非巨型照旧全量）重建完整折叠。messageId 非字符串 / 消息不存在时 invoke 抛错。
+   */
+  getMessageEvents(messageId: string): Promise<{ events: MessageEventRow[] }>;
   /**
    * 逐层撤回（turn undo）的消息删除面：按会话归属过滤物理删除消息行
    * （message_events FK 级联 + message_compact_events 清理 + 会话
@@ -2353,6 +2463,7 @@ export interface SessionApiSurface {
   ): Promise<{
     messages: ImMessage[];
     eventsByMessage: Record<string, MessageEventRow[]>;
+    streamSnapshots?: Record<string, StreamSnapshot>;
     hasMore: boolean;
   }>;
   /** 导出会话最近 limit 条消息为 Markdown。返回 { filename, content }，renderer 用 Blob 触发下载 */

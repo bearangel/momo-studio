@@ -23,10 +23,19 @@ import {
   insertMessage,
   listMessagesBySession,
 } from '../../src/main/storage/messages/repo';
-import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
-import { buildEventsByMessage } from '../../src/main/im/events-pruning';
+import {
+  insertEventBatch,
+  listEventsByMessage,
+} from '../../src/main/storage/messages/events-repo';
+import {
+  buildEventsByMessage,
+  buildWireEventsAndSnapshots,
+} from '../../src/main/im/events-pruning';
 import { getCompactSnapshots, backfillCompactSnapshots } from '../../src/main/storage/messages/event-compaction';
-import { aggregateEvents } from '../../../renderer/src/lib/stream-aggregator';
+import {
+  aggregateEvents,
+  createStreamAggregatorFromState,
+} from '../../../renderer/src/lib/stream-aggregator';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-pruning-${Date.now()}`);
@@ -372,5 +381,166 @@ describe('tool_call_result wire 截断两端契约', () => {
     const res = eventsByMessage[live.id]!.find((e) => e.eventType === 'tool_call_result')!;
     expect((res.payload as { result: string }).result).toHaveLength(3000);
     expect(res.payload.truncated).toBeUndefined();
+  });
+});
+
+// === 生产端聚合快照（2026-12-27 第五批 Task 6，设计 §G.2.13）===
+// 巨型消息（原始事件数 > perMessageCap，流式 / 终态一视同仁）不再进 eventsByMessage，
+// 改由 streamSnapshots[messageId] 承载：主进程折出的原始聚合状态交给渲染层导入续推；
+// coveredThroughSeq 是压缩前的原始最大真实 seq（不是压缩游程锚点）。两者互斥。
+describe('buildWireEventsAndSnapshots — 生产端聚合快照', () => {
+  /** 渲染消费字段口径（沿用 event-compaction 契约 4：不含压缩后为锚点序的 events 时间线） */
+  function pickRenderFields(agg: ReturnType<typeof aggregateEvents>) {
+    return {
+      thinking: agg.thinking,
+      text: agg.text,
+      status: agg.status,
+      error: agg.error,
+      toolCalls: agg.toolCalls,
+      dispatches: agg.dispatches,
+      todos: agg.todos,
+      segments: agg.segments,
+      thinkingTruncated: agg.thinkingTruncated,
+      thinkingFullChars: agg.thinkingFullChars,
+      hasThinkingPlaceholder: agg.hasThinkingPlaceholder,
+    };
+  }
+
+  it('终态巨型消息只出快照、不出 events；快照与旧 wire 事件聚合整对象相等', async () => {
+    const m = insertMessage({
+      sessionId: 's-snap1', sender: '@bot:home', eventType: 'm.room.message',
+      body: '巨型正文', streamSessionId: 'ss-snap1', status: 'done',
+    });
+    insertEventBatch([
+      ev(m.id, 0, 'thinking_delta', { delta: '思' }),
+      ev(m.id, 1, 'thinking_delta', { delta: '考' }),
+      ev(m.id, 2, 'text_delta', { delta: '正文' }),
+      ev(m.id, 3, 'text_delta', { delta: '完整' }),
+      ev(m.id, 4, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: { cmd: 'ls' } }),
+      ev(m.id, 5, 'tool_call_result', { callId: 'c1', result: 'a.txt', success: true }),
+      ev(m.id, 6, 'final', { status: 'done' }),
+    ]);
+
+    const messages = listMessagesBySession('s-snap1');
+    const res = await buildWireEventsAndSnapshots(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    expect(res.eventsByMessage[m.id]).toBeUndefined();
+    expect(Object.keys(res.eventsByMessage)).toEqual([]);
+    const snap = res.streamSnapshots[m.id];
+    expect(snap).toBeDefined();
+    expect(Object.keys(res.streamSnapshots)).toEqual([m.id]);
+    // 快照覆盖原始最大真实 seq（7 条事件：seq 0..6）；首事件 createdAt 对齐
+    expect(snap!.coveredThroughSeq).toBe(6);
+    expect(snap!.firstCreatedAt).toBe(listEventsByMessage(m.id)[0]!.createdAt);
+
+    // 终态走同一压缩 + 截断管线：导入渲染层折叠后与旧 wire 事件整对象聚合相等（含 events）
+    const legacy = await buildEventsByMessage(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    const legacyEvents = legacy[m.id]!;
+    expect(legacyEvents.length).toBeGreaterThan(0);
+    expect(createStreamAggregatorFromState(snap!.state).snapshot()).toEqual(aggregateEvents(legacyEvents));
+  });
+
+  it('末尾是 delta 游程：coveredThroughSeq 取原始最大真实 seq，不是游程锚点', async () => {
+    const m = insertMessage({
+      sessionId: 's-snap2', sender: '@bot:home', eventType: 'm.room.message',
+      body: '', streamSessionId: 'ss-snap2', status: 'done',
+    });
+    insertEventBatch([
+      ev(m.id, 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: { cmd: 'ls' } }),
+      ev(m.id, 1, 'tool_call_result', { callId: 'c1', result: 'ok', success: true }),
+      ev(m.id, 2, 'thinking_delta', { delta: '甲' }),
+      ev(m.id, 3, 'thinking_delta', { delta: '乙' }),
+      ev(m.id, 4, 'thinking_delta', { delta: '丙' }),
+    ]);
+    const rawEvents = listEventsByMessage(m.id);
+
+    const res = await buildWireEventsAndSnapshots(listMessagesBySession('s-snap2'), {
+      fullRecentCount: 1,
+      perMessageCap: 3,
+    });
+    const snap = res.streamSnapshots[m.id];
+    expect(snap).toBeDefined();
+    expect(res.eventsByMessage[m.id]).toBeUndefined();
+    // 压缩后 thinking 游程锚点是 seq 2（最后一条时间线条目），原始最大 seq 是 4
+    expect(snap!.state.timeline[snap!.state.timeline.length - 1]?.seq).toBe(2);
+    expect(snap!.state.processedCount).toBe(3);
+    expect(snap!.coveredThroughSeq).toBe(4);
+    expect(snap!.coveredThroughSeq).not.toBe(2);
+    expect(snap!.firstCreatedAt).toBe(rawEvents[0]!.createdAt);
+  });
+
+  it('流式巨型消息：快照 + 压缩等价', async () => {
+    const m = insertMessage({
+      sessionId: 's-snap3', sender: '@bot:home', eventType: 'm.room.message',
+      body: '', streamSessionId: 'ss-snap3', status: 'streaming',
+    });
+    insertEventBatch([
+      ev(m.id, 0, 'thinking_delta', { delta: '思' }),
+      ev(m.id, 1, 'thinking_delta', { delta: '考' }),
+      ev(m.id, 2, 'text_delta', { delta: '正' }),
+      ev(m.id, 3, 'text_delta', { delta: '文' }),
+      ev(m.id, 4, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: { cmd: 'ls' } }),
+      ev(m.id, 5, 'tool_call_result', { callId: 'c1', result: 'ok', success: true }),
+      ev(m.id, 6, 'text_delta', { delta: '续写' }),
+    ]);
+    const rawEvents = listEventsByMessage(m.id);
+    const messages = listMessagesBySession('s-snap3');
+
+    const res = await buildWireEventsAndSnapshots(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    expect(res.eventsByMessage[m.id]).toBeUndefined();
+    const snap = res.streamSnapshots[m.id];
+    expect(snap).toBeDefined();
+    // 流式快照：coveredThroughSeq 取压缩前原始最大真实 seq（7 条事件 seq 0..6）
+    expect(snap!.coveredThroughSeq).toBe(6);
+    expect(snap!.firstCreatedAt).toBe(rawEvents[0]!.createdAt);
+
+    // 压缩等价：与旧 wire 事件（流式全量）在渲染消费字段上逐项相等
+    const legacy = await buildEventsByMessage(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    const legacyWire = legacy[m.id]!;
+    expect(legacyWire).toHaveLength(7);
+    expect(
+      pickRenderFields(createStreamAggregatorFromState(snap!.state).snapshot()),
+    ).toStrictEqual(pickRenderFields(aggregateEvents(legacyWire)));
+  });
+
+  it('非巨型消息照旧走 eventsByMessage、不进快照；空输入返回两张空表；buildEventsByMessage 对巨型仍返回事件', async () => {
+    const small = insertMessage({
+      sessionId: 's-snap4', sender: '@bot:home', eventType: 'm.room.message',
+      body: '小消息', streamSessionId: 'ss-snap4-small', status: 'done',
+    });
+    backdateCreated(small.id, 1000);
+    insertEventBatch([
+      ev(small.id, 0, 'text_delta', { delta: '小' }),
+      ev(small.id, 1, 'text_delta', { delta: '消息' }),
+      ev(small.id, 2, 'final', { status: 'done' }),
+    ]);
+
+    const big = insertMessage({
+      sessionId: 's-snap4', sender: '@bot:home', eventType: 'm.room.message',
+      body: '大消息', streamSessionId: 'ss-snap4-big', status: 'done',
+    });
+    backdateCreated(big.id, 2000);
+    insertEventBatch([
+      ev(big.id, 0, 'thinking_delta', { delta: '思' }),
+      ...Array.from({ length: 8 }, (_, i) => ev(big.id, i + 1, 'text_delta', { delta: `片${i}` })),
+      ev(big.id, 9, 'final', { status: 'done' }),
+    ]);
+    const messages = listMessagesBySession('s-snap4');
+    expect(messages.map((m) => m.id)).toEqual([small.id, big.id]);
+
+    const res = await buildWireEventsAndSnapshots(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    expect(Object.keys(res.eventsByMessage)).toEqual([small.id]);
+    expect(Object.keys(res.streamSnapshots)).toEqual([big.id]);
+    expect(res.eventsByMessage[big.id]).toBeUndefined();
+    expect(res.streamSnapshots[small.id]).toBeUndefined();
+
+    // 空输入 → 两张空表
+    expect(await buildWireEventsAndSnapshots([])).toEqual({ eventsByMessage: {}, streamSnapshots: {} });
+
+    // 旧 buildEventsByMessage 行为零改动：巨型仍返回压缩后的 wire 事件
+    const legacy = await buildEventsByMessage(messages, { fullRecentCount: 1, perMessageCap: 5 });
+    expect(legacy[big.id]?.map((e) => e.eventType)).toEqual(['thinking_delta', 'text_delta', 'final']);
+    expect(legacy[big.id]?.[1]?.payload.delta).toBe(
+      Array.from({ length: 8 }, (_, i) => `片${i}`).join(''),
+    );
   });
 });
