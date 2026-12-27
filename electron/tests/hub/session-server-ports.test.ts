@@ -428,6 +428,23 @@ describe('sessionServerPorts — remoteOwnerOf（请求方核对的登记投影�
   });
 });
 
+describe('sessionServerPorts — onRequesterMismatch（请求方不匹配的留痕，设计 2026-12-27 §6.2 配套）', () => {
+  it('生产实现记一条中文 warn，载荷恰为 method / sessionId / fromNodeId 三键（不带正文、不带会话内容）', () => {
+    vi.mocked(logger.warn).mockClear();
+    const ports = sessionServerPorts();
+    const info = { method: 'session.events', sessionId: 's-1', fromNodeId: 'n-not-the-owner' };
+
+    ports.onRequesterMismatch?.(info);
+
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith('远端会话请求方与登记的所有者不一致，已按 not_found 拒绝', {
+      method: 'session.events',
+      sessionId: 's-1',
+      fromNodeId: 'n-not-the-owner',
+    });
+  });
+});
+
 function upsertDelegationRecord(
   taskId: string,
   sessionId: string,

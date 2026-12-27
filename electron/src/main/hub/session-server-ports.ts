@@ -334,6 +334,10 @@ export function sessionServerPorts(): SessionServerPorts {
     readEvents: readEventsFromDb,
     // 线上有损处置的留痕：只带会话 / 事件标识与原字节数，不带载荷内容（设计 2026-12-27 §6.1 第 1 条）
     onEventCapped: (info) => logger.warn('远端会话事件超过线上上限，载荷以占位替换', info),
+    // 请求方不匹配的留痕（设计 2026-12-27 §6.2 的配套）：应答仍是 not_found（同码同文、不泄露），
+    // 这里只记 method / sessionId / fromNodeId——不带正文、不带会话内容
+    onRequesterMismatch: (info) =>
+      logger.warn('远端会话请求方与登记的所有者不一致，已按 not_found 拒绝', info),
   };
 }
 

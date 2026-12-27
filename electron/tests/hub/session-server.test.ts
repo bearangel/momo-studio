@@ -919,4 +919,83 @@ describe('请求方核对（payload.fromNodeId）', () => {
     );
     expect(r).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
   });
+
+  // 请求方不匹配的留痕（设计 2026-12-27 §6.2 配套）：应答仍是 not_found（同码同文、不泄露），
+  // 子节点侧经可选端口 onRequesterMismatch 留痕——只带 method / sessionId / fromNodeId
+  it('onRequesterMismatch：fromNodeId 是字符串且不等于 owner → 三方法各调一次，参数恰为 method / sessionId / fromNodeId；应答照旧 not_found', async () => {
+    const onRequesterMismatch = vi.fn<NonNullable<SessionServerPorts['onRequesterMismatch']>>();
+    const sendRemoteMessage = vi.fn<SessionServerPorts['sendRemoteMessage']>(async () => {});
+    const stopSession = vi.fn<SessionServerPorts['stopSession']>();
+    const readEvents = vi.fn<SessionServerPorts['readEvents']>(() => ({
+      events: [],
+      messages: [],
+      hasMore: false,
+    }));
+    const { server } = await createServer({ onRequesterMismatch, sendRemoteMessage, stopSession, readEvents });
+    const notTheOwner = 'n-not-the-owner';
+    const cases: Array<[string, Record<string, unknown>]> = [
+      [SESSION_RPC.send, { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID, fromNodeId: notTheOwner }],
+      [SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: notTheOwner }],
+      [SESSION_RPC.events, { sessionId: 's-1', afterSeq: 0, limit: 200, fromNodeId: notTheOwner }],
+    ];
+
+    for (const [method, payload] of cases) {
+      const pending = server.handleSessionRequest(req(method, payload));
+      // 留痕在应答之前：handleSessionRequest 返回时（应答 Promise 还没兑现）端口已被调
+      expect(onRequesterMismatch).toHaveBeenLastCalledWith({ method, sessionId: 's-1', fromNodeId: notTheOwner });
+      expect(await pending).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
+    }
+    expect(onRequesterMismatch).toHaveBeenCalledTimes(3);
+    expect(onRequesterMismatch.mock.calls.map(([input]) => Object.keys(input).sort())).toEqual([
+      ['fromNodeId', 'method', 'sessionId'],
+      ['fromNodeId', 'method', 'sessionId'],
+      ['fromNodeId', 'method', 'sessionId'],
+    ]);
+    // 不匹配的请求零副作用
+    expect(sendRemoteMessage).not.toHaveBeenCalled();
+    expect(stopSession).not.toHaveBeenCalled();
+    expect(readEvents).not.toHaveBeenCalled();
+  });
+
+  it('onRequesterMismatch：匹配（= owner）与缺失（不带 / 非字符串）→ 不调', async () => {
+    const onRequesterMismatch = vi.fn<NonNullable<SessionServerPorts['onRequesterMismatch']>>();
+    const { server } = await createServer({ onRequesterMismatch });
+    const sendBase = { sessionId: 's-1', body: '你好', clientMessageId: VALID_UUID };
+    const eventsBase = { sessionId: 's-1', afterSeq: 0, limit: 200 };
+
+    const matched: Array<[string, Record<string, unknown>]> = [
+      [SESSION_RPC.send, { ...sendBase, fromNodeId: OWNER_NODE_ID }],
+      [SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: OWNER_NODE_ID }],
+      [SESSION_RPC.events, { ...eventsBase, fromNodeId: OWNER_NODE_ID }],
+    ];
+    const missing: Array<[string, Record<string, unknown>]> = [
+      [SESSION_RPC.send, sendBase],
+      [SESSION_RPC.stop, { sessionId: 's-1' }],
+      [SESSION_RPC.events, eventsBase],
+      [SESSION_RPC.send, { ...sendBase, fromNodeId: 42 }],
+      [SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: null }],
+    ];
+    for (const [method, payload] of [...matched, ...missing]) {
+      expect((await server.handleSessionRequest(req(method, payload))).ok).toBe(true);
+    }
+    expect(onRequesterMismatch).not.toHaveBeenCalled();
+  });
+
+  it('onRequesterMismatch：owner 投影读不到而载荷带字符串 fromNodeId（fail-closed 分支）→ 同样留痕', async () => {
+    const onRequesterMismatch = vi.fn<NonNullable<SessionServerPorts['onRequesterMismatch']>>();
+    const { server } = await createServer({
+      onRequesterMismatch,
+      remoteOwnerOf: vi.fn<SessionServerPorts['remoteOwnerOf']>(() => null),
+    });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.stop, { sessionId: 's-1', fromNodeId: OWNER_NODE_ID }),
+    );
+    expect(r).toEqual({ ok: false, payload: { code: 'not_found', message: SESSION_ERROR_TEXT.notFound } });
+    expect(onRequesterMismatch).toHaveBeenCalledTimes(1);
+    expect(onRequesterMismatch).toHaveBeenCalledWith({
+      method: SESSION_RPC.stop,
+      sessionId: 's-1',
+      fromNodeId: OWNER_NODE_ID,
+    });
+  });
 });

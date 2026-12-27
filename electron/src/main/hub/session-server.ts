@@ -79,6 +79,14 @@ export interface SessionServerPorts {
     eventType: string;
     originalBytes: number;
   }): void;
+  /**
+   * 请求方不匹配的留痕（设计 2026-12-27 §6.2 的配套；生产 = logger.warn，只带 method /
+   * sessionId / fromNodeId、不带正文）：hub 置位的 fromNodeId 是字符串、却不等于登记表里
+   * 该会话的 owner 时调用（owner 投影读不到的 fail-closed 分支同样算不匹配）。应答仍是
+   * not_found（与「未登记」同码同文，不泄露会话存在性）——这里只留痕。可选端口：不注入时
+   * 行为不变。
+   */
+  onRequesterMismatch?(input: { method: string; sessionId: string; fromNodeId: string }): void;
 }
 
 export const SESSION_ERROR_TEXT = {
@@ -200,17 +208,21 @@ function err(code: RpcErrorPayload['code'], message: string): HubResponderResult
  * 会话的 owner_node_id 正是委派发起方，两者相等才算合法请求方。载荷不带 / 非字符串 →
  * 按「缺失」处理，维持只校验已登记（旧 hub 的转发不带该键）。owner 投影读不到而登记
  * 判据为真（两判据读同一行，生产只在登记行被删的竞态分叉）→ 核对不了请求方，fail-closed
- * 按不匹配处置。返回 false = 按 not_found 拒绝（与「未登记」同码同文，不泄露会话存在性）。
+ * 按不匹配处置。返回 false = 按 not_found 拒绝（与「未登记」同码同文，不泄露会话存在性）；
+ * 判定不匹配时先经可选端口 onRequesterMismatch 留痕（判定单点：三个方法共用本函数）。
  */
 function requesterMatchesOwner(
   payload: Record<string, unknown>,
   sessionId: string,
   ports: SessionServerPorts,
+  method: string,
 ): boolean {
   const fromNodeId = typeof payload.fromNodeId === 'string' ? payload.fromNodeId : null;
   if (fromNodeId === null) return true;
   const owner = ports.remoteOwnerOf(sessionId);
-  return owner !== null && owner === fromNodeId;
+  if (owner !== null && owner === fromNodeId) return true;
+  ports.onRequesterMismatch?.({ method, sessionId, fromNodeId });
+  return false;
 }
 
 export function createSessionServer(ports: SessionServerPorts): {
@@ -219,7 +231,8 @@ export function createSessionServer(ports: SessionServerPorts): {
   /**
    * 请求方核对（hub 1.15 任务 6，设计 2026-12-27 §6.2）：hub 转发 session.* 时在载荷里
    * 权威置位 fromNodeId（覆盖客户端携带值，§4.3）；子节点读到字符串就核对它等于登记表里
-   * 该会话的 owner_node_id，不等按「未登记」同码同文应答（not_found，不泄露会话存在性）。
+   * 该会话的 owner_node_id，不等按「未登记」同码同文应答（not_found，不泄露会话存在性），
+   * 并经可选端口 onRequesterMismatch 留痕（判定单点 requesterMatchesOwner）。
    * 载荷不带（旧 hub）时维持只校验会话已登记——RequestEnvelope 本身仍不带请求方节点 id，
    * 信封层的请求方身份与组长 → 组员权限信任 hub 的授权。
    */
@@ -232,7 +245,7 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         // 请求方不是登记的 owner → not_found（与「未登记」同码，不泄露；设计 2026-12-27 §6.2）
-        if (!requesterMatchesOwner(p, sessionId, ports)) {
+        if (!requesterMatchesOwner(p, sessionId, ports, req.method)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         if (!ports.acceptTasks()) {
@@ -260,7 +273,7 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         // 请求方不是登记的 owner → not_found（同上）
-        if (!requesterMatchesOwner(p, sessionId, ports)) {
+        if (!requesterMatchesOwner(p, sessionId, ports, req.method)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         ports.stopSession(sessionId);
@@ -271,7 +284,7 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         // 请求方不是登记的 owner → not_found（同上）
-        if (!requesterMatchesOwner(p, sessionId, ports)) {
+        if (!requesterMatchesOwner(p, sessionId, ports, req.method)) {
           return err('not_found', SESSION_ERROR_TEXT.notFound);
         }
         if (!ports.allowGroupView()) {

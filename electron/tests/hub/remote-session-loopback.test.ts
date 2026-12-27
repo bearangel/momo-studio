@@ -43,7 +43,8 @@
 //     「跳过 source='hub'」已由既有变异自证锁把守。
 //   - 引擎吞掉的失败在回环里必须可见：afterEach 断言 logger.warn 零调用
 //     （beforeEach 清零；「对端会话被删后」与「假 hub 填错 fromNodeId」两例的 not_found
-//     标记 warn 是各自用例断言过的预期行为，用例内先断言再清零）。
+//     标记 warn——后者另有子节点侧的请求方不匹配留痕——是各自用例断言过的预期行为，
+//     用例内先断言再清零）。
 //   - 子节点 agent 轮的流式事件走 insertEvent 直插（回环测的是同步链，不是
 //     stream-relay 的缓冲语义）；直落行（owner / system）经生产挂钩 → 全局事件缓冲
 //     （断言前显式 flush）。模块级状态（直落行挂钩、全局 / 镜像事件缓冲、引擎计时器、
@@ -188,7 +189,8 @@ afterEach(() => {
   try {
     // 引擎吞掉的失败（replicate 抛错 / 拉取失败等走 logFailureOnce → warn）在这里现形：
     // 零 warn 是本文件所有用例的公共不变量（「对端会话被删后」「假 hub 填错 fromNodeId」
-    // 两例的预期 not_found 标记 warn 已在各自用例内断言并清零）
+    // 两例的预期 not_found 标记 warn〔后者另含子节点侧的请求方不匹配留痕〕已在各自用例内
+    // 断言并清零）
     expect(logger.warn).not.toHaveBeenCalled();
   } finally {
     for (const engine of activeEngines) engine.destroy();
@@ -844,8 +846,16 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
 
     // not_found 与「对端会话不存在」同码（不泄露）→ 引擎按既有 not_found 分支标记 gone
     expect(binding.gone).toBe(true);
-    // 该 warn 是本用例的预期行为——先断言它确实记了（不然清零会让 afterEach 的「零 warn」
-    // 不变量空转），再清零
+    // 该用例的两条 warn 都是预期行为——先断言它们确实记了（不然清零会让 afterEach 的
+    // 「零 warn」不变量空转），再清零：
+    // ① 子节点侧的留痕（设计 2026-12-27 §6.2 配套）：生产端口 onRequesterMismatch 记一条，
+    //    只带 method / sessionId / fromNodeId
+    expect(logger.warn).toHaveBeenCalledWith('远端会话请求方与登记的所有者不一致，已按 not_found 拒绝', {
+      method: SESSION_RPC.events,
+      sessionId: childId,
+      fromNodeId: 'n-not-the-owner',
+    });
+    // ② 主节点引擎按 not_found 分支标记 gone 的 warn（只带标识、不带正文）
     expect(logger.warn).toHaveBeenCalledWith('对端会话不存在（not_found），标记 gone', {
       sessionId: masterId,
       code: 'not_found',
