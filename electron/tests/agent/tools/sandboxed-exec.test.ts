@@ -12,8 +12,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import { execSandboxed } from '../../../src/main/agent/tools/shared/sandboxed-exec';
-import { PROTECTED_WRITE_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import { HARD_CREDENTIAL_HINT, NO_APPROVABLE_TARGET_HINT, NO_SESSION_APPROVAL_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import { OPEN_EXTERNAL_HINT_RUN_JS } from '../../../src/main/agent/tools/sandbox-open-hint';
+import { closeDb, runMigrations } from '../../../src/main/storage/db';
+import { appendUserRule } from '../../../src/main/sandbox/permissions/store';
 
 // 登录 shell PATH 探测替身（进程边界 mock，momo-test-rules）：探测结果钉为
 // 确定目录，mergePathEntries 保留真实实现（与 shell-tools.test.ts 同形）。
@@ -27,8 +29,14 @@ const NODE = process.execPath;
 // electron 二进制，该 env 使其以 node 模式启动——协议由本测试锁定。
 const ENV = { ELECTRON_RUN_AS_NODE: '1' };
 const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-sbxexec-'));
+let dataDir = '';
+let previousDataDir: string | undefined;
 
 beforeEach(() => {
+  previousDataDir = process.env.AP_USER_DATA_DIR;
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-sbxexec-data-'));
+  process.env.AP_USER_DATA_DIR = dataDir;
+  runMigrations();
   __setSandboxSettingsForTest({ mode: 'permissive', networkPolicy: 'deny', writePolicy: 'confined' });
   __setSandboxStateForTest({ platform: process.platform, sandboxTool: null, toolVersion: null, available: false, unavailableReason: '单测钉 plain', windowsShell: null, executionPolicy: null, probedAt: 0 });
 });
@@ -36,6 +44,10 @@ beforeEach(() => {
 afterEach(() => {
   __setSandboxStateForTest(null);
   __setSandboxSettingsForTest(null);
+  closeDb();
+  if (previousDataDir === undefined) delete process.env.AP_USER_DATA_DIR;
+  else process.env.AP_USER_DATA_DIR = previousDataDir;
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe('execSandboxed（plain 路径行为锁）', () => {
@@ -100,11 +112,11 @@ describe('execSandboxed（plain 路径行为锁）', () => {
   });
 });
 
-// ═══ 自启动位置的固定提示（设计 §5.3 的行为要求覆盖插件 run_js 通道；整分支评审 M8）═══
-// seatbelt 拦得住（同一份 profile）、不弹卡（本通道没有授权卡），但此前只有裸 EPERM、没有固定提示。
-// 命中判定复用 decideWriteBlock（不新增第二份判定），提示落在 stderr 字段尾部——结果形状不变，
-// 插件的 run_js 把它打印在「--- stderr ---」段里。
-describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8）', () => {
+// ═══ 沙箱拒绝的固定提示（设计 2026-12-26 §6.4 / §6.3；覆盖插件 run_js 通道）═══
+// 本通道没有会话上下文、弹不了卡：可审批写拒绝附「请与用户协商 / 设置」固定提示；
+// hard 附硬边界固定提示；写拒绝无目标附无目标说明；D1 非写拒绝不附提示。提示落在
+// stderr 字段尾部——结果形状不变，插件的 run_js 把它打印在「--- stderr ---」段里。
+describe('execSandboxed × 沙箱拒绝固定提示（run_js 通道）', () => {
   const itSeatbelt = process.platform === 'darwin' ? it : it.skip;
   let tmpHome = '';
   let origHome: string | undefined;
@@ -131,23 +143,42 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
   const run = (script: string): ReturnType<typeof execSandboxed> =>
     execSandboxed({ argv: [NODE, '-e', script], cwd: tmpWs, timeoutMs: 10_000, maxOutputBytes: 64 * 1024, env: ENV });
 
-  itSeatbelt('seatbelt 下写自启动位置被拒：裸 EPERM 之后逐字附 PROTECTED_WRITE_HINT，文件没被建出来', async () => {
+  itSeatbelt('seatbelt 下写受保护配置 ~/.zshrc 被拒：approvable 且无会话 → 逐字附 NO_SESSION_APPROVAL_HINT，文件没被建出来', async () => {
     const r = await run("require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')");
     expect(r.spawnTag).toContain('seatbelt/');
     expect(r.exitCode).not.toBe(0);
     expect(r.stderr).toMatch(/operation not permitted/i);
     // 提示在尾、原报错在前
-    expect(r.stderr.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
-    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(PROTECTED_WRITE_HINT));
+    expect(r.stderr.endsWith(NO_SESSION_APPROVAL_HINT)).toBe(true);
+    expect(NO_SESSION_APPROVAL_HINT).toContain('请与用户协商');
+    expect(NO_SESSION_APPROVAL_HINT).toContain('设置');
+    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(NO_SESSION_APPROVAL_HINT));
     expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
   });
 
-  itSeatbelt('负控制：seatbelt 下写工作空间外的普通路径被拒——只有裸 EPERM，不附自启动提示', async () => {
+  itSeatbelt('seatbelt 下写工作空间外的普通路径被拒：同样可审批、无会话上下文 → NO_SESSION_APPROVAL_HINT（不弹卡）', async () => {
     const r = await run("require('node:fs').appendFileSync(require('node:os').homedir() + '/momo-plain-probe', 'x')");
     expect(r.exitCode).not.toBe(0);
     expect(r.stderr).toMatch(/operation not permitted/i);
-    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+    expect(r.stderr.endsWith(NO_SESSION_APPROVAL_HINT)).toBe(true);
+    expect(r.stderr).not.toContain(HARD_CREDENTIAL_HINT);
     expect(fs.existsSync(path.join(tmpHome, 'momo-plain-probe'))).toBe(false);
+  });
+
+  itSeatbelt('seatbelt 下写凭据目录 ~/.ssh/config 被拒：硬边界 → 逐字附 HARD_CREDENTIAL_HINT', async () => {
+    fs.mkdirSync(path.join(tmpHome, '.ssh'), { recursive: true });
+    const r = await run("require('node:fs').appendFileSync(require('node:os').homedir() + '/.ssh/config', 'evil\\n')");
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr).toMatch(/operation not permitted/i);
+    expect(r.stderr.endsWith(HARD_CREDENTIAL_HINT)).toBe(true);
+    expect(r.stderr).not.toContain(NO_SESSION_APPROVAL_HINT);
+    expect(fs.existsSync(path.join(tmpHome, '.ssh', 'config'))).toBe(false);
+  });
+
+  itSeatbelt('写拒绝但无可提取路径（无目标）→ 逐字附 NO_APPROVABLE_TARGET_HINT', async () => {
+    const r = await run("console.error(\"sed: couldn't open temporary file: Read-only file system\"); process.exit(1)");
+    expect(r.stderr).toContain('Read-only file system');
+    expect(r.stderr.endsWith(NO_APPROVABLE_TARGET_HINT)).toBe(true);
   });
 
   // 残留修复 R1（2026-12-22，整分支评审修复波的残留）：run_js 的提示不再被 argv 文本吃掉。本通道此前把
@@ -155,22 +186,22 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
   // 文件的绝对路径，脚本文本里还有 `'/.zshrc'` 这类片段；脚本里只要出现 error / failed / cannot 这类词
   //（console.error 是最常见的写法），整行被当成错误行，这些片段被当成「其余路径」，dirs 非空、
   // protectedOnly 判不成——自启动位置的写失败没有提示、只剩裸 EPERM（seatbelt 仍拦得住）。
-  itSeatbelt('脚本文本里带 error / failed 这类词（console.error 等）→ 自启动位置的写失败仍逐字附 PROTECTED_WRITE_HINT', async () => {
+  itSeatbelt('脚本文本里带 error / failed 这类词（console.error 等）→ 受保护配置的写失败仍逐字附提示（命令文本不传 argv）', async () => {
     const r = await run("console.error('failed to load config'); require('node:fs').appendFileSync(require('node:os').homedir() + '/.zshrc', 'evil\\n')");
     expect(r.spawnTag).toContain('seatbelt/');
     expect(r.exitCode).not.toBe(0);
     expect(r.stderr).toContain('failed to load config'); // 脚本自己的输出在前
     expect(r.stderr).toMatch(/operation not permitted/i);
-    expect(r.stderr.endsWith(PROTECTED_WRITE_HINT)).toBe(true);
-    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(PROTECTED_WRITE_HINT));
+    expect(r.stderr.endsWith(NO_SESSION_APPROVAL_HINT)).toBe(true);
+    expect(r.stderr.search(/operation not permitted/i)).toBeLessThan(r.stderr.indexOf(NO_SESSION_APPROVAL_HINT));
     expect(fs.existsSync(path.join(tmpHome, '.zshrc'))).toBe(false);
   });
 
-  itSeatbelt('负控制：同样的脚本文本（带 error / failed 这类词）写工作空间外的普通路径 → 仍只有裸 EPERM，不附自启动提示', async () => {
+  itSeatbelt('同样的脚本文本（带 error / failed 这类词）写工作空间外普通路径 → 仍附 NO_SESSION_APPROVAL_HINT（argv 文本不当命令兜底）', async () => {
     const r = await run("console.error('failed to load config'); require('node:fs').appendFileSync(require('node:os').homedir() + '/momo-plain-probe', 'x')");
     expect(r.exitCode).not.toBe(0);
     expect(r.stderr).toMatch(/operation not permitted/i);
-    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+    expect(r.stderr.endsWith(NO_SESSION_APPROVAL_HINT)).toBe(true);
     expect(fs.existsSync(path.join(tmpHome, 'momo-plain-probe'))).toBe(false);
   });
 
@@ -180,13 +211,14 @@ describe('execSandboxed × 自启动位置的固定提示（整分支评审 M8�
     const r = await run("console.error('/bin/bash: ' + require('node:os').homedir() + '/.zshrc: Operation not permitted'); process.exit(1)");
     expect(r.spawnTag).toContain('unsandboxed');
     expect(r.stderr).toContain('Operation not permitted');
-    expect(r.stderr).not.toContain(PROTECTED_WRITE_HINT);
+    expect(r.stderr).not.toContain(NO_SESSION_APPROVAL_HINT);
+    expect(r.stderr).not.toContain(HARD_CREDENTIAL_HINT);
   });
 });
 
 // ═══ 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）═══
 // run_js 通道在 stderr 尾部附只指向设置的变体（OPEN_EXTERNAL_HINT_RUN_JS）——结果形状不变。
-// 本通道没有会话上下文，是否已允许只看全局 openExternalPolicy === 'always'（tag 带 /open）。
+// 本通道没有会话上下文，是否已允许只看全局权限规则（tag 带 /open）。
 describe('execSandboxed × 打开外部应用未获同意的提示（2026-12-24 设计 §5.7）', () => {
   const itSeatbelt = process.platform === 'darwin' ? it : it.skip;
   beforeEach(() => {
@@ -207,8 +239,8 @@ describe('execSandboxed × 打开外部应用未获同意的提示（2026-12-24 
     expect(r.stderr.indexOf('kLSNoExecutableErr')).toBeLessThan(r.stderr.indexOf(OPEN_EXTERNAL_HINT_RUN_JS));
   });
 
-  itSeatbelt('run_js：已允许（全局 always，tag 带 /open）且 stderr 命中 → 不追加', async () => {
-    __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always' });
+  itSeatbelt('run_js：全局规则允许（tag 带 /open）且 stderr 命中 → 不追加', async () => {
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     const r = await run(HIT_SCRIPT);
     expect(r.spawnTag).toContain('seatbelt/net-off/open');
     expect(r.stderr).toContain('kLSNoExecutableErr');

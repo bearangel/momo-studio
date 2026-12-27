@@ -360,8 +360,8 @@ export function registerHumanIpc(): void {
   // S7 终审 Finding #1：tool_gate 落行即时推 human:changed（面板实时性——此前
   // 靠 runChanged 兜底）。write-blocked-emit 禁 import 本模块域（子进程隔离锁），
   // 经 sink 反转注入（与 setHumanChangedSink 同款容器，装配点唯一在此）
-  setToolGateHumanSink((row) =>
-    emitHumanChanged({ sessionId: row.sessionId, requestId: row.id, kind: 'inserted' }),
+  setToolGateHumanSink((row, kind) =>
+    emitHumanChanged({ sessionId: row.sessionId, requestId: row.id, kind }),
   );
 
   // 重启恢复（Task 13 §6.8）：内存注册表重启恒空 → 重启前全部授权卡置 expired

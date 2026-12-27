@@ -31,9 +31,11 @@ interface Props {
   headerExtra?: ReactNode;
   /** 追加进 body 容器的类（经 cn() 合并，冲突类以后者为准——如双栏壳改 flex-col + overflow-hidden + min-h-0） */
   bodyClassName?: string;
+  /** 紧凑内距（16px）：确认弹窗预览定值（2026-12-27 沙箱权限模型）；缺省保持既有 20px */
+  compact?: boolean;
 }
 
-export function Dialog({ open, onClose, title, children, footer, width = 480, ariaLabel, icon, headerExtra, bodyClassName }: Props) {
+export function Dialog({ open, onClose, title, children, footer, width = 480, ariaLabel, icon, headerExtra, bodyClassName, compact = false }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -57,6 +59,8 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
 
   if (!open) return null;
 
+  const padX = compact ? 'px-4' : 'px-5';
+
   return createPortal(
     <>
       <div className={OVERLAY_CLASS} onClick={onClose} aria-hidden />
@@ -71,7 +75,7 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
         )}
         style={{ width }}
       >
-        <header className="flex items-center gap-2 px-5 pb-3 pt-4">
+        <header className={cn('flex items-center gap-2 pb-3 pt-4', padX)}>
           {icon}
           <h2 className="text-sm font-semibold text-primary">{title}</h2>
           {headerExtra !== undefined && (
@@ -81,8 +85,10 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
         {/* 内容区可滚动（滚动条槽不在这里全局加——2026-12-09 真机验收 D2：那会让
             双栏壳的 overflow-hidden 内容区右侧也多出 8px。需要防横移的弹窗〔新建 / 编辑任务〕
             让槽落在弹窗自己的左栏滚动容器上，不经 bodyClassName 传给内容区壳） */}
-        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary', bodyClassName)}>{children}</div>
-        {footer ? <footer className="flex justify-end gap-2 px-5 py-4">{footer}</footer> : null}
+        <div className={cn('flex-1 overflow-auto text-[13px] text-secondary', padX, compact ? 'pb-4' : 'pb-2', bodyClassName)}>
+          {children}
+        </div>
+        {footer ? <footer className={cn('flex justify-end gap-2 py-4', padX)}>{footer}</footer> : null}
       </div>
     </>,
     document.body,

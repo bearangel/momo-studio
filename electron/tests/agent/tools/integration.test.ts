@@ -22,6 +22,10 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import { buildToolRegistry, getAllToolDefs, executeTool } from '../../../src/main/agent/tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { assertToolAllowed } from '../../../src/main/agent/tools/shared/permission';
@@ -62,9 +66,12 @@ beforeEach(() => {
     creatorUserId: '',
   };
   modules = buildToolRegistry(ctx);
+  // 非 fork 测试环境无 process.send：注入共享权限桥替身，工作空间内写入走 allow（不弹卡）
+  __setPermissionRequesterForTest(async () => ({ kind: 'allow', scope: 'once', allows: [] }));
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   __setSandboxSettingsForTest(null);
   __setSandboxStateForTest(null);
   fs.rmSync(tmpDir, { recursive: true, force: true });

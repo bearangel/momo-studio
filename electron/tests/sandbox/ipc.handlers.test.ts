@@ -56,8 +56,15 @@ import {
 } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
 import { grantSessionOpen, isSessionOpenGranted } from '../../src/main/sandbox/open-grant';
+import { isOpenExternalAllowed } from '../../src/main/sandbox/open-state';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { __resetPermissionServiceForTest, listPendingPermissions, registerPermissionIpc, requestPermission } from '../../src/main/sandbox/permissions/service';
+import { setPermissionPendingHooks } from '../../src/main/sandbox/write-blocked-emit';
+import { answerHuman } from '../../src/main/task/lifecycle-runs';
+import { listPendingBySession } from '../../src/main/storage/tasks/human-requests-repo';
+import { listWorkspaceGrants as listPermissionWorkspaceGrants } from '../../src/main/sandbox/permissions/store';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-sandbox-ipc-test-${Date.now()}`);
 
@@ -80,6 +87,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetPermissionServiceForTest();
+  setPermissionPendingHooks(null);
+  __setElectronApisForTest(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -114,6 +124,37 @@ describe('sandbox/ipc.handlers 通道注册', () => {
     expect(ipcHandlers.has('sandbox:dismissPrompt')).toBe(true);
     // 修订 B：ask 信任门通道已下线——不再注册（防幽灵复活）
     expect(ipcHandlers.has('sandbox:answerNetworkTrust')).toBe(false);
+  });
+});
+
+describe('旧授权 IPC 与统一服务接线', () => {
+  it.each(['grant', 'deny'] as const)('%s 实际处置在途请求', async (action) => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('w', '空间', path.join(tmpRoot, 'workspace'), 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s', 'w', '会话', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('m', 's', 'agent-test', 'message', '', 'stream', 'w', Date.now(), Date.now());
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] }, ipcMain: { handle: (name, fn) => { ipcHandlers.set(name, fn as unknown as (...args: unknown[]) => unknown); } } });
+    registerPermissionIpc();
+    const target = path.join(tmpRoot, 'outside', 'file');
+    const promise = requestPermission({ requestId: 'req', childKey: 'child', streamSessionId: 'stream', workspaceId: 'w', toolName: 'write_file', resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] } });
+    expect(listPendingPermissions('s')).toHaveLength(1);
+    if (action === 'grant') ipcHandlers.get('sandbox:grantWrite')!(undefined, { scope: 'session', key: 's', dirs: [target] });
+    else ipcHandlers.get('sandbox:denyWrite')!(undefined, { sessionId: 's', dirs: [target] });
+    await expect(promise).resolves.toMatchObject({ kind: action === 'grant' ? 'allow' : 'deny' });
+    expect(listPendingPermissions('s')).toEqual([]);
+  });
+  it('人工答复从生命周期入口透传 workspace 粒度', async () => {
+    const db = getDb();
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)').run('w', '空间', path.join(tmpRoot, 'workspace'), 'owner');
+    db.prepare('INSERT INTO sessions (id, workspace_id, title, title_auto, kind, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)').run('s', 'w', '会话', 'chat', Date.now(), Date.now());
+    db.prepare('INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('m', 's', 'agent-test', 'message', '', 'stream', 'w', Date.now(), Date.now());
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: () => {} } }] } });
+    const target = path.join(tmpRoot, 'outside', 'file');
+    const promise = requestPermission({ requestId: 'req', childKey: 'child', streamSessionId: 'stream', workspaceId: 'w', toolName: 'write_file', resource: { kind: 'file_write', targets: [{ display: target, canonical: target, match: 'exact' }] } });
+    const row = listPendingBySession('s')[0]!;
+    expect(answerHuman(row.id, { decision: 'approve', scope: 'workspace' }, 'node')).toEqual({ disposition: 'answered' });
+    await expect(promise).resolves.toMatchObject({ kind: 'allow', scope: 'workspace' });
+    expect(listPermissionWorkspaceGrants('w')).toHaveLength(1);
   });
 });
 
@@ -242,14 +283,14 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     const grant = ipcHandlers.get('sandbox:grantWrite') as (e: unknown, a: unknown) => void;
     grant(null, { scope: 'session', key: 's-1', dirs: ['/tmp/grant-a'] });
     const row = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_s-1'")
       .get() as { value: string };
-    expect(JSON.parse(row.value)).toEqual(['/tmp/grant-a']);
+    expect(JSON.parse(row.value)).toMatchObject([{ resource: { kind: 'file_write', path: '/tmp/grant-a' }, match: 'subtree' }]);
     const revoke = ipcHandlers.get('sandbox:revokeWrite') as (e: unknown, a: unknown) => void;
     revoke(null, { scope: 'session', key: 's-1', dir: '/tmp/grant-a' });
     // revoke 是数组过滤写回——行以 '[]' 残留（空行无害，授权读取语义等价空）
     const after = getDb()
-      .prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_s-1'")
+      .prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_s-1'")
       .get() as { value: string };
     expect(JSON.parse(after.value)).toEqual([]);
   });
@@ -260,7 +301,7 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     expect(() => grant(null, { scope: 'session', key: '', dirs: ['/tmp/a'] })).toThrow();
     expect(() => grant(null, { scope: 'session', key: 'k', dirs: ['/tmp/a', 42] })).toThrow();
     expect(
-      getDb().prepare("SELECT COUNT(*) c FROM kv_store WHERE key LIKE 'sandbox_write_grant_%'").get(),
+      getDb().prepare("SELECT COUNT(*) c FROM kv_store WHERE key LIKE 'sandbox_write_grant_%' OR key LIKE 'permission_grant_%'").get(),
     ).toEqual({ c: 0 });
   });
 
@@ -286,9 +327,9 @@ describe('sandbox:grantWrite / revokeWrite（spec 2026-10-03 §6.3）', () => {
     // 授权本身照常落 KV（恢复路径交给等待循环轮询）
     expect(
       JSON.parse(
-        (getDb().prepare("SELECT value FROM kv_store WHERE key='sandbox_write_grant_session_sess-wake'").get() as { value: string }).value,
+        (getDb().prepare("SELECT value FROM kv_store WHERE key='permission_grant_session_sess-wake'").get() as { value: string }).value,
       ),
-    ).toEqual(['/tmp/wake-a']);
+    ).toMatchObject([{ resource: { kind: 'file_write', path: '/tmp/wake-a' }, match: 'subtree' }]);
   });
 
   it('sandbox:listWriteGrants 列出全部工作空间持久授权（spec §8）', () => {
@@ -341,6 +382,7 @@ describe('sandbox:listOpenGrants / revokeOpenGrant（2026-12-24 打开外部应�
     const revoke = ipcHandlers.get('sandbox:revokeOpenGrant') as (e: unknown, a: unknown) => void;
     revoke(null, { sessionId: 's-open' });
     expect(isSessionOpenGranted('s-open')).toBe(false);
+    expect(isOpenExternalAllowed('s-open')).toBe(false);
     expect(list().some((r) => r.sessionId === 's-open')).toBe(false);
     expect(list().some((r) => r.sessionId === 's-ghost')).toBe(true);
 

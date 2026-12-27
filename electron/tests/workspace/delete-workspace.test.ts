@@ -97,6 +97,8 @@ import {
   registerWorkspaceHandlers,
 } from '../../src/main/workspace/ipc.handlers';
 import { __resetFileIndexManagerForTest } from '../../src/main/files/index/file-index-manager';
+import { addPermissionGrant, listWorkspaceGrants } from '../../src/main/sandbox/permissions/store';
+import { __resetPermissionServiceForTest, getOpenExternalPending, registerOpenExternalPending } from '../../src/main/sandbox/permissions/service';
 
 const WS = 'ws-del';
 const tmpRoot = path.join(os.tmpdir(), `ap-ws-delete-${Date.now()}-${process.pid}`);
@@ -272,6 +274,46 @@ afterEach(async () => {
 });
 
 describe('deleteWorkspaceFully（三段编排）', () => {
+  it('删除工作空间清掉该空间无会话的 open_external 在途申请与工作空间授权键（不落孤儿授权）', async () => {
+    const send = vi.fn();
+    try {
+      registerOpenExternalPending({
+        requestId: 'req-ws-delete',
+        childKey: 'c-ws',
+        workspaceId: WS,
+        sessionId: null,
+        payload: {
+          requestId: 'req-ws-delete',
+          agentName: '甲',
+          sessionTitle: null,
+          target: '打开 Safari',
+          canSession: false,
+          canWorkspace: true,
+          scopes: ['workspace', 'forever'],
+          expiresAt: Date.now() + 600_000,
+        },
+        send,
+        onTimeout: vi.fn(),
+      });
+      addPermissionGrant('workspace', WS, { effect: 'allow', resource: { kind: 'open_external' } });
+      expect(listWorkspaceGrants(WS)).toHaveLength(1);
+      await expect(
+        deleteWorkspaceFully(WS, { onWorkspaceDeleted: onDeleted, unbindHubGroup: unbind }),
+      ).resolves.toBeUndefined();
+      expect(getOpenExternalPending('req-ws-delete')).toBeUndefined();
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requestId: 'req-ws-delete',
+          outcome: expect.objectContaining({ ok: false, reason: 'bad-request' }),
+        }),
+      );
+      expect(listWorkspaceGrants(WS)).toEqual([]);
+      expect(count('SELECT COUNT(*) AS n FROM kv_store WHERE key = ?', `permission_grant_workspace_${WS}`)).toBe(0);
+    } finally {
+      __resetPermissionServiceForTest();
+    }
+  });
+
   it('三段顺序：停（运行时 → 挂起清理 → MCP → 浏览器 → 墓碑 → 排空；本场景未注入停流回调）→ 删 → 后收尾；工作空间行没了', async () => {
     seedMember('inst-run', WS, 'def-jia', { running: 1, override: 0 }); // 在跑——要停
     seedMember('inst-idle', WS, 'def-yi', { running: 0, override: 0 }); // 没在跑——不停

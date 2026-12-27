@@ -3,6 +3,7 @@
 - 日期：2026-12-26
 - 来源：`沙箱「默认放行、只拒核心」合入后的七项待定事项` 第 2 项「自启动清单与 PATH 目录要不要扩」逐项讨论（负责人 2026-12-26 拍板）
 - 状态：**已批准并实施（2026-12-26）**；计划 `docs/plans/2026-12-26-sandbox-autostart-list-expand.md`
+- **后续修订（2026-12-27）**：`docs/specs/2026-12-26-sandbox-permission-model-design.md`（Phase 0–1 已实施，2026-12-27）保留本设计 22 条清单与 4 条祖先不变，但把自启动 22 条从「无授权出口硬拒」改为「受保护但可审批」（受保护配置层：22 自启动 + `~/.gitconfig` + 工作空间 `.git/hooks` / `.git/config` / `core.hooksPath` 解析；默认 ask、精确 / 子树审批落地，祖先目录仍硬边界且 Task 1 探针结论保留 literal 误伤）；消费方改为 `sandbox/permissions/protected-configs.ts` 单一清单 + `macos.ts` 15 段顺序（受保护 deny / 批准 allow）+ `denial-classifier.ts` 提示与分类 + `WorkspaceFS`/`permission-gate.ts` 受保护精确 allow；原 `isProtectedWritePath` / `AutostartWriteError` 已删（§15 / §18）。
 
 ## 1. 背景与裁定
 

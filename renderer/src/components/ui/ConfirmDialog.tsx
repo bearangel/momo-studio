@@ -11,11 +11,13 @@ interface Props {
   confirmLabel?: string;
   onConfirm: () => void;
   onClose: () => void;
+  /** 紧凑内距 16px（2026-12-27 沙箱权限模型撤销确认预览定值）；缺省保持既有 */
+  compact?: boolean;
 }
 
-export function ConfirmDialog({ title, message, confirmLabel = '删除', onConfirm, onClose }: Props) {
+export function ConfirmDialog({ title, message, confirmLabel = '删除', onConfirm, onClose, compact }: Props) {
   return (
-    <Dialog open onClose={onClose} title={title} width={400}>
+    <Dialog open onClose={onClose} title={title} width={400} compact={compact}>
       <div className="flex flex-col gap-4">
       {/* whitespace-pre-line：披露式级联等多行 message（\n 分隔）按行渲染 */}
       <p className="text-sm text-secondary whitespace-pre-line">{message}</p>

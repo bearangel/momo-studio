@@ -1503,17 +1503,6 @@ export class AgentRunner {
   }
 
   /**
-   * 写授权拒绝广播（spec 2026-10-03 hard-gate §4.4）：向全部活跃流的子进程推送
-   * write-grant-denied——等待中的 waitForWriteGrant 按 §4.4 匹配规则解除为
-   * denied；无等待的子进程侧 no-op。照 notifyTaskReply 形态（5 行同构）。
-   */
-  notifyWriteGrantDenied(dirs: string[]): void {
-    for (const active of this.activeTasks.values()) {
-      this.safeSend(active.runtime.child, { type: 'write-grant-denied', dirs }, 'write-grant-denied');
-    }
-  }
-
-  /**
    * 周期语境通知（C1 Task 2，spec §5.1）：主进程 routeDispatch 落周期锚点后
    * 下发 {type:'cycle-context', sessionId, cycleNo, taskIds?}——子进程
    * runtime-entry 消费入会话周期表并 disarm 该会话已注册 dispatch 等待的

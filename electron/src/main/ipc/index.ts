@@ -32,6 +32,7 @@ import { registerSettingsIpc } from '../settings/ipc.handlers';
 import { registerSandboxIpc } from '../sandbox/ipc.handlers';
 // 打开外部应用申请答复通道（2026-12-24 设计 §5.5）：open-external:reply
 import { registerOpenExternalIpc } from '../sandbox/open-external';
+import { registerPermissionIpc } from '../sandbox/permissions/service';
 import { registerMemoryIpc } from '../memory/ipc.handlers';
 import { registerJournalIpc } from '../journal/ipc.handlers';
 import { registerResourceHandlers } from '../resource/ipc.handlers';
@@ -120,6 +121,7 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   registerOAuthHandlers();
   registerSettingsIpc();
   registerSandboxIpc();
+  registerPermissionIpc();
   registerOpenExternalIpc();
   registerMemoryIpc();
   // v2.5：变更账本通道（journal/ipc.handlers.ts）——list / revert / scan / 组合回滚

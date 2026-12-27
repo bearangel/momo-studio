@@ -341,6 +341,15 @@ const api: ApiSurface = {
     listOpenGrants: () => invoke('sandbox:listOpenGrants'),
     revokeOpenGrant: (arg: { sessionId: string }) => invoke('sandbox:revokeOpenGrant', arg),
   },
+  // 统一权限管理通道（2026-12-27 沙箱权限模型）：列授权 / 撤销 grant 与规则 / 切换打开外部应用策略
+  permissions: {
+    listGrants: () => invoke('permissions:listGrants'),
+    revokeGrant: (arg: { scope: 'session' | 'workspace'; key: string; grantId: string }) =>
+      invoke('permissions:revokeGrant', arg),
+    revokeRule: (arg: { ruleId: string }) => invoke('permissions:revokeRule', arg),
+    setOpenExternalPolicy: (arg: { policy: 'request' | 'always' }) =>
+      invoke('permissions:setOpenExternalPolicy', arg),
+  },
   // 文件访问通道（spec 2026-11-11 §5.6 设置面板数据面）——设置读写走
   // settings:updateGlobal 的 fileIo 补丁，此处仅状态聚合与重探测
   fileIo: {
