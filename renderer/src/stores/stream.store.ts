@@ -36,7 +36,9 @@ export type { StreamSegment };
  * ② 命中网络拒绝签名任一（监听 EPERM / connect·connection 近距 EPERM / DNS 解析失败 / curl 6·7）。
  * 仅 tag 不触发（未碰网络的命令不打扰）；仅签名不触发（非沙箱所致的网络错误）。
  */
-const SANDBOX_NET_OFF_TAG = /sandbox: (?:seatbelt|bwrap)\/net-off/;
+// 生产契约（shell-tools / shell-background）：结果以 exit_code 行 + 空行 + sandbox 行开头；
+// 只认头部，避免对巨型 stdout 全文跑找不到匹配的正则。
+const SANDBOX_NET_OFF_HEADER = /^exit_code: [^\n]*\n\nsandbox: (?:seatbelt|bwrap)\/net-off/;
 const NET_BLOCKED_SIGNATURES: readonly RegExp[] = [
   /listen EPERM/i,
   /(?:connect|connection)[^\n]{0,60}EPERM/i,
@@ -50,7 +52,7 @@ const NET_BLOCKED_SIGNATURES: readonly RegExp[] = [
 
 function detectNetBlocked(resultText: string): boolean {
   return (
-    SANDBOX_NET_OFF_TAG.test(resultText) &&
+    SANDBOX_NET_OFF_HEADER.test(resultText) &&
     NET_BLOCKED_SIGNATURES.some((re) => re.test(resultText))
   );
 }
@@ -221,7 +223,7 @@ function rebuildAggregator(msgId: string, log: MessageEventRow[]): StreamAggrega
   return rebuilt;
 }
 
-export const useStreamStore = create<StreamStoreState>((set) => ({
+export const useStreamStore = create<StreamStoreState>((set, get) => ({
   streams: new Map(),
   netBlockedSeen: false,
 
@@ -232,13 +234,16 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     // 镜像事件（payload.mirror=true，远端复制）豁免：沙箱 tag 与拒绝签名描述的是对端
     // 节点的环境，与主节点的沙箱 / 网络无关——不触发本机的断网通知卡（步 1 任务 10）；
     // 镜像事件照常进事件日志与重聚合，豁免的只有这道检测
-    const netBlocked = batch.some(
-      (e) =>
-        e.eventType === 'tool_call_result' &&
-        e.payload.mirror !== true &&
-        typeof e.payload.result === 'string' &&
-        detectNetBlocked(e.payload.result),
-    );
+    // netBlockedSeen 已置位后整批跳过扫描（一次性标志只置不清，置位后不再需要检测）
+    const netBlocked =
+      !get().netBlockedSeen &&
+      batch.some(
+        (e) =>
+          e.eventType === 'tool_call_result' &&
+          e.payload.mirror !== true &&
+          typeof e.payload.result === 'string' &&
+          detectNetBlocked(e.payload.result),
+      );
     // 按 messageId 分组，保持批内顺序与批内首次出现的顺序
     const grouped = new Map<string, MessageEventRow[]>();
     for (const e of batch) {

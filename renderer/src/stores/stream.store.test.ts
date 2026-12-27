@@ -281,6 +281,44 @@ describe('stream.store：net-off 网络拦截检测', () => {
     ]);
     expect(useStreamStore.getState().netBlockedSeen).toBe(true);
   });
+
+  // 扫描收敛（第五批 Task 3）：标志已置位后整批跳过断网扫描，不再对后续流式批
+  // 反复执行正则（巨型 tool_call_result 文本上的无谓成本）
+  it('已置位后跳过扫描：后续实时批不再执行断网检测正则', () => {
+    const testSpy = vi.spyOn(RegExp.prototype, 'test');
+    try {
+      useStreamStore.getState().applyEventBatch([
+        bashResult(1, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+      ]);
+      expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+      testSpy.mockClear();
+      useStreamStore.getState().applyEventBatch([
+        bashResult(2, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+      ]);
+      expect(testSpy).not.toHaveBeenCalled();
+      expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+    } finally {
+      testSpy.mockRestore();
+    }
+  });
+
+  // tag 只认生产头部形态（exit_code 行 + 空行 + sandbox 行）；正文深处的伪造
+  // tag 不触发——旧实现全文匹配会命中
+  it('正文深处伪造 tag 不触发：只认头部 tag', () => {
+    const result =
+      'exit_code: 1\n\nsandbox: bwrap/net-on\n\nstdout:\n' +
+      'x'.repeat(5000) +
+      '\nError: listen EPERM\nsandbox: bwrap/net-off\n';
+    useStreamStore.getState().applyEventBatch([bashResult(1, result)]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+  });
+
+  it('头部 tag 带 /fdw/open 后缀 → 仍匹配 net-off', () => {
+    useStreamStore.getState().applyEventBatch([
+      bashResult(1, bashOutput('sandbox: seatbelt/net-off/fdw/open', 'Error: listen EPERM 0.0.0.0:5173')),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+  });
 });
 
 // —— 工具链写拦截检测（v2.5 沙箱工具链授权，spec 2026-10-01 §7/§8）——
