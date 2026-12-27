@@ -3,8 +3,10 @@
 // 远端会话引擎（远端会话 · 步 1 任务 8）行为锁：纯逻辑端口注入，全部用 fake 端口 +
 // 假计时器 + 可控时钟。覆盖定位（进度拍 / 对端清单补查）、向前同步（多页 / 错误分支 /
 // 成员快照 / 防死循环 / 不叠加）、轮询（热与会话计时器清理）、prepare（首屏等待与上限）、
-// hub 上线 / 对端上线触发与 destroy。
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+// hub 上线 / 对端上线触发与 destroy；请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27
+// §6.6——真 client 关联器 + 假计时器：超时语义是生产的，不是测试仿写的）。
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/main/logger', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -18,16 +20,22 @@ import {
   REMOTE_PREPARE_TIMEOUT_MS,
   REMOTE_SENT_HOT_MS,
   REMOTE_SESSION_ERROR_TEXT,
+  SESSION_CONTROL_RPC_TIMEOUT_MS,
+  SESSION_EVENTS_RPC_TIMEOUT_MS,
   type PeerSessionRow,
   type RemoteSessionEnginePorts,
 } from '../../src/main/hub/remote-session-engine';
-import { RpcRemoteError } from '../../src/main/hub/client';
+import { createHubClient, RpcRemoteError, type WebSocketLike } from '../../src/main/hub/client';
+import { encodeEnvelope, parseEnvelope, RPC } from '../../src/main/hub/protocol';
 import {
+  SESSION_CONTROL_FORWARD_TIMEOUT_MS,
+  SESSION_EVENTS_FORWARD_TIMEOUT_MS,
   SESSION_EVENTS_PAGE_MAX,
   type SessionEventsRes,
   type SessionEventWire,
   type SessionRemoteAgent,
 } from '../../src/main/hub/session-wire';
+import type { RequestEnvelope } from '../../src/main/hub/protocol';
 import type {
   RemoteBindingPatch,
   RemoteBindingRow,
@@ -134,6 +142,84 @@ interface TimerEntry {
 
 async function drain(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+// ─── 真 client 关联器接假 socket（请求超时按方法抬高，hub 1.15 任务 8） ──────────
+
+/** 假 hub socket：只替身网络边界——记录上行帧，应答帧由测试经 RealClientHub.reply 下发 */
+class FakeHubSocket extends EventEmitter implements WebSocketLike {
+  readonly sent: string[] = [];
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    this.emit('close', 1000, Buffer.from(''));
+  }
+  terminate(): void {
+    this.emit('close', 1006, Buffer.from(''));
+  }
+}
+
+interface RealClientHub {
+  /** hub/client.ts 的真关联器：timeoutMs 超时 → reject「请求超时：<method>」（缺省 10s） */
+  request(method: string, payload: unknown, timeoutMs?: number): Promise<unknown>;
+  /** 上行帧数（取请求信封前的游标） */
+  sentCount(): number;
+  /** 取游标之后的第一帧上行请求信封 */
+  requestAfter(sentIndex: number): RequestEnvelope;
+  /** hub 应答成功（同 id 的 res 信封） */
+  reply(req: RequestEnvelope, payload: unknown): void;
+  stop(): void;
+}
+
+/**
+ * 起一个已握手（hello 成功、online）的真 client：引擎端口的 hubRequest 直接接 client.request，
+ * 超时语义是生产的（setTimeout(timeoutMs)），不是测试仿写的。心跳间隔调到远超用例推进的
+ * 时长——假计时器下不掺入心跳 / 判死路径。
+ */
+function createRealClientHub(): RealClientHub {
+  const socket = new FakeHubSocket();
+  const client = createHubClient({
+    url: 'ws://hub.test',
+    nodeName: '主节点',
+    deviceToken: 'tok',
+    onStateChange: () => {},
+    onEvent: () => {},
+    ws: () => socket,
+    heartbeatMs: 3_600_000,
+  });
+  client.start();
+  socket.emit('open');
+  const hello = parseEnvelope(socket.sent[0]);
+  if (hello === null || hello.kind !== 'req') throw new Error('假 hub 握手失败：没收到 hello 请求');
+  socket.emit(
+    'message',
+    encodeEnvelope({
+      v: 1,
+      kind: 'res',
+      id: hello.id,
+      method: RPC.hello,
+      ok: true,
+      payload: { protoVer: '1.15.0', onlineNodes: [] },
+    }),
+  );
+  if (client.state() !== 'online') throw new Error('假 hub 握手失败：client 未进入 online');
+  return {
+    request: (method, payload, timeoutMs) => client.request(method, payload, timeoutMs),
+    sentCount: () => socket.sent.length,
+    requestAfter: (sentIndex) => {
+      const env = parseEnvelope(socket.sent[sentIndex] ?? '');
+      if (env === null || env.kind !== 'req') throw new Error('该上行帧不是请求信封');
+      return env;
+    },
+    reply: (req, payload) => {
+      socket.emit(
+        'message',
+        encodeEnvelope({ v: 1, kind: 'res', id: req.id, method: req.method, ok: true, payload }),
+      );
+    },
+    stop: () => client.stop(),
+  };
 }
 
 function createHarness(
@@ -327,6 +413,18 @@ describe('常量', () => {
     expect(REMOTE_POLL_MS).toBe(500);
     expect(REMOTE_PREPARE_TIMEOUT_MS).toBe(3000);
     expect(REMOTE_SENT_HOT_MS).toBe(120_000);
+  });
+
+  it('请求超时按 session-wire 镜像里 hub 的转发超时推导：各加 5 秒、恒高于 hub（不写死数字）', () => {
+    expect(SESSION_EVENTS_FORWARD_TIMEOUT_MS).toBe(30_000);
+    expect(SESSION_CONTROL_FORWARD_TIMEOUT_MS).toBe(15_000);
+    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000);
+    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000);
+    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBe(35_000);
+    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBe(20_000);
+    // 「studio 恒高于 hub」是机械关系：hub 的转发超时一抬，studio 的请求超时跟着抬
+    expect(SESSION_EVENTS_RPC_TIMEOUT_MS).toBeGreaterThan(SESSION_EVENTS_FORWARD_TIMEOUT_MS);
+    expect(SESSION_CONTROL_RPC_TIMEOUT_MS).toBeGreaterThan(SESSION_CONTROL_FORWARD_TIMEOUT_MS);
   });
 });
 
@@ -537,13 +635,18 @@ describe('syncForward 基本形状', () => {
 
     const result = await h.engine.syncForward('s-1');
     expect(result).toBe(7);
-    expect(h.hubRequest).toHaveBeenCalledWith('session.events', {
-      groupId: 'g-1',
-      targetNodeId: 'node-a',
-      sessionId: 'rs-1',
-      afterSeq: 4,
-      limit: 500,
-    });
+    // 第三参 = session.events 的请求超时（恒高于 hub 转发超时，设计 2026-12-27 §6.6）
+    expect(h.hubRequest).toHaveBeenCalledWith(
+      'session.events',
+      {
+        groupId: 'g-1',
+        targetNodeId: 'node-a',
+        sessionId: 'rs-1',
+        afterSeq: 4,
+        limit: 500,
+      },
+      SESSION_EVENTS_RPC_TIMEOUT_MS,
+    );
     expect(h.replicate).toHaveBeenCalledTimes(1);
     const [bindingArg, pageArg, optsArg] = h.replicate.mock.calls[0]!;
     expect(bindingArg.sessionId).toBe('s-1');
@@ -1890,8 +1993,9 @@ describe('send / stop（远端会话发言与停止）', () => {
     await expect(h.engine.send('s-1', '你好')).resolves.toEqual({ mode: 'steer' });
 
     expect(h.hubRequest).toHaveBeenCalledTimes(1);
-    const [method, rawPayload] = h.hubRequest.mock.calls[0]!;
+    const [method, rawPayload, timeoutMs] = h.hubRequest.mock.calls[0]!;
     expect(method).toBe('session.send');
+    expect(timeoutMs).toBe(SESSION_CONTROL_RPC_TIMEOUT_MS);
     const payload = rawPayload as Record<string, unknown>;
     expect(payload).toMatchObject({
       groupId: 'g-1',
@@ -2000,16 +2104,20 @@ describe('send / stop（远端会话发言与停止）', () => {
     },
   );
 
-  it('stop：发 session.stop（带 groupId），应答 ok → resolve', async () => {
+  it('stop：发 session.stop（带 groupId），应答 ok → resolve；请求超时 = SESSION_CONTROL_RPC_TIMEOUT_MS', async () => {
     const h = createHarness();
     h.hubRequest.mockResolvedValueOnce({ ok: true });
     await expect(h.engine.stop('s-1')).resolves.toBeUndefined();
     expect(h.hubRequest).toHaveBeenCalledTimes(1);
-    expect(h.hubRequest).toHaveBeenCalledWith('session.stop', {
-      groupId: 'g-1',
-      targetNodeId: 'node-a',
-      sessionId: 'rs-1',
-    });
+    expect(h.hubRequest).toHaveBeenCalledWith(
+      'session.stop',
+      {
+        groupId: 'g-1',
+        targetNodeId: 'node-a',
+        sessionId: 'rs-1',
+      },
+      SESSION_CONTROL_RPC_TIMEOUT_MS,
+    );
   });
 
   it('stop：groupId 为空串 → 载荷不带该键', async () => {
@@ -2033,5 +2141,157 @@ describe('send / stop（远端会话发言与停止）', () => {
     const h = createHarness();
     h.hubRequest.mockResolvedValueOnce({ ok: false });
     await expect(h.engine.stop('s-1')).rejects.toThrow('session.stop');
+  });
+});
+
+// 请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §6.6）：hub 转发 session.events 的缺省
+// 超时 30 秒、send / stop 15 秒；studio 引擎此前用 hubRequest 的缺省 10 秒——慢链路上一页最多
+// 2.5 MiB 的 session.events 每次都在 studio 侧先超时，同一页反复重试、永远追不平。引擎按方法把
+// 请求超时抬到恒高于 hub 的转发超时（events 35 秒 / send·stop 20 秒，按 session-wire 镜像里的
+// 协议常量推导），hub 的明确错误先到。prepare 的 3 秒上限（REMOTE_PREPARE_TIMEOUT_MS）与
+// 「每会话至多一轮在途」不变——由上面 prepare / 防叠加两组既有用例把守。
+describe('请求超时按方法抬高（hub 1.15 任务 8，设计 2026-12-27 §6.6）', () => {
+  it('session.events：每次调用的第三参都是 SESSION_EVENTS_RPC_TIMEOUT_MS（多页逐页都带）', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: false })],
+    });
+    h.hubRequest
+      .mockResolvedValueOnce(makePage([1], { hasMore: true }))
+      .mockResolvedValueOnce(makePage([2], { hasMore: true }))
+      .mockResolvedValueOnce(makePage([3], { hasMore: false }));
+    await expect(h.engine.syncForward('s-1')).resolves.toBe(3);
+    expect(h.hubRequest).toHaveBeenCalledTimes(3);
+    expect(h.hubRequest.mock.calls.map((call) => [call[0], call[2]])).toEqual([
+      ['session.events', SESSION_EVENTS_RPC_TIMEOUT_MS],
+      ['session.events', SESSION_EVENTS_RPC_TIMEOUT_MS],
+      ['session.events', SESSION_EVENTS_RPC_TIMEOUT_MS],
+    ]);
+  });
+
+  describe('真 client 关联器 + 假计时器（超时语义是生产的，不是测试仿写的）', () => {
+    let hub: RealClientHub | null = null;
+
+    beforeEach(() => {
+      // 只伪造 setTimeout / setInterval：drain() 靠真 setImmediate 让微任务走完
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+      hub = createRealClientHub();
+    });
+
+    afterEach(() => {
+      hub?.stop();
+      hub = null;
+      vi.useRealTimers();
+    });
+
+    function realHub(): RealClientHub {
+      if (hub === null) throw new Error('真 client 夹具未就绪');
+      return hub;
+    }
+
+    /** 引擎端口的 hubRequest 直接接到真 client.request 上 */
+    function harnessOnRealClient(): Harness {
+      const real = realHub();
+      const h = createHarness();
+      h.hubRequest.mockImplementation((method, payload, timeoutMs) =>
+        real.request(method, payload, timeoutMs),
+      );
+      return h;
+    }
+
+    /** 发一次 session.events：返回在途的那一轮与请求信封（调用返回时帧已上行） */
+    function requestEventsPage(h: Harness): { round: Promise<number>; req: RequestEnvelope } {
+      const real = realHub();
+      const sentBefore = real.sentCount();
+      const round = h.engine.syncForward('s-1');
+      return { round, req: real.requestAfter(sentBefore) };
+    }
+
+    it('session.events：34 秒才返回的页不算超时——游标推进、零 warn（缺省 10 秒在这里早已超时）', async () => {
+      const h = harnessOnRealClient();
+      const { round, req } = requestEventsPage(h);
+      expect(req.method).toBe('session.events');
+
+      // 慢链路上的大页：34 秒内 hub 没有应答
+      vi.advanceTimersByTime(34_000);
+      realHub().reply(req, makePage([1, 2], { hasMore: false }));
+
+      await expect(round).resolves.toBe(2);
+      expect(h.replicate).toHaveBeenCalledTimes(1);
+      expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(2);
+      expect(h.bindings.get('s-1')?.historyExhausted).toBe(true);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(h.hubRequest).toHaveBeenCalledWith(
+        'session.events',
+        expect.anything(),
+        SESSION_EVENTS_RPC_TIMEOUT_MS,
+      );
+    });
+
+    it('session.events：34.999 秒返回仍不算超时；到 35 秒无应答才按「请求超时」失败（游标不推进、不标 gone）', async () => {
+      // 上界：34.999 秒时请求还活着
+      {
+        const h = harnessOnRealClient();
+        const { round, req } = requestEventsPage(h);
+        vi.advanceTimersByTime(SESSION_EVENTS_RPC_TIMEOUT_MS - 1);
+        realHub().reply(req, makePage([5], { hasMore: false }));
+        await expect(round).resolves.toBe(5);
+        expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(5);
+      }
+
+      // 下界：到点仍无应答 → 超时（是抬高，不是取消）；引擎按普通错误收尾、不标 gone
+      const h = harnessOnRealClient();
+      const { round } = requestEventsPage(h);
+      vi.advanceTimersByTime(SESSION_EVENTS_RPC_TIMEOUT_MS);
+      await expect(round).resolves.toBe(0);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        '拉取事件失败',
+        expect.objectContaining({
+          sessionId: 's-1',
+          code: 'error',
+          error: '请求超时：session.events',
+        }),
+      );
+      expect(h.replicate).not.toHaveBeenCalled();
+      expect(h.bindings.get('s-1')?.lastRemoteSeq).toBe(0);
+      expect(h.bindings.get('s-1')?.gone).toBe(false);
+    });
+
+    it('session.send / session.stop：19 秒返回不算超时；到 20 秒无应答才拒绝「请求超时」（超时的 send 不落行）', async () => {
+      const h = harnessOnRealClient();
+      const real = realHub();
+
+      // send：19 秒后 hub 才应答 → 照常落 owner 行
+      let sentBefore = real.sentCount();
+      const sending = h.engine.send('s-1', '你好');
+      await drain();
+      const sendReq = real.requestAfter(sentBefore);
+      expect(sendReq.method).toBe('session.send');
+      vi.advanceTimersByTime(19_000);
+      real.reply(sendReq, { accepted: true, mode: 'turn' });
+      await expect(sending).resolves.toEqual({ mode: 'turn' });
+      expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
+
+      // stop：19 秒后 hub 才应答 → resolve
+      sentBefore = real.sentCount();
+      const stopping = h.engine.stop('s-1');
+      await drain();
+      const stopReq = real.requestAfter(sentBefore);
+      expect(stopReq.method).toBe('session.stop');
+      vi.advanceTimersByTime(19_000);
+      real.reply(stopReq, { ok: true });
+      await expect(stopping).resolves.toBeUndefined();
+
+      // 到 20 秒仍无应答 → 按超时拒绝（send / stop 各一条）；超时的 send 不落行
+      const hangingSend = h.engine.send('s-1', '还在吗');
+      await drain();
+      vi.advanceTimersByTime(SESSION_CONTROL_RPC_TIMEOUT_MS);
+      await expect(hangingSend).rejects.toThrow('请求超时：session.send');
+      const hangingStop = h.engine.stop('s-1');
+      await drain();
+      vi.advanceTimersByTime(SESSION_CONTROL_RPC_TIMEOUT_MS);
+      await expect(hangingStop).rejects.toThrow('请求超时：session.stop');
+      expect(h.insertOwnMessage).toHaveBeenCalledTimes(1);
+    });
   });
 });

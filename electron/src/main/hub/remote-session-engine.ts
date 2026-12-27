@@ -7,6 +7,8 @@
 // 除经 logger 引到 electron-log / paths 外，不 import electron / storage / agent / im /
 // hub/index 的运行期模块（类型可用 import type）；所有读写经 RemoteSessionEnginePorts。
 // 日志只记会话 id、节点 id、序号与错误摘要，不记正文。
+// session.* 的请求超时按方法抬高到恒高于 hub 的转发超时（设计 2026-12-27 §6.6，见
+// SESSION_EVENTS_RPC_TIMEOUT_MS / SESSION_CONTROL_RPC_TIMEOUT_MS）。
 import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
@@ -17,6 +19,8 @@ import { logger } from '../logger';
 import { RpcRemoteError } from './client';
 import { protocolSupports } from './protocol';
 import {
+  SESSION_CONTROL_FORWARD_TIMEOUT_MS,
+  SESSION_EVENTS_FORWARD_TIMEOUT_MS,
   SESSION_EVENTS_PAGE_MAX,
   SESSION_RPC,
   SESSION_RPC_REQUIRED_MINOR,
@@ -38,7 +42,11 @@ export interface PeerSessionRow {
 
 export interface RemoteSessionEnginePorts {
   clientState(): string; // 生产 = hubGetStatus().state；只有 'online' 才工作
-  hubRequest(method: string, payload: unknown): Promise<unknown>; // 生产 = hub/index.ts 的 hubRequest
+  /**
+   * 生产 = hub/index.ts 的 hubRequest；timeoutMs = 本次请求的超时（缺省 = client 的 10 秒）。
+   * session.* 按方法带上 SESSION_EVENTS_RPC_TIMEOUT_MS / SESSION_CONTROL_RPC_TIMEOUT_MS。
+   */
+  hubRequest(method: string, payload: unknown, timeoutMs?: number): Promise<unknown>;
   getBinding(sessionId: string): RemoteBindingRow | null;
   listBindings(): RemoteBindingRow[];
   updateBinding(sessionId: string, patch: RemoteBindingPatch): void;
@@ -97,6 +105,20 @@ export const REMOTE_EVENTS_LIMIT = SESSION_EVENTS_PAGE_MAX;
 export const REMOTE_POLL_MS = 500;
 export const REMOTE_PREPARE_TIMEOUT_MS = 3000;
 export const REMOTE_SENT_HOT_MS = 120_000;
+
+/**
+ * session.events 的请求超时（设计 2026-12-27 §6.6）：恒高于 hub 转发 session.events 的缺省
+ * 超时（session-wire 镜像里的协议常量 SESSION_EVENTS_FORWARD_TIMEOUT_MS，30 秒）——hub 的
+ * 明确错误先到。此前用 hubRequest 的缺省 10 秒：慢链路上一页最多 2.5 MiB 的 session.events
+ * 每次都在 studio 侧先超时，同一页反复重试、永远追不平。按协议常量推导、不写死数字：
+ * hub 的转发超时一变，这里跟着变，「studio 恒高于 hub」是机械关系。
+ */
+export const SESSION_EVENTS_RPC_TIMEOUT_MS = SESSION_EVENTS_FORWARD_TIMEOUT_MS + 5_000;
+/**
+ * session.send / session.stop 的请求超时（同上）：恒高于 hub 转发它们的缺省超时
+ * （SESSION_CONTROL_FORWARD_TIMEOUT_MS，15 秒）。
+ */
+export const SESSION_CONTROL_RPC_TIMEOUT_MS = SESSION_CONTROL_FORWARD_TIMEOUT_MS + 5_000;
 
 export const REMOTE_SESSION_ERROR_TEXT = {
   notReady: '远端会话还没定位到对端会话，请稍后再试',
@@ -422,7 +444,7 @@ export function createRemoteSessionEngine(
 
         let raw: unknown;
         try {
-          raw = await ports.hubRequest(SESSION_RPC.events, request);
+          raw = await ports.hubRequest(SESSION_RPC.events, request, SESSION_EVENTS_RPC_TIMEOUT_MS);
         } catch (err) {
           if (destroyed) {
             aborted = true;
@@ -690,7 +712,7 @@ export function createRemoteSessionEngine(
       clientMessageId,
     };
     if (target.binding.groupId !== '') request.groupId = target.binding.groupId;
-    const raw = await ports.hubRequest(SESSION_RPC.send, request);
+    const raw = await ports.hubRequest(SESSION_RPC.send, request, SESSION_CONTROL_RPC_TIMEOUT_MS);
     const parsed = parseSessionSendResponse(raw);
     if (!parsed.ok) throw new Error(parsed.message);
     // 先 RPC 后落本地行；并发的同步可能已把这条消息的头复制过来（id = clientMessageId）——
@@ -716,7 +738,7 @@ export function createRemoteSessionEngine(
       sessionId: target.remoteSessionId,
     };
     if (target.binding.groupId !== '') request.groupId = target.binding.groupId;
-    const raw = await ports.hubRequest(SESSION_RPC.stop, request);
+    const raw = await ports.hubRequest(SESSION_RPC.stop, request, SESSION_CONTROL_RPC_TIMEOUT_MS);
     if (!stopResponseAccepted(raw)) throw new Error('session.stop 应答不成形');
   }
 

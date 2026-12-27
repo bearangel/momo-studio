@@ -123,7 +123,7 @@ function mapPeerSessions(raw: unknown): PeerSessionRow[] {
 /** hub 层的能力由 hub/index.ts 在装配点传入（本模块不 import hub/index，避免环） */
 export function createRemoteSessionEnginePorts(hub: {
   clientState(): string;
-  hubRequest(method: string, payload: unknown): Promise<unknown>;
+  hubRequest(method: string, payload: unknown, timeoutMs?: number): Promise<unknown>;
   nodeOnline(nodeId: string): boolean;
   hubProtoVer(): string | null;
 }): RemoteSessionEnginePorts {
@@ -135,7 +135,8 @@ export function createRemoteSessionEnginePorts(hub: {
   const listGroups = async () => (await groupClient.list()).groups;
   return {
     clientState: () => hub.clientState(),
-    hubRequest: (method, payload) => hub.hubRequest(method, payload),
+    // 第三参（引擎按方法给的请求超时）原样透传；不带时是 undefined，client 用缺省超时
+    hubRequest: (method, payload, timeoutMs) => hub.hubRequest(method, payload, timeoutMs),
     getBinding: (sessionId) => getRemoteBinding(sessionId),
     listBindings: () => listRemoteBindings(),
     updateBinding: (sessionId, patch) => updateRemoteBinding(sessionId, patch),

@@ -39,6 +39,7 @@ import { MessageEventBuffer } from '../../src/main/storage/messages/event-buffer
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RPC, VIEW_RPC } from '../../src/main/hub/protocol';
+import { SESSION_RPC } from '../../src/main/hub/session-wire';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
 import type { RemoteBindingRow } from '../../src/main/storage/sessions/remote-bindings';
 import type {
@@ -79,7 +80,7 @@ function setWindows(
 function makePorts(
   overrides: Partial<{
     clientState: () => string;
-    hubRequest: (method: string, payload: unknown) => Promise<unknown>;
+    hubRequest: (method: string, payload: unknown, timeoutMs?: number) => Promise<unknown>;
     nodeOnline: (nodeId: string) => boolean;
     hubProtoVer: () => string | null;
   }> = {},
@@ -523,6 +524,27 @@ describe('insertOwnMessage / pushMessageRow / touchSession / applyTitle', () => 
     getDb().prepare('UPDATE sessions SET title_auto = 0 WHERE id = ?').run(named);
     ports.applyTitle(named, '另一条消息');
     expect(getSession(named)!.title).toBe('既有名');
+  });
+});
+
+describe('hubRequest 透传（请求超时按方法抬高，hub 1.15 任务 8）', () => {
+  it('引擎给的第三参 timeoutMs 原样透传给装配点传入的 hub.hubRequest；不带时第三参是 undefined（client 用缺省超时）', async () => {
+    const hubRequest = vi.fn<(method: string, payload: unknown, timeoutMs?: number) => Promise<unknown>>(
+      async () => ({ ok: true }),
+    );
+    const ports = makePorts({ hubRequest });
+
+    await expect(ports.hubRequest(SESSION_RPC.events, { sessionId: 'rs-1' }, 35_000)).resolves.toEqual({
+      ok: true,
+    });
+    expect(hubRequest).toHaveBeenLastCalledWith(SESSION_RPC.events, { sessionId: 'rs-1' }, 35_000);
+    expect(hubRequest.mock.calls[0]).toHaveLength(3);
+
+    // 不带超时（listPeerSessions / 组清单等既有调用）→ 第三参 undefined 原样透传
+    await ports.hubRequest(VIEW_RPC.sessions, { sessionId: 'rs-1' });
+    expect(hubRequest.mock.calls[1]![0]).toBe(VIEW_RPC.sessions);
+    expect(hubRequest.mock.calls[1]![1]).toEqual({ sessionId: 'rs-1' });
+    expect(hubRequest.mock.calls[1]![2]).toBeUndefined();
   });
 });
 
