@@ -597,7 +597,7 @@ class SimHub {
       this.reply(sock, reqId, req.method, { ok: false, error: { code: 'forbidden', message: '仅组长可向本组成员委派任务' } });
       return;
     }
-    const groupMode = g?.mode ?? 'leader-follower';
+    const _groupMode = g?.mode ?? 'leader-follower';
     const groupId = typeof p.groupId === 'string' ? p.groupId : '';
     const taskId = `t-${++this.taskSeq}`;
     const now = Date.now();
@@ -1455,6 +1455,12 @@ describe('平行模式全链路（peer）', () => {
       && (e.payload as { taskId: string; kind?: string }).kind === 'arranged'), 10_000, 'arranged 拍到达 A');
 
     // B 执行：本地 startTask 语义（assigned→in_progress + 执行会话）→ 接管 → running 拍
+    // startTask 的两半：先建执行会话行、再写 executionSessionId——session_remote_owners
+    // 对 sessions 有外键（迁移 100），接管登记所有者时行必须已存在
+    getDb().prepare(
+      `INSERT INTO sessions (id, workspace_id, title, kind, created_at, updated_at)
+       VALUES ('sess-peer-exec', ?, '联调登录接口', 'task_execution', 1, 1)`,
+    ).run(bBoundWsId);
     updateTask(draftRow.id, { status: 'in_progress', executionSessionId: 'sess-peer-exec' });
     await until(() => aEvents.some((e) => e.method === EVT.taskProgress
       && (e.payload as { sessionId?: string }).sessionId === 'sess-peer-exec'), 10_000, 'running 拍（执行接管）到达 A');

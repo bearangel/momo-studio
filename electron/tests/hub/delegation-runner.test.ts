@@ -1422,6 +1422,11 @@ describe('平行草稿生命周期监督器', () => {
 
     h.setDraftStatus('t-e1', 'in_progress', 'sess-exec-1');
     await vi.advanceTimersByTimeAsync(500);
+    // 接管即登记所有者（远端会话 · 步 1）：参数为该草稿的 byNode / groupId / 新建执行会话 id，
+    // 不必等重启回填——不登记则发起方打开远端会话被子节点回 not_found、绑定标 gone
+    expect(h.log.remoteOwners).toEqual([
+      { sessionId: 'sess-exec-1', ownerNodeId: 'node-leader', groupId: 'g-peer' },
+    ]);
     const running = h.log.reports.filter((r) => r.payload.status === 'running');
     expect(running).toHaveLength(1);
     expect(running[0]!.payload.sessionId).toBe('sess-exec-1');

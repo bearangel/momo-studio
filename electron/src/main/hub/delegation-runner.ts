@@ -739,6 +739,14 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
       if (!current || current.sessionId !== sessionId) return;
       settleRun(record.taskId, current, t);
     }, 0);
+    // 接管即登记所有者（远端会话 · 步 1，与两条非草稿路径同一口径；upsert 同键幂等）：
+    // 不登记则发起方打开这个远端会话时子节点回 not_found、绑定被标 gone 且不可恢复——
+    // 此前只有重启时的启动回填才补
+    ports.registerRemoteOwner?.({
+      sessionId,
+      ownerNodeId: record.byNode,
+      groupId: record.groupId ?? null,
+    });
     // upsert 全量写（保留 draft/localTaskId/groupId）——updateState 只写 state/reason
     store.upsert({ ...record, sessionId, state: 'running', updatedAt: Date.now() });
     // P2 v2 接线（幂等）：executor startTask 通常已回写会话/建 run——此处确保
