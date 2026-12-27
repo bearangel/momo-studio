@@ -28,9 +28,10 @@ function slashRel(root: string, file: string): string {
 }
 
 /** 静态 import（含不带 from 的副作用 import）、动态 import()、require 三种形态的说明符。
- *  按文本匹配、不是语法级保证。不认：模板串说明符、require.resolve / createRequire、由变量或拼接得到的路径、
- *  /// <reference>、绝对路径说明符、关键字与引号之间没有空格的压缩写法；
- *  会误报：注释或字符串里原样写了一句带引号的 import（方向安全——产品代码里不该留这种注释）。 */
+ *  按文本匹配、不是语法级保证。不认：模板串说明符、require.resolve、经 createRequire 起出来且不叫 require 的函数、
+ *  由变量或拼接得到的路径、/// <reference>、from / import 关键字后直接跟引号的压缩写法（import(…) 与 require(…)
+ *  的括号前后有没有空格都认）；绝对路径说明符取得到，但判据（resolvesIntoTests）只认相对路径。
+ *  会误报：注释或字符串里原样写了一句带引号的 import / from / require（方向安全——产品代码里不该留这种注释）。 */
 const SPECIFIER_RE = /(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"]([^'"]+)['"]/g;
 
 function specifiersOf(src: string): string[] {
