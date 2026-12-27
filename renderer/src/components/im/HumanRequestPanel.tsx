@@ -44,6 +44,10 @@ import type {
   HumanRequestKind,
   HumanRequestRow,
   HumanTimeoutPolicy,
+  PermissionResourceKind,
+  PermissionScope,
+  ToolGatePermissionTarget,
+  ToolGatePermissionView,
 } from '../../ipc/types';
 import { ipc } from '../../ipc/client';
 import { useHumanStore } from '../../stores/human.store';
@@ -51,6 +55,10 @@ import { useTaskStore } from '../../stores/task.store';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { cn } from '../../lib/cn';
+import {
+  permissionKindLabel,
+  permissionUnavailableNote,
+} from '../../lib/permission-display';
 
 /** 超时预警线：剩余 < 5 分钟进入 warning 态（描边 + 剩余时间 pill） */
 const WARN_REMAINING_MS = 5 * 60_000;
@@ -137,6 +145,86 @@ function parseToolGate(row: HumanRequestRow): ToolGatePayload | null {
     toolName: typeof g.toolName === 'string' ? g.toolName : 'bash',
     command: g.command,
     dirs: g.dirs,
+  };
+}
+
+/**
+ * 解析 tool_gate 行 payloadJson.permission 段（2026-12-27 沙箱权限模型 P1）：
+ * 合法（requestId + resource + scopes 形状正确）才返回视图；缺失 / 畸形一律返回 null，
+ * 调用方回落 legacy toolGate / db 解析（设计 §12.2：新字段畸形按旧字段兜底不崩）。
+ */
+const PERMISSION_RESOURCE_KINDS: readonly PermissionResourceKind[] = [
+  'file_read',
+  'file_write',
+  'external_directory',
+  'command',
+  'network',
+  'open_external',
+];
+const PERMISSION_SCOPES: readonly PermissionScope[] = ['once', 'session', 'workspace', 'forever'];
+
+function isPermissionScope(v: unknown): v is PermissionScope {
+  return typeof v === 'string' && (PERMISSION_SCOPES as readonly string[]).includes(v);
+}
+
+function parsePermission(row: HumanRequestRow): ToolGatePermissionView | null {
+  const parsed = parseJson(row.payloadJson);
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const permission = (parsed as { permission?: unknown }).permission;
+  if (typeof permission !== 'object' || permission === null) return null;
+  const p = permission as {
+    requestId?: unknown;
+    resource?: unknown;
+    scopes?: unknown;
+    expiresAt?: unknown;
+  };
+  if (typeof p.requestId !== 'string' || p.requestId === '') return null;
+  if (!Array.isArray(p.scopes) || !p.scopes.every(isPermissionScope)) return null;
+  if (typeof p.expiresAt !== 'number') return null;
+  const rawResource = p.resource;
+  if (typeof rawResource !== 'object' || rawResource === null) return null;
+  const r = rawResource as {
+    kind?: unknown;
+    targets?: unknown;
+    command?: unknown;
+    diff?: unknown;
+    host?: unknown;
+  };
+  const kind = PERMISSION_RESOURCE_KINDS.find((k) => k === r.kind);
+  if (!kind || !Array.isArray(r.targets)) return null;
+  const targets: ToolGatePermissionTarget[] = [];
+  for (const item of r.targets) {
+    if (typeof item !== 'object' || item === null) return null;
+    const t = item as { display?: unknown; canonical?: unknown; match?: unknown };
+    if (
+      typeof t.display !== 'string' ||
+      typeof t.canonical !== 'string' ||
+      (t.match !== 'exact' && t.match !== 'subtree')
+    ) {
+      return null;
+    }
+    targets.push({ display: t.display, canonical: t.canonical, match: t.match });
+  }
+  if (r.command !== undefined && typeof r.command !== 'string') return null;
+  if (r.host !== undefined && typeof r.host !== 'string') return null;
+  let diff: { text: string; truncated: boolean } | undefined;
+  if (r.diff !== undefined) {
+    if (typeof r.diff !== 'object' || r.diff === null) return null;
+    const d = r.diff as { text?: unknown; truncated?: unknown };
+    if (typeof d.text !== 'string' || typeof d.truncated !== 'boolean') return null;
+    diff = { text: d.text, truncated: d.truncated };
+  }
+  return {
+    requestId: p.requestId,
+    resource: {
+      kind,
+      targets,
+      ...(typeof r.command === 'string' ? { command: r.command } : {}),
+      ...(diff !== undefined ? { diff } : {}),
+      ...(typeof r.host === 'string' ? { host: r.host } : {}),
+    },
+    scopes: p.scopes,
+    expiresAt: p.expiresAt,
   };
 }
 
@@ -470,6 +558,188 @@ function ErrorLine({ error }: { error: string | null }) {
   );
 }
 
+/** 新工具门卡（2026-12-27 权限模型 P1 / 预览已确认）：资源类型 / 规范路径 / diff 折叠 / 命令 / 五按钮 */
+function PermissionToolGateBody({
+  row,
+  permission,
+  toolName,
+  now,
+  onError,
+}: {
+  row: HumanRequestRow;
+  permission: ToolGatePermissionView;
+  toolName: string | null;
+  now: number;
+  onError: (msg: string) => void;
+}) {
+  const answer = useHumanStore((s) => s.answer);
+  const [diffExpanded, setDiffExpanded] = useState(true);
+  const warn = isWarn(row, now);
+  const resource = permission.resource;
+
+  const submit = (input: HumanAnswerInput): void => {
+    void answer(row.id, input).catch((err: unknown) => {
+      onError(err instanceof Error ? err.message : String(err));
+    });
+  };
+
+  const kindLabel = permissionKindLabel(resource.kind, toolName, resource.command !== undefined);
+  const hasSession = permission.scopes.includes('session');
+  const hasWorkspace = permission.scopes.includes('workspace');
+  const unavailableNote = permissionUnavailableNote(hasSession, hasWorkspace);
+  const diff = resource.diff;
+  const showBinary =
+    diff === undefined &&
+    resource.kind === 'file_write' &&
+    (toolName === 'write_file' || toolName === 'edit_file');
+  const diffLines = diff !== undefined && diff.text !== '' ? diff.text.split('\n') : [];
+  const neutralBtn = 'border border-strong bg-surface-1 text-primary hover:bg-surface-3';
+  const disabledBtn =
+    'disabled:border-subtle disabled:bg-surface-2 disabled:text-disabled disabled:opacity-100';
+
+  return (
+    <CardBody
+      actions={
+        <>
+          <div className="flex flex-wrap items-center gap-[7px]">
+            <Button
+              variant="danger-outline"
+              size="sm"
+              className={BTN_SM}
+              onClick={() => submit({ decision: 'deny' })}
+            >
+              拒绝
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              className={cn(BTN_SM, disabledBtn)}
+              disabled={!permission.scopes.includes('once')}
+              onClick={() => submit({ decision: 'approve', scope: 'once' })}
+            >
+              只这一次
+            </Button>
+            <Button
+              size="sm"
+              className={cn(BTN_SM, neutralBtn, disabledBtn)}
+              disabled={!hasSession}
+              onClick={() => submit({ decision: 'approve', scope: 'session' })}
+            >
+              本会话
+            </Button>
+            <Button
+              size="sm"
+              className={cn(BTN_SM, neutralBtn, disabledBtn)}
+              disabled={!hasWorkspace}
+              onClick={() => submit({ decision: 'approve', scope: 'workspace' })}
+            >
+              本工作空间
+            </Button>
+            <Button
+              size="sm"
+              className={cn(BTN_SM, neutralBtn, disabledBtn)}
+              disabled={!permission.scopes.includes('forever')}
+              onClick={() => submit({ decision: 'approve', scope: 'forever' })}
+            >
+              永久
+            </Button>
+          </div>
+          {unavailableNote !== null && (
+            <p className="text-[11px] leading-4 text-tertiary">{unavailableNote}</p>
+          )}
+        </>
+      }
+    >
+      {isRemoteRow(row) && <RemoteAnswerHint row={row} />}
+      {warn && (
+        <div className="text-[11px] leading-4 text-tertiary">
+          {TIMEOUT_POLICY_HINT[row.timeoutPolicy]}
+        </div>
+      )}
+      <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-2 text-[12px]">
+        <span className="text-[11px] text-tertiary">资源类型</span>
+        <span className="min-w-0 break-all text-primary">{kindLabel}</span>
+      </div>
+      {resource.kind === 'network' && resource.host !== undefined && (
+        <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-2 text-[12px]">
+          <span className="text-[11px] text-tertiary">主机</span>
+          <span className="min-w-0 break-all font-mono text-[11px] leading-[1.6] text-primary">
+            {resource.host}
+          </span>
+        </div>
+      )}
+      {resource.targets.length === 1 && (
+        <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-2 text-[12px]">
+          <span className="text-[11px] text-tertiary">规范路径</span>
+          <span className="min-w-0 break-all font-mono text-[11px] leading-[1.6] text-primary">
+            {resource.targets[0]!.canonical}
+          </span>
+        </div>
+      )}
+      {resource.targets.length > 1 && (
+        <>
+          <div className="text-[11px] text-tertiary">{`规范路径 · ${resource.targets.length} 个目录`}</div>
+          <div className="break-all rounded-[5px] bg-surface-2 px-[9px] py-[7px] font-mono text-[11px] leading-[1.6] text-primary">
+            {resource.targets.map((target, i) => (
+              <div key={`${target.canonical}-${i}`}>{target.canonical}</div>
+            ))}
+          </div>
+        </>
+      )}
+      {(diff !== undefined || showBinary) && (
+        <>
+          <button
+            type="button"
+            aria-expanded={diffExpanded}
+            onClick={() => setDiffExpanded((v) => !v)}
+            className="flex items-center justify-between text-[11px] font-semibold text-secondary"
+          >
+            <span className="flex items-center gap-1">
+              {diffExpanded ? (
+                <ChevronDown size={12} strokeWidth={1.75} aria-hidden />
+              ) : (
+                <ChevronRight size={12} strokeWidth={1.75} aria-hidden />
+              )}
+              文件变更
+            </span>
+            <span>{diffExpanded ? '已展开' : '已折叠'}</span>
+          </button>
+          {diffExpanded && diff !== undefined && (
+            <pre className="whitespace-pre-wrap break-words rounded-[5px] bg-surface-2 px-[9px] py-[7px] font-mono text-[11px] leading-[1.6] text-primary">
+              {diffLines.map((line, i) => (
+                <div
+                  key={i}
+                  className={
+                    line.startsWith('-')
+                      ? 'text-status-error'
+                      : line.startsWith('+')
+                        ? 'text-status-success'
+                        : undefined
+                  }
+                >
+                  {line === '' ? ' ' : line}
+                </div>
+              ))}
+              {diff.truncated && <div className="text-tertiary">… 差异过长，已截断</div>}
+            </pre>
+          )}
+          {diffExpanded && showBinary && (
+            <div className="rounded-[5px] bg-surface-2 px-[9px] py-[7px] text-[12px] leading-[1.6] text-secondary">
+              二进制文件，无法展示文本差异。
+            </div>
+          )}
+        </>
+      )}
+      {resource.command !== undefined && resource.command !== '' && (
+        <>
+          <div className="text-[11px] text-tertiary">命令</div>
+          <pre className="whitespace-pre-wrap break-words rounded-[5px] bg-surface-2 px-[9px] py-[7px] font-mono text-[11px] leading-[1.6] text-primary">{`$ ${resource.command}`}</pre>
+        </>
+      )}
+    </CardBody>
+  );
+}
+
 function ToolGateBody({ row, now, onError }: {
   row: HumanRequestRow;
   now: number;
@@ -477,8 +747,21 @@ function ToolGateBody({ row, now, onError }: {
 }) {
   const answer = useHumanStore((s) => s.answer);
   const gate = parseToolGate(row);
+  const permission = parsePermission(row);
   const db = parseDbGate(row);
   const warn = isWarn(row, now);
+
+  if (permission !== null) {
+    return (
+      <PermissionToolGateBody
+        row={row}
+        permission={permission}
+        toolName={gate?.toolName ?? null}
+        now={now}
+        onError={onError}
+      />
+    );
+  }
 
   const submit = (input: HumanAnswerInput): void => {
     void answer(row.id, input).catch((err: unknown) => {

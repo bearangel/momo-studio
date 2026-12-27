@@ -1,9 +1,10 @@
 // renderer/src/stores/open-external.store.ts
-// 沙箱「打开外部应用」申请队列（2026-12-24 设计 §5.5，评审修订 R3）：主进程
-// open-external:card 推送 → 先进先出队列，一次只显示最早的一张；每张各自计
+// 沙箱「打开外部应用」申请队列（2026-12-24 设计 §5.5，评审修订 R3；2026-12-27 接四粒度）：
+// 主进程 open-external:card 推送 → 先进先出队列，一次只显示最早的一张；每张各自计
 // 10 分钟过期。答复走 replyOpenExternal——乐观出队（不等 invoke 回包），回执
 // skipped=true（他窗已裁决 / 已超时）静默收敛；invoke 明确失败时把原申请放回
 // （队列空放队首、队首已变则插在它之后，不覆盖新卡）。
+// choice 透传主进程协议取值：deny / once / session / workspace / forever（旧 always 兼容别名）。
 // 终审修复波：withdraw（I1，主进程结算广播 → 任意位置撤卡，死卡不再堵队首）；
 // settledSeq（I2，reply 成功结算 / withdraw 生效时递增，设置页订阅它重拉）。
 import { create } from 'zustand';

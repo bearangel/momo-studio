@@ -19,6 +19,8 @@ function payload(overrides?: Partial<OpenExternalCardPayload>): OpenExternalCard
     target: '用 VS Code 打开 /Users/me/proj',
     reason: '你让我在 VS Code 里看这个项目的改动',
     canSession: true,
+    canWorkspace: true,
+    scopes: ['once', 'session', 'workspace', 'forever'],
     expiresAt: Date.now() + 10 * 60_000,
     ...overrides,
   };
@@ -173,6 +175,31 @@ describe('open-external.store（2026-12-24 设计 §5.5）', () => {
     // 全未过期时不动：同一数组引用（不触发无谓重渲染）
     expect(useOpenExternalStore.getState().queue).toBe(before);
     expect(before.map((p) => p.requestId)).toEqual(['req-live']);
+  });
+
+  it('receive 保留四粒度新字段（canWorkspace / scopes）入队', () => {
+    useOpenExternalStore.getState().receive(
+      payload({
+        requestId: 'req-new-fields',
+        canSession: false,
+        canWorkspace: true,
+        scopes: ['workspace', 'forever'],
+      }),
+    );
+    const queued = useOpenExternalStore.getState().queue[0];
+    expect(queued?.canWorkspace).toBe(true);
+    expect(queued?.scopes).toEqual(['workspace', 'forever']);
+  });
+
+  it('reply 四粒度 choice（once / session / workspace / forever）逐字透传 IPC；旧 always 仍透传兼容', async () => {
+    for (const choice of ['once', 'session', 'workspace', 'forever', 'always'] as const) {
+      useOpenExternalStore.getState().__resetForTest();
+      replyMock.mockClear();
+      useOpenExternalStore.getState().receive(payload({ requestId: `req-${choice}` }));
+      await useOpenExternalStore.getState().reply(choice);
+      expect(replyMock).toHaveBeenCalledWith(`req-${choice}`, choice);
+      expect(useOpenExternalStore.getState().queue).toEqual([]);
+    }
   });
 
   it('无申请时 reply → 不调 IPC', async () => {

@@ -602,4 +602,37 @@ describe('权限服务', () => {
     await expect(requestPermission(input('hook-precise-rule', hookTarget))).resolves.toMatchObject({ kind: 'allow' });
     expect(listPendingPermissions('session-1')).toEqual([]);
   });
+
+  it('打开外部应用策略 IPC：始终允许去重写用户规则，需要时询问只清 open_external allow 规则并校验载荷', () => {
+    registerPermissionIpc();
+    const call = (name: string, arg?: unknown): unknown => {
+      const fn = handlers.get(name);
+      if (!fn) throw new Error(`缺少 ${name}`);
+      return fn(undefined, arg);
+    };
+    appendUserRule({ type: 'file', op: 'write', path: path.join(root, 'keep-me'), effect: 'allow' });
+
+    expect(() => call('permissions:setOpenExternalPolicy', null)).toThrow('权限策略参数无效');
+    expect(() => call('permissions:setOpenExternalPolicy', { policy: 'sometimes' })).toThrow('request 或 always');
+    expect(() => call('permissions:setOpenExternalPolicy', {})).toThrow('request 或 always');
+
+    call('permissions:setOpenExternalPolicy', { policy: 'always' });
+    call('permissions:setOpenExternalPolicy', { policy: 'always' });
+    expect(
+      readUserRulesDoc().rules.filter((rule) => rule.type === 'open_external' && rule.effect === 'allow'),
+    ).toHaveLength(1);
+    expect(isOpenExternalAllowed('session-1', 'ws-1')).toBe(true);
+
+    call('permissions:setOpenExternalPolicy', { policy: 'request' });
+    expect(
+      readUserRulesDoc().rules.filter((rule) => rule.type === 'open_external' && rule.effect === 'allow'),
+    ).toEqual([]);
+    expect(isOpenExternalAllowed('session-1', 'ws-1')).toBe(false);
+    // 其它类型的用户规则不受影响
+    expect(readUserRulesDoc().rules).toEqual([
+      expect.objectContaining({ type: 'file', path: path.join(root, 'keep-me') }),
+    ]);
+    // 再查一次幂等，不抛
+    call('permissions:setOpenExternalPolicy', { policy: 'request' });
+  });
 });

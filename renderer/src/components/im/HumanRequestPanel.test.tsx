@@ -977,6 +977,248 @@ describe('HumanRequestPanel — tool_gate db 载荷卡', () => {
 });
 
 
+// ── 2026-12-27 沙箱权限模型 P1：新版四粒度工具门卡（预览已确认）────────────────
+describe('HumanRequestPanel — 权限申请四粒度工具门卡（Phase 1）', () => {
+  const shell = (): Promise<void> => act(async () => {});
+
+  function permissionPayload(
+    partial: {
+      resource?: Record<string, unknown>;
+      scopes?: string[];
+      toolName?: string;
+      command?: string;
+      dirs?: string[];
+    } = {},
+  ): Record<string, unknown> {
+    const resource = {
+      kind: 'file_write',
+      targets: [
+        { display: '/Users/lin/.zshrc', canonical: '/Users/lin/.zshrc', match: 'exact' },
+      ],
+      ...(partial.resource ?? {}),
+    };
+    const targets = Array.isArray(resource.targets)
+      ? (resource.targets as Array<{ display?: string }>)
+      : [];
+    return {
+      toolGate: {
+        toolName: partial.toolName ?? 'write_file',
+        command: partial.command ?? '/Users/lin/.zshrc',
+        dirs: partial.dirs ?? targets.map((t) => t.display ?? ''),
+      },
+      permission: {
+        requestId: 'perm-1',
+        version: 1,
+        resource,
+        scopes: partial.scopes ?? ['once', 'session', 'workspace', 'forever'],
+        expiresAt: Date.now() + 10 * 60_000,
+      },
+    };
+  }
+
+  function permissionRow(payload: Record<string, unknown>, overrides: Partial<HumanRequestRow> = {}): HumanRequestRow {
+    return makeRow({
+      id: 'req-perm',
+      kind: 'tool_gate',
+      title: '写授权：/Users/lin/.zshrc',
+      payloadJson: JSON.stringify(payload),
+      timeoutPolicy: 'deny_and_wrap',
+      ...overrides,
+    });
+  }
+
+  it('渲染资源类型 / 规范路径 / 可折叠 diff / 五按钮顺序；点击只这一次传 scope', async () => {
+    const payload = permissionPayload({
+      resource: {
+        kind: 'file_write',
+        targets: [{ display: '/Users/lin/.zshrc', canonical: '/Users/lin/.zshrc', match: 'exact' }],
+        diff: {
+          text: '- export PATH="$HOME/bin:$PATH"\n+ export PATH="$HOME/.local/bin:$PATH"\n  # 本地开发环境',
+          truncated: false,
+        },
+      },
+    });
+    listMock.mockResolvedValueOnce([permissionRow(payload)]).mockResolvedValue([]);
+    await mountPanel();
+
+    expect(screen.getByText('资源类型')).toBeInTheDocument();
+    expect(screen.getByText('文件写入')).toBeInTheDocument();
+    expect(screen.getByText('规范路径')).toBeInTheDocument();
+    const path = screen.getByText('/Users/lin/.zshrc');
+    expect(path).toHaveClass('font-mono');
+    expect(path).toHaveClass('break-all');
+
+    // diff 折叠区默认展开：减号行 error token、加号行 success token
+    expect(screen.getByText('文件变更')).toBeInTheDocument();
+    expect(screen.getByText('已展开')).toBeInTheDocument();
+    const del = screen.getByText('- export PATH="$HOME/bin:$PATH"');
+    const add = screen.getByText('+ export PATH="$HOME/.local/bin:$PATH"');
+    expect(del).toHaveClass('text-status-error');
+    expect(add).toHaveClass('text-status-success');
+    // 折叠与展开
+    fireEvent.click(screen.getByText('文件变更'));
+    expect(screen.getByText('已折叠')).toBeInTheDocument();
+    expect(screen.queryByText('- export PATH="$HOME/bin:$PATH"')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('文件变更'));
+    expect(screen.getByText('已展开')).toBeInTheDocument();
+    expect(screen.getByText('- export PATH="$HOME/bin:$PATH"')).toBeInTheDocument();
+
+    // 五按钮顺序与无图标（预览定值）
+    const buttons = screen.getAllByRole('button').filter((b) =>
+      ['拒绝', '只这一次', '本会话', '本工作空间', '永久'].includes(b.textContent ?? ''),
+    );
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      '拒绝',
+      '只这一次',
+      '本会话',
+      '本工作空间',
+      '永久',
+    ]);
+    for (const b of buttons) expect(b.querySelector('svg')).toBeNull();
+
+    // 只这一次 → approve + scope:'once'（不用旧 text 注记）
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '只这一次' }));
+    });
+    expect(answerMock).toHaveBeenCalledWith('req-perm', { decision: 'approve', scope: 'once' }, undefined);
+  });
+
+  it.each([
+    ['本会话', 'session'],
+    ['本工作空间', 'workspace'],
+    ['永久', 'forever'],
+  ] as const)('点击「%s」→ human.answer 带 scope:%s', async (label, scope) => {
+    listMock
+      .mockResolvedValueOnce([permissionRow(permissionPayload())])
+      .mockResolvedValue([]);
+    await mountPanel();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: label }));
+    });
+    expect(answerMock).toHaveBeenCalledWith('req-perm', { decision: 'approve', scope }, undefined);
+  });
+
+  it('点击拒绝 → {decision:"deny"}', async () => {
+    listMock
+      .mockResolvedValueOnce([permissionRow(permissionPayload())])
+      .mockResolvedValue([]);
+    await mountPanel();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '拒绝' }));
+    });
+    expect(answerMock).toHaveBeenCalledWith('req-perm', { decision: 'deny' }, undefined);
+  });
+
+  it('bash 多目标：类型标签带 bash、规范路径计数 + 多条规范路径 + 命令块', async () => {
+    const payload = permissionPayload({
+      toolName: 'bash',
+      command: 'rsync -av --delete ./dist/ \\\n  "$HOME/Documents/客户交付/"',
+      resource: {
+        kind: 'file_write',
+        targets: [
+          {
+            display: '/Users/lin/Documents/客户交付/最终版本',
+            canonical: '/Users/lin/Documents/客户交付/最终版本',
+            match: 'subtree',
+          },
+          {
+            display: '/Users/lin/Downloads/图纸与附件',
+            canonical: '/Users/lin/Downloads/图纸与附件',
+            match: 'subtree',
+          },
+        ],
+        command: 'rsync -av --delete ./dist/ \\\n  "$HOME/Documents/客户交付/"',
+      },
+    });
+    listMock.mockResolvedValue([permissionRow(payload)]);
+    await mountPanel();
+
+    expect(screen.getByText('工作空间外写入 · bash')).toBeInTheDocument();
+    expect(screen.getByText('规范路径 · 2 个目录')).toBeInTheDocument();
+    expect(screen.getByText('/Users/lin/Documents/客户交付/最终版本')).toBeInTheDocument();
+    expect(screen.getByText('/Users/lin/Downloads/图纸与附件')).toBeInTheDocument();
+    expect(screen.getByText('命令')).toBeInTheDocument();
+    expect(screen.getByText(/^\$ rsync -av --delete/)).toBeInTheDocument();
+  });
+
+  it('diff 截断标记可见（truncated:true）', async () => {
+    const payload = permissionPayload({
+      resource: {
+        kind: 'file_write',
+        targets: [{ display: '/Users/lin/.zshrc', canonical: '/Users/lin/.zshrc', match: 'exact' }],
+        diff: { text: '+ export FOO=1', truncated: true },
+      },
+    });
+    listMock.mockResolvedValue([permissionRow(payload)]);
+    await mountPanel();
+    expect(screen.getByText(/已截断/)).toBeInTheDocument();
+  });
+
+  it('不可用粒度：禁用按钮 + 行下 11px text-tertiary 说明（两者同时不可用用合并文案）', async () => {
+    const payload = permissionPayload({
+      toolName: 'write_file',
+      scopes: ['once', 'forever'],
+      resource: {
+        kind: 'file_write',
+        targets: [
+          {
+            display: '/Users/lin/Documents/客户交付/项目成果/最终报告.pdf',
+            canonical: '/Users/lin/Documents/客户交付/项目成果/最终报告.pdf',
+            match: 'exact',
+          },
+        ],
+      },
+    });
+    listMock.mockResolvedValue([permissionRow(payload)]);
+    await mountPanel();
+
+    // 无 diff 的 write_file → 二进制占位说明可见
+    expect(screen.getByText('二进制文件，无法展示文本差异。')).toBeInTheDocument();
+
+    expect(screen.getByRole('button', { name: '只这一次' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '本会话' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '永久' })).toBeEnabled();
+
+    const note = screen.getByText('无法确定会话或工作空间，因此对应范围不可用。');
+    expect(note).toHaveClass('text-[11px]');
+    expect(note).toHaveClass('text-tertiary');
+
+    fireEvent.click(screen.getByRole('button', { name: '本会话' }));
+    expect(answerMock).not.toHaveBeenCalled();
+  });
+
+  it('仅本会话不可用 / 仅本工作空间不可用 → 分别显示对应说明', async () => {
+    listMock
+      .mockResolvedValueOnce([permissionRow(permissionPayload({ scopes: ['once', 'workspace', 'forever'] }))])
+      .mockResolvedValue([]);
+    const { unmount } = render(<HumanRequestPanel sessionId="sess-1" />);
+    await shell();
+    expect(screen.getByRole('button', { name: '本会话' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeEnabled();
+    expect(screen.getByText('无法确定这条命令属于哪个会话')).toBeInTheDocument();
+    unmount();
+
+    listMock.mockResolvedValue([permissionRow(permissionPayload({ scopes: ['once', 'session', 'forever'] }))]);
+    render(<HumanRequestPanel sessionId="sess-1" />);
+    await shell();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeDisabled();
+    expect(screen.getByText('无法确定这条命令属于哪个工作空间')).toBeInTheDocument();
+  });
+
+  it('permission 载荷畸形 → 回落 legacy toolGate 两按钮；旧两按钮行为不变', async () => {
+    const payload = JSON.stringify({
+      toolGate: { toolName: 'bash', command: 'mkdir -p out', dirs: ['/ws/out'] },
+      permission: { requestId: 42, resource: null, scopes: ['once'] },
+    });
+    listMock.mockResolvedValue([permissionRow(JSON.parse(payload) as Record<string, unknown>)]);
+    await mountPanel();
+    expect(screen.getByRole('button', { name: '允许本次' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '允许本会话' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '只这一次' })).not.toBeInTheDocument();
+  });
+});
+
 // 2026-11-19 本机任务执行会话：excludeKinds 排除验收卡（裁决归看板 TaskDetailPanel），
 // 执行交互类（tool_gate/question/manual_action）照常呈现。
 describe('excludeKinds（本机任务会话排除验收卡）', () => {

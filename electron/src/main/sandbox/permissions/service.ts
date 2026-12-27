@@ -953,6 +953,27 @@ export function registerPermissionIpc(): void {
     if (!removeUserRuleById(data.ruleId)) throw new Error('权限规则不存在');
     logger.info('权限规则已撤销', { ruleId: data.ruleId });
   });
+  ipc.handle('permissions:setOpenExternalPolicy', (_event, arg: unknown) => {
+    if (!arg || typeof arg !== 'object') throw new Error('权限策略参数无效');
+    const data = arg as { policy?: unknown };
+    if (data.policy !== 'request' && data.policy !== 'always') {
+      throw new Error('权限策略参数无效：policy 须为 request 或 always');
+    }
+    if (data.policy === 'always') {
+      const doc = readUserRulesDoc();
+      if (!doc.rules.some((rule) => rule.type === 'open_external' && rule.effect === 'allow')) {
+        appendUserRule({ type: 'open_external', effect: 'allow' });
+      }
+    } else {
+      const doc = readUserRulesDoc();
+      for (const rule of doc.rules) {
+        if (rule.type === 'open_external' && rule.effect === 'allow' && typeof rule.id === 'string') {
+          removeUserRuleById(rule.id);
+        }
+      }
+    }
+    logger.info('打开外部应用策略已更新', { policy: data.policy });
+  });
   bindIntegrationHooks();
 }
 

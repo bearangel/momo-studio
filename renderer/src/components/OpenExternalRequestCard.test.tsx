@@ -32,6 +32,8 @@ function payload(overrides?: Partial<OpenExternalCardPayload>): OpenExternalCard
     target: '用 VS Code 打开 /Users/me/proj',
     reason: '你让我在 VS Code 里看这个项目的改动',
     canSession: true,
+    canWorkspace: true,
+    scopes: ['once', 'session', 'workspace', 'forever'],
     expiresAt: Date.now() + 10 * 60_000,
     ...overrides,
   };
@@ -100,13 +102,19 @@ describe('OpenExternalRequestCard 渲染（预览定值）', () => {
   });
 });
 
-describe('OpenExternalRequestCard 三按钮', () => {
-  it("三个按钮：拒绝 → reply('deny')，本会话允许 → reply('session')，永久允许 → reply('always')", async () => {
+describe('OpenExternalRequestCard 五按钮与禁用说明（Phase 1 四粒度）', () => {
+  it("五按钮顺序：拒绝 → deny，只这一次 → once，本会话 → session，本工作空间 → workspace，永久 → forever", async () => {
     render(<OpenExternalRequestCard />);
     push(payload({ requestId: 'req-deny' }));
-    // 顺序：拒绝 · 本会话允许 · 永久允许；三个按钮都不带图标（附录 C 第 1 / 10 条）
+    // 顺序：拒绝 · 只这一次 · 本会话 · 本工作空间 · 永久；五个按钮都不带图标
     const buttons = screen.getAllByRole('button');
-    expect(buttons.map((b) => b.textContent)).toEqual(['拒绝', '本会话允许', '永久允许']);
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      '拒绝',
+      '只这一次',
+      '本会话',
+      '本工作空间',
+      '永久',
+    ]);
     for (const b of buttons) expect(b.querySelector('svg')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '拒绝' }));
@@ -115,42 +123,112 @@ describe('OpenExternalRequestCard 三按钮', () => {
       expect(screen.queryByTestId('open-external-request-card')).not.toBeInTheDocument(),
     );
 
+    push(payload({ requestId: 'req-once' }));
+    fireEvent.click(screen.getByRole('button', { name: '只这一次' }));
+    await waitFor(() => expect(replyMock).toHaveBeenCalledWith('req-once', 'once'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('open-external-request-card')).not.toBeInTheDocument(),
+    );
+
     push(payload({ requestId: 'req-session' }));
-    fireEvent.click(screen.getByRole('button', { name: '本会话允许' }));
+    fireEvent.click(screen.getByRole('button', { name: '本会话' }));
     await waitFor(() => expect(replyMock).toHaveBeenCalledWith('req-session', 'session'));
     await waitFor(() =>
       expect(screen.queryByTestId('open-external-request-card')).not.toBeInTheDocument(),
     );
 
-    push(payload({ requestId: 'req-always' }));
-    fireEvent.click(screen.getByRole('button', { name: '永久允许' }));
-    await waitFor(() => expect(replyMock).toHaveBeenCalledWith('req-always', 'always'));
+    push(payload({ requestId: 'req-workspace' }));
+    fireEvent.click(screen.getByRole('button', { name: '本工作空间' }));
+    await waitFor(() => expect(replyMock).toHaveBeenCalledWith('req-workspace', 'workspace'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('open-external-request-card')).not.toBeInTheDocument(),
+    );
+
+    push(payload({ requestId: 'req-forever' }));
+    fireEvent.click(screen.getByRole('button', { name: '永久' }));
+    await waitFor(() => expect(replyMock).toHaveBeenCalledWith('req-forever', 'forever'));
   });
 
-  it('canSession=false → 本会话允许禁用，按钮下方常驻一行说明「无法确定这条命令属于哪个会话」', () => {
+  it('一次性说明常驻：只对接下来这一条 bash 命令生效（用不用都会消耗）', () => {
     render(<OpenExternalRequestCard />);
-    push(payload({ requestId: 'req-nosession', canSession: false }));
-    const sessionBtn = screen.getByRole('button', { name: '本会话允许' });
+    push(payload());
+    const note = screen.getByText('只对接下来这一条 bash 命令生效（用不用都会消耗）');
+    expect(note).toBeInTheDocument();
+    expect(note).toHaveClass('text-[11px]');
+    expect(note).toHaveClass('text-tertiary');
+  });
+
+  it('canSession=false → 本会话（及无法绑定的只这一次）禁用 + 行下小字「无法确定这条命令属于哪个会话」', () => {
+    render(<OpenExternalRequestCard />);
+    push(
+      payload({
+        requestId: 'req-nosession',
+        canSession: false,
+        canWorkspace: true,
+        scopes: ['workspace', 'forever'],
+      }),
+    );
+    const sessionBtn = screen.getByRole('button', { name: '本会话' });
     expect(sessionBtn).toBeDisabled();
+    expect(screen.getByRole('button', { name: '只这一次' })).toBeDisabled();
     // 常驻小字：不是悬停提示 / 气泡
     const note = screen.getByText('无法确定这条命令属于哪个会话');
     expect(note).toBeInTheDocument();
     expect(note).not.toHaveAttribute('role', 'tooltip');
     expect(sessionBtn).not.toHaveAttribute('title');
     expect(sessionBtn).not.toContainElement(note);
-    // 另外两个按钮仍可用
+    // 其余可用按钮仍可点
     expect(screen.getByRole('button', { name: '拒绝' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '永久允许' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '永久' })).toBeEnabled();
     // 禁用按钮点击不触发回执
     fireEvent.click(sessionBtn);
+    fireEvent.click(screen.getByRole('button', { name: '只这一次' }));
     expect(replyMock).not.toHaveBeenCalled();
   });
 
-  it('canSession=true 时不渲染那行说明', () => {
+  it('canWorkspace=false → 本工作空间禁用 + 行下小字「无法确定这条命令属于哪个工作空间」', () => {
     render(<OpenExternalRequestCard />);
-    push(payload({ canSession: true }));
-    expect(screen.getByRole('button', { name: '本会话允许' })).toBeEnabled();
+    push(
+      payload({
+        requestId: 'req-nows',
+        canSession: true,
+        canWorkspace: false,
+        scopes: ['once', 'session', 'forever'],
+      }),
+    );
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '本会话' })).toBeEnabled();
+    expect(screen.getByText('无法确定这条命令属于哪个工作空间')).toBeInTheDocument();
+  });
+
+  it('会话与工作空间同时不可用 → 只这一次 / 本会话 / 本工作空间禁用 + 合并文案', () => {
+    render(<OpenExternalRequestCard />);
+    push(
+      payload({
+        requestId: 'req-none',
+        canSession: false,
+        canWorkspace: false,
+        scopes: ['forever'],
+      }),
+    );
+    expect(screen.getByRole('button', { name: '只这一次' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '本会话' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '永久' })).toBeEnabled();
+    expect(screen.getByText('无法确定会话或工作空间，因此对应范围不可用。')).toBeInTheDocument();
+  });
+
+  it('全部可用时不渲染不可用说明；会话与工作空间按钮可用', () => {
+    render(<OpenExternalRequestCard />);
+    push(payload());
+    expect(screen.getByRole('button', { name: '只这一次' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '本会话' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '本工作空间' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '永久' })).toBeEnabled();
     expect(screen.queryByText('无法确定这条命令属于哪个会话')).not.toBeInTheDocument();
+    expect(screen.queryByText('无法确定这条命令属于哪个工作空间')).not.toBeInTheDocument();
+    expect(screen.queryByText('无法确定会话或工作空间，因此对应范围不可用。')).not.toBeInTheDocument();
   });
 });
 
