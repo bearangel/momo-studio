@@ -171,7 +171,10 @@ export function fitEventsPage(page: SessionPageToFit): SessionEventsRes {
     // 为止」相同，只是不必每丢一条就把几 MiB 的载荷重新序列化一遍（那是子节点主进程的同步工作）。
     // k = 1 恒保留，哪怕它自己就超预算（每次至少前进一条）。
     let lo = 1;
-    let hi = cappedEvents.length; // 整页已知放不下
+    // hi = n 标为不可行的依据是「整页（whole）放不下」——但 buildKept(n) 与 whole 不是同一个对象
+    // （hasMore 字面长 1 字节之差、游标 pageMaxSeq 的位数也可能不同），整页只超 1–2 字节且
+    // hasMore=false 时 buildKept(n) 其实放得下：此时最后一条事件被多推后一页（hasMore=true，无丢失）。
+    let hi = cappedEvents.length;
     while (hi - lo > 1) {
       const mid = Math.floor((lo + hi) / 2);
       if (wireBytes(buildKept(mid)) <= SESSION_EVENTS_PAGE_ENVELOPE_MAX) lo = mid;
@@ -186,6 +189,9 @@ export function fitEventsPage(page: SessionPageToFit): SessionEventsRes {
 /**
  * 只剩一条 / 没有事件却仍超预算时的兜底：从尾部丢没有事件引用的消息头，直到达标或没有可丢的。
  * 有事件引用的头不动（每条返回事件的消息头必须与它同页——主节点靠消息头建行）。
+ * 这个分支生产不可达（fitEventsPage 的消息头恒取自本页事件的 message_id——只剩一条事件时
+ * 页 ≤ 2 MiB + 一条头 + 成员清单 < 3 MiB，没有事件时更小）：只为任意输入兜底，
+ * 不参与上面的单调性与二分论证。
  */
 function dropUnreferencedHeads(
   page: SessionEventsRes,

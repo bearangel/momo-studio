@@ -32,12 +32,14 @@ export function validateSessionSendBody(body: string): string | null {
 /** session.events 单页事件条数上界（limit 钳制上限）。 */
 export const SESSION_EVENTS_PAGE_MAX = 500;
 /**
- * session.events 单页事件载荷累计上界（2 MiB）。口径分两处（设计 2026-12-27 §6.1）：
+ * session.events 单页事件载荷累计上界（2 MiB）。studio 侧有两处记账，各与本值成另一套口径
+ * （不是本值「更严」的变体；设计 2026-12-27 §6.1）：
  *   - studio 的数据库层粗筛（session-server-ports.ts 的 readEventsFromDb）按 payload_json 的 UTF-8
- *     字节数累计——不含事件信封；
- *   - 协议包单源的定义是「每条事件序列化后的 UTF-8 字节数之和」，studio 侧更严的线上口径落在
- *     session-page-budget.ts：单条事件按序列化后的字节计（SESSION_EVENT_WIRE_MAX）、整页按应答载荷
- *     序列化后的字节计（SESSION_EVENTS_PAGE_ENVELOPE_MAX）。
+ *     字节数累计——不含事件信封，且首条事件豁免（页内一条都没有时不截断，每次至少前进一条）；
+ *   - studio 的线上口径落在 session-page-budget.ts：单条事件按序列化后的字节计（SESSION_EVENT_WIRE_MAX）、
+ *     整页按应答载荷序列化后的字节计（SESSION_EVENTS_PAGE_ENVELOPE_MAX，2.5 MiB）——线上事件合计
+ *     可到约 2.5 MiB，并不比本值严。
+ * 协议包单源的定义是「每条事件序列化后的 UTF-8 字节数之和」。
  */
 export const SESSION_EVENTS_PAGE_BYTES_MAX = 2 * 1024 * 1024;
 /**
