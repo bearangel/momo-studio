@@ -7,16 +7,17 @@
 // 入库一个仍要人记得去跑的脚本，缺口还在；自本文件起由测试把门。
 //
 // 规则（出处 AGENTS.md「远端会话」架构关键点 ⑧；口径 = 脚本的源码口径：静态值导入 + 值
-// re-export，跳过 `import type` 与 `import()``）：
+// re-export，跳过 `import type` 与 `import()`）：
 //   ① 每个环的成员集合 ⊆ 基线成员并集（成员只减不增）
 //   ② 环内（两端点在同一强连通分量里）的有向边集合 ⊆ 基线边集合（新增环内边 0 条）
 //   ③ 环的个数 ≤ 基线个数（4）
 // 失败信息点名新增的成员 / 新增的边（相对路径 + 该条 import 的原文）并给出路。
 //
-// 基线：在 f4146315（2026-12-27）上跑 `node electron/scripts/import-cycle-scan.mjs --baseline`
-// 的输出，原样贴在下方 BASELINE_CYCLES（4 个环：38 / 8 / 3 / 2——38 是大环，main 基线是 39，
-// 本分支让 im/session-naming.ts 掉出了大环）。
-// **重新生成基线**：同一条命令。只有有意识地放行新的环内依赖时才更新基线，并在提交说明里
+// 基线：f4146315（2026-12-27）上的四个环，按本脚本 `--baseline` 的输出格式原样贴在下方
+// BASELINE_CYCLES（4 个环：38 / 8 / 3 / 2——38 是大环，main 基线是 39，本分支让
+// im/session-naming.ts 掉出了大环）。`--baseline` 是随本锁一起加的参数；基线经两道核对——
+// 新旧脚本的通用输出逐字节相同、新脚本跑 f4146315 的源码归档也等于这份字面量。
+// **重新生成基线**：`node electron/scripts/import-cycle-scan.mjs --baseline`。只有有意识地放行新的环内依赖时才更新基线，并在提交说明里
 // 写明理由；默认出路是把环内新依赖抽成只依赖 storage/* 的叶子模块，或改成启动期动态 import
 // 预加载（先例：hub/session-server-ports.ts 的 loadRemoteSessionChildDeps）。
 // 与 `electron/dist/main` 编译产物口径不是一把尺子（那份把调用期动态 import 的编译产物也拉进
@@ -462,6 +463,8 @@ describe('diffAgainstBaseline（合成数据）', () => {
 function runCli(args: string[]): { status: number | null; stdout: string; stderr: string } {
   const r = spawnSync(process.execPath, [SCRIPT, ...args], {
     encoding: 'utf8',
+    // 子进程挂住时不要连带卡死 worker（vitest 的用例计时器打不进这段同步等待）
+    timeout: 30_000,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   });
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
