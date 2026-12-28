@@ -17,7 +17,11 @@ import type { MessageEventRow } from './events-repo';
 /** 只服务于远端通道、不进本机渲染层的事件类型（见文件头） */
 const REMOTE_ONLY_EVENT_TYPES: ReadonlySet<MessageEventRow['eventType']> = new Set(['direct_body']);
 
-/** 单行投影：steer 事件剥离 payload.context；其余事件原样透传（零拷贝） */
+/**
+ * 单行投影：steer 事件剥离 payload.context；其余事件原样透传（零拷贝）。
+ * 它只做单行的事、不做批级剔除——`direct_body` 的剔除只在 `projectEventsForWire`；
+ * renderer 出口一律用批量的那个（逐行拿它拼一个新出口会把 direct_body 漏回去）。
+ */
 export function projectEventForWire(ev: MessageEventRow): MessageEventRow {
   if (ev.eventType !== 'steer') return ev;
   if (typeof ev.payload !== 'object' || ev.payload === null || !('context' in ev.payload)) {
