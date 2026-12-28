@@ -3173,15 +3173,33 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
     }
   });
 
-  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13）──
+  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13；降级路按设计 A25——整分支终审修复波 S1）──
   // hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；自身 < 1.15 时 session.* 一个
-  // 都发不出去——此前渲染层只看 hub 与对端，把「自己过旧」说成「对方节点或 hub 版本过旧」，
-  // 任务进行中还经 task.steer 旧通道放行（消息送得到、回复看不到）。自身过旧的话术排最前
-  //（与主进程引擎预检同一句），不再降级。
-  describe('自身协议版本（复验残留 D6）', () => {
+  // 都发不出去。此前渲染层只看 hub 与对端，把「自己过旧」说成「对方节点或 hub 版本过旧」。
+  // A25（取代 A24 的一半）：自身过旧时与「hub 过旧」走同一条降级路——直发与轮询照旧不发、
+  // 不发组清单往返；外派未结束任务（delegationRole 'out' 且 taskId 非空）且 hub ≥ 1.12 且对端
+  // 在线 → 仍经 task.steer 发补充指令（pin 未升的窗口里用户没有可升的版本，今天能用的能力
+  // 不能先丢）；送不到才报自身话术（归因准确，Task 13 的 D6 修复不变）。
+  // 用例一律纯微任务、不用真计时器竞速：「不等某次往返」靠把那次往返悬着证明——实现若等它，
+  // 用例挂到超时（红）。
+  describe('自身协议版本（复验残留 D6；降级路按设计 A25）', () => {
     const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
 
-    it('自身 1.14 + hub 1.15 + 对端 1.15 + 关联非终态 out 任务 → 抛自身话术、不调 session.send / task.steer（不再经 steer 旧通道放行）', async () => {
+    /** 组清单悬着不到达——自身过旧时不该等它（实现若 await 它，用例挂到超时） */
+    function hangGroupList(): void {
+      mockApi.hub.groupList.mockReset();
+      mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {}));
+    }
+
+    /** 只给 hub 状态（本地读），节点表与组清单都悬着——可 steer 的会话只该再读一次节点表 */
+    function armOwnOldHangAll(hubProtoVer: string): void {
+      mockApi.hub.getStatus.mockResolvedValue(hubStatus(hubProtoVer, '1.14.0'));
+      mockApi.hub.getNodes.mockReset();
+      mockApi.hub.getNodes.mockImplementation(() => new Promise<never>(() => {}));
+      hangGroupList();
+    }
+
+    it('自身 1.14 + hub 1.15 + 对端 1.15 + 关联非终态 out 任务 → 降级调 ipc.task.steer 一次；session.send 零次、组清单零次往返', async () => {
       armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
       armHubRpc({
         clientProtoVer: '1.14.0',
@@ -3196,61 +3214,100 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
           },
         ],
       });
-      // 修复前：hub 与对端都 ≥ 1.15 → 直发 ipc.session.send（resolve）→ rejects 断言红
-      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      // 组清单悬着不到达：自身过旧不发这次往返、也不等它（对端版本对 steer 无意义）
+      hangGroupList();
+      // 修复前（A24：自身过旧一律抛、不降级）→ rejects；A25 起经 steer 送达
+      await expect(useSessionStore.getState().sendMessage('你好')).resolves.toEqual({ readOnly: false });
+      expect(mockApi.task.steer).toHaveBeenCalledTimes(1);
+      expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '你好');
       expect(mockApi.session.send).not.toHaveBeenCalled();
-      expect(mockApi.task.steer).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+      // 远端会话恒可写：降级回包不改只读布尔
+      expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
     });
 
-    it('自身 1.14 + 对端 1.14（都旧）+ 关联非终态 out 任务 → 自身话术排最前（不说「对方…过旧」、不降级 steer）', async () => {
+    it('自身 1.14 + hub 1.12 + 关联非终态 out 任务 → 同样经 task.steer 降级（steer 通道只要求 hub ≥ 1.12）', async () => {
       armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-      armHubRpc({
-        clientProtoVer: '1.14.0',
-        hubProtoVer: '1.15.0',
-        onlineNodeIds: [REMOTE_NODE_ID],
-        groups: [
-          {
-            groupId: 'g-1',
-            groupName: '工作组',
-            leaderNodeId: 'n0',
-            members: [{ nodeId: REMOTE_NODE_ID, name: '子节点甲', online: true, protoVer: '1.14.0' }],
-          },
-        ],
-      });
-      // 修复前：对端过旧 → 降级调 ipc.task.steer（resolve）→ rejects 断言红
+      armHubRpc({ clientProtoVer: '1.14.0', hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      hangGroupList();
+      await useSessionStore.getState().sendMessage('补充一点');
+      expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '补充一点');
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    });
+
+    it('可 steer 的会话不等组清单：hub 状态 + 节点表到了就走 steer（组清单悬着也立即落定）', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.15.0', '1.14.0'));
+      mockApi.hub.getNodes.mockResolvedValue([{ nodeId: REMOTE_NODE_ID, nodeName: '子节点甲' }]);
+      hangGroupList();
+      // 实现若把组清单并进 Promise.all 再判定 → 挂到超时（红）
+      await expect(useSessionStore.getState().sendMessage('你好')).resolves.toEqual({ readOnly: false });
+      expect(mockApi.task.steer).toHaveBeenCalledTimes(1);
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + 没有关联任务 → 拿到 getStatus 后立即抛自身话术：不等任何往返（节点表 / 组清单都悬着也立即落定）、零发送通道；对端版本不参与判定', async () => {
+      armRemoteSession();
+      // 节点表与组清单都悬着不到达——实现若先 await 其中之一再抛，用例挂到超时（红）。
+      // 对端版本不参与判定（组清单根本不发）：不说「对方…过旧」
+      armOwnOldHangAll('1.15.0');
       await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.hub.getNodes).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
       expect(mockApi.session.send).not.toHaveBeenCalled();
       expect(mockApi.task.steer).not.toHaveBeenCalled();
     });
 
-    it('自身 1.14 + hub 断连 → 自身话术优先于离线文案（与引擎预检同一口径：本机可知的定论排最前）', async () => {
+    it('自身 1.14 + delegationRole 非 out（入站跟踪）且带 taskId → 同样立即抛自身话术（只有外派任务能经 steer 送达）', async () => {
+      armRemoteSession({ delegationRole: 'in', taskId: 'T-9' });
+      armHubRpc({ clientProtoVer: '1.14.0', hubProtoVer: '1.15.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.hub.getNodes).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + out 任务 + 对端离线（hub 在线、对端不在节点表）→ 抛自身话术、零 steer、零直发、不发组清单', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      armHubRpc({ clientProtoVer: '1.14.0', hubProtoVer: '1.15.0', onlineNodeIds: ['node-other'] });
+      hangGroupList();
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + hub 断连（out 任务）→ 自身话术优先于离线文案（归因准确：本机过旧是定论，与引擎预检同一句）', async () => {
       armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
       armHubRpc({ clientProtoVer: '1.14.0', state: 'disconnected', hubProtoVer: null, onlineNodeIds: [] });
       await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
       expect(mockApi.session.send).not.toHaveBeenCalled();
       expect(mockApi.task.steer).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
     });
 
-    it('自身 1.14 + 组清单悬着 → 不等组清单（最长 2 秒短超时也不等）立即抛自身话术；不调任何发送通道、不发组清单往返', async () => {
-      // 自身版本只看 getStatus（本地读，已经到手），与组清单无关——此前判定排在
-      // await Promise.all（含 groupListWithTimeout）之后，自身过旧也要先等组清单（最长 2 秒）
-      vi.useRealTimers();
+    it('自身 1.14 + out 任务 + hub 1.11（steer 通道也不可用）→ 抛自身话术、零 steer', async () => {
       armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
-      mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.15.0', '1.14.0'));
-      mockApi.hub.getNodes.mockResolvedValue([]);
-      mockApi.hub.groupList.mockReset();
-      mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {})); // 悬着不到达
-
-      const outcome = await Promise.race([
-        useSessionStore.getState().sendMessage('你好').then(() => 'resolved', () => 'rejected'),
-        new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 300)),
-      ]);
-      // 修复前：等组清单 → 300ms 时仍 pending → 红
-      expect(outcome).toBe('rejected');
+      armHubRpc({ clientProtoVer: '1.14.0', hubProtoVer: '1.11.0', onlineNodeIds: [REMOTE_NODE_ID] });
       await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
-      expect(mockApi.session.send).not.toHaveBeenCalled();
       expect(mockApi.task.steer).not.toHaveBeenCalled();
-      // 自身过旧时连组清单这次往返都不发
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + out 任务 + 对端在线，但带引用上下文 → 人话拒绝「远端会话暂不支持引用，请只发文字」、零 steer', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      armHubRpc({ clientProtoVer: '1.14.0', hubProtoVer: '1.15.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      await expect(
+        useSessionStore.getState().sendMessage('看一下', undefined, {
+          skills: [{ slug: 'code-review', name: '代码审查' }],
+          files: [{ path: 'a.ts' }],
+        }),
+      ).rejects.toThrow('远端会话暂不支持引用，请只发文字');
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+      expect(mockApi.session.send).not.toHaveBeenCalled();
       expect(mockApi.hub.groupList).not.toHaveBeenCalled();
     });
 

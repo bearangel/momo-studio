@@ -7,7 +7,8 @@
 //      输入文字按 Enter → 调 sendMessage(body)
 //   2. 观看登记（通道 session:setRemoteViewed，spec §7.5）：远端会话挂载 (id, true)、
 //      卸载 (id, false)——主进程对被看着的会话开 500ms 拉取同步
-//   3. 三种远端占位按优先级 gone → 离线 → 旧版渲染在编辑面位置且禁用；
+//   3. 远端占位按优先级 gone → 本机过旧 → 离线 → 旧版渲染在编辑面位置且禁用（本机过旧且
+//      仍可经 steer 送达时例外：可写、占位换 steer 提示——设计 A25）；
 //      停止按钮显隐加「对端在线」条件（本会话有 streaming 行且对端在线才出现），
 //      点击调 ipc.session.stopAll（主进程对远端绑定会话走 session.stop）
 //
@@ -465,7 +466,7 @@ describe('MentionInput 远端模式：本地同款输入框（任务 11）', () 
   });
 });
 
-describe('MentionInput 远端占位（优先级 gone → 离线 → 旧版）', () => {
+describe('MentionInput 远端占位（优先级 gone → 本机过旧 → 离线 → 旧版）', () => {
   it('首份本地快照未到（getStatus 悬停）→ 编辑面可写、无离线占位（评审修复 N-4）', () => {
     seedSession(makeRemoteSummary());
     // 三份快照全部悬停：状态未知
@@ -529,31 +530,73 @@ describe('MentionInput 远端占位（优先级 gone → 离线 → 旧版）', 
     expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
   });
 
-  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13）──
-  // hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；自身 < 1.15 时输入框占位用
-  // 引擎的同文「当前 Momo Studio 版本过旧…」并禁用——此前只看 hub / 对端：对端版本过旧才出
-  // 旧版占位，任务进行中还因 steer 通道可达而保持可写（消息经旧通道送出、看不到回复）。
-  describe('自身协议版本过旧（复验残留 D6）', () => {
+  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13；降级路按设计 A25——整分支终审修复波 S1）──
+  // hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；自身 < 1.15 时输入框按「能不能经
+  // steer 送达」分叉（与 session.store 远端分支同一口径：关联非终态 out 任务且 hub ≥ 1.12）：
+  // 可 steer 且对端在线 → 可写、占位换成 steer 提示（A25：pin 未升的窗口里今天能用的能力不丢）；
+  // 不可 steer / 对端离线 → 禁用占位、文案用引擎的同文「当前 Momo Studio 版本过旧…」——归因
+  // 准确，不再把「自己过旧」说成「对方节点或 hub 版本过旧」。
+  describe('自身协议版本过旧（复验残留 D6；降级路按设计 A25）', () => {
     const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
+    const OWN_TOO_OLD_STEER_HINT =
+      '当前 Momo Studio 版本过旧，暂不支持直接对话；可继续给任务发送补充指令，升级应用后可对话';
 
-    it('自身 1.14 + hub 1.15 + 关联非终态 out 任务 → composer-remote-ownoldversion 占位（引擎同文）、编辑面禁用——不因 steer 通道可达而保持可写', async () => {
+    it('自身 1.14 + hub 1.15 + 关联非终态 out 任务 + 对端在线 → 可写：占位为 steer 提示（composer-remote-ownoldsteer）、编辑面可用、Enter 照常调 sendMessage', async () => {
       seedSession(makeRemoteSummary());
       armHubOnline({ clientProtoVer: '1.14.0' });
       render(<MentionInput />);
-      await screen.findByTestId('composer-remote-ownoldversion');
-      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
-      expect(editor()).toHaveAttribute('contenteditable', 'false');
-      // 不再出「对方节点或 hub 版本过旧」那句（原因归错了边）
+      await screen.findByTestId('composer-remote-ownoldsteer');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_STEER_HINT);
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+      // 不出任何禁用占位（修复前 A24：自身过旧一律 composer-remote-ownoldversion + 禁用）
+      expect(screen.queryByTestId('composer-remote-ownoldversion')).not.toBeInTheDocument();
       expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
+      // 发送可用：输入框没有发送按钮（Enter 发送）——按 Enter 照常走 sendMessage
+      typeInEditor(editor(), '补充一句');
+      fireEvent.keyDown(editor(), { key: 'Enter' });
+      await waitFor(() => {
+        expect(sessionState.sendMessage).toHaveBeenCalledWith('补充一句', undefined, undefined);
+      });
     });
 
-    it('任务已终态（taskId null）时同样占位——与 hub / 对端过旧时的旧版占位区分开', async () => {
+    it('自身 1.14 + hub 1.12 + 关联非终态 out 任务（steer 通道只要求 hub ≥ 1.12）→ 同样可写、steer 提示', async () => {
+      seedSession(makeRemoteSummary());
+      armHubOnline({ clientProtoVer: '1.14.0', hubProtoVer: '1.12.0' });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldsteer');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_STEER_HINT);
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
+
+    it('任务已终态（taskId null，不可 steer）→ 禁用、占位为自身话术（composer-remote-ownoldversion）——与 hub / 对端过旧时的旧版占位区分开', async () => {
       seedSession(makeRemoteSummary({ taskId: null }));
       armHubOnline({ clientProtoVer: '1.14.0' });
       render(<MentionInput />);
       await screen.findByTestId('composer-remote-ownoldversion');
       expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(editor()).toHaveAttribute('contenteditable', 'false');
       expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('composer-remote-ownoldsteer')).not.toBeInTheDocument();
+    });
+
+    it('自身 1.14 + 可 steer 但对端离线 → 同样禁用、占位为自身话术（自身话术优先于离线文案）', async () => {
+      seedSession(makeRemoteSummary());
+      armHubOnline({ clientProtoVer: '1.14.0', onlineNodeIds: ['node-other'] });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(editor()).toHaveAttribute('contenteditable', 'false');
+      expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('composer-remote-ownoldsteer')).not.toBeInTheDocument();
+    });
+
+    it('自身 1.14 + 可 steer 但 hub 1.11（steer 通道不可用）→ 禁用、占位为自身话术', async () => {
+      seedSession(makeRemoteSummary());
+      armHubOnline({ clientProtoVer: '1.14.0', hubProtoVer: '1.11.0' });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(editor()).toHaveAttribute('contenteditable', 'false');
     });
 
     it('hub 断连 + 自身 1.14 → 自身话术优先于离线文案（本机可知的定论排最前，与 store / 引擎同一口径）', async () => {
@@ -562,10 +605,11 @@ describe('MentionInput 远端占位（优先级 gone → 离线 → 旧版）', 
       render(<MentionInput />);
       await screen.findByTestId('composer-remote-ownoldversion');
       expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(editor()).toHaveAttribute('contenteditable', 'false');
       expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
     });
 
-    it('自身 1.14 + 对端版本过旧（都旧）→ 仍是自身话术', async () => {
+    it('自身 1.14 + 对端版本过旧（都旧）→ 仍是自身话术（不因对端旧改说「对方…过旧」）', async () => {
       seedSession(makeRemoteSummary({ taskId: null }));
       armHubOnline({ clientProtoVer: '1.14.0' });
       mockApi.hub.groupList.mockResolvedValue({

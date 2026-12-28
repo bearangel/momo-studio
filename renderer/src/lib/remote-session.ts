@@ -6,8 +6,10 @@
 //
 // 版本门槛：直发（session.* 远端分支）要求自身、hub 与对端 ≥ 1.15（自身 = hub 状态载荷的
 // clientProtoVer，复验残留 D6；未知不拦）；降级通道（task.steer 补充指令，协议 1.12 起）
-// 只要求 hub ≥ 1.12，自身过旧时不开放。版本比较用 lib/hub-capability 的 hubSupportsMinor
-//（协议包 protocolSupports 的 renderer 镜像，有契约测试），不手写解析。
+// 只要求 hub ≥ 1.12，自身过旧时照旧开放（设计 A25，整分支终审修复波 S1：自身 < 1.15 与
+// 「hub 过旧」走同一条降级路——直发与轮询照旧不发，外派未结束任务的补充指令仍送得到）。
+// 版本比较用 lib/hub-capability 的 hubSupportsMinor（协议包 protocolSupports 的 renderer
+// 镜像，有契约测试），不手写解析。
 import type { SessionSummary } from '../ipc/types';
 import { hubSupportsMinor } from './hub-capability';
 
@@ -20,12 +22,20 @@ export const REMOTE_STEER_REQUIRED_MINOR = 12;
 export const REMOTE_SESSION_TOO_OLD_ERROR = '对方节点或 hub 版本过旧，升级后可对话';
 
 /**
- * 本机协议过旧的用户文案（复验残留 D6，hub 1.15 Task 13）：与主进程远端会话引擎的
- * remoteOwnVersionTooOldText 同文（源码读取型契约锁在 remote-session.test.ts）——渲染层
- * 的输入框占位 / 发送失败与引擎预检说同一句。自身 < 1.15 时 session.* 一个都发不出去，
- * 且不走 task.steer 降级（旧通道送得到、回复看不到）。
+ * 本机协议过旧、且 steer 降级通道也走不通时的用户文案（复验残留 D6，hub 1.15 Task 13）：
+ * 与主进程远端会话引擎的 remoteOwnVersionTooOldText 同文（源码读取型契约锁在
+ * remote-session.test.ts）——渲染层的输入框禁用占位 / 发送失败与引擎预检说同一句。
+ * 自身 < 1.15 时 session.* 一个都发不出去；关联外派未结束任务且 hub ≥ 1.12 时仍可经
+ * task.steer 发补充指令（设计 A25），那种情形不报这句、输入框换 steer 提示。
  */
 export const REMOTE_SESSION_OWN_TOO_OLD_ERROR = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
+
+/**
+ * 本机协议过旧、但仍可经 steer 降级通道发补充指令时的输入框占位（设计 A25）：如实说明
+ * 「直接对话暂不可用、补充指令照常」，不劝人去升一个还不存在的版本。
+ */
+export const REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT =
+  '当前 Momo Studio 版本过旧，暂不支持直接对话；可继续给任务发送补充指令，升级应用后可对话';
 
 /** hub 或对端节点不在线（不可直发）时的用户文案（spec §11 定值表第 7 行同文） */
 export const REMOTE_SESSION_OFFLINE_ERROR = '节点离线，恢复后可继续发送';
@@ -102,6 +112,33 @@ export function remoteSendCapable(
   if (!hubSupportsMinor(hubProtoVer, REMOTE_SESSION_REQUIRED_MINOR)) return false;
   if (peerProtoVer == null) return true;
   return hubSupportsMinor(peerProtoVer, REMOTE_SESSION_REQUIRED_MINOR);
+}
+
+/** 未结束的外派任务在摘要上的形态（steer 降级通道的发送面只要 taskId） */
+export type OutTaskBound = Pick<SessionSummary, 'delegationRole' | 'taskId'> & { taskId: string };
+
+/**
+ * 会话是否关联着未结束的外派任务（steer 降级通道的本地前提）：delegationRole === 'out' 且
+ * taskId 非空——taskId 只对非终态任务回填。只看摘要上的本地字段，不需要 hub 快照。
+ * 类型守卫：成立时 taskId 收窄为 string（发送面直接取）。
+ */
+export function boundToOutTask(
+  s: Pick<SessionSummary, 'delegationRole' | 'taskId'> | null | undefined,
+): s is OutTaskBound {
+  return s != null && s.delegationRole === 'out' && s.taskId !== null;
+}
+
+/**
+ * steer 降级通道可达：关联未结束的外派任务且 hub ≥ 1.12（task.steer 自协议 1.12 起）。
+ * session.store 的远端分支与 MentionInput 的远端模式共用这一个判定（不各写一份）。
+ * 不看自身协议版本（设计 A25）、不看对端在不在线——对端在线由调用方另判（store 发送前读
+ * 一次节点表；输入框用 hub 快照的 online）。类型守卫同 boundToOutTask。
+ */
+export function remoteSteerCapable(
+  s: Pick<SessionSummary, 'delegationRole' | 'taskId'> | null | undefined,
+  hubProtoVer: string | null | undefined,
+): s is OutTaskBound {
+  return boundToOutTask(s) && hubSupportsMinor(hubProtoVer, REMOTE_STEER_REQUIRED_MINOR);
 }
 
 /**

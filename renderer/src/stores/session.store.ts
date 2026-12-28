@@ -42,19 +42,20 @@ import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
 import { presetFromTarget, recordRecentPreset } from '../lib/session-launcher-prefs';
 import { deriveCloneTarget } from '../lib/session-launcher-model';
 import {
+  boundToOutTask,
   isRemoteSession,
   peerProtoVerOf,
   remoteOnline,
   remoteOwnTooOld,
   remoteSendCapable,
+  remoteSteerCapable,
   REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR,
   REMOTE_SESSION_OFFLINE_ERROR,
   REMOTE_SESSION_OWN_TOO_OLD_ERROR,
   REMOTE_SESSION_TOO_OLD_ERROR,
-  REMOTE_STEER_REQUIRED_MINOR,
+  type OutTaskBound,
 } from '../lib/remote-session';
 import { groupListWithTimeout } from '../lib/hub-snapshot';
-import { hubSupportsMinor } from '../lib/hub-capability';
 
 /**
  * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
@@ -83,6 +84,25 @@ function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason 
 function hasNonEmptyContext(raw: unknown): boolean {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
   return Object.keys(raw).length > 0;
+}
+
+/**
+ * steer 降级通道的发送（远端会话 · 步 1 任务 10；整分支终审修复波 S1 收成一个函数——
+ * 「不可直发」与「本机过旧但可 steer」两条降级路共用，不抄两份 steer 调用）。
+ * steer 通道只带正文：引用上下文不会到达对端（直发路径由主进程 session:send 拒，steer 路径
+ * 主进程不校验）——带引用时人话拒绝、不调 steer；@ 提及同样不随 steer 到达对端（Task 11 的
+ * 远端输入框不渲染 @ 按钮）。入参由调用方的判定保证：关联未结束的外派任务。
+ */
+async function steerRemoteTask(
+  summary: OutTaskBound,
+  body: string,
+  context: MessageContext | undefined,
+): Promise<{ readOnly: boolean }> {
+  if (hasNonEmptyContext(context)) {
+    throw new Error(REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR);
+  }
+  await ipc.task.steer(summary.taskId, body);
+  return { readOnly: false };
 }
 
 /**
@@ -804,9 +824,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // 远端会话分支（远端会话 · 步 1 任务 10）：不做 / 命令拦截与 // 转义——正文原样
     // 发给对端（斜杠命令是本机操作；对端的 session.send 应答器也不解释命令，文字照常
     // 落为用户消息）。直发要求自身、hub 与对端 ≥ 1.15（自身 / 对端版本未知不拦，交给
-    // RPC）；不可直发时「本机协议过旧」排最前、不降级（复验残留 D6），否则降级走任务
-    // steer（hub ≥ 1.12 且关联非终态 out 任务），再否则人话抛错——MentionInput 既有的
-    // 「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
+    // RPC）；不可直发时降级走任务 steer（hub ≥ 1.12 且关联非终态 out 任务）——「本机协议
+    // 过旧」排最前（复验残留 D6）、但可 steer 时走同一条降级路（设计 A25），送不到才人话
+    // 抛错——MentionInput 既有的「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
     // 回包 readOnly 按本地成员口径算出，不写只读布尔（见下方本地路径的对称豁免）。
     if (summary !== undefined && isRemoteSession(summary)) {
       const remote = summary.remote ?? null;
@@ -821,12 +841,28 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const status = await ipc.hub.getStatus();
       // 「本机协议过旧」排最前（复验残留 D6）——与主进程引擎预检同一口径（本机可知的定论）：
       // 此前渲染层只看 hub 与对端，自身 1.14 接 hub 1.15 时把「自己过旧」说成「对方节点或
-      // hub 版本过旧」，任务进行中还经 task.steer 旧通道放行（消息送得到、回复看不到）。
-      // 自身版本只在 getStatus 里、与组清单无关：拿到状态快照就判，不等组清单（最长 2 秒
-      // 短超时）、这次往返也不发；自身过旧时不降级、不调任何发送通道。载荷缺 clientProtoVer
-      //（旧主进程）→ 未知、不拦，走下面的既有判定
+      // hub 版本过旧」。自身版本只在 getStatus 里：拿到状态快照就判，不等任何往返；载荷缺
+      // clientProtoVer（旧主进程）→ 未知、不拦，走下面的既有判定。
+      // 自身过旧时与「hub 过旧」走同一条降级路（设计 A25，取代 A24 的一半）：session.* 一个
+      // 都发不出去——直发与轮询照旧不发、不发组清单往返（对端版本对 steer 无意义）；外派
+      // 未结束任务（out 且有 taskId）且 hub ≥ 1.12 且对端在线 → 仍经 task.steer 发补充指令
+      //（pin 未升的窗口里用户没有可升的版本，今天能用的能力不能先丢）。不可 steer 的会话
+      // 拿到状态就立即抛自身话术；可 steer 但送不到（对端离线 / hub < 1.12）→ 同一句
+      //（归因准确——引擎预检也是这句）。
       if (remoteOwnTooOld(status.clientProtoVer)) {
-        throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
+        if (!boundToOutTask(summary)) {
+          throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
+        }
+        // 只读节点表（本地读）——判对端在不在线
+        const nodes = await ipc.hub.getNodes();
+        const online = remoteOnline(summary, {
+          online: status.state === 'online',
+          nodeIds: new Set(nodes.map((n) => n.nodeId)),
+        });
+        if (!online || !remoteSteerCapable(summary, status.hubProtoVer)) {
+          throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
+        }
+        return steerRemoteTask(summary, body, context);
       }
       const [nodes, groupList] = await Promise.all([ipc.hub.getNodes(), groupListWithTimeout()]);
       // 组清单不可得（失败 / 超时）→ 对端版本未知，不调 peerProtoVerOf（未知不拦直发，
@@ -849,19 +885,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       ) {
         throw new Error(REMOTE_SESSION_OFFLINE_ERROR);
       }
-      if (
-        summary.delegationRole === 'out' &&
-        summary.taskId !== null &&
-        hubSupportsMinor(status.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR)
-      ) {
-        // steer 通道只带正文：引用上下文不会到达对端（直发路径由主进程 session:send
-        // 拒，steer 路径主进程不校验）——带引用时人话拒绝、不调 steer；@ 提及同样不随
-        // steer 到达对端（Task 11 的远端输入框不渲染 @ 按钮）
-        if (hasNonEmptyContext(context)) {
-          throw new Error(REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR);
-        }
-        await ipc.task.steer(summary.taskId, body);
-        return { readOnly: false };
+      // 降级 steer：关联非终态 out 任务且 hub ≥ 1.12（lib/remote-session 的 remoteSteerCapable
+      // ——与 MentionInput 远端模式的 steerPossible 同一判定）
+      if (remoteSteerCapable(summary, status.hubProtoVer)) {
+        return steerRemoteTask(summary, body, context);
       }
       throw new Error(REMOTE_SESSION_TOO_OLD_ERROR);
     }

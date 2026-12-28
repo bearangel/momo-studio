@@ -77,7 +77,6 @@ import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
 import { boardOrigins } from '../../lib/board';
-import { hubSupportsMinor } from '../../lib/hub-capability';
 import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isMemberOnline } from '../../lib/member-status';
@@ -85,9 +84,10 @@ import {
   REMOTE_SESSION_GONE_ERROR,
   REMOTE_SESSION_OFFLINE_ERROR,
   REMOTE_SESSION_OWN_TOO_OLD_ERROR,
+  REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT,
   REMOTE_SESSION_TOO_OLD_ERROR,
-  REMOTE_STEER_REQUIRED_MINOR,
   remoteOwnTooOld,
+  remoteSteerCapable,
 } from '../../lib/remote-session';
 import { useRemoteSessionHub, type RemoteSessionHubState } from '../../lib/use-remote-session-hub';
 import { IconButton } from '../ui/IconButton';
@@ -275,10 +275,12 @@ function useElapsedSeconds(active: boolean): number {
   return sec;
 }
 
-/** 远端占位（编辑面位置禁用渲染）的形状：testid 挂在悬浮卡上，文案走 data-placeholder */
+/** 远端占位（编辑面位置的远端态说明）的形状：testid 挂在悬浮卡上，文案走 data-placeholder；
+ *  blocking 为真 = 编辑面禁用，为假 = 可写、只换占位文案（本机过旧但仍可经 steer 送达） */
 interface RemotePlaceholder {
   testid: string;
   text: string;
+  blocking: boolean;
 }
 
 /**
@@ -286,7 +288,11 @@ interface RemotePlaceholder {
  * 优先级 gone → 本机过旧 → 离线 → 旧版；null = 可写、正常占位。「旧版」= 不可直发且 steer
  * 降级通道也不可达（steer 可达时输入框保持可写——消息走降级通道，与 session.store 远端
  * 分支同口径）。「本机过旧」（复验残留 D6）= 自身协议 < 1.15，排在离线之前——本机可知的
- * 定论，与 store / 引擎预检同一口径；此时 steer 通道也不开放（steerPossible 为假）。
+ * 定论，与 store / 引擎预检同一口径。它按「能不能经 steer 送达」分叉（设计 A25，取代
+ * A24 的一半：pin 未升的窗口里用户没有可升的版本，今天能用的能力不丢）：
+ *   - 不可 steer（无关联非终态 out 任务 / hub < 1.12）→ 禁用占位、自身话术
+ *   - 可 steer 但对端离线 → 同样禁用占位（steer 送不到）
+ *   - 可 steer 且对端在线 → **可写**，占位换成 steer 提示（store 的远端分支走同一条降级路）
  * gone 是摘要本地字段，不依赖 hub 快照、立即可判；本机过旧 / 离线 / 旧版需要快照——首份
  * 本地读（getStatus / getNodes）到达前状态未知，不按离线禁用（评审 Important 1：不把
  * 「还不知道」渲染成「节点离线」——本地读毫秒级，期间可写，真离线时发送由 store 的人话兜住）。
@@ -297,19 +303,27 @@ function resolveRemotePlaceholder(
   steerPossible: boolean,
 ): RemotePlaceholder | null {
   if (remote.state === 'gone') {
-    return { testid: 'composer-remote-gone', text: REMOTE_SESSION_GONE_ERROR };
+    return { testid: 'composer-remote-gone', text: REMOTE_SESSION_GONE_ERROR, blocking: true };
   }
   if (!hub.loaded) {
     return null;
   }
   if (remoteOwnTooOld(hub.clientProtoVer)) {
-    return { testid: 'composer-remote-ownoldversion', text: REMOTE_SESSION_OWN_TOO_OLD_ERROR };
+    if (steerPossible && hub.online) {
+      // 仍可经 steer 发补充指令：编辑面可写，占位如实说明「直接对话暂不可用」
+      return {
+        testid: 'composer-remote-ownoldsteer',
+        text: REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT,
+        blocking: false,
+      };
+    }
+    return { testid: 'composer-remote-ownoldversion', text: REMOTE_SESSION_OWN_TOO_OLD_ERROR, blocking: true };
   }
   if (!hub.online) {
-    return { testid: 'composer-remote-offline', text: REMOTE_SESSION_OFFLINE_ERROR };
+    return { testid: 'composer-remote-offline', text: REMOTE_SESSION_OFFLINE_ERROR, blocking: true };
   }
   if (!hub.sendCapable && !steerPossible) {
-    return { testid: 'composer-remote-oldversion', text: REMOTE_SESSION_TOO_OLD_ERROR };
+    return { testid: 'composer-remote-oldversion', text: REMOTE_SESSION_TOO_OLD_ERROR, blocking: true };
   }
   return null;
 }
@@ -393,28 +407,22 @@ export function MentionInput() {
   // ── 远端模式（远端会话 · 步 1 任务 11，spec §7.6 / 预览定值 §9 第 5-7 项）──
   // 远端绑定会话渲染本地同款输入框：无工具按钮与文件导入（引用上下文到不了对端）、
   // 不解析菜单触发符（/ @ # 作为正文原样发送——store 与主进程已处理斜杠与引用）、
-  // 占位按 gone → 本机过旧 → 离线 → 旧版 优先级禁用渲染。判定数据 = 活动会话摘要 + hub 实时
-  // 快照（useRemoteSessionHub 专用 hook：现取 + 订阅推送 + 聚焦刷新——不读
-  // useHubStore，会话视图下不新鲜，Task 10 评审查出）。
+  // 占位按 gone → 本机过旧 → 离线 → 旧版 优先级判定（本机过旧且可 steer 时例外：可写）。
+  // 判定数据 = 活动会话摘要 + hub 实时快照（useRemoteSessionHub 专用 hook：现取 + 订阅推送
+  // + 聚焦刷新——不读 useHubStore，会话视图下不新鲜，Task 10 评审查出）。
   const activeSession = useSessionStore((s) =>
     s.activeSessionId !== null ? (s.sessions.find((x) => x.id === s.activeSessionId) ?? null) : null,
   );
   const remoteInfo = activeSession?.remote ?? null;
   const remoteMode = remoteInfo !== null;
   const remoteHub = useRemoteSessionHub(remoteInfo);
-  // steer 降级通道可达（与 session.store 远端分支同一判定：关联非终态 out 任务〔taskId
-  // 只对非终态任务回填〕且 hub ≥ 1.12）——不可直发也保持可写，消息走降级通道。
-  // 本机协议过旧时通道不开放（复验残留 D6）：session.* 发不出去，steer 旧通道送得到、
-  // 回复看不到——与 store「自身过旧排最前、不降级」同口径
-  const steerPossible =
-    remoteInfo !== null &&
-    activeSession !== null &&
-    activeSession.delegationRole === 'out' &&
-    activeSession.taskId !== null &&
-    !remoteOwnTooOld(remoteHub.clientProtoVer) &&
-    hubSupportsMinor(remoteHub.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR);
+  // steer 降级通道可达（lib/remote-session 的 remoteSteerCapable——与 session.store 远端分支
+  // 同一判定：关联非终态 out 任务且 hub ≥ 1.12）：不可直发也保持可写，消息走降级通道。
+  // 不看自身协议版本（设计 A25）：本机过旧时同样可 steer——直发发不出去，补充指令仍送得到
+  const steerPossible = remoteSteerCapable(activeSession, remoteHub.hubProtoVer);
   const remotePlaceholder = remoteInfo !== null ? resolveRemotePlaceholder(remoteInfo, remoteHub, steerPossible) : null;
-  const remoteBlocked = remotePlaceholder !== null;
+  // 禁用只认 blocking 的那几种占位（steer 提示占位不禁用）
+  const remoteBlocked = remotePlaceholder !== null && remotePlaceholder.blocking;
 
   // 观看登记（通道 session:setRemoteViewed，spec §7.5）：远端会话挂载即登记「正看着」
   // （主进程开 500ms 拉取同步），切换 / 卸载由 cleanup 解除；同一会话绑定补齐（remote

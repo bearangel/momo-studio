@@ -1,18 +1,23 @@
 // renderer/src/lib/remote-session.test.ts
 //
 // 远端会话判定单源单测（远端会话 · 步 1 任务 10，spec §7.3 / §7.7）：
-// isRemoteSession / remoteOnline / remoteSendCapable / peerProtoVerOf / shortNodeId。
+// isRemoteSession / remoteOnline / remoteSendCapable / peerProtoVerOf / shortNodeId；
+// steer 降级通道的可达判定 boundToOutTask / remoteSteerCapable（设计 A25）与两处消费方的
+// 同口径源码锁（整分支终审修复波 S1）。
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
   REMOTE_SESSION_OWN_TOO_OLD_ERROR,
+  REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT,
+  boundToOutTask,
   isRemoteSession,
   peerProtoVerOf,
   remoteOnline,
   remoteOwnTooOld,
   remoteSendCapable,
+  remoteSteerCapable,
   shortNodeId,
 } from './remote-session';
 import type { SessionSummary } from '../ipc/types';
@@ -155,6 +160,66 @@ describe('remoteOwnTooOld', () => {
     // 坏值（空串 / 非版本形态）按 hubSupportsMinor 的口径：不支持 → 视为过旧
     expect(remoteOwnTooOld('')).toBe(true);
     expect(remoteOwnTooOld('abc')).toBe(true);
+  });
+});
+
+// 整分支终审修复波 S1（设计 A25）：steer 降级通道的可达判定收成单源——session.store 的
+// 远端分支与 MentionInput 的远端模式共用 remoteSteerCapable，不再各写一份。
+describe('boundToOutTask / remoteSteerCapable（steer 降级通道的可达判定）', () => {
+  const outTask = mkSummary(mkRemote());
+  outTask.delegationRole = 'out';
+  outTask.taskId = 'T-9';
+
+  it('boundToOutTask：out 且 taskId 非空 → 真；缺任一条件 / 入站跟踪 / null → 假', () => {
+    expect(boundToOutTask(outTask)).toBe(true);
+    // 任务已终态（taskId 回填为 null）
+    expect(boundToOutTask({ ...outTask, taskId: null })).toBe(false);
+    // 入站跟踪（别人派来的）带 taskId 也不算
+    expect(boundToOutTask({ ...outTask, delegationRole: 'in' })).toBe(false);
+    expect(boundToOutTask({ ...outTask, delegationRole: null })).toBe(false);
+    expect(boundToOutTask(null)).toBe(false);
+    expect(boundToOutTask(undefined)).toBe(false);
+  });
+
+  it('remoteSteerCapable：out 任务 + hub ≥ 1.12 → 真；hub < 1.12 / 未知 / 非外派任务 → 假', () => {
+    expect(remoteSteerCapable(outTask, '1.12.0')).toBe(true);
+    expect(remoteSteerCapable(outTask, '1.15.0')).toBe(true);
+    expect(remoteSteerCapable(outTask, '1.11.0')).toBe(false);
+    expect(remoteSteerCapable(outTask, null)).toBe(false);
+    expect(remoteSteerCapable({ ...outTask, taskId: null }, '1.15.0')).toBe(false);
+    expect(remoteSteerCapable(null, '1.15.0')).toBe(false);
+  });
+
+  it('判定不看自身协议版本（设计 A25）：自身过旧与否不进这个函数——输入里没有它', () => {
+    // 函数签名只有（会话, hub 协议版本）：自身版本由调用方另行分叉（store 的自身过旧分支、
+    // MentionInput 的占位判定），不混进 steer 可达判定。锁住签名形状，防止把自身门槛加回来
+    expect(remoteSteerCapable.length).toBe(2);
+    const own = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'remote-session.ts'), 'utf8');
+    const body = /export function remoteSteerCapable\([\s\S]*?\n\}/.exec(own);
+    expect(body, 'remote-session.ts 里找不到 remoteSteerCapable').not.toBeNull();
+    expect(body![0]).not.toContain('remoteOwnTooOld');
+    expect(body![0]).not.toContain('clientProtoVer');
+  });
+
+  it('同一口径（源码读取型）：session.store 与 MentionInput 都经 remoteSteerCapable 判 steer 可达，不各自手写门槛', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const sources: Array<[string, string]> = [
+      ['session.store.ts', readFileSync(path.join(here, '../stores/session.store.ts'), 'utf8')],
+      ['MentionInput.tsx', readFileSync(path.join(here, '../components/im/MentionInput.tsx'), 'utf8')],
+    ];
+    for (const [name, src] of sources) {
+      expect(src, `${name} 应经 remoteSteerCapable 判 steer 可达`).toContain('remoteSteerCapable(');
+      // 手写一份门槛（常量直引或 delegationRole 比较）即红——两处若各写一份就会漂移
+      expect(src, `${name} 不得手写 steer 门槛常量`).not.toContain('REMOTE_STEER_REQUIRED_MINOR');
+      expect(src, `${name} 不得手写外派任务判定`).not.toMatch(/delegationRole === 'out'/);
+    }
+  });
+
+  it('steer 提示占位：面向用户、不带版本号；说的是「补充指令照常」而不是劝升级一句了事', () => {
+    expect(REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT).toContain('补充指令');
+    expect(REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT).not.toMatch(/\d+\.\d+/);
+    expect(REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT).not.toContain('协议包');
+    expect(REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT).not.toBe(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
   });
 });
 
