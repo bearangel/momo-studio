@@ -317,6 +317,35 @@ describe('MessageBubble 防御锁：owner 行即使 stream store 里有流也走
     render(<MessageBubble message={msg} isSelf={false} senderName="协调员" />);
     expect(screen.getByTestId('agent-stream')).toBeInTheDocument();
   });
+
+  // 整分支终审修复波 S11：防御锁补 system 半边。登记会话的 system 行（发起方指令等）与 owner 行
+  // 一样带 direct_body；守卫在 MessageBubble 出口的首行（isSystemSender 早退，先于 stream 查询——
+  // 拆出 MessageBubbleBody 就是为了不在 early return 之后调 hook）。去掉那行早退时 Body 的流式
+  // 分支对 system 行成立（sender !== 'owner' 且 status streaming）→ 空气泡 +「处理中」。
+  it('system 行 + direct_body 聚合出的空流 → 不出 AgentStreamBubble（首行的 system 早退先于 stream 判定），仍渲染系统事件卡', () => {
+    mockStreams.clear();
+    const directBody: MessageEventRow = {
+      id: 'ev-direct-sys',
+      messageId: 'm-sys',
+      seq: 0,
+      eventType: 'direct_body',
+      payload: { body: '【发起方指令】先别动' },
+      createdAt: 1,
+    };
+    const stream = aggregateEvents([directBody]);
+    // 鉴别力自证：确实是 D3 的那个流——聚合器无分支，status 停在 streaming、零富信息
+    expect(stream.status).toBe('streaming');
+    expect(stream.text).toBe('');
+    expect(stream.toolCalls).toEqual([]);
+    mockStreams.set('m-sys', { ...stream, messageId: 'm-sys', startedAt: 1 });
+
+    const msg = makeMsg('m-sys', { sender: 'system', body: '【发起方指令】先别动', status: 'done', source: 'hub' });
+    render(<MessageBubble message={msg} isSelf={false} />);
+    // 变异（去掉首行的 system 早退）：流式分支成立 → agent-stream 在场 → 红
+    expect(screen.queryByTestId('agent-stream')).not.toBeInTheDocument();
+    // 走的是系统事件卡：摘要 = 正文前 80 字符
+    expect(screen.getByText('【发起方指令】先别动')).toBeInTheDocument();
+  });
 });
 
 describe('MessageBubble system 行分支（spec §5.3 系统事件卡接线）', () => {
