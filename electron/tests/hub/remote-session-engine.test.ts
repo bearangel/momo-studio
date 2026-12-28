@@ -593,12 +593,19 @@ describe('定位（对端清单补查）', () => {
     expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
-  // Task 11a 评审 E5：无候选时此前静默返回 false——加一条 debug（清单行数、是否已知委派 id、
+  // Task 11a 评审 E5：无候选时此前静默返回 false——加一条留痕（清单行数、是否已知委派 id、
   // 对端节点 id），Task 12 在真实拓扑里验「打开即定位」时才有痕迹；不带标题与正文。
-  const noMatchDebugs = (): unknown[][] =>
-    vi.mocked(logger.debug).mock.calls.filter(([msg]) => String(msg).includes('没有匹配'));
+  // 整分支终审修复波 S2：留痕从 debug 改成 info 并按会话去重——logger 的 file transport 与
+  // production console 恒 info，debug 在打包产物里落不进 main.log，而未定位绑定是 D1 / D2 /
+  // 平行草稿那类问题唯一的现场；onHubOnline / onNodeOnline / onGroupChanged 反复触发只记一条。
+  const noMatchInfos = (): Array<[string, Record<string, unknown>]> =>
+    vi
+      .mocked(logger.info)
+      .mock.calls.filter(([, meta]) => (meta as { code?: string } | undefined)?.code === 'locate_no_match') as Array<
+      [string, Record<string, unknown>]
+    >;
 
-  it('已知委派 id、清单里没有匹配 → 记一条 debug（rows / hasDelegationId / nodeId），不带任务标题与会话标题', async () => {
+  it('已知委派 id、清单里没有匹配 → 记一条 info（code / rows / hasDelegationId / nodeId），不带任务标题与会话标题', async () => {
     const h = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
       taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
@@ -610,19 +617,23 @@ describe('定位（对端清单补查）', () => {
     ]);
     await expect(h.engine.locate('s-1')).resolves.toBe(false);
 
-    // 修复前：静默返回，零 debug → toHaveLength(1) 红
-    expect(noMatchDebugs()).toHaveLength(1);
-    expect(noMatchDebugs()[0]![1]).toEqual({
+    // 修复前：debug 一条、info 零条 → toHaveLength(1) 红
+    expect(noMatchInfos()).toHaveLength(1);
+    expect(noMatchInfos()[0]![0]).toContain('没有匹配的会话');
+    expect(noMatchInfos()[0]![1]).toEqual({
       sessionId: 's-1',
+      code: 'locate_no_match',
       nodeId: 'node-a',
       rows: 2,
       hasDelegationId: true,
     });
-    expect(JSON.stringify(noMatchDebugs()[0]![1])).not.toContain('任务标题');
-    expect(JSON.stringify(noMatchDebugs()[0]![1])).not.toContain('别的任务');
+    expect(JSON.stringify(noMatchInfos()[0]![1])).not.toContain('任务标题');
+    expect(JSON.stringify(noMatchInfos()[0]![1])).not.toContain('别的任务');
+    // 不再是 debug（生产日志里落不进 main.log）
+    expect(vi.mocked(logger.debug).mock.calls.filter(([msg]) => String(msg).includes('没有匹配'))).toHaveLength(0);
   });
 
-  it('没有委派 id、同名会话不止一条 → 同样记一条 debug，hasDelegationId 为 false', async () => {
+  it('没有委派 id、同名会话不止一条 → 同样记一条 info，hasDelegationId 为 false', async () => {
     const h = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
       taskBySession: { 's-1': { delegationId: null, title: '手工委派' } },
@@ -632,16 +643,84 @@ describe('定位（对端清单补查）', () => {
       { sessionId: 'rs-b', delegationId: null, title: '手工委派', lastSeq: 2 },
     ]);
     await expect(h.engine.locate('s-1')).resolves.toBe(false);
-    expect(noMatchDebugs()).toHaveLength(1);
-    expect(noMatchDebugs()[0]![1]).toEqual({
+    expect(noMatchInfos()).toHaveLength(1);
+    expect(noMatchInfos()[0]![1]).toEqual({
       sessionId: 's-1',
+      code: 'locate_no_match',
       nodeId: 'node-a',
       rows: 2,
       hasDelegationId: false,
     });
   });
 
-  it('对照：清单里有匹配（绑上了）→ 不记这条 debug；离线 / 无任务等更早的返回也不记', async () => {
+  // S2：按会话去重（桶 locate_no_match，与 logFailureOnce 同一套机制）。真实拓扑里 hub 上线 /
+  // 节点上线 / 组变更事件会反复触发补查，不去重就是每次事件一条。
+  it('同一会话反复定位无候选（直接三次 + hub 上线 / 节点上线 / 组变更触发的补查）→ 恰一条 info；随后成功同步一轮 → 再无候选时能再记一条', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.listPeerSessions.mockResolvedValue([
+      { sessionId: 'rs-a', delegationId: 'd-2', title: '别的任务', lastSeq: 1 },
+    ]);
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    }
+    // 修复前（每记一条）：到这里已有 3 条
+    expect(noMatchInfos()).toHaveLength(1);
+
+    // 事件触发的自动补查（handleUnlocated → locate）同样不重复留痕
+    h.engine.onHubOnline();
+    await drain();
+    h.engine.onNodeOnline('node-a');
+    await drain();
+    h.engine.onGroupChanged();
+    await drain();
+    expect(h.listPeerSessions.mock.calls.length).toBeGreaterThanOrEqual(4); // 补查确实发生了
+    expect(noMatchInfos()).toHaveLength(1);
+
+    // 之后定位成功、同步一轮全部成功 → 桶清掉
+    h.listPeerSessions.mockResolvedValue([
+      { sessionId: 'rs-1', delegationId: 'd-1', title: '任务标题', lastSeq: 1 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(true);
+    h.hubRequest.mockResolvedValue(makePage([5], { hasMore: false }));
+    await h.engine.syncForward('s-1');
+    expect(noMatchInfos()).toHaveLength(1);
+
+    // 绑定又回到未定位（如打回后换会话前的那一拍——夹具直接把绑定行改回未定位）→ 再无候选 → 再记一条
+    h.listPeerSessions.mockResolvedValue([
+      { sessionId: 'rs-a', delegationId: 'd-2', title: '别的任务', lastSeq: 1 },
+    ]);
+    h.bindings.set('s-1', { ...h.bindings.get('s-1')!, remoteSessionId: null });
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(noMatchInfos()).toHaveLength(2);
+  });
+
+  it('换对端会话也清桶（onProgress 的换会话分支）：无候选留痕 → 进度拍绑上 → 再换会话 → 下一次无候选能再记一条', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskSessions: { 'T-1': 's-1' },
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.listPeerSessions.mockResolvedValue([]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(noMatchInfos()).toHaveLength(1);
+
+    // 进度拍把对端会话绑上（未定位分支不清桶）……
+    await h.engine.onProgress('T-1', 'rs-x');
+    expect(h.bindings.get('s-1')?.remoteSessionId).toBe('rs-x');
+    // ……之后又换了对端会话（打回后的新一轮执行）：换会话分支清桶
+    await h.engine.onProgress('T-1', 'rs-9');
+    // 绑定行又回到未定位（夹具直接改）→ 再无候选
+    h.bindings.set('s-1', { ...h.bindings.get('s-1')!, remoteSessionId: null });
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    // 变异（换会话分支不清 lastFailureCode）：桶仍是 locate_no_match → 这一条被吞 → 仍 1 → 红
+    expect(noMatchInfos()).toHaveLength(2);
+  });
+
+  it('对照：清单里有匹配（绑上了）→ 不记这条 info；离线 / 无任务等更早的返回也不记', async () => {
     const located = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
       taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
@@ -650,16 +729,16 @@ describe('定位（对端清单补查）', () => {
       { sessionId: 'rs-a', delegationId: 'd-1', title: '任务标题', lastSeq: 1 },
     ]);
     await expect(located.engine.locate('s-1')).resolves.toBe(true);
-    expect(noMatchDebugs()).toHaveLength(0);
+    expect(noMatchInfos()).toHaveLength(0);
 
-    vi.mocked(logger.debug).mockClear();
+    vi.mocked(logger.info).mockClear();
     const offline = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
       taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
     });
     offline.setHubState('disconnected');
     await expect(offline.engine.locate('s-1')).resolves.toBe(false);
-    expect(noMatchDebugs()).toHaveLength(0);
+    expect(noMatchInfos()).toHaveLength(0);
   });
 
   it('listPeerSessions 抛错 → 记 warn、不抛、返回 false（日志含会话 id 与节点 id）', async () => {

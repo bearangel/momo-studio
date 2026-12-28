@@ -12,7 +12,8 @@
 // 验收缺陷修复（2026-12-27 Task 11a）：打开即定位与控制前定位（D2，每会话单飞）、标题兜底
 // 只在没有委派 id 时成立（D4）、拉事件被拒即停轮询（D5）、session.* 按自身协议版本预检（D6）。
 // Task 11b（2026-12-28，Task 11a 评审的六条小项）：控制前定位的 rejection 不外溢、同会话 id 的
-// 进度拍也重挂轮询、被拒即停多认版本门的三个码、定位无候选留 debug、自身版本过旧的人话面向用户。
+// 进度拍也重挂轮询、被拒即停多认版本门的三个码、定位无候选留痕（整分支终审
+// 修复波 S2 起是按会话去重的 info——debug 在生产日志里落不进 main.log）、自身版本过旧的人话面向用户。
 // 复验残留 D5（hub 1.15 Task 13，2026-12-28）：hub 的 group.changed 接到引擎（onGroupChanged）
 // ——对端退组期间任务跑完、之后才重新入组时没有进度拍，被拒即停的轮询靠它恢复。
 import { randomUUID } from 'node:crypto';
@@ -250,14 +251,28 @@ export function createRemoteSessionEngine(
   // 在途的定位（每会话单飞，验收缺陷 D2）：打开 / 首屏 / 控制前预检 / hub 与节点上线事件
   // 可能同时要定位同一个会话——共用一次 view.sessions 往返
   const locating = new Map<string, Promise<boolean>>();
-  // 失败日志去重：按桶去重（RPC 按 code、非 RPC 按错误摘要、after_round 等阶段各一桶），
-  // 同一会话同一桶只记一次直到桶变了；成功落库一页且 afterRound 没抛之后清桶，
-  // 换对端会话（onProgress）时也清
+  // 失败日志去重：按桶去重（RPC 按 code、非 RPC 按错误摘要、after_round 等阶段各一桶；
+  // 定位无候选的 info 留痕也是一桶——locate_no_match），同一会话同一桶只记一次直到桶变了；
+  // 成功落库一页且 afterRound 没抛之后清桶，换对端会话（onProgress）时也清
   const lastFailureCode = new Map<string, string>();
   // 拉事件被拒即停（EVENTS_REJECTED_STOP_CODES）的时刻（Task 11b 评审 F1）：非用户动作的重挂
   //（进度拍）距它不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂；成功同步一轮后清掉
   const rejectedAt = new Map<string, number>();
   let destroyed = false;
+
+  /** 按会话 + 桶去重的日志：同一会话同一桶只记一次直到桶变了（见 lastFailureCode） */
+  function logOnce(
+    sessionId: string,
+    bucketKey: string,
+    log: (message: string, meta: Record<string, unknown>) => void,
+    code: string,
+    message: string,
+    meta: Record<string, unknown>,
+  ): void {
+    if (lastFailureCode.get(sessionId) === bucketKey) return;
+    lastFailureCode.set(sessionId, bucketKey);
+    log(message, { sessionId, code, ...meta });
+  }
 
   function logFailureOnce(
     sessionId: string,
@@ -266,9 +281,7 @@ export function createRemoteSessionEngine(
     meta: Record<string, unknown>,
     bucketKey: string = code,
   ): void {
-    if (lastFailureCode.get(sessionId) === bucketKey) return;
-    lastFailureCode.set(sessionId, bucketKey);
-    warnLog(message, { sessionId, code, ...meta });
+    logOnce(sessionId, bucketKey, warnLog, code, message, meta);
   }
 
   /** 自身协议版本支持 session.* 吗（验收缺陷 D6）：不支持时同步轮跳过、不挂计时器、控制类操作回人话 */
@@ -507,14 +520,19 @@ export function createRemoteSessionEngine(
       candidates = byTitle.length === 1 ? byTitle : [];
     }
     if (candidates.length === 0) {
-      // 无候选：留一条 debug（清单行数、是否已知委派 id、对端节点 id）——真实拓扑里验
-      //「打开即定位」时才有痕迹；不带标题与正文
-      logger.debug('远端会话定位：对端会话清单里没有匹配的会话', {
+      // 无候选：记一条 info（清单行数、是否已知委派 id、对端节点 id）——未定位绑定是 D1 / D2 /
+      // 平行草稿那类问题唯一的现场；debug 在生产日志里落不进 main.log（logger 的 file transport
+      // 与 production console 恒 info）。按会话去重（桶 locate_no_match，与 logFailureOnce 同一套
+      // 机制）：hub 上线 / 节点上线 / 组变更反复触发的补查只记一条，成功同步一轮或换对端会话
+      // 之后能再记。不带标题与正文。
+      logOnce(
         sessionId,
-        nodeId,
-        rows: rows.length,
-        hasDelegationId: task.delegationId !== null,
-      });
+        'locate_no_match',
+        (message, meta) => logger.info(message, meta),
+        'locate_no_match',
+        '远端会话定位：对端会话清单里没有匹配的会话',
+        { nodeId, rows: rows.length, hasDelegationId: task.delegationId !== null },
+      );
       return false;
     }
     let best = candidates[0];
