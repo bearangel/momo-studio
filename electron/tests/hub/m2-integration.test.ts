@@ -598,7 +598,6 @@ class SimHub {
       this.reply(sock, reqId, req.method, { ok: false, error: { code: 'forbidden', message: '仅组长可向本组成员委派任务' } });
       return;
     }
-    const _groupMode = g?.mode ?? 'leader-follower';
     const groupId = typeof p.groupId === 'string' ? p.groupId : '';
     const taskId = `t-${++this.taskSeq}`;
     const now = Date.now();
