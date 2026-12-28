@@ -1017,6 +1017,42 @@ describe('被拒即停（验收缺陷 D5）', () => {
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0]!.cleared).toBe(false);
   });
+
+  // Task 11a 评审 E3（D6 的兄弟情形）：自身 1.15、hub 或对端过旧时 session.events 必被拒——
+  //   node_unsupported：hub 的目标版本门（对端协议 < 1.15，不转发）
+  //   unknown_method：hub 不认识 session.*（hub 自身 < 1.15——分发层对未注册方法的默认回应）
+  //   unsupported_method：hub 判调用方协议过旧（自身 1.15 时到不了，一并认下）
+  // D5 分支此前只认 forbidden → 仍每 500ms 发一次、hub 每次记一条 warn。
+  it.each(['node_unsupported', 'unknown_method', 'unsupported_method'])(
+    'session.events 回 %s（hub / 对端版本过旧）→ 同 forbidden：摘掉轮询计时器、只记一条 warn；绑定不动',
+    async (code) => {
+      const h = createHarness();
+      h.hubRequest.mockRejectedValue(new RpcRemoteError(code, '协议过旧'));
+      h.engine.onViewed('s-1', true);
+      await drain();
+
+      // 修复前：分支只认 forbidden → 落进普通失败分支，计时器不清（cleared 断言红）
+      expect(h.hubRequest).toHaveBeenCalledTimes(1);
+      expect(h.timers).toHaveLength(1);
+      expect(h.timers[0]!.cleared).toBe(true);
+      expect(h.bindings.get('s-1')).toMatchObject({ gone: false, remoteSessionId: 'rs-1' });
+      expect(h.replicate).not.toHaveBeenCalled();
+      const codeWarns = (): unknown[][] =>
+        vi.mocked(logger.warn).mock.calls.filter(
+          ([, meta]) => (meta as { code?: string } | undefined)?.code === code,
+        );
+      expect(codeWarns()).toHaveLength(1);
+      expect(codeWarns()[0]![1]).toMatchObject({ sessionId: 's-1', nodeId: 'node-a', remoteSessionId: 'rs-1' });
+
+      // 恢复入口照旧（再次查看）：重发一次并重挂计时器；仍被拒就再摘、不再记第二条 warn
+      h.engine.onViewed('s-1', true);
+      await drain();
+      expect(h.hubRequest).toHaveBeenCalledTimes(2);
+      expect(h.timers).toHaveLength(2);
+      expect(h.timers[1]!.cleared).toBe(true);
+      expect(codeWarns()).toHaveLength(1);
+    },
+  );
 });
 
 // 验收缺陷 D6（2026-12-27）：协议包 pin 在 1.14 的 studio 接 hub 1.15 时，引擎仍每 500ms 发一次

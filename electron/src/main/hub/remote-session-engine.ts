@@ -150,6 +150,23 @@ export const REMOTE_SESSION_ERROR_TEXT = {
 } as const;
 
 /**
+ * 拉事件被拒即停的错误码（验收缺陷 D5；Task 11a 评审 E3 扩到版本门）。重发只会让 hub
+ * 每次记一条 warn，直到升级 / 重新入组之前没有一次会成功：
+ * - forbidden：hub 的授权锚不再放行（对端 / 本机退组、组解散）；
+ * - node_unsupported：hub 的目标版本门——对端协议 < 1.15，不转发；
+ * - unknown_method：hub 不认识 session.*——hub 自身 < 1.15（分发层对未注册方法的默认回应）；
+ * - unsupported_method：hub 判调用方协议过旧（自身 1.15 时到不了，一并认下）。
+ * 只摘计时器、不动热状态与绑定：恢复靠下一次 onViewed(true) / hub 重连 / 节点上线 / 发言成功 /
+ * 进度拍（onProgress 重挂）。
+ */
+const EVENTS_REJECTED_STOP_CODES: ReadonlySet<string> = new Set([
+  'forbidden',
+  'node_unsupported',
+  'unknown_method',
+  'unsupported_method',
+]);
+
+/**
  * 自身协议版本过旧的人话（验收缺陷 D6）：本机协议包 < 1.15 时 session.* 一律不发——
  * pin 未升的那段窗口里（旧 studio 接新 hub）发出去的每个请求都会被拒，此前提示说的是
  * 「对方节点或 hub 版本过旧」，把原因归错了边。
@@ -536,15 +553,18 @@ export function createRemoteSessionEngine(
               nodeId,
               remoteSessionId,
             });
-          } else if (err instanceof RpcRemoteError && err.code === 'forbidden') {
-            // 被拒即停（验收缺陷 D5）：hub 的授权锚不再放行（对端 / 本机退组、组解散）——
-            // 每 500ms 重发只会让 hub 每次记一条 warn。只摘计时器、不动热状态与绑定：
-            // 直到下一次 onViewed(true) / hub 重连 / 节点上线 / 发言成功才恢复
+          } else if (err instanceof RpcRemoteError && EVENTS_REJECTED_STOP_CODES.has(err.code)) {
+            // 被拒即停（验收缺陷 D5；Task 11a 评审 E3 扩到版本门的三个码）：hub 的授权锚不再
+            // 放行，或 hub / 对端协议过旧、这次请求在升级之前必被拒——每 500ms 重发只会让 hub
+            // 每次记一条 warn。只摘计时器、不动热状态与绑定：直到下一次 onViewed(true) /
+            // hub 重连 / 节点上线 / 发言成功 / 进度拍才恢复
             detachTimer(sessionId);
             logFailureOnce(
               sessionId,
-              'forbidden',
-              '拉取事件被拒（forbidden），已暂停轮询直到再次查看 / 重连 / 节点上线',
+              err.code,
+              err.code === 'forbidden'
+                ? '拉取事件被拒（forbidden），已暂停轮询直到再次查看 / 重连 / 节点上线'
+                : `拉取事件被拒（${err.code}：hub 或对端协议过旧），已暂停轮询直到再次查看 / 重连 / 节点上线`,
               { nodeId, remoteSessionId },
             );
           } else {
