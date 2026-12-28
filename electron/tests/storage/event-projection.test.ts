@@ -8,6 +8,8 @@
 // events-pruning.test.ts（electron 侧 round-trip）+ stream.store.test.ts
 // （renderer 侧归并）分持。
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   projectEventForWire,
   projectEventsForWire,
@@ -199,6 +201,89 @@ describe('projectEventsForWire（I2 steer 剥离回归 + 与截断可组合）',
     // 投影不动输入（onFlush 的 pending 行与 repo 查询行共用本函数；落库行照旧）
     expect(input.map((e) => e.eventType)).toEqual(['direct_body', 'text_delta', 'direct_body', 'steer']);
     expect(directOwner.payload).toEqual({ body: '任务书正文' });
+  });
+});
+
+// ── 整分支终审修复波 S7：单行旁路的机械护栏 ──
+// direct_body 的剔除只在批量的 projectEventsForWire 里（验收缺陷 D3）。单行的 projectEventForWire
+// 不做批级剔除——任何 renderer 出口若逐行拿它拼一个新出口，direct_body 就会漏回去（任务书 /
+// 发起方插话成了空气泡 +「处理中」）。这把锁数生产代码里的调用形态：恰 1 处，且就是批内那一行。
+// 注释里出现的名字不算（先去注释再数）；声明（function 名(）不算调用。
+describe('projectEventForWire 的生产调用点（源码读取型）', () => {
+  const SRC_ROOT = path.resolve(__dirname, '../../src');
+
+  /** 目录下全部 .ts（不含 .d.ts——那是给 renderer 的类型引用） */
+  function walk(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (entry.isFile() && full.endsWith('.ts') && !full.endsWith('.d.ts')) out.push(full);
+    }
+    return out;
+  }
+
+  /**
+   * 去注释并保留字符位置（换行保留、注释字符换空格）：只在 code 态里认 `//` 与 `/* *\/`，
+   * 跳过引号 / 模板串里的同形字符——注释里提到名字不算，而字符串里的 `//`（如 URL）不能把
+   * 同一行后面的真调用一起吞掉。
+   */
+  function stripComments(src: string): string {
+    let out = '';
+    let mode: 'code' | 'line' | 'block' | 'quote' = 'code';
+    let quote = '';
+    for (let i = 0; i < src.length; i += 1) {
+      const ch = src[i]!;
+      const next = src[i + 1];
+      if (mode === 'code') {
+        if (ch === '/' && next === '/') { mode = 'line'; out += '  '; i += 1; continue; }
+        if (ch === '/' && next === '*') { mode = 'block'; out += '  '; i += 1; continue; }
+        if (ch === "'" || ch === '"' || ch === '`') { mode = 'quote'; quote = ch; }
+        out += ch;
+        continue;
+      }
+      if (mode === 'line') {
+        if (ch === '\n') { mode = 'code'; out += '\n'; } else out += ' ';
+        continue;
+      }
+      if (mode === 'block') {
+        if (ch === '*' && next === '/') { mode = 'code'; out += '  '; i += 1; continue; }
+        out += ch === '\n' ? '\n' : ' ';
+        continue;
+      }
+      // 引号串：转义原样跳过，遇到同种引号结束
+      if (ch === '\\' && next !== undefined) { out += ch + next; i += 1; continue; }
+      if (ch === quote) mode = 'code';
+      out += ch;
+    }
+    return out;
+  }
+
+  /** 生产代码里的调用点：名字后紧跟 `(`、前一字符不是标识符 / `$` / `.`（成员访问不算），声明不算 */
+  function callSites(): Array<{ file: string; line: string }> {
+    const hits: Array<{ file: string; line: string }> = [];
+    for (const file of walk(SRC_ROOT)) {
+      const code = stripComments(fs.readFileSync(file, 'utf8'));
+      for (const m of code.matchAll(/(?<![\w$.])projectEventForWire\s*\(/g)) {
+        const before = code.slice(Math.max(0, m.index - 9), m.index);
+        if (/\bfunction\s*$/.test(before)) continue;
+        const lineStart = code.lastIndexOf('\n', m.index - 1) + 1;
+        const lineEnd = code.indexOf('\n', m.index);
+        hits.push({ file: path.relative(SRC_ROOT, file), line: code.slice(lineStart, lineEnd).trim() });
+      }
+    }
+    return hits;
+  }
+
+  it('electron/src 下恰 1 处——projectEventsForWire 批内那一行；声明与注释不计', () => {
+    const hits = callSites();
+    expect(hits).toEqual([{ file: 'main/storage/messages/event-projection.ts', line: 'out.push(projectEventForWire(ev));' }]);
+  });
+
+  it('扫描面有效：electron/src 下确有 .ts 源文件、且投影模块自身在扫描面内（不是空集合恒绿）', () => {
+    const files = walk(SRC_ROOT).map((f) => path.relative(SRC_ROOT, f));
+    expect(files.length).toBeGreaterThan(100);
+    expect(files).toContain('main/storage/messages/event-projection.ts');
   });
 });
 
