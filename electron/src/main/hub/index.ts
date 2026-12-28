@@ -22,7 +22,7 @@ import {
   applyHubPublishedEventToCatalog,
   applyHubUnpublishedEventToCatalog,
 } from '../resource/hub/momo-hub';
-import { EVT, type EventEnvelope, type RequestEnvelope, type ResponseEnvelope, type RpcErrorPayload } from './protocol';
+import { EVT, PROTOCOL_VERSION, type EventEnvelope, type RequestEnvelope, type ResponseEnvelope, type RpcErrorPayload } from './protocol';
 import { MIRROR_WIRE, type MirrorApplyPayload, type MirrorApplyOutcome } from './mirror-wire';
 import { applyMirrorSnapshot } from './mirror-applier';
 import { bridgeGroupChanged, createGroupClient, pickWorkstationFromGroups } from './groups';
@@ -92,6 +92,13 @@ export interface HubStatus {
   lastErrorCode: string | null;
   /** 当前连接协商到的 hub 协议版本（M3.0-P2，hello 应答 protoVer）；未连接为 null */
   hubProtoVer: string | null;
+  /**
+   * 本机协议包版本（协议包的 PROTOCOL_VERSION——进程期常量，未连接也带）。远端会话的
+   * 渲染层能力判定用（复验残留 D6，hub 1.15 Task 13）：此前只看 hubProtoVer 与对端版本，
+   * 本机协议过旧时把原因归到「对方节点或 hub」头上、任务进行中还经 task.steer 旧通道放行。
+   * renderer 侧类型是可选字段（旧主进程的载荷没有它 → 视为未知、不拦）。
+   */
+  clientProtoVer: string;
 }
 
 let client: HubClient | null = null;
@@ -452,6 +459,7 @@ export function hubGetStatus(): HubStatus {
     lastError,
     lastErrorCode,
     hubProtoVer: client?.hubProtoVer() ?? null,
+    clientProtoVer: PROTOCOL_VERSION,
   };
 }
 

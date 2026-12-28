@@ -435,3 +435,22 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
     });
   });
 });
+
+// ── 复验残留 D6（hub 1.15 Task 13）：hub 状态载荷带本机协议版本 ──
+// 渲染层的能力判定此前不含自身协议版本：自身 1.14 接 hub 1.15 时把「自己过旧」说成
+// 「对方节点或 hub 版本过旧」，任务进行中还经 task.steer 旧通道放行。主进程在 hub 状态
+// （hub:getStatus）里带上 clientProtoVer = 协议包的 PROTOCOL_VERSION，渲染层据此把
+// 「本机协议过旧」排在最前、不再降级。
+describe('D6 残留：hub 状态载荷带本机协议版本（clientProtoVer）', () => {
+  it('hubGetStatus().clientProtoVer = 协议包的 PROTOCOL_VERSION——未连接 / 已连接都带；pin 一升自动跟随、不写死数字', async () => {
+    m.ownProtoVer = '1.14.0';
+    expect(manager.hubGetStatus().clientProtoVer).toBe('1.14.0'); // 未连接
+
+    await bringPeerOnline();
+    expect(manager.hubGetStatus().state).toBe('online');
+    expect(manager.hubGetStatus().clientProtoVer).toBe('1.14.0');
+
+    m.ownProtoVer = '1.16.0';
+    expect(manager.hubGetStatus().clientProtoVer).toBe('1.16.0');
+  });
+});
