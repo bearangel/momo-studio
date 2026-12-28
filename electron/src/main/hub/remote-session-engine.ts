@@ -827,11 +827,19 @@ export function createRemoteSessionEngine(
         // 定位的 rejection 不外溢（Task 11a 评审 E1）：locateInner 写绑定的 updateBinding 在
         // 它自己的 try 之外——对端会话 id 撞 UNIQUE（session_remote_bindings.remote_session_id）
         // 时，原始报错此前原样穿到 send / stop、落在输入框上方。人话回 notReady，原始报错
-        // 只进日志（按（会话, code）只记一次）；3 秒上限计时器由 waitWithTimeout 的失败出口摘掉
-        logFailureOnce(sessionId, 'locate_failed', '远端会话定位失败（发言 / 停止前的补查）', {
-          nodeId: binding.nodeId,
-          error: errorSummary(err),
-        });
+        // 只进日志；3 秒上限计时器由 waitWithTimeout 的失败出口摘掉。
+        // 桶与自动补查分开（Task 11b 评审 F3）：未定位的绑定跑不成完整同步轮、桶不会被清，
+        // 共用的话自动补查失败过一次之后、这里的失败就不留日志
+        logFailureOnce(
+          sessionId,
+          'locate_failed',
+          '远端会话定位失败（发言 / 停止前的补查）',
+          {
+            nodeId: binding.nodeId,
+            error: errorSummary(err),
+          },
+          'locate_failed:precheck',
+        );
         throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
       }
       if (destroyed) {

@@ -956,6 +956,50 @@ describe('打开即定位与控制前定位（验收缺陷 D2）', () => {
       expect(h.timers[0]!.cleared).toBe(true);
     },
   );
+
+  // Task 11b 评审 F3：控制前补查的 locate 失败与自动补查（handleUnlocated）共用 locate_failed 桶——
+  // 未定位的绑定跑不成完整同步轮、桶不会被清，自动补查失败过一次之后，发言前的补查再失败就
+  // 不留日志。改法：控制前补查单独一个桶。两次失败各留一条；同一桶内仍只记一次。
+  it('自动补查失败一次之后，发言前的补查再失败 → 各留一条 locate_failed 日志（分开的桶）；同一桶内不重复', async () => {
+    const h = createHarness(UNLOCATED);
+    h.listPeerSessions.mockResolvedValue([PEER_ROW]);
+    const uniqueError = new Error('UNIQUE constraint failed: session_remote_bindings.remote_session_id');
+    h.updateBinding.mockImplementation(() => {
+      throw uniqueError;
+    });
+    const locateWarns = (): Array<[string, Record<string, unknown>]> =>
+      vi
+        .mocked(logger.warn)
+        .mock.calls.filter(([, meta]) => (meta as { code?: string } | undefined)?.code === 'locate_failed') as Array<
+          [string, Record<string, unknown>]
+        >;
+
+    // 自动补查：打开未定位的绑定 → handleUnlocated → locate 写绑定抛错
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(locateWarns()).toHaveLength(1);
+    expect(locateWarns()[0]![0]).toContain('自动补查');
+
+    // 控制前补查失败：修复前与自动补查同桶 → 不留日志 → toHaveLength(2) 红
+    await expect(h.engine.send('s-1', '你好')).rejects.toThrow(REMOTE_SESSION_ERROR_TEXT.notReady);
+    expect(locateWarns()).toHaveLength(2);
+    expect(locateWarns()[1]![0]).toContain('发言 / 停止前的补查');
+    expect(locateWarns()[1]![1]).toMatchObject({
+      sessionId: 's-1',
+      code: 'locate_failed',
+      error: 'UNIQUE constraint failed: session_remote_bindings.remote_session_id',
+    });
+
+    // 同一桶内仍只记一次：再失败一次不留第三条
+    await expect(h.engine.stop('s-1')).rejects.toThrow(REMOTE_SESSION_ERROR_TEXT.notReady);
+    expect(locateWarns()).toHaveLength(2);
+
+    // 桶是分开的：自动补查再失败一次（hub 上线事件触发）→ 桶切回自动补查 → 再记一条
+    h.engine.onHubOnline();
+    await drain();
+    expect(locateWarns()).toHaveLength(3);
+    expect(locateWarns()[2]![0]).toContain('自动补查');
+  });
 });
 
 // 验收缺陷 D5（2026-12-27）：B 退组后 hub 对每次 session.events 回 forbidden、每次记一条 warn
