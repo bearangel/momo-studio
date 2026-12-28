@@ -6,7 +6,7 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
-## [未发布] — 远端会话 hub 1.15 配套（2026-12-27 / 28）
+## [未发布] — 远端会话 hub 1.15 配套（alpha.109 打包；2026-12-27 / 28）
 
 依据 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md` 与 `docs/plans/2026-12-27-remote-session-hub-1.15.md`（studio 分支 `feat/remote-session-hub-1.15`；hub 侧的改动在 momo-hub 仓的本地分支 `feat/session-rpc-1.15`，协议 1.15.0，未发版）。
 
@@ -40,8 +40,8 @@
 
 ### 已知限制与待负责人
 
-- **studio 分支尚未合回 main、未推送**：已把 `main@4dedc0e4` 并入、门禁全绿；合入与推送由负责人决定，最好与 hub 0.7.8 发版、pin 升级同批。
 - **hub 未发版、studio 未升 pin**：studio 节点在 hello 里报 1.14.0，引擎按自身版本不发 `session.*`——远端会话只能看旧里程碑行、不能直发；外派未结束任务仍可经 `task.steer` 发补充指令（与现行 main 持平）。**合并进 main 不等于发版——pin 升级前从 main 打的 alpha 包就是这个形态**；hub 0.7.8 的发版与 pin 升级最好同批落地，由负责人安排。
+- **打包 `2.1.0-alpha.109`、快进合入 main（2026-12-29）**：合并门禁在打包树上取数（`39ff91db` + 三处版本号，2026-12-29；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 863 文件 / 11005 用例〔860 文件 / 10981 用例通过，3 文件 / 24 用例跳过；零失败〕；renderer 338 文件 / 5774 用例全绿；导入环 `38 / 8 / 3 / 2`；真实库只读核对前后一致、无孤儿 worker——与最终门禁逐项相同。
 - **hub 的 WS 上限 1 → 4 MiB 是安全参数变化**（hub 仓 CHANGELOG 0.7.8 已点名），请负责人知悉。
 - 「studio 请求超时恒高于 hub 转发超时」只对协议缺省值成立；余量 60 秒盖不到更慢的链路（studio 先超时——不推进游标、下轮重试，安全）。
 - `view.sessions` 只取首页 50 条、`tasks.delegation_id` 无索引、对端离线 + 主节点重启后胶囊显示短 id（D7）、被拒即停后界面无提示、`bodyTruncated` 在主节点不显示、send / stop 的 75 秒对半开连接等待变长、外派任务转终态后 pin 窗口里的远端会话输入框要到会话列表重拉才切回禁用（其间发言被 hub 以 conflict 拒绝并显示人话——Task 15 的 D9，现行 main 同形）——见设计 §9。
