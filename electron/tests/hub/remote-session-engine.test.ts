@@ -1276,6 +1276,28 @@ describe('被拒即停（验收缺陷 D5）', () => {
     expect(pollTimers()[1]!.cleared).toBe(false);
   });
 
+  // 整分支终审修复波 S4：换对端会话的分支此前只清 lastRoundSeq / lastFailureCode，没清被拒时刻
+  // ——新对端会话从零同步，旧会话的被拒退避没有理由带过去。
+  it('S4：被拒后 10 秒内换对端会话 → 被拒时刻已清（换会话后的重挂恰好没挂上时，其后 10 秒内的进度拍照常重挂）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h); // 第 0 毫秒被拒、计时器已摘
+    h.setClock(1000);
+    // 换对端会话这一次的重挂恰好没挂上（挂计时器抛错——armPollingIfHot 内部兜住、只记 warn）
+    h.setTimer.mockImplementationOnce(() => {
+      throw new Error('setTimer 失败');
+    });
+    await h.engine.onProgress('T-1', 'rs-9');
+    expect(h.updateBinding).toHaveBeenCalledWith('s-1', expect.objectContaining({ remoteSessionId: 'rs-9' }));
+    expect(h.timers).toHaveLength(1);
+    expect(logger.warn).toHaveBeenCalledWith('挂轮询失败（忽略）', expect.objectContaining({ sessionId: 's-1' }));
+
+    h.setClock(2000); // 距原被拒 2 秒（< 10 秒最小间隔）
+    await h.engine.onProgress('T-1', 'rs-9'); // 同会话 id 的进度拍 → 走被拒间隔判定
+    // 变异（换会话分支不补 rejectedAt.delete）：距被拒 2 秒被最小间隔挡住 → 仍 1 条 → 红
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+  });
+
   it('对照：对端会话 id 换了的进度拍是换目标后的首挂——不受间隔限制（被拒 1 秒后也立即重挂）', async () => {
     const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
     await rejectedAndViewed(h);

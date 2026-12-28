@@ -455,7 +455,9 @@ export function createRemoteSessionEngine(
     if (!isLocated(binding)) {
       ports.updateBinding(sessionId, { remoteSessionId });
     } else {
-      // 换了对端会话（打回后的新一轮执行）：从头同步、清掉旧的 gone / 追平标记
+      // 换了对端会话（打回后的新一轮执行）：从头同步、清掉旧的 gone / 追平标记与上一轮的
+      // 去重桶 / 被拒时刻——新对端会话从零同步，旧会话的被拒退避没有理由带过去
+      //（整分支终审修复波 S4：此前漏清被拒时刻，换会话后 10 秒内的进度拍被最小间隔挡住）
       ports.updateBinding(sessionId, {
         remoteSessionId,
         lastRemoteSeq: 0,
@@ -464,6 +466,7 @@ export function createRemoteSessionEngine(
       });
       lastRoundSeq.delete(sessionId);
       lastFailureCode.delete(sessionId);
+      rejectedAt.delete(sessionId);
     }
     armPollingIfHot(sessionId);
   }
