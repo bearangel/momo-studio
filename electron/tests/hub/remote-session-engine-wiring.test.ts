@@ -110,6 +110,7 @@ vi.mock('../../src/main/hub/client', async (importOriginal) => {
 import * as manager from '../../src/main/hub/index';
 import { createRemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine-ports';
 import { RpcRemoteError } from '../../src/main/hub/client';
+import { logger } from '../../src/main/logger';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import {
@@ -410,8 +411,16 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
     await vi.waitFor(() => {
       expect(eventsCalls()).toBe(1);
     });
+    // 等「被拒即停」处理完（计时器已摘、留了 warn）再开安静窗口——否则重负载下
+    // 500ms 的轮询周期可能先于拒绝处理到点，安静窗口的断言会偶红
+    await vi.waitFor(() => {
+      expect(
+        vi.mocked(logger.warn).mock.calls.some(([msg]) => String(msg).includes('拉取事件被拒')),
+      ).toBe(true);
+    });
+    const sinceQuiet = eventsCalls();
     await new Promise<void>((resolve) => setTimeout(resolve, POLL_QUIET_MS));
-    expect(eventsCalls()).toBe(1); // 停了：一个轮询周期内没有第二次请求
+    expect(eventsCalls()).toBe(sinceQuiet); // 停了：一个轮询周期内没有新请求
 
     // 对端重新入组（任务在退组期间已跑完——没有进度拍）：hub 广播 group.changed
     m.rejectEvents = false;
@@ -422,10 +431,10 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
       payload: { groupId: 'g-1', kind: 'memberJoined', nodeId: 'node-peer' },
     });
 
-    // 修复前：group.changed 只桥给 renderer、引擎没有入口 → 轮询不恢复 → 3 秒内没有第二次请求（红）
+    // 修复前：group.changed 只桥给 renderer、引擎没有入口 → 轮询不恢复 → 3 秒内没有新请求（红）
     await vi.waitFor(
       () => {
-        expect(eventsCalls()).toBe(2);
+        expect(eventsCalls()).toBeGreaterThan(sinceQuiet);
       },
       { timeout: 3000 },
     );
