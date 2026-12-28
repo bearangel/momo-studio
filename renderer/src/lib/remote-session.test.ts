@@ -3,10 +3,15 @@
 // 远端会话判定单源单测（远端会话 · 步 1 任务 10，spec §7.3 / §7.7）：
 // isRemoteSession / remoteOnline / remoteSendCapable / peerProtoVerOf / shortNodeId。
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import {
+  REMOTE_SESSION_OWN_TOO_OLD_ERROR,
   isRemoteSession,
   peerProtoVerOf,
   remoteOnline,
+  remoteOwnTooOld,
   remoteSendCapable,
   shortNodeId,
 } from './remote-session';
@@ -109,6 +114,77 @@ describe('remoteSendCapable', () => {
   it('对端版本未知（null / undefined）→ 真（不拦，交给 RPC）', () => {
     expect(remoteSendCapable('1.15.0', null)).toBe(true);
     expect(remoteSendCapable('1.15.0', undefined)).toBe(true);
+  });
+});
+
+// ── 复验残留 D6（hub 1.15 Task 13）：能力判定认得自身协议版本 ──
+// 此前渲染层只看 hub 与对端：自身 1.14 接 hub 1.15 时说成「对方节点或 hub 版本过旧」，
+// 任务进行中还经 task.steer 旧通道放行。主进程的 hub 状态载荷带 clientProtoVer（协议包的
+// PROTOCOL_VERSION）；自身 < 1.15 → 不具备直发能力、输入框占位与发送失败都用引擎的同文
+// 「当前 Momo Studio 版本过旧…」，不再降级。
+describe('remoteSendCapable · 自身协议版本（复验残留 D6）', () => {
+  it('自身 ≥ 1.15：结论与只看 hub / 对端相同', () => {
+    expect(remoteSendCapable('1.15.0', '1.15.0', '1.15.0')).toBe(true);
+    expect(remoteSendCapable('1.16.0', null, '1.15.0')).toBe(true);
+    // hub / 对端过旧的话术与判定不变
+    expect(remoteSendCapable('1.14.0', '1.15.0', '1.15.0')).toBe(false);
+    expect(remoteSendCapable('1.15.0', '1.14.0', '1.15.0')).toBe(false);
+  });
+
+  it('自身 < 1.15 → 不具备直发能力（hub 与对端再新也没用；对端版本未知也不拦不了）', () => {
+    expect(remoteSendCapable('1.15.0', '1.15.0', '1.14.0')).toBe(false);
+    expect(remoteSendCapable('1.16.0', '1.16.0', '1.14.0')).toBe(false);
+    expect(remoteSendCapable('1.15.0', null, '1.14.0')).toBe(false);
+    // 修复前（两参判定）：这三条都是 true → 红
+  });
+
+  it('自身版本未知（旧主进程的载荷缺字段：undefined / null）→ 不拦，按 hub / 对端的结论', () => {
+    expect(remoteSendCapable('1.15.0', '1.15.0', undefined)).toBe(true);
+    expect(remoteSendCapable('1.15.0', null, null)).toBe(true);
+    expect(remoteSendCapable('1.14.0', '1.15.0', undefined)).toBe(false);
+  });
+});
+
+describe('remoteOwnTooOld', () => {
+  it('自身协议版本已知且 < 1.15 → 真；≥ 1.15 / 未知（null / undefined）→ 假', () => {
+    expect(remoteOwnTooOld('1.14.0')).toBe(true);
+    expect(remoteOwnTooOld('1.15.0')).toBe(false);
+    expect(remoteOwnTooOld('1.16.0')).toBe(false);
+    expect(remoteOwnTooOld(null)).toBe(false);
+    expect(remoteOwnTooOld(undefined)).toBe(false);
+    // 坏值（空串 / 非版本形态）按 hubSupportsMinor 的口径：不支持 → 视为过旧
+    expect(remoteOwnTooOld('')).toBe(true);
+    expect(remoteOwnTooOld('abc')).toBe(true);
+  });
+});
+
+describe('与主进程的契约（源码读取型）', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const read = (rel: string): string => readFileSync(path.join(here, rel), 'utf8');
+
+  it('REMOTE_SESSION_OWN_TOO_OLD_ERROR 与引擎 remoteOwnVersionTooOldText 的返回值逐字相同（渲染层输入框占位 / 发送失败与主进程预检同一句）', () => {
+    const engine = read('../../../electron/src/main/hub/remote-session-engine.ts');
+    const match = /export function remoteOwnVersionTooOldText\(\): string \{\s*return '([^']+)';/.exec(engine);
+    expect(match, '引擎源码里找不到 remoteOwnVersionTooOldText 的字面量').not.toBeNull();
+    expect(REMOTE_SESSION_OWN_TOO_OLD_ERROR).toBe(match![1]);
+    // 面向用户：不带版本号与「协议包」字样（Task 11a 评审 E6 同口径）
+    expect(REMOTE_SESSION_OWN_TOO_OLD_ERROR).not.toMatch(/\d+\.\d+/);
+    expect(REMOTE_SESSION_OWN_TOO_OLD_ERROR).not.toContain('协议包');
+  });
+
+  it('HubStatus.clientProtoVer：主进程必带（hubGetStatus 返回协议包的 PROTOCOL_VERSION）、渲染层可选（旧主进程缺字段 → 未知、不拦）', () => {
+    const hubIndex = read('../../../electron/src/main/hub/index.ts');
+    const mainInterface = /export interface HubStatus \{[\s\S]*?\n\}/.exec(hubIndex);
+    expect(mainInterface, 'hub/index.ts 里找不到 HubStatus 接口').not.toBeNull();
+    expect(mainInterface![0]).toMatch(/clientProtoVer:\s*string;/);
+    const getStatusBody = /export function hubGetStatus\(\): HubStatus \{[\s\S]*?\n\}/.exec(hubIndex);
+    expect(getStatusBody, 'hub/index.ts 里找不到 hubGetStatus').not.toBeNull();
+    expect(getStatusBody![0]).toMatch(/clientProtoVer:\s*PROTOCOL_VERSION,/);
+
+    const types = read('../ipc/types.d.ts');
+    const rendererInterface = /export interface HubStatus \{[\s\S]*?\n\}/.exec(types);
+    expect(rendererInterface, 'types.d.ts 里找不到 HubStatus 接口').not.toBeNull();
+    expect(rendererInterface![0]).toMatch(/clientProtoVer\?:\s*string;/);
   });
 });
 

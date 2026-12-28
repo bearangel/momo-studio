@@ -45,9 +45,11 @@ import {
   isRemoteSession,
   peerProtoVerOf,
   remoteOnline,
+  remoteOwnTooOld,
   remoteSendCapable,
   REMOTE_SESSION_CONTEXT_UNSUPPORTED_ERROR,
   REMOTE_SESSION_OFFLINE_ERROR,
+  REMOTE_SESSION_OWN_TOO_OLD_ERROR,
   REMOTE_SESSION_TOO_OLD_ERROR,
   REMOTE_STEER_REQUIRED_MINOR,
 } from '../lib/remote-session';
@@ -786,9 +788,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const summary = get().sessions.find((s) => s.id === activeSessionId);
     // 远端会话分支（远端会话 · 步 1 任务 10）：不做 / 命令拦截与 // 转义——正文原样
     // 发给对端（斜杠命令是本机操作；对端的 session.send 应答器也不解释命令，文字照常
-    // 落为用户消息）。直发要求 hub 与对端 ≥ 1.15（对端版本未知不拦，交给 RPC）；不可
-    // 直发时降级走任务 steer（hub ≥ 1.12 且关联非终态 out 任务），否则人话抛错——
-    // MentionInput 既有的「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
+    // 落为用户消息）。直发要求自身、hub 与对端 ≥ 1.15（自身 / 对端版本未知不拦，交给
+    // RPC）；不可直发时「本机协议过旧」排最前、不降级（复验残留 D6），否则降级走任务
+    // steer（hub ≥ 1.12 且关联非终态 out 任务），再否则人话抛错——MentionInput 既有的
+    // 「失败原话显示在输入框上方」路径呈现。远端会话恒可写：
     // 回包 readOnly 按本地成员口径算出，不写只读布尔（见下方本地路径的对称豁免）。
     if (summary !== undefined && isRemoteSession(summary)) {
       const remote = summary.remote ?? null;
@@ -808,9 +811,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // 组清单不可得（失败 / 超时）→ 对端版本未知，不调 peerProtoVerOf（未知不拦直发，
       // 交给 RPC；hub 真离线时下方离线分支兜住）
       const peerProtoVer = groupList === null ? null : peerProtoVerOf(remote, groupList.groups);
-      if (remoteSendCapable(status.hubProtoVer, peerProtoVer)) {
+      // 能否直发由 lib/remote-session 的单源判：自身、hub 与对端三方过门槛（复验残留 D6 起
+      // 含自身版本——hub 状态载荷的 clientProtoVer；旧主进程缺字段 → 未知、不拦）
+      if (remoteSendCapable(status.hubProtoVer, peerProtoVer, status.clientProtoVer)) {
         // 可直发不做离线判定——主进程预检会抛同一句离线文案
         return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
+      }
+      // 不可直发的诸原因里「本机协议过旧」排最前（复验残留 D6）——与主进程引擎预检同一
+      // 口径（本机可知的定论，不花往返）：此前渲染层只看 hub 与对端，自身 1.14 接 hub 1.15
+      // 时把「自己过旧」说成「对方节点或 hub 版本过旧」，任务进行中还经 task.steer 旧通道
+      // 放行（消息送得到、回复看不到）。自身过旧时不降级、不调任何发送通道
+      if (remoteOwnTooOld(status.clientProtoVer)) {
+        throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
       }
       // 不可直发：hub 或对端节点不在线 → 离线文案（真实原因优先——离线时 steer 通道
       // 同样不可达，不再落到版本文案）。online = hub 连接在线 且 对端在 getNodes 应答里

@@ -3914,6 +3914,12 @@ export interface HubStatus {
   lastErrorCode: string | null;
   /** 当前连接协商到的 hub 协议版本（hello 应答 protoVer）；未连接为 null */
   hubProtoVer: string | null;
+  /**
+   * 本机协议包版本（主进程 = 协议包的 PROTOCOL_VERSION，进程期常量）。远端会话的渲染层
+   * 能力判定用（复验残留 D6，hub 1.15 Task 13）：自身 < 1.15 时不具备直发能力、不降级。
+   * 可选：旧主进程的载荷没有这个字段 → 视为未知、不拦（按 hub / 对端版本判）。
+   */
+  clientProtoVer?: string;
 }
 
 /** hub:stateChanged 推送载荷（连接状态变化 / 错误信息 + 协议诊断） */

@@ -138,8 +138,16 @@ function makeRemoteSummary(overrides: Partial<SessionSummary> = {}): SessionSumm
   };
 }
 
-/** hub 快照桩：在线 + 对端在线 + hub 1.15（组清单空 = 对端版本未知，不拦直发） */
-function armHubOnline(opts: { hubProtoVer?: string; onlineNodeIds?: string[] } = {}): void {
+/**
+ * hub 快照桩：在线 + 对端在线 + hub 1.15（组清单空 = 对端版本未知，不拦直发）。
+ * clientProtoVer 缺省 1.15.0（复验残留 D6：能力用例显式给自身协议版本——当前 pin 下主进程
+ * 报的是 1.14.0，「自身过旧」是生产的常态）；传 null = 模拟旧主进程的载荷缺字段（不能用
+ * undefined——那会落到「缺省 1.15.0」上，字段照样带出来）
+ */
+function armHubOnline(
+  opts: { hubProtoVer?: string; onlineNodeIds?: string[]; clientProtoVer?: string | null } = {},
+): void {
+  const clientProtoVer = opts.clientProtoVer === undefined ? '1.15.0' : opts.clientProtoVer;
   mockApi.hub.getStatus.mockResolvedValue({
     configured: true,
     state: 'online',
@@ -149,6 +157,7 @@ function armHubOnline(opts: { hubProtoVer?: string; onlineNodeIds?: string[] } =
     lastError: null,
     lastErrorCode: null,
     hubProtoVer: opts.hubProtoVer ?? '1.15.0',
+    ...(clientProtoVer !== null ? { clientProtoVer } : {}),
   });
   mockApi.hub.getNodes.mockResolvedValue(
     (opts.onlineNodeIds ?? [REMOTE_NODE_ID]).map((nodeId) => ({ nodeId, nodeName: nodeId })),
@@ -157,7 +166,7 @@ function armHubOnline(opts: { hubProtoVer?: string; onlineNodeIds?: string[] } =
 }
 
 /** hub 快照桩：断连（离线占位路径） */
-function armHubDisconnected(): void {
+function armHubDisconnected(clientProtoVer: string | null = '1.15.0'): void {
   mockApi.hub.getStatus.mockResolvedValue({
     configured: true,
     state: 'disconnected',
@@ -167,6 +176,7 @@ function armHubDisconnected(): void {
     lastError: null,
     lastErrorCode: null,
     hubProtoVer: null,
+    ...(clientProtoVer !== null ? { clientProtoVer } : {}),
   });
   mockApi.hub.getNodes.mockResolvedValue([]);
   mockApi.hub.groupList.mockRejectedValue(new Error('hub 未连接，请先在设置中接入 momo-hub'));
@@ -517,6 +527,75 @@ describe('MentionInput 远端占位（优先级 gone → 离线 → 旧版）', 
     });
     expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
     expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
+  });
+
+  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13）──
+  // hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；自身 < 1.15 时输入框占位用
+  // 引擎的同文「当前 Momo Studio 版本过旧…」并禁用——此前只看 hub / 对端：对端版本过旧才出
+  // 旧版占位，任务进行中还因 steer 通道可达而保持可写（消息经旧通道送出、看不到回复）。
+  describe('自身协议版本过旧（复验残留 D6）', () => {
+    const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
+
+    it('自身 1.14 + hub 1.15 + 关联非终态 out 任务 → composer-remote-ownoldversion 占位（引擎同文）、编辑面禁用——不因 steer 通道可达而保持可写', async () => {
+      seedSession(makeRemoteSummary());
+      armHubOnline({ clientProtoVer: '1.14.0' });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(editor()).toHaveAttribute('contenteditable', 'false');
+      // 不再出「对方节点或 hub 版本过旧」那句（原因归错了边）
+      expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
+    });
+
+    it('任务已终态（taskId null）时同样占位——与 hub / 对端过旧时的旧版占位区分开', async () => {
+      seedSession(makeRemoteSummary({ taskId: null }));
+      armHubOnline({ clientProtoVer: '1.14.0' });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
+    });
+
+    it('hub 断连 + 自身 1.14 → 自身话术优先于离线文案（本机可知的定论排最前，与 store / 引擎同一口径）', async () => {
+      seedSession(makeRemoteSummary());
+      armHubDisconnected('1.14.0');
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(screen.queryByTestId('composer-remote-offline')).not.toBeInTheDocument();
+    });
+
+    it('自身 1.14 + 对端版本过旧（都旧）→ 仍是自身话术', async () => {
+      seedSession(makeRemoteSummary({ taskId: null }));
+      armHubOnline({ clientProtoVer: '1.14.0' });
+      mockApi.hub.groupList.mockResolvedValue({
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '工作组',
+            leaderNodeId: 'n0',
+            members: [{ nodeId: REMOTE_NODE_ID, name: '办公机', online: true, protoVer: '1.14.0' }],
+          },
+        ],
+      });
+      render(<MentionInput />);
+      await screen.findByTestId('composer-remote-ownoldversion');
+      expect(editor()).toHaveAttribute('data-placeholder', OWN_TOO_OLD_TEXT);
+      expect(screen.queryByTestId('composer-remote-oldversion')).not.toBeInTheDocument();
+    });
+
+    it('旧主进程的载荷缺 clientProtoVer 字段 → 视为未知、不拦：可直发时输入框保持可写', async () => {
+      seedSession(makeRemoteSummary());
+      armHubOnline({ clientProtoVer: null });
+      // 夹具前提：载荷真的缺这个字段（helper 的 null = 不带键）
+      await expect(mockApi.hub.getStatus()).resolves.not.toHaveProperty('clientProtoVer');
+      render(<MentionInput />);
+      await waitFor(() => {
+        expect(editor()).toHaveAttribute('data-placeholder', '有什么可以帮你的？Enter 发送，Shift+Enter 换行');
+      });
+      expect(screen.queryByTestId('composer-remote-ownoldversion')).not.toBeInTheDocument();
+      expect(editor()).toHaveAttribute('contenteditable', 'true');
+    });
   });
 });
 

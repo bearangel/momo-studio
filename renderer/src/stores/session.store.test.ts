@@ -119,8 +119,13 @@ function mkRemoteSummary(id: string, overrides: Partial<SessionSummary> = {}): S
   };
 }
 
-/** hub 连接状态快照（远端会话直发 / 降级判定的版本数据源） */
-function hubStatus(hubProtoVer: string | null): HubStatus {
+/**
+ * hub 连接状态快照（远端会话直发 / 降级判定的版本数据源）。clientProtoVer 缺省 1.15.0
+ *（复验残留 D6：能力用例显式给自身协议版本——当前 pin 下主进程报的是 1.14.0，「自身过旧」
+ * 是生产的常态）；传 null = 模拟旧主进程的载荷缺字段（视为未知、不拦）——不能用 undefined，
+ * 那会落到缺省参数值上、字段照样带出来
+ */
+function hubStatus(hubProtoVer: string | null, clientProtoVer: string | null = '1.15.0'): HubStatus {
   return {
     configured: true,
     state: 'online',
@@ -130,6 +135,7 @@ function hubStatus(hubProtoVer: string | null): HubStatus {
     lastError: null,
     lastErrorCode: null,
     hubProtoVer,
+    ...(clientProtoVer !== null ? { clientProtoVer } : {}),
   };
 }
 
@@ -154,10 +160,12 @@ function armHubRpc(
     }>;
     getStatusError?: Error;
     groupListError?: Error;
+    /** 本机协议版本（hub 状态载荷的 clientProtoVer）；缺省 1.15.0，null = 载荷缺字段 */
+    clientProtoVer?: string | null;
   } = {},
 ): void {
   const status: HubStatus = {
-    ...hubStatus(opts.hubProtoVer ?? null),
+    ...hubStatus(opts.hubProtoVer ?? null, opts.clientProtoVer),
     ...(opts.state !== undefined ? { state: opts.state } : {}),
   };
   if (opts.getStatusError !== undefined) {
@@ -3160,5 +3168,90 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // ── 自身协议版本（复验残留 D6，hub 1.15 Task 13）──
+  // hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；自身 < 1.15 时 session.* 一个
+  // 都发不出去——此前渲染层只看 hub 与对端，把「自己过旧」说成「对方节点或 hub 版本过旧」，
+  // 任务进行中还经 task.steer 旧通道放行（消息送得到、回复看不到）。自身过旧的话术排最前
+  //（与主进程引擎预检同一句），不再降级。
+  describe('自身协议版本（复验残留 D6）', () => {
+    const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
+
+    it('自身 1.14 + hub 1.15 + 对端 1.15 + 关联非终态 out 任务 → 抛自身话术、不调 session.send / task.steer（不再经 steer 旧通道放行）', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      armHubRpc({
+        clientProtoVer: '1.14.0',
+        hubProtoVer: '1.15.0',
+        onlineNodeIds: [REMOTE_NODE_ID],
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '工作组',
+            leaderNodeId: 'n0',
+            members: [{ nodeId: REMOTE_NODE_ID, name: '子节点甲', online: true, protoVer: '1.15.0' }],
+          },
+        ],
+      });
+      // 修复前：hub 与对端都 ≥ 1.15 → 直发 ipc.session.send（resolve）→ rejects 断言红
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + 对端 1.14（都旧）+ 关联非终态 out 任务 → 自身话术排最前（不说「对方…过旧」、不降级 steer）', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      armHubRpc({
+        clientProtoVer: '1.14.0',
+        hubProtoVer: '1.15.0',
+        onlineNodeIds: [REMOTE_NODE_ID],
+        groups: [
+          {
+            groupId: 'g-1',
+            groupName: '工作组',
+            leaderNodeId: 'n0',
+            members: [{ nodeId: REMOTE_NODE_ID, name: '子节点甲', online: true, protoVer: '1.14.0' }],
+          },
+        ],
+      });
+      // 修复前：对端过旧 → 降级调 ipc.task.steer（resolve）→ rejects 断言红
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+    });
+
+    it('自身 1.14 + hub 断连 → 自身话术优先于离线文案（与引擎预检同一口径：本机可知的定论排最前）', async () => {
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      armHubRpc({ clientProtoVer: '1.14.0', state: 'disconnected', hubProtoVer: null, onlineNodeIds: [] });
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+    });
+
+    it('旧主进程的载荷缺 clientProtoVer 字段 → 视为未知、不拦：可直发照常直发；hub / 对端过旧时旧话术与 steer 降级不变', async () => {
+      // 夹具前提：载荷真的缺这个字段（helper 的 null = 不带键）
+      expect(hubStatus('1.15.0', null)).not.toHaveProperty('clientProtoVer');
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      // 未知自身版本 + hub 与对端 1.15 → 直发
+      armHubRpc({ clientProtoVer: null, hubProtoVer: '1.15.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      await useSessionStore.getState().sendMessage('你好');
+      expect(mockApi.session.send).toHaveBeenCalledWith('sess-remote', '你好', undefined, undefined);
+
+      // 未知自身版本 + hub 1.12（< 1.15）+ out 任务 → 既有 steer 降级
+      mockApi.session.send.mockClear();
+      armHubRpc({ clientProtoVer: null, hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      await useSessionStore.getState().sendMessage('补充一点');
+      expect(mockApi.task.steer).toHaveBeenCalledWith('T-9', '补充一点');
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+
+      // 未知自身版本 + hub 1.12 + 无关联任务 → 既有旧话术
+      mockApi.task.steer.mockClear();
+      armRemoteSession();
+      armHubRpc({ clientProtoVer: null, hubProtoVer: '1.12.0', onlineNodeIds: [REMOTE_NODE_ID] });
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(
+        '对方节点或 hub 版本过旧，升级后可对话',
+      );
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+    });
   });
 });

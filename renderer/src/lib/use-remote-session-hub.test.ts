@@ -37,7 +37,10 @@ const remoteInfo = {
   agents: [],
 };
 
-function onlineStatus(hubProtoVer: string | null): HubStatus {
+/** 在线快照。hubProtoVer / clientProtoVer 缺省都是 1.15.0（能力用例显式给自身版本——复验残留 D6：
+ *  渲染层的能力判定自此认得自身协议版本）；clientProtoVer 传 null = 模拟旧主进程的载荷缺字段
+ *  （不能用 undefined——那会落到缺省参数值上，字段照样带出来） */
+function onlineStatus(hubProtoVer: string | null, clientProtoVer: string | null = '1.15.0'): HubStatus {
   return {
     configured: true,
     state: 'online',
@@ -47,6 +50,7 @@ function onlineStatus(hubProtoVer: string | null): HubStatus {
     lastError: null,
     lastErrorCode: null,
     hubProtoVer,
+    ...(clientProtoVer !== null ? { clientProtoVer } : {}),
   };
 }
 
@@ -346,6 +350,126 @@ describe('useRemoteSessionHub · 推送与重取（小项 ①③）', () => {
     });
     expect(result.current.hubProtoVer).toBeNull();
     expect(result.current.online).toBe(false);
+  });
+});
+
+// ── 自身协议版本（复验残留 D6，hub 1.15 Task 13）──────────────────────────────
+// 主进程 hub 状态载荷带 clientProtoVer（协议包的 PROTOCOL_VERSION）；快照把它透出并并入
+// sendCapable。当前 pin 下主进程报的就是 1.14.0——「自身过旧」是生产的常态，能力用例显式给
+// 1.15.0；旧主进程的载荷没有这个字段 → 视为未知、不拦。
+describe('useRemoteSessionHub · 自身协议版本（复验残留 D6）', () => {
+  it('自身 1.14 + hub 1.15 + 对端 1.15 → sendCapable 为假、clientProtoVer 透出；断线 / 重连之间保持（进程期常量，状态事件不带它）', async () => {
+    let stateCb: ((e: { state: string; hubProtoVer: string | null }) => void) | null = null;
+    mockApi.hub.onStateChanged.mockImplementation((cb: typeof stateCb) => {
+      stateCb = cb;
+      return () => {};
+    });
+    // 首份本地读就是 1.14 的自身版本；重连后的重取也是
+    mockApi.hub.getStatus.mockResolvedValue(onlineStatus('1.15.0', '1.14.0'));
+    mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: PEER_NODE_ID }]);
+    mockApi.hub.groupList.mockResolvedValue({
+      groups: [
+        {
+          groupId: 'g-1',
+          groupName: '工作组',
+          leaderNodeId: 'n0',
+          members: [{ nodeId: PEER_NODE_ID, name: '子节点甲', online: true, protoVer: '1.15.0' }],
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.online).toBe(true);
+    expect(result.current.clientProtoVer).toBe('1.14.0');
+    expect(result.current.peerProtoVer).toBe('1.15.0');
+    // 修复前：判定只看 hub 与对端 → true → 红
+    expect(result.current.sendCapable).toBe(false);
+
+    await act(async () => {
+      stateCb?.({ state: 'disconnected', hubProtoVer: null });
+    });
+    expect(result.current.clientProtoVer).toBe('1.14.0');
+    expect(result.current.sendCapable).toBe(false);
+  });
+
+  it('自身 1.14：组清单拉不到（对端版本未知）同样不具备能力——自身版本不依赖 hub 往返', async () => {
+    mockApi.hub.getStatus.mockResolvedValue(onlineStatus('1.15.0', '1.14.0'));
+    mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: PEER_NODE_ID }]);
+    mockApi.hub.groupList.mockRejectedValue(new Error('hub 未连接'));
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.peerProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(false);
+  });
+
+  it('旧主进程的载荷缺 clientProtoVer 字段 → 视为未知、不拦：sendCapable 按 hub / 对端判（能力用例的既有口径）', async () => {
+    armLocalReads();
+    const legacyStatus = onlineStatus('1.15.0', null);
+    expect(legacyStatus).not.toHaveProperty('clientProtoVer'); // 夹具前提：载荷真的缺这个字段
+    mockApi.hub.getStatus.mockResolvedValue(legacyStatus);
+    let resolveGroups!: (v: { groups: unknown[] }) => void;
+    mockApi.hub.groupList.mockImplementation(
+      () => new Promise((resolve) => { resolveGroups = resolve; }),
+    );
+
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.clientProtoVer).toBeNull();
+    expect(result.current.sendCapable).toBe(true);
+
+    resolveGroups({
+      groups: [
+        {
+          groupId: 'g-1',
+          groupName: '工作组',
+          leaderNodeId: 'n0',
+          members: [{ nodeId: PEER_NODE_ID, name: '子节点甲', online: true, protoVer: '1.14.0' }],
+        },
+      ],
+    });
+    await waitFor(() => {
+      expect(result.current.peerProtoVer).toBe('1.14.0');
+    });
+    expect(result.current.sendCapable).toBe(false); // 对端过旧：既有判定不变
+  });
+
+  it('本地读失败（按离线收敛）不改写已知的自身版本（进程期常量）；首读就失败时仍是未知', async () => {
+    // 首份快照成功（自身 1.14），之后的一次聚焦刷新失败
+    mockApi.hub.getStatus.mockResolvedValueOnce(onlineStatus('1.15.0', '1.14.0'));
+    mockApi.hub.getNodes.mockResolvedValue([{ nodeId: PEER_NODE_ID, nodeName: PEER_NODE_ID }]);
+    mockApi.hub.groupList.mockResolvedValue({ groups: [] });
+    const { result } = renderHook(() => useRemoteSessionHub(remoteInfo));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.clientProtoVer).toBe('1.14.0');
+
+    mockApi.hub.getStatus.mockRejectedValue(new Error('连接已断开'));
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => {
+      expect(result.current.hubProtoVer).toBeNull();
+    });
+    expect(result.current.online).toBe(false);
+    expect(result.current.clientProtoVer).toBe('1.14.0');
+    expect(result.current.sendCapable).toBe(false);
+
+    // 首读就失败：状态不可知 → 自身版本也未知（不凭空捏造）
+    mockApi.hub.getStatus.mockRejectedValue(new Error('连接已断开'));
+    const fresh = renderHook(() => useRemoteSessionHub({ ...remoteInfo, nodeId: 'node-other' }));
+    await waitFor(() => {
+      expect(fresh.result.current.loaded).toBe(true);
+    });
+    expect(fresh.result.current.clientProtoVer).toBeNull();
   });
 });
 

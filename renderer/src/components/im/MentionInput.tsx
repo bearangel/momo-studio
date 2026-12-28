@@ -52,8 +52,8 @@
 //     切换会话时也清掉。只读提示按 store 的只读原因换文案（成员全部不可用 vs 全部移出）
 //   - 远端模式（远端会话 · 步 1 任务 11，spec 2026-12-25-remote-session-parity §7.6）：
 //     远端绑定会话渲染本地同款输入框——不挂 InputToolbar 与文件导入（引用上下文到不了
-//     对端）、不解析菜单触发符（/ @ # 作为正文原样发送）；占位按 gone → 离线 → 旧版
-//     优先级禁用渲染（lib/remote-session 文案常量单源）；停止按钮加「对端在线」条件；
+//     对端）、不解析菜单触发符（/ @ # 作为正文原样发送）；占位按 gone → 本机过旧 → 离线
+//     → 旧版 优先级禁用渲染（lib/remote-session 文案常量单源）；停止按钮加「对端在线」条件；
 //     挂载登记观看（session:setRemoteViewed），切换 / 卸载解除
 import { Fragment, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import {
@@ -84,8 +84,10 @@ import { isMemberOnline } from '../../lib/member-status';
 import {
   REMOTE_SESSION_GONE_ERROR,
   REMOTE_SESSION_OFFLINE_ERROR,
+  REMOTE_SESSION_OWN_TOO_OLD_ERROR,
   REMOTE_SESSION_TOO_OLD_ERROR,
   REMOTE_STEER_REQUIRED_MINOR,
+  remoteOwnTooOld,
 } from '../../lib/remote-session';
 import { useRemoteSessionHub, type RemoteSessionHubState } from '../../lib/use-remote-session-hub';
 import { IconButton } from '../ui/IconButton';
@@ -281,11 +283,13 @@ interface RemotePlaceholder {
 
 /**
  * 远端占位判定（远端会话 · 步 1 任务 11，设计 §9 第 7 项；文案常量单源 lib/remote-session）：
- * 优先级 gone → 离线 → 旧版；null = 可写、正常占位。「旧版」= 不可直发且 steer 降级通道
- * 也不可达（steer 可达时输入框保持可写——消息走降级通道，与 session.store 远端分支同口径）。
- * gone 是摘要本地字段，不依赖 hub 快照、立即可判；离线 / 旧版需要快照——首份本地读
- * （getStatus / getNodes）到达前状态未知，不按离线禁用（评审 Important 1：不把「还不知道」
- * 渲染成「节点离线」——本地读毫秒级，期间可写，真离线时发送由 store 的人话兜住）。
+ * 优先级 gone → 本机过旧 → 离线 → 旧版；null = 可写、正常占位。「旧版」= 不可直发且 steer
+ * 降级通道也不可达（steer 可达时输入框保持可写——消息走降级通道，与 session.store 远端
+ * 分支同口径）。「本机过旧」（复验残留 D6）= 自身协议 < 1.15，排在离线之前——本机可知的
+ * 定论，与 store / 引擎预检同一口径；此时 steer 通道也不开放（steerPossible 为假）。
+ * gone 是摘要本地字段，不依赖 hub 快照、立即可判；本机过旧 / 离线 / 旧版需要快照——首份
+ * 本地读（getStatus / getNodes）到达前状态未知，不按离线禁用（评审 Important 1：不把
+ * 「还不知道」渲染成「节点离线」——本地读毫秒级，期间可写，真离线时发送由 store 的人话兜住）。
  */
 function resolveRemotePlaceholder(
   remote: SessionRemoteInfo,
@@ -297,6 +301,9 @@ function resolveRemotePlaceholder(
   }
   if (!hub.loaded) {
     return null;
+  }
+  if (remoteOwnTooOld(hub.clientProtoVer)) {
+    return { testid: 'composer-remote-ownoldversion', text: REMOTE_SESSION_OWN_TOO_OLD_ERROR };
   }
   if (!hub.online) {
     return { testid: 'composer-remote-offline', text: REMOTE_SESSION_OFFLINE_ERROR };
@@ -386,7 +393,7 @@ export function MentionInput() {
   // ── 远端模式（远端会话 · 步 1 任务 11，spec §7.6 / 预览定值 §9 第 5-7 项）──
   // 远端绑定会话渲染本地同款输入框：无工具按钮与文件导入（引用上下文到不了对端）、
   // 不解析菜单触发符（/ @ # 作为正文原样发送——store 与主进程已处理斜杠与引用）、
-  // 占位按 gone → 离线 → 旧版 优先级禁用渲染。判定数据 = 活动会话摘要 + hub 实时
+  // 占位按 gone → 本机过旧 → 离线 → 旧版 优先级禁用渲染。判定数据 = 活动会话摘要 + hub 实时
   // 快照（useRemoteSessionHub 专用 hook：现取 + 订阅推送 + 聚焦刷新——不读
   // useHubStore，会话视图下不新鲜，Task 10 评审查出）。
   const activeSession = useSessionStore((s) =>
@@ -396,12 +403,15 @@ export function MentionInput() {
   const remoteMode = remoteInfo !== null;
   const remoteHub = useRemoteSessionHub(remoteInfo);
   // steer 降级通道可达（与 session.store 远端分支同一判定：关联非终态 out 任务〔taskId
-  // 只对非终态任务回填〕且 hub ≥ 1.12）——不可直发也保持可写，消息走降级通道
+  // 只对非终态任务回填〕且 hub ≥ 1.12）——不可直发也保持可写，消息走降级通道。
+  // 本机协议过旧时通道不开放（复验残留 D6）：session.* 发不出去，steer 旧通道送得到、
+  // 回复看不到——与 store「自身过旧排最前、不降级」同口径
   const steerPossible =
     remoteInfo !== null &&
     activeSession !== null &&
     activeSession.delegationRole === 'out' &&
     activeSession.taskId !== null &&
+    !remoteOwnTooOld(remoteHub.clientProtoVer) &&
     hubSupportsMinor(remoteHub.hubProtoVer, REMOTE_STEER_REQUIRED_MINOR);
   const remotePlaceholder = remoteInfo !== null ? resolveRemotePlaceholder(remoteInfo, remoteHub, steerPossible) : null;
   const remoteBlocked = remotePlaceholder !== null;

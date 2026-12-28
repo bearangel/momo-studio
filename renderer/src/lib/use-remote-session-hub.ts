@@ -36,6 +36,8 @@ interface HubSnapshot {
   hubOnline: boolean;
   /** 当前连接协商到的 hub 协议版本；未连接为 null */
   hubProtoVer: string | null;
+  /** 本机协议版本（hub 状态载荷的 clientProtoVer，进程期常量）；载荷缺字段 / 首读失败 → null */
+  clientProtoVer: string | null;
   /** 主进程权威在线节点集合（getNodes 应答 + 节点上下线推送维护） */
   nodeIds: ReadonlySet<string>;
   /** groupList 快照；null = 失败 / 超时 / 未到达（对端版本未知） */
@@ -46,6 +48,7 @@ const IDLE_SNAPSHOT: HubSnapshot = {
   loaded: false,
   hubOnline: false,
   hubProtoVer: null,
+  clientProtoVer: null,
   nodeIds: new Set<string>(),
   groups: null,
 };
@@ -60,9 +63,11 @@ export interface RemoteSessionHubState {
   online: boolean;
   /** hub 协议版本（steer 降级通道的版本门数据源） */
   hubProtoVer: string | null;
+  /** 本机协议版本（hub 状态载荷的 clientProtoVer；旧主进程缺字段 / 首读失败 → null = 未知） */
+  clientProtoVer: string | null;
   /** 对端协议版本（组清单里对端成员的 protoVer；未知为 null） */
   peerProtoVer: string | null;
-  /** 能否直发（hub 与对端 ≥ 1.15；对端版本未知不拦） */
+  /** 能否直发（自身、hub 与对端 ≥ 1.15；自身 / 对端版本未知不拦） */
   sendCapable: boolean;
 }
 
@@ -106,12 +111,16 @@ function useHubLiveSnapshot(nodeKey: string | null, fetchGroups: boolean): HubSn
             loaded: true,
             hubOnline: status.state === 'online',
             hubProtoVer: status.hubProtoVer,
+            // 本机协议版本是进程期常量（与连接状态无关）：读到就带上；旧主进程的载荷
+            // 缺字段 → null（未知、不拦）
+            clientProtoVer: status.clientProtoVer ?? null,
             nodeIds: new Set(nodes.map((n) => n.nodeId)),
           }));
         })
         .catch(() => {
           // 本地读失败（状态不可知）：按全部离线收敛——输入框出离线占位、
-          // 状态胶囊「已断开」，不猜在线
+          // 状态胶囊「已断开」，不猜在线。已知的自身版本不改写（进程期常量，不是
+          // 连接状态；...prev 带过去）；首读就失败时它仍是 IDLE 的 null
           if (cancelled || gen !== generationRef.current) return;
           setSnapshot((prev) => ({
             ...prev,
@@ -194,8 +203,17 @@ export function useRemoteSessionHub(remote: SessionRemoteInfo | null | undefined
     nodeIds: snapshot.nodeIds,
   });
   const peerProtoVer = peerProtoVerOf(remote, snapshot.groups?.groups ?? []);
-  const sendCapable = remoteSendCapable(snapshot.hubProtoVer, peerProtoVer);
-  return { loaded: snapshot.loaded, online, hubProtoVer: snapshot.hubProtoVer, peerProtoVer, sendCapable };
+  // 自身协议版本并入判定（复验残留 D6）：自身过旧时 sendCapable 为假，消费方按
+  // remoteOwnTooOld(clientProtoVer) 把「本机过旧」排在 hub / 对端版本之前
+  const sendCapable = remoteSendCapable(snapshot.hubProtoVer, peerProtoVer, snapshot.clientProtoVer);
+  return {
+    loaded: snapshot.loaded,
+    online,
+    hubProtoVer: snapshot.hubProtoVer,
+    clientProtoVer: snapshot.clientProtoVer,
+    peerProtoVer,
+    sendCapable,
+  };
 }
 
 /**

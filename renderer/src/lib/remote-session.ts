@@ -4,9 +4,10 @@
 // 哪些会话是远端绑定会话、对端在不在线、能不能直发、对端协议版本——渲染层消费方
 // （session.store / 头部 / 输入框）一律经本模块判定，不各写一份。
 //
-// 版本门槛：直发（session.* 远端分支）要求 hub 与对端 ≥ 1.15；降级通道（task.steer
-// 补充指令，协议 1.12 起）只要求 hub ≥ 1.12。版本比较用 lib/hub-capability 的
-// hubSupportsMinor（协议包 protocolSupports 的 renderer 镜像，有契约测试），不手写解析。
+// 版本门槛：直发（session.* 远端分支）要求自身、hub 与对端 ≥ 1.15（自身 = hub 状态载荷的
+// clientProtoVer，复验残留 D6；未知不拦）；降级通道（task.steer 补充指令，协议 1.12 起）
+// 只要求 hub ≥ 1.12，自身过旧时不开放。版本比较用 lib/hub-capability 的 hubSupportsMinor
+//（协议包 protocolSupports 的 renderer 镜像，有契约测试），不手写解析。
 import type { SessionSummary } from '../ipc/types';
 import { hubSupportsMinor } from './hub-capability';
 
@@ -17,6 +18,14 @@ export const REMOTE_STEER_REQUIRED_MINOR = 12;
 
 /** 直发能力不足且无降级通道时的用户文案（MentionInput 失败原话显示在输入框上方） */
 export const REMOTE_SESSION_TOO_OLD_ERROR = '对方节点或 hub 版本过旧，升级后可对话';
+
+/**
+ * 本机协议过旧的用户文案（复验残留 D6，hub 1.15 Task 13）：与主进程远端会话引擎的
+ * remoteOwnVersionTooOldText 同文（源码读取型契约锁在 remote-session.test.ts）——渲染层
+ * 的输入框占位 / 发送失败与引擎预检说同一句。自身 < 1.15 时 session.* 一个都发不出去，
+ * 且不走 task.steer 降级（旧通道送得到、回复看不到）。
+ */
+export const REMOTE_SESSION_OWN_TOO_OLD_ERROR = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
 
 /** hub 或对端节点不在线（不可直发）时的用户文案（spec §11 定值表第 7 行同文） */
 export const REMOTE_SESSION_OFFLINE_ERROR = '节点离线，恢复后可继续发送';
@@ -68,13 +77,28 @@ export function remoteOnline(
 }
 
 /**
- * 能否经 session.* 直发对端：hub ≥ 1.15，且对端版本不是「已知且 < 1.15」——对端版本
- * 未知（null / undefined）不拦，交给 RPC（hub 拒绝时主进程原话显示在输入框上方）。
+ * 本机协议是否过旧（远端会话直发要求 ≥ 1.15）。版本数据源 = hub 状态载荷的 clientProtoVer
+ *（主进程的协议包 PROTOCOL_VERSION）；未知（null / undefined——旧主进程的载荷缺字段）
+ * 不算过旧、不拦，交给 hub / 对端版本与 RPC 拒绝。
+ */
+export function remoteOwnTooOld(clientProtoVer: string | null | undefined): boolean {
+  if (clientProtoVer == null) return false;
+  return !hubSupportsMinor(clientProtoVer, REMOTE_SESSION_REQUIRED_MINOR);
+}
+
+/**
+ * 能否经 session.* 直发对端：自身、hub 都 ≥ 1.15，且对端版本不是「已知且 < 1.15」——
+ * 对端版本未知（null / undefined）不拦，交给 RPC（hub 拒绝时主进程原话显示在输入框上方）；
+ * 自身版本未知（旧主进程载荷缺 clientProtoVer 字段）同样不拦。
+ * 自身过旧排在最前（复验残留 D6）：此前只看 hub 与对端，本机协议过旧时说成「对方节点或
+ * hub 版本过旧」——原因归错了边。
  */
 export function remoteSendCapable(
   hubProtoVer: string | null,
   peerProtoVer: string | null | undefined,
+  clientProtoVer?: string | null,
 ): boolean {
+  if (remoteOwnTooOld(clientProtoVer)) return false;
   if (!hubSupportsMinor(hubProtoVer, REMOTE_SESSION_REQUIRED_MINOR)) return false;
   if (peerProtoVer == null) return true;
   return hubSupportsMinor(peerProtoVer, REMOTE_SESSION_REQUIRED_MINOR);
