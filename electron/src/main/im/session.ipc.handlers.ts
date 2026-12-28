@@ -565,10 +565,24 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       // 3.5 富信息（v2.3.2）：events → 段序列；dispatch 段递归嵌套子回复（深度上限 3）
       // F11：events 只查一次——endedAt（末条事件时刻，回合结束近似）与 rich 共用。
       const MAX_DISPATCH_DEPTH = 3;
+      /**
+       * endedAt 的来源——最后一条「参与导出」的事件（Task 11b 评审 F5）：direct_body 不算。
+       * 它是步 1 给登记会话的 owner / system 直落行追加的那一条事件（只为远端通道服务），经事件
+       * 缓冲落盘、比行晚若干毫秒；算进去的话导出的用户行会多出「~ HH:MM:SS（跨 0 秒）」。
+       * 只有它的行回到「用户消息无 events → 缺省不注水」的原契约。
+       */
+      const lastExportEvent = (events: ReturnType<typeof listEventsByMessage>): MessageEventRow | undefined => {
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]!;
+          if (ev.eventType !== 'direct_body') return ev;
+        }
+        return undefined;
+      };
       // botNameOverride：dispatch 段展开子回复时传 seg.subAgentName——子 agent 的
       // userId 不在 botNameMap 反查索引里也能正确落名（子 agent 名在 start payload 已知）
       const toExport = (m: MessageRow, depth: number, botNameOverride?: string): ExportMessage => {
         const events = listEventsByMessage(m.id);
+        const last = lastExportEvent(events);
         return {
           eventId: m.id,
           roomId: m.sessionId,
@@ -579,7 +593,8 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
           timestamp: m.createdAt,
           botName: botNameOverride ?? botNameMap.get(m.sender) ?? null,
           // F11：回合结束时刻 = events 末条 createdAt（用户消息无 events → 缺省不注水）
-          ...(events.length > 0 ? { endedAt: events[events.length - 1]!.createdAt } : {}),
+          ...(last !== undefined ? { endedAt: last.createdAt } : {}),
+          // rich 不过滤 direct_body：导出聚合器对它没有分支、段为空即无富信息
           rich: buildRich(events, depth),
         };
       };
