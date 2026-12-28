@@ -22,7 +22,7 @@ import {
 } from '../storage/sessions/remote-owners';
 import { listSessionMembers } from '../storage/sessions/repo';
 import { setInsertMessageSink } from '../storage/messages/repo';
-import { insertEvent, nextSeqForMessage } from '../storage/messages/events-repo';
+import { backfillDirectBodyEvents as runDirectBodyBackfill } from '../storage/messages/direct-body-backfill';
 import { createHubDelegationSettingsStore } from './delegation-settings';
 import { createHubViewSettingsStore } from './view-settings';
 import { createHubDelegationStore } from './delegation-store';
@@ -214,9 +214,9 @@ function sessionAgentsOf(sessionId: string): SessionRemoteAgent[] {
  * 遍历本会话全部事件的索引条目再排序（主节点在会话「热」时每 500ms 拉一次，是子节点主进程的
  * 同步工作，成本随会话总事件数线性增长——闲置也一样）。
  * 依赖的不变量：**同一消息内 seq 与 rowid 同向**（三处写者——事件缓冲落盘、
- * agent/runtime-spawner 的直写、本文件的启动回填——都是 nextSeqForMessage 现算 MAX(seq)+1 后
- * 追加；rowid 由 SQLite 取表内最大值 + 1）——「末事件（最大 seq）的 rowid」即该消息事件的
- * 最大 rowid，所以「有事件在游标之后」⟺「末事件在游标之后」。结果集与改前查询逐行等价（参照
+ * agent/runtime-spawner 的直写、storage/messages/direct-body-backfill.ts 的补事件——都是
+ * nextSeqForMessage 现算 MAX(seq)+1 后追加；rowid 由 SQLite 取表内最大值 + 1）——「末事件
+ * （最大 seq）的 rowid」即该消息事件的最大 rowid，所以「有事件在游标之后」⟺「末事件在游标之后」。结果集与改前查询逐行等价（参照
  * 实现留在 tests/hub/session-server-ports.test.ts 的等价锁里——它的数据是按序写出来的，守不住
  * 「将来出现乱序写者」：新增写者必须同样经 nextSeqForMessage 追加）；查询计划由同文件的计划锁
  * 钉住。
@@ -397,38 +397,20 @@ export function backfillRemoteOwners(): number {
 }
 
 /**
- * 存量直落行补事件：已登记会话里没有任何事件的 owner / system 行各补一条
+ * 存量直落行补事件（启动回填）：已登记会话里没有任何事件的 owner / system 行各补一条
  * direct_body（payload.body = 行正文，seq 按该消息算 = 0）。幂等：只处理零事件的行。
+ * 实现是 storage/messages/direct-body-backfill.ts 的叶子（hub 1.15 Task 13，复验缺陷 D8
+ * 抽出——委派执行器端口登记所有者后按会话调同一叶子）；这里只负责失败留痕与返回条数。
  */
 export function backfillDirectBodyEvents(): number {
-  const rows = getDb()
-    .prepare(
-      `SELECT m.id AS id, m.body AS body
-         FROM messages m
-         JOIN session_remote_owners o ON o.session_id = m.session_id
-        WHERE m.sender IN ('owner', 'system')
-          AND NOT EXISTS (SELECT 1 FROM message_events e WHERE e.message_id = m.id)
-        ORDER BY m.rowid ASC`,
-    )
-    .all() as Array<{ id: string; body: string }>;
-  let inserted = 0;
-  for (const row of rows) {
-    try {
-      insertEvent({
-        messageId: row.id,
-        seq: nextSeqForMessage(row.id),
-        eventType: 'direct_body',
-        payload: { body: row.body },
-      });
-      inserted += 1;
-    } catch (err) {
-      logger.warn('存量直落行补 direct_body 失败（跳过该行继续）', {
-        messageId: row.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  const result = runDirectBodyBackfill();
+  for (const failure of result.failures) {
+    logger.warn('存量直落行补 direct_body 失败（跳过该行继续）', {
+      messageId: failure.messageId,
+      error: failure.error instanceof Error ? failure.error.message : String(failure.error),
+    });
   }
-  return inserted;
+  return result.inserted;
 }
 
 /**

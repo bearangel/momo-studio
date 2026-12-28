@@ -15,7 +15,8 @@ import { createCollabSession } from '../im/session-ops';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
 import { getSession } from '../storage/sessions/repo';
-import { upsertRemoteOwner } from '../storage/sessions/remote-owners';
+import { isRemoteOwnedSession, upsertRemoteOwner } from '../storage/sessions/remote-owners';
+import { backfillDirectBodyEvents } from '../storage/messages/direct-body-backfill';
 import { insertTask, updateTask } from '../storage/tasks/repo';
 import { countPendingNonAcceptanceByTask } from '../storage/tasks/human-requests-repo';
 import { startRun } from '../task/lifecycle-runs';
@@ -378,7 +379,33 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       return sessionId;
     },
     registerRemoteOwner(input) {
+      // 复验缺陷 D8（hub 1.15 Task 13）：平行草稿接管的时序是「任务书行先落库、会话后登记」
+      // ——本机 executor 安排执行时落的 owner 行，直落行挂钩不认（那时会话还没登记），
+      // 这一行零事件、主节点 session.events 的第一页拿不到任务书头。首次登记后立刻给该
+      // 会话登记之前已落库的零事件 owner / system 行补 direct_body（叶子直写库、不推送）。
+      // 只在首次登记时补：已登记的会话从登记起就被挂钩覆盖，行一落库 direct_body 就进了
+      // 事件缓冲（50ms 批落盘）——此时再按「库里零事件」补一条，缓冲到点会撞
+      // UNIQUE(message_id, seq)，而缓冲对非外键失败是「保留 pending 重试」（此后全应用的
+      // 事件都落不了盘）。重启后的再次接管（adoptDraftExecution 续跑）会再登记一次。
+      const alreadyRegistered = isRemoteOwnedSession(input.sessionId);
       upsertRemoteOwner(input);
+      if (alreadyRegistered) return;
+      try {
+        const result = backfillDirectBodyEvents({ sessionId: input.sessionId });
+        for (const failure of result.failures) {
+          logger.warn('登记所有者后补直落行事件失败（跳过该行继续）', {
+            sessionId: input.sessionId,
+            messageId: failure.messageId,
+            error: failure.error instanceof Error ? failure.error.message : String(failure.error),
+          });
+        }
+      } catch (err) {
+        // 登记已经生效：补事件是存量行的补全，失败只留痕（下次启动的回填会再补）
+        logger.warn('登记所有者后补直落行事件失败（登记已生效，忽略）', {
+          sessionId: input.sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
     startTurn: async (input) => {
       // D6 boot 竞态守卫：RouterService lazy 启动前 sendUserMessage 会「路由目标已解析
