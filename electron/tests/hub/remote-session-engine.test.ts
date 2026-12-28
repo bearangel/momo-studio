@@ -1290,6 +1290,152 @@ describe('被拒即停（验收缺陷 D5）', () => {
   );
 });
 
+// 复验残留 D5（hub 1.15 Task 13）：「被拒即停」之后的重挂此前只靠进度拍 / 再次查看 / hub
+// 重连 / 节点上线 / 发言成功。对端退组期间任务跑完、之后才重新入组时没有进度拍——轮询不
+// 自动恢复，界面停在过时的「执行中」，直到用户切走再切回。hub 的 group.changed 此前只桥给
+// renderer；现在接到引擎（onGroupChanged）：被拒退避中的绑定立即重挂（与 hub / 节点上线
+// 事件同口径，不受进度拍的 10 秒最小间隔限制），未定位的绑定补查一次。
+describe('onGroupChanged（复验残留 D5：组变更接到引擎）', () => {
+  const FORBIDDEN_MESSAGE = '仅该会话所属委派的发起方可访问';
+
+  /** 被拒停轮询的起点：onViewed(true) 的第一轮被 forbidden、计时器已摘（此时请求恰 1 次） */
+  async function startRejected(h: Harness): Promise<void> {
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(true);
+  }
+
+  it('被拒退避中收到组变更 → 立即重挂轮询计时器（被拒 1 秒内也重挂——同刻的进度拍不重挂）；不写绑定、不再记 warn；到点后照常同步', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await startRejected(h);
+    // 对端重新入组后 hub 恢复放行
+    h.hubRequest.mockResolvedValue(makePage([5], { hasMore: false }));
+    const warnsAfterRejection = vi.mocked(logger.warn).mock.calls.length;
+
+    // 对照（F1）：距被拒 1 秒的进度拍不重挂
+    h.setClock(1000);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(1);
+
+    h.engine.onGroupChanged();
+
+    // 修复前：引擎没有这个入口（组变更只桥给 renderer）→ 计时器不重挂 → toHaveLength(2) 红
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.ms).toBe(REMOTE_POLL_MS);
+    expect(h.timers[1]!.cleared).toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(h.bindings.get('s-1')).toMatchObject({ gone: false, remoteSessionId: 'rs-1' });
+    expect(vi.mocked(logger.warn).mock.calls.length).toBe(warnsAfterRejection);
+
+    // 到点：hub 已放行 → 同步成功、游标推进、计时器保留
+    h.timers[1]!.fn();
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.hubRequest.mock.calls[1]![0]).toBe('session.events');
+    expect(h.timers[1]!.cleared).toBe(false);
+    expect(h.bindings.get('s-1')!.lastRemoteSeq).toBe(5);
+  });
+
+  it('到点仍被拒（组变更与这个绑定无关）→ 再摘计时器并刷新被拒时刻——不比进度拍路径多发请求', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await startRejected(h);
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+
+    h.setClock(1000);
+    h.engine.onGroupChanged();
+    h.timers[1]!.fn();
+    await drain();
+
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.timers[1]!.cleared).toBe(true);
+    // 被拒时刻刷新到这一次：其后 10 秒内的进度拍不重挂
+    h.setClock(9_999);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(2);
+  });
+
+  it('组变更清掉被拒时刻：重挂恰好没挂上（读绑定行抛错）时，其后 10 秒内的进度拍照常重挂', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await startRejected(h);
+
+    h.setClock(1000);
+    // 组变更这一下挂计时器失败（armPollingIfHot 内部兜住、只记 warn）——计时器不在，
+    // 被拒时刻若没清掉，下面 10 秒内的进度拍仍会被最小间隔挡住
+    h.getBinding.mockImplementationOnce(() => {
+      throw new Error('database is locked');
+    });
+    h.engine.onGroupChanged();
+    expect(h.timers).toHaveLength(1);
+    expect(logger.warn).toHaveBeenCalledWith('挂轮询失败（忽略）', expect.objectContaining({ sessionId: 's-1' }));
+
+    await h.engine.onProgress('T-1', 'rs-1');
+
+    // 变异（onGroupChanged 不清被拒时刻）：距被拒 1 秒 < 10 秒 → 不重挂 → toHaveLength(2) 红
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+  });
+
+  it('未定位且未 gone 的绑定：补查一次对端清单 → 绑上；gone 的绑定不动；没被看着的不同步', async () => {
+    const h = createHarness({
+      bindings: [
+        makeBinding({ sessionId: 's-u', remoteSessionId: null }),
+        // gone 且未定位：引擎自己走不出这个状态（gone 只在已定位的轮里置、换对端会话时清）——
+        // 这里是防御态，接口承诺「未定位**且未 gone**的绑定才补查」
+        makeBinding({ sessionId: 's-g', remoteSessionId: null, gone: true }),
+      ],
+      taskBySession: {
+        's-u': { delegationId: 'd-u', title: '未定位' },
+        's-g': { delegationId: 'd-g', title: 'gone 的绑定' },
+      },
+    });
+    h.listPeerSessions.mockResolvedValue([
+      { sessionId: 'rs-u', delegationId: 'd-u', title: '未定位', lastSeq: 3 },
+    ]);
+
+    h.engine.onGroupChanged();
+    await drain();
+
+    expect(h.listPeerSessions).toHaveBeenCalledTimes(1);
+    expect(h.listPeerSessions).toHaveBeenCalledWith({ nodeId: 'node-a', workspaceName: 'WS', groupId: 'g-1' });
+    expect(h.updateBinding).toHaveBeenCalledTimes(1);
+    expect(h.updateBinding).toHaveBeenCalledWith('s-u', { remoteSessionId: 'rs-u' });
+    // gone 的绑定：不补查、不改
+    expect(h.bindings.get('s-g')).toMatchObject({ remoteSessionId: null, gone: true });
+    // 没被看着、也没发过消息 → 不挂计时器、不发 session.events
+    expect(h.timers).toHaveLength(0);
+    expect(h.hubRequest).not.toHaveBeenCalled();
+  });
+
+  it('对照：没被拒、计时器在挂的绑定 → 幂等（不重复挂、不发请求）；对端离线的未定位绑定不补查', async () => {
+    const h = createHarness({
+      bindings: [makeBinding(), makeBinding({ sessionId: 's-u2', remoteSessionId: null, nodeId: 'node-b' })],
+      onlineNodes: ['node-a'],
+      taskBySession: { 's-u2': { delegationId: 'd-2', title: '离线对端' } },
+    });
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(false);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+
+    h.engine.onGroupChanged();
+    await drain();
+
+    expect(h.timers).toHaveLength(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(h.listPeerSessions).not.toHaveBeenCalled();
+  });
+
+  it('入口形状与 onHubOnline / onNodeOnline 同形：同步返回 undefined（hub 事件分发里的同步钩子，不产生需要接住的 rejection）', () => {
+    const h = createHarness();
+    expect(h.engine.onGroupChanged()).toBeUndefined();
+  });
+});
+
 // 验收缺陷 D6（2026-12-27）：协议包 pin 在 1.14 的 studio 接 hub 1.15 时，引擎仍每 500ms 发一次
 // 必被拒的 session.events。修法：session.* 发出前按自身协议版本预检——同步轮直接跳过、
 // 不挂计时器，send / stop 回人话。文案钉字面值（不引用实现，免得常量缺失时断言空转）。
@@ -1310,13 +1456,14 @@ describe('自身协议版本预检（验收缺陷 D6）', () => {
     expect(h.timers).toHaveLength(0);
   });
 
-  it('自身 1.14：prepare / markSent / onProgress / hub 与节点上线事件都零 session.*、零轮询计时器', async () => {
+  it('自身 1.14：prepare / markSent / onProgress / hub 与节点上线事件 / 组变更都零 session.*、零轮询计时器', async () => {
     const h = createHarness({ ...OWN_OLD, taskSessions: { 'T-1': 's-1' } });
     await h.engine.prepare('s-1');
     h.engine.markSent('s-1');
     await h.engine.onProgress('T-1', 'rs-9');
     h.engine.onHubOnline();
     h.engine.onNodeOnline('node-a');
+    h.engine.onGroupChanged();
     await drain();
     expect(h.hubRequest).not.toHaveBeenCalled();
     expect(h.timers.filter((t) => t.ms === REMOTE_POLL_MS)).toHaveLength(0);
@@ -2656,6 +2803,7 @@ describe('destroy', () => {
     h.engine.markSent('s-1');
     h.engine.onHubOnline();
     h.engine.onNodeOnline('node-a');
+    h.engine.onGroupChanged();
     await h.engine.onProgress('T-1', 'rs-9');
     await expect(h.engine.locate('s-1')).resolves.toBe(false);
     await expect(h.engine.syncForward('s-1')).resolves.toBe(0);

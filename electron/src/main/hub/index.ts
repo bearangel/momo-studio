@@ -859,6 +859,12 @@ function startClient(
       }
       // 工作组事件桥（M2b）：group.changed → hub:groupChanged（载荷挑字段，见桥内注释）
       bridgeGroupChanged(evt, broadcast);
+      // 远端会话（hub 1.15 Task 13，复验残留 D5）：组变更接到引擎——对端退组期间任务跑完、
+      // 之后才重新入组时没有进度拍，「被拒即停」的轮询此前不自动恢复。与节点上线同一接线形状
+      //（同步异常守卫包住，引擎失败不冒到 hub 事件分发）；只在 group.changed 事件上触发
+      if (evt.method === EVT.groupChanged) {
+        safelyRunRemoteSessionHook('组变更', () => remoteSessionEngine().onGroupChanged());
+      }
       // view.appended（M2e T14 leader 侧）：hub 定向推的尾部增量 → 查看面板实时追加。
       // 载荷挑字段（协议 ViewAppendedEvent 形状，异形载荷丢弃——presence 桥同款纪律）。
       // M4.2（1.6.0）：可选 groupId 透传——显式组订阅的锚定记录随推送带出（旧 hub

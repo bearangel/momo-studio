@@ -168,6 +168,23 @@ describe('hub/index.ts 事件接线', () => {
     expect(block.indexOf('.onNodeOnline(')).toBeGreaterThan(upsertAt);
   });
 
+  it('group.changed：在桥 renderer（bridgeGroupChanged）之后、以 evt.method === EVT.groupChanged 为条件调 onGroupChanged()，包在同步异常守卫里（复验残留 D5，hub 1.15 Task 13）', () => {
+    const bridgeAt = code.indexOf('bridgeGroupChanged(evt, broadcast)');
+    expect(bridgeAt).toBeGreaterThanOrEqual(0);
+    const guardAt = code.search(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onGroupChanged\(\)/);
+    expect(guardAt).toBeGreaterThan(bridgeAt);
+    // 以 group.changed 事件为条件（不是每个 hub 事件都触发）
+    const block = blockAfter(code, 'evt.method === EVT.groupChanged');
+    expect(block).not.toBe('');
+    expect(block).toContain('.onGroupChanged()');
+    // 引擎接口上有这个入口、实现里返回的对象带它（接线与实现两头都在）
+    const engineCode = readCode(ENGINE_FILE);
+    expect(engineCode).toMatch(/onGroupChanged\(\):\s*void;/);
+    const finalReturnAt = engineCode.lastIndexOf('\n  return {');
+    expect(finalReturnAt).toBeGreaterThanOrEqual(0);
+    expect(braceBlock(engineCode, finalReturnAt + '\n  return '.length)).toMatch(/(^|\s)onGroupChanged,/);
+  });
+
   it('onHelloSnapshot 回调体：在 presenceSeed 写入与 broadcastPresenceSeed 之后调 onHubOnline()', () => {
     // client 先 setState('online') 再回调 onHelloSnapshot——快照到达才是对端在线
     // 集合就绪的时刻（onStateChange 的 online 分支里 nodeOnline(对端) 恒假）。

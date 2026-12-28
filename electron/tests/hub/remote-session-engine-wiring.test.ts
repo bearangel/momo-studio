@@ -37,6 +37,8 @@ const m = vi.hoisted(() => ({
   viewSessionsResponse: { sessions: [] as Array<Record<string, unknown>> },
   /** 协议包自报版本（PROTOCOL_VERSION 的替身）；用例改成 1.14.0 验自身版本预检（验收缺陷 D6） */
   ownProtoVer: '1.15.0',
+  /** hub 对 session.events 回 forbidden（对端退组——「被拒即停」与复验残留 D5 的夹具开关） */
+  rejectEvents: false,
 }));
 
 vi.mock('../../src/main/logger', () => ({
@@ -89,6 +91,7 @@ vi.mock('../../src/main/hub/client', async (importOriginal) => {
           if (method === 'view.sessions') return m.viewSessionsResponse;
           // session.* 的成功应答（引擎解析器认的最小形状）与空组清单（peerProtoVer 问一次 group.list）
           if (method === SESSION_RPC.events) {
+            if (m.rejectEvents) throw new RpcRemoteError('forbidden', '仅该会话所属委派的发起方可访问');
             return { events: [], messages: [], agents: [], hasMore: false, pageMaxSeq: 0 };
           }
           if (method === SESSION_RPC.send) return { accepted: true };
@@ -106,6 +109,7 @@ vi.mock('../../src/main/hub/client', async (importOriginal) => {
 
 import * as manager from '../../src/main/hub/index';
 import { createRemoteSessionEnginePorts } from '../../src/main/hub/remote-session-engine-ports';
+import { RpcRemoteError } from '../../src/main/hub/client';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import {
@@ -115,7 +119,7 @@ import {
 import { insertTask, updateTask } from '../../src/main/storage/tasks/repo';
 import { setInsertMessageSink } from '../../src/main/storage/messages/repo';
 import { createHubConfigStore } from '../../src/main/hub/config-store';
-import { VIEW_RPC, RPC } from '../../src/main/hub/protocol';
+import { EVT, VIEW_RPC, RPC } from '../../src/main/hub/protocol';
 import { SESSION_RPC } from '../../src/main/hub/session-wire';
 
 let tmpRoot = '';
@@ -146,6 +150,7 @@ beforeEach(async () => {
   await manager.hubForget();
   m.clients.length = 0;
   m.ownProtoVer = '1.15.0';
+  m.rejectEvents = false;
   getDb()
     .prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
     .run('ws-1', 'WS', path.join(tmpRoot, 'ws'), '@owner:home');
@@ -380,5 +385,53 @@ describe('D6：自身协议版本预检经生产装配', () => {
     // 定位用的 view.sessions（1.13 的查看通道）照发；session.* 一个都没发出去
     expect(requestsOf(rec, VIEW_RPC.sessions).length).toBeGreaterThanOrEqual(1);
     expect(rec.requests.filter((r) => r.method.startsWith('session.'))).toHaveLength(0);
+  });
+});
+
+// ── 复验残留 D5（hub 1.15 Task 13）：hub 的 group.changed 接到引擎 ──
+// 对端退组期间任务跑完、之后才重新入组：没有进度拍，「被拒即停」的轮询此前不自动恢复
+//（界面停在过时的「执行中」，直到用户切走再切回）。经真实装配锁：hub/index 的 onEvent →
+// remoteSessionEngine().onGroupChanged → 生产端口（setInterval 500ms）→ client.request。
+// 对照：没有组变更时，被拒之后一个轮询周期内不再有请求（被拒即停仍在）。
+describe('D5 残留：hub 的 group.changed 接到引擎', () => {
+  /** 生产端口的轮询周期是 500ms——等一个周期多一点 */
+  const POLL_QUIET_MS = 900;
+
+  it('被拒停轮询的已定位会话：收到 group.changed 后重新发 session.events（进度拍不在场）', async () => {
+    const rec = await bringPeerOnline();
+    await vi.waitFor(() => {
+      expect(getRemoteBinding(sessionId)!.remoteSessionId).toBe('rs-peer-1');
+    });
+    const eventsCalls = (): number => requestsOf(rec, SESSION_RPC.events).length;
+
+    // 对端退组：hub 对 session.events 回 forbidden → 被拒即停
+    m.rejectEvents = true;
+    manager.remoteSessionEngine().onViewed(sessionId, true);
+    await vi.waitFor(() => {
+      expect(eventsCalls()).toBe(1);
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, POLL_QUIET_MS));
+    expect(eventsCalls()).toBe(1); // 停了：一个轮询周期内没有第二次请求
+
+    // 对端重新入组（任务在退组期间已跑完——没有进度拍）：hub 广播 group.changed
+    m.rejectEvents = false;
+    rec.opts.onEvent({
+      v: 1,
+      kind: 'evt',
+      method: EVT.groupChanged,
+      payload: { groupId: 'g-1', kind: 'memberJoined', nodeId: 'node-peer' },
+    });
+
+    // 修复前：group.changed 只桥给 renderer、引擎没有入口 → 轮询不恢复 → 3 秒内没有第二次请求（红）
+    await vi.waitFor(
+      () => {
+        expect(eventsCalls()).toBe(2);
+      },
+      { timeout: 3000 },
+    );
+    expect(requestsOf(rec, SESSION_RPC.events)[1]!.payload).toMatchObject({
+      sessionId: 'rs-peer-1',
+      targetNodeId: 'node-peer',
+    });
   });
 });

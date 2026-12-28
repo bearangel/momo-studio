@@ -13,6 +13,8 @@
 // 只在没有委派 id 时成立（D4）、拉事件被拒即停轮询（D5）、session.* 按自身协议版本预检（D6）。
 // Task 11b（2026-12-28，Task 11a 评审的六条小项）：控制前定位的 rejection 不外溢、同会话 id 的
 // 进度拍也重挂轮询、被拒即停多认版本门的三个码、定位无候选留 debug、自身版本过旧的人话面向用户。
+// 复验残留 D5（hub 1.15 Task 13，2026-12-28）：hub 的 group.changed 接到引擎（onGroupChanged）
+// ——对端退组期间任务跑完、之后才重新入组时没有进度拍，被拒即停的轮询靠它恢复。
 import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
@@ -96,6 +98,17 @@ export interface RemoteSessionEngine {
   onHubOnline(): void;
   onNodeOnline(nodeId: string): void;
   /**
+   * hub 的 group.changed（复验残留 D5）：组变更（对端重新入组 / 退组 / 组解散 / 绑定变化）
+   * 是「被拒即停」之后不靠进度拍的恢复信号——对端退组期间任务跑完、之后才重新入组时
+   * 没有进度拍，轮询此前不自动恢复（界面停在过时的「执行中」，直到用户切走再切回）。
+   *   - 已定位且处于被拒退避的绑定：清掉被拒时刻、立即重挂轮询（不带最小间隔——与
+   *     hub / 节点上线事件同口径：访问关系刚变，不等）；到点仍被拒就再摘、刷新被拒时刻
+   *   - 未定位且未 gone 的绑定：补查一次对端清单（handleUnlocated）
+   *   - 其余（没被拒 / 计时器在挂 / gone）不动
+   * 同步钩子（与 onHubOnline / onNodeOnline 同形）：端口异常由接线方的守卫兜住。
+   */
+  onGroupChanged(): void;
+  /**
    * 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步）。
    * taskId 是 hub 事件口径的委派 id（端口两种 id 都认——验收缺陷 D1）。
    * 对端会话没换的进度拍也不空手：重挂一次轮询计时器（幂等）——被拒即停之后的恢复入口之一；
@@ -167,8 +180,9 @@ export const REMOTE_SESSION_ERROR_TEXT = {
  * - node_unsupported：hub 的目标版本门——对端协议 < 1.15，不转发；
  * - unknown_method：hub 不认识 session.*——hub 自身 < 1.15（分发层对未注册方法的默认回应）；
  * - unsupported_method：hub 判调用方协议过旧（自身 1.15 时到不了，一并认下）。
- * 只摘计时器、不动热状态与绑定：恢复靠下一次 onViewed(true) / hub 重连 / 节点上线 / 发言成功 /
- * 进度拍（onProgress 重挂——非用户动作，距上次被拒不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂）。
+ * 只摘计时器、不动热状态与绑定：恢复靠下一次 onViewed(true) / hub 重连 / 节点上线 / 组变更
+ * （onGroupChanged，复验残留 D5）/ 发言成功 / 进度拍（onProgress 重挂——非用户动作，距上次
+ * 被拒不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂）。
  */
 const EVENTS_REJECTED_STOP_CODES: ReadonlySet<string> = new Set([
   'forbidden',
@@ -301,7 +315,8 @@ export function createRemoteSessionEngine(
   /**
    * 挂轮询计时器（幂等）。`afterRejection` 给非用户动作的重挂（进度拍）用：距上次被拒即停
    * 不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂（Task 11b 评审 F1）。用户动作（onViewed 切换 /
-   * 发言 / 首屏）与 hub / 节点上线事件不传——它们是用户明确要看 / 要说，或连接刚恢复，立即重挂。
+   * 发言 / 首屏）与 hub / 节点上线事件、组变更事件（onGroupChanged）不传——它们是用户明确要看 /
+   * 要说，或连接 / 访问关系刚变，立即重挂。
    */
   function armPollingIfHot(sessionId: string, opts: { afterRejection?: boolean } = {}): void {
     if (destroyed || timers.has(sessionId)) return;
@@ -413,10 +428,11 @@ export function createRemoteSessionEngine(
     if (binding === null) return;
     if (binding.remoteSessionId === remoteSessionId) {
       // 对端会话没换。Task 11a 评审 E2（D5 的恢复触发缺口）：被拒即停之后计时器已摘、热状态
-      // 还在；hub 的 group.changed 只桥给 renderer，对端退组后再入组、用户一直看着时不触发
-      // onViewed / hub 重连 / 节点上线——此时只有进度拍能把它叫醒。重挂一次（幂等：计时器
-      // 还在挂、会话已不热、绑定 gone 时都是 no-op）；非用户动作，距上次被拒不足最小间隔时不
-      // 重挂（Task 11b 评审 F1）。对端会话换了的那一拍（下面）是换目标后的首挂，不受间隔限制
+      // 还在。hub 的 group.changed 此前只桥给 renderer——对端退组后再入组、用户一直看着时
+      // 不触发 onViewed / hub 重连 / 节点上线；步 1 收尾时只有进度拍能把它叫醒，复验残留 D5
+      // 起 group.changed 也接到引擎（onGroupChanged）。重挂一次（幂等：计时器还在挂、会话已
+      // 不热、绑定 gone 时都是 no-op）；非用户动作，距上次被拒不足最小间隔时不重挂（Task
+      // 11b 评审 F1）。对端会话换了的那一拍（下面）是换目标后的首挂，不受间隔限制
       armPollingIfHot(sessionId, { afterRejection: true });
       return;
     }
@@ -593,7 +609,7 @@ export function createRemoteSessionEngine(
             // 被拒即停（验收缺陷 D5；Task 11a 评审 E3 扩到版本门的三个码）：hub 的授权锚不再
             // 放行，或 hub / 对端协议过旧、这次请求在升级之前必被拒——每 500ms 重发只会让 hub
             // 每次记一条 warn。只摘计时器、不动热状态与绑定：直到下一次 onViewed(true) /
-            // hub 重连 / 节点上线 / 发言成功 / 进度拍才恢复
+            // hub 重连 / 节点上线 / 组变更（onGroupChanged）/ 发言成功 / 进度拍才恢复
             detachTimer(sessionId);
             rejectedAt.set(sessionId, ports.now());
             logFailureOnce(
@@ -974,6 +990,25 @@ export function createRemoteSessionEngine(
     }
   }
 
+  function onGroupChanged(): void {
+    if (destroyed) return;
+    for (const binding of ports.listBindings()) {
+      if (binding.gone) continue;
+      if (!isLocated(binding)) {
+        // 对端清单里可能已经有会话了（组变更前的执行会话）：补查一次，绑上后按热状态同步
+        handleUnlocated(binding);
+        continue;
+      }
+      if (rejectedAt.has(binding.sessionId)) {
+        // 被拒退避中：清掉被拒时刻（其后 10 秒内的进度拍照常重挂）并立即重挂——不传
+        // afterRejection（那是给非用户动作的进度拍的间隔，组变更与 hub / 节点上线同口径）。
+        // 计时器在挂的绑定不会在这里（被拒时已摘）；不热的绑定 armPollingIfHot 自己判掉
+        rejectedAt.delete(binding.sessionId);
+        armPollingIfHot(binding.sessionId);
+      }
+    }
+  }
+
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
@@ -996,6 +1031,7 @@ export function createRemoteSessionEngine(
     onViewed,
     onHubOnline,
     onNodeOnline,
+    onGroupChanged,
     onProgress,
     locate,
     syncForward,
