@@ -717,6 +717,27 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
     }
   };
 
+  /**
+   * 登记远端归属（远端会话 · 步 1）——只是给远端查看用的附带效果，不得打断委派流（整分支终审
+   * 修复波 S16）。此前三处调用点直接调端口、没有 try/catch：端口抛错会中断接管（active.set /
+   * watchTurn 已执行、store.upsert 与 running 拍未发），草稿路径还会经 superviseDrafts() 的
+   * setInterval 逃出（本仓没有 uncaughtException 处理器）。触发条件窄：生产端口对已不存在的
+   * 会话行外键失败（只剩悬空 execution_session_id 的历史数据）。三条路径（草稿接管 + 两条非
+   * 草稿）同一判法：抛错只记一条不带正文的 warn。
+   */
+  const registerRemoteOwnerSafely = (sessionId: string, ownerNodeId: string, groupId: string | null): void => {
+    try {
+      ports.registerRemoteOwner?.({ sessionId, ownerNodeId, groupId });
+    } catch (err) {
+      logger.warn('登记远端归属失败（跳过——远端查看用，不影响委派）', {
+        sessionId,
+        ownerNodeId,
+        groupId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   /** 草稿执行接管：建 ActiveRun 挂回既有进度拍/终态链（sessionTail 数据源同款）。 */
   const adoptDraftExecution = (record: DelegationRecord, sessionId: string, localTaskId: string): void => {
     const run: ActiveRun = {
@@ -741,12 +762,8 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
     }, 0);
     // 接管即登记所有者（远端会话 · 步 1，与两条非草稿路径同一口径；upsert 同键幂等）：
     // 不登记则发起方打开这个远端会话时子节点回 not_found、绑定被标 gone 且不可恢复——
-    // 此前只有重启时的启动回填才补
-    ports.registerRemoteOwner?.({
-      sessionId,
-      ownerNodeId: record.byNode,
-      groupId: record.groupId ?? null,
-    });
+    // 此前只有重启时的启动回填才补。登记失败不打断接管（registerRemoteOwnerSafely）
+    registerRemoteOwnerSafely(sessionId, record.byNode, record.groupId ?? null);
     // upsert 全量写（保留 draft/localTaskId/groupId）——updateState 只写 state/reason
     store.upsert({ ...record, sessionId, state: 'running', updatedAt: Date.now() });
     // P2 v2 接线（幂等）：executor startTask 通常已回写会话/建 run——此处确保
@@ -849,11 +866,7 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
           title: evt.task.title,
           members: resolved,
         });
-        ports.registerRemoteOwner?.({
-          sessionId,
-          ownerNodeId: evt.byNode,
-          groupId: evt.groupId ?? null,
-        });
+        registerRemoteOwnerSafely(sessionId, evt.byNode, evt.groupId ?? null);
         kickoffMentions = [resolved.find((m) => m.isLeader)!.instanceId];
       } else {
         const instanceId = ports.resolveAgentInstance(ws.id, evt.task.agentSlug);
@@ -871,11 +884,7 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
           title: evt.task.title,
           memberInstanceId: instanceId,
         });
-        ports.registerRemoteOwner?.({
-          sessionId,
-          ownerNodeId: evt.byNode,
-          groupId: evt.groupId ?? null,
-        });
+        registerRemoteOwnerSafely(sessionId, evt.byNode, evt.groupId ?? null);
       }
       // T10 档位预配：createSession 后、startTurn（startRun 内）前——授权面先于回合注入
       ports.applyRunPolicy(sessionId, normalizeTier(evt.task.permissionTier));

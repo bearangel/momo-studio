@@ -4,7 +4,9 @@
 // 进度 500ms 合并批量转发（lastSeq 单调不丢、断线缓冲重连 flush）/ 完成与失败上报 /
 // 开关即时生效 / 重连续传（active 复报 / idle 复用会话续跑 / 本地丢失上报）/ 取消三态。
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { TaskReportPayload } from '../../src/main/hub/delegation-wire';
 import {
   createDelegationRunner,
@@ -13,6 +15,7 @@ import {
   type DelegationTail,
   type TurnTerminal,
 } from '../../src/main/hub/delegation-runner';
+import { logger } from '../../src/main/logger';
 import { READONLY_PROMPT_PREFIX } from '../../src/main/hub/run-policy';
 import {
   __pushReadonlyDeniedForTest,
@@ -1550,5 +1553,138 @@ describe('兜底提交（T-034 实证回归）', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(autoSubmits).toHaveLength(0);
     expect(h.log.reports.some((r) => r.payload.status === 'failed')).toBe(true);
+  });
+});
+
+// ── 整分支终审修复波 S16：登记远端归属不该有能力打断委派流 ──
+// registerRemoteOwner 只是给远端查看用的附带效果（远端会话 · 步 1）。此前三处调用点直接调端口、
+// 没有 try/catch：端口抛错会中断接管（active.set / watchTurn 已执行、store.upsert 与 running 拍
+// 未发），草稿路径还会经 superviseDrafts() 的 setInterval 逃出（本仓没有 uncaughtException 处理器）。
+// 触发条件窄——生产端口对已不存在的会话行外键失败（只剩悬空 execution_session_id 的历史数据）。
+// 契约：三条路径同一判法——端口抛错只记一条不带正文的 warn，委派流照常走完。
+describe('登记远端归属失败不打断委派流（整分支终审修复波 S16）', () => {
+  const FK_ERROR = 'FOREIGN KEY constraint failed: session_remote_owners.session_id';
+  /** 让登记端口抛错（模拟生产端口对已不存在的会话行外键失败） */
+  const throwingOwnerPort = (): DelegationRunPorts['registerRemoteOwner'] => () => {
+    throw new Error(FK_ERROR);
+  };
+  let warnSpy: MockInstance<typeof logger.warn>;
+  const ownerWarns = (): Array<[string, Record<string, unknown>]> =>
+    warnSpy.mock.calls.filter(([msg]) => String(msg).includes('登记远端归属失败')) as Array<
+      [string, Record<string, unknown>]
+    >;
+
+  beforeEach(() => {
+    // 真 logger 上打 spy（先例 tests/storage/event-buffer-fk-selfheal.test.ts）；静音输出
+    warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    warnSpy.mockRestore();
+  });
+
+  it('草稿接管路径：端口抛错 → 接管照常完成（账本 running + 会话回填 + running 拍照发）、记一条 warn（带 sessionId / ownerNodeId / groupId / 错误 message）', async () => {
+    const h = makeHarness({ registerRemoteOwner: throwingOwnerPort() });
+    h.setBinding('g-peer', 'ws-bind-1', '研发空间');
+    await h.runner.handleAssigned(draftEvt('t-s16d'));
+    await vi.advanceTimersByTimeAsync(0);
+    h.setDraftStatus('t-s16d', 'in_progress', 'sess-exec-s16');
+    // 修复前：抛错从监督器回调逃出 → advanceTimers 这里直接抛 FK_ERROR（红）
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(h.store.get('t-s16d')?.state).toBe('running');
+    expect(h.store.get('t-s16d')?.sessionId).toBe('sess-exec-s16');
+    const running = h.log.reports.filter((r) => r.payload.status === 'running');
+    expect(running).toHaveLength(1);
+    expect(running[0]!.payload.sessionId).toBe('sess-exec-s16');
+    expect(ownerWarns()).toHaveLength(1);
+    expect(ownerWarns()[0]![1]).toEqual({
+      sessionId: 'sess-exec-s16',
+      ownerNodeId: 'node-leader',
+      groupId: 'g-peer',
+      error: FK_ERROR,
+    });
+    // 接管后的回合终态链照常（watchTurn 已挂上）
+    h.fireTerminal('sess-exec-s16', { status: 'done' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.store.get('t-s16d')?.state).toBe('done');
+  });
+
+  it('单 agent 路径：建会后端口抛错 → 照常起回合、账本 running、首拍 running 照发、记一条 warn', async () => {
+    const h = makeHarness({ registerRemoteOwner: throwingOwnerPort() });
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgent('coder', 'inst-coder');
+
+    // 修复前：抛错从 handleAssigned 逃出 → rejects（红）
+    await expect(
+      h.runner.handleAssigned(assignedEvt('t-s16a', {
+        task: { title: '修复登录超时', prompt: '请排查。', agentSlug: 'coder' },
+      })),
+    ).resolves.toBeUndefined();
+
+    expect(h.log.createdSessions).toHaveLength(1);
+    expect(h.log.startedTurns).toHaveLength(1);
+    expect(h.store.get('t-s16a')?.state).toBe('running');
+    expect(h.log.appliedPolicies).toEqual([{ sessionId: 'sess-1', tier: 'confirm' }]);
+    expect(h.log.reports.some((r) => r.taskId === 't-s16a' && r.payload.status === 'running')).toBe(true);
+    expect(ownerWarns()).toHaveLength(1);
+    expect(ownerWarns()[0]![1]).toEqual({
+      sessionId: 'sess-1',
+      ownerNodeId: 'node-leader',
+      groupId: null,
+      error: FK_ERROR,
+    });
+  });
+
+  it('团队路径：建会后端口抛错 → 照常起回合（mention leader）、首拍 running 照发、记一条 warn', async () => {
+    const h = makeHarness({ registerRemoteOwner: throwingOwnerPort() });
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgentByName('PM', 'inst-pm');
+    h.setAgentByName('Coder', 'inst-coder');
+
+    // 修复前：抛错从 handleAssigned 逃出 → rejects（红）
+    await expect(
+      h.runner.handleAssigned({
+        taskId: 't-s16t',
+        workspaceName: 'ws-a',
+        task: { title: '团队任务', prompt: '协作完成团队任务。', team: { members: [
+          { name: 'PM', isLeader: true },
+          { name: 'Coder', isLeader: false },
+        ] } },
+        byNode: 'node-team',
+        groupId: 'grp-7',
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(h.log.createdSessions[0]?.members).toHaveLength(2);
+    expect(h.log.startedTurns).toHaveLength(1);
+    expect(h.log.startedTurns[0]!.mentionedInstanceIds).toEqual(['inst-pm']);
+    expect(h.store.get('t-s16t')?.state).toBe('running');
+    expect(h.log.reports.some((r) => r.taskId === 't-s16t' && r.payload.status === 'running')).toBe(true);
+    expect(ownerWarns()).toHaveLength(1);
+    expect(ownerWarns()[0]![1]).toEqual({
+      sessionId: 'sess-1',
+      ownerNodeId: 'node-team',
+      groupId: 'grp-7',
+      error: FK_ERROR,
+    });
+  });
+
+  it('对照：登记端口不抛错 → 不记这条 warn（告警只属于失败路径）', async () => {
+    const h = makeHarness();
+    h.setWorkspace('ws-a', 'ws-id-1');
+    h.setAgent(undefined, 'inst-default');
+    await h.runner.handleAssigned(assignedEvt('t-s16ok'));
+    expect(h.log.remoteOwners).toHaveLength(1);
+    expect(ownerWarns()).toHaveLength(0);
+  });
+
+  it('源码锁：登记端口的直接调用点恰一处（在 registerRemoteOwnerSafely 里）；三条路径都经它——不再各写一份裸调用', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/hub/delegation-runner.ts'), 'utf8');
+    // 去注释后数（注释里提到名字不算）
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+    expect(code.match(/\bports\.registerRemoteOwner\?\.\(/g)).toHaveLength(1);
+    expect(code).toMatch(/const registerRemoteOwnerSafely = \(sessionId: string, ownerNodeId: string, groupId: string \| null\): void => \{/);
+    // 三条路径各一处调用（草稿接管 / 团队 / 单 agent）——定义是 `= (` 形态，不在这个计数里
+    expect(code.match(/\bregisterRemoteOwnerSafely\(/g)).toHaveLength(3);
   });
 });
