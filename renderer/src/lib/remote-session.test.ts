@@ -3,7 +3,7 @@
 // 远端会话判定单源单测（远端会话 · 步 1 任务 10，spec §7.3 / §7.7）：
 // isRemoteSession / remoteOnline / remoteSendCapable / peerProtoVerOf / shortNodeId；
 // steer 降级通道的可达判定 boundToOutTask / remoteSteerCapable（设计 A25）与两处消费方的
-// 同口径源码锁（整分支终审修复波 S1）。
+// 同口径源码锁、版本门槛同值锁（整分支终审修复波 S1 / S13）。
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import path from 'node:path';
 import {
   REMOTE_SESSION_OWN_TOO_OLD_ERROR,
   REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT,
+  REMOTE_SESSION_REQUIRED_MINOR,
   boundToOutTask,
   isRemoteSession,
   peerProtoVerOf,
@@ -235,6 +236,21 @@ describe('与主进程的契约（源码读取型）', () => {
     // 面向用户：不带版本号与「协议包」字样（Task 11a 评审 E6 同口径）
     expect(REMOTE_SESSION_OWN_TOO_OLD_ERROR).not.toMatch(/\d+\.\d+/);
     expect(REMOTE_SESSION_OWN_TOO_OLD_ERROR).not.toContain('协议包');
+  });
+
+  // 整分支终审修复波 S13：直发门槛此前各认各的——渲染层 REMOTE_SESSION_REQUIRED_MINOR 与
+  // 主进程镜像 SESSION_RPC_REQUIRED_MINOR 写同一个数字却没有任何东西把它们钉在一起，一边
+  // 升了另一边不跟就是「渲染层放行、主进程预检拒绝」（或反过来）。读两份源码的字面量比对。
+  it('版本门槛同值：lib/remote-session 的 REMOTE_SESSION_REQUIRED_MINOR 与主进程镜像 hub/session-wire 的 SESSION_RPC_REQUIRED_MINOR 是同一个数字', () => {
+    const wire = read('../../../electron/src/main/hub/session-wire.ts');
+    const wireMatch = /export const SESSION_RPC_REQUIRED_MINOR = (\d+);/.exec(wire);
+    expect(wireMatch, 'session-wire.ts 里找不到 SESSION_RPC_REQUIRED_MINOR 的字面量').not.toBeNull();
+    const own = readFileSync(path.join(here, 'remote-session.ts'), 'utf8');
+    const ownMatch = /export const REMOTE_SESSION_REQUIRED_MINOR = (\d+);/.exec(own);
+    expect(ownMatch, 'remote-session.ts 里找不到 REMOTE_SESSION_REQUIRED_MINOR 的字面量').not.toBeNull();
+    expect(Number(ownMatch![1])).toBe(Number(wireMatch![1]));
+    // 与导入值也一致（防「源码里一个数、导出的是另一个」的改法）
+    expect(REMOTE_SESSION_REQUIRED_MINOR).toBe(Number(wireMatch![1]));
   });
 
   it('HubStatus.clientProtoVer：主进程必带（hubGetStatus 返回协议包的 PROTOCOL_VERSION）、渲染层可选（旧主进程缺字段 → 未知、不拦）', () => {
