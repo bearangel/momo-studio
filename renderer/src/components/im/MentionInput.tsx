@@ -463,12 +463,18 @@ export function MentionInput() {
   // 或周期未闭合）；只读跟踪会话输入区整体替换（上方分支）自然不在场。
   // 远端会话（任务 11）再加「对端在线」：对端回合一侧由对端停，主节点离线时
   // stopAll 到不了对端——主进程对远端绑定会话走 session.stop（Task 9）。
+  // 本机协议过旧时不出（整分支终审修复波 S12）：session.stop 发不出去（引擎预检回
+  // 「版本过旧」人话）——输入框为它留了 steer 降级路（设计 A25），按钮不该露出来让人
+  // 点一个必败的操作。
   // Enter 仍是发送（不动现有按键处理）——停止不占用键盘路径。
   const [stopping, setStopping] = useState(false);
   const stopTimerRef = useRef<number | null>(null);
   const sessionRunning = useSessionRunning(activeSessionId);
   const stopVisible =
-    activeSessionId !== null && !readOnly && sessionRunning && (!remoteMode || remoteHub.online);
+    activeSessionId !== null &&
+    !readOnly &&
+    sessionRunning &&
+    (!remoteMode || (remoteHub.online && !remoteOwnTooOld(remoteHub.clientProtoVer)));
 
   const handleStop = (): void => {
     if (activeSessionId === null || stopping) return;

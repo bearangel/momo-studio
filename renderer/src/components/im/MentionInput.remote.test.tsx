@@ -9,8 +9,8 @@
 //      卸载 (id, false)——主进程对被看着的会话开 500ms 拉取同步
 //   3. 远端占位按优先级 gone → 本机过旧 → 离线 → 旧版渲染在编辑面位置且禁用（本机过旧且
 //      仍可经 steer 送达时例外：可写、占位换 steer 提示——设计 A25）；
-//      停止按钮显隐加「对端在线」条件（本会话有 streaming 行且对端在线才出现），
-//      点击调 ipc.session.stopAll（主进程对远端绑定会话走 session.stop）
+//      停止按钮显隐加「对端在线」条件（本会话有 streaming 行且对端在线才出现；本机过旧时
+//      session.stop 发不出去、不出现），点击调 ipc.session.stopAll（主进程对远端绑定会话走 session.stop）
 //
 // Mock 策略（momo-test-rules）：store 与 IPC 边界全 mock（照 MentionInput.test.tsx
 // 同款 hoisted 状态 + selector 直通），hub 快照经 window.api.hub 三读 + 两订阅桩。
@@ -671,5 +671,24 @@ describe('MentionInput 远端模式的停止按钮（对端在线才出现）', 
     // 快照到达（离线判定稳定）后按钮仍不在场
     await screen.findByTestId('composer-remote-offline');
     expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+  });
+
+  // 整分支终审修复波 S12：本机协议过旧时 session.stop 发不出去（引擎预检回「版本过旧」人话）——
+  // 输入框已经为它留了 steer 降级路（设计 A25），停止按钮不该露出来让人点一个必败的操作
+  it('自身 1.14 + 流在跑 + 对端在线 → 没有停止按钮（session.stop 发不出去； steer 提示占位照常在）', async () => {
+    seedSession(makeRemoteSummary());
+    seedStreaming();
+    armHubOnline({ clientProtoVer: '1.14.0' });
+    render(<MentionInput />);
+    await screen.findByTestId('composer-remote-ownoldsteer'); // 快照已到达（判定稳定）
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+  });
+
+  it('对照：同一数据下自身 1.15 → 停止按钮在场（S12 只拦本机过旧那一种）', async () => {
+    seedSession(makeRemoteSummary());
+    seedStreaming();
+    armHubOnline({ clientProtoVer: '1.15.0' });
+    render(<MentionInput />);
+    expect(await screen.findByRole('button', { name: '停止' })).toBeInTheDocument();
   });
 });
