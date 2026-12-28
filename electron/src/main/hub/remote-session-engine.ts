@@ -369,7 +369,14 @@ export function createRemoteSessionEngine(
     if (sessionId === null) return;
     const binding = ports.getBinding(sessionId);
     if (binding === null) return;
-    if (binding.remoteSessionId === remoteSessionId) return;
+    if (binding.remoteSessionId === remoteSessionId) {
+      // 对端会话没换。Task 11a 评审 E2（D5 的恢复触发缺口）：被拒即停之后计时器已摘、热状态
+      // 还在；hub 的 group.changed 只桥给 renderer，对端退组后再入组、用户一直看着时不触发
+      // onViewed / hub 重连 / 节点上线——此时只有进度拍能把它叫醒。重挂一次（幂等：计时器
+      // 还在挂、会话已不热、绑定 gone 时都是 no-op）
+      armPollingIfHot(sessionId);
+      return;
+    }
     if (!isLocated(binding)) {
       ports.updateBinding(sessionId, { remoteSessionId });
     } else {

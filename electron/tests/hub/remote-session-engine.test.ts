@@ -947,6 +947,51 @@ describe('被拒即停（验收缺陷 D5）', () => {
     expect(h.timers[1]!.cleared).toBe(false);
   });
 
+  // Task 11a 评审 E2（D5 的恢复触发缺口）：hub 的 group.changed 只桥给 renderer——对端退组后
+  // 再入组、用户一直看着时，不触发 onViewed / hub 重连 / 节点上线，也没有发言；此时只有进度拍
+  // 能把它叫醒。同会话 id 的进度拍此前直接早退，会话冻住直到切走再切回。
+  it('被拒停轮询后，同会话 id 的进度拍到达 → 重挂轮询计时器（不写绑定、不再记 warn）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(true);
+
+    // 对端重新入组后 hub 恢复放行；进度拍带着同一个对端会话 id（缺省夹具即 rs-1）到达
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    await h.engine.onProgress('T-1', 'rs-1');
+
+    // 修复前：同会话 id 直接早退、计时器不重挂 → toHaveLength(2) 红
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.ms).toBe(REMOTE_POLL_MS);
+    expect(h.timers[1]!.cleared).toBe(false);
+    expect(h.updateBinding).not.toHaveBeenCalled();
+    expect(forbiddenWarns()).toHaveLength(1);
+
+    // 重挂之后到点照常拉事件（hub 已放行 → 不再摘）
+    h.timers[1]!.fn();
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.hubRequest.mock.calls[1]![0]).toBe('session.events');
+  });
+
+  it('对照：轮询仍在挂时同会话 id 的进度拍到达 → 幂等（不重复挂）；没被看着也没发过消息 → 不挂', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.engine.onViewed('s-1', true);
+    await drain();
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]!.cleared).toBe(false);
+
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(1);
+
+    const cold = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await cold.engine.onProgress('T-1', 'rs-1');
+    expect(cold.timers).toHaveLength(0);
+  });
+
   it('边界：session.send 回 forbidden（子节点不受理发言，与拉事件的授权无关）→ 不摘轮询计时器', async () => {
     const h = createHarness();
     h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false }));
