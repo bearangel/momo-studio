@@ -443,6 +443,44 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
       targetNodeId: 'node-peer',
     });
   });
+
+  // 整分支终审修复波 S5：hub/index 把事件所属的组交给引擎按组过滤（源码形态由
+  // remote-session-wiring-lock 把守，这里经真实装配锁行为）。
+  it('group.changed 按组过滤：别的组的变更不对未定位绑定发 view.sessions；本组的变更才补查；异形载荷（groupId 非字符串）维持处理全部', async () => {
+    m.viewSessionsResponse = { sessions: [] }; // 对端清单里没有匹配 → 绑定保持未定位（夹具绑定在 g-1）
+    const rec = await bringPeerOnline();
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, VIEW_RPC.sessions).length).toBeGreaterThanOrEqual(1);
+    });
+    // 定位是每会话单飞：上一轮要跑完（不只是请求已发出），下一次补查才会真发请求
+    await settle();
+    await settle();
+    const before = requestsOf(rec, VIEW_RPC.sessions).length;
+    expect(getRemoteBinding(sessionId)!.remoteSessionId).toBeNull();
+    const groupChanged = (payload: Record<string, unknown>): void => {
+      rec.opts.onEvent({ v: 1, kind: 'evt', method: EVT.groupChanged, payload });
+    };
+
+    // 别的组的变更：不补查（过滤前：全部未定位绑定各发一次）
+    groupChanged({ groupId: 'g-other', kind: 'joined', nodeId: 'node-x' });
+    await settle();
+    await settle();
+    expect(requestsOf(rec, VIEW_RPC.sessions).length).toBe(before);
+
+    // 本组的变更：补查一次
+    groupChanged({ groupId: 'g-1', kind: 'joined', nodeId: 'node-peer' });
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, VIEW_RPC.sessions).length).toBe(before + 1);
+    });
+    await settle();
+    await settle();
+
+    // 异形载荷（groupId 不是字符串）：hub/index 不带组 id → 引擎维持处理全部
+    groupChanged({ groupId: 42, kind: 'joined', nodeId: 'node-peer' });
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, VIEW_RPC.sessions).length).toBe(before + 2);
+    });
+  });
 });
 
 // ── 复验残留 D6（hub 1.15 Task 13）：hub 状态载荷带本机协议版本 ──

@@ -168,18 +168,25 @@ describe('hub/index.ts 事件接线', () => {
     expect(block.indexOf('.onNodeOnline(')).toBeGreaterThan(upsertAt);
   });
 
-  it('group.changed：在桥 renderer（bridgeGroupChanged）之后、以 evt.method === EVT.groupChanged 为条件调 onGroupChanged()，包在同步异常守卫里（复验残留 D5，hub 1.15 Task 13）', () => {
+  it('group.changed：在桥 renderer（bridgeGroupChanged）之后、以 evt.method === EVT.groupChanged 为条件调 onGroupChanged(groupId)，包在同步异常守卫里（复验残留 D5，hub 1.15 Task 13）；事件所属的组按「是字符串才带」交给引擎（整分支终审修复波 S5）', () => {
     const bridgeAt = code.indexOf('bridgeGroupChanged(evt, broadcast)');
     expect(bridgeAt).toBeGreaterThanOrEqual(0);
-    const guardAt = code.search(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onGroupChanged\(\)/);
+    const guardAt = code.search(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onGroupChanged\(/);
     expect(guardAt).toBeGreaterThan(bridgeAt);
     // 以 group.changed 事件为条件（不是每个 hub 事件都触发）
     const block = blockAfter(code, 'evt.method === EVT.groupChanged');
     expect(block).not.toBe('');
-    expect(block).toContain('.onGroupChanged()');
-    // 引擎接口上有这个入口、实现里返回的对象带它（接线与实现两头都在）
+    // 守卫包住的那一次调用带着事件所属的组：载荷里的 groupId 是字符串才带（异形载荷不带）
+    expect(block).toMatch(/safelyRunRemoteSessionHook\([^\n]*remoteSessionEngine\(\)\.onGroupChanged\(changedGroupId\)/);
+    expect(block).toMatch(/const changedGroupId = typeof p\.groupId === 'string' \? p\.groupId : undefined;/);
+    // 引擎接口上有这个入口（可选的 groupId 参数）、实现里返回的对象带它（接线与实现两头都在）
     const engineCode = readCode(ENGINE_FILE);
-    expect(engineCode).toMatch(/onGroupChanged\(\):\s*void;/);
+    expect(engineCode).toMatch(/onGroupChanged\(groupId\?: string\): void;/);
+    // 实现体按组过滤：带了 groupId 就跳过别的组的绑定（事件不带时维持处理全部）
+    const implAt = engineCode.indexOf('function onGroupChanged(groupId?: string): void {');
+    expect(implAt).toBeGreaterThanOrEqual(0);
+    const impl = braceBlock(engineCode, engineCode.indexOf('{', implAt));
+    expect(impl).toMatch(/if \(groupId !== undefined && binding\.groupId !== groupId\) continue;/);
     const finalReturnAt = engineCode.lastIndexOf('\n  return {');
     expect(finalReturnAt).toBeGreaterThanOrEqual(0);
     expect(braceBlock(engineCode, finalReturnAt + '\n  return '.length)).toMatch(/(^|\s)onGroupChanged,/);

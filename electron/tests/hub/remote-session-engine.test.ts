@@ -1562,6 +1562,65 @@ describe('onGroupChanged（复验残留 D5：组变更接到引擎）', () => {
     const h = createHarness();
     expect(h.engine.onGroupChanged()).toBeUndefined();
   });
+
+  // 整分支终审修复波 S5：按组过滤。group.changed 带着组 id——此前对全部未定位绑定各发一次
+  // view.sessions（别的组的成员变动与这个绑定无关），被拒退避中的绑定也是来一次组变更就重挂一次。
+  // 事件带 groupId → 只处理绑定行 groupId 相同的绑定；不带（异形载荷 / 旧调用方）→ 维持处理全部。
+  describe('S5：按组过滤', () => {
+    /** 两个未定位绑定分属不同组、对端各自在线 */
+    function twoGroups(): Harness {
+      const h = createHarness({
+        bindings: [
+          makeBinding({ sessionId: 's-a', remoteSessionId: null, groupId: 'g-a', nodeId: 'node-a' }),
+          makeBinding({ sessionId: 's-b', remoteSessionId: null, groupId: 'g-b', nodeId: 'node-b' }),
+        ],
+        onlineNodes: ['node-a', 'node-b'],
+        taskBySession: {
+          's-a': { delegationId: 'd-a', title: '任务甲' },
+          's-b': { delegationId: 'd-b', title: '任务乙' },
+        },
+      });
+      h.listPeerSessions.mockResolvedValue([]);
+      return h;
+    }
+    const queriedGroups = (h: Harness): string[] =>
+      h.listPeerSessions.mock.calls.map(([input]) => input.groupId ?? '').sort();
+
+    it('组 A 变更 → 只有 A 的绑定发 view.sessions；事件不带 groupId → 两个都发', async () => {
+      const grouped = twoGroups();
+      grouped.engine.onGroupChanged('g-a');
+      await drain();
+      // 修复前：全部未定位绑定各发一次 → 2 次
+      expect(grouped.listPeerSessions).toHaveBeenCalledTimes(1);
+      expect(queriedGroups(grouped)).toEqual(['g-a']);
+      expect(grouped.bindings.get('s-b')?.remoteSessionId).toBeNull();
+
+      const ungrouped = twoGroups();
+      ungrouped.engine.onGroupChanged();
+      await drain();
+      expect(ungrouped.listPeerSessions).toHaveBeenCalledTimes(2);
+      expect(queriedGroups(ungrouped)).toEqual(['g-a', 'g-b']);
+    });
+
+    it('已定位且被拒退避中的绑定同样按组过滤：别的组的变更不重挂；本组的变更才重挂', async () => {
+      const h = createHarness({ taskSessions: { 'T-1': 's-1' } }); // 缺省绑定在 g-1
+      await startRejected(h);
+
+      h.engine.onGroupChanged('g-other');
+      expect(h.timers).toHaveLength(1); // 别的组的变更：不重挂
+
+      h.engine.onGroupChanged('g-1');
+      expect(h.timers).toHaveLength(2); // 本组的变更：立即重挂
+      expect(h.timers[1]!.cleared).toBe(false);
+    });
+
+    it('事件不带 groupId（异形载荷）→ 被拒退避中的绑定照旧重挂（维持处理全部）', async () => {
+      const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+      await startRejected(h);
+      h.engine.onGroupChanged(undefined);
+      expect(h.timers).toHaveLength(2);
+    });
+  });
 });
 
 // 验收缺陷 D6（2026-12-27）：协议包 pin 在 1.14 的 studio 接 hub 1.15 时，引擎仍每 500ms 发一次

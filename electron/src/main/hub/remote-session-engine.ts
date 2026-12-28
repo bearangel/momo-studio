@@ -17,7 +17,8 @@
 // 修复波 S2 起是按会话去重的 info——debug 在生产日志里落不进 main.log）、失败日志的桶分开
 //（自动补查与控制前补查各一桶）、自身版本过旧的人话面向用户。
 // 复验残留 D5（hub 1.15 Task 13，2026-12-28）：hub 的 group.changed 接到引擎（onGroupChanged）
-// ——对端退组期间任务跑完、之后才重新入组时没有进度拍，被拒即停的轮询靠它恢复。
+// ——对端退组期间任务跑完、之后才重新入组时没有进度拍，被拒即停的轮询靠它恢复；事件带
+// groupId 时只处理该组的绑定（整分支终审修复波 S5）。
 import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
@@ -108,9 +109,13 @@ export interface RemoteSessionEngine {
    *     hub / 节点上线事件同口径：访问关系刚变，不等）；到点仍被拒就再摘、刷新被拒时刻
    *   - 未定位且未 gone 的绑定：补查一次对端清单（handleUnlocated）
    *   - 其余（没被拒 / 计时器在挂 / gone）不动
+   * 按组过滤（整分支终审修复波 S5）：`groupId` 是事件所属的组——带了就只处理绑定行 groupId
+   * 与它相同的绑定（别的组的成员变动与这个绑定无关，此前对全部未定位绑定各发一次
+   * view.sessions、被拒的绑定来一次组变更就重挂一次）；不带（接线方遇到异形载荷）维持
+   * 处理全部。
    * 同步钩子（与 onHubOnline / onNodeOnline 同形）：端口异常由接线方的守卫兜住。
    */
-  onGroupChanged(): void;
+  onGroupChanged(groupId?: string): void;
   /**
    * 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步）。
    * taskId 是 hub 事件口径的委派 id（端口两种 id 都认——验收缺陷 D1）。
@@ -1014,9 +1019,11 @@ export function createRemoteSessionEngine(
     }
   }
 
-  function onGroupChanged(): void {
+  function onGroupChanged(groupId?: string): void {
     if (destroyed) return;
     for (const binding of ports.listBindings()) {
+      // 按组过滤（整分支终审修复波 S5）：事件带组 id 时只处理该组的绑定
+      if (groupId !== undefined && binding.groupId !== groupId) continue;
       if (binding.gone) continue;
       if (!isLocated(binding)) {
         // 对端清单里可能已经有会话了（组变更前的执行会话）：补查一次，绑上后按热状态同步
