@@ -473,6 +473,13 @@ describe('历史出口不推 direct_body（验收缺陷 D3）', () => {
     expect(olderRes.eventsByMessage[older.system]).toBeUndefined();
     expect(olderRes.eventsByMessage[older.agent]?.map((e) => e.eventType)).toEqual(['text_delta', 'final']);
     expect(Object.values(olderRes.eventsByMessage).flat().filter((e) => e.eventType === 'direct_body')).toEqual([]);
+    // 整分支终审修复波 S9：与上面 buildEventsByMessage 的同组用例对齐——快照路径的断言补对称的两项：
+    // 没有巨型消息时快照表为空（直落行不会被当成快照消息）；压缩快照本身保留 direct_body
+    //（动的只是出口，DB 侧不动——session.events 读它）
+    expect(olderRes.streamSnapshots).toEqual({});
+    const snapshots = getCompactSnapshots([older.owner, older.system]);
+    expect(snapshots.get(older.owner)?.map((e) => e.eventType)).toEqual(['direct_body']);
+    expect(snapshots.get(older.system)?.map((e) => e.eventType)).toEqual(['direct_body']);
   });
 });
 
