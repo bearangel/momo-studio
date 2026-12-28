@@ -11,6 +11,8 @@
 // SESSION_EVENTS_RPC_TIMEOUT_MS / SESSION_CONTROL_RPC_TIMEOUT_MS）。
 // 验收缺陷修复（2026-12-27 Task 11a）：打开即定位与控制前定位（D2，每会话单飞）、标题兜底
 // 只在没有委派 id 时成立（D4）、拉事件被拒即停轮询（D5）、session.* 按自身协议版本预检（D6）。
+// Task 11b（2026-12-28，Task 11a 评审的六条小项）：控制前定位的 rejection 不外溢、同会话 id 的
+// 进度拍也重挂轮询、被拒即停多认版本门的三个码、定位无候选留 debug、自身版本过旧的人话面向用户。
 import { randomUUID } from 'node:crypto';
 import type {
   RemoteBindingPatch,
@@ -96,6 +98,7 @@ export interface RemoteSessionEngine {
   /**
    * 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步）。
    * taskId 是 hub 事件口径的委派 id（端口两种 id 都认——验收缺陷 D1）。
+   * 对端会话没换的进度拍也不空手：重挂一次轮询计时器（幂等）——被拒即停之后的恢复入口之一。
    */
   onProgress(taskId: string, remoteSessionId: string): Promise<void>;
   /**
@@ -170,9 +173,11 @@ const EVENTS_REJECTED_STOP_CODES: ReadonlySet<string> = new Set([
  * 自身协议版本过旧的人话（验收缺陷 D6）：本机协议包 < 1.15 时 session.* 一律不发——
  * pin 未升的那段窗口里（旧 studio 接新 hub）发出去的每个请求都会被拒，此前提示说的是
  * 「对方节点或 hub 版本过旧」，把原因归错了边。
+ * 文案面向最终用户（Task 11a 评审 E6）：对用户来说「协议包版本」等价于「应用版本」——
+ * 只说升级应用，不带版本号与技术字样（具体版本在关于页与日志里查）。
  */
-export function remoteOwnVersionTooOldText(ownProtoVer: string): string {
-  return `客户端协议包版本过旧（${ownProtoVer}），需升级到 1.${SESSION_RPC_REQUIRED_MINOR} 及以上`;
+export function remoteOwnVersionTooOldText(): string {
+  return '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
 }
 
 function errorSummary(err: unknown): string {
@@ -778,7 +783,7 @@ export function createRemoteSessionEngine(
     // 自身协议版本预检（验收缺陷 D6）排最前：本机可知的定论、不花往返——版本过旧时
     // session.* 发出去必被拒，不必先白跑一次定位
     if (!ownSupportsSessionRpc()) {
-      throw new Error(remoteOwnVersionTooOldText(ports.ownProtoVer()));
+      throw new Error(remoteOwnVersionTooOldText());
     }
     let binding = ports.getBinding(sessionId);
     if (binding === null) {

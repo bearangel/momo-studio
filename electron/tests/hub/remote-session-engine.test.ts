@@ -1127,8 +1127,10 @@ describe('被拒即停（验收缺陷 D5）', () => {
 // 验收缺陷 D6（2026-12-27）：协议包 pin 在 1.14 的 studio 接 hub 1.15 时，引擎仍每 500ms 发一次
 // 必被拒的 session.events。修法：session.* 发出前按自身协议版本预检——同步轮直接跳过、
 // 不挂计时器，send / stop 回人话。文案钉字面值（不引用实现，免得常量缺失时断言空转）。
+// Task 11a 评审 E6：文案改成面向用户的「升级应用」——对最终用户来说「协议包版本」等价于
+// 「应用版本」，不带版本号与技术字样。
 describe('自身协议版本预检（验收缺陷 D6）', () => {
-  const OWN_TOO_OLD_TEXT = '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上';
+  const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
   const OWN_OLD = {
     ownProtoVer: '1.14.0',
     // 夹具里 hub 与对端都是 1.15（缺省）——只有自身旧
@@ -1156,10 +1158,21 @@ describe('自身协议版本预检（验收缺陷 D6）', () => {
     expect(h.timers.every((t) => t.cleared)).toBe(true);
   });
 
-  it('自身 1.14：send / stop 回人话「客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上」、零 hubRequest 零落库', async () => {
+  it('自身 1.14：send / stop 回人话「当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用」（逐字；不带版本号与「协议包」）、零 hubRequest 零落库', async () => {
     const h = createHarness(OWN_OLD);
-    await expect(h.engine.send('s-1', '你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
-    await expect(h.engine.stop('s-1')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+    const rejectionOf = (p: Promise<unknown>): Promise<Error> => p.then(
+      () => {
+        throw new Error('应当拒绝');
+      },
+      (err: unknown) => err as Error,
+    );
+    const sendErr = await rejectionOf(h.engine.send('s-1', '你好'));
+    const stopErr = await rejectionOf(h.engine.stop('s-1'));
+    // 修复前：message 是「客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上」→ 逐字断言红
+    expect(sendErr.message).toBe(OWN_TOO_OLD_TEXT);
+    expect(stopErr.message).toBe(OWN_TOO_OLD_TEXT);
+    expect(sendErr.message).not.toMatch(/\d+\.\d+/);
+    expect(sendErr.message).not.toContain('协议包');
     expect(h.hubRequest).not.toHaveBeenCalled();
     expect(h.insertOwnMessage).not.toHaveBeenCalled();
     expect(h.timers).toHaveLength(0);

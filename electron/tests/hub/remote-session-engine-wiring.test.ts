@@ -346,7 +346,8 @@ describe('D2：打开即定位、未定位时发言先定位', () => {
 });
 
 describe('D6：自身协议版本预检经生产装配', () => {
-  const OWN_TOO_OLD_TEXT = '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上';
+  // Task 11a 评审 E6：文案改成面向用户的「升级应用」，不带版本号与「协议包」字样（钉字面值）
+  const OWN_TOO_OLD_TEXT = '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用';
 
   it('生产端口的 ownProtoVer 返回协议包的 PROTOCOL_VERSION（pin 一升预检自动放行，不写死数字）', () => {
     const makePorts = () =>

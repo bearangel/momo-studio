@@ -884,9 +884,9 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     engine.onViewed(masterId, true);
     await new Promise<void>((resolve) => setImmediate(resolve));
     await expect(engine.send(masterId, '发言')).rejects.toThrow(
-      '客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上',
+      '当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用',
     );
-    await expect(engine.stop(masterId)).rejects.toThrow('客户端协议包版本过旧');
+    await expect(engine.stop(masterId)).rejects.toThrow('当前 Momo Studio 版本过旧');
     await expect(engine.syncForward(masterId)).resolves.toBe(0);
 
     expect(eventsCalls).toHaveLength(0);
