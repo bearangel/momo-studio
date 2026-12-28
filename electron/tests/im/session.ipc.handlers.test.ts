@@ -1308,6 +1308,31 @@ describe('session:getMessageEvents（展开懒拉通道，2026-12-27 Task 6）',
     expect(res.events.some((e) => e.eventType === 'final')).toBe(true);
     expect(res).not.toHaveProperty('streamSnapshots');
   });
+
+  // 整分支终审修复波 S8：直落行走这条通道应得空数组——owner / system 行只有一条 direct_body
+  //（只为远端通道服务，主节点经 session.events 复制时靠它取行正文；验收缺陷 D3），本机展开
+  // 懒拉不该把它带回渲染层（聚合器对它没有分支，带回去就是空气泡 +「处理中」）。
+  // handler 内部调 buildEventsByMessage：批量的 wire 投影把它整条剔除、投影后为空。
+  it('owner 行只有一条 direct_body → 应答 events 为空数组（不含 direct_body、不含正文）', async () => {
+    const ownerRow: MessageRow = { ...msgRow, sender: 'owner', body: '任务书正文' };
+    messagesRepoMocks.getMessage.mockReturnValueOnce(ownerRow);
+    eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map([['msg-1', 1]]));
+    eventsRepoMocks.listEventsForMessages.mockReturnValueOnce(
+      new Map([[
+        'msg-1',
+        [
+          {
+            id: 'evt-direct', messageId: 'msg-1', seq: 0, eventType: 'direct_body',
+            payload: { body: '任务书正文' }, createdAt: 1,
+          },
+        ],
+      ]]),
+    );
+    const res = await ipcHandlers.get('session:getMessageEvents')!({} as never, 'msg-1');
+    expect(res).toEqual({ events: [] });
+    expect(JSON.stringify(res)).not.toContain('direct_body');
+    expect(JSON.stringify(res)).not.toContain('任务书正文');
+  });
 });
 
 describe('生产端快照 coveredThroughSeq 读序锁（2026-12-27 Task 6 修复轮 1）', () => {
