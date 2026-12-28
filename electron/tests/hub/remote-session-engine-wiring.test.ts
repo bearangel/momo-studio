@@ -423,12 +423,14 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
     expect(eventsCalls()).toBe(sinceQuiet); // 停了：一个轮询周期内没有新请求
 
     // 对端重新入组（任务在退组期间已跑完——没有进度拍）：hub 广播 group.changed
+    //（整分支终审修复波 S6：夹具字面量对齐协议——GroupChangedEvent.kind 是
+    // 'joined' | 'left' | 'leaderChanged' | 'bound'，没有 'memberJoined' 这个值）
     m.rejectEvents = false;
     rec.opts.onEvent({
       v: 1,
       kind: 'evt',
       method: EVT.groupChanged,
-      payload: { groupId: 'g-1', kind: 'memberJoined', nodeId: 'node-peer' },
+      payload: { groupId: 'g-1', kind: 'joined', nodeId: 'node-peer' },
     });
 
     // 修复前：group.changed 只桥给 renderer、引擎没有入口 → 轮询不恢复 → 3 秒内没有新请求（红）
