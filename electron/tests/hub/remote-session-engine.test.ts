@@ -2298,34 +2298,38 @@ describe('destroy', () => {
 });
 
 describe('send / stop（远端会话发言与停止）', () => {
-  const PRECHECK_CASES: Array<[string, (h: Harness) => void, string]> = [
-    ['没有绑定行', (h) => h.bindings.clear(), REMOTE_SESSION_ERROR_TEXT.notReady],
+  // 第四元 = 预检结束后 timers 的条数。除「未定位」外的用例一处计时器都不该建（从没建过）；
+  // 「未定位」会先定位一次（验收缺陷 D2：清单里没有匹配才落到这里）——定位经 waitWithTimeout
+  // 建一个 3 秒上限计时器、随定位返回即摘，所以那一例恰有一条且已摘
+  const PRECHECK_CASES: Array<[string, (h: Harness) => void, string, number]> = [
+    ['没有绑定行', (h) => h.bindings.clear(), REMOTE_SESSION_ERROR_TEXT.notReady, 0],
     [
-      // 验收缺陷 D2 之后：未定位会先定位一次（清单里没有匹配才落到这里）——3 秒上限计时器随
-      // 定位返回即摘，所以下面断言的是「没有还挂着的计时器」而不是「从没建过计时器」
       '未定位（remoteSessionId 为空、清单里也没有匹配）',
       (h) => h.bindings.set('s-1', makeBinding({ remoteSessionId: null })),
       REMOTE_SESSION_ERROR_TEXT.notReady,
+      1,
     ],
-    ['hub 不在线', (h) => h.setHubState('disconnected'), REMOTE_SESSION_ERROR_TEXT.offline],
-    ['对端不在线', (h) => h.onlineNodes.delete('node-a'), REMOTE_SESSION_ERROR_TEXT.offline],
+    ['hub 不在线', (h) => h.setHubState('disconnected'), REMOTE_SESSION_ERROR_TEXT.offline, 0],
+    ['对端不在线', (h) => h.onlineNodes.delete('node-a'), REMOTE_SESSION_ERROR_TEXT.offline, 0],
     [
       'gone',
       (h) => h.bindings.set('s-1', makeBinding({ gone: true })),
       REMOTE_SESSION_ERROR_TEXT.gone,
+      0,
     ],
-    ['hub 协议 1.14', (h) => h.setHubProtoVer('1.14.0'), REMOTE_SESSION_ERROR_TEXT.oldVersion],
-    ['hub 协议 null', (h) => h.setHubProtoVer(null), REMOTE_SESSION_ERROR_TEXT.oldVersion],
+    ['hub 协议 1.14', (h) => h.setHubProtoVer('1.14.0'), REMOTE_SESSION_ERROR_TEXT.oldVersion, 0],
+    ['hub 协议 null', (h) => h.setHubProtoVer(null), REMOTE_SESSION_ERROR_TEXT.oldVersion, 0],
     [
       '对端协议已知且 < 1.15',
       (h) => h.setPeerProtoVer('1.14.0'),
       REMOTE_SESSION_ERROR_TEXT.oldVersion,
+      0,
     ],
   ];
 
   it.each(PRECHECK_CASES)(
-    'send 预检：%s → 抛人话、hubRequest 未被调、无落库',
-    async (_label, mutate, text) => {
+    'send 预检：%s → 抛人话、hubRequest 未被调、无落库、计时器条数如约',
+    async (_label, mutate, text, expectedTimers) => {
       const h = createHarness();
       mutate(h);
       await expect(h.engine.send('s-1', '你好')).rejects.toThrow(text);
@@ -2334,7 +2338,8 @@ describe('send / stop（远端会话发言与停止）', () => {
       expect(h.pushMessageRow).not.toHaveBeenCalled();
       expect(h.touchSession).not.toHaveBeenCalled();
       expect(h.applyTitle).not.toHaveBeenCalled();
-      expect(h.timers.filter((t) => !t.cleared)).toHaveLength(0);
+      expect(h.timers).toHaveLength(expectedTimers);
+      expect(h.timers.every((t) => t.cleared)).toBe(true);
     },
   );
 
@@ -2482,12 +2487,14 @@ describe('send / stop（远端会话发言与停止）', () => {
   });
 
   it.each(PRECHECK_CASES)(
-    'stop 预检：%s → 抛人话、hubRequest 未被调',
-    async (_label, mutate, text) => {
+    'stop 预检：%s → 抛人话、hubRequest 未被调、计时器条数如约',
+    async (_label, mutate, text, expectedTimers) => {
       const h = createHarness();
       mutate(h);
       await expect(h.engine.stop('s-1')).rejects.toThrow(text);
       expect(h.hubRequest).not.toHaveBeenCalled();
+      expect(h.timers).toHaveLength(expectedTimers);
+      expect(h.timers.every((t) => t.cleared)).toBe(true);
     },
   );
 
