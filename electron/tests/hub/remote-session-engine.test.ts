@@ -1430,6 +1430,33 @@ describe('onGroupChanged（复验残留 D5：组变更接到引擎）', () => {
     expect(h.listPeerSessions).not.toHaveBeenCalled();
   });
 
+  it('被拒时刻还在、计时器已重挂的绑定也走到被拒分支 → 幂等：不重复挂、不摘在挂的、不多发请求', async () => {
+    // 被拒时刻要到一轮同步全部成功才清：再次查看已经重挂计时器，而这一轮以非「被拒即停」
+    // 的码失败（node_offline——计时器保留）→ 计时器在挂、rejectedAt 仍在。onGroupChanged
+    // 会进它的被拒分支，行为靠 armPollingIfHot 的「计时器在挂」幂等兜住（不是「这种绑定
+    // 不会走到这里」）
+    const h = createHarness();
+    await startRejected(h);
+    h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('node_offline', '对端节点不在线'));
+    h.engine.onViewed('s-1', true); // 再次查看：重挂计时器 + 同步一轮（以 node_offline 失败）
+    await drain();
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+
+    h.hubRequest.mockResolvedValue(makePage([3], { hasMore: false })); // 之后 hub 恢复
+    h.engine.onGroupChanged();
+
+    expect(h.timers).toHaveLength(2); // 没有第三条计时器
+    expect(h.timers[1]!.cleared).toBe(false); // 在挂的没被摘掉
+    expect(h.hubRequest).toHaveBeenCalledTimes(2); // 没有多发请求——到点由在挂的计时器发
+
+    h.timers[1]!.fn();
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(3);
+    expect(h.bindings.get('s-1')!.lastRemoteSeq).toBe(3);
+  });
+
   it('入口形状与 onHubOnline / onNodeOnline 同形：同步返回 undefined（hub 事件分发里的同步钩子，不产生需要接住的 rejection）', () => {
     const h = createHarness();
     expect(h.engine.onGroupChanged()).toBeUndefined();

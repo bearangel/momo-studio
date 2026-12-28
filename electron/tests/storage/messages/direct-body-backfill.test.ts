@@ -208,6 +208,9 @@ describe('叶子纪律（源码读取型）', () => {
     );
     const specs = [...src.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((m) => m[1]!);
     expect(specs.sort()).toEqual(['../db', './events-repo']);
+    // 裸副作用导入（import 'x';，没有 from 子句——上面的 from 正则抓不到）同样不许：
+    // 它也把被导入模块拉进静态图
+    expect(src).not.toMatch(/^\s*import\s+['"]/m);
     // 不得有动态 import / require（叶子的依赖面必须是静态可见的）
     expect(src).not.toMatch(/\bimport\s*\(/);
     expect(src).not.toMatch(/\brequire\s*\(/);

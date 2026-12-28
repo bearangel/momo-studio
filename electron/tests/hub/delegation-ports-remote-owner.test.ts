@@ -197,11 +197,12 @@ describe('registerRemoteOwner 登记后补直落行事件（复验缺陷 D8）',
   });
 
   // 「只在首次登记时补」的守卫：已登记的会话，挂钩从登记起就覆盖它——行一落库、
-  // direct_body 已进了事件缓冲（50ms 批落盘）。此时若再按「库里零事件」补一条，缓冲
-  // 到点落盘会撞 UNIQUE(message_id, seq)——缓冲对非外键失败是「保留 pending 重试」，
-  // 此后全应用的事件都落不了盘。重启后的再次接管（adoptDraftExecution 续跑）会再登记
-  // 一次，正是这条路径。
-  it('已登记的会话再次登记（重启后的再次接管）→ 不再补：缓冲里待落盘的 direct_body 照常落盘、不撞 UNIQUE', () => {
+  // direct_body 已进了事件缓冲（50ms 批落盘）。此时若再按「库里零事件」补一条，会和
+  // 缓冲里那条待落盘的挂钩事件重复：同一条消息线上有两份 direct_body（缓冲落盘时才按
+  // MAX(seq)+1 算 seq，落成 seq 1——不会撞 UNIQUE）。重启后的再次接管（adoptDraftExecution
+  // 续跑）会再登记一次，正是这条路径。本用例锁的是「再次登记不多补一条」；末尾的 flush /
+  // error 断言只是顺带证明缓冲照常落盘。
+  it('已登记的会话再次登记（重启后的再次接管）→ 不再补：不给缓冲里待落盘的 direct_body 多补一份', () => {
     seedWorkspace('ws-1');
     const session = insertSession({ workspaceId: 'ws-1', title: '执行会话' });
     const ports = makePorts();
@@ -220,9 +221,11 @@ describe('registerRemoteOwner 登记后补直落行事件（复验缺陷 D8）',
 
     ports.registerRemoteOwner!({ sessionId: session.id, ...OWNER_INPUT }); // 再次登记
 
-    // 没有多补出一条：缓冲照常落盘成功（撞 UNIQUE 会保留 pending、flush 返回 false 并记 error）
+    // 不多补一条（本用例的锁）：此刻库里仍然零事件——只有缓冲里那一条在等落盘
+    //（去掉守卫：这里已有一条补写的 seq 0 → 红）
     expect(eventsOf(row.id)).toEqual([]);
     expect(getEventBuffer().pendingCount()).toBe(1);
+    // 顺带证明：缓冲照常落盘，落成该消息的第 0 条（守卫在，没有第二份）、不记 error
     expect(getEventBuffer().flush()).toBe(true);
     expect(eventsOf(row.id)).toEqual([
       { event_type: 'direct_body', seq: 0, payload_json: JSON.stringify({ body: '发起方插话' }) },
