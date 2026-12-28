@@ -176,6 +176,41 @@ describe('read_task_progress', () => {
     expect(events[1]!.eventType).toBe('tool_call_start');
   });
 
+  // Task 11b 评审 F6（步 1 遗留的 direct_body 副作用）：登记会话的 owner / system 直落行落库后
+  // 恰有一条 direct_body 事件（只为远端通道服务）。read_task_progress 是 readTaskProgress 的唯一
+  // 消费者，把它倒进工具结果是重复正文的噪音——函数里滤掉；其它事件照常。
+  it('含 direct_body 的任务会话：读出的进度里没有它，其它事件照常（Task 11b 评审 F6）', async () => {
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: 'T-direct',
+      creatorUserId: '@owner:home',
+    });
+    transitionTaskStatus(t.id, 'assigned');
+    transitionTaskStatus(t.id, 'in_progress', { executionSessionId: '!room:home' });
+    // 任务书（直落行）：只有一条 direct_body
+    const owner = insertMessage({
+      sessionId: '!room:home',
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '任务书正文',
+      taskId: t.id,
+    });
+    insertEvent({ messageId: owner.id, seq: 0, eventType: 'direct_body', payload: { body: '任务书正文' } });
+    const agent = insertMessage({
+      sessionId: '!room:home',
+      sender: '@bot:home',
+      eventType: 'm.room.message',
+      body: '',
+      taskId: t.id,
+    });
+    insertEvent({ messageId: agent.id, seq: 0, eventType: 'text_delta', payload: { delta: '进度正文' } });
+
+    const events = await readTaskProgress(t.id);
+    // 修复前：['direct_body', 'text_delta'] → 红
+    expect(events.map((e) => e.eventType)).toEqual(['text_delta']);
+    expect(JSON.stringify(events)).not.toContain('任务书正文');
+  });
+
   it('task 还没有 execution_room 返回空数组', async () => {
     const t = insertTask({
       workspaceId: 'ws1',

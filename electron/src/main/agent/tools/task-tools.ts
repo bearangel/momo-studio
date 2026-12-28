@@ -173,6 +173,10 @@ export async function readTaskHistory(taskId: string): Promise<MessageRow[]> {
  *
  * 排序：按 createdAt 升序；同一 message 内 events 自身已按 seq 升序，
  *   跨 message 时按 createdAt 拼接即可。
+ *
+ * direct_body 不在其中（Task 11b 评审 F6）：它是步 1 给登记会话的 owner / system 直落行
+ * 追加的那一条事件（只为远端通道服务，载荷就是行正文）——倒进工具结果是重复正文的噪音。
+ * 本函数的生产消费者只有 read_task_progress 工具一处（无续跑 / 回放依赖），所以在函数里滤。
  */
 export async function readTaskProgress(taskId: string): Promise<MessageEventRow[]> {
   const task = getTask(taskId);
@@ -183,7 +187,10 @@ export async function readTaskProgress(taskId: string): Promise<MessageEventRow[
     .all(taskId) as Array<{ id: string }>;
   const allEvents: MessageEventRow[] = [];
   for (const m of msgIds) {
-    allEvents.push(...listEventsByMessage(m.id));
+    for (const ev of listEventsByMessage(m.id)) {
+      if (ev.eventType === 'direct_body') continue;
+      allEvents.push(ev);
+    }
   }
   return allEvents.sort((a, b) => a.createdAt - b.createdAt);
 }
