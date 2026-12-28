@@ -6,6 +6,48 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 远端会话 hub 1.15 配套（2026-12-27 / 28）
+
+依据 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md` 与 `docs/plans/2026-12-27-remote-session-hub-1.15.md`（studio 分支 `feat/remote-session-hub-1.15`；hub 侧的改动在 momo-hub 仓的本地分支 `feat/session-rpc-1.15`，协议 1.15.0，未发版）。
+
+### 改动
+
+- **子节点事件页按序列化字节做四层预算**（`hub/session-page-budget.ts`，叶子）：单条事件 > 2 MiB 线上换占位载荷、消息头正文 > 512 KiB 截断并带 `bodyTruncated`、整页 > 2.5 MiB 从尾部丢事件、成员清单 > 64 截断——按构造任何一页 < 3 MiB（以成员名等短字符串为前提；hub 的 WS 上限提到 4 MiB）。游标三条规则：没丢事件取原始最大序号；丢了尾部事件取最后返回事件的原始序号；线上事件为空取原始最大序号。
+- **子节点核对请求方**：hub 转发时把发起方写进载荷（`fromNodeId`），子节点核对它等于登记的 owner，不等回 `not_found`（同码不泄露）；不匹配经 `onRequesterMismatch` 留一条不带正文的 warn。
+- **平行草稿接管执行时登记远端会话所有者**，并给「先落库、还没有事件」的 owner / system 直落行补 `direct_body`（`adoptDraftExecution`；叶子 `storage/messages/direct-body-backfill.ts`，启动回填改调同一叶子）——步 1 的缺陷：此前只有重启回填才补，peer 组草稿的远端会话在真机上一打开就被标 `gone` 且不可恢复，主节点副本还缺任务书行。
+- **引擎的请求超时按方法抬高**：`session.events` 90 秒、`session.send / stop` 75 秒（= 协议里的 hub 转发超时 30 / 15 秒 + 60 秒余量，按协议常量推导不写死数字）；此前是 10 秒缺省，慢链路上大页永远追不平。
+- **协议镜像对齐 1.15**：六个常量（四个线上上限 + 两个转发超时）、请求类型的 `fromNodeId?`、消息头的 `bodyTruncated?`；协议包同步锁 `tests/hub/session-wire-sync.test.ts`（pin ≥ 1.15 且缺导出即红，升 pin 后自动生效）。
+- **真机验收查出的主节点定位链缺陷（步 1 已合入 main 的缺陷，双节点真机验收首次暴露）**：进度拍定位传委派 id 而端口按本地任务 id 查（真机上恒 null）→ 端口认得两种 id；任务先结束再打开不定位、发言无自愈 → 打开与发送即定位；标题兜底跨任务错绑 → 只在不知道委派 id 且恰一候选时成立；被拒不退避 → 停轮询 + 10 秒最小间隔，hub 的 `group.changed` 接到引擎；旧 pin 下每 500ms 发被拒请求 → `session.*` 发出前按自身协议版本预检；hub 状态载荷带 `clientProtoVer`、渲染层能力判定认得自身版本——自身过旧时直发禁用，**外派未结束任务仍可经 `task.steer` 发补充指令**（占位如实说明），送不到才提示「当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用」（终审修复波 A25：pin 窗口里不丢现行 main 已有的降级能力）。
+- **本机渲染层出口不再推 `direct_body`**（`projectEventsForWire` 批级剔除，`MessageBubble` 对 owner / system 行加防御）——步 1 的回归：子节点本机看执行会话，任务书 / 发起方插话是空气泡 + 永远「处理中」。同根收口：会话导出的 `endedAt` 不看 `direct_body`（用户行不再多出「（跨 0 秒）」后缀）、`read_task_progress` 不把它倒给 agent。
+
+- **把 `main@4dedc0e4` 并入分支**（沙箱权限模型 Phase 1 alpha.108 + 流式事件第五批）：`im/events-pruning` 两处冲突按两边保留解决，并把「投影后为空省略 key」补到 main 第五批新增的 `buildWireEventsAndSnapshots` 两个出口——合并后 `session:getMessages` / `loadOlder` 实际走的是这个新函数，不补的话带 `direct_body` 的直落行会以「零事件的流」回到渲染层（语义冲突，git 不报；新用例的变异证据：两个出口还原成 main 的写法 → `expected [] to be undefined`）。
+- **整分支终审修复波**：「对端清单里没有匹配的会话」改按会话去重的 `info`（此前 `debug`，生产日志里不出现）；`onGroupChanged` 只处理该组的绑定；换对端会话时清 `rejectedAt`；登记所有者经 `registerRemoteOwnerSafely`（抛错只 warn，不再能打断委派流）；自身过旧时不露停止按钮；一批源码读取型锁与用例补齐（单行投影的生产调用点恰 1 处、`session:getMessageEvents` 对直落行、版本门槛常量同值、页预算 `break` 分支、`MessageBubble` system 半边、叶子纪律锁不留空白的导入形态）。
+
+### 防线
+
+- 页预算：`tests/hub/session-page-budget.test.ts`（代理对截断、恰好 2.5 MiB、只剩一条不丢且 < 3 MiB；14 个单点变异全杀）+ 应答器接线用例（按主节点真实拉法循环到 `hasMore` 假、游标每页前进）。
+- 请求方核对：三个方法 × 三种情形同码同文、fail-closed、回环负例（填错的 `fromNodeId` → 游标不推进、`gone`）。
+- 草稿接管：接管拍后恰登记一次且补出任务书的 `direct_body`、再次登记不多补一条；`m2-integration` 在真端口 + 真库上断言登记落表。
+- 超时与定位：假计时器下 hub 转发超时内返回的页不算超时、到 90 秒才按超时收尾；`tests/hub/remote-session-engine-ports.test.ts` 把「本地 id ≠ 委派 id」写成断言（进程内测试两边同一个 id 测不出的那条）；被拒 10 秒内的 5 拍进度只发 1 次请求；组变更后清退避重挂（真实装配用例）。
+- 渲染层出口：主进程 4 条（含真挂钩 → 真缓冲 → 投影 → 假窗口整链）+ 渲染层 owner / system 各一条防御锁；历史四个出口（含 `buildWireEventsAndSnapshots`）经 `putWireEvents` 的「生产端聚合快照出口」用例。
+- 自身过旧的降级：store 10 条（可 steer → `task.steer` 一次、`session.send` 零次、组清单零次往返；不可 steer / 对端离线 / hub < 1.12 / 带引用 → 人话拒绝）、`MentionInput` 8 条、停止按钮 2 条，另 `remote-session.test.ts` 的判定单测与「store 与 MentionInput 都经 `remoteSteerCapable`」的源码锁（变异：store 回到无条件抛 → 4 红；`steerPossible` 加回自身门槛 → 3 红）。
+
+### 验证
+
+- 双节点真机验收（`momo-acceptance`；本地 hub〔分支构建〕+ 两个隔离 studio 实例 + mock 模型 + 协议包编译产物临时换入，三轮；第四轮见下方 Task 15）：首轮 13 点 pass 11 / fail 2（hub 本稿范围逐项成立；两条 fail 是步 1 主节点定位链在真实拓扑下走不通，共 7 条缺陷 3 P1 / 1 P2 / 3 P3）→ 修复后复验 pass 6 / fail 1（D1 / D2 / D3 判收，新查 D8 与两条残留）→ 再修复后三点复验 **pass 5 / fail 0、残留 0**（D6 那一点验的是 A24 的禁用形态；终审修复波按 A25 改为保留 steer 降级后以单测为准）。报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/`（`report.md` + `report-recheck.md`；gitignored）。验收口径：隔离 profile 未做真实镜像——建任务弹窗的「执行位置」被镜像前置守门挡住，lf 委派与平行草稿经弹窗提交的同一 IPC 落点提交、B「安排」草稿经指派框「确定」的同一串 IPC；接入 hub / 建组首轮走界面、后两轮走 IPC；「先镜像再从弹窗外派」这条界面路径未验。
+- 整分支终审（2026-12-28，把 `main@4dedc0e4` 并入分支后按领域切五路）：四路代码终审都是「可以合并」——**0 Critical / 3 Important / 36 Minor**（四路代码终审合计 0 / 2 / 36——hub 仓 0 / 0 / 7、A1 主节点引擎 0 / 1 / 8、A2 子节点侧 0 / 0 / 10、B 渲染层与出口 0 / 1 / 11；另 1 条 Important 是并入 main 时发现的语义冲突 A26）；三条 Important：pin 窗口里 steer 降级消失（A25——hub 0.7.8 发版与 pin 升级都待负责人，窗口期里用户没有可升的版本，一刀切禁用是相对现行 main 的能力回退）、「对端清单里没有匹配的会话」记 `debug`、生产日志里不出现（改按会话去重的 `info`）、合并 main 时 git 不报的语义冲突（A26）。修复波一个实现者一次做完：studio `c4a3ea00..8dfde417`（18 个提交）+ hub `a44a3ed..0352f23`（2 个只动测试的提交）；范围内复审：全部已修、无新的 Critical / Important 问题（S1–S19、H1–H2 逐条到位，H3 无需改动；残留一条过期注释与一条版式 nit 由控制者订正 `976b0ca8`，只动注释）；S1 的界面证据（Task 15，`momo-acceptance`；隔离实例 + mock 模型 + 修复后构建 `8dfde417` 直启，2026-12-28）：pass 7 / fail 1 / blocked 0 / n-a 0——任务书的五个点位全过：15.1 pin 窗口里外派未结束任务的远端会话输入框可写、占位逐字 = `REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT`（`composer-remote-ownoldsteer`）、无停止按钮，发送经 `task.steer` 送达、A 零 `session.*`（明暗各一张截图）；15.2 非外派 / 任务已终态的会话禁用并占位自身话术；15.3 可 steer 但对端离线 → 禁用；15.4 1.15 直发冒烟（占位恢复正常、发言得到回复）；15.5 两条回归冒烟（「B 先跑完再打开」「退组期间任务跑完再入组自动恢复」）。加测子点查出 **D9（P2）**：发起方验收之后远端会话的输入框仍是「可 steer」形态（会话摘要不随任务终态重拉——10 秒后、切走再切回都不变），发言被 hub 以 conflict 拒绝「任务当前状态为 done，不可补充指令」——现行 main 在 hub 过旧时的 steer 降级同形（A24 的一刀切禁用只是盖住了它）、升到 1.15 后不可见；记 §9 已知限制与另立项候选。证据 `evidence-recheck-15/`（239 个文件、22 张截图）。
+- 门禁（2026-12-28 在合并结果 `c4a3ea00` 上取数——先把 `main@4dedc0e4` 并入分支〔沙箱权限模型 Phase 1 alpha.108 + 流式事件第五批〕，`im/events-pruning` 两处冲突按两边保留解决，并把 D3 的「投影后为空省略 key」补到 main 新增的 `buildWireEventsAndSnapshots` 两个出口〔语义冲突，git 不报；新用例变异证据：两个出口还原成 main 的写法 → `expected [] to be undefined`〕；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 863 文件 / 10989 用例〔860 文件 / 10965 用例通过，3 文件 / 24 用例跳过（20 条平台条件 + `session-wire-sync` 在当前 pin 下 4 条）；零失败〕；renderer 338 文件 / 5757 用例全绿；导入环 `38 / 8 / 3 / 2`；分支相对 main 改动的 20 个 electron 测试文件手工 eslint 0；真实库只读核对前后一致、无孤儿 worker。合并前基线（`d5cd114f`，未并入 main）：electron 850 文件 / 10775 用例〔847 文件 / 10751 用例通过，零失败〕、renderer 338 文件 / 5700 用例全绿。**终审修复波之后的最终门禁（2026-12-28 在 `8dfde417` 上取数——已把 `main@4dedc0e4` 并入分支、含整分支终审修复波；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 863 文件 / 11005 用例〔860 文件 / 10981 用例通过，3 文件 / 24 用例跳过（20 条平台条件 + `session-wire-sync` 在当前 pin 下 4 条）；零失败〕；renderer 338 文件 / 5774 用例全绿；导入环 `38 / 8 / 3 / 2`；分支相对 main 49 文件 / +6944 −327；分支改动的 21 个 electron 测试文件手工 eslint 0 problems；真实库只读核对前后一致、无孤儿 worker；其后只有文档提交**
+
+### 已知限制与待负责人
+
+- **studio 分支尚未合回 main、未推送**：已把 `main@4dedc0e4` 并入、门禁全绿；合入与推送由负责人决定，最好与 hub 0.7.8 发版、pin 升级同批。
+- **hub 未发版、studio 未升 pin**：studio 节点在 hello 里报 1.14.0，引擎按自身版本不发 `session.*`——远端会话只能看旧里程碑行、不能直发；外派未结束任务仍可经 `task.steer` 发补充指令（与现行 main 持平）。**合并进 main 不等于发版——pin 升级前从 main 打的 alpha 包就是这个形态**；hub 0.7.8 的发版与 pin 升级最好同批落地，由负责人安排。
+- **hub 的 WS 上限 1 → 4 MiB 是安全参数变化**（hub 仓 CHANGELOG 0.7.8 已点名），请负责人知悉。
+- 「studio 请求超时恒高于 hub 转发超时」只对协议缺省值成立；余量 60 秒盖不到更慢的链路（studio 先超时——不推进游标、下轮重试，安全）。
+- `view.sessions` 只取首页 50 条、`tasks.delegation_id` 无索引、对端离线 + 主节点重启后胶囊显示短 id（D7）、被拒即停后界面无提示、`bodyTruncated` 在主节点不显示、send / stop 的 75 秒对半开连接等待变长、外派任务转终态后 pin 窗口里的远端会话输入框要到会话列表重拉才切回禁用（其间发言被 hub 以 conflict 拒绝并显示人话——Task 15 的 D9，现行 main 同形）——见设计 §9。
+- hub 现在会按请求产出并缓存多 MiB 的出向帧，在途转发没有数量上限 / 背压；hub 仓的 `tests/` 不在 typecheck / lint 覆盖面内（既有测试 30 条类型错误）——请负责人知悉，另立项候选见设计 §9；Windows 实机与真实模型未验（四轮验收都是 macOS + mock 模型）。
+- 步 2 / 步 3 的 hub 方法等它们在 studio 侧实现时再加；`session.open` 的授权锚未定。
+
 ## [未发布] — 远端会话 · 步 1「看与说」（alpha.107 打包；2026-12-27）
 
 依据 `docs/specs/2026-12-25-remote-session-parity-design.md`（附录 B 实施期换道「数据通道从帧改为原始事件复制」、附录 B5 执行期裁定 82 条）与 `docs/plans/2026-12-25-remote-session-parity-step1.md`（分支 `feat/remote-session-parity`，快进合入 main）。
@@ -34,7 +76,7 @@
 
 ### 已知限制与待负责人
 
-- **hub 1.15 尚未发布**：hub 不透传 `session.*`，远端会话在真机上恒只读；真机验收（隔离实例界面、长会话首同步超 3 秒后的时间线顺序、被看着的大会话期间子节点主进程 CPU、对端离线时的头部胶囊节点名、Windows 实机）待 hub 1.15 之后做。
+- **hub 1.15 尚未发布**：hub 不透传 `session.*`，远端会话在真机上恒只读；真机验收（隔离实例界面、长会话首同步超 3 秒后的时间线顺序、被看着的大会话期间子节点主进程 CPU、对端离线时的头部胶囊节点名、Windows 实机）待 hub 1.15 之后做〔2026-12-28 加注：hub 1.15 的本地分支已实施并做过四轮双节点真机验收，见 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md`；发版与 pin 升级仍待负责人；Windows 实机仍未验〕。
 - 子节点读查询：追平阶段的每页与「单条巨型消息在流式时」仍是 O(本会话事件数)（一次性 / 与改前同级）；依赖「同一消息内 seq 与 rowid 同向」（三处写者都经 `nextSeqForMessage` 追加）。
 - 步 2（请求转发）与步 3（直接新建）尚未开始；帧聚合器 `ext` 能力（零消费者）保留到步 2 / 步 3 的设计定去留。
 - 其余已知限制见设计 §11（同步靠主节点每 500ms 拉取、对端团队会话里子 agent 回复平铺、`locate` 标题兜底选错后 `gone` 无自愈、镜像行参与启动期压缩快照回填等）。

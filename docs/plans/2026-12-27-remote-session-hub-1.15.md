@@ -283,8 +283,8 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - 两个隔离 studio 实例（独立 profile，构建产物直启）。**协议包临时指向本地 hub 检出**：`electron/package.json` 的 `momo-hub-protocol` 改成 `link:/Users/stbearangel/dev/AiProject/momo-hub` → `npx pnpm@9.0.0 install` → `npx pnpm@9.0.0 build`；**这两个文件的改动不提交**，验收后 `git checkout -- electron/package.json pnpm-lock.yaml && npx pnpm@9.0.0 install`，以 `git diff --quiet` 为准。
 - A 为组长（建 lf 组），B 入组；两实例都接同一个本地 hub。
 
-- [ ] **Step 1: 装置起得来** — 两个实例都 hello 成功（hub 日志两条）、A 的组成员清单里有 B。
-- [ ] **Step 2–13: 逐项验收并留证据**（设计稿 §8 的 12 项；每项截图 / CDP 读数 / hub 与主进程日志摘录）：
+- [x] **Step 1: 装置起得来** — 两个实例都 hello 成功（hub 日志两条）、A 的组成员清单里有 B。
+- [x] **Step 2–13: 逐项验收并留证据**（设计稿 §8 的 12 项；每项截图 / CDP 读数 / hub 与主进程日志摘录）：
   1. 委派后 A 出现远端会话，B 的执行内容按序出现；思考是占位、工具芯片有参数与结果。
   2. 任务中 A 发言 → B 的会话里出现 A 的消息并触发回合；A 上回显只有一条。
   3. 任务结束后 A 发言 → 得到回复。
@@ -297,8 +297,8 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
   10. B 退组 → A 的远端会话只读、提示无权限；B 重新入组 → 恢复。
   11. hub 日志里没有消息正文。
   12. 不链协议包的实例（studio 报 1.14）→ 远端会话只读、提示升级、不崩。
-- [ ] **Step 14: 报告** — `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report.md`：pass / fail / blocked / n-a 逐项、缺陷编号与严重度、证据路径。缺陷按 `momo-debug-rules` 先复现后修——修复另立任务（不在本任务里顺手改产品代码）。
-- [ ] **Step 15: 还原临时指向** — `git diff --quiet -- electron/package.json pnpm-lock.yaml` 退 0；停掉 hub 与两个实例；清理临时目录（保留验收 profile 供复验）。
+- [x] **Step 14: 报告** — `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report.md`：pass / fail / blocked / n-a 逐项、缺陷编号与严重度、证据路径。缺陷按 `momo-debug-rules` 先复现后修——修复另立任务（不在本任务里顺手改产品代码）。
+- [x] **Step 15: 还原临时指向** — `git diff --quiet -- electron/package.json pnpm-lock.yaml` 退 0；停掉 hub 与两个实例；清理临时目录（保留验收 profile 供复验）。
 
 ---
 
@@ -317,11 +317,11 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - **D5（P3）** hub 对被拒的 `session.events` 每次记一条 warn、studio 不退避。修法：`session.*` 的 RPC 以 `forbidden` 失败时，该绑定停轮询（摘计时器）直到下一次 `onViewed` 切换 / hub 重连 / 节点上线事件，失败只记一次。
 - **D6（P3）** 引擎在自身协议版本 < 1.15 时仍每 500ms 发被拒的 `session.events`。修法：`session.*` 发出前按自身协议版本预检（`minorOf(PROTOCOL_VERSION) < SESSION_RPC_REQUIRED_MINOR` → 不发；`send / stop` 回人话「客户端协议包版本过旧（1.14.0），需升级到 1.15 及以上」；同步轮直接跳过）。
 
-- [ ] **Step 1: 写失败的测试**（每条缺陷先有红：D1 用真库造「本地任务 id ≠ 委派 id」的夹具；D2 `onViewed(true)` 未定位绑定 → `locate` 被调且成功后有一轮同步、`send` 在未定位时先定位；D4 两条同名会话、已知委派 id 无匹配 → 不绑；D5 `forbidden` 后计时器被摘、再次 `onViewed` 恢复；D6 自身版本 1.14 时零 `hubRequest`）
-- [ ] **Step 2: 跑测试确认失败**
-- [ ] **Step 3: 实现**
-- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub`；仓库根 typecheck / lint；改动的测试文件 eslint
-- [ ] **Step 5: Commit** — `fix(hub): 远端会话引擎——进度拍按委派 id 定位、打开与发送即定位、标题兜底收紧、被拒即停、自身版本预检（验收缺陷 D1 / D2 / D4 / D5 / D6）`
+- [x] **Step 1: 写失败的测试**（每条缺陷先有红：D1 用真库造「本地任务 id ≠ 委派 id」的夹具；D2 `onViewed(true)` 未定位绑定 → `locate` 被调且成功后有一轮同步、`send` 在未定位时先定位；D4 两条同名会话、已知委派 id 无匹配 → 不绑；D5 `forbidden` 后计时器被摘、再次 `onViewed` 恢复；D6 自身版本 1.14 时零 `hubRequest`）
+- [x] **Step 2: 跑测试确认失败**
+- [x] **Step 3: 实现**
+- [x] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub`；仓库根 typecheck / lint；改动的测试文件 eslint
+- [x] **Step 5: Commit** — `fix(hub): 远端会话引擎——进度拍按委派 id 定位、打开与发送即定位、标题兜底收紧、被拒即停、自身版本预检（验收缺陷 D1 / D2 / D4 / D5 / D6）`
 
 ### Task 11b: 本机渲染层出口不推 `direct_body`（D3，步 1 回归）
 
@@ -331,22 +331,24 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 
 **缺陷与修法：** 子节点本机看执行会话时，任务书 / 发起方插话等 owner 行显示成**空气泡 +「处理中」**——`direct_body` 事件（只为远端通道服务）经全局事件缓冲被推给了本机渲染层，`MessageBubble` 见该消息有流就走 `AgentStreamBubble`。修法：renderer 出口（实时推送与历史 `eventsByMessage`）一律不推 `direct_body`（落库不动，`session.events` 照常读）；渲染层补一条防御锁——owner / system 行即使 stream store 里有流也不走 `AgentStreamBubble`。
 
-- [ ] **Step 1: 写失败的测试** — 主进程：`projectEventsForWire` 与历史出口都滤掉 `direct_body`、其它事件不受影响；渲染层：owner 行有流时仍渲染静态气泡
-- [ ] **Step 2: 跑测试确认失败**
-- [ ] **Step 3: 实现**
-- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/storage/messages tests/im`；`cd renderer && npx pnpm@9.0.0 vitest run src/components/im/MessageBubble.test.tsx`；typecheck / lint
-- [ ] **Step 5: Commit** — `fix(hub): 本机渲染层出口不推 direct_body——子节点本机看执行会话时 owner 行不再显示成空气泡（验收缺陷 D3，步 1 回归）`
+- [x] **Step 1: 写失败的测试** — 主进程：`projectEventsForWire` 与历史出口都滤掉 `direct_body`、其它事件不受影响；渲染层：owner 行有流时仍渲染静态气泡
+- [x] **Step 2: 跑测试确认失败**
+- [x] **Step 3: 实现**
+- [x] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/storage/messages tests/im`；`cd renderer && npx pnpm@9.0.0 vitest run src/components/im/MessageBubble.test.tsx`；typecheck / lint
+- [x] **Step 5: Commit** — `fix(hub): 本机渲染层出口不推 direct_body——子节点本机看执行会话时 owner 行不再显示成空气泡（验收缺陷 D3，步 1 回归）`
 
 ### Task 12: 定点复验（`momo-acceptance`，复用首轮隔离 profile）
 
-- [ ] 复验 #1「B 先跑完再打开」：不手动触发 `getMessages`，打开即出现内容
-- [ ] 复验 #4「peer 组草稿」：B 接管后 A 侧自动定位、可看可说
-- [ ] 复验 D3：B 本机看执行会话——任务书、发起方插话是正常气泡（非空气泡「处理中」）
-- [ ] 复验 D5 / D6：退组后 hub 日志不再每次一条 warn；旧 pin 组合零被拒轮询、发送得到人话提示
-- [ ] 回归冒烟：#2 / #3 / #7 / #8 各一遍
-- [ ] 报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report-recheck.md`
+- [x] 复验 #1「B 先跑完再打开」：不手动触发 `getMessages`，打开即出现内容
+- [x] 复验 #4「peer 组草稿」：B 接管后 A 侧自动定位、可看可说
+- [x] 复验 D3：B 本机看执行会话——任务书、发起方插话是正常气泡（非空气泡「处理中」）
+- [x] 复验 D5 / D6：退组后 hub 日志不再每次一条 warn；旧 pin 组合零被拒轮询、发送得到人话提示（当轮 fail——文案不成立，立 D6 残留，Task 13 / 14 闭环）
+- [x] 回归冒烟：#2 / #3 / #7 / #8 各一遍
+- [x] 报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report-recheck.md`
 
 ### Task 13: 复验残留修复（D8 / D5 残留 / D6 残留）
+
+> 实施期修订（2026-12-28，整分支终审 A25）：自身过旧不再一刀切禁用——外派未结束任务、hub ≥ 1.12、对端在线时仍可经 `task.steer` 发补充指令，送不到才报自身话术；见设计 §6.7 / A25。
 
 **Files:**
 - Create: `electron/src/main/storage/messages/direct-body-backfill.ts`（叶子：给指定会话〔或全部已登记会话〕的零事件 owner / system 直落行补 `direct_body`；只依赖事件仓库与 db）
@@ -358,18 +360,18 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - **D5 残留（P3）** 对端退组期间任务跑完、之后才入组 → 没有进度拍即无重挂触发，轮询不自动恢复。修法：hub 的 `group.changed` 事件接到引擎（`onGroupChanged()`）——对处于被拒退避或未定位的绑定清掉退避并 `armPollingIfHot`（不带间隔）；用例：被拒退避中收到组变更 → 计时器重挂、退避清掉。
 - **D6 残留（P3）** 渲染层能力判定不含自身协议版本，把「自己过旧」说成「对端过旧」。修法：主进程 hub 状态载荷加 `clientProtoVer`（= `PROTOCOL_VERSION`，旧主进程缺字段 → 视为未知、不拦）；渲染层 `remoteSendCapable` 认得自身版本——自身 < 1.15 时输入框占位与发送失败都用「当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用」，不再走 `task.steer` 旧通道；hub / 对端过旧的话术不变。用例：自身 1.14 + hub 1.15 → 自身话术、零 IPC；自身 1.15 + 对端 1.14 → 旧话术。
 
-- [ ] **Step 1: 写失败的测试**（三条各先红）
-- [ ] **Step 2: 跑测试确认失败**
-- [ ] **Step 3: 实现**
-- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub tests/storage/messages`；`cd renderer && npx pnpm@9.0.0 vitest run src/lib src/stores src/components/im`；typecheck / lint / eslint；导入环仍 `38 / 8 / 3 / 2`
-- [ ] **Step 5: Commit** — `fix(hub): 复验残留——登记所有者后补直落行事件、组变更接到引擎、渲染层能力判定认得自身协议版本（D8 / D5 / D6 残留）`（按单类型拆提交）
+- [x] **Step 1: 写失败的测试**（三条各先红）
+- [x] **Step 2: 跑测试确认失败**
+- [x] **Step 3: 实现**
+- [x] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub tests/storage/messages`；`cd renderer && npx pnpm@9.0.0 vitest run src/lib src/stores src/components/im`；typecheck / lint / eslint；导入环仍 `38 / 8 / 3 / 2`
+- [x] **Step 5: Commit** — `fix(hub): 复验残留——登记所有者后补直落行事件、组变更接到引擎、渲染层能力判定认得自身协议版本（D8 / D5 / D6 残留）`（按单类型拆提交）
 
 ### Task 14: 三点定点复验（`momo-acceptance`，复用隔离 profile）
 
-- [ ] D8：平行草稿接管后 A 的副本里有任务书行
-- [ ] D5 残留：B 退组期间任务跑完再入组 → A 的轮询在组变更后自动恢复（不切走再切回）
-- [ ] D6 残留：协议包换回后 A 的输入框显示「当前 Momo Studio 版本过旧…」、任务进行中也不再经 `task.steer` 放行、零 `session.*` 请求
-- [ ] 报告追加到 `report-recheck.md`（新起一节「Task 14 三点复验」）
+- [x] D8：平行草稿接管后 A 的副本里有任务书行
+- [x] D5 残留：B 退组期间任务跑完再入组 → A 的轮询在组变更后自动恢复（不切走再切回）
+- [x] D6 残留：协议包换回后 A 的输入框显示「当前 Momo Studio 版本过旧…」、任务进行中也不再经 `task.steer` 放行、零 `session.*` 请求（验的是 A24 的禁用形态；A25 之后改回 steer 降级，见 Task 13 标题下的修订）
+- [x] 报告追加到 `report-recheck.md`（新起一节「Task 14 三点复验」）
 
 ## 执行期裁量的留痕
 
@@ -382,3 +384,9 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - **Task 6**：回环夹具的 owner 行原本填错（注释写「主节点 id」而值是子节点 id），修正为 `MASTER_NODE_ID`；owner 投影读不到而登记判据为真时 fail-closed。
 - **Task 9 拆成 9a（实现者：两仓代码收口 + 两仓全量门禁）与 9b（控制者：文档）**；9a 未按字面做 S5（生产透传恒转发三个实参，钉实参个数无行为意义）。
 - **并入 main**：`main@5dc33686`（另一会话的「测试边界锁」小批）在 Task 9a 之后并入 studio 分支（合并提交 `49577290`，零重叠），全量门禁在并入后的树上重取。
+
+- **D 部分（验收缺陷修复，2026-12-27 / 28）**：Task 11a 并入 Task 1–3 的 minor；Task 11b 并入 Task 11a 的六条小项，评审后又加跟进小项 F1–F6（被拒重挂 10 秒间隔、独立日志桶、JSDoc、导出 `endedAt`、`read_task_progress`）；Task 11b 修复轮 1 的 Important 1 订正了 D8 之外的一处事实陈述（事件缓冲落盘时才算 seq，不会撞 UNIQUE）；Task 13 的修复轮 1 改注释与用例标题、叶子纪律锁补裸副作用导入、渲染层自身过旧判定挪到等组清单之前（M4 缩进是评审看错位置，未改）。四轮验收共查出 11 条缺陷（前三轮 10 条——首轮 D1–D7、Task 12 新查 D8 与 D5 / D6 两条残留；Task 15 加测子点 1 条 P2〔D9〕记已知限制）：D1 / D2 / D3 / D5〔退避〕/ D6〔预检〕/ D8 与两条残留修复并经定点复验；D4 只有旁证；D7 记已知限制；D5 的另一半（被拒后界面无提示）记设计 §9。
+
+- **终审与修复波（2026-12-28）**：先把 `main@4dedc0e4` 并入分支（`c4a3ea00`——`im/events-pruning` 两处冲突按两边保留解决，并把 D3 的规则补到 main 第五批新增的 `buildWireEventsAndSnapshots` 两个出口，A26），在合并结果上按领域切五路终审——hub / A1 主节点引擎 / A2 子节点侧 / B 渲染层与出口四路都是「可以合并」（0 Critical / 3 Important / 36 Minor——四路代码终审合计 0 / 2 / 36，另 1 条 Important 是并入 main 时发现的 A26）；文档切面（C）在修复波与最终门禁之后。修复波一个实现者一次做完（`fix-wave-brief.md`：S1–S19 + H1–H3，H3 核对后不改）——studio `c4a3ea00..8dfde417`、hub `a44a3ed..0352f23`（其后只有 CHANGELOG 订正 `cffcf06`）；范围内复审：全部已修、无新的 Critical / Important 问题（S1–S19、H1–H2 逐条到位，H3 无需改动；残留一条过期注释与一条版式 nit 由控制者订正 `976b0ca8`，只动注释）；残留由控制者订正 `976b0ca8`。
+- **Task 15（定点验收，`momo-acceptance`）**：S1 是界面行为修复，按 `momo-ui-preview-rules` 不走前置预览、修后补真实 App 的截图证据——pin 窗口的三种形态（可 steer → 可写 + 提示；不可 steer → 禁用；对端离线 → 禁用）+ 1.15 直发冒烟 + 两项回归冒烟：pass 7 / fail 1 / blocked 0 / n-a 0——任务书的五个点位全过：15.1 pin 窗口里外派未结束任务的远端会话输入框可写、占位逐字 = `REMOTE_SESSION_OWN_TOO_OLD_STEER_HINT`（`composer-remote-ownoldsteer`）、无停止按钮，发送经 `task.steer` 送达、A 零 `session.*`（明暗各一张截图）；15.2 非外派 / 任务已终态的会话禁用并占位自身话术；15.3 可 steer 但对端离线 → 禁用；15.4 1.15 直发冒烟（占位恢复正常、发言得到回复）；15.5 两条回归冒烟（「B 先跑完再打开」「退组期间任务跑完再入组自动恢复」）。加测子点查出 **D9（P2）**：发起方验收之后远端会话的输入框仍是「可 steer」形态（会话摘要不随任务终态重拉——10 秒后、切走再切回都不变），发言被 hub 以 conflict 拒绝「任务当前状态为 done，不可补充指令」——现行 main 在 hub 过旧时的 steer 降级同形（A24 的一刀切禁用只是盖住了它）、升到 1.15 后不可见；记 §9 已知限制与另立项候选。证据 `evidence-recheck-15/`（239 个文件、22 张截图）。
+- **计划执行口径补记（2026-12-28，文档切面终审）**：Task 9 Step 3 / 4 的复选框在 AGENTS.md 与 CHANGELOG 回填之前就勾上了（`10c93692` 只含设计稿与计划、提交说明也与 Step 4 写的不同；Step 3 写的「alpha.107 小节补一段」实际是新起一节）——两份文档的回填在整分支终审修复波之后随最终门禁数字一起提交。Task 10 装置一节写的 `link:` + `pnpm install` 方案在执行期改为换 `node_modules` 里协议包的编译产物（A18），四轮验收都按后者。
