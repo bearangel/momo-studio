@@ -98,7 +98,8 @@ export interface RemoteSessionEngine {
   /**
    * 进度拍带来的对端会话 id：绑到任务的执行会话上（换了对端会话则从头同步）。
    * taskId 是 hub 事件口径的委派 id（端口两种 id 都认——验收缺陷 D1）。
-   * 对端会话没换的进度拍也不空手：重挂一次轮询计时器（幂等）——被拒即停之后的恢复入口之一。
+   * 对端会话没换的进度拍也不空手：重挂一次轮询计时器（幂等）——被拒即停之后的恢复入口之一；
+   * 非用户动作，距上次被拒不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂。
    */
   onProgress(taskId: string, remoteSessionId: string): Promise<void>;
   /**
@@ -122,6 +123,13 @@ export const REMOTE_EVENTS_LIMIT = SESSION_EVENTS_PAGE_MAX;
 export const REMOTE_POLL_MS = 500;
 export const REMOTE_PREPARE_TIMEOUT_MS = 3000;
 export const REMOTE_SENT_HOT_MS = 120_000;
+/**
+ * 被拒即停之后、非用户动作的重挂（进度拍）要等的最小间隔（Task 11b 评审 F1）。D5 的典型场景是
+ * 对端退组但任务还在产出：进度拍按目标侧 500ms 合并，「重挂 → 500ms 后发 → 被拒 → 摘 → 下一拍
+ * 再重挂」就是约每秒 1–2 次被拒请求、hub 每次记一条 warn。用户动作（查看切换 / 发言 / 首屏）
+ * 与 hub / 节点上线事件不受它限制。
+ */
+export const REMOTE_REJECT_REARM_MIN_GAP_MS = 10_000;
 
 /**
  * studio 侧请求超时在 hub 转发超时之上留的余量（设计层裁定 60 秒）：盖的是应答回传的时间——慢链路
@@ -160,7 +168,7 @@ export const REMOTE_SESSION_ERROR_TEXT = {
  * - unknown_method：hub 不认识 session.*——hub 自身 < 1.15（分发层对未注册方法的默认回应）；
  * - unsupported_method：hub 判调用方协议过旧（自身 1.15 时到不了，一并认下）。
  * 只摘计时器、不动热状态与绑定：恢复靠下一次 onViewed(true) / hub 重连 / 节点上线 / 发言成功 /
- * 进度拍（onProgress 重挂）。
+ * 进度拍（onProgress 重挂——非用户动作，距上次被拒不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂）。
  */
 const EVENTS_REJECTED_STOP_CODES: ReadonlySet<string> = new Set([
   'forbidden',
@@ -232,6 +240,9 @@ export function createRemoteSessionEngine(
   // 同一会话同一桶只记一次直到桶变了；成功落库一页且 afterRound 没抛之后清桶，
   // 换对端会话（onProgress）时也清
   const lastFailureCode = new Map<string, string>();
+  // 拉事件被拒即停（EVENTS_REJECTED_STOP_CODES）的时刻（Task 11b 评审 F1）：非用户动作的重挂
+  //（进度拍）距它不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂；成功同步一轮后清掉
+  const rejectedAt = new Map<string, number>();
   let destroyed = false;
 
   function logFailureOnce(
@@ -287,12 +298,21 @@ export function createRemoteSessionEngine(
     lastRoundSeq.delete(sessionId);
   }
 
-  function armPollingIfHot(sessionId: string): void {
+  /**
+   * 挂轮询计时器（幂等）。`afterRejection` 给非用户动作的重挂（进度拍）用：距上次被拒即停
+   * 不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂（Task 11b 评审 F1）。用户动作（onViewed 切换 /
+   * 发言 / 首屏）与 hub / 节点上线事件不传——它们是用户明确要看 / 要说，或连接刚恢复，立即重挂。
+   */
+  function armPollingIfHot(sessionId: string, opts: { afterRejection?: boolean } = {}): void {
     if (destroyed || timers.has(sessionId)) return;
     try {
       // 自身协议版本过旧（验收缺陷 D6）：轮询发出去的每个 session.events 都会被拒——不挂
       if (!ownSupportsSessionRpc()) return;
       if (!isHot(sessionId)) return;
+      if (opts.afterRejection === true) {
+        const last = rejectedAt.get(sessionId);
+        if (last !== undefined && ports.now() - last < REMOTE_REJECT_REARM_MIN_GAP_MS) return;
+      }
       const binding = ports.getBinding(sessionId);
       if (binding === null || binding.gone || !isLocated(binding)) return;
       const cleanup = ports.setTimer(() => {
@@ -395,8 +415,9 @@ export function createRemoteSessionEngine(
       // 对端会话没换。Task 11a 评审 E2（D5 的恢复触发缺口）：被拒即停之后计时器已摘、热状态
       // 还在；hub 的 group.changed 只桥给 renderer，对端退组后再入组、用户一直看着时不触发
       // onViewed / hub 重连 / 节点上线——此时只有进度拍能把它叫醒。重挂一次（幂等：计时器
-      // 还在挂、会话已不热、绑定 gone 时都是 no-op）
-      armPollingIfHot(sessionId);
+      // 还在挂、会话已不热、绑定 gone 时都是 no-op）；非用户动作，距上次被拒不足最小间隔时不
+      // 重挂（Task 11b 评审 F1）。对端会话换了的那一拍（下面）是换目标后的首挂，不受间隔限制
+      armPollingIfHot(sessionId, { afterRejection: true });
       return;
     }
     if (!isLocated(binding)) {
@@ -574,6 +595,7 @@ export function createRemoteSessionEngine(
             // 每次记一条 warn。只摘计时器、不动热状态与绑定：直到下一次 onViewed(true) /
             // hub 重连 / 节点上线 / 发言成功 / 进度拍才恢复
             detachTimer(sessionId);
+            rejectedAt.set(sessionId, ports.now());
             logFailureOnce(
               sessionId,
               err.code,
@@ -678,8 +700,12 @@ export function createRemoteSessionEngine(
         try {
           ports.afterRound(sessionId, touched);
           // 整轮全部成功（落过一页、本轮没有过失败、afterRound 也没抛）才清失败去重桶：
-          // 失败 → 恢复 → 同类失败仍会再记；同轮「页 1 成功、页 2 失败」不提前清
-          if (pageSucceeded && !roundFailed) lastFailureCode.delete(sessionId);
+          // 失败 → 恢复 → 同类失败仍会再记；同轮「页 1 成功、页 2 失败」不提前清。
+          // 被拒时刻一并清掉（Task 11b 评审 F1）：之后的进度拍照常重挂，不必再等最小间隔
+          if (pageSucceeded && !roundFailed) {
+            lastFailureCode.delete(sessionId);
+            rejectedAt.delete(sessionId);
+          }
         } catch (err) {
           logFailureOnce(sessionId, 'after_round', 'afterRound 抛错（忽略）', {
             nodeId,
@@ -955,6 +981,7 @@ export function createRemoteSessionEngine(
     inflight.clear();
     locating.clear();
     lastFailureCode.clear();
+    rejectedAt.clear();
   }
 
   return {

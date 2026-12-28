@@ -18,6 +18,7 @@ import {
   REMOTE_EVENTS_LIMIT,
   REMOTE_POLL_MS,
   REMOTE_PREPARE_TIMEOUT_MS,
+  REMOTE_REJECT_REARM_MIN_GAP_MS,
   REMOTE_SENT_HOT_MS,
   REMOTE_SESSION_ERROR_TEXT,
   SESSION_CONTROL_RPC_TIMEOUT_MS,
@@ -422,6 +423,10 @@ describe('常量', () => {
     expect(REMOTE_POLL_MS).toBe(500);
     expect(REMOTE_PREPARE_TIMEOUT_MS).toBe(3000);
     expect(REMOTE_SENT_HOT_MS).toBe(120_000);
+  });
+
+  it('被拒后的最小重挂间隔是 10 秒（Task 11b 评审 F1）', () => {
+    expect(REMOTE_REJECT_REARM_MIN_GAP_MS).toBe(10_000);
   });
 
   it('请求超时按 session-wire 镜像里 hub 的转发超时推导：各加 60 秒传输余量、恒高于 hub（不写死数字）', () => {
@@ -1019,19 +1024,34 @@ describe('被拒即停（验收缺陷 D5）', () => {
   // Task 11a 评审 E2（D5 的恢复触发缺口）：hub 的 group.changed 只桥给 renderer——对端退组后
   // 再入组、用户一直看着时，不触发 onViewed / hub 重连 / 节点上线，也没有发言；此时只有进度拍
   // 能把它叫醒。同会话 id 的进度拍此前直接早退，会话冻住直到切走再切回。
-  it('被拒停轮询后，同会话 id 的进度拍到达 → 重挂轮询计时器（不写绑定、不再记 warn）', async () => {
-    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+  //
+  // Task 11b 评审 F1（最小间隔）：E2 让每一拍进度都能重挂，而 D5 的典型场景——对端退组但任务
+  // 还在产出——进度拍是目标侧 500ms 合并，于是「重挂 → 500ms 后发 → 被拒 → 摘 → 下一拍再重挂」，
+  // 约每秒 1–2 次被拒请求、hub 每次记一条 warn。改法：被拒即停的那几个码拒绝时记下被拒时刻；
+  // 进度拍触发的重挂只在「距上次被拒 ≥ 10 秒」时才重挂；用户动作（onViewed 切换 / send 预检 /
+  // prepare）与 hub / 节点上线事件不受限；成功同步一轮后清掉被拒时刻。
+  const REJECT_REARM_GAP_MS = 10_000; // 与导出的 REMOTE_REJECT_REARM_MIN_GAP_MS 同值（「常量」里锁住）
+
+  /** 被拒停轮询的起点：onViewed(true) 的第一轮被 forbidden、计时器已摘（此时请求恰 1 次） */
+  async function rejectedAndViewed(h: Harness): Promise<void> {
     h.hubRequest.mockRejectedValueOnce(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
     h.engine.onViewed('s-1', true);
     await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
     expect(h.timers).toHaveLength(1);
     expect(h.timers[0]!.cleared).toBe(true);
+  }
 
-    // 对端重新入组后 hub 恢复放行；进度拍带着同一个对端会话 id（缺省夹具即 rs-1）到达
+  it('被拒停轮询后，满 10 秒的同会话 id 进度拍到达 → 重挂轮询计时器（不写绑定、不再记 warn）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+
+    // 对端重新入组后 hub 恢复放行；被拒满 10 秒后的进度拍带着同一个对端会话 id（缺省夹具即 rs-1）到达
     h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.setClock(REJECT_REARM_GAP_MS);
     await h.engine.onProgress('T-1', 'rs-1');
 
-    // 修复前：同会话 id 直接早退、计时器不重挂 → toHaveLength(2) 红
+    // E2 修复前：同会话 id 直接早退、计时器不重挂 → toHaveLength(2) 红
     expect(h.timers).toHaveLength(2);
     expect(h.timers[1]!.ms).toBe(REMOTE_POLL_MS);
     expect(h.timers[1]!.cleared).toBe(false);
@@ -1043,6 +1063,108 @@ describe('被拒即停（验收缺陷 D5）', () => {
     await drain();
     expect(h.hubRequest).toHaveBeenCalledTimes(2);
     expect(h.hubRequest.mock.calls[1]![0]).toBe('session.events');
+  });
+
+  it('F1：被拒后 10 秒内的 5 拍进度（每拍后到点）→ 不再发被拒请求（只留被拒那一次）、不重挂、不再记 warn', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE)); // 之后仍被拒
+
+    for (let second = 1; second <= 5; second++) {
+      h.setClock(second * 1000); // 距被拒 1–5 秒
+      await h.engine.onProgress('T-1', 'rs-1');
+      // 到点：若这一拍重挂了，最新的计时器是活的 → 触发它
+      h.timers.find((t) => !t.cleared)?.fn();
+      await drain();
+    }
+
+    // F1 修复前：每拍「重挂 → 到点 → 被拒 → 摘」→ 6 条计时器、6 次请求
+    expect(h.timers).toHaveLength(1);
+    expect(h.hubRequest).toHaveBeenCalledTimes(1);
+    expect(forbiddenWarns()).toHaveLength(1);
+  });
+
+  it('F1：满 10 秒的下一拍才再发——差 1 毫秒的那拍不重挂；满 10 秒的那拍重挂 → 到点再发一次，仍被拒就再摘并刷新被拒时刻', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+
+    h.setClock(REJECT_REARM_GAP_MS - 1);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(1);
+
+    h.setClock(REJECT_REARM_GAP_MS);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
+    h.timers[1]!.fn();
+    await drain();
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.timers[1]!.cleared).toBe(true);
+
+    // 被拒时刻刷新到这一次（第 10 秒）：其后 10 秒内的进度拍又不重挂，要到第 20 秒
+    h.setClock(REJECT_REARM_GAP_MS + 9_999);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(2);
+    h.setClock(REJECT_REARM_GAP_MS * 2);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(h.timers).toHaveLength(3);
+    expect(h.timers[2]!.cleared).toBe(false);
+  });
+
+  it('F1：用户切走再切回 → 立即重挂、不受间隔限制（切回即刻同步一轮并重挂计时器；仍被拒就再摘）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+    h.hubRequest.mockRejectedValue(new RpcRemoteError('forbidden', FORBIDDEN_MESSAGE));
+
+    h.setClock(1000); // 距被拒 1 秒
+    h.engine.onViewed('s-1', false);
+    h.engine.onViewed('s-1', true);
+    await drain();
+
+    // 变异（用户动作也走间隔判断）：切回时不重挂 → toHaveLength(2) 红
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(true);
+  });
+
+  it('F1：同步成功一轮后清掉被拒时刻——其后 10 秒内的进度拍照常重挂（恢复原有节奏）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+    const pollTimers = (): TimerEntry[] => h.timers.filter((t) => t.ms === REMOTE_POLL_MS);
+
+    // 成功之前：被拒 0.5 秒后的进度拍不重挂（间隔生效）
+    h.setClock(500);
+    await h.engine.onProgress('T-1', 'rs-1');
+    expect(pollTimers()).toHaveLength(1);
+
+    // 用户动作（首屏 prepare）发起一次同步、不挂轮询计时器（只有随 prepare 返回即摘的 3 秒上限）；
+    // hub 已放行 → 同步成功
+    h.hubRequest.mockResolvedValue(makePage([], { hasMore: false }));
+    h.setClock(1000);
+    await h.engine.prepare('s-1');
+    expect(h.hubRequest).toHaveBeenCalledTimes(2);
+    expect(h.timers.filter((t) => t.ms === REMOTE_PREPARE_TIMEOUT_MS).every((t) => t.cleared)).toBe(true);
+
+    h.setClock(3000);
+    await h.engine.onProgress('T-1', 'rs-1');
+    // 变异（成功后不清被拒时刻）：距被拒 3 秒 < 10 秒 → 不重挂 → toHaveLength(2) 红
+    expect(pollTimers()).toHaveLength(2);
+    expect(pollTimers()[1]!.cleared).toBe(false);
+  });
+
+  it('对照：对端会话 id 换了的进度拍是换目标后的首挂——不受间隔限制（被拒 1 秒后也立即重挂）', async () => {
+    const h = createHarness({ taskSessions: { 'T-1': 's-1' } });
+    await rejectedAndViewed(h);
+
+    h.setClock(1000);
+    await h.engine.onProgress('T-1', 'rs-9'); // 打回后的新一轮执行：换了对端会话
+    expect(h.updateBinding).toHaveBeenCalledWith(
+      's-1',
+      expect.objectContaining({ remoteSessionId: 'rs-9', lastRemoteSeq: 0 }),
+    );
+    expect(h.timers).toHaveLength(2);
+    expect(h.timers[1]!.cleared).toBe(false);
   });
 
   it('对照：轮询仍在挂时同会话 id 的进度拍到达 → 幂等（不重复挂）；没被看着也没发过消息 → 不挂', async () => {
