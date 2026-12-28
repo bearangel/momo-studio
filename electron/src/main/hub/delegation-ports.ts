@@ -384,9 +384,11 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       // 这一行零事件、主节点 session.events 的第一页拿不到任务书头。首次登记后立刻给该
       // 会话登记之前已落库的零事件 owner / system 行补 direct_body（叶子直写库、不推送）。
       // 只在首次登记时补：已登记的会话从登记起就被挂钩覆盖，行一落库 direct_body 就进了
-      // 事件缓冲（50ms 批落盘）——此时再按「库里零事件」补一条，缓冲到点会撞
-      // UNIQUE(message_id, seq)，而缓冲对非外键失败是「保留 pending 重试」（此后全应用的
-      // 事件都落不了盘）。重启后的再次接管（adoptDraftExecution 续跑）会再登记一次。
+      // 事件缓冲（50ms 批落盘）——此时再按「库里零事件」补一条，会和缓冲里那条待落盘的
+      // 挂钩事件重复：同一条消息线上有两份 direct_body（缓冲落盘时才按 MAX(seq)+1 算 seq，
+      // 补写的那条落成 seq 1，不会撞 UNIQUE）。重启后的再次接管（adoptDraftExecution 续跑）
+      // 会再登记一次，正是这条路径；挂钩追加失败而缺事件的行由每次启动先于再次接管的
+      // 启动回填兜住。
       const alreadyRegistered = isRemoteOwnedSession(input.sessionId);
       upsertRemoteOwner(input);
       if (alreadyRegistered) return;

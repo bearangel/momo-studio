@@ -1002,7 +1002,9 @@ export function createRemoteSessionEngine(
       if (rejectedAt.has(binding.sessionId)) {
         // 被拒退避中：清掉被拒时刻（其后 10 秒内的进度拍照常重挂）并立即重挂——不传
         // afterRejection（那是给非用户动作的进度拍的间隔，组变更与 hub / 节点上线同口径）。
-        // 计时器在挂的绑定不会在这里（被拒时已摘）；不热的绑定 armPollingIfHot 自己判掉
+        // 被拒时刻要到一轮同步全部成功才清（本入口也清）：再次查看 / 上线事件已经重挂、同步
+        // 还没成功的那段时间里它还在——这种绑定也会走到这里，重挂由 armPollingIfHot 按
+        // 「计时器在挂」幂等掉（不重复挂）；不热的绑定它自己也判掉
         rejectedAt.delete(binding.sessionId);
         armPollingIfHot(binding.sessionId);
       }
