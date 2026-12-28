@@ -109,7 +109,7 @@ describe.skipIf(lockMode !== 'run')('session-wire 镜像与 momo-hub-protocol �
   });
 
   it('SESSION_RPC 的键集与三个方法名逐字一致（多一个键 / 少一个键 / 改名都红）', () => {
-    expect(protocol.SESSION_RPC).toEqual(SESSION_RPC);
+    expect(protocol.SESSION_RPC).toStrictEqual(SESSION_RPC);
   });
 });
 
