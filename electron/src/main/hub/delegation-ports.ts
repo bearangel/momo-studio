@@ -391,9 +391,8 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       // 事件缓冲（50ms 批落盘）——此时再按「库里零事件」补一条，会和缓冲里那条待落盘的
       // 挂钩事件重复：同一条消息线上有两份 direct_body（补写的那条直接落库、落成 seq 0；缓冲里
       // 那条挂钩事件在落盘时才按 MAX(seq)+1 算 seq、落成 seq 1——不会撞 UNIQUE）。重启后的再次
-      // 接管（adoptDraftExecution 续跑）
-      // 会再登记一次，正是这条路径；挂钩追加失败而缺事件的行由每次启动先于再次接管的
-      // 启动回填兜住。
+      // 接管（adoptDraftExecution 续跑）会再登记一次，正是这条路径；挂钩追加失败而缺事件的行
+      // 由每次启动先于再次接管的启动回填兜住。
       const alreadyRegistered = isRemoteOwnedSession(input.sessionId);
       upsertRemoteOwner(input);
       if (alreadyRegistered) return;

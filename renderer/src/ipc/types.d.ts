@@ -4106,7 +4106,7 @@ export interface HubStatus {
   hubProtoVer: string | null;
   /**
    * 本机协议包版本（主进程 = 协议包的 PROTOCOL_VERSION，进程期常量）。远端会话的渲染层
-   * 能力判定用（复验残留 D6，hub 1.15 Task 13）：自身 < 1.15 时不具备直发能力、不降级。
+   * 能力判定用（复验残留 D6，hub 1.15 Task 13）：自身 < 1.15 时不具备直发能力——外派未结束任务仍经 task.steer 降级发补充指令，送不到才报自身话术（设计 A25）。
    * 可选：旧主进程的载荷没有这个字段 → 视为未知、不拦（按 hub / 对端版本判）。
    */
   clientProtoVer?: string;
