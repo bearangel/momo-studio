@@ -574,4 +574,33 @@ describe('fitEventsPage · 契约与防御', () => {
     expect(out0.pageMaxSeq).toBe(9);
     expect(out0.hasMore).toBe(true);
   });
+
+  // 整分支终审修复波 S17：兜底分支里「没有可丢的 → 原样返回」那一出口（dropUnreferencedHeads 的
+  // break）此前没有直接用例——上面两条例外页的头全是可丢的。这里让头正被那条唯一的事件引用着。
+  it('S17：只剩一条、头正被它引用——单条恰 2 MiB 的事件 + 恰 512 KiB 的头（两者之和恰等于页预算，再加信封即超）→ 没有可丢的：原样返回、hasMore 不变、整页仍 < 3 MiB', () => {
+    // 夹具前提：两个单条上限之和恰是整页预算——于是「各自都顶着上限」的一页必然超出信封那点开销
+    expect(SESSION_EVENT_WIRE_MAX + SESSION_HEAD_BODY_MAX).toBe(SESSION_EVENTS_PAGE_ENVELOPE_MAX);
+    for (const hasMore of [false, true]) {
+      const event = wireEvent(SESSION_EVENT_WIRE_MAX, 42, 'm-big');
+      const head = wireHead('m-big', SESSION_HEAD_BODY_MAX);
+      // 事件与头各自恰在上限之内（不占位、不截断——第 1、2 层不改写它们）
+      expect(jsonBytes(event)).toBe(SESSION_EVENT_WIRE_MAX);
+      expect(jsonBytes(head.body)).toBe(SESSION_HEAD_BODY_MAX);
+      const whole = { events: [event], messages: [head], agents: [], hasMore, pageMaxSeq: 42 };
+      // 夹具有牙：整页超预算 → 进兜底分支
+      expect(jsonBytes(whole)).toBeGreaterThan(SESSION_EVENTS_PAGE_ENVELOPE_MAX);
+
+      const out = fitEventsPage({ events: [event], rawSeqs: [42], messages: [head], agents: [], hasMore, rawPageMaxSeq: 42 });
+
+      // 原样返回：事件与头是入参里的同一对象（逐字段亦相等），字节数与整页相同
+      expect(out.events[0]).toBe(event);
+      expect(out.messages[0]).toBe(head);
+      expect(out).toEqual(whole);
+      expect(jsonBytes(out)).toBe(jsonBytes(whole));
+      // hasMore 不变（没有事件被丢）、游标不动、仍 < 3 MiB；用例能跑完即不死循环
+      expect(out.hasMore).toBe(hasMore);
+      expect(out.pageMaxSeq).toBe(42);
+      expect(jsonBytes(out)).toBeLessThan(THREE_MIB);
+    }
+  });
 });
