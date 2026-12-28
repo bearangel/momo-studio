@@ -36,18 +36,25 @@ function collectSourceFiles(dir: string): string[] {
   return out;
 }
 
-describe('测试专用辅助模块（*.testing）只被测试引用', () => {
+interface SourceFile {
+  rel: string;
+  text: string;
+}
+
+/** 惰性读盘：首次调用时扫描 renderer/src 并读取全部文本，之后复用缓存（describe 收集阶段不碰文件系统） */
+let cachedSources: SourceFile[] | null = null;
+
+function loadSources(): SourceFile[] {
+  if (cachedSources !== null) return cachedSources;
   // 目录内一律用 / 拼接，rel 以 / 分隔、不带开头的 /
-  const sources = collectSourceFiles(`${SRC_ROOT}/`).map((full) => ({
+  cachedSources = collectSourceFiles(`${SRC_ROOT}/`).map((full) => ({
     rel: full.slice(SRC_ROOT.length + 1),
     text: readFileSync(full, 'utf-8'),
   }));
-  const testingModules = sources.filter((f) => /\.testing\.tsx?$/.test(f.rel));
-  const testFiles = sources.filter((f) => /\.test\.tsx?$/.test(f.rel));
-  const productFiles = sources.filter(
-    (f) => !/\.test\.tsx?$/.test(f.rel) && !/\.testing\.tsx?$/.test(f.rel),
-  );
+  return cachedSources;
+}
 
+describe('测试专用辅助模块（*.testing）只被测试引用', () => {
   it('匹配器：四种引用形态都命中；不带 .testing 后缀的说明符不命中', () => {
     for (const line of [
       `import { bigArrayCallsDuring } from './stores/big-array-calls.testing';`,
@@ -77,6 +84,9 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
   });
 
   it('扫描器不空转：renderer/src 里至少有一个 *.testing 模块，且至少一个别的测试文件引用这类模块', () => {
+    const sources = loadSources();
+    const testingModules = sources.filter((f) => /\.testing\.tsx?$/.test(f.rel));
+    const testFiles = sources.filter((f) => /\.test\.tsx?$/.test(f.rel));
     expect(testingModules.length).toBeGreaterThan(0);
     // 钉住根：扫的就是 renderer/src 本身（本文件在其中）——根取错了这一句先红
     expect(sources.map((f) => f.rel)).toContain('testing-modules-lock.test.ts');
@@ -88,6 +98,10 @@ describe('测试专用辅助模块（*.testing）只被测试引用', () => {
   });
 
   it('产品代码（非 *.test.*、非 *.testing.*）零引用 *.testing 模块', () => {
+    const sources = loadSources();
+    const productFiles = sources.filter(
+      (f) => !/\.test\.tsx?$/.test(f.rel) && !/\.testing\.tsx?$/.test(f.rel),
+    );
     const offenders = productFiles.filter((f) => testingImportIn(f.text) !== null).map((f) => f.rel);
     expect(offenders).toEqual([]);
   });

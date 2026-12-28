@@ -1478,6 +1478,37 @@ describe('隐藏上下文标志（没有开标签就不扫描）', () => {
     ]));
   });
 
+  it('含开标签的正文续批后快照不再调用 stripHiddenContext（读增量结果缓存）', () => {
+    vi.mocked(stripHiddenContext).mockClear();
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '可见<secrecy>隐藏' }));
+    const s1 = agg.snapshot();
+    expect(s1.text).toBe('可见');
+    agg.push(ev(1, 'text_delta', { delta: '</secrecy>续写还在' }));
+    const s2 = agg.snapshot();
+    expect(s2.text).toBe('可见续写还在');
+    expect(stripHiddenContext).not.toHaveBeenCalled();
+  });
+
+  it('闭标签被切成 </secrecy + >：快照仍剥离', () => {
+    vi.mocked(stripHiddenContext).mockClear();
+    const agg = createStreamAggregator();
+    agg.push(ev(0, 'text_delta', { delta: '甲<secrecy>隐</secrecy' }));
+    const s1 = agg.snapshot();
+    expect(s1.text).toBe('甲');
+    agg.push(ev(1, 'text_delta', { delta: '>乙' }));
+    const s2 = agg.snapshot();
+    expect(s2.text).toBe('甲乙');
+    expect(s2.segments[0]).toEqual({ kind: 'text', text: '甲乙' });
+    expect(stripHiddenContext).not.toHaveBeenCalled();
+    const full = aggregateEvents([
+      ev(0, 'text_delta', { delta: '甲<secrecy>隐</secrecy' }),
+      ev(1, 'text_delta', { delta: '>乙' }),
+    ]);
+    expect(s2.text).toBe(full.text);
+    expect(s2.segments).toEqual(full.segments);
+  });
+
   it('已暴露的正文段后续才出现开标签（跨增量边界）：写时复制保留尾部短串并剥离，等于黄金参照', () => {
     const agg = createStreamAggregator();
     agg.push(ev(0, 'text_delta', { delta: '可见<sec' }));     // 开标签未完成，快照原样暴露该段

@@ -26,6 +26,7 @@ import type {
   McpEntryUpdateInput,
   MessageContext,
   MessageEventBatch,
+  MessageEventRow,
   PendingDispatchState,
   OnboardingApplyResult,
   OnboardingStatus,
@@ -340,6 +341,15 @@ const api: ApiSurface = {
     listOpenGrants: () => invoke('sandbox:listOpenGrants'),
     revokeOpenGrant: (arg: { sessionId: string }) => invoke('sandbox:revokeOpenGrant', arg),
   },
+  // 统一权限管理通道（2026-12-27 沙箱权限模型）：列授权 / 撤销 grant 与规则 / 切换打开外部应用策略
+  permissions: {
+    listGrants: () => invoke('permissions:listGrants'),
+    revokeGrant: (arg: { scope: 'session' | 'workspace'; key: string; grantId: string }) =>
+      invoke('permissions:revokeGrant', arg),
+    revokeRule: (arg: { ruleId: string }) => invoke('permissions:revokeRule', arg),
+    setOpenExternalPolicy: (arg: { policy: 'request' | 'always' }) =>
+      invoke('permissions:setOpenExternalPolicy', arg),
+  },
   // 文件访问通道（spec 2026-11-11 §5.6 设置面板数据面）——设置读写走
   // settings:updateGlobal 的 fileIo 补丁，此处仅状态聚合与重探测
   fileIo: {
@@ -500,6 +510,10 @@ const api: ApiSurface = {
         'session:getMessageToolResults',
         messageId,
       ),
+    // 单消息 wire 事件懒拉（2026-12-27 第五批 Task 6，设计 §G.2.13）：巨型消息走
+    // 生产端聚合快照后，展开 thinking / 工具结果前经此通道按旧事件路径取回 wire 事件
+    getMessageEvents: (messageId: string) =>
+      invoke<{ events: MessageEventRow[] }>('session:getMessageEvents', messageId),
     deleteMessages: (sessionId: string, ids: string[]) =>
       invoke('session:deleteMessages', sessionId, ids),
     // 向前翻页（Task 3 复合游标）：before = 已载入行的最小 (createdAt, rowId)

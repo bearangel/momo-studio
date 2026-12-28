@@ -23,7 +23,7 @@ import {
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 const TOOL_DESCRIPTION =
-  '向用户申请打开外部应用（让系统启动应用、用默认应用打开文件或网页，例如 open、code）。macOS 沙箱默认不允许 agent 的命令这么做；需要时先调用本工具，用户在卡片上选择「拒绝 / 本会话允许 / 永久允许」。target 用一句话说明要打开什么（会展示给用户），reason 说明原因。用户同意后再执行打开命令；被拒绝就不要重复申请，告诉用户没能打开。';
+  '向用户申请打开外部应用（让系统启动应用、用默认应用打开文件或网页，例如 open、code）。macOS 沙箱默认不允许 agent 的命令这么做；需要时先调用本工具，用户在卡片上选择「拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久」（只这一次只对接下来这一条 bash 命令生效，用不用都会消耗）。target 用一句话说明要打开什么（会展示给用户），reason 说明原因。用户同意后再执行打开命令；被拒绝就不要重复申请，告诉用户没能打开。';
 
 /** 临时改 process.platform 并在 afterEach 还原 */
 function setPlatform(value: NodeJS.Platform): void {
@@ -166,19 +166,39 @@ describe('OpenExternalTools', () => {
 
   it.each<[string, OpenExternalOutcome, string]>([
     [
+      'allowed/once 非 already',
+      { ok: true, kind: 'allowed', scope: 'once', already: false },
+      '用户只允许接下来这一条 bash 命令打开外部应用：只对接下来这一条 bash 命令生效（用不用都会消耗）。现在可以执行打开命令（如 open …）；之后再需要时请重新申请。',
+    ],
+    [
+      'allowed/once already',
+      { ok: true, kind: 'allowed', scope: 'once', already: true },
+      '已允许接下来这一条 bash 命令打开外部应用，无需再次申请。现在可以执行打开命令（如 open …）。',
+    ],
+    [
       'allowed/session 非 already',
       { ok: true, kind: 'allowed', scope: 'session', already: false },
       '用户已允许本会话打开外部应用。现在可以执行打开命令（如 open …）；本会话内后续命令不需要再次申请。',
     ],
     [
-      'allowed/always 非 already',
-      { ok: true, kind: 'allowed', scope: 'always', already: false },
-      '用户已永久允许打开外部应用（可在 设置 › 安全沙箱 关闭）。现在可以执行打开命令。',
-    ],
-    [
       'allowed/session already',
       { ok: true, kind: 'allowed', scope: 'session', already: true },
       '本会话已允许打开外部应用，无需再次申请。现在可以执行打开命令（如 open …）。',
+    ],
+    [
+      'allowed/workspace 非 already',
+      { ok: true, kind: 'allowed', scope: 'workspace', already: false },
+      '用户已允许本工作空间打开外部应用。现在可以执行打开命令（如 open …）；本工作空间内后续命令不需要再次申请。',
+    ],
+    [
+      'allowed/workspace already',
+      { ok: true, kind: 'allowed', scope: 'workspace', already: true },
+      '本工作空间已允许打开外部应用，无需再次申请。现在可以执行打开命令（如 open …）。',
+    ],
+    [
+      'allowed/always 非 already',
+      { ok: true, kind: 'allowed', scope: 'always', already: false },
+      '用户已永久允许打开外部应用（可在 设置 › 安全沙箱 关闭）。现在可以执行打开命令。',
     ],
     [
       'allowed/always already',
@@ -234,6 +254,11 @@ describe('OpenExternalTools', () => {
     setPlatform('darwin');
     const { text } = await runWithOutcome(outcome);
     expect(text).toBe(expected);
+  });
+
+  it('工具描述含四粒度（拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久与一次消耗说明）', () => {
+    expect(TOOL_DESCRIPTION).toContain('拒绝 / 只这一次 / 本会话 / 本工作空间 / 永久');
+    expect(TOOL_DESCRIPTION).toContain('用不用都会消耗');
   });
 
   it('handles(request_open_external) 为 true，其它为 false', () => {

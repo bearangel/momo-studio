@@ -4,13 +4,20 @@
 // 三态语义与 resolveShellSpawn 对齐。平台分支用 skipIf 保证跨宿主绿。
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveSandboxedSpawn } from '../../src/main/sandbox';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
 import { OPEN_EXTERNAL_DENY_SERVICES } from '../../src/main/sandbox/policy';
+import { closeDb, runMigrations } from '../../src/main/storage/db';
+import { appendUserRule, readUserRulesDoc, removeUserRuleById } from '../../src/main/sandbox/permissions/store';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
 
 const ARGV = [process.execPath, '/tmp/momo-boot-fake.js', '/ws'];
+let dataDir: string;
+let oldHome: string | undefined;
+let oldDataDir: string | undefined;
 
 /** 测试用探测状态构造器（SandboxProbeState 全 8 字段；沙箱不可用 = sandboxTool null） */
 function probeState(sandboxTool: 'seatbelt' | 'bwrap' | null, unavailableReason: string | null) {
@@ -22,6 +29,12 @@ function probeState(sandboxTool: 'seatbelt' | 'bwrap' | null, unavailableReason:
 }
 
 beforeEach(() => {
+  oldHome = process.env.HOME;
+  oldDataDir = process.env.AP_USER_DATA_DIR;
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sandboxed-spawn-'));
+  process.env.HOME = dataDir;
+  process.env.AP_USER_DATA_DIR = dataDir;
+  runMigrations();
   // 语义默认：strict + 拒网（blocked 分支依赖；permissive 用例内显式覆盖）
   __setSandboxSettingsForTest({ mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined' });
 });
@@ -29,6 +42,10 @@ beforeEach(() => {
 afterEach(() => {
   __setSandboxStateForTest(null);
   __setSandboxSettingsForTest(null);
+  closeDb();
+  if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+  if (oldDataDir === undefined) delete process.env.AP_USER_DATA_DIR; else process.env.AP_USER_DATA_DIR = oldDataDir;
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe('resolveSandboxedSpawn（任意 argv 包裹，net-off 固定）', () => {
@@ -123,10 +140,12 @@ describe('resolveSandboxedSpawn 写域接线（2026-11-05 spec §5.5：主进程
   });
 });
 
-// 2026-12-24 打开外部应用同意设计 §5.3：run_js 通道没有会话上下文，只跟随全局 always。
-describe('resolveSandboxedSpawn 打开外部应用（2026-12-24 §5.3：只跟随全局 always）', () => {
-  it.skipIf(process.platform !== 'darwin')('全局 always → profile 不含拒绝服务、tag 以 /open 结尾；否则反之', () => {
+// run_js 通道没有会话上下文，只跟随全局权限规则。
+describe('resolveSandboxedSpawn 打开外部应用', () => {
+  it.skipIf(process.platform !== 'darwin')('全局规则允许与撤销即时生效，不再受迁移后的旧设置影响', () => {
     __setSandboxStateForTest(probeState('seatbelt', null));
+    readUserRulesDoc();
+    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
     // 默认 request：未允许 → 三条拒绝服务在 profile 里，tag 不带 /open
     const off = resolveSandboxedSpawn('/ws', ARGV);
     if (off.kind !== 'wrapped') throw new Error('应 wrapped');
@@ -135,10 +154,7 @@ describe('resolveSandboxedSpawn 打开外部应用（2026-12-24 §5.3：只跟�
     for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(offProfile).toContain(service);
     try { fs.unlinkSync(off.args[1]!); } catch { /* 清理容错 */ }
 
-    // 全局 always → 允许：无拒绝服务，tag 末尾 /open
-    __setSandboxSettingsForTest({
-      mode: 'strict', networkPolicy: 'deny', writePolicy: 'confined', openExternalPolicy: 'always',
-    });
+    appendUserRule({ type: 'open_external', effect: 'allow' });
     const on = resolveSandboxedSpawn('/ws', ARGV);
     if (on.kind !== 'wrapped') throw new Error('应 wrapped');
     expect(on.tag).toBe('seatbelt/net-off/open');
@@ -154,6 +170,14 @@ describe('resolveSandboxedSpawn 打开外部应用（2026-12-24 §5.3：只跟�
     if (onFdw.kind !== 'wrapped') throw new Error('应 wrapped');
     expect(onFdw.tag).toBe('seatbelt/net-off/fdw/open');
     try { fs.unlinkSync(onFdw.args[1]!); } catch { /* 清理容错 */ }
+    const rule = readUserRulesDoc().rules.find((r) => r.type === 'open_external' && r.effect === 'allow');
+    if (!rule?.id) throw new Error('全局规则缺失');
+    expect(removeUserRuleById(rule.id)).toBe(true);
+    const revoked = resolveSandboxedSpawn('/ws', ARGV);
+    if (revoked.kind !== 'wrapped') throw new Error('应 wrapped');
+    expect(revoked.tag).toBe('seatbelt/net-off/fdw');
+    for (const service of OPEN_EXTERNAL_DENY_SERVICES) expect(fs.readFileSync(revoked.args[1]!, 'utf-8')).toContain(service);
+    fs.unlinkSync(revoked.args[1]!);
   });
 
   it.skipIf(process.platform !== 'linux')('linux / bwrap：全局 always 也不追加 /open', () => {

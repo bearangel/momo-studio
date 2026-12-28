@@ -11,11 +11,14 @@ import { getMessage } from '../storage/messages/repo';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession } from '../storage/sessions/repo';
 import { loadElectronApis } from '../electron-access';
-import { detectWriteBlocked, splitProtectedWrite } from '../agent/tools/sandbox-write-hint';
-import { readonlyDenyExcerpt } from '../hub/run-policy';
+import { classifySandboxDenial } from './permissions/denial-classifier';
+import { getWorkspace } from '../workspace/crud';
+import { __resetReadonlyForTest, isReadonlySession, recordReadonlyDenied } from './permissions/readonly';
+export { markSessionReadonly, isReadonlySession, consumeReadonlyDenied, __pushReadonlyDeniedForTest } from './permissions/readonly';
+import { insertToolGateRow } from './permissions/gate-rows';
+export { setToolGateRowSink, setToolGateHumanSink } from './permissions/gate-rows';
 import { logger } from '../logger';
 import {
-  insertHumanRequest,
   getHumanRequest,
   markExpired,
   listPendingByKind,
@@ -35,16 +38,20 @@ const COMMAND_CACHE_MAX = 100;
  */
 const pendingWriteBlocked = new Map<string, { signal: WriteBlockedSignal; at: number }>();
 const PENDING_TTL_MS = 15 * 60 * 1000;
+// 主进程装配新服务；共享模块不反向静态依赖主进程服务。
+let permissionHooks: {
+  list: (sessionId: string) => WriteBlockedSignal[];
+  grant: (scope: 'session' | 'workspace', key: string, dirs: string[]) => void;
+  deny: (sessionId: string | null, dirs: string[]) => void;
+  /** 该流上已有统一权限服务的在途申请：旧上报链跳过（不重复插行 / 弹卡） */
+  hasPending?: (streamSessionId: string) => boolean;
+} | null = null;
+export function setPermissionPendingHooks(hooks: typeof permissionHooks): void { permissionHooks = hooks; }
 
 /** 未决登记惰性清扫（查询路径顺带执行，不设独立计时器） */
 function sweepExpired(now: number): void {
   for (const [key, entry] of pendingWriteBlocked) {
     if (now - entry.at > PENDING_TTL_MS) pendingWriteBlocked.delete(key);
-  }
-  for (const [key, q] of readonlyDeniedBySession) {
-    const alive = q.filter((e) => now - e.at <= PENDING_TTL_MS);
-    if (alive.length === 0) readonlyDeniedBySession.delete(key);
-    else if (alive.length !== q.length) readonlyDeniedBySession.set(key, alive);
   }
   for (const [key, entry] of toolGateRowByStreamKey) {
     if (now - entry.at > PENDING_TTL_MS) toolGateRowByStreamKey.delete(key);
@@ -63,11 +70,13 @@ export function listPendingWriteBlocked(sessionId: string): WriteBlockedSignal[]
   for (const { signal } of pendingWriteBlocked.values()) {
     if (signal.sessionId === sessionId) out.push(signal);
   }
+  out.push(...(permissionHooks?.list(sessionId) ?? []));
   return out;
 }
 
 /** grantWrite 处置清除：scope 键匹配（session/ws）且授权目录与登记目录相交 */
 export function clearPendingOnGrant(scope: 'session' | 'workspace', key: string, dirs: string[]): void {
+  permissionHooks?.grant(scope, key, dirs);
   for (const [streamKey, entry] of pendingWriteBlocked) {
     const { signal } = entry;
     const scopeHit = scope === 'session' ? signal.sessionId === key : signal.workspaceId === key;
@@ -80,6 +89,7 @@ export function clearPendingOnGrant(scope: 'session' | 'workspace', key: string,
  *  相交匹配对空 dirs 恒 false，pending 滞留致 sessionWaiting 假阳）；dirs 非数组
  *  防御同全清（IPC 边界已校验，此处兜底直接调用/畸形载荷）。 */
 export function clearPendingOnDeny(sessionId: string | null, dirs: string[]): void {
+  permissionHooks?.deny(sessionId, dirs);
   const denyAll = !Array.isArray(dirs) || dirs.length === 0;
   for (const [streamKey, entry] of pendingWriteBlocked) {
     const { signal } = entry;
@@ -102,7 +112,6 @@ export function clearPendingOnDeny(sessionId: string | null, dirs: string[]): vo
 export type ToolGateAnswerLike = { decision?: string; reason?: string };
 
 /** tool_gate 请求 title 内命令摘要截断上限 */
-const TOOL_GATE_TITLE_CMD_MAX = 60;
 
 /**
  * 落库去重镜像（T13 评审必办 1）：streamKey → 已落库的 tool_gate 请求行
@@ -121,11 +130,6 @@ const toolGateRowByStreamKey = new Map<string, { requestId: string; at: number }
  * 装配在 hub/index ensureRemoteInterveneBridge（主进程），把行包成
  * RemoteInterveneEvent{kind:'request_created'} 外发。未注册 no-op。
  */
-let toolGateRowSink: ((row: HumanRequestRow) => void) | null = null;
-
-export function setToolGateRowSink(fn: ((row: HumanRequestRow) => void) | null): void {
-  toolGateRowSink = fn;
-}
 
 /**
  * tool_gate 落行 → human:changed 推送 sink（P2 S7 终审 Finding #1：inserted
@@ -134,11 +138,6 @@ export function setToolGateRowSink(fn: ((row: HumanRequestRow) => void) | null):
  * 锁），生产装配在 registerHumanIpc（主进程）：行 → emitHumanChanged →
  * pushToMainWindow。未注册 no-op。与 toolGateRowSink（hub 远端桥）互不影响。
  */
-let toolGateHumanSink: ((row: HumanRequestRow) => void) | null = null;
-
-export function setToolGateHumanSink(fn: ((row: HumanRequestRow) => void) | null): void {
-  toolGateHumanSink = fn;
-}
 
 /**
  * 写授权卡持久化（Task 13 双写）：信号产生处插 kind='tool_gate' 请求行。
@@ -158,16 +157,10 @@ export function registerToolGateRequest(signal: WriteBlockedSignal): HumanReques
         if (getHumanRequest(seen.requestId)?.status === 'pending') return null;
       }
     }
-    row = insertHumanRequest({
+    row = insertToolGateRow({
       sessionId: signal.sessionId,
-      kind: 'tool_gate',
-      title: `写授权：${signal.command.slice(0, TOOL_GATE_TITLE_CMD_MAX)}`,
-      prompt: `bash 命令需要写入以下目录，请审批：\n${signal.command}\n${signal.dirs.join('\n')}`,
-      payloadJson: JSON.stringify({
-        toolGate: { toolName: 'bash', command: signal.command, dirs: signal.dirs },
-      }),
+      toolName: 'bash', command: signal.command, dirs: signal.dirs,
       deadlineAt: Date.now() + PENDING_TTL_MS,
-      timeoutPolicy: 'deny_and_wrap',
     });
     if (key !== null) toolGateRowByStreamKey.set(key, { requestId: row.id, at: Date.now() });
   } catch (err) {
@@ -177,8 +170,6 @@ export function registerToolGateRequest(signal: WriteBlockedSignal): HumanReques
     });
     return null;
   }
-  toolGateRowSink?.(row);
-  toolGateHumanSink?.(row);
   return row;
 }
 
@@ -296,39 +287,6 @@ export function recoverOrphanToolGates(): { expired: number } {
  *  不落 kv：delegation-ports 不可侵入（T3 边界），且 getDb 惰性开真实库会污染
  *  runner 单测的隔离 DB——进程重启后回落约束段承载语义（降级可接受，事件面见
  *  task-3-report）。会话 id 唯一且量级=进程内委派数，无 TTL 必要。 */
-const readonlySessions = new Set<string>();
-
-export function markSessionReadonly(sessionId: string, on: boolean): void {
-  if (on) readonlySessions.add(sessionId);
-  else readonlySessions.delete(sessionId);
-}
-
-export function isReadonlySession(sessionId: string): boolean {
-  return readonlySessions.has(sessionId);
-}
-
-/** 即时拒事件（sessionId → 待消费摘要队列——runner 消费即清，不重复打拍） */
-const readonlyDeniedBySession = new Map<string, Array<{ excerpt: string; at: number }>>();
-
-/** 测试注入端（模拟 writeBlockedFromChildMsg 即时拒路径的 denial 登记——真实语义同形） */
-export function __pushReadonlyDeniedForTest(sessionId: string, command: string): void {
-  recordReadonlyDenied(sessionId, command);
-}
-
-function recordReadonlyDenied(sessionId: string, command: string): void {
-  const q = readonlyDeniedBySession.get(sessionId) ?? [];
-  q.push({ excerpt: readonlyDenyExcerpt(command), at: Date.now() });
-  readonlyDeniedBySession.set(sessionId, q);
-}
-
-/** 消费某会话的全部即时拒摘要（消费即清；TTL 同 pending 惰性清扫） */
-export function consumeReadonlyDenied(sessionId: string): string[] {
-  sweepExpired(Date.now());
-  const q = readonlyDeniedBySession.get(sessionId);
-  if (!q || q.length === 0) return [];
-  readonlyDeniedBySession.delete(sessionId);
-  return q.map((e) => e.excerpt);
-}
 
 /**
  * 两条上报链共用的即时拒判定与处置：readonly 命中 → 登记 denial 事件 + 广播
@@ -355,7 +313,23 @@ function handleReadonlyDeny(signal: WriteBlockedSignal): boolean {
 }
 
 /** result 文本中的沙箱 tag 行（子进程 shell-tools 拼入 `sandbox: ${plan.tag}`）——主进程侧的沙箱化判定（终审 I2） */
-const SANDBOX_TAG_LINE = /^sandbox: (seatbelt|bwrap)\//m;
+const SANDBOX_TAG_LINE = /^sandbox: ((?:seatbelt|bwrap)\/[^\n]*)$/m;
+
+/** 安全解析工作空间目录（分类器需要 workspaceDir 判 .momo 硬边界与受保护 Git 路径） */
+function workspaceDirOf(workspaceId: string | null): string | undefined {
+  if (workspaceId === null) return undefined;
+  try {
+    return getWorkspace(workspaceId)?.directoryPath ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 该流上是否已有统一权限服务的在途申请（是则旧链跳过，不重复插行 / 弹卡） */
+function hasPendingForStream(streamSessionId: string | null): boolean {
+  if (streamSessionId === null) return false;
+  return permissionHooks?.hasPending?.(streamSessionId) === true;
+}
 
 /** 命令预览截断上限（spec §5.3，与旧 lastToolchainBlockedCommand 同档） */
 const COMMAND_PREVIEW_MAX = 200;
@@ -409,8 +383,7 @@ function resolveStreamContext(streamSessionId: string | null): {
 export function __resetInspectStateForTest(): void {
   commandByCallId.clear();
   pendingWriteBlocked.clear();
-  readonlySessions.clear();
-  readonlyDeniedBySession.clear();
+  __resetReadonlyForTest();
   toolGateRowByStreamKey.clear();
 }
 
@@ -436,16 +409,11 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
     if (e.payload.toolName !== 'bash') continue;
     const result = e.payload.result;
     if (typeof result !== 'string') continue;
-    if (!SANDBOX_TAG_LINE.test(result)) continue;
+    const tagMatch = SANDBOX_TAG_LINE.exec(result);
+    if (tagMatch === null) continue;
+    const tag = tagMatch[1]!.trim();
     const callId = e.payload.callId;
     const command = typeof callId === 'string' ? commandByCallId.get(callId) ?? '' : '';
-    if (!detectWriteBlocked('seatbelt/x', result)) continue;
-    // 自启动位置（2026-12-19 设计 §5.3 实现约束二、附录 A R3）：上面用写死的 tag 检测、
-    // 不看写域，会把自启动位置的失败照弹成授权卡——授权卡放不开它。被拦路径只含它时
-    // 不产出信号；判定调与子进程三处收尾同一个核心（splitProtectedWrite），沙箱化 tag
-    // 的门是上面的 sandbox: tag 行。主进程没有工作空间语境，cwd 不传（相对 token 跳过）
-    const core = splitProtectedWrite(command, result, undefined, os.homedir());
-    if (core.protectedOnly) continue;
     // 3) 归属解析（resolveStreamContext——含子链行，2026-10-15 P1-1 修复）——
     //    异常降级 null，绝不阻断消息主路径
     const streamSessionId = (() => {
@@ -455,11 +423,25 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
         return null;
       }
     })();
+    // 统一权限服务的在途申请已覆盖该流：旧迟到兜底跳过（不重复插行 / 弹卡）
+    if (hasPendingForStream(streamSessionId)) continue;
     const ctx = resolveStreamContext(streamSessionId);
+    // 单一拒绝分类器（设计 2026-12-26 §6.4）：D1 非写拒绝 / hard 不产信号；受保护配置
+    // 是可审批资源（不再被剔除）；普通越界按最近存在目录归一。主进程无 cwd（相对 token 跳过）。
+    const classified = classifySandboxDenial({
+      tag,
+      command,
+      stderr: result,
+      stdout: '',
+      cwd: undefined,
+      home: os.homedir(),
+      workspaceDir: workspaceDirOf(ctx.workspaceId),
+    });
+    if (classified.kind !== 'approvable') continue;
     const signal: WriteBlockedSignal = {
       sessionId: ctx.sessionId,
       workspaceId: ctx.workspaceId,
-      dirs: core.dirs,
+      dirs: classified.targets.map((target) => target.canonical),
       command: command.length > COMMAND_PREVIEW_MAX ? command.slice(0, COMMAND_PREVIEW_MAX) : command,
       streamSessionId,
       sourceAgentName: ctx.sourceAgentName,
@@ -492,13 +474,37 @@ export function writeBlockedFromChildMsg(msg: unknown): boolean {
   if (typeof m.streamSessionId !== 'string' || m.streamSessionId === '') return false;
   if (!Array.isArray(m.dirs) || m.dirs.some((d) => typeof d !== 'string')) return false;
   if (typeof m.command !== 'string') return false;
+  // 统一权限服务的在途申请已覆盖该流：旧上报链跳过（不重复插行 / 弹卡）
+  if (hasPendingForStream(m.streamSessionId)) return true;
+  // 新形态载荷（可选字段）：子进程携带分类上下文 / 显式 denial 时同样经分类器把关；
+  // D1 非写拒绝 / hard 不产生信号；legacy 载荷（只有 dirs + command）原样回落。
+  const m2 = m as {
+    denial?: unknown; tag?: unknown; stderr?: unknown; stdout?: unknown; cwd?: unknown;
+  };
+  const allowedByDenialField = typeof m2.denial === 'string' && m2.denial === 'approvable';
+  if (typeof m2.denial === 'string' && !allowedByDenialField) return true;
+  const classified = typeof m2.tag === 'string'
+    ? classifySandboxDenial({
+        tag: m2.tag,
+        command: m.command,
+        stderr: typeof m2.stderr === 'string' ? m2.stderr : '',
+        stdout: typeof m2.stdout === 'string' ? m2.stdout : '',
+        cwd: typeof m2.cwd === 'string' ? m2.cwd : undefined,
+        home: os.homedir(),
+        workspaceDir: workspaceDirOf(typeof m.workspaceId === 'string' ? m.workspaceId : null),
+      })
+    : null;
+  if (classified !== null && classified.kind !== 'approvable') return true;
   // 归属解析（resolveStreamContext 含子链行——2026-10-15 P1-1：旧 getLatest
   // 对子链流恒 null，会话允许禁用 + covered 查不到 session 授权）
   const ctx = resolveStreamContext(m.streamSessionId);
+  // 若带分类上下文，用分类器归一后的目标作为 dirs（legacy 载荷保持来料 dirs）
   const signal: WriteBlockedSignal = {
     sessionId: ctx.sessionId,
     workspaceId: typeof m.workspaceId === 'string' ? m.workspaceId : ctx.workspaceId,
-    dirs: m.dirs,
+    dirs: classified !== null && classified.kind === 'approvable'
+      ? classified.targets.map((target) => target.canonical)
+      : m.dirs,
     command: m.command.length > 200 ? m.command.slice(0, 200) : m.command,
     streamSessionId: m.streamSessionId,
     sourceAgentName: ctx.sourceAgentName,

@@ -162,6 +162,27 @@ export function listEventsForMessages(messageIds: string[]): Map<string, Message
 }
 
 /**
+ * 批量取各消息事件的最大序号（message_events MAX(seq) 分组查询，只扫索引）。
+ * 消费方：buildWireEventsAndSnapshots 的 coveredThroughSeq——取压缩前的原始
+ * 最大真实 seq（压缩游程锚点会丢掉末尾 delta 的真实 seq）；普通消息需要回退时
+ * 调用方自己再对 wire 事件求最大真实 seq。组内缺行不填（零事件消息不在 Map 中）。
+ */
+export function maxEventSeqByMessage(messageIds: string[]): Map<string, number> {
+  if (messageIds.length === 0) return new Map();
+  const db = getDb();
+  const out = new Map<string, number>();
+  for (const chunk of chunkIds(messageIds)) {
+    const stmt = db.prepare(
+      `SELECT message_id, MAX(seq) AS m FROM message_events WHERE message_id IN (${placeholders(chunk.length)}) GROUP BY message_id`,
+    );
+    for (const row of stmt.all(...chunk) as Array<{ message_id: string; m: number }>) {
+      out.set(row.message_id, row.m);
+    }
+  }
+  return out;
+}
+
+/**
  * 批量统计各消息事件总数（只扫索引，不取 payload 行体）。
  * 消费方：事件裁剪的巨型消息判定（单消息事件数 > cap 则降级压缩快照）。
  */

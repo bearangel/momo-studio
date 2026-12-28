@@ -41,6 +41,11 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runTaskChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../src/main/agent/tools/permission-bridge';
+import { handleNetTrustOpResult } from '../../src/main/agent/tools/net-trust-bridge';
 import type { TaskConfig } from '../../src/main/agent/runtime-config';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import { createJournalStore, type JournalStore } from '../../src/main/journal/store';
@@ -185,11 +190,26 @@ describe('变更账本生产形态回归锁（task-config 注入路径，终审 
     vi.mocked(createLLMProvider).mockReset();
     __setMemoryProviderForTest(stubMemoryProvider);
 
+    // 非 fork 测试环境：权限桥走测试替身（工作空间内写 allow，不向 process.send 发卡等主进程）
+    __setPermissionRequesterForTest(async () => ({ kind: 'allow', scope: 'once', allows: [] }));
+
     // process.send 捕获 chunk/IPC（callback 形式兼容 sendTaskEndAndExit）
     process.send = ((
       msg: unknown,
       callback?: (err: Error | null) => void,
     ): boolean => {
+      // 文件工具权限闸 allow 后会经 net-trust-op 刷新有效策略：本测试 mock 了 process.send，
+      // 直接以失败应答收敛（gate 回退 decision.allows；不等待 60s 桥超时）
+      const typed = msg as { type?: string; requestId?: string };
+      if (typed.type === 'net-trust-op' && typeof typed.requestId === 'string') {
+        handleNetTrustOpResult({
+          type: 'net-trust-op:result',
+          requestId: typed.requestId,
+          ok: false,
+          error: 'test: 无主进程网络策略应答',
+        });
+        return true;
+      }
       sentChunks.push(msg);
       if (callback) callback(null);
       return true;
@@ -200,6 +220,7 @@ describe('变更账本生产形态回归锁（task-config 注入路径，终审 
   });
 
   afterEach(() => {
+    __resetPermissionBridgeForTest();
     process.send = originalSend;
     __resetMemoryProviderForTest();
     __setJournalStoreForTest(null);

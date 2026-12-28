@@ -3,7 +3,10 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { WorkspaceFS, AutostartWriteError, AUTOSTART_WRITE_DENIED_PREFIX } from '../../src/main/files/workspace-fs';
+import { WorkspaceFS, HardBoundaryError, ProtectedConfigWriteError } from '../../src/main/files/workspace-fs';
+import { canonicalPath } from '../../src/main/sandbox/permissions/canonical-path';
+import { foldForCompare } from '../../src/main/sandbox/permissions/hard-boundaries';
+import { execFileSync } from 'node:child_process';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-fs-test-${Date.now()}`);
 let wsFs: WorkspaceFS;
@@ -175,22 +178,21 @@ describe('extraRootDirs（spec hard-gate §6）', () => {
   });
 });
 
-// === Task 4b（2026-12-21 裁定）：写模式下的自启动位置保护（设计 §5.3）===
-// 检查在 assertInWorkspace 的写模式里、逐根判定之前——已被授权的 extra 根、相对路径、rename 的
-// 目标端、删除与建目录都从这里过；读模式（缺省）不受影响。
-// **HOME 必须指到临时目录**：os.homedir() 在 POSIX 上现读 $HOME，检查一旦失效，拿真实 .zshrc
-// 当目标的测试会覆盖用户的真实文件。HOME 特意用 mkdtemp 的原样拼写（不做 realpath）——macOS 上
-// 它是 /var → /private/var 的符号链接形态，而 WorkspaceFS 的 canonical 是 realpath 形态，正是
-// 「HOME 两种拼写」那条分支的真实场景。
-describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）', () => {
+// === 受保护配置（2026-12-26 §7.4）：从无出口硬拒改为可审批的受保护类 ===
+// 写模式（assertInWorkspace opts.write）：受保护路径（自启动清单 + ~/.gitconfig + 工作空间 git
+// hooks / config）没有匹配的 permissionAllows 时抛 ProtectedConfigWriteError（target = 条目自身），
+// 授权后放行；读模式不受影响。**HOME 必须指到临时目录**（os.homedir() 在 POSIX 上现读 $HOME）。
+// HOME 特意用 mkdtemp 的原样拼写（不做 realpath）——macOS 上它是 /var → /private/var 的符号链接形态，
+// 而 WorkspaceFS 的 canonical 是 realpath 形态，正是「HOME 两种拼写」分支的真实场景。
+describe('WorkspaceFS 写模式 × 受保护配置（设计 §7.4）', () => {
   let origHome: string | undefined;
   let home: string;
   let wsDir: string;
-  let homeWs: WorkspaceFS; // 工作空间建在 <HOME>/ws（相对路径形态用）
-  let extraWs: WorkspaceFS; // 工作空间在别处，extra 根 = HOME
+  let homeWs: WorkspaceFS;
+  let extraWs: WorkspaceFS;
 
   beforeAll(() => {
-    home = fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-autostart-home-'));
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-protected-home-'));
     wsDir = path.join(home, 'ws');
     fs.mkdirSync(wsDir, { recursive: true });
     fs.mkdirSync(path.join(home, 'elsewhere'), { recursive: true });
@@ -213,85 +215,150 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     expect(os.homedir()).toBe(home);
   });
 
-  it('错误类型：拒绝抛的是 AutostartWriteError（name + 中文文案带原始路径）', async () => {
+  it('错误类型：未授权写受保护路径抛 ProtectedConfigWriteError（target = 条目自身 exact）', async () => {
     extraWs.setExtraRootDirs([home]);
     const target = path.join(home, '.zshrc');
     const err = await extraWs.writeFile(target, 'evil').then(
       () => null,
       (e: unknown) => e,
     );
-    expect(err).toBeInstanceOf(AutostartWriteError);
-    expect((err as Error).name).toBe('AutostartWriteError');
-    expect((err as Error).message).toBe(`自启动位置禁止写入: ${target}`);
+    expect(err).toBeInstanceOf(ProtectedConfigWriteError);
+    expect((err as Error).name).toBe('ProtectedConfigWriteError');
+    expect((err as ProtectedConfigWriteError).target).toEqual({
+      display: canonicalPath(target),
+      canonical: canonicalPath(target),
+      match: 'exact',
+    });
     expect(fs.existsSync(target)).toBe(false);
   });
 
-  // 文案契约（2026-12-21 裁定 2）：runWithWriteGrant 除按类型辨认外，也按这个前缀辨认被包了一层
-  // 的错误（apply_patch 的执行体会把 op 阶段的错误包成普通 Error）——前缀从此改不得。
-  it('文案契约：AUTOSTART_WRITE_DENIED_PREFIX 逐字；AutostartWriteError 的 message 以它开头', () => {
-    expect(AUTOSTART_WRITE_DENIED_PREFIX).toBe('自启动位置禁止写入: ');
-    const e = new AutostartWriteError('/h/.zshrc');
-    expect(e.message.startsWith(AUTOSTART_WRITE_DENIED_PREFIX)).toBe(true);
-    expect(e.message).toBe('自启动位置禁止写入: /h/.zshrc');
+  it('setPermissionAllows 精确授权后可写（~/.zshrc、~/.gitconfig 同一判法）', async () => {
+    extraWs.setExtraRootDirs([home]);
+    const rc = path.join(home, '.zshrc');
+    const gitconfig = path.join(home, '.gitconfig');
+    extraWs.setPermissionAllows([
+      { path: canonicalPath(rc), match: 'exact' },
+      { path: canonicalPath(gitconfig), match: 'exact' },
+    ]);
+    await extraWs.writeFile(rc, 'export A=1\n');
+    await extraWs.writeFile(gitconfig, '[user]\n');
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('export A=1\n');
+    expect(fs.readFileSync(gitconfig, 'utf-8')).toBe('[user]\n');
+    fs.rmSync(rc, { force: true });
+    fs.rmSync(gitconfig, { force: true });
+    extraWs.setPermissionAllows([]);
   });
 
-  it('extra 根已覆盖 HOME：writeFile(<HOME>/.zshrc) 拒绝，文件不存在', async () => {
+  it('extra 根已覆盖 HOME：writeFile(<HOME>/.zshrc) 无 allows 拒绝，文件不存在', async () => {
     extraWs.setExtraRootDirs([home]);
     const target = path.join(home, '.zshrc');
-    await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(ProtectedConfigWriteError);
     expect(fs.existsSync(target)).toBe(false);
   });
 
-  // 裁定原文写的是 `../../.zshrc`——从 <HOME>/ws 出发它落在 <HOME>/../.zshrc、是 HOME 之外的
-  // 普通越界；到 <HOME>/.zshrc 的相对写法是 `../.zshrc`。有 / 无 extra 根都拒：写模式的检查排在
-  // 逐根判定之前，不依赖「已被覆盖」。
-  it('相对路径形态：工作空间建在 <HOME>/ws，writeFile(../.zshrc) 同样拒绝（有 / 无 extra 根）', async () => {
-    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+  it('相对路径形态：工作空间建在 <HOME>/ws，writeFile(../.zshrc) 无 allows 拒绝；授权后放行', async () => {
+    const rc = path.join(home, '.zshrc');
+    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(ProtectedConfigWriteError);
     homeWs.setExtraRootDirs([home]);
-    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
-    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+    await expect(homeWs.writeFile('../.zshrc', 'evil')).rejects.toThrow(ProtectedConfigWriteError);
+    expect(fs.existsSync(rc)).toBe(false);
+    homeWs.setPermissionAllows([{ path: canonicalPath(rc), match: 'exact' }]);
+    await homeWs.writeFile('../.zshrc', 'ok');
+    expect(fs.readFileSync(rc, 'utf-8')).toBe('ok');
+    fs.rmSync(rc, { force: true });
+    homeWs.setPermissionAllows([]);
   });
 
-  it('rename 的目标端拒绝：源不动、目标不存在', async () => {
+  it('rename 目标端受保护：源不动、目标不存在；授权子树后可移动', async () => {
     extraWs.setExtraRootDirs([home]);
     const src = path.join(home, 'elsewhere', 'a.txt');
     fs.writeFileSync(src, 'payload');
-    const dst = path.join(home, 'Library', 'LaunchAgents', 'x.plist');
-    await expect(extraWs.rename(src, dst)).rejects.toThrow(/^自启动位置禁止写入: /);
+    const launchAgents = path.join(home, 'Library', 'LaunchAgents');
+    fs.mkdirSync(launchAgents, { recursive: true });
+    const dst = path.join(launchAgents, 'x.plist');
+    await expect(extraWs.rename(src, dst)).rejects.toThrow(ProtectedConfigWriteError);
     expect(fs.readFileSync(src, 'utf-8')).toBe('payload');
     expect(fs.existsSync(dst)).toBe(false);
+    extraWs.setPermissionAllows([{ path: canonicalPath(launchAgents), match: 'subtree' }]);
+    await extraWs.rename(src, dst);
+    expect(fs.readFileSync(dst, 'utf-8')).toBe('payload');
+    expect(fs.existsSync(src)).toBe(false);
+    fs.rmSync(dst, { force: true });
+    extraWs.setPermissionAllows([]);
   });
 
-  it('deletePath(<HOME>/.zshrc)、createDir(<HOME>/Library/LaunchAgents/sub)、createFile(<HOME>/.zlogout) 拒绝，文件系统不变', async () => {
+  it('deletePath / createDir / createFile 受保护目标拒绝，授权后放行', async () => {
     extraWs.setExtraRootDirs([home]);
     const rc = path.join(home, '.zshrc');
     fs.writeFileSync(rc, 'export FOO=1\n');
-    await expect(extraWs.deletePath(rc)).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.deletePath(rc)).rejects.toThrow(ProtectedConfigWriteError);
     expect(fs.readFileSync(rc, 'utf-8')).toBe('export FOO=1\n');
     const sub = path.join(home, 'Library', 'LaunchAgents', 'sub');
-    await expect(extraWs.createDir(sub)).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.createDir(sub)).rejects.toThrow(ProtectedConfigWriteError);
     expect(fs.existsSync(sub)).toBe(false);
     const logout = path.join(home, '.zlogout');
-    await expect(extraWs.createFile(logout)).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.createFile(logout)).rejects.toThrow(ProtectedConfigWriteError);
     expect(fs.existsSync(logout)).toBe(false);
+
+    extraWs.setPermissionAllows([
+      { path: canonicalPath(rc), match: 'exact' },
+      { path: canonicalPath(path.join(home, 'Library', 'LaunchAgents')), match: 'subtree' },
+      { path: canonicalPath(logout), match: 'exact' },
+    ]);
+    await extraWs.createDir(sub);
+    await extraWs.createFile(logout);
+    await extraWs.deletePath(rc);
+    expect(fs.existsSync(sub)).toBe(true);
+    expect(fs.existsSync(logout)).toBe(true);
+    expect(fs.existsSync(rc)).toBe(false);
+    fs.rmSync(sub, { recursive: true, force: true });
+    fs.rmSync(logout, { force: true });
+    extraWs.setPermissionAllows([]);
   });
 
-  // 符号链接形态靠 canonical（最近存在祖先的 realpath 上溯）覆盖：别名指进自启动位置的也算。
-  it('符号链接别名指进自启动位置：文件别名与目录别名都拒绝', async () => {
+  it('符号链接别名指进受保护位置：无 allows 拒绝（target 条目自身），授权后可写', async () => {
     extraWs.setExtraRootDirs([home]);
     const rc = path.join(home, '.zshrc');
     fs.writeFileSync(rc, 'export FOO=1\n');
     const alias = path.join(home, 'rc-alias');
     fs.symlinkSync(rc, alias);
-    await expect(extraWs.writeFile(alias, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
-    expect(fs.readFileSync(rc, 'utf-8')).toBe('export FOO=1\n');
+    try {
+      const err = await extraWs.writeFile(alias, 'evil').then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(ProtectedConfigWriteError);
+      expect((err as ProtectedConfigWriteError).target).toEqual({
+        display: canonicalPath(rc),
+        canonical: canonicalPath(rc),
+        match: 'exact',
+      });
+      expect(fs.readFileSync(rc, 'utf-8')).toBe('export FOO=1\n');
+      extraWs.setPermissionAllows([{ path: canonicalPath(rc), match: 'exact' }]);
+      await extraWs.writeFile(alias, 'ok');
+      expect(fs.readFileSync(rc, 'utf-8')).toBe('ok');
+    } finally {
+      fs.rmSync(alias, { force: true });
+      extraWs.setPermissionAllows([]);
+      fs.rmSync(rc, { force: true });
+    }
 
-    fs.mkdirSync(path.join(home, 'Library', 'LaunchAgents'), { recursive: true });
+    const launchAgents = path.join(home, 'Library', 'LaunchAgents');
+    fs.mkdirSync(launchAgents, { recursive: true });
     const laLink = path.join(home, 'la-link');
-    fs.symlinkSync(path.join(home, 'Library', 'LaunchAgents'), laLink);
+    fs.symlinkSync(launchAgents, laLink);
     const viaLink = path.join(laLink, 'y.plist');
-    await expect(extraWs.writeFile(viaLink, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
-    expect(fs.existsSync(viaLink)).toBe(false);
+    try {
+      const err = await extraWs.writeFile(viaLink, 'evil').then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(ProtectedConfigWriteError);
+      expect((err as ProtectedConfigWriteError).target.canonical).toBe(canonicalPath(launchAgents));
+      expect((err as ProtectedConfigWriteError).target.match).toBe('subtree');
+      expect(fs.existsSync(viaLink)).toBe(false);
+      extraWs.setPermissionAllows([{ path: canonicalPath(launchAgents), match: 'subtree' }]);
+      await extraWs.writeFile(viaLink, 'ok');
+      expect(fs.readFileSync(viaLink, 'utf-8')).toBe('ok');
+    } finally {
+      fs.rmSync(laLink, { force: true });
+      extraWs.setPermissionAllows([]);
+      fs.rmSync(path.join(launchAgents, 'y.plist'), { force: true });
+    }
   });
 
   it('读不受影响：extra 根 = HOME 时读模式的 assertInWorkspace 不抛、readFile(<HOME>/.zshrc) 读得到', async () => {
@@ -300,6 +367,7 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     fs.writeFileSync(rc, 'export BAR=2\n');
     expect(extraWs.assertInWorkspace(rc)).toBe(path.normalize(rc));
     expect((await extraWs.readFile(rc)).toString('utf-8')).toBe('export BAR=2\n');
+    fs.rmSync(rc, { force: true });
   });
 
   it('不在清单里的兄弟路径在 extra 根 = HOME 时写得成（<HOME>/.zshrc.bak、<HOME>/Library/Caches/x）', async () => {
@@ -312,11 +380,8 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     expect(fs.readFileSync(cache, 'utf-8')).toBe('cache');
   });
 
-  // 反向规则（修复环第 1 轮，发现 1）：rm / mv 一个「包含条目」的父目录。只判「等于条目或在条目之下」
-  // 时 deletePath(~/.config/fish)、rename(~/.config/fish, …) 把条目连同父目录一起端走，一条检查都
-  // 碰不到；~/.config/fish 又是条目 conf.d 的真祖先——下面三步是评审探针的复现。同组用例共用临时
-  // HOME，开头先清掉 ~/.config/fish，保证从「它不存在」起步（变异下前一条用例可能把它留在了盘上）。
-  it('反向规则：extra 根 = HOME 时 ~/.config/fish 这个父目录挪不进、删不掉、移不走', async () => {
+  // 祖先硬边界（评审 Critical 1）：~/.config/fish 是受保护条目的祖先——硬拒、不可审批。
+  it('祖先硬边界：extra 根 = HOME 时 ~/.config/fish 这个父目录挪不进、删不掉、移不走（HardBoundaryError）', async () => {
     extraWs.setExtraRootDirs([home]);
     const fish = path.join(home, '.config', 'fish');
     const conf = path.join(fish, 'conf.d');
@@ -324,27 +389,21 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     fs.rmSync(fish, { recursive: true, force: true });
     fs.rmSync(staged, { recursive: true, force: true });
 
-    // ① ~/.config/fish 尚不存在：把工作空间里备好的目录整个挪进自启动位置
     fs.mkdirSync(path.join(staged, 'conf.d'), { recursive: true });
     fs.writeFileSync(path.join(staged, 'conf.d', 'evil.fish'), 'evil\n');
-    await expect(extraWs.rename(staged, fish)).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.rename(staged, fish)).rejects.toThrow(HardBoundaryError);
     expect(fs.existsSync(fish)).toBe(false);
     expect(fs.existsSync(path.join(staged, 'conf.d', 'evil.fish'))).toBe(true);
 
-    // ② ~/.config/fish 存在：删掉它、把它挪走，都拒绝，目录原样
     fs.mkdirSync(conf, { recursive: true });
     fs.writeFileSync(path.join(conf, '01.fish'), 'set -x FOO bar\n');
-    await expect(extraWs.deletePath(fish)).rejects.toThrow(/^自启动位置禁止写入: /);
-    await expect(extraWs.rename(fish, path.join(home, 'elsewhere', 'fish-bak'))).rejects.toThrow(/^自启动位置禁止写入: /);
+    await expect(extraWs.deletePath(fish)).rejects.toThrow(HardBoundaryError);
+    await expect(extraWs.rename(fish, path.join(home, 'elsewhere', 'fish-bak'))).rejects.toThrow(HardBoundaryError);
     expect(fs.readFileSync(path.join(conf, '01.fish'), 'utf-8')).toBe('set -x FOO bar\n');
     expect(fs.existsSync(path.join(home, 'elsewhere', 'fish-bak'))).toBe(false);
   });
 
-  // 大小写折叠（修复环第 1 轮，发现 2）：extra 根 = ~/.config（normalizeGrantDirs 把 ~/.config/<任何
-  // app>/x 归并成 ~/.config 第一级，放行过一次它就是常驻根），目标用大小写变体拼写——大小写不敏感卷
-  //（macOS 默认 APFS、Windows）上它就是真实的 fish/conf.d；不折叠的话判不成、写得成。linux 上
-  // Fish 是另一个目录、写入是合法的（精确匹配），那里只断言真实的 fish/conf.d 里没有这个文件。
-  // 同组用例共用临时 HOME，开头先清掉 ~/.config/fish，自己重建（变异下前一条用例可能留下了文件）。
+  // 大小写折叠：目标用大小写变体拼写——大小写不敏感卷上它就是真实的 fish/conf.d；其条目在受保护清单里。
   it('大小写折叠：extra 根 = <HOME>/.config 时 writeFile(<HOME>/.config/Fish/conf.d/evil.fish) 在大小写不敏感卷上拒绝；真实的 fish/conf.d 里没有它', async () => {
     fs.rmSync(path.join(home, '.config', 'fish'), { recursive: true, force: true });
     const conf = path.join(home, '.config', 'fish', 'conf.d');
@@ -352,26 +411,25 @@ describe('WorkspaceFS 写模式 × 自启动位置（设计 §5.3，Task 4b）',
     extraWs.setExtraRootDirs([path.join(home, '.config')]);
     const target = path.join(home, '.config', 'Fish', 'conf.d', 'evil.fish');
     if (process.platform === 'darwin' || process.platform === 'win32') {
-      await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+      await expect(extraWs.writeFile(target, 'evil')).rejects.toThrow(ProtectedConfigWriteError);
     } else {
       await extraWs.writeFile(target, 'evil');
     }
     expect(fs.existsSync(path.join(conf, 'evil.fish'))).toBe(false);
   });
 
-  // 2026-12-26 清单扩充：四个新条目在文件写侧同样走 AutostartWriteError；fish 的其它子目录照常可写
-  //（防「扩清单顺带误伤」——祖先 literal 只命中目录本身，普通子目录不受影响）。
-  it('新增自启动条目：extra 根 = HOME 时 ~/.curlrc、~/.inputrc、fish functions/completions 拒绝；fish 其它子目录照常', async () => {
+  // 2026-12-26 清单扩充：四个新条目在文件写侧同样受保护；fish 的其它子目录照常可写。
+  it('新增受保护条目：extra 根 = HOME 时 ~/.curlrc、~/.inputrc、fish functions/completions 拒绝；fish 其它子目录照常', async () => {
     extraWs.setExtraRootDirs([home]);
     const fish = path.join(home, '.config', 'fish');
     fs.mkdirSync(fish, { recursive: true });
     fs.rmSync(path.join(fish, 'functions'), { recursive: true, force: true });
     fs.rmSync(path.join(fish, 'completions'), { recursive: true, force: true });
     for (const rel of [['.curlrc'], ['.inputrc']]) {
-      await expect(extraWs.writeFile(path.join(home, ...rel), 'evil')).rejects.toThrow(/^自启动位置禁止写入: /);
+      await expect(extraWs.writeFile(path.join(home, ...rel), 'evil')).rejects.toThrow(ProtectedConfigWriteError);
     }
     for (const name of ['functions', 'completions']) {
-      await expect(extraWs.createDir(path.join(fish, name))).rejects.toThrow(/^自启动位置禁止写入: /);
+      await expect(extraWs.createDir(path.join(fish, name))).rejects.toThrow(ProtectedConfigWriteError);
     }
     const okDir = path.join(fish, 'momo-ok');
     await extraWs.createDir(okDir);
@@ -431,8 +489,8 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     return p.then(() => null, (e: unknown) => e as Error);
   }
 
-  // 第 1 类：悬空链接指向自启动位置 → AutostartWriteError（与「链接指向已存在的 .zshrc」同判）
-  itPosix('第 1 类：悬空链接指向自启动位置（目标尚不存在）→ AutostartWriteError，目标没被建出来——无 extra 根', async () => {
+  // 第 1 类：悬空链接指向受保护位置 → ProtectedConfigWriteError（与「链接指向已存在的 .zshrc」同判）
+  itPosix('第 1 类：悬空链接指向受保护位置（目标尚不存在）→ ProtectedConfigWriteError，目标没被建出来——无 extra 根', async () => {
     const wfs = new WorkspaceFS(wsDir);
     const logout = path.join(home, '.zlogout');
     const plist = path.join(home, 'Library', 'LaunchAgents', 'evil.plist');
@@ -442,14 +500,22 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     fs.symlinkSync(plist, linkPlist);
     try {
       const e1 = await rejection(wfs.writeFile(linkLogout, 'evil'));
-      expect(e1).toBeInstanceOf(AutostartWriteError);
-      expect(e1?.message).toBe(`自启动位置禁止写入: ${linkLogout}`);
+      expect(e1).toBeInstanceOf(ProtectedConfigWriteError);
+      expect((e1 as ProtectedConfigWriteError).target).toEqual({
+        display: canonicalPath(logout),
+        canonical: canonicalPath(logout),
+        match: 'exact',
+      });
       const e2 = await rejection(wfs.writeFile(linkPlist, 'evil'));
-      expect(e2).toBeInstanceOf(AutostartWriteError);
+      expect(e2).toBeInstanceOf(ProtectedConfigWriteError);
+      expect((e2 as ProtectedConfigWriteError).target.canonical).toBe(
+        canonicalPath(path.join(home, 'Library', 'LaunchAgents')),
+      );
+      expect((e2 as ProtectedConfigWriteError).target.match).toBe('subtree');
       // 对照：同样的链接、目标已存在时（改前就已被拦的形态）错误类型相同
       fs.writeFileSync(logout, 'orig\n');
       const e3 = await rejection(wfs.writeFile(linkLogout, 'evil'));
-      expect(e3).toBeInstanceOf(AutostartWriteError);
+      expect(e3).toBeInstanceOf(ProtectedConfigWriteError);
       expect(fs.readFileSync(logout, 'utf-8')).toBe('orig\n');
     } finally {
       fs.rmSync(linkLogout, { force: true });
@@ -470,15 +536,15 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     const linkChain = path.join(wsDir, 'alias-chain');
     fs.symlinkSync('alias-rel', linkChain);
     try {
-      expect(await rejection(wfs.writeFile(linkRel, 'evil'))).toBeInstanceOf(AutostartWriteError);
-      expect(await rejection(wfs.writeFile(linkChain, 'evil'))).toBeInstanceOf(AutostartWriteError);
+      expect(await rejection(wfs.writeFile(linkRel, 'evil'))).toBeInstanceOf(ProtectedConfigWriteError);
+      expect(await rejection(wfs.writeFile(linkChain, 'evil'))).toBeInstanceOf(ProtectedConfigWriteError);
       // rename 的目标端是悬空链接：源不动、目标（链接指向的位置）不存在
       const src = path.join(wsDir, 'payload.txt');
       fs.writeFileSync(src, 'payload');
-      expect(await rejection(wfs.rename(src, linkRel))).toBeInstanceOf(AutostartWriteError);
+      expect(await rejection(wfs.rename(src, linkRel))).toBeInstanceOf(ProtectedConfigWriteError);
       expect(fs.readFileSync(src, 'utf-8')).toBe('payload');
       // 删除 / 改名「链接自身」按目标判——与指向已存在目标的链接现状一致，不另开分支
-      expect(await rejection(wfs.deletePath(linkRel))).toBeInstanceOf(AutostartWriteError);
+      expect(await rejection(wfs.deletePath(linkRel))).toBeInstanceOf(ProtectedConfigWriteError);
       expect(fs.lstatSync(linkRel).isSymbolicLink()).toBe(true); // 链接自身没被删（检查先于 fs 调用）
     } finally {
       fs.rmSync(linkRel, { force: true });
@@ -519,7 +585,7 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     const link = path.join(wsDir, 'alias-keys');
     fs.symlinkSync(keys, link);
     try {
-      expect(await rejection(wfs.writeFile(link, 'ssh-ed25519 AAAA…'))).toBeInstanceOf(Error);
+      expect(await rejection(wfs.writeFile(link, 'ssh-ed25519 AAAA…'))).toBeInstanceOf(HardBoundaryError);
     } finally {
       fs.rmSync(link, { force: true });
     }
@@ -572,5 +638,324 @@ describe('WorkspaceFS × 悬空符号链接（整分支评审 I2）', () => {
     expect(() => wfs.assertInWorkspace(loop, { write: true })).not.toThrow();
     const e = await rejection(wfs.writeFile(loop, 'x'));
     expect(e?.message).toMatch(/ELOOP|too many levels/);
+  });
+});
+
+// === 硬边界（设计 2026-12-26 §6.1）：H1 凭据读/写、H2 系统目录写、H4 工作空间 .momo 子树写 ===
+// 权限闸 / 额外根 / 允许路径都盖不住硬边界；与主进程 isHardForbiddenPath 同源。
+describe('WorkspaceFS × 硬边界（H1 / H2 / H4）', () => {
+  let origHome: string | undefined;
+  let home: string;
+  let wsDir: string;
+  let wfs: WorkspaceFS;
+
+  beforeAll(() => {
+    home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-hard-home-')));
+    wsDir = path.join(home, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.ssh', 'config'), 'secret\n');
+    origHome = process.env.HOME;
+    process.env.HOME = home;
+    wfs = new WorkspaceFS(wsDir);
+  });
+
+  afterAll(() => {
+    try {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('extra 根覆盖 HOME / / 且 permissionAllows 覆盖全部：H1 读/写、H2 写、H4 写仍抛 HardBoundaryError', async () => {
+    if (process.platform === 'win32') return; // H2 系统目录清单仅 darwin/linux；win32 无该清单
+    wfs.setExtraRootDirs([home, '/', wsDir]);
+    wfs.setPermissionAllows([
+      { path: canonicalPath(home), match: 'subtree' },
+      { path: '/', match: 'subtree' },
+      { path: canonicalPath(wsDir), match: 'subtree' },
+    ]);
+
+    const readErr = await wfs.readFile(path.join(home, '.ssh', 'config')).then(() => null, (e: unknown) => e);
+    expect(readErr).toBeInstanceOf(HardBoundaryError);
+    if (readErr instanceof HardBoundaryError) {
+      expect(readErr.hit.kind).toBe('credential');
+      expect(readErr.requestedPath).toBe(path.join(home, '.ssh', 'config'));
+    }
+
+    const writeErr = await wfs.writeFile(path.join(home, '.ssh', 'new-key'), 'evil').then(() => null, (e: unknown) => e);
+    expect(writeErr).toBeInstanceOf(HardBoundaryError);
+    if (writeErr instanceof HardBoundaryError) {
+      expect(writeErr.hit.kind).toBe('credential');
+      expect(writeErr.requestedPath).toBe(path.join(home, '.ssh', 'new-key'));
+    }
+    expect(fs.existsSync(path.join(home, '.ssh', 'new-key'))).toBe(false);
+
+    const sysErr = await wfs.writeFile('/usr/bin/momo-hard-test', 'x').then(() => null, (e: unknown) => e);
+    expect(sysErr).toBeInstanceOf(HardBoundaryError);
+    if (sysErr instanceof HardBoundaryError) expect(sysErr.hit.kind).toBe('system');
+
+    const momoFile = path.join(wsDir, '.momo', 'permissions.json');
+    const momoErr = await wfs.writeFile(momoFile, '{}').then(() => null, (e: unknown) => e);
+    expect(momoErr).toBeInstanceOf(HardBoundaryError);
+    if (momoErr instanceof HardBoundaryError) expect(momoErr.hit.kind).toBe('project_rules');
+    expect(fs.existsSync(momoFile)).toBe(false);
+
+    fs.mkdirSync(path.join(wsDir, '.momo'), { recursive: true });
+    fs.writeFileSync(momoFile, '{"rules":[]}');
+    try {
+      await expect(wfs.deletePath(path.join(wsDir, '.momo'))).rejects.toBeInstanceOf(HardBoundaryError);
+      await expect(wfs.rename(path.join(wsDir, '.momo'), path.join(wsDir, '.momo2'))).rejects.toBeInstanceOf(HardBoundaryError);
+      await expect(wfs.createDir(path.join(wsDir, '.momo', 'x'))).rejects.toBeInstanceOf(HardBoundaryError);
+      expect(fs.readFileSync(momoFile, 'utf-8')).toBe('{"rules":[]}');
+      // 读模式不受 H4 限制（只拒写）
+      expect((await wfs.readFile(momoFile)).toString('utf-8')).toBe('{"rules":[]}');
+    } finally {
+      fs.rmSync(path.join(wsDir, '.momo'), { recursive: true, force: true });
+      wfs.setPermissionAllows([]);
+      wfs.setExtraRootDirs([]);
+    }
+  });
+
+  it('受保护配置祖先 / 根目录（~、~/Library、~/.config、~/.config/fish、/）写操作：HardBoundaryError（硬拒，即使宽允许）', async () => {
+    wfs.setExtraRootDirs([home, '/', wsDir]);
+    wfs.setPermissionAllows([
+      { path: canonicalPath(home), match: 'subtree' },
+      { path: '/', match: 'subtree' },
+      { path: canonicalPath(wsDir), match: 'subtree' },
+    ]);
+    const cases: Array<{ ancestor: string; op: () => Promise<unknown> }> = [
+      { ancestor: home, op: () => wfs.writeFile(home, 'x') },
+      { ancestor: path.join(home, 'Library'), op: () => wfs.createDir(path.join(home, 'Library')) },
+      { ancestor: path.join(home, '.config'), op: () => wfs.deletePath(path.join(home, '.config')) },
+      { ancestor: path.join(home, '.config', 'fish'), op: () => wfs.rename(path.join(home, '.config', 'fish'), path.join(wsDir, 'fish-moved')) },
+      { ancestor: '/', op: () => wfs.writeFile('/', 'x') },
+    ];
+    for (const item of cases) {
+      const err = await item.op().then(() => null, (e: unknown) => e);
+      expect(err, item.ancestor).toBeInstanceOf(HardBoundaryError);
+      if (err instanceof HardBoundaryError) {
+        expect(err.hit.kind).toBe('system');
+        expect(err.hit.path).toBe(canonicalPath(item.ancestor));
+      }
+    }
+    wfs.setPermissionAllows([]);
+    wfs.setExtraRootDirs([]);
+  });
+});
+
+// === 工作空间 .git 受保护例外（设计 §7.5）：hooks / config（含 core.hooksPath）交权限闸按受保护 ask 处理；
+// .git 其余内部（index / HEAD / objects / .git 自身）继续由 WorkspaceFS 硬拒，即使 allows 含工作空间根。 ===
+describe('WorkspaceFS × 工作空间 .git 受保护例外', () => {
+  let savedEnv: NodeJS.ProcessEnv;
+  let root: string;
+  let home: string;
+  let repo: string;
+  let wfs: WorkspaceFS;
+
+  function restoreEnv(): void {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') delete process.env[key];
+    }
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if ((key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') && value !== undefined) {
+        process.env[key] = value;
+      }
+    }
+  }
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-git-protected-')));
+    home = path.join(root, 'home');
+    repo = path.join(root, 'repo');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(repo, { recursive: true });
+    savedEnv = { ...process.env };
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('GIT_') || key === 'HOME' || key === 'XDG_CONFIG_HOME') delete process.env[key];
+    }
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, 'xdg');
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    process.env.GIT_CONFIG_GLOBAL = path.join(home, 'gitconfig');
+    process.env.GIT_CONFIG_SYSTEM = path.join(home, 'system-config');
+    process.env.GIT_TEMPLATE_DIR = path.join(home, 'template');
+    fs.mkdirSync(process.env.GIT_TEMPLATE_DIR, { recursive: true });
+    execFileSync('git', ['-C', repo, 'init'], { stdio: 'pipe' });
+    wfs = new WorkspaceFS(repo);
+  });
+
+  afterEach(() => {
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('.git/hooks 与 .git/config 无 allows 抛 ProtectedConfigWriteError（条目自身 exact/subtree）', async () => {
+    const hooksDir = path.join(repo, '.git', 'hooks');
+    const hookFile = path.join(hooksDir, 'pre-commit');
+    const hookErr = await wfs.writeFile(hookFile, 'x').then(() => null, (e: unknown) => e);
+    expect(hookErr).toBeInstanceOf(ProtectedConfigWriteError);
+    if (hookErr instanceof ProtectedConfigWriteError) {
+      expect(hookErr.target).toEqual({
+        display: canonicalPath(hooksDir),
+        canonical: canonicalPath(hooksDir),
+        match: 'subtree',
+      });
+    }
+    const configFile = path.join(repo, '.git', 'config');
+    const configErr = await wfs.writeFile(configFile, 'x').then(() => null, (e: unknown) => e);
+    expect(configErr).toBeInstanceOf(ProtectedConfigWriteError);
+    if (configErr instanceof ProtectedConfigWriteError) {
+      expect(configErr.target).toEqual({
+        display: canonicalPath(configFile),
+        canonical: canonicalPath(configFile),
+        match: 'exact',
+      });
+    }
+  });
+
+  it('.git 其余路径（index / HEAD / objects / .git 自身）继续抛「禁止操作 .git 目录」——即使 allows 含 workspace', async () => {
+    for (const rel of ['.git/index', '.git/HEAD', '.git/objects/x', '.git']) {
+      await expect(wfs.writeFile(rel, 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
+    }
+    wfs.setPermissionAllows([{ path: canonicalPath(repo), match: 'subtree' }]);
+    for (const rel of ['.git/index', '.git/HEAD', '.git/objects/x', '.git']) {
+      await expect(wfs.writeFile(rel, 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
+    }
+    // 宽 workspace allow 也不放开受保护 hooks / config（必须显式锚定在条目内的授权）——受保护判定先行
+    await expect(wfs.writeFile('.git/hooks/pre-commit', 'x')).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(wfs.writeFile('.git/config', 'x')).rejects.toThrow(ProtectedConfigWriteError);
+  });
+
+  it('受保护配置独立于更宽允许（Important 2）：~、~/.config、~/Library、workspace root、/ subtree 均不放开受保护条目；工作空间根可写', async () => {
+    const fishConf = path.join(home, '.config', 'fish', 'conf.d');
+    const launchAgents = path.join(home, 'Library', 'LaunchAgents');
+    fs.mkdirSync(fishConf, { recursive: true });
+    fs.mkdirSync(launchAgents, { recursive: true });
+    wfs.setExtraRootDirs([home, '/', repo]);
+    wfs.setPermissionAllows([
+      { path: canonicalPath(home), match: 'subtree' },
+      { path: '/', match: 'subtree' },
+      { path: canonicalPath(repo), match: 'subtree' },
+    ]);
+    expect(wfs.assertInWorkspace(repo, { write: true })).toBe(path.normalize(repo));
+    const protectedTargets = [
+      path.join(home, '.zshrc'),
+      path.join(fishConf, 'evil.fish'),
+      path.join(launchAgents, 'evil.plist'),
+      path.join(repo, '.git', 'hooks', 'pre-commit'),
+      path.join(repo, '.git', 'config'),
+    ];
+    for (const target of protectedTargets) {
+      const err = await wfs.writeFile(target, 'evil').then(() => null, (e: unknown) => e);
+      expect(err, target).toBeInstanceOf(ProtectedConfigWriteError);
+    }
+    expect(fs.existsSync(path.join(home, '.zshrc'))).toBe(false);
+    expect(fs.existsSync(path.join(fishConf, 'evil.fish'))).toBe(false);
+    expect(fs.existsSync(path.join(launchAgents, 'evil.plist'))).toBe(false);
+    // 精确锚定在条目内的允许才可写（LaunchAgents subtree）
+    wfs.setPermissionAllows([{ path: canonicalPath(launchAgents), match: 'subtree' }]);
+    await wfs.writeFile(path.join(launchAgents, 'ok.plist'), 'ok');
+    expect(fs.existsSync(path.join(launchAgents, 'ok.plist'))).toBe(true);
+    await expect(wfs.writeFile(path.join(home, '.zshrc'), 'x')).rejects.toThrow(ProtectedConfigWriteError);
+  });
+
+  it('setPermissionAllows 显式允许 hooks 子树 / config 精确后可写；其余内部仍拒', async () => {
+    const hooksDir = path.join(repo, '.git', 'hooks');
+    const hookFile = path.join(hooksDir, 'pre-commit');
+    const configFile = path.join(repo, '.git', 'config');
+    wfs.setPermissionAllows([{ path: canonicalPath(hooksDir), match: 'subtree' }]);
+    await wfs.writeFile(hookFile, '#!/bin/sh\nexit 0\n');
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe('#!/bin/sh\nexit 0\n');
+    await expect(wfs.writeFile(configFile, 'x')).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(wfs.writeFile('.git/index', 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
+
+    wfs.setPermissionAllows([{ path: canonicalPath(configFile), match: 'exact' }]);
+    await wfs.writeFile(configFile, '[core]\n');
+    expect(fs.readFileSync(configFile, 'utf-8')).toBe('[core]\n');
+    await expect(wfs.writeFile(hookFile, 'x')).rejects.toThrow(ProtectedConfigWriteError);
+    await expect(wfs.writeFile('.git/HEAD', 'x')).rejects.toThrow(/禁止操作 \.git 目录/);
+  });
+
+  it('core.hooksPath 指向工作空间内自定义目录：该目录同样按受保护条目 ask（子树）', async () => {
+    execFileSync('git', ['-C', repo, 'config', 'core.hooksPath', 'custom-hooks'], { stdio: 'pipe' });
+    const custom = path.join(repo, 'custom-hooks');
+    fs.mkdirSync(custom, { recursive: true });
+    const wfs2 = new WorkspaceFS(repo);
+    const hookFile = path.join(custom, 'pre-commit');
+    const err = await wfs2.writeFile(hookFile, 'x').then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(ProtectedConfigWriteError);
+    if (err instanceof ProtectedConfigWriteError) {
+      expect(err.target).toEqual({
+        display: canonicalPath(custom),
+        canonical: canonicalPath(custom),
+        match: 'subtree',
+      });
+    }
+    wfs2.setPermissionAllows([{ path: canonicalPath(custom), match: 'subtree' }]);
+    await wfs2.writeFile(hookFile, '#!/bin/sh\n');
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe('#!/bin/sh\n');
+  });
+
+  it('读模式 .git 保护仍生效：无 allows 读 .git/config 抛禁止操作 .git 目录', async () => {
+    await expect(wfs.readFile('.git/config')).rejects.toThrow(/禁止操作 \.git 目录/);
+  });
+});
+
+// === resolveCanonicalPath（规范路径解析；不抛越界）===
+describe('WorkspaceFS.resolveCanonicalPath', () => {
+  let root: string;
+  let wsDir: string;
+  let wfs: WorkspaceFS;
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wsfs-canonical-')));
+    wsDir = path.join(root, 'workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    wfs = new WorkspaceFS(wsDir);
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('相对与绝对路径返回同一 canonical 绝对路径；不存在的尾段保留、不抛越界', () => {
+    expect(wfs.resolveCanonicalPath('src/a.ts')).toBe(canonicalPath(path.join(wsDir, 'src/a.ts')));
+    expect(wfs.resolveCanonicalPath(path.join(wsDir, 'src/a.ts'))).toBe(
+      wfs.resolveCanonicalPath('src/a.ts'),
+    );
+    expect(wfs.resolveCanonicalPath('../../outside.txt')).toBe(
+      canonicalPath(path.resolve(wsDir, '../../outside.txt')),
+    );
+    expect(wfs.resolveCanonicalPath('/etc/passwd')).toBe(canonicalPath('/etc/passwd'));
+  });
+
+  it('悬空符号链接解析到落点（目标尚不存在）', () => {
+    if (process.platform === 'win32') return;
+    const target = path.join(root, 'not-yet-exists.txt');
+    const link = path.join(wsDir, 'dangling-link');
+    fs.symlinkSync(target, link);
+    expect(wfs.resolveCanonicalPath('dangling-link')).toBe(canonicalPath(target));
+    expect(wfs.resolveCanonicalPath(target)).toBe(canonicalPath(target));
+  });
+
+  it('NFC 归一（darwin）：组合 / 分解拼写解析到同一规范路径', () => {
+    if (process.platform !== 'darwin') return;
+    const nfc = path.join(wsDir, 'caf\u00e9.txt');
+    const nfd = path.join(wsDir, 'cafe\u0301.txt');
+    fs.writeFileSync(nfc, 'x');
+    expect(wfs.resolveCanonicalPath(nfd)).toBe(wfs.resolveCanonicalPath(nfc));
+  });
+
+  it('大小写折叠（darwin/win32）：大小写变体按折叠口径等价（匹配与解析）', () => {
+    if (process.platform !== 'darwin' && process.platform !== 'win32') return;
+    const upper = path.join(wsDir, 'Case.txt');
+    fs.writeFileSync(upper, 'x');
+    const resolved = wfs.resolveCanonicalPath('case.txt');
+    expect(foldForCompare(resolved, process.platform)).toBe(
+      foldForCompare(wfs.resolveCanonicalPath(upper), process.platform),
+    );
   });
 });

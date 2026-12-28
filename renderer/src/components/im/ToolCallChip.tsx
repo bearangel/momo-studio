@@ -12,7 +12,7 @@ import { CircleCheck, CircleX, ChevronDown, ChevronRight, Loader2, TriangleAlert
 import { cn } from '../../lib/cn';
 import { describeToolCall } from '../../lib/describe-tool-call';
 import { ipc } from '../../ipc/client';
-import { useStreamStore } from '../../stores/stream.store';
+import { useStreamStore, isSnapshotHydrated } from '../../stores/stream.store';
 
 interface Props {
   toolName: string;
@@ -79,6 +79,12 @@ export function ToolCallChip({
     setFetchError(false);
     try {
       const { results } = await ipc.session.getMessageToolResults(messageId);
+      if (isSnapshotHydrated(messageId)) {
+        // 快照水合的巨型消息没有折叠事件日志（设计 §G.2.13）：先懒拉 wire 事件重建完整折叠；
+        // 不传 fallbackBody——hydrateFromEvents 从 fallbackBodyByMessage 取回最初水合时存的正文回退
+        const { events } = await ipc.session.getMessageEvents(messageId);
+        useStreamStore.getState().hydrateFromEvents(messageId, events);
+      }
       useStreamStore.getState().expandToolResults(messageId, results);
     } catch {
       setFetchError(true); // 失败保留预览，可重试

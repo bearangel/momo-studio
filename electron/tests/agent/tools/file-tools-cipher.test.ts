@@ -18,6 +18,10 @@ import { ReadTracker } from '../../../src/main/agent/tools/shared/read-tracker';
 import { __setJournalStoreForTest } from '../../../src/main/journal/recorder';
 import { createJournalStore } from '../../../src/main/journal/store';
 import { migration033 } from '../../../src/main/storage/migrations/033_v2_5_change_journal';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../../src/main/agent/tools/permission-bridge';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 
 const CIPHER_HEAD = Buffer.from(
@@ -46,9 +50,16 @@ beforeEach(() => {
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: 'test-user',
   };
+  // 权限闸边界：工作空间内写入默认放行（本文件测内容通道 / 密文安全闸）
+  __setPermissionRequesterForTest(async (input) => ({
+    kind: 'allow',
+    scope: 'once',
+    allows: input.resource.targets.map((t) => ({ path: t.canonical, match: t.match })),
+  }));
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   __setJournalStoreForTest(null);
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });

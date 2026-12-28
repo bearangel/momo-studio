@@ -3,7 +3,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isInsideDir, PATH_SEMANTICS_WIN32 } from '../platform/paths';
-import { isProtectedWritePath } from '../sandbox/policy';
+import {
+  foldForCompare,
+  isHardForbiddenPath,
+  nfcIfDarwin,
+} from '../sandbox/permissions/hard-boundaries';
+import {
+  matchProtectedConfigAncestor,
+  matchProtectedConfigEntry,
+  resolveWorkspaceGitProtectedPaths,
+} from '../sandbox/permissions/protected-configs';
+import type {
+  HardForbiddenHit,
+  PermissionPathAllow,
+  PermissionPathTarget,
+} from '../sandbox/permissions/types';
 import {
   fuzzyFilterPaths,
   normalizeSearchPath,
@@ -110,25 +124,25 @@ export function getDefaultContentIoForTest(): ContentIo | null {
   return defaultContentIo;
 }
 
-/**
- * AutostartWriteError 的文案前缀——**契约**（2026-12-21 裁定 2）：runWithWriteGrant 除按类型
- * 辨认外，也按它辨认被包了一层的错误（apply_patch 的执行体会把 op 阶段的错误包成普通 Error：
- * 「apply_patch 失败，已回滚（…）: <原文>」——类型认不出、文案还在）。改这串字等于改线协议。
- * 逐字锁在 tests/files/workspace-fs.test.ts。
- */
-export const AUTOSTART_WRITE_DENIED_PREFIX = '自启动位置禁止写入: ';
+/** 硬边界错误（设计 2026-12-26 §6.1）：H1 凭据读/写、H2 系统目录写、H4 工作空间 .momo 写——不可授权 */
+export class HardBoundaryError extends Error {
+  readonly hit: HardForbiddenHit;
+  readonly requestedPath: string;
+  constructor(requestedPath: string, hit: HardForbiddenHit) {
+    super(`硬边界禁止访问: ${requestedPath}（不可授权：${hit.kind}）`);
+    this.name = 'HardBoundaryError';
+    this.hit = hit;
+    this.requestedPath = requestedPath;
+  }
+}
 
-/**
- * 写模式撞上自启动位置（2026-12-19 设计 §5.3；Task 4b 裁定）：WorkspaceFS 的写方法经
- * assertInWorkspace(path, { write: true }) 抛出。LaunchAgents / shell 启动文件没有授权卡出口，
- * 文件写工具又不像 bash 那样套 OS 沙箱——这里是它唯一的闸。辨认方：agent/tools/write-grant-tool
- * 的 runWithWriteGrant（见到它直接回固定提示，不弹卡），与 office-tools 的 office_copy（不经
- * runWithWriteGrant，自己接）。
- */
-export class AutostartWriteError extends Error {
-  constructor(path: string) {
-    super(`${AUTOSTART_WRITE_DENIED_PREFIX}${path}`);
-    this.name = 'AutostartWriteError';
+/** 受保护配置写错误（设计 2026-12-26 §7.4）：受保护但可审批——无匹配 permissionAllows 时抛 */
+export class ProtectedConfigWriteError extends Error {
+  readonly target: PermissionPathTarget;
+  constructor(target: PermissionPathTarget) {
+    super(`受保护配置路径禁止写入: ${target.display}`);
+    this.name = 'ProtectedConfigWriteError';
+    this.target = target;
   }
 }
 
@@ -213,6 +227,11 @@ function resolveThroughSymlinks(absPath: string): string | null {
 export class WorkspaceFS {
   /** 写授权扩展根（spec 2026-10-03 hard-gate §6）：realpath 归一去重；默认空 = 既有行为 */
   private extraRootDirs: string[] = [];
+  /** 权限闸写入的允许路径（替换语义）：精确 / 子树写允许，含受保护配置与外部路径准入 */
+  private permissionAllows: Array<{ path: string; match: 'exact' | 'subtree' }> = [];
+  /** 工作空间 git hooks / config 受保护路径缓存（首次写模式惰性解析；工作空间固定） */
+  private workspaceProtectedCache: string[] | null = null;
+  private rootCanonicalCache: string | null = null;
   private readonly rootDir: string;
   private readonly injectedContentIo: ContentIo | null;
 
@@ -226,7 +245,7 @@ export class WorkspaceFS {
     return this.injectedContentIo ?? defaultContentIo ?? new DirectContentIo(true);
   }
 
-  /** 设置写授权扩展根（子进程工具侧 covered 后注入三层合成目录） */
+  /** 设置写授权扩展根（子进程工具侧 covered 后注入有效策略 extraDirs） */
   setExtraRootDirs(dirs: string[]): void {
     const norm = dirs.map((d) => {
       try {
@@ -239,29 +258,117 @@ export class WorkspaceFS {
   }
 
   /**
-   * 验证路径在 workspace 或任一 extra 根内，返回绝对路径（normalized——后续 fs 调用原生解析
-   * symlink；不改 readTracker / journal 的键形态）。
-   * 写模式（opts.write，2026-12-19 设计 §5.3；Task 4b 裁定）：算出 canonical 之后、逐根判定
-   * 之前先判自启动位置——命中就抛 AutostartWriteError，与是否已被某个根覆盖无关。排在逐根
-   * 判定之前是因为它没有授权出口：已被授权的 extra 根（`~/Library` 下的任何授权都归并成
-   * `~/Library` 第一级）盖不住它，相对路径也在这里才按工作空间根解析成了绝对路径。用 canonical
-   * 判：它是逐段解析符号链接的产物（悬空链接也解析——见 resolveThroughSymlinks），别名指进自启动位置
-   * 的符号链接形态因此也被覆盖，目标尚不存在的也一样（2026-12-22 整分支评审 I2）。
-   * 读路径与既有调用方不传 opts，行为不变。
+   * 设置权限闸允许路径（设计 2026-12-26 §11，替换语义）：每次调用整体替换，精确 / 子树写允许
+   * （受保护配置与外部路径准入、`.git` meta 例外）。路径在此归一（resolveCanonicalPath），
+   * 匹配时按平台折叠（darwin NFC + 小写）比对。
    */
-  assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string {
+  setPermissionAllows(allows: PermissionPathAllow[]): void {
+    const seen = new Set<string>();
+    const normalized: Array<{ path: string; match: 'exact' | 'subtree' }> = [];
+    for (const allow of Array.isArray(allows) ? allows : []) {
+      if (typeof allow?.path !== 'string' || allow.path.length === 0 || allow.path.includes('\0')) continue;
+      const match: 'exact' | 'subtree' = allow.match === 'subtree' ? 'subtree' : 'exact';
+      const abs = path.isAbsolute(allow.path) ? allow.path : path.join(this.rootDir, allow.path);
+      let canonical: string;
+      try {
+        canonical = this.resolveCanonicalPath(abs);
+      } catch {
+        canonical = path.resolve(abs);
+      }
+      const key = `${foldForCompare(canonical, process.platform)}|${match}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normalized.push({ path: canonical, match });
+    }
+    this.permissionAllows = normalized;
+  }
+
+  /** 工作空间内 git hooks / config 受保护路径（首次惰性解析并缓存到实例；失败降级空数组） */
+  workspaceProtectedPaths(): string[] {
+    if (this.workspaceProtectedCache === null) {
+      try {
+        this.workspaceProtectedCache = resolveWorkspaceGitProtectedPaths(this.rootDir);
+      } catch {
+        this.workspaceProtectedCache = [];
+      }
+    }
+    return this.workspaceProtectedCache;
+  }
+
+  /** 根目录的规范路径（缓存；循环链接等解析失败退化 path.resolve） */
+  private canonicalRoot(): string {
+    if (this.rootCanonicalCache === null) {
+      this.rootCanonicalCache = this.resolveCanonicalPath(this.rootDir);
+    }
+    return this.rootCanonicalCache;
+  }
+
+  private withinAllow(foldedTarget: string, pathRoot: string, match: 'exact' | 'subtree'): boolean {
+    if (foldedTarget === pathRoot) return true;
+    if (match !== 'subtree') return false;
+    const prefix = pathRoot.endsWith(path.sep) ? pathRoot : `${pathRoot}${path.sep}`;
+    return foldedTarget.startsWith(prefix);
+  }
+
+  /** 权限闸允许路径匹配（internal；op 保留位，Phase 1 仅写允许） */
+  private matchPermissionAllow(canonical: string, _op?: 'read' | 'write'): boolean {
+    const folded = foldForCompare(canonical, process.platform);
+    return this.permissionAllows.some((allow) =>
+      this.withinAllow(folded, foldForCompare(allow.path, process.platform), allow.match),
+    );
+  }
+
+  /**
+   * `.git` meta 例外只认显式落在 .git 内部的允许（.git/hooks / .git/config 等）：宽工作空间子树
+   * 允许（allows 含 workspace）不放开 .git 其余内部（设计 §6.1 / §7.5）。
+   */
+  private matchGitMetaAllow(canonical: string): boolean {
+    if (!this.matchPermissionAllow(canonical)) return false;
+    const gitRoot = foldForCompare(path.join(this.canonicalRoot(), '.git'), process.platform);
+    const gitPrefix = gitRoot.endsWith(path.sep) ? gitRoot : `${gitRoot}${path.sep}`;
+    const foldedTarget = foldForCompare(canonical, process.platform);
+    return this.permissionAllows.some((allow) => {
+      const root = foldForCompare(allow.path, process.platform);
+      if (!root.startsWith(gitPrefix)) return false;
+      return this.withinAllow(foldedTarget, root, allow.match);
+    });
+  }
+
+  /**
+   * 受保护配置的 allow 精度约束（评审 Important 2）：正向受保护目标只接受锚定在受保护条目自身或
+   * 条目之内的 permissionAllows（兼容精确 / subtree 匹配）；宽允许（~、~/.config、~/Library、
+   * 工作空间根、/）与 extra 根都不放开受保护条目。extra 根不在 permissionAllows 里，天然不参与。
+   */
+  private matchProtectedConfigAllow(
+    canonical: string,
+    home: string,
+    protectedPaths: string[],
+  ): boolean {
+    const matched = matchProtectedConfigEntry(canonical, home, protectedPaths);
+    if (matched === null) return false;
+    const entryFold = foldForCompare(matched.canonical, process.platform);
+    const entryPrefix = entryFold.endsWith(path.sep) ? entryFold : `${entryFold}${path.sep}`;
+    const foldedTarget = foldForCompare(canonical, process.platform);
+    return this.permissionAllows.some((allow) => {
+      const allowRoot = foldForCompare(allow.path, process.platform);
+      const anchored = matched.match === 'exact'
+        ? allowRoot === entryFold
+        : allowRoot === entryFold || allowRoot.startsWith(entryPrefix);
+      if (!anchored) return false;
+      return this.withinAllow(foldedTarget, allowRoot, allow.match);
+    });
+  }
+
+  /**
+   * 规范路径解析（设计 2026-12-26 §11）：复用逐段符号链接解析（悬空链接也解析——见
+   * resolveThroughSymlinks）与既有退化逻辑（win32 / 循环 / 异常时最近 existsSync 祖先上溯 +
+   * realpathSync）；不抛越界错误。darwin 归一到 NFC，供权限闸与匹配层共用。
+   */
+  resolveCanonicalPath(relativeOrAbsolutePath: string): string {
     const abs = path.isAbsolute(relativeOrAbsolutePath)
       ? relativeOrAbsolutePath
       : path.join(this.rootDir, relativeOrAbsolutePath);
-
     const normalized = path.normalize(abs);
-
-    // 规范形态：逐段解析符号链接（悬空链接也算——改前用 existsSync 上溯，悬空链接被当成普通的不存在
-    // 路径名跳过，canonical 停在链接自身上）。解析不了（win32 / 循环 / 异常）时退化保持改前的判法：
-    // 最近 existsSync 祖先上溯（终审 Important#1 / Ruling 8），realpathSync 解析锚点后拼接剩余后缀段。
-    // setExtraRootDirs 的根是 realpath 产物，而 LLM 重试常以别名前缀原始形态（macOS /tmp → /private/tmp）
-    // 到达——词法 isInsideDir 前缀失配会让 covered 后的重执行再越界、ping-pong 烧完轮次。退化分支里
-    // 上溯到文件系统根仍不存在则保持 normalized；realpath 异常（权限等极端态）同样退化——行为回落修复前。
     const resolved = resolveThroughSymlinks(normalized);
     let canonical = normalized;
     if (resolved !== null) {
@@ -279,36 +386,131 @@ export class WorkspaceFS {
         }
       }
     }
+    return nfcIfDarwin(canonical);
+  }
 
-    // 0) 自启动位置（写模式；见方法 doc）——排在逐根判定之前，与是否已被覆盖无关
-    if (opts?.write === true && isProtectedWritePath(canonical, os.homedir())) {
-      throw new AutostartWriteError(relativeOrAbsolutePath);
+  /**
+   * 验证路径在 workspace / extra 根 / 权限允许路径内，返回绝对路径（normalized——后续 fs 调用
+   * 原生解析 symlink；不改 readTracker / journal 的键形态）。
+   *
+   * 顺序（设计 2026-12-26 §6 / §7.5 / §11）：① canonical；② 硬边界（H1 凭据读/写、H2 系统目录写、
+   * H4 工作空间 .momo 写，任何根 / 允许路径都盖不住）→ HardBoundaryError；③ 写模式：受保护配置
+   * （自启动清单 + ~/.gitconfig + 工作空间 git hooks / config）无匹配 permissionAllows →
+   * ProtectedConfigWriteError；④ `.git` 保护（workspace 根下 `.git` 与 `.git/` 内部）：非受保护
+   * 内部继续「禁止操作 .git 目录」，只有显式落在 .git 内的 permissionAllows 放行（宽 workspace
+   * 允许不放开）；⑤ 匹配 workspace 根 / extraRootDirs / permissionAllows 任一 → 通过（符号链接
+   * 逃逸检查与原逻辑一致）；否则抛原「路径越界 / 符号链接逃逸」。读模式只做 ① ② ④ ⑤。
+   */
+  assertInWorkspace(relativeOrAbsolutePath: string, opts?: { write?: boolean }): string {
+    const abs = path.isAbsolute(relativeOrAbsolutePath)
+      ? relativeOrAbsolutePath
+      : path.join(this.rootDir, relativeOrAbsolutePath);
+    const normalized = path.normalize(abs);
+    const resolved = resolveThroughSymlinks(normalized);
+    let canonical = normalized;
+    if (resolved !== null) {
+      canonical = resolved;
+    } else {
+      let canonAnchor = normalized;
+      while (canonAnchor !== path.dirname(canonAnchor) && !fs.existsSync(canonAnchor)) {
+        canonAnchor = path.dirname(canonAnchor);
+      }
+      if (fs.existsSync(canonAnchor)) {
+        try {
+          canonical = path.join(fs.realpathSync(canonAnchor), normalized.slice(canonAnchor.length));
+        } catch {
+          // 退化保持 normalized
+        }
+      }
+    }
+    canonical = nfcIfDarwin(canonical);
+    const home = os.homedir();
+
+    // ② 硬边界（读 / 写都先判；H1 凭据读、H2 系统目录写、H4 工作空间 .momo 写）
+    try {
+      const hard = isHardForbiddenPath(canonical, opts?.write === true ? 'write' : 'read', {
+        home,
+        workspaceDir: this.rootDir,
+      });
+      if (hard !== null) throw new HardBoundaryError(relativeOrAbsolutePath, hard);
+    } catch (err) {
+      if (err instanceof HardBoundaryError) throw err;
+      // canonicalPath 在循环链接等极端输入上抛错时跳过硬边界（后续根检查按既有退化行为）
     }
 
-    // 1) 逐根判定（spec hard-gate §6）：workspace 根 + extra 根，字符串形态或
-    //    规范形态命中任一即进入该根的后续检查。symlink 逃逸记录首个错误但不
-    //    立即抛——其他根仍可能合法容纳（如 extra 根恰为 symlink 目标所在）；
-    //    全部根失败才抛逃逸。
+    // 工作空间相对路径（.git 保护与受保护条目判定共用）
+    const rootCanonical = this.canonicalRoot();
+    let workspaceRel: string | null = null;
+    if (isInsideDir(this.rootDir, normalized, { win32: PATH_SEMANTICS_WIN32 })) {
+      workspaceRel = path.relative(this.rootDir, normalized);
+    } else if (isInsideDir(rootCanonical, canonical, { win32: PATH_SEMANTICS_WIN32 })) {
+      workspaceRel = path.relative(rootCanonical, canonical);
+    }
+    const lowerRel = workspaceRel === null ? null : workspaceRel.toLowerCase();
+    const insideGitMeta =
+      lowerRel !== null && (lowerRel === '.git' || lowerRel.startsWith(`.git${path.sep}`));
+
+    // ②b 写模式：受保护配置祖先 / 根目录（~、~/Library、~/.config、~/.config/fish、/）是硬边界
+    //     （评审 Critical 1）：精确命中即抛 HardBoundaryError——不可审批、排在受保护 / .git / 根判定之前。
+    if (opts?.write === true) {
+      const ancestor = matchProtectedConfigAncestor(canonical, home);
+      if (ancestor !== null) {
+        throw new HardBoundaryError(relativeOrAbsolutePath, { kind: 'system', path: ancestor });
+      }
+    }
+
+    // ③ 写模式：受保护配置（正向匹配；无锚定在条目自身 / 之内的 permissionAllows →
+    //    ProtectedConfigWriteError）。反向祖先已在上一步硬拒；workspaceProtectedPaths 只作正向条目，
+    //    不再参与反向判定（评审 Critical 1：git 仓库工作空间根不误判受保护）。宽允许与 extra 根不
+    //    放开受保护条目（评审 Important 2）。工作空间 .git 非受保护内部交 ④ 直接拒。
+    const protectedPaths = opts?.write === true ? this.workspaceProtectedPaths() : [];
+    let matchedForward: ReturnType<typeof matchProtectedConfigEntry> = null;
+    if (opts?.write === true) {
+      try {
+        matchedForward = matchProtectedConfigEntry(canonical, home, protectedPaths);
+      } catch {
+        matchedForward = null;
+      }
+      if (matchedForward !== null && !this.matchProtectedConfigAllow(canonical, home, protectedPaths)) {
+        const target: PermissionPathTarget = {
+          display: matchedForward.canonical,
+          canonical: matchedForward.canonical,
+          match: matchedForward.match,
+        };
+        throw new ProtectedConfigWriteError(target);
+      }
+    }
+
+    // ④ `.git` 保护：仅 workspace 根下 `.git` / `.git/` 内部；非受保护内部（含 .git 自身）继续拒，
+    //    但显式 .git 内 permissionAllows（hooks / config）可过；宽 workspace 允许不放开。
+    if (insideGitMeta && !this.matchGitMetaAllow(canonical)) {
+      throw new Error(`禁止操作 .git 目录: ${relativeOrAbsolutePath}`);
+    }
+
+    // ⑤ 权限允许路径（精确 / 子树；受保护 / 外部路径准入与 .git meta 例外已在前一步核对）
+    if (this.matchPermissionAllow(canonical, opts?.write === true ? 'write' : 'read')) {
+      return normalized;
+    }
+
+    // 逐根判定（spec hard-gate §6）：workspace 根 + extra 根，字符串形态或
+    // 规范形态命中任一即进入该根的后续检查。symlink 逃逸记录首个错误但不
+    // 立即抛——其他根仍可能合法容纳（如 extra 根恰为 symlink 目标所在）；
+    // 全部根失败才抛逃逸。
     let escapeErr: Error | null = null;
     for (const root of [this.rootDir, ...this.extraRootDirs]) {
       const viaString = isInsideDir(root, normalized, { win32: PATH_SEMANTICS_WIN32 });
       const viaCanonical = isInsideDir(root, canonical, { win32: PATH_SEMANTICS_WIN32 });
       if (!viaString && !viaCanonical) continue;
 
-      // 2) 符号链接逃逸检查（相对该根；逐级上溯支持尚未创建的文件路径）——仅
-      //    字符串形态命中时执行，语义与文案不变；规范形态命中时跳过：canonical
-      //    本身就是逐段解析的产物（悬空链接也解析到了落点），构造上无逃逸面。
-      //    锚点上溯与改前的差别只在「悬空链接算存在」：链接自身就是锚点（改前它被跳过、
-      //    一路上溯到根，检查空转）；锚点是悬空链接时 realpathSync 会抛 ENOENT，改用同一个
-      //    解析器。解析不了（resolved 为 null）时整段回到改前的 existsSync + realpathSync。
+      // 符号链接逃逸检查（相对该根；逐级上溯支持尚未创建的文件路径）——仅
+      // 字符串形态命中时执行，语义与文案不变；规范形态命中时跳过：canonical
+      // 本身就是逐段解析的产物（悬空链接也解析到了落点），构造上无逃逸面。
       if (viaString) {
         let anchor = normalized;
         for (;;) {
           if (anchor === root) break;
           if (resolved !== null ? lstatExists(anchor) : fs.existsSync(anchor)) break;
           const parent = path.dirname(anchor);
-          // 上溯到文件系统根仍没遇到根（字符串形态在根内、盘上却一路不存在）：没有可查的锚点，
-          // 按遇到根处理——不让循环悬空（盘符根的 dirname 是它自己）
           if (parent === anchor) {
             anchor = root;
             break;
@@ -324,17 +526,6 @@ export class WorkspaceFS {
             escapeErr ??= new Error(`符号链接逃逸: ${relativeOrAbsolutePath}`);
             continue;
           }
-        }
-      }
-
-      // 3) .git 保护仅 workspace 根（spec hard-gate §6：授权目录与 bash 授权后
-      //    行为对齐）。段精确匹配语义照旧（.github 等前缀 dotfile 不误伤）；rel
-      //    取「命中的那个形态」——两形态都命中时查字符串形态（其在 workspace
-      //    内即受保护），仅规范形态命中时以 canonical 的 rel 判定。
-      if (root === this.rootDir) {
-        const rel = path.relative(root, viaString ? normalized : canonical).toLowerCase();
-        if (rel === '.git' || rel.startsWith(`.git${path.sep}`)) {
-          throw new Error(`禁止操作 .git 目录: ${relativeOrAbsolutePath}`);
         }
       }
 

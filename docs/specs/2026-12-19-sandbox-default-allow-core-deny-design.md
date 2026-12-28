@@ -3,6 +3,7 @@
 - 日期：2026-12-19
 - 状态：已实施（2026-12-21，分支 `feat/sandbox-default-allow-core-deny`；全量门禁与隔离真机验收的结论见 §11 与 §12，门禁数字见附录 B 末尾）。负责人 2026-12-20 批准（含附录 A 的 R1–R4）；附录 B 为实施期修订 B1–B13（2026-12-21，含执行期补立的 Task 4b——文件写工具不套 OS 沙箱——与执行期发现的已知限制）与 B14（2026-12-22 整分支评审修复波——目录改名落位、悬空符号链接、默认配置的锁等；修复之后没有重做隔离真机验收）及复审残留修复（2026-12-22，R1–R4——提示层补反向规则、`run_js` 通道不再把 argv 当命令文本等，见 B14 末条）
 - 取舍一句话：**macOS seatbelt profile 从「默认拒绝再逐项放行」倒成「默认放行再拒四条核心」——没点名的都是兼容性，一律可用；内核只管四条核心。**
+- **后续修订（2026-12-27）**：`docs/specs/2026-12-26-sandbox-permission-model-design.md`（Phase 0–1 已实施，2026-12-27）在本设计之上重排权限模型——OS 沙箱只守三类不可协商硬边界 + H4 `.momo`（§6.2 实施期修订 15 段 Seatbelt 顺序）；自启动 22 条改为「受保护但可审批」（不再无出口硬拒）、`.gitconfig` / 工作空间 `.git/hooks` / `.git/config` 同档；写拦截改为拒绝分类器 `denial-classifier.ts`（D1 非写拒绝不弹卡），旧签名检测 / `isProtectedWritePath` / `AutostartWriteError` 已退役；`/usr/local` 仅 full-disk 无条件例外（confined 明确批准路径在 H2 之后）；预算与验收见新设计 §15 / §18。本设计其余条目（如 Apple Events / Docker / 写拦截卡 / 网络开关语义）在 Phase 1 沿用，冲突处以新设计为准。
 - 取代关系：`docs/specs/2026-09-10-shell-tools-os-sandbox-design.md` §5.3（Seatbelt 剖面）自本文起以本文为准；其余章节（探测、三态决策、写授权卡、网络信任门）不变。`2026-11-05-sandbox-full-disk-write-design.md` §5.4 的写域清单不变。
 
 ## 1. 背景与动因

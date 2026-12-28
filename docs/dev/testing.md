@@ -69,6 +69,7 @@ cd electron && perl -0ne '
 - 不要在全局 setup 里导入 `storage/db`（`tests/single-instance.test.ts`、`tests/hub/manager.test.ts` 对该模块有 mock，全局导入会污染它们）。
 - 渲染层的测试专用辅助模块（只被测试引用、自己不是测试文件）与使用它的代码同目录，文件名以 `.testing.ts` / `.testing.tsx` 结尾，文件头注明「测试专用」；不得被产品代码引用——`renderer/src/testing-modules-lock.test.ts` 把守（见 `AGENTS.md`「单元测试文件存放规范」）。
 - electron 的测试专用辅助模块（`electron/tests/` 下不以 `.test.ts` 结尾的 `.ts` 文件——夹具 / 桩 / 假实现、`setupFiles` 引用的测试装置；`.js` / `.cjs` 夹具脚本同理）与使用它的测试同目录，不要求后缀（目录本身就是边界）；不得被 `electron/src` 引用，`electron/src` 也不得引用 `vitest`——`electron/tests/testing-boundary-lock.test.ts` 把守（见 `AGENTS.md`「单元测试文件存放规范」）。
+- 测试提交的 scope 按 workspace 统一：渲染层用 `test(renderer)`、electron 用 `test(electron)`（不再新增 `test(stream)` 之类的子系统 scope）；文档提交用 `docs`。
 
 ## 开发机的额外护栏（可选）
 

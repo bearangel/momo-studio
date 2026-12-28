@@ -498,15 +498,20 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set({ loading: false });
     } else {
       try {
-        const { messages, eventsByMessage } = await ipc.session.getMessages(sessionId);
+        const { messages, eventsByMessage, streamSnapshots } = await ipc.session.getMessages(sessionId);
         // A8 fix：把 events 灌入 stream.store，让重启后能从 events 重建 StreamState。
         // 否则 MessageBubble 查 stream.store.get(message.id) 返回 undefined，所有历史
         // agent 消息都只渲染 message.body，thinking/toolCalls/dispatches 富信息不显示。
         // 事件裁剪（C 方案压缩快照）：历史消息 events 已含全量 thinking/text 游程；
         // 传 body 供零事件防御路径的终态正文回退。
+        // 生产端聚合快照（设计 §G.2.13）：巨型消息不进 eventsByMessage，改走 streamSnapshots；
+        // 与 eventsByMessage 互斥，evMap 只写 eventsByMessage（快照消息不写事件表）。
         const bodyById = new Map(messages.map((m) => [m.id, m.body]));
         for (const [msgId, evs] of Object.entries(eventsByMessage)) {
           useStreamStore.getState().hydrateFromEvents(msgId, evs, bodyById.get(msgId));
+        }
+        for (const [msgId, snap] of Object.entries(streamSnapshots ?? {})) {
+          useStreamStore.getState().hydrateFromSnapshot(msgId, snap, bodyById.get(msgId));
         }
         set((state) => {
           const msgMap = new Map(state.messagesBySession);
@@ -558,6 +563,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       for (const [msgId, evs] of Object.entries(result.eventsByMessage)) {
         useStreamStore.getState().hydrateFromEvents(msgId, evs, bodyById.get(msgId));
       }
+      // 生产端聚合快照（设计 §G.2.13）：翻页返回的 streamSnapshots 逐个水合（evMap 只写
+      // eventsByMessage，快照消息不写事件表）
+      for (const [msgId, snap] of Object.entries(result.streamSnapshots ?? {})) {
+        useStreamStore.getState().hydrateFromSnapshot(msgId, snap, bodyById.get(msgId));
+      }
       set((s) => {
         const map = new Map(s.messagesBySession);
         const cur = map.get(sessionId) ?? [];
@@ -592,11 +602,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   reloadMessages: async (sessionId) => {
     try {
-      const { messages, eventsByMessage } = await ipc.session.getMessages(sessionId);
+      const { messages, eventsByMessage, streamSnapshots } = await ipc.session.getMessages(sessionId);
       // 与 selectSession 首载同语义：events 灌入 stream.store 重建聚合态
       const bodyById = new Map(messages.map((m) => [m.id, m.body]));
       for (const [msgId, evs] of Object.entries(eventsByMessage)) {
         useStreamStore.getState().hydrateFromEvents(msgId, evs, bodyById.get(msgId));
+      }
+      for (const [msgId, snap] of Object.entries(streamSnapshots ?? {})) {
+        useStreamStore.getState().hydrateFromSnapshot(msgId, snap, bodyById.get(msgId));
       }
       set((state) => {
         const msgMap = new Map(state.messagesBySession);
@@ -605,6 +618,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         const evMap = new Map(state.eventsByMessage);
         // 已删消息的 events 缓存同步清除（防幽灵行供后续消费）
         for (const id of prevIds) if (!nextIds.has(id)) evMap.delete(id);
+        // 快照消息不留旧事件表条目（消息从普通事件路径长成巨型后重载）
+        for (const msgId of Object.keys(streamSnapshots ?? {})) evMap.delete(msgId);
         msgMap.set(sessionId, messages);
         for (const [msgId, evs] of Object.entries(eventsByMessage)) {
           evMap.set(msgId, evs);

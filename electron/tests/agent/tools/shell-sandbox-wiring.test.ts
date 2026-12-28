@@ -123,4 +123,13 @@ describe('bash 工具沙箱接线（真实路由）', () => {
     // 平台稳定的公共前缀（Linux 文案含 bubblewrap、macOS 含 Seatbelt——各自随平台变）
     await expect(executeBashViaRealRoute('echo hello')).rejects.toThrow('OS 沙箱不可用');
   });
+
+  it('非沙箱 tag 的写拒绝输出不附沙箱提示（D1/写门控只针对沙箱拒绝，真实路由负控制）', async () => {
+    const result = await executeBashViaRealRoute(
+      `echo 'cp: /usr/local/momo-wiring-probe/x: Operation not permitted' >&2; exit 1`,
+    );
+    expect(result).toContain('sandbox: unsandboxed');
+    expect(result).toContain('Operation not permitted');
+    expect(result).not.toContain('⚠');
+  });
 });

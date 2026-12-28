@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels, MEMBERS_REFRESH_DEBOUNCE_MS, __eventSeqIndexBuildsForTest } from './session.store';
 import { useAgentStore } from './agent.store';
-import { useStreamStore } from './stream.store';
+import { useStreamStore, isSnapshotHydrated } from './stream.store';
 import { useHubStore } from './hub.store';
 import { useHubGroupStore } from './hub-group.store';
 import { BIG_ARRAY_METHODS_STRICT, bigArrayCallsDuring } from './big-array-calls.testing';
@@ -28,6 +28,7 @@ import type {
   PendingDispatchState,
   SessionMemberInfo,
   SessionSummary,
+  StreamSnapshot,
   Team,
   WorkspaceAgentMember,
 } from '../ipc/types';
@@ -243,6 +244,7 @@ const mockApi = {
     command: vi.fn().mockResolvedValue({ ok: true as const, message: '已压缩' }),
     getMessages: vi.fn(),
     loadOlder: vi.fn(),
+    getMessageEvents: vi.fn(),
     exportMessages: vi.fn(),
     onMessage: vi.fn().mockReturnValue(() => {}),
     onMessageEventBatch: vi.fn().mockReturnValue(() => {}),
@@ -322,6 +324,7 @@ beforeEach(() => {
   mockApi.session.command.mockClear();
   mockApi.session.command.mockResolvedValue({ ok: true as const, message: '已压缩' });
   mockApi.session.loadOlder.mockReset();
+  mockApi.session.getMessageEvents.mockReset();
   mockApi.session.createQuick.mockReset();
   mockApi.session.createQuick.mockResolvedValue(MOCK_QUICK_SESSION);
   mockApi.session.moveToGroup.mockReset();
@@ -3276,5 +3279,98 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
       );
       expect(mockApi.task.steer).not.toHaveBeenCalled();
     });
+  });
+});
+
+// === 生产端聚合快照接线（2026-12-27 第五批 Task 7，设计 §G.2.13）===
+// selectSession / loadOlder / reloadMessages 三处把响应里的 streamSnapshots 逐个交给
+// stream.store.hydrateFromSnapshot；快照消息不进 eventsByMessage（互斥），reloadMessages
+// 还要把该消息可能残留的旧事件表条目删掉（普通消息长成巨型后重载）。
+describe('session.store — streamSnapshots 接线', () => {
+  function mkSnapshot(text: string): StreamSnapshot {
+    return {
+      coveredThroughSeq: 5,
+      firstCreatedAt: 100,
+      state: {
+        thinking: '',
+        text,
+        status: 'done',
+        thinkingTruncated: false,
+        todos: [],
+        thinkingPlaceholder: false,
+        toolStarts: [],
+        toolResults: [],
+        dispatchStarts: [],
+        dispatchStatuses: [],
+        segs: text === '' ? [] : [{ kind: 'text', text }],
+        timeline: text === '' ? [] : [{ seq: 5, type: 'text_delta' }],
+        markers: [],
+        realMonotonic: true,
+        markersMonotonic: true,
+        processedCount: 1,
+      },
+    };
+  }
+
+  it('selectSession 水合 streamSnapshots，eventsByMessage 不写快照消息', async () => {
+    useStreamStore.getState().reset();
+    const msg = mk('m-snap', '快照正文', 10);
+    mockApi.session.getMessages.mockResolvedValueOnce({
+      messages: [msg],
+      eventsByMessage: {},
+      streamSnapshots: { 'm-snap': mkSnapshot('快照正文') },
+    });
+    await useSessionStore.getState().selectSession('sess-r');
+    expect(isSnapshotHydrated('m-snap')).toBe(true);
+    expect(useStreamStore.getState().streams.get('m-snap')?.text).toBe('快照正文');
+    expect(useSessionStore.getState().eventsByMessage.has('m-snap')).toBe(false);
+  });
+
+  it('loadOlder 水合 streamSnapshots 且新消息前置', async () => {
+    useStreamStore.getState().reset();
+    mockApi.session.getMessages.mockResolvedValueOnce({
+      messages: [mk('m1', 'newest', 50)],
+      eventsByMessage: {},
+    });
+    await useSessionStore.getState().selectSession('sess-r');
+
+    mockApi.session.loadOlder.mockResolvedValueOnce({
+      messages: [mk('m0', 'older', 10)],
+      eventsByMessage: {},
+      streamSnapshots: { m0: mkSnapshot('旧快照正文') },
+      hasMore: false,
+    });
+    await useSessionStore.getState().loadOlder('sess-r');
+
+    expect(isSnapshotHydrated('m0')).toBe(true);
+    expect(useStreamStore.getState().streams.get('m0')?.text).toBe('旧快照正文');
+    expect(useSessionStore.getState().eventsByMessage.has('m0')).toBe(false);
+    const messages = useSessionStore.getState().messagesBySession.get('sess-r')!;
+    expect(messages.map((m) => m.id)).toEqual(['m0', 'm1']);
+  });
+
+  it('reloadMessages 快照替换并清旧 events 条目（消息从普通路径长成巨型）', async () => {
+    useStreamStore.getState().reset();
+    const m1 = mk('m-1', '正文', 10);
+    mockApi.session.getMessages.mockResolvedValueOnce({
+      messages: [m1],
+      eventsByMessage: {
+        'm-1': [mkEvent('e-old-0', 'm-1', 0), mkEvent('e-old-2', 'm-1', 2)],
+      },
+    });
+    await useSessionStore.getState().selectSession('sess-r');
+    expect(useSessionStore.getState().eventsByMessage.has('m-1')).toBe(true);
+
+    mockApi.session.getMessages.mockResolvedValueOnce({
+      messages: [m1],
+      eventsByMessage: {},
+      streamSnapshots: { 'm-1': mkSnapshot('快照正文') },
+    });
+    await useSessionStore.getState().reloadMessages('sess-r');
+
+    expect(isSnapshotHydrated('m-1')).toBe(true);
+    expect(useSessionStore.getState().eventsByMessage.has('m-1')).toBe(false);
+    // 旧事件 seq 0 / 2 都 ≤ coveredThroughSeq 5——不得被当作尾部重放（否则正文重复）
+    expect(useStreamStore.getState().streams.get('m-1')?.text).toBe('快照正文');
   });
 });

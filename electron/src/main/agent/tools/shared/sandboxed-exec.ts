@@ -8,7 +8,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { resolveSandboxedSpawn } from '../../../sandbox';
 import { mergePathEntries, resolveLoginShellPath } from '../../../sandbox/path-resolve';
-import { decideWriteBlock, PROTECTED_WRITE_HINT } from '../sandbox-write-hint';
+import { NO_APPROVABLE_TARGET_HINT, NO_SESSION_APPROVAL_HINT, hardHintFor } from '../sandbox-write-hint';
+import { classifySandboxDenial, hasSandboxDenialOutput } from '../../../sandbox/permissions/denial-classifier';
 import { openHintFor } from '../sandbox-open-hint';
 
 export interface SandboxedExecRequest {
@@ -119,23 +120,31 @@ export async function execSandboxed(req: SandboxedExecRequest): Promise<Sandboxe
       }
       const stdoutText = stdout.toString('utf-8');
       const stderrText = stderr.toString('utf-8');
-      // 自启动位置（2026-12-19 设计 §5.3 的行为要求覆盖本通道；2026-12-22 整分支评审 M8）：被拦路径
-      // 只含自启动位置时不弹卡（本通道没有授权卡），在结果尾部附固定提示。判定与 bash 通道同一个
-      // decideWriteBlock（不新增第二份）——非沙箱 tag 下不成立（EPERM 是真实权限）。提示落在 stderr
-      // 字段尾部：结果形状不变，插件把它打印在「--- stderr ---」段里。
-      // cwd 不传：本通道的 argv 不是 shell 命令，错误文本里的相对 token 没有「按工作空间归一」的语境——
-      // 按既有规则跳过、只留绝对路径。（首次落地时还有第二个理由：Node 的报错行 `Error: EPERM: …` 会被
-      // 提取器把 `Error` 当成相对路径、传 cwd 就多提一个 <cwd>/Error。整分支评审修复波 A11 起提取器不再
-      // 这么认，那个理由已不成立；不传 cwd 的做法不变。）
-      // 命令文本传空串（残留修复 R1，2026-12-22）：此前传 `argv.join(' ')`，而提取器有一道「命令参数兜底」
-      // 会扫命令文本里的绝对路径 token——argv[0] 恒为可执行文件的绝对路径、脚本文本里还有 `'/.zshrc'`
-      // 这类片段；脚本里只要出现 error / failed / cannot 这类词（console.error 是最常见的写法），整行被
-      // 当成错误行，这些片段被当成「其余路径」，dirs 非空、protectedOnly 判不成——提示就被吃掉、只剩裸
-      // EPERM（seatbelt 仍拦得住）。Node 的报错行自带引号里的绝对路径，命令文本兜底在这里只帮倒忙。
-      const decision = decideWriteBlock(plan.tag, '', stderrText, stdoutText, undefined, os.homedir());
-      const hintTail = decision.protectedOnly
-        ? `${stderrText.length > 0 && !stderrText.endsWith('\n') ? '\n' : ''}${PROTECTED_WRITE_HINT}`
-        : '';
+      // 沙箱拒绝分类（设计 2026-12-26 §6.4 / §6.3）：本通道没有会话上下文、弹不了卡——
+      // approvable 写拒绝附「请与用户协商 / 设置」固定提示；hard 附对应硬边界固定提示；
+      // 写拒绝但无可授权目标附无目标固定说明；D1 非写拒绝 / 非沙箱 tag 不附任何提示。
+      // 提示落在 stderr 字段尾部：结果形状不变，插件把它打印在「--- stderr ---」段里。
+      // cwd 不传：本通道的 argv 不是 shell 命令，错误文本里的相对 token 没有「按工作空间归一」的语境；
+      // 命令文本传空串（argv[0] 与脚本文本里的绝对路径片段会被命令兜底误提）。
+      const classified = classifySandboxDenial({
+        tag: plan.tag,
+        command: '',
+        stderr: stderrText,
+        stdout: stdoutText,
+        cwd: undefined,
+        home: os.homedir(),
+        workspaceDir: req.cwd,
+        writeScope: /\/fdw(?:\/|$)/.test(plan.tag) ? 'full-disk' : 'confined',
+      });
+      let hint: string | null = null;
+      if (classified.kind === 'approvable') hint = NO_SESSION_APPROVAL_HINT;
+      else if (classified.kind === 'hard-forbidden') hint = hardHintFor(classified.hard);
+      else if (classified.kind === 'none' && hasSandboxDenialOutput(plan.tag, stderrText, stdoutText)) {
+        hint = NO_APPROVABLE_TARGET_HINT;
+      }
+      const hintTail = hint === null
+        ? ''
+        : `${stderrText.length > 0 && !stderrText.endsWith('\n') ? '\n' : ''}${hint}`;
       // 打开外部应用未获同意的固定提示（2026-12-24 设计 §5.7）：本通道没有申请入口，附只指向
       // 设置的变体（openHintFor 的 run_js）；与自启动位置提示同款落在 stderr 尾部，结果形状不变
       const openHint = openHintFor(plan.tag, stderrText, stdoutText, 'run_js');

@@ -9,7 +9,7 @@ import path from 'node:path';
 // electron API 假件（照 stream-relay.test 形态——进程边界 DI）
 const mockSend = vi.fn();
 import { __setElectronApisForTest } from '../../src/main/electron-access';
-import { setWriteDeniedBroadcaster } from '../../src/main/sandbox/write-blocked-emit';
+import { setPermissionPendingHooks, setWriteDeniedBroadcaster } from '../../src/main/sandbox/write-blocked-emit';
 
 // M2.2 P2-1：deny 广播链注入（生产接线在 delegation-runner 装载期；测试直注 spy）
 const { mockBroadcastDeny } = vi.hoisted(() => ({ mockBroadcastDeny: vi.fn((): boolean => false) }));
@@ -38,7 +38,7 @@ import {
   __resetInspectStateForTest,
 } from '../../src/main/sandbox/write-blocked-emit';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
-import { PROTECTED_WRITE_HINT } from '../../src/main/agent/tools/sandbox-write-hint';
+import { HARD_GENERIC_HINT } from '../../src/main/agent/tools/sandbox-write-hint';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const tmpRoot = path.join(os.tmpdir(), `write-blocked-emit-test-${Date.now()}`);
@@ -135,20 +135,22 @@ describe('inspectEventBatch（spec §5.3）', () => {
     expect(sig?.command).toHaveLength(200);
   });
 
-  // 2026-12-19 设计 §5.3（附录 A R3）：自启动位置没有授权出口——授权卡放不开它。主进程
-  // 的迟到兜底与子进程三处收尾用同一个核心判定（sandbox-write-hint 的 splitProtectedWrite）：
-  // 提取到的被拦路径只含自启动位置时不产出授权信号。错误行自带的 /bin/bash 归一后落在
-  // 系统根拒绝清单里，不算普通路径。
-  it('只含自启动位置的失败结果不产出授权信号', () => {
+  // Phase 1（设计 2026-12-26 §6.4 / §7.4）：受保护配置从「不可授权」改为可审批——
+  // 主进程迟到兜底与子进程收尾共用单一分类器，受保护条目不再被 protectedOnly 剔除；
+  // 目标为条目自身（不归并 HOME）。错误行自带的 /bin/bash 是壳前缀、不当作目标。
+  it('只含受保护配置 .zshrc 的失败结果 → 可审批信号（target 为条目自身 exact）', () => {
     const stderrLine = `/bin/bash: ${path.join(HOME, '.zshrc')}: Operation not permitted`;
     const resultText = (tail: string): string =>
       `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderrLine}${tail}`;
-    expect(inspectEventBatch([mkStart('c-au1', 'true >> ~/.zshrc'), mkResult('c-au1', resultText(''))])).toBeNull();
-    // 子进程收尾的实际形态：结果尾部已附固定提示（提示文本本身不扰动兜底链的判定）
-    expect(inspectEventBatch([mkStart('c-au2', 'true >> ~/.zshrc'), mkResult('c-au2', resultText(`\n\n${PROTECTED_WRITE_HINT}`))])).toBeNull();
+    const sig = inspectEventBatch([mkStart('c-au1', 'true >> ~/.zshrc'), mkResult('c-au1', resultText(''))]);
+    expect(sig).not.toBeNull();
+    expect(sig?.dirs).toEqual([path.join(HOME, '.zshrc')]);
+    // 子进程收尾的实际形态：结果尾部已附硬/等待提示（提示文本本身不扰动兜底链的判定）
+    const sig2 = inspectEventBatch([mkStart('c-au2', 'true >> ~/.zshrc'), mkResult('c-au2', resultText(`\n\n${HARD_GENERIC_HINT}`))]);
+    expect(sig2?.dirs).toEqual([path.join(HOME, '.zshrc')]);
   });
 
-  it('混有普通路径时 dirs 不含自启动位置', () => {
+  it('受保护配置与普通路径混合 → 两个目标都在可审批集合（受保护不再被剔除，不归并 HOME）', () => {
     const result = [
       'exit_code: 1',
       '',
@@ -159,13 +161,10 @@ describe('inspectEventBatch（spec §5.3）', () => {
       `cp: ${path.join(HOME, '.cargo')}/registry/a: Operation not permitted`,
     ].join('\n');
     const sig = inspectEventBatch([mkStart('c-au3', 'cp x ~/.cargo/registry/a'), mkResult('c-au3', result)]);
-    expect(sig?.dirs).toEqual([path.join(HOME, '.cargo')]); // HOME 一级归并，自启动位置不在其中
+    expect(sig?.dirs).toEqual([path.join(HOME, '.zshrc'), path.join(HOME, '.cargo')]);
   });
 
-  // 2026-12-21 评审修复：LaunchAgents 目录形态。上面的用例全是 .zshrc 文件形态——它对「先剔
-  // 再归一」的顺序不敏感（归一成 ~/.zshrc 后仍精确命中清单）；目录形态归一后会变成可授权的
-  // ~/Library，顺序被换掉时会弹 ~/Library 的卡。只有这一条能抓住。
-  it('LaunchAgents 目录形态同样不产出授权信号（归一后会变成可授权的 ~/Library——必须先剔再归一）', () => {
+  it('LaunchAgents 目录形态 → 可审批（target 为条目自身子树，条目自身而非 ~/Library）', () => {
     const result = [
       'exit_code: 1',
       '',
@@ -174,7 +173,60 @@ describe('inspectEventBatch（spec §5.3）', () => {
       'stderr:',
       `mkdir: ${path.join(HOME, 'Library', 'LaunchAgents', 'x.plist')}: Operation not permitted`,
     ].join('\n');
-    expect(inspectEventBatch([mkStart('c-au5', 'mkdir -p ~/Library/LaunchAgents'), mkResult('c-au5', result)])).toBeNull();
+    const sig = inspectEventBatch([mkStart('c-au5', 'mkdir -p ~/Library/LaunchAgents'), mkResult('c-au5', result)]);
+    expect(sig?.dirs).toEqual([path.join(HOME, 'Library', 'LaunchAgents')]);
+  });
+
+  it('D1 非写拒绝（ps / kill）与硬边界（~/.ssh）失败结果不产出授权信号（两种上报链）', () => {
+    const mk = (callId: string, stderr: string, resultTail = ''): MessageEventRow[] => [
+      mkStart(callId, 'ps aux'),
+      mkResult(callId, `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderr}${resultTail}`),
+    ];
+    expect(inspectEventBatch(mk('c-d1-ps', '/bin/bash: /bin/ps: Operation not permitted'))).toBeNull();
+    expect(inspectEventBatch(mk('c-d1-kill', '/bin/bash: line 0: kill: (1) - Operation not permitted'))).toBeNull();
+    expect(inspectEventBatch(mk('c-hard', `${path.join(HOME, '.ssh', 'config')}: Operation not permitted`))).toBeNull();
+    // childMsg 新形态（带分类上下文）同样不产信号
+    mockSend.mockClear();
+    for (const stderr of ['/bin/bash: /bin/ps: Operation not permitted', `${path.join(HOME, '.ssh', 'config')}: Operation not permitted`]) {
+      expect(writeBlockedFromChildMsg({
+        type: 'write-blocked-report', streamSessionId: 'ss-new-d1', workspaceId: 'ws-t11', dirs: [], command: 'x',
+        tag: 'seatbelt/net-on', stderr, stdout: '',
+      })).toBe(true);
+    }
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(writeBlockedFromChildMsg({
+      type: 'write-blocked-report', streamSessionId: 'ss-new-hard', workspaceId: 'ws-t11', dirs: ['/x'], command: 'x',
+      denial: 'hard',
+    })).toBe(true);
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('该流上已有统一权限服务在途申请（hasPendingPermissionForStream）→ 两种上报链均跳过（不重复插行 / 弹卡）', () => {
+    setPermissionPendingHooks({
+      list: () => [],
+      grant: () => {},
+      deny: () => {},
+      hasPending: (streamId) => streamId === 'ss-pending',
+    });
+    try {
+      mockSend.mockClear();
+      const stderrLine = `/bin/bash: ${path.join(HOME, '.zshrc')}: Operation not permitted`;
+      const result = `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderrLine}`;
+      getDb()
+        .prepare(
+          'INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run('m-pending', 's-pending', 'agent-x', 'message', '', 'ss-pending', 'ws-pending', Date.now(), Date.now());
+      expect(inspectEventBatch([mkStart('c-pend', 'true >> ~/.zshrc'), mkResult('c-pend', result)].map((e) => ({ ...e, messageId: 'm-pending' })))).toBeNull();
+      expect(writeBlockedFromChildMsg({
+        type: 'write-blocked-report', streamSessionId: 'ss-pending', workspaceId: 'ws-pending',
+        dirs: [path.join(HOME, '.zshrc')], command: 'true >> ~/.zshrc',
+      })).toBe(true);
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(listPendingWriteBlocked('s-pending')).toHaveLength(0);
+    } finally {
+      setPermissionPendingHooks(null);
+    }
   });
 
   // 残留修复 R2（2026-12-22）：对自启动条目的祖先目录自身的操作被内核拒绝（祖先 literal deny，整分支评审修复波
@@ -193,11 +245,11 @@ describe('inspectEventBatch（spec §5.3）', () => {
         `exit_code: 1\n\nsandbox: seatbelt/net-on\n\nstderr:\n${stderrLine}${tail}`;
       expect(inspectEventBatch([mkStart(`c-au6-${i}`, 'mkdir ~/.config'), mkResult(`c-au6-${i}`, resultText(''))]), stderrLine).toBeNull();
       // 子进程收尾的实际形态：结果尾部已附固定提示（提示文本本身不扰动兜底链的判定）
-      expect(inspectEventBatch([mkStart(`c-au7-${i}`, 'mkdir ~/.config'), mkResult(`c-au7-${i}`, resultText(`\n\n${PROTECTED_WRITE_HINT}`))]), stderrLine).toBeNull();
+      expect(inspectEventBatch([mkStart(`c-au7-${i}`, 'mkdir ~/.config'), mkResult(`c-au7-${i}`, resultText(`\n\n${HARD_GENERIC_HINT}`))]), stderrLine).toBeNull();
     });
   });
 
-  it('祖先路径混有普通路径时 dirs 不含祖先目录', () => {
+  it('祖先路径混有普通路径 → 硬边界优先（hard-forbidden 不产信号，不弹卡）', () => {
     const result = [
       'exit_code: 1',
       '',
@@ -207,9 +259,7 @@ describe('inspectEventBatch（spec §5.3）', () => {
       `mkdir: ${path.join(HOME, '.config')}: Operation not permitted`,
       `cp: ${path.join(HOME, '.cargo')}/registry/a: Operation not permitted`,
     ].join('\n');
-    const sig = inspectEventBatch([mkStart('c-au8', 'mkdir -p ~/.config && cp x ~/.cargo/registry/a'), mkResult('c-au8', result)]);
-    // 修前是 [~/.config, ~/.cargo]——第一项是放不开的卡
-    expect(sig?.dirs).toEqual([path.join(HOME, '.cargo')]);
+    expect(inspectEventBatch([mkStart('c-au8', 'mkdir -p ~/.config && cp x ~/.cargo/registry/a'), mkResult('c-au8', result)])).toBeNull();
   });
 });
 

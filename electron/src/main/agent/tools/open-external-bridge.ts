@@ -21,7 +21,7 @@ import {
   OPEN_EXTERNAL_REQUEST_TYPE,
   OPEN_EXTERNAL_RESULT_TYPE,
   OPEN_EXTERNAL_WAIT_MS,
-  isOpenExternalFailureReason,
+  isOpenExternalOutcome,
   type OpenExternalOutcome,
 } from '../../sandbox/open-external-protocol';
 
@@ -54,25 +54,6 @@ function createAbortError(): Error {
   const err = new Error('打开外部应用申请已被中断');
   err.name = 'AbortError';
   return err;
-}
-
-function isOpenExternalOutcome(value: unknown): value is OpenExternalOutcome {
-  if (typeof value !== 'object' || value === null) return false;
-  const o = value as Record<string, unknown>;
-  if (o['ok'] === true) {
-    if (o['kind'] === 'not-applicable') return true;
-    if (o['kind'] === 'allowed') {
-      return (
-        (o['scope'] === 'session' || o['scope'] === 'always') &&
-        typeof o['already'] === 'boolean'
-      );
-    }
-    return false;
-  }
-  if (o['ok'] === false) {
-    return isOpenExternalFailureReason(o['reason']) && typeof o['message'] === 'string';
-  }
-  return false;
 }
 
 /** 从在途表取下并清定时器 / abort 监听（未命中返回 undefined） */

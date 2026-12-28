@@ -6,14 +6,14 @@
 // 重启后所有零事件消息（用户消息）被灌入幽灵流式状态，MessageBubble 把它们
 // 渲染成空的"流式中"气泡，用户消息文本完全不显示。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useStreamStore, __aggregatorStatsForTest } from './stream.store';
+import { useStreamStore, __aggregatorStatsForTest, isSnapshotHydrated } from './stream.store';
 import { bigArrayCallsDuring } from './big-array-calls.testing';
 import {
   aggregateEvents,
   THINKING_TRUNCATED_SEQ,
   type AggregatedStream,
 } from '../lib/stream-aggregator';
-import type { MessageEventRow } from '../ipc/types';
+import type { MessageEventRow, StreamSnapshot, StreamSnapshotState } from '../ipc/types';
 
 function ev(seq: number, eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
   return { id: `e${seq}`, messageId: 'm1', seq, eventType, payload, createdAt: seq * 1000 };
@@ -278,6 +278,44 @@ describe('stream.store：net-off 网络拦截检测', () => {
   it('反向对照：同一文本去掉 mirror → 置位', () => {
     useStreamStore.getState().applyEventBatch([
       bashResult(1, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+  });
+
+  // 扫描收敛（第五批 Task 3）：标志已置位后整批跳过断网扫描，不再对后续流式批
+  // 反复执行正则（巨型 tool_call_result 文本上的无谓成本）
+  it('已置位后跳过扫描：后续实时批不再执行断网检测正则', () => {
+    const testSpy = vi.spyOn(RegExp.prototype, 'test');
+    try {
+      useStreamStore.getState().applyEventBatch([
+        bashResult(1, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+      ]);
+      expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+      testSpy.mockClear();
+      useStreamStore.getState().applyEventBatch([
+        bashResult(2, bashOutput(TAG_BWRAP, 'Error: listen EPERM 0.0.0.0:3000')),
+      ]);
+      expect(testSpy).not.toHaveBeenCalled();
+      expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+    } finally {
+      testSpy.mockRestore();
+    }
+  });
+
+  // tag 只认生产头部形态（exit_code 行 + 空行 + sandbox 行）；正文深处的伪造
+  // tag 不触发——旧实现全文匹配会命中
+  it('正文深处伪造 tag 不触发：只认头部 tag', () => {
+    const result =
+      'exit_code: 1\n\nsandbox: bwrap/net-on\n\nstdout:\n' +
+      'x'.repeat(5000) +
+      '\nError: listen EPERM\nsandbox: bwrap/net-off\n';
+    useStreamStore.getState().applyEventBatch([bashResult(1, result)]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+  });
+
+  it('头部 tag 带 /fdw/open 后缀 → 仍匹配 net-off', () => {
+    useStreamStore.getState().applyEventBatch([
+      bashResult(1, bashOutput('sandbox: seatbelt/net-off/fdw/open', 'Error: listen EPERM 0.0.0.0:5173')),
     ]);
     expect(useStreamStore.getState().netBlockedSeen).toBe(true);
   });
@@ -886,5 +924,304 @@ describe('每批的工作量与消息历史长度无关（设计 2026-12-25 G1�
       expect(__aggregatorStatsForTest('alt')!.processed - before).toBe(30);
     }
     expect(useStreamStore.getState().streams.get('alt')!.segments.length).toBe(6_000);
+  });
+});
+
+// === 生产端聚合快照水合（2026-12-27 第五批 Task 7，设计 §G.2.13）===
+// 巨型消息不进 eventsByMessage，getMessages / loadOlder 改发 streamSnapshots；渲染层把
+// 主进程折叠状态原样导入（createStreamAggregatorFromState）后继续吃实时批次——快照基线
+// 模式下日志只存尾部（seq > coveredThroughSeq 且非合成标记），折叠 size === baseSize + log.length。
+describe('hydrateFromSnapshot：生产端聚合快照', () => {
+  /** 与 StreamAggregatorState 同形的快照状态夹具（thinking 想 / text 初 / tool_call c1） */
+  function baseState(): StreamSnapshotState {
+    return {
+      thinking: '想',
+      text: '初',
+      status: 'streaming',
+      thinkingTruncated: false,
+      todos: [],
+      thinkingPlaceholder: false,
+      toolStarts: [['c1', { toolName: 'bash', args: { cmd: 'ls' } }]],
+      toolResults: [],
+      dispatchStarts: [],
+      dispatchStatuses: [],
+      segs: [
+        { kind: 'thinking', text: '想' },
+        { kind: 'text', text: '初' },
+        { kind: 'tool_call', callId: 'c1', toolName: 'bash', args: { cmd: 'ls' }, result: null, success: null },
+      ],
+      timeline: [
+        { seq: 0, type: 'thinking_delta' },
+        { seq: 1, type: 'text_delta' },
+        { seq: 2, type: 'tool_call_start' },
+      ],
+      markers: [],
+      realMonotonic: true,
+      markersMonotonic: true,
+      processedCount: 3,
+    };
+  }
+
+  function mkSnap(overrides: {
+    coveredThroughSeq?: number;
+    firstCreatedAt?: number | null;
+    state?: Partial<StreamSnapshotState>;
+  } = {}): StreamSnapshot {
+    return {
+      coveredThroughSeq: overrides.coveredThroughSeq ?? 2,
+      firstCreatedAt: overrides.firstCreatedAt === undefined ? 100 : overrides.firstCreatedAt,
+      state: { ...baseState(), ...overrides.state },
+    };
+  }
+
+  function snapEvent(
+    messageId: string,
+    seq: number,
+    eventType: MessageEventRow['eventType'],
+    payload: Record<string, unknown>,
+  ): MessageEventRow {
+    return { id: `e-${messageId}-${seq}`, messageId, seq, eventType, payload, createdAt: seq * 1000 };
+  }
+
+  beforeEach(() => {
+    useStreamStore.getState().reset();
+    useStreamStore.setState({ netBlockedSeen: false });
+  });
+
+  it('水合显示与字段：text / segments / startedAt / isSnapshotHydrated', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap(), undefined);
+    expect(isSnapshotHydrated('m-s')).toBe(true);
+    const s = useStreamStore.getState().streams.get('m-s')!;
+    expect(s.text).toBe('初');
+    expect(s.thinking).toBe('想');
+    expect(s.status).toBe('streaming');
+    expect(s.startedAt).toBe(100);
+    expect(s.segments).toEqual([
+      { kind: 'thinking', text: '想' },
+      { kind: 'text', text: '初' },
+      { kind: 'tool_call', callId: 'c1', toolName: 'bash', args: { cmd: 'ls' }, result: null, success: null },
+    ]);
+    expect(__aggregatorStatsForTest('m-s')).toEqual({
+      size: 3,
+      processed: 3,
+      epoch: expect.any(Number),
+    });
+  });
+
+  it('快照基线续推 + tool result 配对：size 3 → 4，折叠不重建', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap());
+    const epochBefore = __aggregatorStatsForTest('m-s')!.epoch;
+    useStreamStore.getState().applyEventBatch([
+      snapEvent('m-s', 3, 'tool_call_result', { callId: 'c1', result: 'ok', success: true }),
+    ]);
+    const s = useStreamStore.getState().streams.get('m-s')!;
+    expect(s.toolCalls[0]?.result).toBe('ok');
+    expect(s.segments[s.segments.length - 1]).toEqual({
+      kind: 'tool_call',
+      callId: 'c1',
+      toolName: 'bash',
+      args: { cmd: 'ls' },
+      result: 'ok',
+      success: true,
+    });
+    expect(__aggregatorStatsForTest('m-s')!.size).toBe(4);
+    expect(__aggregatorStatsForTest('m-s')!.epoch).toBe(epochBefore);
+  });
+
+  it('先到尾部重放：实时尾部并入快照基底，再续推连续增长且不重建', () => {
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 5, 'text_delta', { delta: '尾' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('尾');
+
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap());
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初尾');
+    const statsAfterHydrate = __aggregatorStatsForTest('m-s')!;
+    expect(statsAfterHydrate.size).toBe(4);
+    expect(statsAfterHydrate.processed).toBe(4);
+
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 6, 'text_delta', { delta: '再' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初尾再');
+    const statsAfter = __aggregatorStatsForTest('m-s')!;
+    expect(statsAfter.size).toBe(5);
+    expect(statsAfter.processed).toBe(5);
+    expect(statsAfter.epoch).toBe(statsAfterHydrate.epoch);
+  });
+
+  it('已覆盖重复批丢弃：seq ≤ coveredThroughSeq 不重复计入', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap());
+    const epochBefore = __aggregatorStatsForTest('m-s')!.epoch;
+    useStreamStore.getState().applyEventBatch([
+      snapEvent('m-s', 1, 'text_delta', { delta: 'dup' }),
+      snapEvent('m-s', 2, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+    ]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初');
+    expect(__aggregatorStatsForTest('m-s')!.size).toBe(3);
+    expect(__aggregatorStatsForTest('m-s')!.epoch).toBe(epochBefore);
+  });
+
+  it('批内乱序新事件按 seq 排序接入：文本顺序按 seq 3 后 4', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap());
+    useStreamStore.getState().applyEventBatch([
+      snapEvent('m-s', 4, 'text_delta', { delta: '二' }),
+      snapEvent('m-s', 3, 'text_delta', { delta: '一' }),
+    ]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初一二');
+    expect(__aggregatorStatsForTest('m-s')!.size).toBe(5);
+    // 尾部已推进到 seq 4：再来的 seq 3 重复批被丢弃
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 3, 'text_delta', { delta: '重' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初一二');
+    expect(__aggregatorStatsForTest('m-s')!.size).toBe(5);
+  });
+
+  it('hydrateFromEvents 清快照基线：随后走普通路径', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap());
+    expect(isSnapshotHydrated('m-s')).toBe(true);
+    useStreamStore.getState().hydrateFromEvents('m-s', [
+      snapEvent('m-s', 0, 'thinking_delta', { delta: '想' }),
+      snapEvent('m-s', 1, 'text_delta', { delta: '初' }),
+      snapEvent('m-s', 2, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: { cmd: 'ls' } }),
+      snapEvent('m-s', 3, 'final', { status: 'done' }),
+    ]);
+    expect(isSnapshotHydrated('m-s')).toBe(false);
+    // 普通路径：第一批回退重建（hydrateFromEvents 已删折叠），之后批次走快路径
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 4, 'text_delta', { delta: '续' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初续');
+    const epochAfterFirst = __aggregatorStatsForTest('m-s')!.epoch;
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 5, 'text_delta', { delta: '再' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('初续再');
+    expect(__aggregatorStatsForTest('m-s')!.epoch).toBe(epochAfterFirst);
+  });
+
+  it('fallback 正文与展开守卫：终态空正文回填、快照基线在时展开早退、懒拉取回回退', () => {
+    const snapDone = mkSnap({
+      coveredThroughSeq: 0,
+      firstCreatedAt: 200,
+      state: {
+        thinking: '',
+        text: '',
+        status: 'done',
+        thinkingTruncated: false,
+        todos: [],
+        thinkingPlaceholder: false,
+        toolStarts: [],
+        toolResults: [],
+        dispatchStarts: [],
+        dispatchStatuses: [],
+        segs: [],
+        timeline: [],
+        markers: [],
+        realMonotonic: true,
+        markersMonotonic: true,
+        processedCount: 0,
+      },
+    });
+    useStreamStore.getState().hydrateFromSnapshot('m-f', snapDone, '消息正文');
+    const s = useStreamStore.getState().streams.get('m-f')!;
+    expect(s.text).toBe('消息正文');
+    expect(s.segments).toEqual([{ kind: 'text', text: '消息正文' }]);
+
+    // 快照基线仍在时展开早退（组件保证先 hydrateFromEvents 懒拉）
+    useStreamStore.getState().expandThinking('m-f', [{ seq: 0, delta: '全' }]);
+    expect(useStreamStore.getState().streams.get('m-f')).toBe(s);
+    useStreamStore.getState().expandToolResults('m-f', [{ seq: 0, callId: 'c1', result: '全' }]);
+    expect(useStreamStore.getState().streams.get('m-f')).toBe(s);
+
+    // 懒拉重建不传 fallbackBody：从 fallbackBodyByMessage 取回正文回退
+    useStreamStore.getState().hydrateFromEvents('m-f', [
+      snapEvent('m-f', 0, 'tool_call_start', { callId: 'c1', toolName: 'bash', args: {} }),
+      snapEvent('m-f', 1, 'final', { status: 'done' }),
+    ]);
+    expect(useStreamStore.getState().streams.get('m-f')!.text).toBe('消息正文');
+  });
+
+  it('reset 清两张表：快照基线失效、旧正文回退不残留、随后走普通路径', () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-s', mkSnap(), '正文回退');
+    expect(isSnapshotHydrated('m-s')).toBe(true);
+    useStreamStore.getState().reset();
+    expect(isSnapshotHydrated('m-s')).toBe(false);
+    // 旧 fallback 表清掉：终态空正文不再回填「正文回退」
+    useStreamStore.getState().hydrateFromEvents('m-s', [snapEvent('m-s', 0, 'final', { status: 'done' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('');
+    // 普通 applyEventBatch 路径照常
+    useStreamStore.getState().applyEventBatch([snapEvent('m-s', 1, 'text_delta', { delta: '普' })]);
+    expect(useStreamStore.getState().streams.get('m-s')!.text).toBe('普');
+  });
+
+  it('快照水合不触发断网检测：状态 / 重放尾部含 net-off 拦截结果仍不置位', () => {
+    const netOffResult =
+      'exit_code: 1\n\nsandbox: bwrap/net-off\n\nstderr:\nError: listen EPERM 0.0.0.0:3000';
+    // 经历史回放种下尾部事件（历史回放不检测）
+    useStreamStore.getState().hydrateFromEvents('m-net', [
+      snapEvent('m-net', 5, 'tool_call_result', { callId: 'c1', result: netOffResult, success: false }),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+    // 快照状态与重放的尾部事件都含拦截结果 → 水合不检测
+    useStreamStore.getState().hydrateFromSnapshot(
+      'm-net',
+      mkSnap({
+        coveredThroughSeq: 2,
+        state: {
+          thinking: '',
+          text: '',
+          status: 'streaming',
+          toolStarts: [['c1', { toolName: 'bash', args: {} }]],
+          toolResults: [['c1', { result: netOffResult, success: false }]],
+          segs: [
+            {
+              kind: 'tool_call',
+              callId: 'c1',
+              toolName: 'bash',
+              args: {},
+              result: netOffResult,
+              success: false,
+            },
+          ],
+        },
+      }),
+    );
+    expect(useStreamStore.getState().netBlockedSeen).toBe(false);
+    // 反向对照：同一结果经实时批次会置位
+    useStreamStore.getState().applyEventBatch([
+      snapEvent('m-net', 6, 'tool_call_result', { callId: 'c2', result: netOffResult, success: false }),
+    ]);
+    expect(useStreamStore.getState().netBlockedSeen).toBe(true);
+  });
+
+  it('畸形快照状态：不抛错、不建基线、不写 stream，不影响其它消息与后续水合', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const valid = baseState();
+      const malformed: Array<Record<string, unknown>> = [
+        { ...valid, segs: null },
+        { ...valid, toolStarts: 'not-array' },
+        { ...valid, toolStarts: {} },
+      ];
+      malformed.forEach((state, i) => {
+        const snap = { coveredThroughSeq: 2, firstCreatedAt: 100, state } as unknown as StreamSnapshot;
+        const id = `m-bad-${i}`;
+        expect(() => useStreamStore.getState().hydrateFromSnapshot(id, snap)).not.toThrow();
+        expect(isSnapshotHydrated(id)).toBe(false);
+        expect(useStreamStore.getState().streams.has(id)).toBe(false);
+      });
+      // state 为 null
+      const nullStateSnap = { coveredThroughSeq: 2, firstCreatedAt: 100, state: null } as unknown as StreamSnapshot;
+      expect(() => useStreamStore.getState().hydrateFromSnapshot('m-bad-null', nullStateSnap)).not.toThrow();
+      expect(isSnapshotHydrated('m-bad-null')).toBe(false);
+      expect(useStreamStore.getState().streams.has('m-bad-null')).toBe(false);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // 同批另一条正常消息照常水合
+      useStreamStore.getState().hydrateFromSnapshot('m-good', mkSnap());
+      expect(isSnapshotHydrated('m-good')).toBe(true);
+      expect(useStreamStore.getState().streams.get('m-good')!.text).toBe('初');
+
+      // 畸形消息后续正常 hydrateFromEvents 仍工作
+      useStreamStore.getState().hydrateFromEvents('m-bad-0', [
+        snapEvent('m-bad-0', 0, 'text_delta', { delta: '正常' }),
+      ]);
+      expect(useStreamStore.getState().streams.get('m-bad-0')!.text).toBe('正常');
+      expect(isSnapshotHydrated('m-bad-0')).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

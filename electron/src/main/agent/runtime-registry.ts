@@ -50,6 +50,7 @@ import { spawnForAgent, type SpawnedRuntime } from './runtime-spawner';
 import { childKeyFor } from './resource-ops-bridge';
 import { resolvePendingByChildExit } from './agent-op-confirm';
 import { resolvePendingOpenByChildExit } from '../sandbox/open-external';
+import { resolvePendingByChildExit as resolvePermissionOnExit } from '../sandbox/permissions/service';
 // 注册时复核的可用性判定（2026-12-05 插件总闸覆盖插件智能体）——叶子模块，
 // 只依赖 plugin/registry 与 storage/db
 import { AgentUnavailableError, memberUnavailableReason } from './definition-availability';
@@ -226,6 +227,7 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
           resolvePendingByChildExit(childKeyFor(agentId, spawned.child));
           // 打开外部应用申请的在途卡随请求方运行时退出按拒绝收敛（childKey 与请求侧同源）
           resolvePendingOpenByChildExit(childKeyFor(agentId, spawned.child));
+          resolvePermissionOnExit(childKeyFor(agentId, spawned.child));
           const poolNow = agentWarmPools.get(key);
           if (poolNow) poolNow.evict(agentId, spawned.child);
           const runnerNow = agentRunners.get(key);
@@ -862,18 +864,14 @@ export function abortTasksBySessionEverywhere(
 }
 
 /**
- * 写授权拒绝广播入口（spec 2026-10-03 hard-gate §4.4）：sandbox:denyWrite IPC →
- * 遍历全部 runner 的活跃流推送。fire-and-forget：无活跃流返回 false。
+ * 旧写授权拒绝广播（spec 2026-10-03 hard-gate §4.4）已随权限桥上线退役（Phase 1）：
+ * 等待中的 bash / 文件工具由子进程 permission:result 直接结算，不再经
+ * write-grant-denied 消息推送。保留导出供旧 IPC（sandbox:denyWrite）与 hub 端口过渡，
+ * 恒 no-op 返回 false（无活跃等待方被广播命中）。
  */
 export function broadcastWriteGrantDenied(dirs: string[]): boolean {
-  let hit = false;
-  for (const runner of agentRunners.values()) {
-    if (runner.activeTaskCount() > 0) {
-      runner.notifyWriteGrantDenied(dirs);
-      hit = true;
-    }
-  }
-  return hit;
+  void dirs;
+  return false;
 }
 
 /** 任一 runner 在该会话上有活跃回合（chat / task 执行统一判定） */

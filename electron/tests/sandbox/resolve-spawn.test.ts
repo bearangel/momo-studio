@@ -101,6 +101,7 @@ describe('resolveShellSpawn 平台分支（既有基线）', () => {
     expect(plan.tag).toBe('bwrap/net-off');
     expect(plan.envAdditions.npm_config_cache).toContain('npm-cache');
     expect(plan.envAdditions.PIP_CACHE_DIR).toContain('pip-cache');
+    expect(plan.envAdditions.CLANG_MODULE_CACHE_PATH).toContain('clang-module-cache');
   });
 
   it('网络开关驱动 bwrap args（关 → --unshare-net 在 args 里）', () => {

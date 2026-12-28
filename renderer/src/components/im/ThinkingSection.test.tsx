@@ -4,7 +4,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThinkingSection } from './ThinkingSection';
-import { useStreamStore } from '../../stores/stream.store';
+import { useStreamStore, isSnapshotHydrated } from '../../stores/stream.store';
+import { THINKING_TRUNCATED_SEQ } from '../../lib/stream-aggregator';
+import type { MessageEventRow, StreamSnapshot } from '../../ipc/types';
 
 describe('ThinkingSection', () => {
   it('默认折叠——不显示 thinking 内容', () => {
@@ -156,5 +158,119 @@ describe('ThinkingSection：thinking wire 截断展开', () => {
     fireEvent.click(screen.getByText(/思考过程/));
     expect(screen.queryByText('展开完整思考')).not.toBeInTheDocument();
     expect(getMessageThinkingMock).not.toHaveBeenCalled();
+  });
+});
+
+// === 快照水合懒拉（2026-12-27 第五批 Task 7，设计 §G.2.13）===
+// 巨型消息在 getMessages / loadOlder 改走生产端聚合快照后没有折叠事件日志；用户点
+// 「展开完整思考」时先经 session:getMessageEvents 懒拉该消息的 wire 事件、hydrateFromEvents
+// 重建完整折叠，再走既有 expandThinking 归并。
+describe('ThinkingSection：快照水合懒拉（生产端聚合快照）', () => {
+  const getMessageThinkingMock = vi.fn();
+  const getMessageEventsMock = vi.fn();
+
+  beforeEach(() => {
+    getMessageThinkingMock.mockReset();
+    getMessageEventsMock.mockReset();
+    (globalThis as unknown as { window: { api: unknown } }).window.api = {
+      session: {
+        getMessageThinking: getMessageThinkingMock,
+        getMessageEvents: getMessageEventsMock,
+      },
+    };
+    useStreamStore.getState().reset();
+  });
+
+  function snapTruncated(): StreamSnapshot {
+    return {
+      coveredThroughSeq: 1,
+      firstCreatedAt: 10,
+      state: {
+        thinking: '预览文本',
+        text: '',
+        status: 'done',
+        thinkingTruncated: true,
+        thinkingFullChars: 5000,
+        todos: [],
+        thinkingPlaceholder: false,
+        toolStarts: [],
+        toolResults: [],
+        dispatchStarts: [],
+        dispatchStatuses: [],
+        segs: [{ kind: 'thinking', text: '预览文本' }],
+        timeline: [
+          { seq: 0, type: 'thinking_delta' },
+          { seq: 1, type: 'final' },
+        ],
+        markers: [{ seq: THINKING_TRUNCATED_SEQ, type: 'thinking_truncated' }],
+        realMonotonic: true,
+        markersMonotonic: true,
+        processedCount: 3,
+      },
+    };
+  }
+
+  function wireEvents(): MessageEventRow[] {
+    return [
+      { id: 'w0', messageId: 'm-snap', seq: 0, eventType: 'thinking_delta', payload: { delta: '预览文本' }, createdAt: 1 },
+      { id: 'w1', messageId: 'm-snap', seq: 1, eventType: 'final', payload: { status: 'done' }, createdAt: 2 },
+      { id: 'wm', messageId: 'm-snap', seq: THINKING_TRUNCATED_SEQ, eventType: 'thinking_truncated', payload: { fullChars: 5000 }, createdAt: 3 },
+    ];
+  }
+
+  it('快照水合：点展开先懒拉事件再展开，getMessageEvents 调一次、thinking 全量、截断标志清除', async () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-snap', snapTruncated(), '正文');
+    expect(isSnapshotHydrated('m-snap')).toBe(true);
+    const full = '全'.repeat(5000);
+    getMessageThinkingMock.mockResolvedValueOnce({ runs: [{ seq: 0, delta: full }] });
+    getMessageEventsMock.mockResolvedValueOnce({ events: wireEvents() });
+    render(<ThinkingSection content="预览文本" truncated messageId="m-snap" fallbackBody="正文" />);
+    fireEvent.click(screen.getByText(/思考过程/));
+    fireEvent.click(screen.getByText('展开完整思考'));
+
+    await waitFor(() => expect(getMessageThinkingMock).toHaveBeenCalledWith('m-snap'));
+    await waitFor(() => expect(getMessageEventsMock).toHaveBeenCalledWith('m-snap'));
+    await waitFor(() => {
+      const s = useStreamStore.getState().streams.get('m-snap')!;
+      expect(s.thinking).toBe(full);
+      expect(s.thinkingTruncated).toBeUndefined();
+      expect(s.text).toBe('正文');
+    });
+    expect(getMessageEventsMock).toHaveBeenCalledTimes(1);
+    expect(isSnapshotHydrated('m-snap')).toBe(false);
+  });
+
+  it('懒拉事件失败 → 落「加载失败，点击重试」，预览保留且可重试成功', async () => {
+    useStreamStore.getState().hydrateFromSnapshot('m-snap', snapTruncated(), '正文');
+    getMessageThinkingMock.mockResolvedValueOnce({ runs: [{ seq: 0, delta: '全'.repeat(5000) }] });
+    getMessageEventsMock.mockRejectedValueOnce(new Error('IPC down'));
+    render(<ThinkingSection content="预览文本" truncated messageId="m-snap" fallbackBody="正文" />);
+    fireEvent.click(screen.getByText(/思考过程/));
+    fireEvent.click(screen.getByText('展开完整思考'));
+
+    expect(await screen.findByText('加载失败，点击重试')).toBeInTheDocument();
+    expect(getMessageEventsMock).toHaveBeenCalledTimes(1);
+    expect(isSnapshotHydrated('m-snap')).toBe(true);
+    expect(useStreamStore.getState().streams.get('m-snap')?.thinking).toBe('预览文本');
+
+    getMessageThinkingMock.mockResolvedValueOnce({ runs: [{ seq: 0, delta: '全'.repeat(5000) }] });
+    getMessageEventsMock.mockResolvedValueOnce({ events: wireEvents() });
+    fireEvent.click(screen.getByText('加载失败，点击重试'));
+    await waitFor(() => {
+      expect(useStreamStore.getState().streams.get('m-snap')?.thinking).toHaveLength(5000);
+    });
+    expect(getMessageEventsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('非快照水合（普通事件路径）：展开不调 getMessageEvents', async () => {
+    useStreamStore.getState().hydrateFromEvents('m-sec', wireEvents());
+    getMessageThinkingMock.mockResolvedValueOnce({ runs: [{ seq: 0, delta: '全'.repeat(5000) }] });
+    render(<ThinkingSection content="预览文本" truncated messageId="m-sec" />);
+    fireEvent.click(screen.getByText(/思考过程/));
+    fireEvent.click(screen.getByText('展开完整思考'));
+    await waitFor(() => {
+      expect(useStreamStore.getState().streams.get('m-sec')?.thinking).toHaveLength(5000);
+    });
+    expect(getMessageEventsMock).not.toHaveBeenCalled();
   });
 });

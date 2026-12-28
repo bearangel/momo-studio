@@ -174,12 +174,32 @@ async function runBashToCompletion(): Promise<string> {
 }
 
 describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 payload）', () => {
-  it('effective 桥以 ctx.streamSessionId + ctx.workspaceId 查询（跨模块 ID 单点透传；grant 键控）', async () => {
+  it('受保护配置与规则经有效态桥传到真实 spawn 策略', async () => {
+    const hooks = path.join(tmpDir, '.git/hooks');
+    const protection = {
+      workspaceProtectedPaths: [hooks],
+      protectedAllowPaths: [{ path: hooks, match: 'subtree' }],
+      grantWriteAllowPaths: [{ path: '/usr/local/bin/granted', match: 'exact' }],
+      ruleWriteAllowPaths: [{ path: '/usr/local/bin/approved', match: 'exact' }],
+      ruleWriteDenyPaths: [{ path: path.join(hooks, 'blocked'), match: 'exact' }],
+    };
+    effectiveMock.mockResolvedValue({ netOn: false, extraDirs: [], writePolicy: 'confined', ...protection });
+    await runBashToCompletion();
+    expect(lastResolveOpts()).toEqual(expect.objectContaining(protection));
+    if (IS_DARWIN) {
+      expect(lastProfile).toContain(`(deny file-write* (subpath "${hooks}"))`);
+      expect(lastProfile).toContain(`(allow file-write* (subpath "${path.join(fs.realpathSync(tmpDir), '.git/hooks')}"))`);
+      expect(lastProfile).toContain(`(deny file-write* (literal "${hooks}/blocked"))`);
+      expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/approved"))');
+      expect(lastProfile).toContain('(allow file-write* (literal "/usr/local/bin/granted"))');
+    }
+  });
+  it('effective 桥以 ctx.streamSessionId + ctx.workspaceId + consumeOpenOnce:true 查询（spawn 才可消费 once 租约）', async () => {
     effectiveMock.mockResolvedValue({ netOn: false, extraDirs: [], writePolicy: 'confined' });
     const tools = new ShellTools();
     const p = tools.execute('bash', { command: 'echo hi' }, ctx);
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1));
-    expect(effectiveMock).toHaveBeenCalledWith('ssn-net-1', 'ws');
+    expect(effectiveMock).toHaveBeenCalledWith('ssn-net-1', 'ws', { consumeOpenOnce: true });
     (spawnMock.mock.results[0]!.value as ReturnType<typeof mkFakeChild>).emitClose(0);
     await p;
   });
@@ -248,6 +268,12 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     expectNet('off');
     // darwin seatbelt 允许时 tag 末尾追加 /open；linux bwrap 不追加
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off${IS_DARWIN ? '/open' : ''}`);
+    if (IS_DARWIN) {
+      // 允许态 profile 不渲染三条 mach-lookup 拒绝服务
+      expect(lastProfile).not.toContain('com.apple.coreservices.quarantine-resolver');
+      expect(lastProfile).not.toContain('com.apple.lsd.mapdb');
+      expect(lastProfile).not.toContain('com.apple.lsd.modifydb');
+    }
   });
 
   it('桥查询成功 → 透传应答里的 openExternal=false（设置 always 也不由子进程擅自推导为允许）', async () => {
@@ -261,6 +287,7 @@ describe('bash 网络态查询：spawn 前接线（修订 B + v2.5 两字段 pay
     });
     expect(result).toContain(`sandbox: ${WRAPPED}/net-off`);
     expect(result).not.toContain('/open');
+    if (IS_DARWIN) expect(lastProfile).toContain('com.apple.lsd.mapdb');
   });
 
   it('payload 形状锁：effective 桥返回 {netOn, extraDirs} 两键（v2.5 toolchainOn 字段防复活）', async () => {

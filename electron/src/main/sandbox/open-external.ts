@@ -10,13 +10,27 @@
 // 模块禁止顶层 import 'electron'）。本模块不 import agent/*——childKey 由 spawner 传入。
 import { logger } from '../logger';
 import { loadElectronApis } from '../electron-access';
-import { getSandboxSettings } from './settings';
-import { updateGlobalSettings } from '../settings/crud';
-import { grantSessionOpen, isSessionOpenGranted } from './open-grant';
-import { isOpenExternalAllowed } from './open-state';
+import { addPermissionGrant, appendUserRule } from './permissions/store';
+import {
+  deleteOpenExternalPending,
+  getOpenExternalPending,
+  grantOnceOpenExternal,
+  isPendingRequestId,
+  listAllOpenExternalPending,
+  listOpenExternalPendingByChild,
+  listOpenExternalPendingBySession,
+  listOpenExternalPendingByWorkspace,
+  registerOpenExternalPending,
+  setOpenExternalSessionCleanupHook,
+  setOpenExternalWorkspaceCleanupHook,
+  type OpenExternalPendingRecord,
+} from './permissions/service';
+import type { PermissionScope } from './permissions/types';
+import { evaluateOpenExternal } from './open-state';
 import { isReadonlySession } from './write-blocked-emit';
 import { resolveStreamOwner } from '../storage/messages/repo';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
+import { getWorkspace } from '../workspace/crud';
 import {
   OPEN_EXTERNAL_CARD_CHANNEL,
   OPEN_EXTERNAL_REPLY_INVOKE,
@@ -24,6 +38,7 @@ import {
   OPEN_EXTERNAL_RESULT_TYPE,
   OPEN_EXTERNAL_SETTLED_CHANNEL,
   OPEN_EXTERNAL_WAIT_MS,
+  normalizeOpenExternalChoice,
   normalizeOpenReason,
   normalizeOpenTarget,
   type OpenExternalCardPayload,
@@ -38,17 +53,6 @@ export interface OpenExternalRequestContext {
   agentName: string;
   childKey: string;
 }
-
-interface PendingEntry {
-  payload: OpenExternalCardPayload;
-  childKey: string;
-  /** 命令所属的聊天会话（解析失败 / 跨工作空间时为 null）：取代与落地都按它判定 */
-  sessionId: string | null;
-  timer: NodeJS.Timeout;
-  send: (payload: unknown) => void;
-}
-
-const pending = new Map<string, PendingEntry>();
 
 // 失败原因清单单点住在协议叶子（M5）；这里只提供主进程侧的中文文案表
 // （Record 的穷举性由类型保证：协议叶子新增原因而这里漏文案会直接编译不过）
@@ -69,12 +73,8 @@ function failure(reason: FailureReason, message?: string): OpenExternalOutcome {
   return { ok: false, reason, message: message ?? FAILURE_MESSAGES[reason] };
 }
 
-function allowed(scope: 'session' | 'always', already: boolean): OpenExternalOutcome {
+function allowed(scope: 'once' | 'session' | 'workspace' | 'always', already: boolean): OpenExternalOutcome {
   return { ok: true, kind: 'allowed', scope, already };
-}
-
-function isOpenExternalChoice(v: unknown): v is OpenExternalChoice {
-  return v === 'deny' || v === 'session' || v === 'always';
 }
 
 function errorText(err: unknown): string {
@@ -129,13 +129,12 @@ function deliverResult(
   }
 }
 
-function isGlobalAlways(): boolean {
+function safeOpenDecision(sessionId: string | null, workspaceId: string | null) {
   try {
-    return getSandboxSettings().openExternalPolicy === 'always';
+    return evaluateOpenExternal(sessionId, workspaceId);
   } catch (err) {
-    // 读失败按「需要时询问」处理（fail-safe 方向：仍然弹卡，不让请求静默放行）
-    logger.warn('打开外部应用申请读取沙箱设置失败', { error: errorText(err) });
-    return false;
+    logger.warn('打开外部应用申请读取权限失败', { error: errorText(err) });
+    return { effect: 'deny' as const, reason: 'deny' as const };
   }
 }
 
@@ -157,21 +156,13 @@ function safeGetSession(sessionId: string): SessionRow | null {
   }
 }
 
-function safeSessionGranted(sessionId: string): boolean {
+/** 安全读取工作空间行；不存在 / 读取异常均按不可达处理（不提供 workspace 粒度） */
+function safeGetWorkspace(workspaceId: string): { id: string } | null {
   try {
-    return isSessionOpenGranted(sessionId);
+    return getWorkspace(workspaceId);
   } catch (err) {
-    logger.warn('打开外部应用申请读取会话授权失败', { sessionId, error: errorText(err) });
-    return false;
-  }
-}
-
-function safeOpenExternalAllowed(sessionId: string | null): boolean {
-  try {
-    return isOpenExternalAllowed(sessionId);
-  } catch (err) {
-    logger.warn('打开外部应用申请读取有效态失败', { sessionId, error: errorText(err) });
-    return false;
+    logger.warn('打开外部应用申请读取工作空间行失败', { workspaceId, error: errorText(err) });
+    return null;
   }
 }
 
@@ -181,10 +172,10 @@ function safeOpenExternalAllowed(sessionId: string | null): boolean {
  * 撤回统一在这里广播（I1）：正常答复 / 超时 / 运行时退出 / 被取代都走这一处。
  */
 function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenExternalChoice): void {
-  const e = pending.get(requestId);
+  const e = getOpenExternalPending(requestId);
   if (!e) return;
   clearTimeout(e.timer);
-  pending.delete(requestId);
+  deleteOpenExternalPending(requestId);
   logger.info('打开外部应用申请结算', {
     requestId,
     ...(choice !== undefined ? { choice } : {}),
@@ -200,31 +191,83 @@ function settle(requestId: string, outcome: OpenExternalOutcome, choice?: OpenEx
 }
 
 /**
- * 按用户的按钮选择落地授权（仅对仍在途的 entry 调用）。
- * 落地前复核：先重读全局状态——挂卡期间已变 'always' 时无论点哪个按钮都回
- * allowed/always/already 且不写第二份状态。写入失败时抛出（调用方不结算，在途保留可重试）。
+ * 已允许状态的真实粒度复核：全局规则 → always；会话授权 → session（需会话行仍在）；
+ * 工作空间授权 → workspace。返回 null 表示持久状态并未 allow（由调用方按选择继续）。
  */
-function outcomeForChoice(e: PendingEntry, choice: OpenExternalChoice): OpenExternalOutcome {
-  if (isGlobalAlways()) return allowed('always', true);
-  if (choice === 'deny') return failure('denied');
-  if (choice === 'always') {
-    updateGlobalSettings({ sandboxOpenExternalPolicy: 'always' });
-    return allowed('always', false);
+function alreadyAllowedOutcome(
+  sessionId: string | null,
+  workspaceId: string | null,
+): OpenExternalOutcome | null {
+  if (safeOpenDecision(null, null).effect === 'allow') return allowed('always', true);
+  if (sessionId !== null && safeOpenDecision(sessionId, null).effect === 'allow') {
+    return safeGetSession(sessionId) !== null ? allowed('session', true) : null;
   }
-  // choice === 'session'：只在会话归属解析成功时可用
-  if (e.sessionId === null || !e.payload.canSession) {
-    return failure('bad-request', '无法确定这条申请属于哪个会话，不能授予本会话授权。');
+  if (workspaceId !== null && safeOpenDecision(null, workspaceId).effect === 'allow') {
+    return allowed('workspace', true);
   }
-  // 落地前复核：会话已不存在 → 不写授权键（否则留下永不清除的孤儿键）
-  if (safeGetSession(e.sessionId) === null) {
-    return failure('session-gone');
+  return null;
+}
+
+/**
+ * 按用户的按钮选择落地授权（仅对仍在途的 entry 调用）。
+ * 落地前复核：先重读持久状态——挂卡期间已获允许时无论点哪个按钮都按真实粒度回
+ * already 且不写第二份状态。写入失败时抛出（调用方不结算，在途保留可重试）。
+ */
+function outcomeForChoice(e: OpenExternalPendingRecord, choice: OpenExternalChoice): OpenExternalOutcome {
+  const decision = safeOpenDecision(e.sessionId, e.workspaceId);
+  if (decision.effect === 'deny') return failure('denied', '打开外部应用已被权限规则拒绝。');
+  if (decision.effect === 'allow') {
+    const already = alreadyAllowedOutcome(e.sessionId, e.workspaceId);
+    if (already !== null) return already;
   }
-  // 落地前复核（M3）：挂卡期间会话已在别处获授权 → 回 already、不重写 updated_at
-  if (safeOpenExternalAllowed(e.sessionId)) {
-    return allowed('session', true);
+  const normalized = normalizeOpenExternalChoice(choice);
+  if (normalized === null) return failure('bad-request');
+  if (normalized === 'deny') return failure('denied');
+  if (normalized === 'once') {
+    // 只这一次：一次性命令租约键 = 聊天会话 id；没有会话归属时无法绑定
+    if (e.sessionId === null || !e.payload.canSession) {
+      return failure('bad-request', '无法确定这条申请属于哪个会话，不能授予一次性许可。');
+    }
+    if (safeGetSession(e.sessionId) === null) return failure('session-gone');
+    grantOnceOpenExternal(e.sessionId);
+    return allowed('once', false);
   }
-  grantSessionOpen(e.sessionId);
-  return allowed('session', false);
+  if (normalized === 'session') {
+    // 本会话：只在会话归属解析成功时可用
+    if (e.sessionId === null || !e.payload.canSession) {
+      return failure('bad-request', '无法确定这条申请属于哪个会话，不能授予本会话授权。');
+    }
+    // 落地前复核：会话已不存在 → 不写授权键（否则留下永不清除的孤儿键）
+    if (safeGetSession(e.sessionId) === null) {
+      return failure('session-gone');
+    }
+    addPermissionGrant('session', e.sessionId, {
+      effect: 'allow',
+      resource: { kind: 'open_external' },
+      display: '打开外部应用',
+      requestId: e.requestId,
+    });
+    return allowed('session', false);
+  }
+  if (normalized === 'workspace') {
+    if (e.workspaceId === null || !e.payload.canWorkspace) {
+      return failure('bad-request', '无法确定这条申请属于哪个工作空间，不能授予本工作空间授权。');
+    }
+    // 落地前复核：工作空间已不存在（拆除 / 删除）→ 不写工作空间授权（否则留下孤儿键）
+    if (safeGetWorkspace(e.workspaceId) === null) {
+      return failure('bad-request', '工作空间已不存在，不能授予本工作空间授权。');
+    }
+    addPermissionGrant('workspace', e.workspaceId, {
+      effect: 'allow',
+      resource: { kind: 'open_external' },
+      display: '打开外部应用',
+      requestId: e.requestId,
+    });
+    return allowed('workspace', false);
+  }
+  // normalized === 'forever'（含旧版 'always' 别名）：写全局 open_external allow 用户规则
+  appendUserRule({ type: 'open_external', effect: 'allow' });
+  return allowed('always', false);
 }
 
 /** 处理子进程的 open-external:request 消息。消费了返回 true（非本类型返回 false） */
@@ -266,8 +309,8 @@ export async function handleOpenExternalRequest(
     return true;
   }
 
-  // 同一 requestId 已在途：拒绝新请求，不覆盖在途表
-  if (pending.has(requestId)) {
+  // 同一 requestId 已在途（含 tool_gate 等其它 kind）：拒绝新请求，不覆盖在途表
+  if (isPendingRequestId(requestId)) {
     logger.warn('打开外部应用申请 requestId 重复', { requestId });
     deliverResult(send, requestId, failure('bad-request', '请求编号重复。'));
     return true;
@@ -288,14 +331,33 @@ export async function handleOpenExternalRequest(
   }
   const sessionTitle = session?.title ?? null;
   const canSession = sessionId !== null;
+  // 工作空间可达且仍存在才提供 workspace 粒度（空串 / 已删除工作空间不可用）
+  const pendingWorkspaceId =
+    ctx.workspaceId !== '' && safeGetWorkspace(ctx.workspaceId) !== null ? ctx.workspaceId : null;
+  const canWorkspace = pendingWorkspaceId !== null;
+  // 可用粒度：无会话不含 once/session（无键可绑一次性租约）；无工作空间不含 workspace；forever 恒在
+  const scopes: PermissionScope[] = [
+    ...(sessionId !== null ? ['once' as const, 'session' as const] : []),
+    ...(canWorkspace ? ['workspace' as const] : []),
+    'forever',
+  ];
 
   // 3. 已经允许就不再弹卡
-  if (isGlobalAlways()) {
-    deliverResult(send, requestId, allowed('always', true));
+  const decision = safeOpenDecision(sessionId, pendingWorkspaceId);
+  if (decision.effect === 'deny') {
+    deliverResult(send, requestId, failure('denied', '打开外部应用已被权限规则拒绝。'));
     return true;
   }
-  if (sessionId !== null && safeSessionGranted(sessionId)) {
-    deliverResult(send, requestId, allowed('session', true));
+  if (decision.effect === 'allow') {
+    const already = alreadyAllowedOutcome(sessionId, pendingWorkspaceId);
+    if (already !== null) {
+      deliverResult(send, requestId, already);
+    } else if (sessionId !== null && safeGetSession(sessionId) === null) {
+      // 已允许仅来自会话授权但会话行已不存在：不谎报 allowed/session/already
+      deliverResult(send, requestId, failure('session-gone'));
+    } else {
+      deliverResult(send, requestId, allowed('session', true));
+    }
     return true;
   }
 
@@ -313,6 +375,8 @@ export async function handleOpenExternalRequest(
     target,
     ...(reason !== undefined ? { reason } : {}),
     canSession,
+    canWorkspace,
+    scopes,
     expiresAt: Date.now() + OPEN_EXTERNAL_WAIT_MS,
   };
   // 没有可用窗口 → 拒绝（不弹卡、不取代旧申请）
@@ -324,10 +388,8 @@ export async function handleOpenExternalRequest(
   // 跨会话或跨运行时的申请不取代（可同时在途）。先结算旧卡并广播撤回，再广播新卡
   // （终审修复波 I1：顺序反过来时新卡会先到、再被旧卡的撤回消息短暂遮住）。
   if (sessionId !== null) {
-    for (const [id, e] of [...pending]) {
-      if (e.childKey === ctx.childKey && e.sessionId === sessionId) {
-        settle(id, failure('superseded'));
-      }
+    for (const e of listOpenExternalPendingByChild(ctx.childKey)) {
+      if (e.sessionId === sessionId) settle(e.requestId, failure('superseded'));
     }
   }
   const live = broadcast(OPEN_EXTERNAL_CARD_CHANNEL, payload);
@@ -335,15 +397,23 @@ export async function handleOpenExternalRequest(
     deliverResult(send, requestId, failure('no-window'));
     return true;
   }
-  const timer = setTimeout(() => settle(requestId, failure('timeout')), OPEN_EXTERNAL_WAIT_MS);
-  timer.unref?.();
-  pending.set(requestId, { payload, childKey: ctx.childKey, sessionId, timer, send });
+  registerOpenExternalPending({
+    requestId,
+    childKey: ctx.childKey,
+    workspaceId: pendingWorkspaceId,
+    sessionId,
+    payload,
+    send,
+    onTimeout: () => settle(requestId, failure('timeout')),
+  });
   logger.info('打开外部应用申请已弹卡', {
     requestId,
-    workspaceId: ctx.workspaceId,
+    workspaceId: pendingWorkspaceId,
     childKey: ctx.childKey,
     sessionId,
     canSession,
+    canWorkspace,
+    scopes,
     live,
   });
   return true;
@@ -351,8 +421,8 @@ export async function handleOpenExternalRequest(
 
 /** 请求方运行时退出：该 childKey 全部在途申请按拒绝收敛（Review Focus：运行时不悬着） */
 export function resolvePendingOpenByChildExit(childKey: string): void {
-  for (const [id, e] of [...pending]) {
-    if (e.childKey === childKey) settle(id, failure('runtime-exit'));
+  for (const e of listOpenExternalPendingByChild(childKey)) {
+    settle(e.requestId, failure('runtime-exit'));
   }
 }
 
@@ -363,7 +433,7 @@ export function registerOpenExternalIpc(): void {
   ipcMain.handle(
     OPEN_EXTERNAL_REPLY_INVOKE,
     (_evt, input: { requestId?: unknown; choice?: unknown }) => {
-      if (typeof input?.requestId !== 'string' || !isOpenExternalChoice(input.choice)) {
+      if (typeof input?.requestId !== 'string' || normalizeOpenExternalChoice(input.choice) === null) {
         return { skipped: true };
       }
       return resolveByChoice(input.requestId, input.choice);
@@ -371,12 +441,14 @@ export function registerOpenExternalIpc(): void {
   );
 }
 
-function resolveByChoice(requestId: string, choice: OpenExternalChoice): { skipped: boolean } {
-  const e = pending.get(requestId);
+function resolveByChoice(requestId: string, rawChoice: unknown): { skipped: boolean } {
+  const normalized = normalizeOpenExternalChoice(rawChoice);
+  if (normalized === null) return { skipped: true };
+  const e = getOpenExternalPending(requestId);
   if (!e) return { skipped: true };
   // outcomeForChoice 可能写库；抛错时在途保留（不先删表，避免丢掉未结算的请求）
-  const outcome = outcomeForChoice(e, choice);
-  settle(requestId, outcome, choice);
+  const outcome = outcomeForChoice(e, normalized);
+  settle(requestId, outcome, normalized);
   return { skipped: false };
 }
 
@@ -385,14 +457,28 @@ export async function __resolveOpenForTest(
   requestId: string,
   choice: OpenExternalChoice,
 ): Promise<{ skipped: boolean }> {
-  if (!isOpenExternalChoice(choice)) return { skipped: true };
+  if (normalizeOpenExternalChoice(choice) === null) return { skipped: true };
   return resolveByChoice(requestId, choice);
 }
 
 export function __resetOpenPendingForTest(): void {
-  for (const [id, e] of pending) {
+  for (const e of [...listAllOpenExternalPending()]) {
     clearTimeout(e.timer);
-    deliverResult(e.send, id, failure('denied', '测试重置'));
+    deleteOpenExternalPending(e.requestId);
+    deliverResult(e.send, e.requestId, failure('denied', '测试重置'));
   }
-  pending.clear();
 }
+
+// 会话清理（删除会话 / 工作空间拆除 / 只读委派）：该会话的 open_external 在途按 session-gone 结算
+setOpenExternalSessionCleanupHook((sessionId) => {
+  for (const e of listOpenExternalPendingBySession(sessionId)) {
+    settle(e.requestId, failure('session-gone'));
+  }
+});
+
+// 工作空间清理（工作空间拆除）：该工作空间的 open_external 在途按 bad-request 结算（不留下孤儿申请）
+setOpenExternalWorkspaceCleanupHook((workspaceId) => {
+  for (const e of listOpenExternalPendingByWorkspace(workspaceId)) {
+    settle(e.requestId, failure('bad-request', '工作空间已不存在，申请已取消，按拒绝处理。'));
+  }
+});

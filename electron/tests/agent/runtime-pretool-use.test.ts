@@ -10,6 +10,10 @@ import fs from 'node:fs';
 import { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import { doExecuteTool, __setPreToolUseHookForTest, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import {
+  __setPermissionRequesterForTest,
+  __resetPermissionBridgeForTest,
+} from '../../src/main/agent/tools/permission-bridge';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
@@ -37,9 +41,12 @@ beforeEach(() => {
     ...toolCtxBase,
     toolModules: buildToolRegistry(toolCtxBase),
   } as unknown as RuntimeContext;
+  // 非 fork 测试环境无 process.send：注入共享权限桥替身，工作空间内写入走 allow（不弹卡）
+  __setPermissionRequesterForTest(async () => ({ kind: 'allow', scope: 'once', allows: [] }));
 });
 
 afterEach(() => {
+  __resetPermissionBridgeForTest();
   __setPreToolUseHookForTest(null);
   __setSandboxStateForTest({ available: true, tool: 'none' } as never);
   fs.rmSync(tmpDir, { recursive: true, force: true });
