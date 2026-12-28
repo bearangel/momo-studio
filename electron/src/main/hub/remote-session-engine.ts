@@ -12,8 +12,10 @@
 // 验收缺陷修复（2026-12-27 Task 11a）：打开即定位与控制前定位（D2，每会话单飞）、标题兜底
 // 只在没有委派 id 时成立（D4）、拉事件被拒即停轮询（D5）、session.* 按自身协议版本预检（D6）。
 // Task 11b（2026-12-28，Task 11a 评审的六条小项）：控制前定位的 rejection 不外溢、同会话 id 的
-// 进度拍也重挂轮询、被拒即停多认版本门的三个码、定位无候选留痕（整分支终审
-// 修复波 S2 起是按会话去重的 info——debug 在生产日志里落不进 main.log）、自身版本过旧的人话面向用户。
+// 进度拍也重挂轮询、进度拍触发的重挂有 REMOTE_REJECT_REARM_MIN_GAP_MS（10 秒）最小间隔（用户
+// 动作与上线 / 组变更事件不受限）、被拒即停多认版本门的三个码、定位无候选留痕（整分支终审
+// 修复波 S2 起是按会话去重的 info——debug 在生产日志里落不进 main.log）、失败日志的桶分开
+//（自动补查与控制前补查各一桶）、自身版本过旧的人话面向用户。
 // 复验残留 D5（hub 1.15 Task 13，2026-12-28）：hub 的 group.changed 接到引擎（onGroupChanged）
 // ——对端退组期间任务跑完、之后才重新入组时没有进度拍，被拒即停的轮询靠它恢复。
 import { randomUUID } from 'node:crypto';
@@ -256,7 +258,8 @@ export function createRemoteSessionEngine(
   // 成功落库一页且 afterRound 没抛之后清桶，换对端会话（onProgress）时也清
   const lastFailureCode = new Map<string, string>();
   // 拉事件被拒即停（EVENTS_REJECTED_STOP_CODES）的时刻（Task 11b 评审 F1）：非用户动作的重挂
-  //（进度拍）距它不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂；成功同步一轮后清掉
+  //（进度拍）距它不足 REMOTE_REJECT_REARM_MIN_GAP_MS 时不重挂；成功同步一轮后清掉，
+  // onGroupChanged 与换对端会话（onProgress 的换会话分支）也清
   const rejectedAt = new Map<string, number>();
   let destroyed = false;
 
@@ -634,8 +637,8 @@ export function createRemoteSessionEngine(
               sessionId,
               err.code,
               err.code === 'forbidden'
-                ? '拉取事件被拒（forbidden），已暂停轮询直到再次查看 / 重连 / 节点上线'
-                : `拉取事件被拒（${err.code}：hub 或对端协议过旧），已暂停轮询直到再次查看 / 重连 / 节点上线`,
+                ? '拉取事件被拒（forbidden），已暂停轮询直到再次查看 / 重连 / 节点上线 / 组变更 / 满 10 秒的进度拍'
+                : `拉取事件被拒（${err.code}：hub 或对端协议过旧），已暂停轮询直到再次查看 / 重连 / 节点上线 / 组变更 / 满 10 秒的进度拍`,
               { nodeId, remoteSessionId },
             );
           } else {
