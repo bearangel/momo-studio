@@ -3228,6 +3228,29 @@ describe('session.store — 远端会话：只读豁免 / 直发 / 降级 steer'
       expect(mockApi.task.steer).not.toHaveBeenCalled();
     });
 
+    it('自身 1.14 + 组清单悬着 → 不等组清单（最长 2 秒短超时也不等）立即抛自身话术；不调任何发送通道、不发组清单往返', async () => {
+      // 自身版本只看 getStatus（本地读，已经到手），与组清单无关——此前判定排在
+      // await Promise.all（含 groupListWithTimeout）之后，自身过旧也要先等组清单（最长 2 秒）
+      vi.useRealTimers();
+      armRemoteSession({ delegationRole: 'out', taskId: 'T-9' });
+      mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.15.0', '1.14.0'));
+      mockApi.hub.getNodes.mockResolvedValue([]);
+      mockApi.hub.groupList.mockReset();
+      mockApi.hub.groupList.mockImplementation(() => new Promise<never>(() => {})); // 悬着不到达
+
+      const outcome = await Promise.race([
+        useSessionStore.getState().sendMessage('你好').then(() => 'resolved', () => 'rejected'),
+        new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 300)),
+      ]);
+      // 修复前：等组清单 → 300ms 时仍 pending → 红
+      expect(outcome).toBe('rejected');
+      await expect(useSessionStore.getState().sendMessage('你好')).rejects.toThrow(OWN_TOO_OLD_TEXT);
+      expect(mockApi.session.send).not.toHaveBeenCalled();
+      expect(mockApi.task.steer).not.toHaveBeenCalled();
+      // 自身过旧时连组清单这次往返都不发
+      expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    });
+
     it('旧主进程的载荷缺 clientProtoVer 字段 → 视为未知、不拦：可直发照常直发；hub / 对端过旧时旧话术与 steer 降级不变', async () => {
       // 夹具前提：载荷真的缺这个字段（helper 的 null = 不带键）
       expect(hubStatus('1.15.0', null)).not.toHaveProperty('clientProtoVer');

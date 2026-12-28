@@ -803,26 +803,25 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // 不挡本来能直发的消息——2 秒短超时 + 失败兜底（lib/hub-snapshot 的
       // groupListWithTimeout，输入框远端模式与状态胶囊共用同一份语义）。
       // getStatus / getNodes 是本地读，失败照旧原话抛出。
-      const [status, nodes, groupList] = await Promise.all([
-        ipc.hub.getStatus(),
-        ipc.hub.getNodes(),
-        groupListWithTimeout(),
-      ]);
+      const status = await ipc.hub.getStatus();
+      // 「本机协议过旧」排最前（复验残留 D6）——与主进程引擎预检同一口径（本机可知的定论）：
+      // 此前渲染层只看 hub 与对端，自身 1.14 接 hub 1.15 时把「自己过旧」说成「对方节点或
+      // hub 版本过旧」，任务进行中还经 task.steer 旧通道放行（消息送得到、回复看不到）。
+      // 自身版本只在 getStatus 里、与组清单无关：拿到状态快照就判，不等组清单（最长 2 秒
+      // 短超时）、这次往返也不发；自身过旧时不降级、不调任何发送通道。载荷缺 clientProtoVer
+      //（旧主进程）→ 未知、不拦，走下面的既有判定
+      if (remoteOwnTooOld(status.clientProtoVer)) {
+        throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
+      }
+      const [nodes, groupList] = await Promise.all([ipc.hub.getNodes(), groupListWithTimeout()]);
       // 组清单不可得（失败 / 超时）→ 对端版本未知，不调 peerProtoVerOf（未知不拦直发，
       // 交给 RPC；hub 真离线时下方离线分支兜住）
       const peerProtoVer = groupList === null ? null : peerProtoVerOf(remote, groupList.groups);
-      // 能否直发由 lib/remote-session 的单源判：自身、hub 与对端三方过门槛（复验残留 D6 起
-      // 含自身版本——hub 状态载荷的 clientProtoVer；旧主进程缺字段 → 未知、不拦）
+      // 能否直发由 lib/remote-session 的单源判：自身、hub 与对端三方过门槛（自身过旧已在
+      // 上面早退；这里第三参照传，未知不拦）
       if (remoteSendCapable(status.hubProtoVer, peerProtoVer, status.clientProtoVer)) {
         // 可直发不做离线判定——主进程预检会抛同一句离线文案
         return ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
-      }
-      // 不可直发的诸原因里「本机协议过旧」排最前（复验残留 D6）——与主进程引擎预检同一
-      // 口径（本机可知的定论，不花往返）：此前渲染层只看 hub 与对端，自身 1.14 接 hub 1.15
-      // 时把「自己过旧」说成「对方节点或 hub 版本过旧」，任务进行中还经 task.steer 旧通道
-      // 放行（消息送得到、回复看不到）。自身过旧时不降级、不调任何发送通道
-      if (remoteOwnTooOld(status.clientProtoVer)) {
-        throw new Error(REMOTE_SESSION_OWN_TOO_OLD_ERROR);
       }
       // 不可直发：hub 或对端节点不在线 → 离线文案（真实原因优先——离线时 steer 通道
       // 同样不可达，不再落到版本文案）。online = hub 连接在线 且 对端在 getNodes 应答里
