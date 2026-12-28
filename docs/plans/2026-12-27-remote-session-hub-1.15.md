@@ -346,6 +346,31 @@ it('fromNodeId 等于登记的 owner → 照常；不等于 → not_found（与�
 - [ ] 回归冒烟：#2 / #3 / #7 / #8 各一遍
 - [ ] 报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report-recheck.md`
 
+### Task 13: 复验残留修复（D8 / D5 残留 / D6 残留）
+
+**Files:**
+- Create: `electron/src/main/storage/messages/direct-body-backfill.ts`（叶子：给指定会话〔或全部已登记会话〕的零事件 owner / system 直落行补 `direct_body`；只依赖事件仓库与 db）
+- Modify: `electron/src/main/hub/delegation-ports.ts`（`registerRemoteOwner` 登记后调叶子补该会话）、`electron/src/main/hub/session-server-ports.ts`（启动回填改调叶子）、`electron/src/main/hub/remote-session-engine.ts` + `hub/index.ts`（`group.changed` 接到引擎：`onGroupChanged()`）、`electron/src/main/hub/ipc.handlers.ts` + `renderer/src/ipc/types.d.ts`（hub 状态载荷加 `clientProtoVer`）、`renderer/src/lib/remote-session.ts`、`renderer/src/lib/use-remote-session-hub.ts`、`renderer/src/stores/session.store.ts`（能力判定认得自身版本）
+- Test: 对应各模块的既有测试文件旁
+
+**缺陷与修法（复验报告 `.omo/qa-reports/2026-12-27-remote-session-hub-1.15/report-recheck.md` §二）：**
+- **D8（P2）** 平行草稿接管路径：任务书行比会话登记早落库、没有 `direct_body` → 主节点副本缺任务书。修法：`registerRemoteOwner` 登记后立刻给该会话的零事件 owner / system 行补 `direct_body`（幂等；直写库不推送——D3 之后本机出口本就滤掉它）；启动回填 `backfillDirectBodyEvents` 改调同一叶子（可按会话过滤）。用例：先插 owner 行、后登记 → 补出一条 `direct_body`；已有事件的行不动；未登记会话不补。
+- **D5 残留（P3）** 对端退组期间任务跑完、之后才入组 → 没有进度拍即无重挂触发，轮询不自动恢复。修法：hub 的 `group.changed` 事件接到引擎（`onGroupChanged()`）——对处于被拒退避或未定位的绑定清掉退避并 `armPollingIfHot`（不带间隔）；用例：被拒退避中收到组变更 → 计时器重挂、退避清掉。
+- **D6 残留（P3）** 渲染层能力判定不含自身协议版本，把「自己过旧」说成「对端过旧」。修法：主进程 hub 状态载荷加 `clientProtoVer`（= `PROTOCOL_VERSION`，旧主进程缺字段 → 视为未知、不拦）；渲染层 `remoteSendCapable` 认得自身版本——自身 < 1.15 时输入框占位与发送失败都用「当前 Momo Studio 版本过旧，暂不支持远端会话，请升级应用」，不再走 `task.steer` 旧通道；hub / 对端过旧的话术不变。用例：自身 1.14 + hub 1.15 → 自身话术、零 IPC；自身 1.15 + 对端 1.14 → 旧话术。
+
+- [ ] **Step 1: 写失败的测试**（三条各先红）
+- [ ] **Step 2: 跑测试确认失败**
+- [ ] **Step 3: 实现**
+- [ ] **Step 4: 跑测试确认通过** — `cd electron && node scripts/test.mjs tests/hub tests/storage/messages`；`cd renderer && npx pnpm@9.0.0 vitest run src/lib src/stores src/components/im`；typecheck / lint / eslint；导入环仍 `38 / 8 / 3 / 2`
+- [ ] **Step 5: Commit** — `fix(hub): 复验残留——登记所有者后补直落行事件、组变更接到引擎、渲染层能力判定认得自身协议版本（D8 / D5 / D6 残留）`（按单类型拆提交）
+
+### Task 14: 三点定点复验（`momo-acceptance`，复用隔离 profile）
+
+- [ ] D8：平行草稿接管后 A 的副本里有任务书行
+- [ ] D5 残留：B 退组期间任务跑完再入组 → A 的轮询在组变更后自动恢复（不切走再切回）
+- [ ] D6 残留：协议包换回后 A 的输入框显示「当前 Momo Studio 版本过旧…」、任务进行中也不再经 `task.steer` 放行、零 `session.*` 请求
+- [ ] 报告追加到 `report-recheck.md`（新起一节「Task 14 三点复验」）
+
 ## 执行期裁量的留痕
 
 执行中做的每条 Ruling 都记在 `.superpowers/sdd/2026-12-27-remote-session-hub-1.15/progress.md`，要点已抄进设计稿附录 A（A12–A18）与各节。这里只记与计划原文的出入：
