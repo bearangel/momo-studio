@@ -464,7 +464,17 @@ export function createRemoteSessionEngine(
       const byTitle = task.title !== '' ? rows.filter((row) => row.title === task.title) : [];
       candidates = byTitle.length === 1 ? byTitle : [];
     }
-    if (candidates.length === 0) return false;
+    if (candidates.length === 0) {
+      // 无候选：留一条 debug（清单行数、是否已知委派 id、对端节点 id）——真实拓扑里验
+      //「打开即定位」时才有痕迹；不带标题与正文
+      logger.debug('远端会话定位：对端会话清单里没有匹配的会话', {
+        sessionId,
+        nodeId,
+        rows: rows.length,
+        hasDelegationId: task.delegationId !== null,
+      });
+      return false;
+    }
     let best = candidates[0];
     if (best === undefined) return false;
     for (const row of candidates) {

@@ -588,6 +588,75 @@ describe('定位（对端清单补查）', () => {
     expect(h.updateBinding).not.toHaveBeenCalled();
   });
 
+  // Task 11a 评审 E5：无候选时此前静默返回 false——加一条 debug（清单行数、是否已知委派 id、
+  // 对端节点 id），Task 12 在真实拓扑里验「打开即定位」时才有痕迹；不带标题与正文。
+  const noMatchDebugs = (): unknown[][] =>
+    vi.mocked(logger.debug).mock.calls.filter(([msg]) => String(msg).includes('没有匹配'));
+
+  it('已知委派 id、清单里没有匹配 → 记一条 debug（rows / hasDelegationId / nodeId），不带任务标题与会话标题', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-a', delegationId: 'd-2', title: '别的任务', lastSeq: 1 },
+      // 同名但委派 id 对不上——D4 之后不按标题兜底
+      { sessionId: 'rs-b', delegationId: null, title: '任务标题', lastSeq: 2 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+
+    // 修复前：静默返回，零 debug → toHaveLength(1) 红
+    expect(noMatchDebugs()).toHaveLength(1);
+    expect(noMatchDebugs()[0]![1]).toEqual({
+      sessionId: 's-1',
+      nodeId: 'node-a',
+      rows: 2,
+      hasDelegationId: true,
+    });
+    expect(JSON.stringify(noMatchDebugs()[0]![1])).not.toContain('任务标题');
+    expect(JSON.stringify(noMatchDebugs()[0]![1])).not.toContain('别的任务');
+  });
+
+  it('没有委派 id、同名会话不止一条 → 同样记一条 debug，hasDelegationId 为 false', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: null, title: '手工委派' } },
+    });
+    h.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-a', delegationId: null, title: '手工委派', lastSeq: 1 },
+      { sessionId: 'rs-b', delegationId: null, title: '手工委派', lastSeq: 2 },
+    ]);
+    await expect(h.engine.locate('s-1')).resolves.toBe(false);
+    expect(noMatchDebugs()).toHaveLength(1);
+    expect(noMatchDebugs()[0]![1]).toEqual({
+      sessionId: 's-1',
+      nodeId: 'node-a',
+      rows: 2,
+      hasDelegationId: false,
+    });
+  });
+
+  it('对照：清单里有匹配（绑上了）→ 不记这条 debug；离线 / 无任务等更早的返回也不记', async () => {
+    const located = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    located.listPeerSessions.mockResolvedValueOnce([
+      { sessionId: 'rs-a', delegationId: 'd-1', title: '任务标题', lastSeq: 1 },
+    ]);
+    await expect(located.engine.locate('s-1')).resolves.toBe(true);
+    expect(noMatchDebugs()).toHaveLength(0);
+
+    vi.mocked(logger.debug).mockClear();
+    const offline = createHarness({
+      bindings: [makeBinding({ remoteSessionId: null })],
+      taskBySession: { 's-1': { delegationId: 'd-1', title: '任务标题' } },
+    });
+    offline.setHubState('disconnected');
+    await expect(offline.engine.locate('s-1')).resolves.toBe(false);
+    expect(noMatchDebugs()).toHaveLength(0);
+  });
+
   it('listPeerSessions 抛错 → 记 warn、不抛、返回 false（日志含会话 id 与节点 id）', async () => {
     const h = createHarness({
       bindings: [makeBinding({ remoteSessionId: null })],
