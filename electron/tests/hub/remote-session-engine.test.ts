@@ -838,6 +838,50 @@ describe('打开即定位与控制前定位（验收缺陷 D2）', () => {
       expect(h.timers).toHaveLength(0);
     },
   );
+
+  // Task 11a 评审 E1：precheckControl 新增的 `await locate` 没接拒绝——locateInner 写绑定的
+  // updateBinding 在 try 之外，对端会话 id 撞 UNIQUE（session_remote_bindings.remote_session_id）
+  // 时 rejection 原样穿到 send / stop、落到输入框上方。契约：定位失败回 notReady 人话、
+  // 原始报错只进日志（按（会话, code）只记一次）、不发请求、不落库。
+  it.each([
+    ['send', (h: Harness) => h.engine.send('s-1', '你好')],
+    ['stop', (h: Harness) => h.engine.stop('s-1')],
+  ] as Array<[string, (h: Harness) => Promise<unknown>]>)(
+    '%s 预检：定位写绑定抛错（remote_session_id 撞 UNIQUE）→ 回 notReady 人话、记一条 locate_failed warn；原始报错不外溢、不发请求不落库',
+    async (_label, act) => {
+      const h = createHarness(UNLOCATED);
+      h.listPeerSessions.mockResolvedValueOnce([PEER_ROW]);
+      h.updateBinding.mockImplementationOnce(() => {
+        throw new Error('UNIQUE constraint failed: session_remote_bindings.remote_session_id');
+      });
+
+      const rejection = await act(h).then(
+        () => null,
+        (err: unknown) => err as Error,
+      );
+
+      // 修复前：rejection 的 message 是「UNIQUE constraint failed: …」→ 两条断言都红
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection!.message).toBe(REMOTE_SESSION_ERROR_TEXT.notReady);
+      expect(rejection!.message).not.toContain('UNIQUE');
+      expect(h.hubRequest).not.toHaveBeenCalled();
+      expect(h.insertOwnMessage).not.toHaveBeenCalled();
+
+      const locateWarns = vi
+        .mocked(logger.warn)
+        .mock.calls.filter(([, meta]) => (meta as { code?: string } | undefined)?.code === 'locate_failed');
+      expect(locateWarns).toHaveLength(1);
+      expect(locateWarns[0]![1]).toMatchObject({
+        sessionId: 's-1',
+        code: 'locate_failed',
+        nodeId: 'node-a',
+        error: 'UNIQUE constraint failed: session_remote_bindings.remote_session_id',
+      });
+      // 定位的 3 秒上限计时器随手摘掉（没有还挂着的）
+      expect(h.timers).toHaveLength(1);
+      expect(h.timers[0]!.cleared).toBe(true);
+    },
+  );
 });
 
 // 验收缺陷 D5（2026-12-27）：B 退组后 hub 对每次 session.events 回 forbidden、每次记一条 warn

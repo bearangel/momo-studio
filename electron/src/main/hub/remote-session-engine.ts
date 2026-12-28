@@ -753,7 +753,19 @@ export function createRemoteSessionEngine(
       if (ports.clientState() !== 'online' || onlineNodeId(binding) === null) {
         throw new Error(REMOTE_SESSION_ERROR_TEXT.offline);
       }
-      await waitWithTimeout(locate(sessionId));
+      try {
+        await waitWithTimeout(locate(sessionId));
+      } catch (err) {
+        // 定位的 rejection 不外溢（Task 11a 评审 E1）：locateInner 写绑定的 updateBinding 在
+        // 它自己的 try 之外——对端会话 id 撞 UNIQUE（session_remote_bindings.remote_session_id）
+        // 时，原始报错此前原样穿到 send / stop、落在输入框上方。人话回 notReady，原始报错
+        // 只进日志（按（会话, code）只记一次）；3 秒上限计时器由 waitWithTimeout 的失败出口摘掉
+        logFailureOnce(sessionId, 'locate_failed', '远端会话定位失败（发言 / 停止前的补查）', {
+          nodeId: binding.nodeId,
+          error: errorSummary(err),
+        });
+        throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
+      }
       if (destroyed) {
         throw new Error(REMOTE_SESSION_ERROR_TEXT.notReady);
       }
