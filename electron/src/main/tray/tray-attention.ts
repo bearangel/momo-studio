@@ -3,14 +3,16 @@
 // 托盘图标闪烁状态机（设计 2026-12-29 系统托盘 Task 3）：纯逻辑，不 import Electron。
 // - notify(info, windowFocused)：窗口有焦点时直接返回（不打扰）；无焦点时立即高亮并
 //   每 BLINK_INTERVAL_MS 在常态 / 高亮间交替；闪烁中再 notify 不新建定时器
-// - ack / reset：清定时器、回常态；未闪烁时零副作用（不调 clearInterval / setImage）
-// 状态只有 unseen / blinking / phase 三个量；定时器经 AttentionScheduler 端口注入。
+// - ack / reset：清定时器、回常态、复位 unseen；未闪烁时零副作用（不调
+//   clearInterval / setImage，但 unseen 仍无条件复位）
+// 状态只有 unseen / blinking / phase 三个量（handle 是定时器句柄、不是行为状态）；
+// 定时器经 AttentionScheduler 端口注入。
 import type { AttentionInfo, AttentionScheduler, TrayImage } from './tray-types';
 
 /** 闪烁交替间隔（毫秒） */
 export const BLINK_INTERVAL_MS = 600;
 
-/** 闪烁状态机对外面 */
+/** 托盘闪烁状态机的对外接口 */
 export interface TrayAttention {
   notify(info: AttentionInfo, windowFocused: boolean): void;
   ack(): void;
@@ -29,19 +31,16 @@ export function createTrayAttention(ports: {
   let phase: TrayImage = 'normal';
   let handle: unknown = null;
 
-  const stopTimer = (): void => {
-    if (handle !== null) {
-      ports.scheduler.clearInterval(handle);
-      handle = null;
-    }
-  };
-
-  // ack 与 reset 同一行为：清定时器；仅在闪烁态才回写常态（未闪烁时零副作用）
+  // ack 与 reset 同一行为：无条件复位 unseen（设计 §5.3）；仅在闪烁态才清定时器并
+  // 回写常态——未闪烁时零端口副作用。闪烁中必有句柄，blinking 是定时器在不在的
+  // 唯一真相（setInterval 返回 unknown，不以句柄判存在性）。
   const settle = (): void => {
-    stopTimer();
+    unseen = false;
     if (!blinking) return;
     blinking = false;
     phase = 'normal';
+    ports.scheduler.clearInterval(handle);
+    handle = null;
     ports.setImage('normal');
   };
 

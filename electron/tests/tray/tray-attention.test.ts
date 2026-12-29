@@ -99,10 +99,11 @@ describe('createTrayAttention', () => {
 
     attention.ack();
 
-    // 清了定时器 + 回常态
+    // 清了定时器 + 回常态 + 复位 unseen（设计 §5.3：ack 无条件置 unseen = false）
     expect(scheduler.clearedHandles).toHaveLength(1);
     expect(images).toEqual(['alert', 'normal']);
     expect(attention.blinking).toBe(false);
+    expect(attention.unseen).toBe(false);
 
     // 之后 tick 不再翻转
     const settledCount = images.length;
@@ -112,17 +113,57 @@ describe('createTrayAttention', () => {
     expect(images).toEqual(['alert', 'normal']);
   });
 
-  it('闪烁中再 notify → 不新建定时器', () => {
-    const { attention, scheduler } = makeAttention();
+  it('闪烁中再 notify → 不新建定时器、不补一次高亮、不打断相位', () => {
+    const { attention, scheduler, images } = makeAttention();
 
     attention.notify({ source: 'human-request', sessionId: 's1' }, false);
     expect(scheduler.setIntervalCallCount).toBe(1);
+    scheduler.tick(BLINK_INTERVAL_MS); // 相位翻到常态
+    expect(images).toEqual(['alert', 'normal']);
 
     attention.notify({ source: 'agent-op-confirm', sessionId: 's2' }, false);
 
+    // 不新建定时器；不补一次 alert（相位停在常态，下一次 tick 照常翻回高亮）
     expect(scheduler.setIntervalCallCount).toBe(1);
+    expect(images).toEqual(['alert', 'normal']);
     expect(attention.blinking).toBe(true);
     expect(attention.unseen).toBe(true);
+    scheduler.tick(BLINK_INTERVAL_MS);
+    expect(images).toEqual(['alert', 'normal', 'alert']);
+  });
+
+  it('闪烁中 reset → 停闪、回常态、unseen 为 false', () => {
+    const { attention, scheduler, images } = makeAttention();
+
+    attention.notify({ source: 'human-request', sessionId: 's1' }, false);
+    expect(attention.blinking).toBe(true);
+    expect(attention.unseen).toBe(true);
+
+    attention.reset();
+
+    expect(scheduler.clearedHandles).toHaveLength(1);
+    expect(images).toEqual(['alert', 'normal']);
+    expect(attention.blinking).toBe(false);
+    expect(attention.unseen).toBe(false);
+    // 停闪后 tick 不再翻转
+    scheduler.tick(BLINK_INTERVAL_MS);
+    expect(images).toEqual(['alert', 'normal']);
+  });
+
+  it('notify → ack → 再 reset：第二次收敛零端口调用', () => {
+    const { attention, scheduler, images } = makeAttention();
+
+    attention.notify({ source: 'human-request', sessionId: 's1' }, false);
+    attention.ack();
+    expect(scheduler.clearedHandles).toHaveLength(1);
+    expect(images).toEqual(['alert', 'normal']);
+
+    // 已不闪烁时再 reset：不重复 clearInterval、不重复 setImage，unseen 保持 false
+    attention.reset();
+    expect(scheduler.clearedHandles).toHaveLength(1);
+    expect(images).toEqual(['alert', 'normal']);
+    expect(attention.blinking).toBe(false);
+    expect(attention.unseen).toBe(false);
   });
 
   it('reset 在未闪烁时也安全（不调 clearInterval）', () => {
