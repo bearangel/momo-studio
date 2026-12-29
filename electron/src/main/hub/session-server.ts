@@ -343,7 +343,11 @@ export function createSessionServer(ports: SessionServerPorts): {
             });
           }
         }
-        return { ok: true, payload: fitted };
+        // 时钟偏移校正（计划 docs/plans/2026-12-29-remote-session-clock-skew.md）：成功应答带
+        // 装配完这一页后的子节点时钟，发起方按往返中点估出两机偏移。扩对象不改变 fitted.events
+        // 的数组引用，上面的按引用对账（fitted.events[i] === events[i]）不受影响；fitEventsPage
+        // 本身不改（session-page-budget.test.ts 有元素同一性测试）。
+        return { ok: true, payload: { ...fitted, peerNow: Date.now() } };
       }
       default:
         return err('unknown_method', `节点不支持的会话方法: ${req.method}`);

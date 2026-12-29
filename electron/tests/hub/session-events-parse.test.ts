@@ -6,6 +6,8 @@
 //   - eventType 任意非空字符串都接受（未知类型向前兼容）
 //   - 消息头 source 缺键或不在并集里 → 归一为非 hub（local）
 //   - 消息头 bodyTruncated 布尔或缺失合法（true / false 都原样保留）、其它类型（含 null）→ malformed（hub 1.15 任务 4）
+//   - 可选字段 peerNow（子节点装配完这一页后的时钟，时钟偏移校正）：非负安全整数才带出，
+//     其余（浮点 / 字符串 / 负数 / 超出安全整数）静默丢弃、页不判畸形
 import { describe, expect, it } from 'vitest';
 import {
   parseSessionEventsResponse,
@@ -150,6 +152,60 @@ describe('parseSessionEventsResponse 合法输入', () => {
       expect(parsed.page.messages[0]?.source).toBe('local');
       expect(parsed.page.messages[1]?.source).toBe('local');
     }
+  });
+});
+
+describe('peerNow（对端时钟，时钟偏移校正）', () => {
+  it('peerNow 是非负安全整数 → 带出', () => {
+    // 值须不早于页内任何头的 createdAt（诚实子节点的形状：装配时刻 ≥ 每一行的落库时刻）
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_003 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(1_700_000_000_003);
+  });
+
+  it('peerNow 为 0 → 带出（下界：非负安全整数含 0；页内无头，一致性闸无约束）', () => {
+    const parsed = parseSessionEventsResponse({
+      events: [],
+      messages: [],
+      agents: [],
+      hasMore: false,
+      peerNow: 0,
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(0);
+  });
+
+  it('peerNow 小于某个头的 createdAt（不自洽）→ 丢弃且不判畸形（一致性闸，设计附录 C.5）', () => {
+    // 第二个头的 createdAt 是 1_700_000_000_002 > peerNow——诚实子节点不会出现：
+    // 装配时刻比页内某行的落库时刻还早，说明时钟回拨或值不可信，按「无偏移」处理
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_001 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect('peerNow' in parsed.page).toBe(false);
+  });
+
+  it('全部头的 createdAt 恰等于 peerNow → 带出（一致性闸边界：装配时刻取到最后一行的时刻）', () => {
+    const page = validPage();
+    const peerNow = 1_700_000_000_002;
+    const parsed = parseSessionEventsResponse({
+      ...page,
+      peerNow,
+      messages: page.messages.map((m) => ({ ...m, createdAt: peerNow })),
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(peerNow);
+  });
+
+  it.each([
+    ['浮点数', 1.5],
+    ['字符串', '1700000000000'],
+    ['负数', -1],
+    ['超出安全整数', Number.MAX_SAFE_INTEGER + 1],
+  ])('peerNow 是%s → 丢弃且不判畸形', (_label, bad) => {
+    // 用无头空页：页内有头时 1.5 / -1 会被一致性闸先丢掉，删掉类型 / 下界检查这两例也不再红
+    //（闸的锁在上一组）；空页让每例只考自己那一道检查
+    const parsed = parseSessionEventsResponse({ events: [], messages: [], agents: [], hasMore: false, peerNow: bad });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect('peerNow' in parsed.page).toBe(false);
   });
 });
 

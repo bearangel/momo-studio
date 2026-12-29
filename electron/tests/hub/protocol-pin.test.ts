@@ -12,7 +12,7 @@
 // 错误体扩展，不走 ws 错误码表），PROTOCOL_VERSION 对齐；alpha.110 pin bump v0.7.8
 // ——协议 1.15.0：session.send / stop / events 定向透传 + WS 信封上限 1 → 4 MiB
 // （1.15 面的形状锁在 session-wire-sync.test.ts，pin ≥ 1.15 起实跑；本文件只对齐
-// pin 生效与 PROTOCOL_VERSION——55b1a677 升 pin 时漏改，2026-12-29 补）——锁八件事：
+// pin 生效与 PROTOCOL_VERSION，另钉 1.15.0 面的三方法与门槛常量——55b1a677 升 pin 时漏改，2026-12-29 两条线各自补、合并时取并集）——锁八件事：
 // ① pin 生效：node_modules 实装 momo-hub-protocol 版本 = pin 目标（0.6.1）——
 //    防「lockfile-only 更新后未 install」/「pin 漂移」两类事故（构建新鲜度红线）
 // ② v0.1.5 语义目录样本（hub 乱序发布产物，形状锚自 hub 仓 resources-latest-semver.test.ts
@@ -55,6 +55,10 @@
 // ⑪ 1.13.0 面（远端会话帧投影 pin bump v0.7.5）：ViewFrame 类型族 +
 //    ViewSessionSummary.delegationId? + ViewSubscribeReq/Res wire?:2 +
 //    VIEW_FRAME_REQUIRED_MINOR=13 常量（帧投影载荷能力门，不入方法门槛）
+// ⑬ 1.15.0 面（远端会话 hub 1.15 pin bump v0.7.8）：session.send / stop / events
+//    三方法 + SESSION_RPC_REQUIRED_MINOR=15 门槛常量的镜像同步锁在
+//    tests/hub/session-wire-sync.test.ts（studio 本地镜像 session-wire.ts ↔ 协议包
+//    逐值核对，pin 升级后自动生效）；本文件只钉 pin 版本与 PROTOCOL_VERSION 对齐
 // 版本 introspection 直读包内 package.json：单入口规则（protocol.ts）约束的是协议符号
 // import；此处是 pin 锁定断言，目的不同，不走协议面。
 import { readFileSync } from 'node:fs';
@@ -65,6 +69,8 @@ import {
   METHOD_REQUIRED_MINOR,
   PROTOCOL_VERSION,
   RPC_ERROR_CODES,
+  SESSION_RPC,
+  SESSION_RPC_REQUIRED_MINOR,
   TASK_HITL_REQUIRED_MINOR,
   TASK_RPC,
   TASK_STEER_REQUIRED_MINOR,
@@ -147,6 +153,13 @@ describe('hub pin v0.7.8（1.15.0 远端会话通道）', () => {
       deliverable: { summary: 'x' },
     };
     expect(payload.deliverable).toEqual({ summary: 'x' });
+  });
+
+  it('1.15.0 面：SESSION_RPC 三方法 + REQUIRED_MINOR 门槛常量（镜像同步锁在 session-wire-sync）', () => {
+    expect(SESSION_RPC.send).toBe('session.send');
+    expect(SESSION_RPC.stop).toBe('session.stop');
+    expect(SESSION_RPC.events).toBe('session.events');
+    expect(SESSION_RPC_REQUIRED_MINOR).toBe(15);
   });
 
   it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.8（electron/package.json #v0.7.8）', () => {

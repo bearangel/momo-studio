@@ -23,6 +23,7 @@ import {
   setInsertMessageSink,
   getMessage,
   maxMessageCreatedAt,
+  maxReplicatedMessageCreatedAt,
   hasSystemRowEndingWith,
   type MessageRow,
 } from '../../../src/main/storage/messages/repo';
@@ -189,6 +190,27 @@ describe('maxMessageCreatedAt（会话内最大 created_at）', () => {
     });
     expect(maxMessageCreatedAt(sessionId)).toBe(3000);
     expect(maxMessageCreatedAt(other.id)).toBe(9000);
+  });
+});
+
+describe("maxReplicatedMessageCreatedAt（镜像行游标：只看 source='hub' 的行）", () => {
+  it('hub 行与本地行并存 → 取 hub 行最大；只有本地行 → null', () => {
+    expect(maxReplicatedMessageCreatedAt(sessionId)).toBeNull();
+    insertBase({ createdAt: 3000, source: 'hub' });
+    insertBase({ createdAt: 9000 });
+    expect(maxReplicatedMessageCreatedAt(sessionId)).toBe(3000);
+    // 对照：全会话最大值仍看本地行——两个游标的口径差就是这条函数存在的理由
+    expect(maxMessageCreatedAt(sessionId)).toBe(9000);
+
+    const onlyLocal = insertSession({ workspaceId: wsId, title: 'local-only' });
+    insertMessage({
+      sessionId: onlyLocal.id,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '只有本地',
+      createdAt: 5000,
+    });
+    expect(maxReplicatedMessageCreatedAt(onlyLocal.id)).toBeNull();
   });
 });
 

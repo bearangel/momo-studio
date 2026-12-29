@@ -2150,6 +2150,22 @@ describe('receiveMessage 新行按 (createdAt, rowId) 就位（终审修复波 F
     expect(after[0]).toBe(existing[0]);
     expect(after[4]).toBe(sameMs);
   });
+
+  it('中途插入更早的行不把会话列表的 lastMessageAt 拨回（时钟偏移校正后「在途回复早于已落行」是稳态路径）', () => {
+    // 列表已记录的最新时刻 = 700（t7 的 createdAt）；来一条 createdAt 100 的中途插入行
+    useSessionStore.setState({
+      messagesBySession: new Map([['sess-r', [row(3), row(4), row(5), row(6), row(7)]]]),
+      sessions: [{ ...mkSessionSummary('sess-r', []), lastMessageAt: 700 }],
+    });
+
+    useSessionStore.getState().receiveMessage(row(1));
+
+    // 行就位不变：t1 插到最前
+    const msgs = useSessionStore.getState().messagesBySession.get('sess-r') ?? [];
+    expect(msgs.map((m) => m.id)).toEqual(['t1', 't3', 't4', 't5', 't6', 't7']);
+    // lastMessageAt 保持最新一行的时刻——更早的中途插入不拨回（会话列表按它排序与标未读）
+    expect(useSessionStore.getState().sessions[0]!.lastMessageAt).toBe(700);
+  });
 });
 
 // === receiveMessage 桶内上浮（spec 2026-10-22 §4.2）===

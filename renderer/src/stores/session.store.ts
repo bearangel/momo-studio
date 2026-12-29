@@ -771,7 +771,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const sIdx = state.sessions.findIndex((s) => s.id === msg.sessionId);
       if (sIdx === -1) return { messagesBySession: map, streamingSessions, readSeqMap };
       const target = state.sessions[sIdx]!;
-      const updated = { ...target, lastMessageAt: msg.createdAt };
+      // 中途插入的行可能比列表已记录的最新时刻更早（时钟偏移校正后「在途回复早于
+      // 已落行」是稳态路径）——取较大者，lastMessageAt 不被拨回；更新的行照常推进
+      const updated = {
+        ...target,
+        lastMessageAt: Math.max(target.lastMessageAt ?? msg.createdAt, msg.createdAt),
+      };
 
       if (updated.pinnedAt != null) {
         const next = [...state.sessions];

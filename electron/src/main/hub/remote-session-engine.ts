@@ -71,10 +71,15 @@ export interface RemoteSessionEnginePorts {
     workspaceName: string;
     groupId: string | null;
   }): Promise<PeerSessionRow[]>;
+  /**
+   * 复制一页到本地行。opts.peerOffsetMs = 对端时钟偏移（毫秒，对端快为正）：引擎按
+   * page.peerNow − 本机往返中点估出（见 runSyncRound）；应答不带 peerNow（旧子节点）
+   * 时为 undefined，复制器按无偏移的旧规则走。
+   */
   replicate(
     binding: RemoteBindingRow,
     page: SessionEventsRes,
-    opts: { firstSync: boolean },
+    opts: { firstSync: boolean; peerOffsetMs?: number },
   ): { maxSeq: number; touchedMessageIds: string[] };
   afterRound(sessionId: string, touchedMessageIds: readonly string[]): void;
   hasStreamingRows(sessionId: string): boolean;
@@ -612,6 +617,9 @@ export function createRemoteSessionEngine(
         };
         if (binding.groupId !== '') request.groupId = binding.groupId;
 
+        // 往返中点测对端时钟偏移（时钟偏移校正）：t0 在请求前、t1 在应答成功且绑定核对
+        // 通过后——只包住 hubRequest 这一次调用，不含解析与复制的时间
+        const t0 = ports.now();
         let raw: unknown;
         try {
           raw = await ports.hubRequest(SESSION_RPC.events, request, SESSION_EVENTS_RPC_TIMEOUT_MS);
@@ -672,6 +680,7 @@ export function createRemoteSessionEngine(
           roundFailed = true;
           break;
         }
+        const t1 = ports.now();
 
         const parsed = parseSessionEventsResponse(raw);
         if (!parsed.ok) {
@@ -685,10 +694,14 @@ export function createRemoteSessionEngine(
           break;
         }
         const page = parsed.page;
+        // 对端时钟偏移（毫秒，对端快为正）：对端装配完这一页的时钟与本机往返中点之差；
+        // 旧子节点不带 peerNow → undefined，复制器按无偏移的旧规则走
+        const peerOffsetMs =
+          page.peerNow === undefined ? undefined : page.peerNow - Math.round((t0 + t1) / 2);
 
         let replicated: { maxSeq: number; touchedMessageIds: string[] };
         try {
-          replicated = ports.replicate(binding, page, { firstSync });
+          replicated = ports.replicate(binding, page, { firstSync, peerOffsetMs });
         } catch (err) {
           roundFailed = true;
           logFailureOnce(sessionId, 'replicate_failed', '复制一页失败（序号不推进）', {
