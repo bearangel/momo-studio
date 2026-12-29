@@ -231,6 +231,27 @@ const chatSession = {
 } as never;
 
 describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远端面板下线）', () => {
+  it('普通会话：消息列表铺满主体，请求面板与输入框在底部悬浮层，主体带输入区高度变量', async () => {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [chatSession],
+      activeSessionId: 'sess-chat',
+      messagesBySession: new Map([['sess-chat', []]]),
+    });
+    render(ui());
+    const body = screen.getByTestId('chat-body');
+    expect(body).toHaveClass('relative', 'flex-1', 'min-h-0');
+    expect(within(body).getByTestId('message-list-stub')).toBeInTheDocument();
+    const overlay = screen.getByTestId('composer-overlay');
+    expect(overlay).toHaveClass('pointer-events-none', 'absolute', 'inset-x-0', 'bottom-0');
+    expect(within(overlay).getByTestId('human-request-stub')).toBeInTheDocument();
+    expect(within(overlay).getByTestId('mention-input-stub')).toBeInTheDocument();
+    // jsdom 无布局：测量回落 106px（卡片 90 + 底部留白 16），CSS 变量驱动列表底部留白
+    await waitFor(() => {
+      expect(body.style.getPropertyValue('--composer-overlay-height')).toBe('106px');
+    });
+  });
+
   it('远端绑定会话 → MessageList + 输入框在场，旧面板不复存在（testid 与文案双断言）', () => {
     seedImWorkspace();
     useSessionStore.setState({ sessions: [remoteSession, chatSession], activeSessionId: 'sess-remote' });

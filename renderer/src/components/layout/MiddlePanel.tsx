@@ -2,7 +2,7 @@
 // 中间面板：根据 activeView 渲染主区内容。
 // P2 Task 3：im/files 的内嵌 ResizableSidebar 移除——RoomList/FileTree 由
 // ViewSidebar 统一承载，本组件只负责各视图的主区。
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Folder, Plus } from 'lucide-react';
 import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -75,6 +75,40 @@ function LocalAcceptanceNotice({ sessionId, taskId }: { sessionId: string; taskI
 
 /** 本机任务执行会话的人工请求排除面（2026-11-19）：验收卡不出现——裁决归看板 */
 const LOCAL_TASK_EXCLUDED_KINDS = ['acceptance'] as const;
+
+/**
+ * 底部悬浮层（2026-12-29 底部整宽渐变）：承载人工请求面板 + 输入面，绝对定位在会话
+ * 主体底部；自身不拦截指针（透明区域可点穿到消息列表），子内容各自 pointer-events-auto。
+ * 高度变化经 ResizeObserver 写进父级 CSS 变量 --composer-overlay-height，供消息列表
+ * 底部占位使用（最后一条消息滚到底时停在输入卡片上方）。jsdom 无布局时回落 106px
+ * （输入卡片 90 + 底部留白 16）。
+ */
+function ComposerOverlay({ children }: { children: ReactNode }) {
+  const overlayRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const overlay = overlayRef.current;
+    const host = overlay?.parentElement;
+    if (overlay === null || host == null) return;
+    const apply = (): void => {
+      const height = overlay.getBoundingClientRect().height || overlay.offsetHeight || 106;
+      host.style.setProperty('--composer-overlay-height', `${Math.ceil(height)}px`);
+    };
+    apply();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(apply);
+    observer.observe(overlay);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div
+      ref={overlayRef}
+      data-testid="composer-overlay"
+      className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col"
+    >
+      {children}
+    </div>
+  );
+}
 
 export function MiddlePanel() {
   const activeView = useUiStore((s) => s.activeView);
@@ -231,6 +265,20 @@ export function MiddlePanel() {
       !executionLookupPending &&
       !localExecution &&
       !isRemoteSession(activeSession);
+    // 会话请求面板（任务生命周期 v2 T22）：composer 上方唯一人工行动入口，未决时出现。
+    // 普通会话、本地任务执行会话、远端绑定会话与未绑定跟踪会话一律挂载（旧远端面板的
+    // footerSlot 承载已随面板下线）
+    const humanRequestPanel = activeSessionId ? (
+      <HumanRequestPanel
+        sessionId={activeSessionId}
+        // 本机执行会话（2026-11-19）：验收卡不出现——本地执行无跨节点交付
+        // 审查语义，裁决在看板任务详情（TaskDetailPanel #21 accept/reject）；
+        // 判定键 = 关联任务本机执行（而非 activeSession.kind——「指定会话」
+        // 模式的任务跑在你手工建的 chat 会话里，kind 是 chat）；执行中的
+        // tool_gate/question/manual_action 照常保留（执行交互）
+        excludeKinds={localExecution ? LOCAL_TASK_EXCLUDED_KINDS : undefined}
+      />
+    ) : null;
     return (
       // relative：RunPanel 窄屏底部抽屉（absolute inset-x-0 bottom-0）的定位祖先
       <div className="relative flex-1 flex min-w-0">
@@ -285,35 +333,37 @@ export function MiddlePanel() {
               不让任务会话互切把列表卸载重挂（评审修复 N-5；中性占位形态已不存在，
               「确实既没有列表可显示也不是远端」的形态不存在） */}
           {legacyTracking && activeSession ? (
-            <div
-              data-testid="remote-session-unbound"
-              className="flex min-h-0 flex-1 items-center justify-center px-6"
-            >
-              <p className="max-w-md text-center text-sm text-tertiary">
-                此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联
-              </p>
-            </div>
+            <>
+              <div
+                data-testid="remote-session-unbound"
+                className="flex min-h-0 flex-1 items-center justify-center px-6"
+              >
+                <p className="max-w-md text-center text-sm text-tertiary">
+                  此委派会话尚未关联到执行节点，连接 momo-hub 后自动关联
+                </p>
+              </div>
+              {humanRequestPanel}
+              {/* 输入面：未绑定跟踪会话走 trackingReadOnly 只读占位 */}
+              <MentionInput />
+            </>
           ) : (
-            <MessageList />
+            <>
+              {/* 会话主体：消息列表铺满整列，输入面与请求面板悬浮在底部（2026-12-29 底部
+                  整宽渐变）；列表底部占位跟随 --composer-overlay-height，最后一条消息滚到底
+                  时停在输入卡片上方，滚动过程中消息可进入底部渐变区域 */}
+              <div data-testid="chat-body" className="relative flex-1 min-h-0">
+                <div className="absolute inset-0 flex flex-col">
+                  <MessageList />
+                </div>
+                <ComposerOverlay>
+                  {humanRequestPanel !== null && (
+                    <div className="pointer-events-auto">{humanRequestPanel}</div>
+                  )}
+                  <MentionInput />
+                </ComposerOverlay>
+              </div>
+            </>
           )}
-          {/* 会话请求面板（任务生命周期 v2 T22）：composer 上方唯一人工行动入口，
-              未决时出现。普通会话、本地任务执行会话、远端绑定会话与未绑定跟踪会话
-              一律挂载（旧远端面板的 footerSlot 承载已随面板下线） */}
-          {activeSessionId && (
-            <HumanRequestPanel
-              sessionId={activeSessionId}
-              // 本机执行会话（2026-11-19）：验收卡不出现——本地执行无跨节点交付
-              // 审查语义，裁决在看板任务详情（TaskDetailPanel #21 accept/reject）；
-              // 判定键 = 关联任务本机执行（而非 activeSession.kind——「指定会话」
-              // 模式的任务跑在你手工建的 chat 会话里，kind 是 chat）；执行中的
-              // tool_gate/question/manual_action 照常保留（执行交互）
-              excludeKinds={localExecution ? LOCAL_TASK_EXCLUDED_KINDS : undefined}
-            />
-          )}
-          {/* 输入面：普通会话、本地任务会话与远端绑定会话同构（远端会话进入 MentionInput
-              的远端模式——无工具按钮、占位按连接状态收敛，任务 11）；未绑定跟踪会话
-              走 trackingReadOnly 只读占位 */}
-          <MentionInput />
           {showMembers && activeSessionId && (
             <>
               {/* 透明 backdrop：点击关闭浮层（仅覆盖 chat 列，不影响 RoomList） */}
