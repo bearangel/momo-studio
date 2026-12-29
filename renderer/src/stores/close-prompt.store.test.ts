@@ -50,4 +50,25 @@ describe('close-prompt.store（spec 2026-12-29 §5.7）', () => {
       warnSpy.mockRestore();
     }
   });
+
+  it('IPC 往返期间连点：resolve 先清态（卡即时消失），resolveClose 只被调一次（载荷是第一次的）', async () => {
+    // 第一次 resolveClose 挂在闸门上模拟 IPC 往返中；清态先行（R-20）意味着
+    // 第二次 resolve 时 requestId 已是 null、直接返回——连点不会再发第二次
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate;
+    });
+    resolveCloseMock.mockImplementationOnce(() => gate.then(() => ({ ok: true })));
+    useClosePromptStore.getState().receive(5);
+    const first = useClosePromptStore.getState().resolve('tray');
+    // 清态在 await 之前：IPC 还挂着，卡已即时消失
+    expect(useClosePromptStore.getState().requestId).toBeNull();
+    expect(useClosePromptStore.getState().remember).toBe(false);
+    // 往返期间连点（双击、或先「缩回托盘」再「退出应用」）：不再发第二次
+    await useClosePromptStore.getState().resolve('quit');
+    release();
+    await first;
+    expect(resolveCloseMock).toHaveBeenCalledTimes(1);
+    expect(resolveCloseMock).toHaveBeenCalledWith({ requestId: 5, action: 'tray', remember: false });
+  });
 });

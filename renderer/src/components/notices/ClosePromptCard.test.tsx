@@ -82,17 +82,34 @@ describe('ClosePromptCard（spec 2026-12-29 §5.7）', () => {
     expect(screen.queryByTestId('close-prompt-card')).not.toBeInTheDocument();
   });
 
-  it('类名契约：遮罩引用 OVERLAY_CLASS；按钮行 justify-center；勾选行在按钮行之后', () => {
+  it('类名契约：遮罩引用 OVERLAY_CLASS；卡壳 z-50 与 B.1 定值；按钮行 justify-center；勾选行在按钮行之后', () => {
     render(<ClosePromptCard />);
     receive(7);
     // 遮罩与 ui/Dialog 同源（关系锁，AgentOpConfirmCard.test 同款）
     expect(screen.getByTestId('close-prompt-overlay').className).toBe(OVERLAY_CLASS);
+    const card = screen.getByTestId('close-prompt-card');
+    // OVERLAY_CLASS 自带 z-50，卡须同级且 DOM 在后才盖在遮罩上——缺 z-50 时
+    // 遮罩（z-50）恒压在卡（z-auto）之上，卡内任何点击都被遮罩的取消吃掉
+    //（评审 Critical 1；自绘遮罩先例卡壳均带 z-50：Dialog / AgentOpConfirmCard / OpenExternalRequestCard）
+    expect(card).toHaveClass('z-50');
+    // B.1 卡壳定值锁（jsdom 量不了布局，只锁类名）
+    expect(card).toHaveClass(
+      'w-[420px]',
+      'rounded-lg',
+      'border',
+      'border-subtle',
+      'bg-canvas',
+      'p-4',
+      'shadow-2xl',
+    );
+    // B.1 标题定值锁
+    expect(screen.getByText('关闭 Momo Studio？')).toHaveClass('text-sm', 'font-semibold', 'text-primary');
     const buttonRow = screen.getByRole('button', { name: '缩回托盘' }).closest('div');
     expect(buttonRow).toHaveClass('mt-4', 'flex', 'justify-center', 'gap-2');
     const checkboxRow = screen.getByTestId('close-prompt-remember').closest('div');
     expect(checkboxRow).toHaveClass('mt-4');
     // 勾选行在按钮行之后（DOM 序）
-    const children = Array.from(screen.getByTestId('close-prompt-card').children);
+    const children = Array.from(card.children);
     expect(children.indexOf(checkboxRow!)).toBeGreaterThan(children.indexOf(buttonRow!));
   });
 });

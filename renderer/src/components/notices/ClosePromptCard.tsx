@@ -5,9 +5,13 @@
 // 挂载点 main.tsx 根层 ClosePromptHost（不经 App——引导向导 / 工作空间必填页 /
 // 全部标签关闭面板 / 启动未完成时点关闭也有人应答；锚点 0×0 无 transform 定位
 // 点，本卡自带 -translate-x/y-1/2 居中——几何约束见 CenterPromptLayer.tsx 头注）。
-// 遮罩消费 ui/Dialog 导出的 OVERLAY_CLASS（单一真相源——关系锁见测试）；Esc /
-// 点遮罩 = 取消（resolve('cancel')，窗口不动、不写设置）。组件不做平台判断：
-// macOS 主进程不发 closeRequested，卡自然不出现。
+// 卡壳带 z-50（评审 Critical 1）：宿主层 fixed z-50 是层叠上下文，锚点 absolute
+// z-auto 不建层叠上下文——遮罩（OVERLAY_CLASS 自带 z-50）与卡是同一层叠上下文
+// 的兄弟，卡须同级 z-50 且 DOM 在后才盖在遮罩上，否则遮罩压在卡之上、卡内任何
+// 点击都落在遮罩的取消上（自绘遮罩先例卡壳均带 z-50：Dialog / AgentOpConfirmCard
+// / OpenExternalRequestCard）。遮罩消费 ui/Dialog 导出的 OVERLAY_CLASS（单一真相
+// 源——关系锁见测试）；Esc / 点遮罩 = 取消（resolve('cancel')，窗口不动、不写
+// 设置）。组件不做平台判断：macOS 主进程不发 closeRequested，卡自然不出现。
 // 定值清单（P1 预览合同，spec 附录 B.1，负责人 2026-12-29 确认）：卡宽 420 /
 // 圆角 8 / 内边距 16 / 标题 14 semibold primary / 按钮行居中 mt-4 gap-2（左
 // secondary「退出应用」右 primary「缩回托盘」）/ 勾选行 mt-4 左对齐「记住我的
@@ -64,7 +68,7 @@ export function ClosePromptCard() {
         aria-label="关闭 Momo Studio"
         tabIndex={-1}
         data-testid="close-prompt-card"
-        className="pointer-events-auto absolute left-0 top-0 w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-subtle bg-canvas p-4 shadow-2xl outline-none"
+        className="pointer-events-auto absolute left-0 top-0 z-50 w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-subtle bg-canvas p-4 shadow-2xl outline-none"
       >
         <div className="text-sm font-semibold text-primary">关闭 Momo Studio？</div>
         {/* flex 默认 stretch，两按钮自然等高 */}

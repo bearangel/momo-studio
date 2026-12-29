@@ -11,13 +11,15 @@ import { useClosePromptStore } from '../../stores/close-prompt.store';
 import { ipc } from '../../ipc/client';
 
 let closeRequestedCb: ((e: { requestId: number }) => void) | null = null;
+/** onCloseRequested 替身返回的退订函数——锁定宿主卸载时真的退订（Minor 4） */
+const unsubSpy = vi.fn();
 
 vi.mock('../../ipc/client', () => ({
   ipc: {
     window: {
       onCloseRequested: vi.fn((cb: (e: { requestId: number }) => void) => {
         closeRequestedCb = cb;
-        return () => {};
+        return unsubSpy;
       }),
       resolveClose: vi.fn(async () => ({ ok: true })),
     },
@@ -47,5 +49,12 @@ describe('ClosePromptHost（spec 2026-12-29 §5.7）', () => {
     expect(screen.getByTestId('close-prompt-host')).toBeInTheDocument();
     expect(screen.queryByTestId('center-prompt-layer')).not.toBeInTheDocument();
     expect(screen.queryByTestId('center-prompt-anchor')).not.toBeInTheDocument();
+  });
+
+  it('卸载后退订：unmount() 后 onCloseRequested 返回的退订函数被调一次', () => {
+    const { unmount } = render(<ClosePromptHost />);
+    expect(unsubSpy).not.toHaveBeenCalled();
+    unmount();
+    expect(unsubSpy).toHaveBeenCalledTimes(1);
   });
 });
