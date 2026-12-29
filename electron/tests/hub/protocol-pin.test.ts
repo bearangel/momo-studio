@@ -9,7 +9,10 @@
 // 纯透传不校验存在性），PROTOCOL_VERSION 对齐；M5.0 pin bump v0.4.0——协议
 // 1.8.0：HubResourceMeta.ownerNodeId? / ResourcePublishedEvent.ownerNodeId? /
 // hello nodeName? 语义注释 + 错误码 name_conflict（403 not_owner 为 HTTP 端点
-// 错误体扩展，不走 ws 错误码表），PROTOCOL_VERSION 对齐——锁八件事：
+// 错误体扩展，不走 ws 错误码表），PROTOCOL_VERSION 对齐；alpha.110 pin bump v0.7.8
+// ——协议 1.15.0：session.send / stop / events 定向透传 + WS 信封上限 1 → 4 MiB
+// （1.15 面的形状锁在 session-wire-sync.test.ts，pin ≥ 1.15 起实跑；本文件只对齐
+// pin 生效与 PROTOCOL_VERSION——55b1a677 升 pin 时漏改，2026-12-29 补）——锁八件事：
 // ① pin 生效：node_modules 实装 momo-hub-protocol 版本 = pin 目标（0.6.1）——
 //    防「lockfile-only 更新后未 install」/「pin 漂移」两类事故（构建新鲜度红线）
 // ② v0.1.5 语义目录样本（hub 乱序发布产物，形状锚自 hub 仓 resources-latest-semver.test.ts
@@ -130,7 +133,7 @@ function manifestSample(resources: unknown): unknown {
   };
 }
 
-describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
+describe('hub pin v0.7.8（1.15.0 远端会话通道）', () => {
   it('1.14.0 面：task.continue 方法 + task.continued 事件 + 门槛常量 + deliverable 可选字段', async () => {
     const proto = await import('../../src/main/hub/protocol');
     expect(proto.TASK_RPC.continue).toBe('task.continue');
@@ -146,8 +149,8 @@ describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
     expect(payload.deliverable).toEqual({ summary: 'x' });
   });
 
-  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.7（electron/package.json #v0.7.7）', () => {
-    expect(pkg.version).toBe('0.7.7');
+  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.8（electron/package.json #v0.7.8）', () => {
+    expect(pkg.version).toBe('0.7.8');
   });
 
   it('v0.1.5 语义目录样本过 validateHubCatalog（生产消费链同校验器）', () => {
@@ -350,8 +353,8 @@ describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
   });
 
   describe('1.12.0：v2 HITL + steer——submitted 八态 / runNo 三时刻 / 干预族 / 双向结构化答复 / task.steer', () => {
-    it('协议版本对齐：PROTOCOL_VERSION = 1.14.0（验收继续底座）', () => {
-      expect(PROTOCOL_VERSION).toBe('1.14.0');
+    it('协议版本对齐：PROTOCOL_VERSION = 1.15.0（远端会话通道）', () => {
+      expect(PROTOCOL_VERSION).toBe('1.15.0');
     });
 
     it('TASK_HITL_REQUIRED_MINOR = 11（v2 版本门单源——studio 派发闸与 hub 门禁共用，勿硬编码）', () => {
