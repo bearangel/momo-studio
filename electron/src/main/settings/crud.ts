@@ -15,6 +15,13 @@ export interface DefaultModelRef {
   modelId: string;
 }
 
+/**
+ * 主窗口关闭行为（spec 2026-12-29 系统托盘 §5.6）：ask=点关闭弹询问（缺省）/
+ * tray=缩回托盘 / quit=直接退出。缺省与非法值的收敛在关闭协调器的
+ * resolveCloseBehavior——本层读侧透传、不写默认值。
+ */
+export type CloseBehavior = 'ask' | 'tray' | 'quit';
+
 /** 全局会话配置 */
 export interface GlobalSettings {
   /** 工具调用上限默认值。-1=无限, 0=禁用, N=上限 */
@@ -89,6 +96,13 @@ export interface GlobalSettings {
     nodePath?: string;
     strictCipherCheck?: boolean;
   };
+  /**
+   * 主窗口关闭行为（spec 2026-12-29 系统托盘 §5.6）：ask=点关闭弹询问（缺省）/
+   * tray=缩回托盘 / quit=直接退出。读侧只在 kv 有行时透传（缺省 undefined，
+   * 缺省语义在 close-behavior 的 resolveCloseBehavior 解析）——此处给默认值会被
+   * updateGlobalSettings 的读改写合并烤进 JSON（sandboxNetworkPolicy 先例）。
+   */
+  closeBehavior?: CloseBehavior;
 }
 
 // 会话级配置（SessionSettings）与 CRUD 直接转调 sessions repo——单一数据源，
@@ -156,6 +170,7 @@ export function getGlobalSettings(): GlobalSettings {
     journalQuotaMb: parsed.journalQuotaMb ?? DEFAULT_JOURNAL_QUOTA_MB,
     cycleHardTimeoutMin: parsed.cycleHardTimeoutMin ?? DEFAULT_CYCLE_HARD_TIMEOUT_MIN,
     fileIo: parsed.fileIo,
+    closeBehavior: parsed.closeBehavior,
   };
 }
 
