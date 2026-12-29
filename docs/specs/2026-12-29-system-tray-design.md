@@ -393,3 +393,36 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 - **A2 「一轮做完了」改为「会话安静边沿」**。初稿把它等同于 `endCycle`，而周期只在队长派发子 agent 时开（`maintainCycleAnchor`）——单 agent 快速会话、不派发的回合永远不闪，与负责人选定的「agent 从收到指令到停下来交还的那一刻也算」不符。裁定：在 `router-service.ts` `onPmIdle` 加一个模块级 sink，按 §5.2.2 的表发射；`cycle-lifecycle.ts` 不加监听口；用户自己按的停止（`stoppedSessions`）不通知。
 - **A3 关闭询问卡挂到应用根层**。初稿把卡放进 `CenterPromptLayer`，而它只挂在 `App.tsx` 的 MainShell 分支——向导 / `WorkspaceGate` / 全部标签关闭面板 / 启动未完成时点关闭会发出 `closeRequested` 却无人能应答；窗口最小化时从任务栏关闭，卡发了也没人看见。裁定：`main.tsx` 渲染根层宿主（§5.7），`App.tsx` 零改动；发卡前先把窗口带到前台（§5.6）；不采用「主进程超时兜底」（用户还在犹豫时窗口会被藏掉）。
 - **A4 内嵌浏览器的后台节流：先接受**。窗口 `hide()` 后挂在它上面的浏览器视图一起隐藏并进入后台节流（与最小化同款），初稿「应用与 agent 照常运行」的措辞过满。裁定：不改节流行为，目标 4 的措辞改准、§6 记为已知限制，验收加观察项（第 19 条）；是否关节流留待验收之后由负责人定。
+
+## 附录 B · 预览定值（负责人 2026-12-29 确认）
+
+预览文件：`.omo/previews/2026-12-29-system-tray.html`（gitignored）。落码时按 `momo-ui-preview-rules` 的「预览定值对照纪律」逐项核对（grep 代码 + 真实 App `getComputedStyle` 抽查），全打勾再做整体截图比对。
+
+### B.1 关闭询问卡
+
+- 宿主定位层：与 `CenterPromptLayer` 同一套几何——`useSafeArea()` 算中心、锚点 0×0 且无 transform、卡自带 `-translate-x/y-1/2`；层 `pointer-events-none fixed inset-0 z-50`；遮罩引用 `OVERLAY_CLASS`（`ui/Dialog` 同源）。宿主层不带 `center-prompt-layer` testid。
+- 卡壳：`w-[420px]`，`rounded-lg border border-subtle bg-canvas p-4 shadow-2xl`；`role="alertdialog" aria-modal="true" aria-label="关闭 Momo Studio"`、`tabIndex={-1}`。
+- 标题：`text-sm font-semibold text-primary`，文案「关闭 Momo Studio？」。
+- 按钮行：`mt-4 flex justify-center gap-2`（flex 默认 `stretch`，两按钮自然等高，不需要显式处理）；左「退出应用」`variant="secondary"`，右「缩回托盘」`variant="primary"`，均为 `Button` 的 md 尺寸（`px-4 py-2 text-[13px] rounded-md font-medium`）。
+- 勾选行：`mt-4`、左对齐；`Checkbox` 带 `label="记住我的选择，不再询问"`（16×16、圆角 4、`border-strong` / `bg-surface-2`，选中态 `accent-500` + Check 12 / 2.5），初始未选中。
+- Esc / 点遮罩 = 取消（`resolve('cancel')`，窗口不动、不写设置）。
+
+### B.2 托盘图标（16×16 viewBox）
+
+- 常态（线框）：路径 `M3.5 13 V3 L8 8.5 L12.5 3 V13`，`stroke-width 1.75`、圆头圆角、无填充；节点圆 `(8, 8.5) r=1.6` 实心。
+- 高亮（实心徽标）：圆角方 `x=1.5 y=1.5 w=13 h=13 rx=3.5` 填充，M 路径以 `stroke-width 2`（圆头圆角）经 `<mask>` 镂空，不带节点。
+- macOS template：前景 `#000000`——`tray-template.png` / `tray-alert-template.png`，`setTemplateImage(true)`，由系统按菜单栏深浅自动反色。
+- Windows / Linux：前景 `#5E6AD2`（= `--accent-500` 的 `rgb(94 106 210)`）——`tray.png` / `tray-alert.png`。
+- 闪烁 = 常态与高亮两张图每 600ms 交替。尺寸：1x 16×16，`@2x` 32×32。
+
+### B.3 设置 → 外观 新增行
+
+- 位置：现有「主题模式」行下方。
+- 行：`flex items-center gap-4`；标签 `text-sm text-secondary`「关闭窗口时」；`Segmented`（`aria-label="关闭窗口时"`）三个选项 `每次询问` / `缩回托盘` / `退出应用`。
+- 说明：`text-xs text-tertiary`「缩回托盘后应用继续在后台运行，可从托盘图标恢复窗口」（不带句号）。
+- darwin 不渲染这一行。
+
+### B.4 非定值
+
+- 预览里菜单栏 / 任务栏的底色是 OS 环境的近似，不是设计定值。
+- 预览文件自身的两处文字残留（旧图注「条高 48 ≈ Win11 真实任务栏」、死规则 `figure`）不影响任何定值，收尾时清理。
