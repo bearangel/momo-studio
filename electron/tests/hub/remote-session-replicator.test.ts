@@ -746,6 +746,43 @@ describe('时钟偏移校正（设计附录 C）', () => {
     expect(getMessage('m-own')!.createdAt).toBe(local.createdAt);
     expect(res.touchedMessageIds).not.toContain('m-own');
   });
+
+  it('跨两次 replicateEvents 的镜像行单调：第 2 次的游标取到第 1 次自己落的 hub 行', () => {
+    const ports = makePorts();
+    // 第 1 页：首次同步 + 偏移，落一个终态头 → 落库时间记为 X（第 1 次调用自己落的镜像行）
+    replicateEvents(
+      binding,
+      page({
+        messages: [agentHead({ id: 'm-cross-1', status: 'done', body: '第一页', createdAt: A + SKEW })],
+      }),
+      { firstSync: true, peerOffsetMs: SKEW },
+      ports,
+    );
+    const x = getMessage('m-cross-1')!.createdAt;
+    // 本机行更晚（另一个时间帧）：它是「镜像行游标」与「全会话游标」的分水岭——
+    // 游标若混入本机行会取到它，两个头就会被钳到它之后而不是 X + 1 / X + 2
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '本机更晚',
+      createdAt: x + 60_000,
+    });
+    // 第 2 页：非首次同步 + 偏移；两个头换算后（x − 500、x − 400）都早于 X
+    replicateEvents(
+      binding,
+      page({
+        messages: [
+          agentHead({ id: 'm-cross-2a', status: 'done', body: '页二头一', createdAt: x - 500 + SKEW }),
+          agentHead({ id: 'm-cross-2b', status: 'done', body: '页二头二', createdAt: x - 400 + SKEW }),
+        ],
+      }),
+      { firstSync: false, peerOffsetMs: SKEW },
+      ports,
+    );
+    expect(getMessage('m-cross-2a')!.createdAt).toBe(x + 1);
+    expect(getMessage('m-cross-2b')!.createdAt).toBe(x + 2);
+  });
 });
 
 describe('首次同步旧指令去重', () => {

@@ -30,6 +30,8 @@ export interface ReplicatorPorts {
  * 本轮是否「首次同步」（绑定行 history_exhausted 为假）。
  * peerOffsetMs = 对端时钟偏移（对端快为正，对端慢为负）：带时每个头的落库时间换算到
  * 本机时间帧（对端时刻 − 偏移），且单调钳制游标只看镜像行；不带时逐字维持旧规则。
+ * 契约：有限整数毫秒。唯一的生产者是引擎（按 peerNow − round((t0 + t1) / 2) 算出）；
+ * 非有限 / 非整数的值由上游丢弃，不在这里守卫。
  */
 export interface ReplicateOptions {
   firstSync: boolean;
