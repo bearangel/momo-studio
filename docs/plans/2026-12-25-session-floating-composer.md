@@ -301,3 +301,11 @@ git commit -m "docs: 会话底部悬浮输入框设计、计划与门禁记录"
 - **整分支独立评审（2026-12-25）**：Critical 0 / Important 2 / Minor 5。Important 1 修复：`Tooltip` 改为未激活时不渲染（hover/focus 才挂 `role=tooltip`，显示时带 id + `aria-describedby`），避免隐藏文案污染 DOM / 无障碍树 / e2e 定位；`MentionInput.test.tsx` 恢复 `getByText(/任务/)` 宽断言作污染回归锁。Important 2 修复：`MiddlePanel` 补 `showMembers` 时的 Escape 键盘关闭（遮罩点击鼠标路径保留）+ 测试。Minor 1–5 记入台账延后（未在修复波处理）。
 - **实施中用户追加需求（2026-12-25）**：① 输入框至少 2 行输入——`RichComposer` 编辑面 `min-h-[3.125rem]`（50px = 2×20px 行高 + 10px 上内边距）；② 占位文案改 `有什么可以帮你的？Enter 发送，Shift+Enter 换行`（原「输入消息，Enter 发送。也可以点上方按钮选择引用」作废）。同步 spec §4.1.1 / §4.2 与测试。
 - 终审+追加需求后门禁：renderer 333 文件 / **5517 用例**全绿；root typecheck / lint 退 0；renderer build 退 0；真机复验新截图 `evidence/010-light-v2.png` / `012-dark-v2.png`（编辑面高 50px / 行高 20px / 卡片高 90px / 占位新文案、Tooltip 未激活不在 DOM 且聚焦显示 describedby、Escape 关成员浮层）。
+
+## 2026-12-29 追加：底部整宽渐变透明区域
+
+负责人在悬浮输入框上线后追加：输入框所在整宽区域做透明/渐变，输入卡片不透明，消息列表滚动时可进入该区域；在 A 渐变 / B 全透明 / C 毛玻璃中选 A（渐变带，无模糊）。实施：
+- `MiddlePanel` 普通会话主体改 `chat-body`（`relative flex-1 min-h-0`），`MessageList` `absolute inset-0` 铺满；`HumanRequestPanel` + `MentionInput` 放进底部 `ComposerOverlay`（`pointer-events-none absolute inset-x-0 bottom-0 z-10`，子内容 `pointer-events-auto`），`ResizeObserver` 写 `--composer-overlay-height`（jsdom 回落 106px）。
+- `MentionInput` 根 `bg-gradient-to-b from-canvas/70 to-canvas/90 pointer-events-none`，输入列 `pointer-events-auto`；卡片保持不透明。
+- `TimelineFooter` 底部占位 `calc(var(--composer-overlay-height, 106px) + 8px)`。
+- 测试：`MentionInput.test.tsx`（根渐变 + pointer-events）、`MiddlePanel.test.tsx`（`chat-body` / `composer-overlay` / CSS 变量 106px）、`MessageList.scroll-contract.test.tsx`（占位高度）先红后绿；全量 renderer **338 文件 / 5775 用例全绿**，typecheck / lint / build 退 0；真机证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/001-light.png`、`002-dark.png`、`005-light-underlap.png`、`006-dark-underlap.png`。

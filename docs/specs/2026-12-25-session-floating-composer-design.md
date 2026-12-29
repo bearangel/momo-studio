@@ -87,7 +87,31 @@
 
 ## 7. 验收
 
-- 单元测试：`InputToolbar.test.tsx`（仅图标 + Tooltip 条件渲染/aria-describedby + 无成员）、`MentionInput.test.tsx`（悬浮列 / 卡片 / ≥2 行输入 / 新占位文案 / 无回形针 / 菜单导入入口 / 发送失败行类名 / 只读禁用 / 停止按钮）、`MiddlePanel.test.tsx`（不再挂独立工具条，胶囊开成员浮层 + Escape / 遮罩关闭）、`Tooltip.test.tsx`、`CycleScenario.test.tsx`（工具组新形态）。
-- 属性级对照已批准预览 v3 的定值清单（4.1–4.4）+ 2026-12-25 追加（≥2 行输入、占位文案）。
+- 单元测试：`InputToolbar.test.tsx`（仅图标 + Tooltip 条件渲染/aria-describedby + 无成员）、`MentionInput.test.tsx`（悬浮列 / 卡片 / ≥2 行输入 / 新占位文案 / 无回形针 / 菜单导入入口 / 发送失败行类名 / 只读禁用 / 停止按钮 / 底部整宽渐变与 pointer-events）、`MiddlePanel.test.tsx`（不再挂独立工具条，胶囊开成员浮层 + Escape / 遮罩关闭 + 消息列表铺满主体与底部悬浮层）、`Tooltip.test.tsx`、`CycleScenario.test.tsx`（工具组新形态）、`MessageList.scroll-contract.test.tsx`（底部悬浮区占位）。
+- 属性级对照已批准预览 v3 的定值清单（4.1–4.4）+ 2026-12-25 追加（≥2 行输入、占位文案）+ 2026-12-29 追加（底部整宽渐变）。
 - renderer 全量测试、typecheck、lint、build 通过；真实 App 截图与预览对照（P1 事后验收）。
 - 消费面矩阵 `.omo/feature-matrices/2026-12-25-session-floating-composer.md` W1–W5 回填。
+
+## 8. 2026-12-29 追加：底部整宽渐变透明区域（已实施）
+
+负责人在已上线悬浮输入框基础上追加：**输入框所在的整个宽度区域做透明/渐变，输入卡片本身保持不透明；消息列表滚动时可进入该区域**。评估后选择 A 渐变带（非毛玻璃、非完全透明）。
+
+### 8.1 定值与结构
+- 会话主体（`chat-body`）：`relative flex-1 min-h-0`；消息列表以 `absolute inset-0` 铺满整列（不再与输入区上下排布）。
+- 底部悬浮层（`composer-overlay`）：`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col`；内部人工请求面板与输入面各自 `pointer-events-auto`；高度经 `ResizeObserver` 写入父级 CSS 变量 `--composer-overlay-height`（jsdom 无布局时回落 `106px` = 卡片 90 + 底部留白 16）。
+- 输入面根（`MentionInput` 最外层）：`pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pb-4`——整宽、从上到下 70%→90% 不透明度渐变（上虚下实），不拦截消息点击；输入列 `pointer-events-auto relative mx-auto w-[72%]`，卡片保持不透明 `bg-surface-2`。
+- 消息列表底部占位（`TimelineFooter`）：`height: calc(var(--composer-overlay-height, 106px) + 8px)`，让最后一条消息滚到底时停在输入卡片上方；滚动过程中消息可进入底部渐变区域。
+- 顶部边距：消息列表头已有 `h-4`（16px）占位，与底部 16px 一致，本追加不再改顶部。
+- 人工请求面板（`HumanRequestPanel`）随输入面一起放进底部悬浮层（在其上方），其高度也计入 `--composer-overlay-height`。
+
+### 8.2 行为不变量
+- 输入卡片本身始终不透明、可交互；渐变只作用于其所在的整宽底部区域。
+- 消息列表可滚动到输入卡片后方；最后一条消息滚到底时与输入卡片保持约 8px 间隙。
+- 悬浮层不拦截两侧消息点击；卡片、工具按钮、人工请求面板可正常交互。
+- `legacyTracking`（未绑定跟踪会话）分支保持原上下排布与只读占位，不套用底部悬浮层。
+
+### 8.3 验收
+- `MentionInput.test.tsx`：根带 `bg-gradient-to-b from-canvas/70 to-canvas/90 pointer-events-none`，输入列 `pointer-events-auto`。
+- `MiddlePanel.test.tsx`：普通会话渲染 `chat-body` + `composer-overlay`，请求面板与输入框在悬浮层内；CSS 变量回落 `106px`。
+- `MessageList.scroll-contract.test.tsx`：底部占位高度为 `calc(var(--composer-overlay-height, 106px) + 8px)`。
+- 真机（隔离实例）：渐变 computed `linear-gradient(rgba(255,255,255,0.7), rgba(255,255,255,0.9))`、根 `pointer-events: none`、列 `auto`、overlay 高 106 / 卡片 90 / 占位 114；长会话滚动时消息进入底部渐变区域，输入卡片保持不透明。证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/001-light.png`、`002-dark.png`、`005-light-underlap.png`、`006-dark-underlap.png`。
