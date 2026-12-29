@@ -157,15 +157,42 @@ describe('parseSessionEventsResponse 合法输入', () => {
 
 describe('peerNow（对端时钟，时钟偏移校正）', () => {
   it('peerNow 是非负安全整数 → 带出', () => {
-    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_000 });
+    // 值须不早于页内任何头的 createdAt（诚实子节点的形状：装配时刻 ≥ 每一行的落库时刻）
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_003 });
     expect(parsed.ok).toBe(true);
-    if (parsed.ok) expect(parsed.page.peerNow).toBe(1_700_000_000_000);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(1_700_000_000_003);
   });
 
-  it('peerNow 为 0 → 带出（下界：非负安全整数含 0）', () => {
-    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 0 });
+  it('peerNow 为 0 → 带出（下界：非负安全整数含 0；页内无头，一致性闸无约束）', () => {
+    const parsed = parseSessionEventsResponse({
+      events: [],
+      messages: [],
+      agents: [],
+      hasMore: false,
+      peerNow: 0,
+    });
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.page.peerNow).toBe(0);
+  });
+
+  it('peerNow 小于某个头的 createdAt（不自洽）→ 丢弃且不判畸形（一致性闸，设计附录 C.5）', () => {
+    // 第二个头的 createdAt 是 1_700_000_000_002 > peerNow——诚实子节点不会出现：
+    // 装配时刻比页内某行的落库时刻还早，说明时钟回拨或值不可信，按「无偏移」处理
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_001 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect('peerNow' in parsed.page).toBe(false);
+  });
+
+  it('全部头的 createdAt 恰等于 peerNow → 带出（一致性闸边界：装配时刻取到最后一行的时刻）', () => {
+    const page = validPage();
+    const peerNow = 1_700_000_000_002;
+    const parsed = parseSessionEventsResponse({
+      ...page,
+      peerNow,
+      messages: page.messages.map((m) => ({ ...m, createdAt: peerNow })),
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(peerNow);
   });
 
   it.each([

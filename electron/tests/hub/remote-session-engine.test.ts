@@ -1847,6 +1847,14 @@ describe('对端时钟偏移（peerNow − 往返中点，时钟偏移校正）'
     success.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false }));
     await success.engine.syncForward('s-1');
     expect(vi.mocked(success.ports.now)).toHaveBeenCalledTimes(2);
+    // 调用顺序锁：第一次 now()（t0）在 hubRequest 之前、第二次（t1）在其之后——
+    // 往返中点只包住请求本身（invocationCallOrder 是跨 mock 的全局调用序号）
+    const nowOrders = vi.mocked(success.ports.now).mock.invocationCallOrder;
+    const hubRequestOrders = success.hubRequest.mock.invocationCallOrder;
+    expect(nowOrders).toHaveLength(2);
+    expect(hubRequestOrders).toHaveLength(1);
+    expect(nowOrders[0]!).toBeLessThan(hubRequestOrders[0]!);
+    expect(hubRequestOrders[0]!).toBeLessThan(nowOrders[1]!);
 
     // 失败轮：只有请求前的一次 t0，应答没成功不取 t1
     const failed = createHarness();

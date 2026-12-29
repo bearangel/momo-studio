@@ -279,7 +279,14 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
   // 旧子节点不带这个字段，个别的坏值不值得让整页失败
   const rawPeerNow = candidate.peerNow;
   if (typeof rawPeerNow === 'number' && Number.isSafeInteger(rawPeerNow) && rawPeerNow >= 0) {
-    page.peerNow = rawPeerNow;
+    // 一致性闸（设计附录 C.5）：诚实子节点装配应答时页内每个头的 createdAt ≤ 装配时刻
+    //（peerNow 在装配结束时取）——任一头晚于它说明这个值不自洽（时钟回拨 / 伪造），
+    // 按「无偏移」处理：静默丢弃该字段、页不判畸形。真实的大时差不受影响（头的时刻
+    // 都在装配时刻之前）。
+    const peerNow = rawPeerNow;
+    if (messages.every((head) => head.createdAt <= peerNow)) {
+      page.peerNow = peerNow;
+    }
   }
   return { ok: true, page };
 }
