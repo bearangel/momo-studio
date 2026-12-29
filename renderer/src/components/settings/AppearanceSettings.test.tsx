@@ -83,14 +83,32 @@ describe('AppearanceSettings', () => {
 
   it('选「缩回托盘」→ updateGlobal({ closeBehavior: "tray" })', async () => {
     render(<AppearanceSettings />);
-    await act(async () => {}); // 先等初值落地，避免挂载拉取把乐观更新盖回旧值
+    await act(async () => {}); // 等初值落地后再点击（时序确定；未落地的竞态由下面一条用例单锁）
     fireEvent.click(screen.getByRole('radio', { name: '缩回托盘' }));
     expect(ipc.settings.updateGlobal).toHaveBeenCalledTimes(1);
     expect(ipc.settings.updateGlobal).toHaveBeenCalledWith({ closeBehavior: 'tray' });
     expect(screen.getByRole('radio', { name: '缩回托盘' })).toHaveAttribute('aria-checked', 'true');
   });
 
-  it('darwin：不渲染「关闭窗口时」行；「主题模式」行照常', () => {
+  it('挂载拉取未落地前选「缩回托盘」，拉取结果不把乐观更新盖回旧值', async () => {
+    let resolveGetGlobal: (g: GlobalSettings) => void = () => undefined;
+    vi.mocked(ipc.settings.getGlobal).mockImplementation(
+      () =>
+        new Promise<GlobalSettings>((resolve) => {
+          resolveGetGlobal = resolve;
+        }),
+    );
+    render(<AppearanceSettings />);
+    // 拉取还挂着（未落地）就乐观点击
+    fireEvent.click(screen.getByRole('radio', { name: '缩回托盘' }));
+    expect(screen.getByRole('radio', { name: '缩回托盘' })).toHaveAttribute('aria-checked', 'true');
+    // 拉取落地返回旧值 'ask'——不得覆盖乐观更新
+    resolveGetGlobal(stubGlobal('ask'));
+    await act(async () => {});
+    expect(screen.getByRole('radio', { name: '缩回托盘' })).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('darwin：不渲染「关闭窗口时」行；「主题模式」行照常；不拉取 getGlobal', () => {
     vi.mocked(ipc.system.getPlatform).mockReturnValue('darwin');
     render(<AppearanceSettings />);
     expect(screen.queryByRole('radiogroup', { name: '关闭窗口时' })).not.toBeInTheDocument();
@@ -98,5 +116,7 @@ describe('AppearanceSettings', () => {
       screen.queryByText('缩回托盘后应用继续在后台运行，可从托盘图标恢复窗口'),
     ).not.toBeInTheDocument();
     expect(screen.getByRole('radiogroup', { name: '主题模式' })).toBeInTheDocument();
+    // darwin 不渲染本行，挂载也不发起 getGlobal
+    expect(ipc.settings.getGlobal).not.toHaveBeenCalled();
   });
 });
