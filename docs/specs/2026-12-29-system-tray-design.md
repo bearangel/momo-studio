@@ -401,7 +401,7 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 ### B.1 关闭询问卡
 
 - 宿主定位层：与 `CenterPromptLayer` 同一套几何——`useSafeArea()` 算中心、锚点 0×0 且无 transform、卡自带 `-translate-x/y-1/2`；层 `pointer-events-none fixed inset-0 z-50`；遮罩引用 `OVERLAY_CLASS`（`ui/Dialog` 同源）。宿主层不带 `center-prompt-layer` testid。
-- 卡壳：`w-[420px]`，`rounded-lg border border-subtle bg-canvas p-4 shadow-2xl`；`role="alertdialog" aria-modal="true" aria-label="关闭 Momo Studio"`、`tabIndex={-1}`。
+- 卡壳：`w-[420px]`，`rounded-lg border border-subtle bg-canvas p-4 shadow-2xl`，**`z-50`**（遮罩 `OVERLAY_CLASS` 自带 `z-50`，卡与它是同一层叠上下文里的兄弟——卡须同级且 DOM 在后才能盖在遮罩上；自绘遮罩的先例 `Dialog` / `AgentOpConfirmCard` / `OpenExternalRequestCard` 的卡壳都带；2026-12-29 实施期评审查出漏项后补录）；`role="alertdialog" aria-modal="true" aria-label="关闭 Momo Studio"`、`tabIndex={-1}`。
 - 标题：`text-sm font-semibold text-primary`，文案「关闭 Momo Studio？」。
 - 按钮行：`mt-4 flex justify-center gap-2`（flex 默认 `stretch`，两按钮自然等高，不需要显式处理）；左「退出应用」`variant="secondary"`，右「缩回托盘」`variant="primary"`，均为 `Button` 的 md 尺寸（`px-4 py-2 text-[13px] rounded-md font-medium`）。
 - 勾选行：`mt-4`、左对齐；`Checkbox` 带 `label="记住我的选择，不再询问"`（16×16、圆角 4、`border-strong` / `bg-surface-2`，选中态 `accent-500` + Check 12 / 2.5），初始未选中。
@@ -426,3 +426,18 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 
 - 预览里菜单栏 / 任务栏的底色是 OS 环境的近似，不是设计定值。
 - 预览文件自身的两处文字残留（旧图注「条高 48 ≈ Win11 真实任务栏」、死规则 `figure`）不影响任何定值，收尾时清理。
+
+## 附录 C · 实施期修订（2026-12-29，子代理驱动执行期的裁定）
+
+执行台账在 `.superpowers/sdd/2026-12-29-system-tray/progress.md`（gitignored），这里是会改变读者理解的条目；正文未逐一改写的以本附录为准。
+
+- **C1 仅验收用的决策平台覆盖（台账 R-9）**：`close-behavior.ts` 加 `resolveCloseDecisionPlatform(value, fallback)` 与 `CloseBehaviorDeps.decisionPlatform?`——环境变量 `MOMO_CLOSE_DECISION_PLATFORM`（`'win32' | 'linux' | 'darwin'`，非法 / 缺省回落真实平台）只作 `resolveCloseAction` 的 `platform` 输入，显隐窗口的平台分支仍用真实平台。为什么：macOS 上关闭恒隐藏、询问卡永远不出现，没有它整个关闭询问流程在交给 Windows 负责人之前零真机验证（§5.11 第 14–16 条在 darwin 上恒不可达）。
+- **C2 关机闩挂主窗口、双事件（R-18 / R-19）**：`query-session-end` 在 Electron 44 是 `BaseWindow` 级事件（`app` 没有会话结束事件），§5.6「`query-session-end`」挂在 `window.ts` 的主窗口上，并同时挂不可阻止的 `session-end`，各自只调 `markAppQuitting()`（只置位、不 `preventDefault`）。**新增已知限制**：`query-session-end` 可被用户取消而 `markAppQuitting` 不可逆——关机被取消后本次会话剩余时间里关闭拦截退化为今天的行为（关闭 = 真关闭）；Electron 在 WM_ENDSESSION 之后是否再经 `close` 事件没有把握，Windows 实机复验归负责人。
+- **C3 先算决策、再拦截（R-14）**：`handleWindowClose` 先在 `try` 里算 `resolveCloseAction`，抛错（`getGlobalSettings` 对坏 JSON 会抛）→ warn 并放行（= 今天的行为），算出决策后才 `preventDefault()`。§5.6「否则 `preventDefault()` + 按决策表行动」的内部顺序以此为准。
+- **C4 托盘创建失败后整体 no-op（R-16 / R-17）**：`createTrayController` 返回 `available === false` 时，`notify` / `showWindow` / 再次 `destroy` 共用同一早退谓词——不推进状态机、不建定时器。§5.3 的 `notify` 在托盘不可用时无事可做。
+- **C5 询问卡的层叠与连点（R-20）**：卡壳 `z-50`（见附录 B.1）；`close-prompt.store.resolve` 先清态再发 IPC，连点只发一次。**新增已知限制**：Esc 次序与经 `createPortal(…, document.body)` 挂 body 末尾的 `ui/Dialog`——开着 `Dialog` 时触发关闭询问（Alt+F4），关闭卡在弹窗后面、Esc 先关下层弹窗；验收加一条观察项。
+- **C6 `closeBehavior` 不随 hub 镜像同步（R-10）**：按设备 / 平台的设置，不进 `hub/mirror-applier.ts` 的 `PREFS_KEYS`（有源码读取型锁）；`getGlobalSettings()` 有行分支显式透传该键（否则其它写者的读改写合并会抹掉它）。
+- **C7 监听口用共享助手承载（R-1）**：§5.2.3「五处同款」的监听器集逻辑由零依赖叶子 `util/listener-set.ts` 承载，各模块仍导出各自命名的 `add*Listener`。
+- **C8 图标目录的 dev 路径是三层 `..`（R-11）**：见 §5.5 订正。
+- **C9 产品代码不迁就测试桩（R-21）**：设置行的平台读取严格直读 `ipc.system.getPlatform()`；缺 `system` 命名空间的既有测试桩补一行，不在产品代码里写可选链。
+- **C10 安静边沿的信号落点**：§5.2.2 的 sink 在实施中做成多订阅的 `addSessionQuietListener`（与其它五处同形），发射函数 `notifySessionQuiet` 导出供端到端测试；`closeOrRemindOnIdle` 的异常分支返回 `'waiting'`（不通知）。
