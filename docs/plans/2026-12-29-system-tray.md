@@ -636,6 +636,27 @@ it('darwin：不渲染「关闭窗口时」行；「主题模式」行照常')
 
 ---
 
-## 执行期核对（执行时回填）
+## 执行期核对（2026-12-29 执行后回填）
 
-（控制者记录：与计划的出入、裁定、延后项。）
+17 个任务全部完成（T1–T16 见台账各「Task N: complete」行；T17 为本文档与矩阵的收尾回填）。代码提交 `75954bb5` … `59ff395a`（`59ff395a` 为验收缺陷 D1 的修复）；文档提交由控制者与 T14 / T17 完成。
+
+### 与计划的出入摘要（裁定全文见台账 Ruling R-1…R-23；改读者理解的已收进 spec 附录 C）
+
+- **R-1** 五处监听口同形抽共享叶子 `util/listener-set.ts`（各模块仍导出各自命名的 `add*Listener`）。
+- **R-2** `bringToFront` 在纯逻辑层单参、`tray-electron.ts` 用闭包补 `process.platform`。
+- **R-9** 仅验收用的决策平台覆盖环境变量 `MOMO_CLOSE_DECISION_PLATFORM`（附录 C1）——spec §5.11 第 14–16 条在 darwin 恒不可达，没有它关闭询问流程零真机验证。
+- **R-10** `closeBehavior` 不进 `hub/mirror-applier.ts` 的 `PREFS_KEYS`（附录 C6）；`getGlobalSettings` 行分支显式透传该键。
+- **R-11** 托盘图标 dev 路径是三层 `..`（模块在 `tray/` 下深一层；spec §5.5 与本计划原稿的两层是笔误，均已订正）。
+- **R-14** `handleWindowClose` 先算决策再 `preventDefault`（附录 C3）。
+- **R-16 / R-17** 托盘创建失败后 `notify` / `showWindow` / `destroy` 整体 no-op（附录 C4）。
+- **R-18 / R-19** 关机闩挂主窗口、`query-session-end` 与不可阻止的 `session-end` 双事件（附录 C2）——Electron 44 里 `query-session-end` 是 `BaseWindow` 级事件、`app` 上没有。
+- **R-20** 关闭卡壳 `z-50`（实施期评审查出的 Critical）+ `resolve` 先清态再发 IPC、连点只发一次（附录 C5）。
+- **R-21** 设置行严格直读 `ipc.system.getPlatform()`（修桩不修产品代码）。
+- **R-22** darwin 激活 `bringToFrontActivated`（验收缺陷 D1 的修复，`59ff395a`；附录 C11）。
+- **R-23** SIGTERM 退出不收口——main 既有、本分支不修（附录 C12）。
+
+### 各任务修复轮次一览（来源：台账「Task N: complete」行）
+
+T1 fix×1（预览三 Important：深色标题 / 高亮徽标实例 / 遮罩注记）；T2 fix×1（W4 第 8 问存量锚点改第 14 条）；T3 fix×1（`ack` / `reset` 复位 `unseen`）；T6 fix×1（空图 fail-fast + 资源锁 RGBA）；T7 fix×1（创建失败整体 no-op + 焦点真锁）；T8 fix×1（先算决策再拦截 + cancel 空断言）；T11 fix×1（darwin 断言包 `withPlatform` + 双闩）；T12 fix×1（卡壳 `z-50` Critical + 连点）；T13 fix×1（严格直读 `ipc.system` + darwin 不拉取）；T14 fix×1（文档事实订正 + 门禁数字回填）；T16 报告 fix×2（重判与证据链改写；复审残留）+ D1 修复 1 轮（`59ff395a`）+ 定点复验 1 轮；T4 / T5 / T9 / T10 评审直接 Approved。deferred Minor 的去向见台账「Task N: minor」行（多数已并入各修复环或 T17）。
+
+门禁与验收结论见 CHANGELOG「系统托盘」节「门禁与验收」。

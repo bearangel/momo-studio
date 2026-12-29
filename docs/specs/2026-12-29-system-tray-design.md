@@ -252,9 +252,9 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 **显示 / 隐藏的唯一实现**（所有路径共用，不许各写一份）：
 
 - `hideToTray(win)`：`win.hide()`；非 darwin 再 `win.setSkipTaskbar(true)`（顺序与 Windows 上的实际效果在实机核实）。
-- `bringToFront(win)`：最小化则先还原 → `win.show()` → 非 darwin `setSkipTaskbar(false)` → `win.focus()`；macOS 需显式把应用带到前台（状态栏项的点击不自动激活应用）。
+- `bringToFront(win)`：最小化则先还原 → `win.show()` → 非 darwin `setSkipTaskbar(false)` → `win.focus()`；macOS 需显式把应用带到前台（状态栏项的点击不自动激活应用）——实施为 `tray-electron.ts` 的 `bringToFrontActivated(win)`：`bringToFront` 之后 darwin 再 `app.focus({ steal: true })`（验收缺陷 D1 的修复：`bringToFront` 本身不激活应用，窗口出现但键盘输入不可达）。
 
-**改接 `bringToFront` 的四条路径**：托盘左键；发关闭询问之前；`second-instance`（不再只找「可见」窗口——找到未销毁的主窗口就带到前台，没有才安静返回）；`activate`（macOS Dock 点击：有窗口〔含隐藏〕→ 带到前台；没有窗口 → 现有重建路径不变）。
+**改接 `bringToFront` 的四条路径**：托盘左键；发关闭询问之前；`second-instance`（不再只找「可见」窗口——找到未销毁的主窗口就带到前台，没有才安静返回）；`activate`（macOS Dock 点击：有窗口〔含隐藏〕→ 带到前台；没有窗口 → 现有重建路径不变）。其中托盘左键 / `second-instance` / `activate` 三条恢复路径统一经 `bringToFrontActivated`（见上——darwin 激活）；发关闭询问之前仍直接走 `bringToFront`（用户点关闭时应用本就在前台）。
 
 `window-all-closed` 处理器保留不动（兜底）。`settings:updateGlobal` handler 对 `closeBehavior` 做枚举校验：非法值抛中文错误、零写入（放在调用 `updateGlobalSettings` 之前；渲染层是信任边界外）。
 
@@ -357,6 +357,9 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 - 退出（托盘菜单 / 关闭卡选「退出应用」）会停掉所有在跑的 agent，不另加确认——与今天的退出一致。
 - 渲染层崩溃时点关闭会直接缩回托盘（不询问）——非破坏性降级。
 - `second-instance` 与 `activate` 的行为有意变更：原来不可见窗口不抢焦点 → 现在隐藏的主窗口会被带到前台。
+- **D2（`win.hide()` 首轮验收中途失效）未定性**：首轮 14:19 起 `hide()` / `minimize()` / `toggleMaximize()` 同时失去外部效果、主进程零告警；干净 profile 定点复验 6 轮（含启动后约 15 分 41 秒）+ 跨一次重启 8 次缩回 0 失效、零告警 → 「干净环境未复现、疑似首轮环境因素、未定性」（报告 `.omo/qa-reports/2026-12-29-system-tray/report.md` §4 D2 与复验报告「D2 定性结论」；两个 profile 保留）。
+- **SIGTERM 触发的退出在 macOS 上不收口（main 既有，本设计不引入也不修）**：SIGTERM 后日志停在「RouterService 已销毁」不退（SIGKILL 兜底）——主检出 main 的现有构建同样复现；主线程空闲在事件循环；⌘Q / 退出卡 / Apple 事件的 `app.quit()` 路径正常。另行立项候选。
+- **原生托盘的视觉与交互无法在无权限的验收装置上取证**：屏幕录制 / 辅助功能权限未授予终端进程时，托盘图标视觉、闪烁、右键菜单、左键点击都不可机器取证（macOS 隔离验收上这三类判 blocked）——需在授权环境真机目视。
 
 ## 7. 文档与收尾（计划里落任务）
 
@@ -381,9 +384,14 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 
 ## 10. 待负责人
 
-- 静态预览确认（卡 / 字形四态 / 设置行）。
-- Windows / Linux 实机复验。
-- 「一轮做完了」是否排除定时任务会话（后续）；内嵌浏览器的后台节流是否要关（验收第 19 条之后）。
+- ~~静态预览确认（卡 / 字形四态 / 设置行）~~——已完成（2026-12-29 负责人确认，预览定值收进附录 B）。
+- Windows / Linux 实机复验：任务栏按钮消失与恢复、关机 / 注销不被拦截（`query-session-end` / `session-end` 真实触发序）、高 DPI 图标、关闭询问卡全流程——macOS 验收用 `MOMO_CLOSE_DECISION_PLATFORM=win32` 覆盖（附录 C1）。
+- 托盘图标 / 闪烁 / 右键菜单 / 左键恢复的真机目视（验收终端无屏幕录制 / 辅助功能权限，首轮 T17-闪烁 / T20、复验 RC5 均 blocked）。
+- D2 归因：在首轮环境（或注销重登 / 重启机器）对首轮 profile 复跑一次「关闭 → 缩回托盘」（干净环境复验未复现，见 §6）。
+- SIGTERM 退出不收口（main 既有，另行立项候选）——见 §6。
+- 「一轮做完了」是否排除定时任务会话（后续）。
+- 内嵌浏览器的后台节流是否要关——验收第 19 条已做（失焦态导航 + 截图无可见异常，最小化对照不可用），仍留负责人定。
+- 真实模型下 agent 是否自选 `install_skill` 等扩展能力——不属本分支范围（另行跟踪）。
 
 ## 附录 A · Builder Check 修订（2026-12-29）
 
@@ -425,7 +433,7 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 ### B.4 非定值
 
 - 预览里菜单栏 / 任务栏的底色是 OS 环境的近似，不是设计定值。
-- 预览文件自身的两处文字残留（旧图注「条高 48 ≈ Win11 真实任务栏」、死规则 `figure`）不影响任何定值，收尾时清理。
+- 预览文件自身的两处文字残留（旧图注「条高 48 ≈ Win11 真实任务栏」、死规则 `figure`）**已清理**（2026-12-29 收尾任务 Task 17 删除，不影响任何定值）。
 
 ## 附录 C · 实施期修订（2026-12-29，子代理驱动执行期的裁定）
 
@@ -437,7 +445,9 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 - **C4 托盘创建失败后整体 no-op（R-16 / R-17）**：`createTrayController` 返回 `available === false` 时，`notify` / `showWindow` / 再次 `destroy` 共用同一早退谓词——不推进状态机、不建定时器。§5.3 的 `notify` 在托盘不可用时无事可做。
 - **C5 询问卡的层叠与连点（R-20）**：卡壳 `z-50`（见附录 B.1）；`close-prompt.store.resolve` 先清态再发 IPC，连点只发一次。**新增已知限制**：Esc 次序与经 `createPortal(…, document.body)` 挂 body 末尾的 `ui/Dialog`——开着 `Dialog` 时触发关闭询问（Alt+F4），关闭卡在弹窗后面、Esc 先关下层弹窗；验收加一条观察项。
 - **C6 `closeBehavior` 不随 hub 镜像同步（R-10）**：按设备 / 平台的设置，不进 `hub/mirror-applier.ts` 的 `PREFS_KEYS`（有源码读取型锁）；`getGlobalSettings()` 有行分支显式透传该键（否则其它写者的读改写合并会抹掉它）。
-- **C7 监听口用共享助手承载（R-1）**：§5.2.3「五处同款」的监听器集逻辑由零依赖叶子 `util/listener-set.ts` 承载，各模块仍导出各自命名的 `add*Listener`。
+- **C7 监听口用共享助手承载（R-1）**：§5.2.3「五处同款」的监听器集逻辑由只依赖 logger 的叶子 `util/listener-set.ts` 承载，各模块仍导出各自命名的 `add*Listener`。
 - **C8 图标目录的 dev 路径是三层 `..`（R-11）**：见 §5.5 订正。
 - **C9 产品代码不迁就测试桩（R-21）**：设置行的平台读取严格直读 `ipc.system.getPlatform()`；缺 `system` 命名空间的既有测试桩补一行，不在产品代码里写可选链。
 - **C10 安静边沿的信号落点**：§5.2.2 的 sink 在实施中做成多订阅的 `addSessionQuietListener`（与其它五处同形），发射函数 `notifySessionQuiet` 导出供端到端测试；`closeOrRemindOnIdle` 的异常分支返回 `'waiting'`（不通知）。
+- **C11 验收缺陷 D1 的修复与 D2 的定性（Task 16 / 17，提交 `59ff395a`）**：macOS 隔离验收查出的 D1（P2，实现偏离 spec）——`bringToFront` 在 darwin 不激活应用，窗口出现但键盘输入不可达；修法为 `tray-electron.ts` 导出 `bringToFrontActivated(win)`（`bringToFront` 后 darwin 再 `app.focus({ steal: true })`），托盘左键 / `second-instance` / `activate` 三条恢复路径统一改走它（§5.6 已就地订正；关闭询问前的 `bringToFront` 不变）。复验 RC1 / RC2 / RC4 真机验证唤回后窗口可见且 frontmost=Electron（frontmost 应用名 + `CFBundleIdentifier` 双口径——首轮的 frontmost 布尔查询有同名 Helper 进程歧义，不作判据）。**D2**（首轮 14:19 起 `win.hide()` 失效）在干净 profile 复验未复现（6 轮 + 跨重启 + 约 15 分 41 秒，8 次缩回 0 失效、零告警）→ 判「干净环境未复现、疑似首轮环境因素、未定性」，两个 profile 保留，归因留负责人（§6 / §10）。
+- **C12 SIGTERM 退出不收口是 main 既有（Task 17，R-23）**：复验期间两次对隔离实例 SIGTERM，日志停在「RouterService 已销毁」不退；控制者亲测主检出 main 的现有构建同样复现、主线程空闲在事件循环、⌘Q / 退出卡 / Apple 事件的 `app.quit()` 路径正常——main 既有、与本分支无关，本分支不修，另行立项候选（记入 §6 与 CHANGELOG「已知限制与待负责人」）。
