@@ -63,8 +63,8 @@ importers:
         specifier: ^1.12.3
         version: 1.12.3
       momo-hub-protocol:
-        specifier: github:bearangel/momo-hub#v0.7.7
-        version: https://codeload.github.com/bearangel/momo-hub/tar.gz/a03643423f0074dfba67f87352907b3570f66b4f
+        specifier: github:bearangel/momo-hub#v0.7.8
+        version: https://codeload.github.com/bearangel/momo-hub/tar.gz/c48145594824af6222dcc2e5d80606cd1759a77c
       pdfjs-dist:
         specifier: ^3.11.174
         version: 3.11.174
@@ -3075,9 +3075,9 @@ packages:
     engines: {node: '>=10'}
     hasBin: true
 
-  momo-hub-protocol@https://codeload.github.com/bearangel/momo-hub/tar.gz/a03643423f0074dfba67f87352907b3570f66b4f:
-    resolution: {tarball: https://codeload.github.com/bearangel/momo-hub/tar.gz/a03643423f0074dfba67f87352907b3570f66b4f}
-    version: 0.7.7
+  momo-hub-protocol@https://codeload.github.com/bearangel/momo-hub/tar.gz/c48145594824af6222dcc2e5d80606cd1759a77c:
+    resolution: {tarball: https://codeload.github.com/bearangel/momo-hub/tar.gz/c48145594824af6222dcc2e5d80606cd1759a77c}
+    version: 0.7.8
     engines: {node: '>=24.0.0'}
 
   monaco-editor@0.56.0:
@@ -7571,7 +7571,7 @@ snapshots:
   mkdirp@1.0.4:
     optional: true
 
-  momo-hub-protocol@https://codeload.github.com/bearangel/momo-hub/tar.gz/a03643423f0074dfba67f87352907b3570f66b4f: {}
+  momo-hub-protocol@https://codeload.github.com/bearangel/momo-hub/tar.gz/c48145594824af6222dcc2e5d80606cd1759a77c: {}
 
   monaco-editor@0.56.0:
     dependencies:

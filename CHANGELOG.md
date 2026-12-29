@@ -54,6 +54,10 @@
 - **`second-instance` / 托盘左键唤回是否真抢到前台**：受 Windows `SetForegroundWindow` 限制（后台进程不得强行抢焦点），macOS 验收的 `app.focus({ steal: true })` 语义在 Windows 上不保证等价——非回归，待 Windows 实机观察（不符时表现是「窗口带到前台但任务栏图标只闪烁」）。
 - **打包态图标路径**：packaged 落 `<resourcesPath>/tray`（`extraResources`），门禁与隔离验收全在非打包态——发版前出包核一次托盘图标能起来。
 
+## [未发布] — 打包 alpha.110：momo-hub-protocol pin 升至 v0.7.8（协议 1.15.0）
+
+`2.1.0-alpha.110`。2026-12-29 发布 hub 0.7.8（tag `v0.7.8`，版本号 0.7.7 → 0.7.8，协议 1.15.0：`session.send / stop / events` 定向透传 + WS 信封上限 1 → 4 MiB）；本版把 `electron/package.json` 的 `momo-hub-protocol` pin 从 `#v0.7.7`（1.14.0）升到 `#v0.7.8`（1.15.0），并重新 `pnpm install`。此前 alpha.109 代码里已合入远端会话 hub 1.15 配套，但 pin 未升前节点在 hello 里报 1.14.0、引擎按自身版本不发 `session.*`（远端会话只能看旧里程碑行、不能直发）；升 pin 后该通道打开——可直发 / 停止，远端会话渲染走本地输入框与消息列表。其它功能与 alpha.109 相同（账本见下节：远端会话 hub 1.15、步 1、沙箱权限模型 Phase 1、流式事件增量聚合与快照、沙箱自启动清单扩充）。新增迁移仅 100（`session_remote_parity`，alpha.109 已带）。依赖变更仅 pin 与 lockfile 中该包的解析地址，其它依赖不变。
+
 ## [未发布] — 远端会话 hub 1.15 配套（alpha.109 打包；2026-12-27 / 28）
 
 依据 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md` 与 `docs/plans/2026-12-27-remote-session-hub-1.15.md`（studio 分支 `feat/remote-session-hub-1.15`；hub 侧的改动已快进合入 momo-hub 仓的 main（`cffcf06`，2026-12-29 推送），协议 1.15.0，未发版（无 tag、版本号仍 0.7.7））。
