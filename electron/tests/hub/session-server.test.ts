@@ -452,6 +452,7 @@ describe('session.events', () => {
       agents: unknown[];
       hasMore: boolean;
       pageMaxSeq: number;
+      peerNow?: number;
     };
     expect(Object.keys(payload).sort()).toEqual([
       'agents',
@@ -514,10 +515,12 @@ describe('session.events', () => {
 
   // 时钟偏移校正（计划 docs/plans/2026-12-29-remote-session-clock-skew.md）：成功应答在装配完
   // 这一页之后带子节点当下的时钟（peerNow），发起方按往返中点估出两机偏移——两机时钟差几秒
-  // 时，复制行的 createdAt 不再以发起方时钟为准乱序。页内消息头都早于「现在」（正常库里没有
-  // 未来的行），所以 peerNow 应不小于页内任何头的 createdAt。
+  // 时，复制行的 createdAt 不再以发起方时钟为准乱序。读页途中时钟走到 T + Δ，页里进了一条
+  // createdAt = T + Δ 的消息头（装配时刻的头）：peerNow 若在读页之前取（那时还停在 T），就会
+  // 既不等于 T + Δ、也小于这条头——锁「装配之后取」。
   it('events 应答带 peerNow，且不小于页内任何头的 createdAt', async () => {
     const T = 1_799_999_999_999;
+    const T_ASSEMBLED = T + 2000;
     const rawMessages: SessionRawMessage[] = [
       {
         id: 'm-1',
@@ -535,24 +538,36 @@ describe('session.events', () => {
         body: '',
         createdAt: T - 1000,
       },
+      {
+        id: 'm-3',
+        sender: 'agent-coder',
+        source: 'local',
+        status: 'streaming',
+        body: '',
+        createdAt: T_ASSEMBLED,
+      },
     ];
     const { server } = await createServer({
-      readEvents: vi.fn<SessionServerPorts['readEvents']>(() => ({
-        events: [],
-        messages: rawMessages,
-        hasMore: false,
-      })),
+      readEvents: vi.fn<SessionServerPorts['readEvents']>(() => {
+        // 读页途中子节点时钟前进：页里刚落了一条「此刻」的头
+        vi.setSystemTime(T_ASSEMBLED);
+        return {
+          events: [],
+          messages: rawMessages,
+          hasMore: false,
+        };
+      }),
     });
-    vi.useFakeTimers();
-    vi.setSystemTime(T);
     try {
+      vi.useFakeTimers();
+      vi.setSystemTime(T);
       const r = await server.handleSessionRequest(
         req(SESSION_RPC.events, { sessionId: 's-1', afterSeq: 0, limit: 200 }),
       );
       expect(r.ok).toBe(true);
       if (!r.ok) return;
       const res = r.payload as SessionEventsRes;
-      expect(res.peerNow).toBe(T);
+      expect(res.peerNow).toBe(T_ASSEMBLED);
       expect(res.peerNow).toBeGreaterThanOrEqual(Math.max(...res.messages.map((h) => h.createdAt)));
     } finally {
       vi.useRealTimers();

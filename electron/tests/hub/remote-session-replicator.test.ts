@@ -676,7 +676,7 @@ describe('时钟偏移校正（设计附录 C）', () => {
           agentHead({ id: 'm-back-2', status: 'done', body: '回拨二', createdAt: 8_060_000 }),
         ],
       }),
-      // peerOffsetMs: 0 也算「带偏移」——游标选型看键在不在，不看数值真值
+      // peerOffsetMs: 0 也算「带偏移」——游标选型看值是不是 undefined（键恒在），不看数值真值
       { firstSync: false, peerOffsetMs: 0 },
       ports,
     );
