@@ -391,6 +391,7 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 - SIGTERM 退出不收口（main 既有，另行立项候选）——见 §6。
 - 「一轮做完了」是否排除定时任务会话（后续）。
 - 内嵌浏览器的后台节流是否要关——验收第 19 条已做（失焦态导航 + 截图无可见异常，最小化对照不可用），仍留负责人定。
+- 打包态：托盘图标资源进包已核（2026-12-29 `package-mac.mjs --no-build`——`Contents/Resources/tray/` 八个文件齐全，与 `fonts` / `skills` 并列）；**打包态下托盘实际显示未验**（没有启动过打包产物）；同一次出包的门禁 **G4 失败**——包内 asar 缺 `@node-rs/jieba-darwin-arm64`（`@node-rs/jieba` 的可选原生绑定；记忆分词模块，与本设计无关；两检出的 pnpm 布局与 store 内容相同、主检出 12-12 的旧 asar 含该绑定），CI `build.yml` 用同一脚本——发版前核。
 
 ## 附录 A · Builder Check 修订（2026-12-29）
 

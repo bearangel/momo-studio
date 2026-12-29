@@ -8,7 +8,7 @@
 
 ## [未发布] — 系统托盘 · 关闭到托盘 · 通知闪烁（分支 `feat/system-tray`；2026-12-29）
 
-依据 `docs/specs/2026-12-29-system-tray-design.md`（附录 A 为 Builder Check 修订 A1–A4、附录 B 为预览定值〔负责人 2026-12-29 确认〕、附录 C 为实施期修订 C1–C12，与正文冲突时以附录 C 为准）与 `docs/plans/2026-12-29-system-tray.md`（17 个任务；执行台账 `.superpowers/sdd/2026-12-29-system-tray/progress.md`，gitignored）。代码提交 `75954bb5` … `b4e7a5d4`（`59ff395a` 为验收缺陷 D1 的修复、`b4e7a5d4` 为整分支终审与 Task 17 评审的修复波；另有控制者的设计稿与文档提交）。消费面矩阵 `.omo/feature-matrices/2026-12-29-system-tray.md`（W1–W5 已完成；gitignored）。
+依据 `docs/specs/2026-12-29-system-tray-design.md`（附录 A 为 Builder Check 修订 A1–A4、附录 B 为预览定值〔负责人 2026-12-29 确认〕、附录 C 为实施期修订 C1–C12，与正文冲突时以附录 C 为准）与 `docs/plans/2026-12-29-system-tray.md`（17 个任务；执行台账 `.superpowers/sdd/2026-12-29-system-tray/progress.md`，gitignored）。代码提交 `75954bb5` … `b4e7a5d4`（`59ff395a` 为验收缺陷 D1 的修复、`b4e7a5d4` 为整分支终审与 Task 17 评审的修复波；另有控制者的设计稿与文档提交；合并 `61bc264d`〔`main@55b1a677` 并入〕与 hub pin 锁对齐 `bac672bb`）。消费面矩阵 `.omo/feature-matrices/2026-12-29-system-tray.md`（W1–W5 已完成；gitignored）。
 
 ### 改动
 
@@ -36,6 +36,7 @@
 ### 门禁与验收
 
 - **最终门禁（2026-12-29 在 `b4e7a5d4` 上取数——含整分支修复波〔A1 Windows 路径断言、B1 darwin 不读设置、关机闩与安静边沿补锁、注释订正〕；Node 24.14.1；两个 workspace 依次各跑一遍）**：build / typecheck / lint 退 0；改动 / 新增的 electron 测试文件手工 eslint 0 problems（17 个）；导入环锁 + runtime 子进程隔离锁 3 文件 / 28 用例全过；环节扫描十个新模块逐个 `--watch` 全部 `not in any cycle`、退出 0（导入环仍是 4 个既有环，38 / 8 / 3 / 2）；electron **879 文件 / 11108 用例**〔876 文件 / 11084 用例通过，3 文件 / 24 用例跳过（20 条平台条件 + `session-wire-sync` 在当前 pin 下 4 条），零失败；较基线（863 / 11005）多 16 文件 / 103 用例，较上一遍（`59ff395a`：879 / 11102）多 6 用例——修复波新增的 B1 / B3 / B5 各 1 条 + B7 三条〕；renderer **341 文件 / 5789 用例全绿**〔较基线（338 / 5774）多 3 文件 / 15 用例；修复波不涉及 renderer，与上一遍一致〕；孤儿 vitest worker 0；真实库 `immutable` 只读核对 2 个工作空间、夹具名 0。
+- **合并门禁（2026-12-29；控制者取数）**：先把 `main@55b1a677`〔alpha.110 打包：`momo-hub-protocol` pin 升至 v0.7.8、协议 1.15.0〕并入分支——合并提交 `61bc264d`（`CHANGELOG.md` 冲突按两侧保留：系统托盘节在上、alpha.110 节在下；`electron/package.json` 自动合并），`npx pnpm@9.0.0 install` 后在 **`bac672bb`** 上取数（Node 24.14.1；两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；相对 main 改动 / 新增的 18 个 electron 测试文件手工 eslint 0；导入环锁 + 隔离锁 3 文件 / 28 用例；环节扫描十个新模块均不在任何环；electron **879 文件 / 11108 用例零失败**〔876 文件 / 11088 用例通过，3 文件 / 20 用例为平台条件跳过——pin 升到 1.15 后 `session-wire-sync.test.ts` 的 4 条由跳过变实跑并通过（15 条全过）〕；renderer **341 文件 / 5789 用例全绿**；孤儿 worker 0；真实库只读核对 2 个工作空间。**第一遍（`61bc264d`）红在 `tests/hub/protocol-pin.test.ts` 两条——main 既有**：alpha.110 的打包提交 `55b1a677` 把 pin 升到 v0.7.8 却没同步这把版本锁（仍断言实装 0.7.7 与 `PROTOCOL_VERSION = 1.14.0`；该文件与 `origin/main` 上的版本逐字节相同、本分支对它零提交），`origin/main` 自己的 electron 套件即为此红；随本分支以独立提交 `bac672bb test(hub): pin 锁跟上 alpha.110——v0.7.8 / 协议 1.15.0` 对齐（只改 describe 标题、两条断言、文件头补一条 bump 记录），第二遍全绿。另记：三处 hub 测试里「当前 pin = 1.14.0」的过期注释（`remote-session-loopback.test.ts:457/:512`、`remote-session-engine-wiring.test.ts:54`、`session-wire-sync.test.ts:8`）原样保留，归升 pin 的一方。
 - **隔离真机验收（2026-12-29，`momo-acceptance`，隔离实例 + mock 模型 + 构建产物直启；首轮报告 `.omo/qa-reports/2026-12-29-system-tray/report.md`、定点复验 `.omo/qa-reports/2026-12-29-system-tray-recheck/report.md`，均 gitignored）**：首轮 24 个测试点 **pass 10 / fail 2 / blocked 2 / n-a 10**——fail 均为 **D1**（P2，实现偏离 spec：darwin 唤回窗口不激活应用），已修 `59ff395a`（`bringToFrontActivated`），复验 RC1 / RC2 / RC4 pass（唤回后 onscreen=1 且 frontmost=Electron，frontmost 应用名 + `CFBundleIdentifier` 双口径）；**D2**（首轮 14:19 起 `win.hide()` / `minimize()` 失去外部效果）在干净 profile 复验 6 轮（含启动后约 15 分 41 秒）+ 跨一次进程重启 8 次缩回 0 失效、零告警 → 判「干净环境未复现、疑似首轮环境因素、未定性」（两个 profile 保留）；blocked 两点为托盘侧（闪烁视觉 / 右键退出）——验收终端无屏幕录制 / 辅助功能权限，托盘图标 / 闪烁 / 右键菜单 / 左键恢复需负责人在授权环境真机目视。**通过面**：关闭链全过（向导内弹卡可应答 / 取消零写入 / 缩回托盘 / 退出应用 / 「记住 + 退出应用 → `closeBehavior:"quit"` 落库、quit 设置下再关直接退出」补做）；卡壳层叠 `elementFromPoint` = 按钮、开着 `ui/Dialog` 时关闭卡被盖住（= 附录 C5 已知限制逐字吻合）；六路信号的事件侧在真机全部触发；darwin 回归（无环境变量）不弹卡（复验 RC4 验的是不弹卡 + 隐藏 + 唤回激活；「退出路径零拦截」的证据是首轮 T21 的 quit Apple 事件）。验收范围 = 设计 §5.11 第 14–21 条 + 追加两条观察项（`elementFromPoint` 层叠、Dialog 次序）。
 
 ### 已知限制与待负责人
@@ -52,7 +53,7 @@
 - **Dock 点击（`activate` 路径）真机未验**：验收终端 AX 权限不可得（首轮 T21 亦 blocked）；与 `second-instance` 共用 `bringToFrontActivated`，单测有 darwin 两条锁（`single-instance.test.ts` activate 组）——需负责人真机点一次 Dock 图标目视。
 - **Windows 关机时退出序列是否在系统窗口内走完**：既有 `before-quit` 处理器恒 `preventDefault` 并跑最长 15 秒预算的退出序列，若 Electron 把 WM_ENDSESSION 路由进 `before-quit` 可能被系统判为阻止关机——main 既有，只能 Windows 实机看 main.log（与上面「关机闩不可逆」同一次实机复验一起看）。
 - **`second-instance` / 托盘左键唤回是否真抢到前台**：受 Windows `SetForegroundWindow` 限制（后台进程不得强行抢焦点），macOS 验收的 `app.focus({ steal: true })` 语义在 Windows 上不保证等价——非回归，待 Windows 实机观察（不符时表现是「窗口带到前台但任务栏图标只闪烁」）。
-- **打包态图标路径**：packaged 落 `<resourcesPath>/tray`（`extraResources`），门禁与隔离验收全在非打包态——发版前出包核一次托盘图标能起来。
+- **打包态**：托盘图标资源进包已核（2026-12-29 `package-mac.mjs --no-build`——`Contents/Resources/tray/` 八个文件齐全，与 `fonts` / `skills` 并列；`extraResources` → `<resourcesPath>/tray` 成立）；**打包态下托盘实际显示未验**（没有启动过打包产物）。同一次出包的门禁 **G4 失败**：包内 `app.asar` 缺 `@node-rs/jieba-darwin-arm64`（`@node-rs/jieba` 的可选原生绑定——记忆分词模块，与本分支无关；原生模块预检在源码树加载 jieba 成功、只是 asar 里没带可选依赖；两检出的 pnpm 布局与 store 内容相同，主检出 12-12 的旧 asar 含该绑定），G1–G3 过、G5 未到达——**待负责人**：CI `build.yml` 用同一脚本，发版前核 G4。
 
 ## [未发布] — 打包 alpha.110：momo-hub-protocol pin 升至 v0.7.8（协议 1.15.0）
 
