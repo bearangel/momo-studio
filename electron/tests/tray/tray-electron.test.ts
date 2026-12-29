@@ -156,7 +156,7 @@ describe('createSystemTray', () => {
     // 焦点确认走应用级事件（只认主窗口的判断在控制器内），退订经 app.off
     expect(focusHandlers).toHaveLength(1);
 
-    // 窗口解析闭包：有窗口给窗口、无窗口给 null
+    // 装配路径不主动探测主窗口（闭包按需取，调用发生在控制器消费时）
     expect(deps.getMainWindow).not.toHaveBeenCalled();
   });
 
@@ -180,9 +180,16 @@ describe('createSystemTray', () => {
   });
 
   it('菜单模板：darwin 为 role quit；win32 为「退出 Momo Studio」且 click 调 quit', () => {
-    // darwin（本测试机平台）：模板只有 { role: 'quit' }
-    const macDeps = makeDeps();
-    createSystemTray(macDeps);
+    // darwin：模板只有 { role: 'quit' }——两段都显式钉平台，宿主平台（CI 有
+    // windows-latest）不参与断言
+    withPlatform('darwin', () => {
+      const controller = createSystemTray(makeDeps());
+      expect(controller).not.toBeNull();
+      // darwin 不常驻菜单：右键弹出（win32 段对照断言 setContextMenu）
+      const trayInstance = FakeTray.instances[0]!;
+      expect(trayInstance.calls).toContain('on(right-click)');
+      expect(trayInstance.calls).not.toContain('setContextMenu');
+    });
     expect(menuTemplates).toHaveLength(1);
     expect(menuTemplates[0]).toEqual([{ role: 'quit' }]);
 

@@ -24,7 +24,9 @@
 //      boot 未完成时可选链安全跳过）
 //   5. 托盘装配（Task 11）：boot 里托盘先于主窗口创建、六路信号接 notify、
 //      close-behavior 拿到托盘可用性闸；before-quit 首行 markAppQuitting、
-//      stop-tray 首项销毁托盘并断开信号；query-session-end 同口径置位
+//      stop-tray 首项销毁托盘并断开信号。关机闩（query-session-end /
+//      session-end）在 window.ts 的主窗口上——本文件的 electron mock 不覆盖它，
+//      行为锁见 window-close-wiring.test.ts
 //
 // whenReady mock 语义（momo-test-rules 铁律 1）：
 //   - 无锁用例返回已 resolve 的 Promise——真实 Electron 里无锁进程会在 ready 前
@@ -342,10 +344,15 @@ describe('单实例锁：有锁分支', () => {
     h.getAllWindows.mockReturnValue([win]);
     await loadMain();
 
+    // 单窗口已销毁（!win.isDestroyed() 分支）
     expect(() => getSecondInstanceCb()()).not.toThrow();
     expect(win.restore).not.toHaveBeenCalled();
     expect(win.show).not.toHaveBeenCalled();
     expect(win.focus).not.toHaveBeenCalled();
+
+    // 空窗口表（!win 分支）同样安静返回
+    h.getAllWindows.mockReturnValue([]);
+    expect(() => getSecondInstanceCb()()).not.toThrow();
   });
 });
 
@@ -524,28 +531,50 @@ describe('托盘装配与退出销毁（Task 11）', () => {
     b.createMainWindow.mockReturnValue(win);
     h.getAllWindows.mockReturnValue([win]);
     h.appMock.whenReady.mockReturnValue(Promise.resolve());
+    // env 缺省：决策平台回落宿主平台（MOMO_CLOSE_DECISION_PLATFORM 覆盖行为
+    // 在 close-behavior.test.ts 锁定；用例结束还原，不污染其它用例）
+    const prevDecisionEnv = process.env.MOMO_CLOSE_DECISION_PLATFORM;
+    delete process.env.MOMO_CLOSE_DECISION_PLATFORM;
 
-    await loadMain();
-    await flushBoot();
+    try {
+      await loadMain();
+      await flushBoot();
 
-    // 托盘先于主窗口（闸先于首个 close 事件就位）
-    expect(b.createSystemTray).toHaveBeenCalledTimes(1);
-    expect(b.createMainWindow).toHaveBeenCalledTimes(1);
-    expect(b.createSystemTray.mock.invocationCallOrder[0]).toBeLessThan(
-      b.createMainWindow.mock.invocationCallOrder[0]!,
-    );
-    // 托盘的窗口解析 = 全局第一个窗口
-    const trayDeps = b.createSystemTray.mock.calls[0]![0] as { getMainWindow(): unknown };
-    expect(trayDeps.getMainWindow()).toBe(win);
-    // close-behavior 装配：托盘可用性闸指向托盘控制器
-    expect(b.installCloseBehavior).toHaveBeenCalledTimes(1);
-    const closeDeps = b.installCloseBehavior.mock.calls[0]![0] as { isTrayAvailable(): boolean };
-    expect(closeDeps.isTrayAvailable()).toBe(true);
-    // 六路信号接 notify：捕获的回调转发给托盘控制器
-    expect(b.connectTraySignals).toHaveBeenCalledTimes(1);
-    const notifyCb = b.connectTraySignals.mock.calls[0]![0] as (info: unknown) => void;
-    notifyCb({ source: 'human-request', sessionId: null });
-    expect(tray.notify).toHaveBeenCalledWith({ source: 'human-request', sessionId: null });
+      // 托盘先于主窗口（闸先于首个 close 事件就位）
+      expect(b.createSystemTray).toHaveBeenCalledTimes(1);
+      expect(b.createMainWindow).toHaveBeenCalledTimes(1);
+      expect(b.createSystemTray.mock.invocationCallOrder[0]).toBeLessThan(
+        b.createMainWindow.mock.invocationCallOrder[0]!,
+      );
+      // 托盘的窗口解析 = 全局第一个窗口
+      const trayDeps = b.createSystemTray.mock.calls[0]![0] as { getMainWindow(): unknown };
+      expect(trayDeps.getMainWindow()).toBe(win);
+      // close-behavior 装配：托盘可用性闸指向托盘控制器
+      expect(b.installCloseBehavior).toHaveBeenCalledTimes(1);
+      const closeDeps = b.installCloseBehavior.mock.calls[0]![0] as {
+        isTrayAvailable(): boolean;
+        decisionPlatform?: NodeJS.Platform;
+        quit(): unknown;
+      };
+      expect(closeDeps.isTrayAvailable()).toBe(true);
+      // 闸先于主窗口装配（首个 close 事件之前就位）
+      expect(b.installCloseBehavior.mock.invocationCallOrder[0]).toBeLessThan(
+        b.createMainWindow.mock.invocationCallOrder[0]!,
+      );
+      // 退出入口是函数（close-behavior 的 quit 决策分支可用）
+      expect(typeof closeDeps.quit).toBe('function');
+      // env 缺省 → 决策平台 === 宿主平台
+      expect(closeDeps.decisionPlatform).toBe(process.platform);
+      // 六路信号接 notify：捕获的回调转发给托盘控制器
+      expect(b.connectTraySignals).toHaveBeenCalledTimes(1);
+      const notifyCb = b.connectTraySignals.mock.calls[0]![0] as (info: unknown) => void;
+      notifyCb({ source: 'human-request', sessionId: null });
+      expect(tray.notify).toHaveBeenCalledWith({ source: 'human-request', sessionId: null });
+    } finally {
+      if (prevDecisionEnv !== undefined) {
+        process.env.MOMO_CLOSE_DECISION_PLATFORM = prevDecisionEnv;
+      }
+    }
   });
 
   it('before-quit 首行 markAppQuitting：退出放行闩在序列启动时置位恰一次', async () => {

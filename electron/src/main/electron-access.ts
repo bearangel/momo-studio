@@ -75,7 +75,8 @@ export function __setElectronApisForTest(apis: Partial<ElectronApis> | null): vo
  *
  * 返回 Partial：调用方按需解构并自行判空降级（`const { BrowserWindow } =
  * loadElectronApis(); if (!BrowserWindow) return;`）。三种环境语义：
- * - 主进程（真实 Electron）：返回内建模块，四 API 齐备
+ * - 主进程（真实 Electron）：返回内建模块，六 API 齐备（app / BrowserWindow /
+ *   ipcMain / nativeImage / Tray / Menu）
  * - dev 子进程：electron npm 包导出二进制路径字符串 → 判非对象 → 空 Partial
  * - 打包子进程 / 测试未注入：require 抛 MODULE_NOT_FOUND → 空 Partial
  */

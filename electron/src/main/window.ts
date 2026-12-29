@@ -107,11 +107,14 @@ export function createMainWindow(): BrowserWindow {
     handleWindowClose(win, e);
   });
 
-  // Windows 会话结束（注销 / 关机，Task 11）：置退出放行闩，与 before-quit 同口径
-  // ——该事件先于 close 到达，不置位的话关闭拦截会吞掉系统退出。Electron 44 的
-  // 类型面上 query-session-end 是 BaseWindow 事件（App 没有 session-end 事件），
-  // 因此挂在主窗口上而非 app 上；主窗口唯一出生点是本文件，不会漏挂
+  // Windows 会话结束（注销 / 关机，Task 11 + Ruling R-19）：置退出放行闩，与
+  // before-quit 同口径——该事件先于 close 到达，不置位的话关闭拦截会吞掉系统
+  // 退出。Electron 44 的类型面上两个事件都是 BaseWindow 事件（App 没有
+  // session-end 事件），因此挂在主窗口上而非 app 上；主窗口唯一出生点是本文件，
+  // 不会漏挂。两个都挂（R-19）：WM_ENDSESSION 之后 Electron 是否再经 close 事件
+  // 没有把握，只置位、不 preventDefault——尊重用户关机选择
   win.on('query-session-end', () => markAppQuitting());
+  win.on('session-end', () => markAppQuitting());
 
   // maximized 推送（自绘 titlebar 最大化按钮图标切换用，window-ipc/preload 消费）
   const sendMax = (): void => {

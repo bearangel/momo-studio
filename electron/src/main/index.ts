@@ -410,7 +410,7 @@ if (!app.requestSingleInstanceLock()) {
       // 是唯一状态源（Task 5：仅恢复用户意图为「在线」的 agent）
       try {
         await initTaskDrivenRuntime();
-  getPluginBus().dispatch('appReady', {});
+        getPluginBus().dispatch('appReady', {});
         logger.info('Task-driven runtime initialized');
         broadcastRuntimeChanged();
       } catch (err) {

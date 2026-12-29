@@ -144,4 +144,22 @@ describe('主窗口关闭面接线（Task 11）', () => {
     sessionEndHandlers[0]!({ preventDefault: vi.fn() });
     expect(h.markAppQuitting).toHaveBeenCalledTimes(1);
   });
+
+  it('关机闩（Ruling R-19）：query-session-end 与 session-end 各挂一个、依次触发各置位一次', () => {
+    createMainWindow();
+    // 两个事件都注册（只挂 query-session-end 时本用例在 handlersOf 即红——
+    // WM_ENDSESSION 之后 Electron 是否再经 close 没有把握，R-19 要求两个都挂）
+    const queryHandlers = handlersOf('query-session-end');
+    const endHandlers = handlersOf('session-end');
+    expect(queryHandlers).toHaveLength(1);
+    expect(endHandlers).toHaveLength(1);
+
+    // 依次触发：各置位一次（闩的「置位后 handleWindowClose 放行」语义由
+    // close-behavior.test.ts 的既有用例锁定，这里锁窗口接线面）
+    expect(h.markAppQuitting).not.toHaveBeenCalled();
+    queryHandlers[0]!({ preventDefault: vi.fn() });
+    expect(h.markAppQuitting).toHaveBeenCalledTimes(1);
+    endHandlers[0]!({ preventDefault: vi.fn() });
+    expect(h.markAppQuitting).toHaveBeenCalledTimes(2);
+  });
 });

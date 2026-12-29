@@ -75,8 +75,8 @@ export function createSystemTray(deps: SystemTrayDeps): TrayController | null {
         },
         clearInterval: (h) => clearInterval(h as NodeJS.Timeout),
       },
-      // 仓库 logger 是 (message, meta) 形态；控制器传单对象（带 event 键）——
-      // 取 event 作消息头、原对象作 meta（先读 tray-controller.ts 的调用形态）
+      // 仓库 logger 是 (message, meta) 形态；控制器传单对象（如
+      // { event: 'tray_create_failed', message }）——event 作消息头、原对象作 meta
       logger: {
         info: (obj) => logger.info(typeof obj.event === 'string' ? obj.event : 'tray', obj),
         warn: (obj) => logger.warn(typeof obj.event === 'string' ? obj.event : 'tray', obj),
