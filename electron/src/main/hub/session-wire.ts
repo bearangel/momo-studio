@@ -150,6 +150,8 @@ export interface SessionEventsRes {
   hasMore: boolean;
   /** 本页推进游标的序号：没丢事件时为原始行（截断之后、清洗之前）的最大序号；丢了尾部事件时为最后一个返回事件对应的原始序号；空页为 0 */
   pageMaxSeq: number;
+  /** 子节点装配完这一页后的时钟（毫秒整数）；旧子节点不带 */
+  peerNow?: number;
 }
 
 /** session.events 应答解析结果：形状不成形 → code 恒为 'malformed'（RPC 失败不走这里）。 */
@@ -265,16 +267,21 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
     agents.push({ slug, name, isLeader, modelName });
   }
 
-  return {
-    ok: true,
-    page: {
-      events,
-      messages,
-      agents,
-      hasMore: candidate.hasMore,
-      pageMaxSeq: declaredPageMaxSeq ?? eventsMaxSeq,
-    },
+  const page: SessionEventsRes = {
+    events,
+    messages,
+    agents,
+    hasMore: candidate.hasMore,
+    pageMaxSeq: declaredPageMaxSeq ?? eventsMaxSeq,
   };
+  // 可选字段 peerNow（时钟偏移校正）：既有形状校验全部通过之后才看它。非负安全整数才
+  // 带出；其余（缺键 / 浮点 / 字符串 / 负数 / 超出安全整数）静默丢弃、页不判畸形——
+  // 旧子节点不带这个字段，个别的坏值不值得让整页失败
+  const rawPeerNow = candidate.peerNow;
+  if (typeof rawPeerNow === 'number' && Number.isSafeInteger(rawPeerNow) && rawPeerNow >= 0) {
+    page.peerNow = rawPeerNow;
+  }
+  return { ok: true, page };
 }
 
 /** session.send 应答解析结果：形状不成形 → code 恒为 'malformed'（RPC 失败不走这里）。 */

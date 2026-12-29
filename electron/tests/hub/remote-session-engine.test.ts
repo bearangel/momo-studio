@@ -1794,6 +1794,52 @@ describe('syncForward 基本形状', () => {
   });
 });
 
+describe('对端时钟偏移（peerNow − 往返中点，时钟偏移校正）', () => {
+  it('replicate 收到的 peerOffsetMs 恰等于 peerNow − 往返中点', async () => {
+    const h = createHarness({
+      bindings: [makeBinding({ lastRemoteSeq: 0, historyExhausted: false })],
+    });
+    // 空页（无进展）：本轮 now() 只被请求路径调用两次，回合末不再读时钟
+    h.hubRequest.mockResolvedValueOnce({ ...makePage([], { hasMore: false }), peerNow: 82_707 });
+    // 脚本两次：t0 = 5_000（请求前）、t1 = 5_400（应答成功且绑定核对通过后）
+    // 中点 = round((5_000 + 5_400) / 2) = 5_200 → 82_707 − 5_200 = 77_507
+    const nowSpy = vi.mocked(h.ports.now);
+    nowSpy.mockImplementationOnce(() => 5_000).mockImplementationOnce(() => 5_400);
+
+    await h.engine.syncForward('s-1');
+
+    expect(h.replicate).toHaveBeenCalledTimes(1);
+    expect(h.replicate.mock.calls[0]![2]).toEqual({ firstSync: true, peerOffsetMs: 77_507 });
+    expect(nowSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('应答不带 peerNow（旧子节点）→ peerOffsetMs 为 undefined', async () => {
+    const h = createHarness();
+    h.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false }));
+
+    await h.engine.syncForward('s-1');
+
+    expect(h.replicate).toHaveBeenCalledTimes(1);
+    const optsArg = h.replicate.mock.calls[0]![2];
+    expect(optsArg).toEqual({ firstSync: true });
+    expect(optsArg.peerOffsetMs).toBeUndefined();
+  });
+
+  it('t0 / t1 只包住 hubRequest：成功轮 now() 恰两次，失败轮（hubRequest 抛）不调第二次', async () => {
+    // 成功轮：请求前、成功后各一次（空页无进展，回合末不读时钟）
+    const success = createHarness();
+    success.hubRequest.mockResolvedValueOnce(makePage([], { hasMore: false }));
+    await success.engine.syncForward('s-1');
+    expect(vi.mocked(success.ports.now)).toHaveBeenCalledTimes(2);
+
+    // 失败轮：只有请求前的一次 t0，应答没成功不取 t1
+    const failed = createHarness();
+    failed.hubRequest.mockRejectedValueOnce(new Error('连接被重置'));
+    await failed.engine.syncForward('s-1');
+    expect(vi.mocked(failed.ports.now)).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('syncForward 多页', () => {
   it('hasMore:true 连续拉直到 false：afterSeq 逐页推进、firstSync 整轮一致、afterRound 并集一次', async () => {
     const h = createHarness({

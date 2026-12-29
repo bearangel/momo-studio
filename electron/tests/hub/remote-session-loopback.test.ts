@@ -94,7 +94,7 @@ import {
   __resetMirrorBufferForTest,
   createRemoteSessionEnginePorts,
 } from '../../src/main/hub/remote-session-engine-ports';
-import { replicateEvents, type ReplicatorPorts } from '../../src/main/hub/remote-session-replicator';
+import { replicateEvents, type ReplicateOptions, type ReplicatorPorts } from '../../src/main/hub/remote-session-replicator';
 import { RpcRemoteError } from '../../src/main/hub/client';
 import { SESSION_EVENTS_PAGE_MAX, SESSION_RPC, type SessionEventsRes } from '../../src/main/hub/session-wire';
 import { createHubDelegationSettingsStore } from '../../src/main/hub/delegation-settings';
@@ -525,7 +525,11 @@ function makeLoopback(
     ownProtoVer: () => opts.ownProtoVer ?? '1.15.0',
     now: () => Date.now() + clock.ms,
     // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 九成员）
-    replicate: (binding: Parameters<typeof replicateEvents>[0], page: SessionEventsRes, opts: { firstSync: boolean }) =>
+    replicate: (
+      binding: Parameters<typeof replicateEvents>[0],
+      page: SessionEventsRes,
+      opts: ReplicateOptions,
+    ) =>
       replicateEvents(binding, page, opts, {
         getMessage: mem.getMessage,
         insertMessage: mem.insertMessage,

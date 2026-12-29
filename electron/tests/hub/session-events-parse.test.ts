@@ -6,6 +6,8 @@
 //   - eventType 任意非空字符串都接受（未知类型向前兼容）
 //   - 消息头 source 缺键或不在并集里 → 归一为非 hub（local）
 //   - 消息头 bodyTruncated 布尔或缺失合法（true / false 都原样保留）、其它类型（含 null）→ malformed（hub 1.15 任务 4）
+//   - 可选字段 peerNow（子节点装配完这一页后的时钟，时钟偏移校正）：非负安全整数才带出，
+//     其余（浮点 / 字符串 / 负数 / 超出安全整数）静默丢弃、页不判畸形
 import { describe, expect, it } from 'vitest';
 import {
   parseSessionEventsResponse,
@@ -150,6 +152,25 @@ describe('parseSessionEventsResponse 合法输入', () => {
       expect(parsed.page.messages[0]?.source).toBe('local');
       expect(parsed.page.messages[1]?.source).toBe('local');
     }
+  });
+});
+
+describe('peerNow（对端时钟，时钟偏移校正）', () => {
+  it('peerNow 是非负安全整数 → 带出', () => {
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 1_700_000_000_000 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(1_700_000_000_000);
+  });
+
+  it.each([
+    ['浮点数', 1.5],
+    ['字符串', '1700000000000'],
+    ['负数', -1],
+    ['超出安全整数', Number.MAX_SAFE_INTEGER + 1],
+  ])('peerNow 是%s → 丢弃且不判畸形', (_label, bad) => {
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: bad });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect('peerNow' in parsed.page).toBe(false);
   });
 });
 
