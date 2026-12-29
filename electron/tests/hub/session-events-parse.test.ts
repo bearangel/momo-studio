@@ -201,7 +201,9 @@ describe('peerNow（对端时钟，时钟偏移校正）', () => {
     ['负数', -1],
     ['超出安全整数', Number.MAX_SAFE_INTEGER + 1],
   ])('peerNow 是%s → 丢弃且不判畸形', (_label, bad) => {
-    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: bad });
+    // 用无头空页：页内有头时 1.5 / -1 会被一致性闸先丢掉，删掉类型 / 下界检查这两例也不再红
+    //（闸的锁在上一组）；空页让每例只考自己那一道检查
+    const parsed = parseSessionEventsResponse({ events: [], messages: [], agents: [], hasMore: false, peerNow: bad });
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect('peerNow' in parsed.page).toBe(false);
   });

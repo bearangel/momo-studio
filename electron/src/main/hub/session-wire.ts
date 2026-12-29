@@ -283,9 +283,8 @@ export function parseSessionEventsResponse(raw: unknown): ParsedSessionEvents {
     //（peerNow 在装配结束时取）——任一头晚于它说明这个值不自洽（时钟回拨 / 伪造），
     // 按「无偏移」处理：静默丢弃该字段、页不判畸形。真实的大时差不受影响（头的时刻
     // 都在装配时刻之前）。
-    const peerNow = rawPeerNow;
-    if (messages.every((head) => head.createdAt <= peerNow)) {
-      page.peerNow = peerNow;
+    if (messages.every((head) => head.createdAt <= rawPeerNow)) {
+      page.peerNow = rawPeerNow;
     }
   }
   return { ok: true, page };
