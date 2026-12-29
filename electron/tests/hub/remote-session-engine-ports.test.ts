@@ -268,8 +268,8 @@ describe('replicate：镜像专用缓冲与推送', () => {
       hasMore: false,
       pageMaxSeq: 0,
     };
-    // 端口把 opts 原样传给 replicateEvents：带 peerOffsetMs 时走「游标只看镜像行」的
-    // 分支（选型看键在不在，偏移 0 也算带）
+    // 端口把 opts 原样传给 replicateEvents：peerOffsetMs 不是 undefined 时走「游标只看
+    // 镜像行」的分支（选型看值是不是 undefined，键恒在；偏移 0 也算带）
     ports.replicate(binding, page, { firstSync: false, peerOffsetMs: 0 });
     // 6_000 > 镜像游标 5_000 → 原样落库；若游标混入本地行（9_000）会被钳成 9_001
     expect(getMessage('m-cursor')!.createdAt).toBe(6_000);

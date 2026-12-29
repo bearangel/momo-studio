@@ -162,6 +162,12 @@ describe('peerNow（对端时钟，时钟偏移校正）', () => {
     if (parsed.ok) expect(parsed.page.peerNow).toBe(1_700_000_000_000);
   });
 
+  it('peerNow 为 0 → 带出（下界：非负安全整数含 0）', () => {
+    const parsed = parseSessionEventsResponse({ ...validPage(), peerNow: 0 });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.page.peerNow).toBe(0);
+  });
+
   it.each([
     ['浮点数', 1.5],
     ['字符串', '1700000000000'],

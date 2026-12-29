@@ -1825,6 +1825,22 @@ describe('对端时钟偏移（peerNow − 往返中点，时钟偏移校正）'
     expect(optsArg.peerOffsetMs).toBeUndefined();
   });
 
+  it('应答 peerNow 畸形（1.5）→ 经解析器丢弃 → replicate 收到的 peerOffsetMs 为 undefined', async () => {
+    const h = createHarness();
+    // 合法页 + 畸形 peerNow：走真实解析器——非负安全整数才带出，1.5 被静默丢弃、页不判畸形
+    h.hubRequest.mockResolvedValueOnce({ ...makePage([], { hasMore: false }), peerNow: 1.5 });
+
+    await h.engine.syncForward('s-1');
+
+    expect(h.replicate).toHaveBeenCalledTimes(1);
+    const [, pageArg, optsArg] = h.replicate.mock.calls[0]!;
+    // 解析器丢弃：复制器收到的页上没有 peerNow 键
+    expect('peerNow' in pageArg).toBe(false);
+    // 引擎对不带 peerNow 的页不下传偏移
+    expect(optsArg).toEqual({ firstSync: true });
+    expect(optsArg.peerOffsetMs).toBeUndefined();
+  });
+
   it('t0 / t1 只包住 hubRequest：成功轮 now() 恰两次，失败轮（hubRequest 抛）不调第二次', async () => {
     // 成功轮：请求前、成功后各一次（空页无进展，回合末不读时钟）
     const success = createHarness();

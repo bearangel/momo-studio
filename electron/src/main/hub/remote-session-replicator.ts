@@ -106,7 +106,8 @@ export function replicateEvents(
   // 时间钳制的游标每次调用重算一次；firstSync 时不用它（换算后的对端时间直接落库）。
   // 带 peerOffsetMs（时钟偏移校正，设计附录 C）时只看镜像行（source='hub'）——本机行的
   // created_at 与换算后的对端时间不同帧，混进游标会把换算后的行全部钳到本机行之后；
-  // 不带时维持旧规则（全会话最大值）。选型看键在不在，不看数值真值（peerOffsetMs: 0 也算带）。
+  // 不带时维持旧规则（全会话最大值）。选型看值是不是 undefined（键恒在，引擎恒传这个键、
+  // 旧对端的值是 undefined），不看数值真值（peerOffsetMs: 0 也算带）。
   const hasPeerOffset = opts.peerOffsetMs !== undefined;
   let cursor = opts.firstSync
     ? 0
