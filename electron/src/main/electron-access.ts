@@ -13,7 +13,7 @@
 // 子进程可达的共享模块禁止顶层 import 'electron'，须经 loadElectronApis()
 // 惰性取用并处理不可用降级。回归锁：tests/agent/runtime-child-electron-isolation.test.ts。
 
-import type { App, NativeImage } from 'electron';
+import type { App, Menu, NativeImage, Tray } from 'electron';
 
 /** webContents 的结构性子集（browser/ipc.ts WebContentsLike 同型——注入友好） */
 export interface WebContentsLike {
@@ -30,8 +30,11 @@ export interface IpcMainLike {
   handle<A extends unknown[]>(channel: string, listener: (event: unknown, ...args: A) => unknown): void;
 }
 
-/** app 的结构性子集（消费方用 getPath / isPackaged 与生命周期 on()；真实 App 满足） */
-export type AppLike = Pick<App, 'getPath' | 'on' | 'isPackaged'>;
+/**
+ * app 的结构性子集（消费方用 getPath / on / off / isPackaged 与生命周期 on()；
+ * 真实 App 满足）。off 供托盘焦点退订用（spec 2026-12-29-system-tray Task 11）。
+ */
+export type AppLike = Pick<App, 'getPath' | 'on' | 'off' | 'isPackaged'>;
 
 /** nativeImage 模块的结构性子集（托盘图标加载用；真实 electron 的 nativeImage 满足） */
 export interface NativeImageApiLike {
@@ -46,6 +49,10 @@ export interface ElectronApis {
   BrowserWindow: BrowserWindowLike;
   ipcMain: IpcMainLike;
   nativeImage: NativeImageApiLike;
+  /** 托盘装配用（spec 2026-12-29-system-tray Task 11）：真实 electron 的 Tray 类（实例面满足 tray-types 的 TrayPort） */
+  Tray: typeof Tray;
+  /** 托盘菜单构建用（同上）：真实 electron 的 Menu 类 */
+  Menu: typeof Menu;
 }
 
 /** 缓存结果：require 同步且模块级缓存，但避免每条 stream chunk 重复走 try/catch */

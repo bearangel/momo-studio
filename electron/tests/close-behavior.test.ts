@@ -12,6 +12,7 @@ import {
   resolveWindowClose,
   resolveCloseBehavior,
   resolveCloseAction,
+  resolveCloseDecisionPlatform,
   __resetCloseBehaviorForTest,
   type CloseBehaviorDeps,
 } from '../src/main/close-behavior';
@@ -61,9 +62,11 @@ function makeFakeWindow(
 }
 
 type SpyFn = ReturnType<typeof vi.fn>;
-/** 假 deps（vi.fn() 记录调用；platform / 行为 / 托盘可用性可覆盖） */
+/** 假 deps（vi.fn() 记录调用；platform / 行为 / 托盘可用性 / 决策平台覆盖可改） */
 function makeDeps(
-  over: Partial<Pick<CloseBehaviorDeps, 'platform' | 'isTrayAvailable' | 'getBehavior'>> = {},
+  over: Partial<
+    Pick<CloseBehaviorDeps, 'platform' | 'decisionPlatform' | 'isTrayAvailable' | 'getBehavior'>
+  > = {},
 ) {
   return {
     platform: ('win32' as NodeJS.Platform),
@@ -348,5 +351,45 @@ describe('close-behavior', () => {
       ok: false,
     });
     expect(calls).toEqual([]);
+  });
+});
+
+// === resolveCloseDecisionPlatform（Ruling R-9：仅验收用的决策平台覆盖）===
+// macOS 上关闭恒隐藏、询问卡永不出现——没有这个覆盖，关闭询问 / 缩回 / 退出的
+// 整套决策流在交给 Windows 负责人之前零真机验证。覆盖只改 resolveCloseAction
+// 的 platform 输入；hideToTray / bringToFront 的平台分支仍用真实 platform。
+describe('resolveCloseDecisionPlatform（Ruling R-9）', () => {
+  it('合法值覆盖：win32 / linux / darwin 原样返回', () => {
+    expect(resolveCloseDecisionPlatform('win32', 'darwin')).toBe('win32');
+    expect(resolveCloseDecisionPlatform('linux', 'darwin')).toBe('linux');
+    expect(resolveCloseDecisionPlatform('darwin', 'win32')).toBe('darwin');
+  });
+
+  it('非法值 / undefined / 空串 / 大小写不符 → 回落 fallback', () => {
+    expect(resolveCloseDecisionPlatform(undefined, 'darwin')).toBe('darwin');
+    expect(resolveCloseDecisionPlatform('bogus', 'win32')).toBe('win32');
+    expect(resolveCloseDecisionPlatform('', 'linux')).toBe('linux');
+    expect(resolveCloseDecisionPlatform('WIN32', 'darwin')).toBe('darwin');
+  });
+
+  it('decisionPlatform=win32 + platform=darwin + behavior=tray → 决策 hide 且窗口序列里没有 setSkipTaskbar', () => {
+    // 决策按 win32 走「tray → hide」；缩回动作按真实 darwin 平台（hide 不动任务栏）
+    const deps = makeDeps({
+      platform: 'darwin',
+      decisionPlatform: 'win32',
+      getBehavior: vi.fn((): CloseBehavior => 'tray'),
+    });
+    installCloseBehavior(deps);
+    const { win, calls, send } = makeFakeWindow();
+    const ev = { preventDefault: vi.fn() };
+
+    handleWindowClose(win, ev);
+
+    expect(ev.preventDefault).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['hide']);
+    expect(calls.some((c) => c.startsWith('setSkipTaskbar'))).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect(deps.quit).not.toHaveBeenCalled();
+    expect(deps.saveBehavior).not.toHaveBeenCalled();
   });
 });

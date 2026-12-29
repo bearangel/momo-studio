@@ -15,9 +15,17 @@ import type { CloseBehavior } from './settings/crud';
 /** 关闭决策：缩回托盘 / 直接退出 / 弹询问 */
 export type CloseAction = 'hide' | 'quit' | 'prompt';
 
-/** 关闭协调器的环境依赖（装配任务注入；测试用 vi.fn() 替身） */
+/**
+ * 关闭协调器的环境依赖（装配任务注入；测试用 vi.fn() 替身）。
+ * decisionPlatform（Ruling R-9）：仅验收用的「关闭决策平台」覆盖——macOS 上关闭
+ * 恒隐藏、询问卡永不出现，没有它整套询问 / 缩回 / 退出决策流在交给 Windows
+ * 负责人之前零真机验证。只作为 resolveCloseAction 的 platform 输入，缺省等于
+ * platform；hideToTray / bringToFront 的平台分支仍用真实 platform（行为面不随
+ * 验收覆盖漂移）。
+ */
 export interface CloseBehaviorDeps {
   platform: NodeJS.Platform;
+  decisionPlatform?: NodeJS.Platform;
   isTrayAvailable(): boolean;
   getBehavior(): CloseBehavior;
   saveBehavior(b: CloseBehavior): void;
@@ -42,6 +50,19 @@ let seq = 0;
 export function resolveCloseBehavior(value: unknown): CloseBehavior {
   if (value === 'ask' || value === 'tray' || value === 'quit') return value;
   return 'ask';
+}
+
+/**
+ * 决策平台解析（Ruling R-9）：环境变量 MOMO_CLOSE_DECISION_PLATFORM 显式给出
+ * 'win32' | 'linux' | 'darwin' 之一时返回它，否则（缺省 / 非法值 / 大小写不符）
+ * 回落 fallback。仅装配（index.ts boot）调用——决策平台在启动时定型一次。
+ */
+export function resolveCloseDecisionPlatform(
+  value: string | undefined,
+  fallback: NodeJS.Platform,
+): NodeJS.Platform {
+  if (value === 'win32' || value === 'linux' || value === 'darwin') return value;
+  return fallback;
 }
 
 /**
@@ -93,7 +114,7 @@ export function handleWindowClose(win: WindowPort, ev: { preventDefault(): void 
   let action: CloseAction;
   try {
     action = resolveCloseAction({
-      platform: deps.platform,
+      platform: deps.decisionPlatform ?? deps.platform,
       behavior: resolveCloseBehavior(deps.getBehavior()),
       trayAvailable: deps.isTrayAvailable(),
     });
