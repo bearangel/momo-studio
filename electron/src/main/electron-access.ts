@@ -36,6 +36,8 @@ export type AppLike = Pick<App, 'getPath' | 'on' | 'isPackaged'>;
 /** nativeImage 模块的结构性子集（托盘图标加载用；真实 electron 的 nativeImage 满足） */
 export interface NativeImageApiLike {
   createFromPath(path: string): NativeImage;
+  // 判空说明：isEmpty() 是 NativeImage 实例的方法（nativeImage 模块对象上没有）——
+  // createFromPath 对缺失 / 不可读的路径不抛、返回空图，调用方在实例上 isEmpty() 判定 fail-fast。
 }
 
 /** electron 主进程 API 子集（结构性类型——生产真件与测试假件共用同一契约） */
@@ -66,7 +68,7 @@ export function __setElectronApisForTest(apis: Partial<ElectronApis> | null): vo
  *
  * 返回 Partial：调用方按需解构并自行判空降级（`const { BrowserWindow } =
  * loadElectronApis(); if (!BrowserWindow) return;`）。三种环境语义：
- * - 主进程（真实 Electron）：返回内建模块，三 API 齐备
+ * - 主进程（真实 Electron）：返回内建模块，四 API 齐备
  * - dev 子进程：electron npm 包导出二进制路径字符串 → 判非对象 → 空 Partial
  * - 打包子进程 / 测试未注入：require 抛 MODULE_NOT_FOUND → 空 Partial
  */

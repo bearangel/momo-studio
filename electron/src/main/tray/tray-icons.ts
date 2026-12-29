@@ -45,7 +45,13 @@ export function loadTrayImages(platform: NodeJS.Platform, dir: string): Record<T
     throw new Error('nativeImage 不可用（electron API 未就绪），无法加载托盘图标');
   }
   const load = (image: TrayImage): NativeImage => {
-    const img = nativeImage.createFromPath(path.join(dir, trayIconFileName(image, platform)));
+    const file = path.join(dir, trayIconFileName(image, platform));
+    const img = nativeImage.createFromPath(file);
+    // createFromPath 对缺失 / 不可读 / 非法路径不抛、返回空图（Electron 文档口径）——
+    // 不判空托盘就会带着空白图标起来；这是打包版资源缺失时唯一的运行时防线
+    if (img.isEmpty()) {
+      throw new Error(`托盘图标文件缺失或无法读取：${file}`);
+    }
     if (platform === 'darwin') img.setTemplateImage(true);
     return img;
   };

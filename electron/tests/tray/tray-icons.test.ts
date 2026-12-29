@@ -13,7 +13,6 @@ import path from 'node:path';
 import type { NativeImage } from 'electron';
 import { resolveTrayIconDir, trayIconFileName, loadTrayImages } from '../../src/main/tray/tray-icons';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
-import type { TrayImage } from '../../src/main/tray/tray-types';
 
 /** 本测试文件在 electron/tests/tray/，向上两层即 electron/（锁资源与 dev 解析共用） */
 const ELECTRON_ROOT = path.resolve(__dirname, '..', '..');
@@ -40,6 +39,10 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
  * 宽 4 字节 + 高 4 字节（大端），即文件字节 16–23。
  */
 function readPngSize(buf: Buffer): { width: number; height: number } {
+  // IHDR 紧跟签名（字节 12–16），偏移表才算得对
+  if (buf.subarray(12, 16).toString('ascii') !== 'IHDR') {
+    throw new Error('PNG 首块不是 IHDR——偏移约定失效');
+  }
   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
 }
 
@@ -77,17 +80,23 @@ describe('资源锁：8 个 PNG', () => {
       const buf = readFileSync(file);
       // PNG 签名
       expect(buf.subarray(0, 8).equals(PNG_SIGNATURE), `${name} 不是 PNG（签名不符）`).toBe(true);
-      // IHDR 尺寸（字节 16–23）
+      // IHDR 尺寸（字节 16–23；readPngSize 内部先核对字节 12–16 是 'IHDR'）
       const { width, height } = readPngSize(buf);
       expect(width, `${name} 宽`).toBe(expected);
       expect(height, `${name} 高`).toBe(expected);
+      // IHDR colorType = 6（RGBA）——生成物必须带 alpha 通道
+      expect(buf[25], `${name} IHDR colorType 应为 6（RGBA）`).toBe(6);
     }
   });
 });
 
-/** 记录调用的 nativeImage 假件：记录 setTemplateImage 的全部实参 */
+/** 记录调用的 nativeImage 假件：记录 setTemplateImage 的全部实参；empty 模拟空图（缺失 / 不可读路径的真实形态） */
 class FakeNativeImage {
   readonly templateCalls: boolean[] = [];
+  constructor(private readonly empty = false) {}
+  isEmpty(): boolean {
+    return this.empty;
+  }
   setTemplateImage(isTemplate: boolean): void {
     this.templateCalls.push(isTemplate);
   }
@@ -146,5 +155,20 @@ describe('loadTrayImages', () => {
   it('nativeImage 不可用时抛错（fail fast，不让托盘带着空图标起来）', () => {
     __setElectronApisForTest({}); // electron API 未就绪的形态
     expect(() => loadTrayImages('darwin', '/icons')).toThrow(/nativeImage/);
+  });
+
+  it('空图 fail-fast：目录 / 文件缺失时抛带路径的中文错误，不静默返回空图', () => {
+    // 真实 electron 的 createFromPath 对缺失 / 不可读路径不抛、返回空图——假件模拟该形态
+    const fake = new FakeNativeImage(true);
+    __setElectronApisForTest({
+      nativeImage: { createFromPath: () => fake as unknown as NativeImage },
+    });
+    expect(() => loadTrayImages('darwin', '/missing/dir')).toThrow(
+      '托盘图标文件缺失或无法读取：/missing/dir/tray-template.png',
+    );
+    // 非 darwin 平台同防（文件名不同）
+    expect(() => loadTrayImages('win32', '/missing/dir')).toThrow(
+      '托盘图标文件缺失或无法读取：/missing/dir/tray.png',
+    );
   });
 });

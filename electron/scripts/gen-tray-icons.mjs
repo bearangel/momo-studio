@@ -132,11 +132,17 @@ function hexToRgb(hex) {
   return { r: (n >> 16) & 0xff, g: (n >> 8) & 0xff, b: n & 0xff };
 }
 
-// 15 分钟兜底：任何挂起都不该让进程永不退出
+/** 临时 userData 清理：幂等（force + 已删不报错）；app.exit() 不发 will-quit，每条出口都要显式调 */
+function cleanupTempUserData() {
+  try { rmSync(tempUserData, { recursive: true, force: true }); } catch { /* 尽力而为 */ }
+}
+
+// 2 分钟兜底：脚本正常约 10 秒；任何挂起都不该让进程永不退出
 const hardTimer = setTimeout(() => {
   console.error('[gen-tray-icons] 超时未完成，强制退出');
+  cleanupTempUserData();
   app.exit(1);
-}, 15 * 60_000);
+}, 2 * 60_000);
 hardTimer.unref?.();
 
 // 受限环境排障：任何子进程 / 渲染进程异常与生命周期事件都留痕
@@ -148,9 +154,13 @@ app.on('render-process-gone', (_e, _wc, details) => {
 });
 process.on('uncaughtException', (err) => {
   console.error('[gen-tray-icons] uncaughtException:', err);
+  cleanupTempUserData();
+  app.exit(1);
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[gen-tray-icons] unhandledRejection:', reason);
+  cleanupTempUserData();
+  app.exit(1);
 });
 // 关键：window-all-closed 无监听时 Electron 的默认行为是退出 app——本脚本在
 // renderPng 之间 destroy 旧窗口，会触发「无窗口」而把生成循环掐断，必须阻止。
@@ -170,18 +180,21 @@ app.whenReady().then(async () => {
       }
     }
     clearTimeout(hardTimer);
+    cleanupTempUserData();
     app.quit();
   } catch (err) {
     console.error('[gen-tray-icons] 生成失败：', err);
     clearTimeout(hardTimer);
+    cleanupTempUserData();
     app.exit(1);
   }
 }).catch((err) => {
   console.error('[gen-tray-icons] app.whenReady 失败：', err);
+  cleanupTempUserData();
   app.exit(1);
 });
 
 app.on('will-quit', () => {
-  // 清理临时 userData（尽力而为）
-  try { rmSync(tempUserData, { recursive: true, force: true }); } catch { /* 尽力而为 */ }
+  // 兜底（幂等）——正常 / 失败出口已各自清理过
+  cleanupTempUserData();
 });
