@@ -8,7 +8,7 @@
 
 ## [未发布] — 远端会话 hub 1.15 配套（alpha.109 打包；2026-12-27 / 28）
 
-依据 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md` 与 `docs/plans/2026-12-27-remote-session-hub-1.15.md`（studio 分支 `feat/remote-session-hub-1.15`；hub 侧的改动在 momo-hub 仓的本地分支 `feat/session-rpc-1.15`，协议 1.15.0，未发版）。
+依据 `docs/specs/2026-12-27-remote-session-hub-1.15-design.md` 与 `docs/plans/2026-12-27-remote-session-hub-1.15.md`（studio 分支 `feat/remote-session-hub-1.15`；hub 侧的改动已快进合入 momo-hub 仓的 main（`cffcf06`，2026-12-29 推送），协议 1.15.0，未发版（无 tag、版本号仍 0.7.7））。
 
 ### 改动
 
@@ -40,7 +40,7 @@
 
 ### 已知限制与待负责人
 
-- **hub 未发版、studio 未升 pin**：studio 节点在 hello 里报 1.14.0，引擎按自身版本不发 `session.*`——远端会话只能看旧里程碑行、不能直发；外派未结束任务仍可经 `task.steer` 发补充指令（与现行 main 持平）。**合并进 main 不等于发版——pin 升级前从 main 打的 alpha 包就是这个形态**；hub 0.7.8 的发版与 pin 升级最好同批落地，由负责人安排。
+- **hub 已合入 main 但未发版、studio 未升 pin**：hub main 已是协议 1.15.0（`cffcf06`），但没有 `v0.7.8` 的版本号提交与 tag；studio 节点在 hello 里报 1.14.0，引擎按自身版本不发 `session.*`——远端会话只能看旧里程碑行、不能直发；外派未结束任务仍可经 `task.steer` 发补充指令（与现行 main 持平）。**合并进 main 不等于发版——pin 升级前从 main 打的 alpha 包就是这个形态**；hub 0.7.8 的发版与 pin 升级最好同批落地，由负责人安排。
 - **打包 `2.1.0-alpha.109`、快进合入 main（2026-12-29）**：合并门禁在打包树上取数（`39ff91db` + 三处版本号，2026-12-29；先重建 `electron/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 863 文件 / 11005 用例〔860 文件 / 10981 用例通过，3 文件 / 24 用例跳过；零失败〕；renderer 338 文件 / 5774 用例全绿；导入环 `38 / 8 / 3 / 2`；真实库只读核对前后一致、无孤儿 worker——与最终门禁逐项相同。
 - **hub 的 WS 上限 1 → 4 MiB 是安全参数变化**（hub 仓 CHANGELOG 0.7.8 已点名），请负责人知悉。
 - 「studio 请求超时恒高于 hub 转发超时」只对协议缺省值成立；余量 60 秒盖不到更慢的链路（studio 先超时——不推进游标、下轮重试，安全）。
