@@ -16,6 +16,13 @@ import { notifyExecutor } from '../task/executor';
 // 后对全部尚未预置的工作空间补位（永不上抛，失败只 warn、不改变 handler 应答语义）
 import { ensureShanhaiTeamsForReadyWorkspaces } from '../agent/preset-team-bootstrap';
 
+/**
+ * settings:updateGlobal 的 closeBehavior 枚举白名单（spec 2026-12-29 系统托盘 §5.6，Task 9）。
+ * 校验只做在 IPC 边界（信任边界外）：updateGlobalSettings 是 37 处调用的单一写者、
+ * 类型已约束，不加校验（控制者裁定 2）。
+ */
+const VALID_CLOSE_BEHAVIORS: ReadonlySet<string> = new Set(['ask', 'tray', 'quit']);
+
 /** 注册 settings 命名空间 IPC handlers */
 export function registerSettingsIpc(): void {
   ipcMain.handle('settings:getGlobal', () => {
@@ -23,6 +30,18 @@ export function registerSettingsIpc(): void {
   });
 
   ipcMain.handle('settings:updateGlobal', async (_event, patch) => {
+    // closeBehavior 枚举校验（Task 9）：仅当 patch 是对象且带自有键 closeBehavior 时校验，
+    // null / 非对象 / 不带该键走既有路径。Error message 经 Electron invoke 拒绝传回渲染层。
+    if (
+      patch !== null &&
+      typeof patch === 'object' &&
+      Object.prototype.hasOwnProperty.call(patch, 'closeBehavior')
+    ) {
+      const closeBehavior = (patch as { closeBehavior?: unknown }).closeBehavior;
+      if (typeof closeBehavior !== 'string' || !VALID_CLOSE_BEHAVIORS.has(closeBehavior)) {
+        throw new Error('closeBehavior 只支持 ask / tray / quit');
+      }
+    }
     updateGlobalSettings(patch);
     // 并发上限变更 → 立即评估补充放行（spec §9 边界表）
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'maxConcurrentTasks')) {
