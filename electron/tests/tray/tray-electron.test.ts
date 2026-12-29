@@ -15,6 +15,8 @@ class FakeTray {
   /** 构造入参（创建用的图）与 setImage 依序混排 */
   readonly images: unknown[] = [];
   /** 方法调用记录（setToolTip(...) / setImage / on(click) …） */
+  /** 已注册的事件回调（trigger 用——click 唤窗路径的驱动入口） */
+  readonly handlers: Record<string, () => void> = {};
   readonly calls: string[] = [];
   constructor(image: unknown) {
     this.images.push(image);
@@ -33,11 +35,18 @@ class FakeTray {
   popUpContextMenu(_menu: unknown): void {
     this.calls.push('popUpContextMenu');
   }
-  on(event: string): void {
+  on(event: string, fn: () => void): void {
     this.calls.push(`on(${event})`);
+    this.handlers[event] = fn;
   }
   destroy(): void {
     this.calls.push('destroy');
+  }
+  /** 触发已注册的事件回调（未注册即抛） */
+  trigger(event: 'click' | 'right-click'): void {
+    const fn = this.handlers[event];
+    if (!fn) throw new Error(`FakeTray 未注册 ${event} 回调`);
+    fn();
   }
 }
 
@@ -62,6 +71,8 @@ const appOn = vi.fn((event: string, cb: (...args: unknown[]) => void) => {
 const appOff = vi.fn((event: string) => {
   offEvents.push(event);
 });
+/** app.focus 的假件（R-22：darwin 唤回窗口后显式激活应用） */
+const appFocus = vi.fn();
 
 /** 注入 electron API 假件（Tray 构造可换成爆炸版） */
 function injectApis(trayCtor: unknown = FakeTray): void {
@@ -72,12 +83,14 @@ function injectApis(trayCtor: unknown = FakeTray): void {
   FakeTray.instances = [];
   appOn.mockClear();
   appOff.mockClear();
+  appFocus.mockClear();
   __setElectronApisForTest({
     // AppLike.on 是全量事件重载——假件按结构松配，显式转换（先例 tray-icons 的 as unknown as NativeImage）
     app: {
       isPackaged: false,
       on: appOn,
       off: appOff,
+      focus: appFocus,
       getPath: vi.fn((): string => '/tmp/fake-userData'),
     } as unknown as AppLike,
     Tray: trayCtor as typeof Tray,
@@ -100,11 +113,34 @@ function injectApis(trayCtor: unknown = FakeTray): void {
   });
 }
 
-/** createSystemTray 的装配依赖（vi.fn 记录） */
-function makeDeps(): { getMainWindow: ReturnType<typeof vi.fn>; quit: ReturnType<typeof vi.fn> } {
+/** createSystemTray 的装配依赖（vi.fn 记录；主窗口默认给假窗口——click 唤窗路径用） */
+function makeDeps(): {
+  getMainWindow: ReturnType<typeof vi.fn>;
+  quit: ReturnType<typeof vi.fn>;
+  fakeWin: {
+    show: ReturnType<typeof vi.fn>;
+    focus: ReturnType<typeof vi.fn>;
+  };
+} {
+  const fakeWin = {
+    isFocused: vi.fn((): boolean => false),
+    isMinimized: vi.fn((): boolean => false),
+    restore: vi.fn(),
+    show: vi.fn(),
+    hide: vi.fn(),
+    focus: vi.fn(),
+    setSkipTaskbar: vi.fn(),
+    isDestroyed: vi.fn((): boolean => false),
+    webContents: {
+      send: vi.fn(),
+      isDestroyed: vi.fn((): boolean => false),
+      isCrashed: vi.fn((): boolean => false),
+    },
+  };
   return {
-    getMainWindow: vi.fn((): BrowserWindow | null => null),
+    getMainWindow: vi.fn((): BrowserWindow | null => fakeWin as unknown as BrowserWindow),
     quit: vi.fn(),
+    fakeWin: { show: fakeWin.show, focus: fakeWin.focus },
   };
 }
 
@@ -209,5 +245,41 @@ describe('createSystemTray', () => {
     expect(template[0]!.label).toBe('退出 Momo Studio');
     template[0]!.click!();
     expect(winDeps!.quit).toHaveBeenCalledTimes(1);
+  });
+
+  // === 唤窗路径显式激活应用（Ruling R-22，验收缺陷 D1）===
+  it('darwin：托盘 click → show / focus 之后 app.focus({ steal: true }) 被调恰一次', () => {
+    withPlatform('darwin', () => {
+      const deps = makeDeps();
+      const controller = createSystemTray(deps);
+      expect(controller).not.toBeNull();
+
+      FakeTray.instances[0]!.trigger('click');
+
+      // bringToFront 真实序列：show + focus（非最小化，无 restore）
+      expect(deps.fakeWin.show).toHaveBeenCalledTimes(1);
+      expect(deps.fakeWin.focus).toHaveBeenCalledTimes(1);
+      // 显式激活应用：恰一次、参数 { steal: true }、在窗口 focus 之后
+      expect(appFocus).toHaveBeenCalledTimes(1);
+      expect(appFocus).toHaveBeenCalledWith({ steal: true });
+      expect(appFocus.mock.invocationCallOrder[0]).toBeGreaterThan(
+        deps.fakeWin.focus.mock.invocationCallOrder[0]!,
+      );
+    });
+  });
+
+  it('win32：托盘 click → show / focus 被调，app.focus 不被调', () => {
+    withPlatform('win32', () => {
+      const deps = makeDeps();
+      const controller = createSystemTray(deps);
+      expect(controller).not.toBeNull();
+
+      FakeTray.instances[0]!.trigger('click');
+
+      expect(deps.fakeWin.show).toHaveBeenCalledTimes(1);
+      expect(deps.fakeWin.focus).toHaveBeenCalledTimes(1);
+      // 非 darwin 不激活应用（win32 点击任务栏/托盘本就切前台）
+      expect(appFocus).not.toHaveBeenCalled();
+    });
   });
 });

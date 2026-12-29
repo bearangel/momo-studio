@@ -15,12 +15,26 @@ import { logger } from '../logger';
 import { bringToFront } from '../window-visibility';
 import { createTrayController } from './tray-controller';
 import type { TrayController, TrayControllerDeps } from './tray-controller';
+import type { WindowPort } from './tray-types';
 import { loadTrayImages, resolveTrayIconDir } from './tray-icons';
 
 /** 系统托盘装配依赖：主窗口解析与退出（由 main/index.ts 注入） */
 export interface SystemTrayDeps {
   getMainWindow(): BrowserWindow | null;
   quit(): void;
+}
+
+/**
+ * 把窗口带到前台；darwin 上再显式激活应用——托盘点击 / second-instance /
+ * activate 都不自动激活，BrowserWindow.show()/focus() 只管窗口不管应用
+ * （设计 §5.6；验收缺陷 D1：托盘左键恢复后窗口可见但应用不在前台）。
+ * 三条「带回前台」路径统一走这里；electron API 未就绪时降级为只带回窗口。
+ * 参数取 tray-types 的端口面（与 window-visibility 同口径）。
+ */
+export function bringToFrontActivated(win: WindowPort): void {
+  bringToFront(win, process.platform);
+  if (process.platform !== 'darwin') return;
+  loadElectronApis().app?.focus({ steal: true });
 }
 
 /**
@@ -63,8 +77,9 @@ export function createSystemTray(deps: SystemTrayDeps): TrayController | null {
           app.off('browser-window-focus', handler);
         };
       },
-      // Ruling R-2：控制器的 bringToFront 是单参端口——平台参数在这里闭包定型
-      bringToFront: (win) => bringToFront(win, process.platform),
+      // Ruling R-2：控制器的 bringToFront 是单参端口——闭包里走 darwin 显式激活
+      // 的统一实现（R-22，验收缺陷 D1）
+      bringToFront: (win) => bringToFrontActivated(win),
       quit: () => deps.quit(),
       // 真实定时器；必须 unref（仓库纪律：定时器不得单独保活进程）
       scheduler: {

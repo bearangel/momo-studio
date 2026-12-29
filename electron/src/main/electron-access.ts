@@ -31,10 +31,11 @@ export interface IpcMainLike {
 }
 
 /**
- * app 的结构性子集（消费方用 getPath / on / off / isPackaged 与生命周期 on()；
- * 真实 App 满足）。off 供托盘焦点退订用（spec 2026-12-29-system-tray Task 11）。
+ * app 的结构性子集（消费方用 getPath / on / off / focus / isPackaged 与生命周期
+ * on()；真实 App 满足）。off / focus 供托盘焦点退订与 darwin 显式激活应用用
+ * （spec 2026-12-29-system-tray Task 11 / Ruling R-22）。
  */
-export type AppLike = Pick<App, 'getPath' | 'on' | 'off' | 'isPackaged'>;
+export type AppLike = Pick<App, 'getPath' | 'on' | 'off' | 'focus' | 'isPackaged'>;
 
 /** nativeImage 模块的结构性子集（托盘图标加载用；真实 electron 的 nativeImage 满足） */
 export interface NativeImageApiLike {

@@ -67,14 +67,12 @@ import { wireKeychainScope } from './storage/keychain';
 import { wireMcpOAuth } from './oauth/adapters/mcp';
 import { startOAuthLifecycle, stopOAuthLifecycle } from './oauth/lifecycle';
 // 系统托盘（spec 2026-12-29-system-tray Task 11）：Electron 装配层 + 信号汇总
-import { createSystemTray } from './tray/tray-electron';
+import { createSystemTray, bringToFrontActivated } from './tray/tray-electron';
 import { connectTraySignals } from './tray/tray-signals';
 import type { TrayController } from './tray/tray-controller';
 // 关闭协调器：窗口 close 按设置决定缩回托盘 / 退出 / 弹询问；退出放行闩
 import { installCloseBehavior, markAppQuitting, resolveCloseBehavior, resolveCloseDecisionPlatform } from './close-behavior';
 import { getGlobalSettings, updateGlobalSettings } from './settings/crud';
-// 窗口显隐唯一实现（三条「带回前台」路径共用）
-import { bringToFront } from './window-visibility';
 
 // 单实例锁（v2.10 Windows 全平台化 Task 4）：同一用户数据目录只允许一个实例。
 // 无锁 = 已有实例在运行——app.quit() 后不进入任何 boot（whenReady 不注册、
@@ -99,10 +97,11 @@ if (!app.requestSingleInstanceLock()) {
     if (quitting) return;
     // 兜底取第一个未销毁窗口（主窗口引用不可用时经 BrowserWindow 全局面获取）。
     // 隐藏 / 最小化也一并唤回（Task 11）：关闭到托盘后再次启动是唯一的带回前台
-    // 路径，不再要求窗口可见——最小化先还原、再显示、聚焦（bringToFront 单点）
+    // 路径，不再要求窗口可见——最小化先还原、再显示、聚焦，darwin 再显式激活
+    // 应用（R-22，bringToFrontActivated 单点）
     const win = BrowserWindow.getAllWindows()[0];
     if (!win || win.isDestroyed()) return;
-    bringToFront(win, process.platform);
+    bringToFrontActivated(win);
   });
 
   // v2.7 McpBrowser：browser-shot:// 截图协议注册为 privileged scheme——
@@ -437,10 +436,10 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('activate', () => {
     // 已有窗口（含关闭到托盘后的隐藏窗口）→ 唤回前台，不重建（Task 11）：
-    // macOS 红绿灯「关闭到托盘」后 dock 重开走这里带回
+    // macOS 红绿灯「关闭到托盘」后 dock 重开走这里带回；darwin 再显式激活应用
     const existing = BrowserWindow.getAllWindows()[0];
     if (existing && !existing.isDestroyed()) {
-      bringToFront(existing, process.platform);
+      bringToFrontActivated(existing);
       return;
     }
     const win = createMainWindow();

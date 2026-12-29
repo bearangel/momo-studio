@@ -51,6 +51,10 @@ const h = vi.hoisted(() => {
     }),
     getVersion: vi.fn((): string => '0.0.0-test'),
     getName: vi.fn((): string => 'Momo Studio'),
+    // R-22：darwin 显式激活应用。真实断言走 electron-access 注入的 app 假件
+    //（见 injectAppFocus）——electron-access 的 raw require 拿不到本文件的
+    // electron mock，这里补字段只为保持 app 桩形状完整
+    focus: vi.fn(),
     getPath: vi.fn((): string => '/tmp/ap-fake-userData'),
   };
   // BrowserWindow 静态面：getAllWindows 返回数组（真实返回 BrowserWindow[]）
@@ -180,7 +184,18 @@ vi.mock('../src/main/plugin/service-manager', () => ({
 }));
 
 // ---- 托盘装配（Task 11）：index.ts 新增 import 的桩 --------------------------
-vi.mock('../src/main/tray/tray-electron', () => ({ createSystemTray: b.createSystemTray }));
+// createSystemTray 桩掉（boot 不真建托盘）；bringToFrontActivated 透传真实实现
+//（R-22 锁：second-instance / activate 的 darwin app.focus 断言必须穿透到真实现，
+//  桩掉就锁不到——变异自证也依赖它）。
+// importOriginal 的依赖图（含 electron-access 实例）被 factory 独立缓存、与
+// resetModules 后的动态 import 不是同一实例——把该实例的 testOverride 读写器
+// 挂到 globalThis 供用例注入（forks 池按文件隔离，不跨文件泄漏）。
+vi.mock('../src/main/tray/tray-electron', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/tray/tray-electron')>();
+  const electronAccess = await import('../src/main/electron-access');
+  (globalThis as Record<string, unknown>).__eaForTest = electronAccess;
+  return { ...actual, createSystemTray: b.createSystemTray };
+});
 vi.mock('../src/main/tray/tray-signals', () => ({ connectTraySignals: b.connectTraySignals }));
 vi.mock('../src/main/close-behavior', () => ({
   installCloseBehavior: b.installCloseBehavior,
@@ -258,6 +273,41 @@ function getBeforeQuitCb(): (event: { preventDefault(): void }) => void {
   const hit = h.onCalls.find((c) => c.event === 'before-quit');
   if (!hit) throw new Error('before-quit 未注册');
   return hit.cb as (event: { preventDefault(): void }) => void;
+}
+
+// ---- process.platform 覆盖（darwin 激活断言用；与 tray-electron.test.ts 同款，用后还原）----
+const PLATFORM_DESCRIPTOR = Object.getOwnPropertyDescriptor(process, 'platform');
+function withPlatform<T>(platform: NodeJS.Platform, fn: () => T): T {
+  Object.defineProperty(process, 'platform', { value: platform });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(process, 'platform', {
+      value: PLATFORM_DESCRIPTOR?.value ?? 'darwin',
+    });
+  }
+}
+
+/** 注入带 focus 假件的 app（R-22 断言用）。必须在 loadMain 之后调用：注入打到
+ *  被测依赖图的 electron-access 实例（由 tray-electron mock factory 暴露，
+ *  见该 factory 注释——与动态 import 的实例不同）。 */
+async function injectAppFocus(): Promise<{
+  appFocus: ReturnType<typeof vi.fn>;
+  restore: () => void;
+}> {
+  const appFocus = vi.fn();
+  const ea = (globalThis as { __eaForTest?: typeof import('../src/main/electron-access') }).__eaForTest;
+  if (!ea) throw new Error('electron-access 实例未由 mock factory 暴露（factory 未执行？）');
+  ea.__setElectronApisForTest({
+    app: {
+      isPackaged: false,
+      on: vi.fn(),
+      off: vi.fn(),
+      focus: appFocus,
+      getPath: vi.fn((): string => '/tmp/ap-fake-userData'),
+    },
+  });
+  return { appFocus, restore: (): void => ea.__setElectronApisForTest(null) };
 }
 
 // =================================================================================
@@ -651,5 +701,43 @@ describe('托盘装配与退出销毁（Task 11）', () => {
     expect(b.connectTraySignals).not.toHaveBeenCalled(); // 无托盘不接信号
     expect(() => getBeforeQuitCb()({ preventDefault: vi.fn() })).not.toThrow();
     await vi.waitFor(() => expect(h.appMock.quit).toHaveBeenCalledTimes(1));
+  });
+
+  // === 唤回路径显式激活应用（Ruling R-22，验收缺陷 D1）===
+  it('second-instance（darwin）：唤回窗口后 app.focus({ steal: true }) 恰一次', async () => {
+    const win = mkWindow({ visible: false, minimized: false });
+    h.getAllWindows.mockReturnValue([win]);
+    await loadMain();
+    // loadMain 之后注入（resetModules 语义，见 injectAppFocus 注释）
+    const { appFocus, restore } = await injectAppFocus();
+    try {
+      withPlatform('darwin', () => getSecondInstanceCb()());
+
+      // bringToFront 真实序列 + darwin 显式激活应用
+      expect(win.show).toHaveBeenCalledTimes(1);
+      expect(win.focus).toHaveBeenCalledTimes(1);
+      expect(appFocus).toHaveBeenCalledTimes(1);
+      expect(appFocus).toHaveBeenCalledWith({ steal: true });
+    } finally {
+      restore();
+    }
+  });
+
+  it('activate（darwin）：唤回窗口后 app.focus({ steal: true }) 恰一次', async () => {
+    const win = mkWindow({ visible: false, minimized: false });
+    h.getAllWindows.mockReturnValue([win]);
+    await loadMain();
+    const { appFocus, restore } = await injectAppFocus();
+    try {
+      withPlatform('darwin', () => getActivateCb()());
+
+      expect(win.show).toHaveBeenCalledTimes(1);
+      expect(win.focus).toHaveBeenCalledTimes(1);
+      expect(appFocus).toHaveBeenCalledTimes(1);
+      expect(appFocus).toHaveBeenCalledWith({ steal: true });
+      expect(b.createMainWindow).not.toHaveBeenCalled(); // 已有窗口不重建
+    } finally {
+      restore();
+    }
   });
 });
