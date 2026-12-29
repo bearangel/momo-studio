@@ -37,9 +37,10 @@ let installed: CloseBehaviorDeps | null = null;
 let allowClose = false;
 /**
  * 当前待答复的询问号；null = 没有待答复项。
- * 有待答复项期间走 hide / quit 分支时旧询问号**保留不清**——hide（如 darwin）或
- * quit（托盘不可用）缩回 / 退出后，窗口被带回前台时用户仍能看到那张询问卡；
- * 他若亲自点「退出应用」，那是他当时的明确意图（Ruling R-15）。
+ * 有待答复项期间走 hide / quit 分支时旧询问号**保留不清**——hide（如 darwin）缩回
+ * 后窗口还在，被带回前台时用户仍能看到那张询问卡，他若亲自点「退出应用」，那是
+ * 他当时的明确意图（Ruling R-15）；quit（托盘不可用）分支应用已退出，不存在
+ * 「带回前台再看卡」。
  * 另：installCloseBehavior 重装只换 deps，不重置 allowClose / 待答复号 / seq（生产只装一次）。
  */
 let pendingRequestId: number | null = null;
@@ -101,8 +102,8 @@ export function markAppQuitting(): void {
 /**
  * 主窗口 close 事件的处理器：退出中 / 未安装 → 放行（不 preventDefault）；
  * 否则**先算决策、再拦下**（preventDefault）并按决策表执行——hide 缩回、quit 退出、
- * prompt 唤到前台后向渲染层发询问。每次现取设置与托盘可用性（设置改了立刻生效）；
- * 已有待答复项时再来 close 照样发新号。
+ * prompt 唤到前台后向渲染层发询问。非 darwin 每次现取设置与托盘可用性（设置改了
+ * 立刻生效）；darwin 决策恒 hide、不读设置（B1）；已有待答复项时再来 close 照样发新号。
  */
 export function handleWindowClose(win: WindowPort, ev: { preventDefault(): void }): void {
   if (allowClose) return;
@@ -112,11 +113,16 @@ export function handleWindowClose(win: WindowPort, ev: { preventDefault(): void 
   // preventDefault 再抛错，窗口会留在原地且无提示。抛错时记 warn 并按系统默认关闭
   // 处理（不 preventDefault）——与「未安装 → 放行」同口径（Ruling R-14）。
   let action: CloseAction;
+  const decisionPlatform = deps.decisionPlatform ?? deps.platform;
   try {
+    // darwin 决策恒 hide 且不读设置（B1）：getGlobalSettings 对坏 JSON 会抛——
+    // 若 darwin 也走 getBehavior / isTrayAvailable，抛错会落进下面的 catch
+    // 「按关闭处理」，把 mac 的窗口真关掉。决策仍经 resolveCloseAction 单点
+    // （behavior='ask' + trayAvailable=true 时决策表第一行归 hide）。
     action = resolveCloseAction({
-      platform: deps.decisionPlatform ?? deps.platform,
-      behavior: resolveCloseBehavior(deps.getBehavior()),
-      trayAvailable: deps.isTrayAvailable(),
+      platform: decisionPlatform,
+      behavior: decisionPlatform === 'darwin' ? 'ask' : resolveCloseBehavior(deps.getBehavior()),
+      trayAvailable: decisionPlatform === 'darwin' ? true : deps.isTrayAvailable(),
     });
   } catch (error) {
     logger.warn('关闭决策计算失败，按关闭处理', { error });

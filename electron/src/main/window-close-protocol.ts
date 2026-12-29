@@ -2,7 +2,7 @@
 //
 // 关闭询问的线协议叶子（spec 2026-12-29-system-tray §5.6）：通道名常量 + 渲染层回答
 // 的解析。零依赖——不 import 任何模块；主进程的关闭协调器、IPC handler 与
-// （Task 9 的）preload 类型镜像都从这里取，不另写第二份通道名。
+// （Task 10 的）preload 类型镜像都从这里取，不另写第二份通道名。
 
 /** 主进程 → 渲染层：主窗口被点关闭、进入询问 */
 export const WINDOW_CLOSE_REQUESTED_CHANNEL = 'window:closeRequested';

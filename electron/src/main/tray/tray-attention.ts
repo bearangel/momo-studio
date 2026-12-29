@@ -52,13 +52,15 @@ export function createTrayAttention(ports: {
       if (windowFocused) return;
       unseen = true;
       if (blinking) return;
-      blinking = true;
       phase = 'alert';
       ports.setImage('alert');
+      // handle 先存、blinking 后置（B1 波及评审）：端口抛错时不得留下
+      // 「blinking=true 但句柄为空」的半态——blinking 是「定时器在不在」的唯一真相
       handle = ports.scheduler.setInterval(() => {
         phase = phase === 'alert' ? 'normal' : 'alert';
         ports.setImage(phase);
       }, BLINK_INTERVAL_MS);
+      blinking = true;
     },
     ack: settle,
     reset: settle,

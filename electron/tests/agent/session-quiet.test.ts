@@ -356,6 +356,12 @@ describe('会话安静边沿（spec §5.2.2 表，逐行）', () => {
     expect(quietEvents).toEqual([]); // 用户自己按的停止，不通知
   });
 
+  it('stopAll 后预算耗尽挂起 → 不发（B1 波及评审：判定在步骤 1 的挂起分支内）', () => {
+    svc.stopAll(sess1); // 用户急停：打 stoppedSessions 标记
+    idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // 预算耗尽挂起边沿
+    expect(quietEvents).toEqual([]); // stoppedSessions 判定先于挂起通知
+  });
+
   it('出错的强制收尾（finishReason "error"）→ { kind: "forced" }', () => {
     idle(sess1, { forcedExit: true, finishReason: 'error' }); // 会话不在 stoppedSessions
     expect(quietEvents).toEqual([{ sessionId: sess1, kind: 'forced' }]);

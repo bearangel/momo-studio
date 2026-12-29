@@ -74,7 +74,7 @@ describe('addAgentOpConfirmListener（spec §5.2.1 #3）', () => {
     });
     const good = vi.fn();
     addAgentOpConfirmListener(good);
-    // emit 的异常被隔离——调用本身不抛，Promise 正常创建（实现漏 try/catch 时这里同步抛）
+    // emit 的异常被隔离——调用本身不抛，Promise 正常创建（实现漏 try/catch 时这里会变成 rejection，await 才红）
     const p = requestAgentOpConfirm(base, 'child-1');
     const payload = windows[0]!.webContents.send.mock.calls[0]![1] as AgentOpConfirmPayload;
     expect(good).toHaveBeenCalledTimes(1); // 坏监听器不拖累其它监听器

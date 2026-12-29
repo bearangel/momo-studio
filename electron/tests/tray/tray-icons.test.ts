@@ -163,12 +163,13 @@ describe('loadTrayImages', () => {
     __setElectronApisForTest({
       nativeImage: { createFromPath: () => fake as unknown as NativeImage },
     });
+    // 期望路径经 path.join 拼（Windows 上分隔符是反斜杠——子串断言两侧必须同构）
     expect(() => loadTrayImages('darwin', '/missing/dir')).toThrow(
-      '托盘图标文件缺失或无法读取：/missing/dir/tray-template.png',
+      `托盘图标文件缺失或无法读取：${path.join('/missing/dir', 'tray-template.png')}`,
     );
     // 非 darwin 平台同防（文件名不同）
     expect(() => loadTrayImages('win32', '/missing/dir')).toThrow(
-      '托盘图标文件缺失或无法读取：/missing/dir/tray.png',
+      `托盘图标文件缺失或无法读取：${path.join('/missing/dir', 'tray.png')}`,
     );
   });
 });

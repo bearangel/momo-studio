@@ -1,8 +1,8 @@
 // electron/src/main/util/listener-set.ts
 //
 // 可追加监听器集的共享小助手（spec 2026-12-29-system-tray §5.2.3「五处同款」
-// 的 R-1 裁定）：五个信号模块（lifecycle-runs / agent-op-confirm / open-external /
-// browser/ipc / router-service）各持一个模块级集合，发射处对每个监听器单独
+// 的 R-1 裁定）：五个模块六个监听口（lifecycle-runs / agent-op-confirm / open-external /
+// browser/ipc / router-service——lifecycle-runs.ts 持两个），发射处对每个监听器单独
 // try/catch——订阅方（托盘）出错绝不允许打断申请登记、卡广播、回合收尾这些
 // 主路径。退订函数从集合删除；clear 供测试清扫。
 //

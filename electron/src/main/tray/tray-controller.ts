@@ -114,6 +114,10 @@ export function createTrayController(deps: TrayControllerDeps): TrayController {
       });
     }
     available = true;
+    // 应用级焦点事件（只认主窗口）：窗口聚焦即确认已看、停止闪烁。
+    // 订阅放在 try 内最后一步（B1 波及评审）：订阅抛错同样走下面的 catch
+    // 清理——托盘已建成却无人退订、无人回收的半态不允许存在。
+    unsubscribeFocus = deps.onMainWindowFocus(() => attention.ack());
   } catch (error) {
     available = false;
     // 创建失败（R-16 / R-17）：available=false 后 notify / showWindow / destroy
@@ -131,11 +135,6 @@ export function createTrayController(deps: TrayControllerDeps): TrayController {
       event: 'tray_create_failed',
       message: error instanceof Error ? error.message : String(error),
     });
-  }
-
-  if (available) {
-    // 应用级焦点事件（只认主窗口）：窗口聚焦即确认已看、停止闪烁
-    unsubscribeFocus = deps.onMainWindowFocus(() => attention.ack());
   }
 
   return { available, notify, showWindow, destroy };

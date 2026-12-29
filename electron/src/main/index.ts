@@ -431,7 +431,8 @@ if (!app.requestSingleInstanceLock()) {
 
   // Windows 会话结束（注销 / 关机）的退出放行闩注册在主窗口上（window.ts）——
   // Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有 session-end
-  // 事件：app.on 写法过不了类型检查、运行时也不会触发。主窗口唯一出生点是
+  // 事件：app.on('query-session-end') 能过编译（App 有通用 on(string) 重载）
+  // 但运行时不触发——该事件是 BaseWindow 级。主窗口唯一出生点是
   // createMainWindow，行为锁见 tests/window-close-wiring.test.ts
 
   app.on('activate', () => {

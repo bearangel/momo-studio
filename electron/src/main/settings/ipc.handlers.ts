@@ -12,16 +12,22 @@ import {
   updateSessionSettings,
 } from './crud';
 import { notifyExecutor } from '../task/executor';
+import type { CloseBehavior } from './crud';
 // 预置团队运行期就绪触发（设计 2026-12-25-preset-team-auto-provision §「触发点」4）：写入默认模型
 // 后对全部尚未预置的工作空间补位（永不上抛，失败只 warn、不改变 handler 应答语义）
 import { ensureShanhaiTeamsForReadyWorkspaces } from '../agent/preset-team-bootstrap';
 
 /**
  * settings:updateGlobal 的 closeBehavior 枚举白名单（spec 2026-12-29 系统托盘 §5.6，Task 9）。
- * 校验只做在 IPC 边界（信任边界外）：updateGlobalSettings 是 37 处调用的单一写者、
- * 类型已约束，不加校验（控制者裁定 2）。
+ * 键集由 CloseBehavior 类型约束（Record<CloseBehavior, true>——联合加成员时这里编译报错，
+ * 白名单与类型不会漂移）；校验只做在 IPC 边界（信任边界外）：updateGlobalSettings 是
+ * 单一写者、类型已约束，不加校验（控制者裁定 2）。
  */
-const VALID_CLOSE_BEHAVIORS: ReadonlySet<string> = new Set(['ask', 'tray', 'quit']);
+const VALID_CLOSE_BEHAVIORS: Readonly<Record<CloseBehavior, true>> = {
+  ask: true,
+  tray: true,
+  quit: true,
+};
 
 /** 注册 settings 命名空间 IPC handlers */
 export function registerSettingsIpc(): void {
@@ -38,7 +44,11 @@ export function registerSettingsIpc(): void {
       Object.prototype.hasOwnProperty.call(patch, 'closeBehavior')
     ) {
       const closeBehavior = (patch as { closeBehavior?: unknown }).closeBehavior;
-      if (typeof closeBehavior !== 'string' || !VALID_CLOSE_BEHAVIORS.has(closeBehavior)) {
+      // hasOwnProperty 而不是 in：'toString' 等原型链键会被 in 放过
+      if (
+        typeof closeBehavior !== 'string' ||
+        !Object.prototype.hasOwnProperty.call(VALID_CLOSE_BEHAVIORS, closeBehavior)
+      ) {
         throw new Error('closeBehavior 只支持 ask / tray / quit');
       }
     }

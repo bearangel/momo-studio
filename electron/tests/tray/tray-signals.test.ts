@@ -228,6 +228,34 @@ describe('connectTraySignals（spec §5.2，六路 → notify）', () => {
     expect(notify).toHaveBeenCalledWith({ source: 'session-quiet', sessionId: 'sess-q' });
   });
 
+  // R-12 fail-open：任务行不存在（getTask 回 null，如已被清理的簿记行）时不得把
+  // 「读不到行」误判成 dispatch 来源过滤掉，也不得抛错——仍通知、sessionId: null
+  it('任务行不存在（getTask 回 null）+ failed → 仍通知 { source: "run-status", sessionId: null }', () => {
+    disconnect = connectTraySignals(notify);
+
+    expect(() => emitRunChanged('t-gone', 'run-1', 'failed')).not.toThrow();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith({ source: 'run-status', sessionId: null });
+  });
+
+  it('任务行不存在 + submitted → 仍通知 sessionId: null（不误判 dispatch 过滤）', () => {
+    disconnect = connectTraySignals(notify);
+
+    emitRunChanged('t-gone', 'run-2', 'submitted');
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith({ source: 'run-status', sessionId: null });
+  });
+
+  it('任务行不存在 → 连续触发每次都通知（fail-open 稳定、不被首读 null 短路）', () => {
+    disconnect = connectTraySignals(notify);
+
+    emitRunChanged('t-gone', 'run-3', 'failed');
+    emitRunChanged('t-gone', 'run-4', 'submitted');
+    emitRunChanged('t-gone', 'run-5', 'failed');
+    expect(notify).toHaveBeenCalledTimes(3);
+    expect(notify).toHaveBeenLastCalledWith({ source: 'run-status', sessionId: null });
+  });
+
   it('断开之后六路都不再通知', async () => {
     const sExec = insertSession({ workspaceId: 'ws1', title: '断开用例执行会话', kind: 'chat' }).id;
     const userTask = insertTask({ workspaceId: 'ws1', title: '断开用例任务', creatorUserId: 'u', executionSessionId: sExec });
@@ -236,7 +264,8 @@ describe('connectTraySignals（spec §5.2，六路 → notify）', () => {
     const off = connectTraySignals(notify);
     off();
 
-    // 六路照常触发（前提自证：每一路的发射点都真实走到）
+    // 六路照常触发（前提自证：发射点真实走到——open-external 一路在非 darwin 上
+    // 有平台门〔弹卡路径仅 darwin，见文件尾 describe.skipIf〕，那里实际五路）
     emitHumanChanged({ sessionId: 'sess-h2', kind: 'inserted' });
     emitRunChanged(userTask.id, 'run-x', 'failed');
     let requestId = '';

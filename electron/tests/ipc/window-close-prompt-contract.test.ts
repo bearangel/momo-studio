@@ -5,7 +5,8 @@
 // 做法与同目录 preload-open-external-contract.test.ts 一致：不起真 Electron，读取
 // 两份源码机械比对。preload 运行于 sandbox（window.ts sandbox: true），不能运行时
 // 导入主进程模块——通道名只能在 preload 与主进程协议叶子各写一份，任何一端单独
-// 改名都必须让本测试变红（改通道名须两端同 commit，双侧 JSDoc 均指向本测试）。
+// 改名都必须让本测试变红（改通道名须两端同 commit；两侧源码的头注释并不指向本
+// 测试，本测试是两侧字面量一致的唯一机械锁）。
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';

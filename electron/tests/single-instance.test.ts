@@ -112,6 +112,9 @@ const b = vi.hoisted(() => ({
   handleWindowClose: vi.fn(),
   getGlobalSettings: vi.fn((): Record<string, unknown> => ({})),
   updateGlobalSettings: vi.fn(),
+  // tray-electron mock factory 暴露的 electron-access 实例（injectAppFocus 注入用；
+  // 挂在 b 上而不是 globalThis——forks 池按文件隔离虽不跨文件泄漏，但不留全局痕迹）
+  eaForTest: null as typeof import('../src/main/electron-access') | null,
 }));
 
 vi.mock('../src/main/window', () => ({ createMainWindow: b.createMainWindow }));
@@ -193,7 +196,7 @@ vi.mock('../src/main/plugin/service-manager', () => ({
 vi.mock('../src/main/tray/tray-electron', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/tray/tray-electron')>();
   const electronAccess = await import('../src/main/electron-access');
-  (globalThis as Record<string, unknown>).__eaForTest = electronAccess;
+  b.eaForTest = electronAccess;
   return { ...actual, createSystemTray: b.createSystemTray };
 });
 vi.mock('../src/main/tray/tray-signals', () => ({ connectTraySignals: b.connectTraySignals }));
@@ -296,7 +299,7 @@ async function injectAppFocus(): Promise<{
   restore: () => void;
 }> {
   const appFocus = vi.fn();
-  const ea = (globalThis as { __eaForTest?: typeof import('../src/main/electron-access') }).__eaForTest;
+  const ea = b.eaForTest;
   if (!ea) throw new Error('electron-access 实例未由 mock factory 暴露（factory 未执行？）');
   ea.__setElectronApisForTest({
     app: {
@@ -333,6 +336,11 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  // withPlatform 覆盖的兜底还原（照 tray-electron.test.ts：按原 descriptor 恢复，
+  // 不依赖单个用例的 finally 走到——用例中途抛错也不留平台覆盖）
+  if (PLATFORM_DESCRIPTOR) {
+    Object.defineProperty(process, 'platform', PLATFORM_DESCRIPTOR);
+  }
 });
 
 describe('单实例锁：无锁分支', () => {
@@ -556,7 +564,7 @@ describe('before-quit 退出序列接线（设计 §5.7）', () => {
 // === 托盘装配与退出销毁（spec 2026-12-29-system-tray Task 11）===
 // boot：托盘创建先于主窗口——关闭协调器的托盘可用性闸在首个 close 事件之前就位；
 // before-quit：markAppQuitting 首行置位 + stop-tray 首项销毁托盘、断开六路信号；
-// query-session-end：Windows 会话结束与 before-quit 同口径置位。
+// query-session-end / session-end（Windows 会话结束置位放行闩）与 before-quit 同口径置位。
 // 托盘在 whenReady 内赋值，这两条用例显式 resolve whenReady 驱动 boot 体跑完。
 describe('托盘装配与退出销毁（Task 11）', () => {
   /** 满足 TrayController 形状的假控制器（记录 destroy / notify） */
@@ -581,8 +589,9 @@ describe('托盘装配与退出销毁（Task 11）', () => {
     b.createMainWindow.mockReturnValue(win);
     h.getAllWindows.mockReturnValue([win]);
     h.appMock.whenReady.mockReturnValue(Promise.resolve());
-    // env 缺省：决策平台回落宿主平台（MOMO_CLOSE_DECISION_PLATFORM 覆盖行为
-    // 在 close-behavior.test.ts 锁定；用例结束还原，不污染其它用例）
+    // 决策平台由桩恒透传 fallback（覆盖解析行为在 close-behavior.test.ts 锁定；
+    // 用例结束还原 env，不污染其它用例）——真正被本用例锁的是 index.ts 把
+    // process.platform 作为 fallback 传入
     const prevDecisionEnv = process.env.MOMO_CLOSE_DECISION_PLATFORM;
     delete process.env.MOMO_CLOSE_DECISION_PLATFORM;
 
@@ -613,7 +622,8 @@ describe('托盘装配与退出销毁（Task 11）', () => {
       );
       // 退出入口是函数（close-behavior 的 quit 决策分支可用）
       expect(typeof closeDeps.quit).toBe('function');
-      // env 缺省 → 决策平台 === 宿主平台
+      // decisionPlatform === process.platform 锁的是 index.ts 的接线（把宿主平台
+      // 作 fallback 传入）——「回落」本身由桩保证（桩恒透传 fallback）
       expect(closeDeps.decisionPlatform).toBe(process.platform);
       // 六路信号接 notify：捕获的回调转发给托盘控制器
       expect(b.connectTraySignals).toHaveBeenCalledTimes(1);
@@ -650,9 +660,10 @@ describe('托盘装配与退出销毁（Task 11）', () => {
     expect(b.markAppQuitting).toHaveBeenCalledTimes(1); // 序列全程只置位一次
   });
 
-  // query-session-end（Windows 会话结束置位放行闩）的注册点在 window.ts——
-  // Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有 session-end
-  // 事件，app.on 写法过不了类型检查也不会触发。行为锁见 tests/window-close-wiring.test.ts
+  // query-session-end / session-end（Windows 会话结束置位放行闩）的注册点在
+  // window.ts——Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有
+  // session-end 事件，app.on('query-session-end') 能过编译（App 有通用 on(string)
+  // 重载）但运行时不触发。行为锁见 tests/window-close-wiring.test.ts
   it('stop-tray 首项：退出序列跑完后托盘 destroy 恰一次、信号断开恰一次', async () => {
     const tray = fakeTrayController();
     const win = fakeBootWindow();

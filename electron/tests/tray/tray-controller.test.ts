@@ -144,6 +144,8 @@ class FakeWindow implements WindowPort {
 function makeDeps(opts?: {
   platform?: NodeJS.Platform;
   createTrayError?: Error;
+  /** onMainWindowFocus 订阅本身抛错（托盘已建成后的失败形态，B1 波及评审） */
+  focusSubscribeError?: Error;
   /** 缺省给一个未销毁窗口；显式传 null 模拟无主窗口 */
   window?: FakeWindow | null;
 }): {
@@ -183,6 +185,7 @@ function makeDeps(opts?: {
     },
     getMainWindow: () => window,
     onMainWindowFocus: (fn) => {
+      if (opts?.focusSubscribeError) throw opts.focusSubscribeError;
       focusCallbacks.push(fn);
       return () => {
         unsubscribeCalls.push(1);
@@ -244,6 +247,23 @@ describe('createTrayController', () => {
     expect(h.scheduler.intervals).toHaveLength(0);
     expect(h.bringToFrontCalls).toHaveLength(0);
     expect(h.unsubscribeCalls).toHaveLength(0);
+  });
+
+  it('onMainWindowFocus 订阅抛错 → available=false、tray.destroy() 恰一次、记一条 warn（B1 波及评审）', () => {
+    const h = makeDeps({ focusSubscribeError: new Error('订阅失败') });
+    const c = createTrayController(h.deps);
+
+    // 托盘已建成但订阅失败：同样走创建失败清理——已建成的 Tray 必须有人回收
+    expect(c.available).toBe(false);
+    expect(h.tray.destroyCount).toBe(1);
+    expect(h.warns).toEqual([{ event: 'tray_create_failed', message: '订阅失败' }]);
+    expect(h.unsubscribeCalls).toHaveLength(0); // 订阅没成功就没有退订可调
+    // 失败路径整体 no-op：三公开方法不抛、不二次 destroy
+    expect(() => c.notify(info())).not.toThrow();
+    expect(() => c.showWindow()).not.toThrow();
+    expect(() => c.destroy()).not.toThrow();
+    expect(h.tray.destroyCount).toBe(1);
+    expect(h.focusCallbacks).toHaveLength(0);
   });
 
   it('win32：setToolTip("Momo Studio")、首帧常态、setContextMenu 被调；click → bringToFront + ack', () => {

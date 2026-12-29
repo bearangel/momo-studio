@@ -2,7 +2,8 @@
 //
 // 系统托盘的 Electron 装配层（spec 2026-12-29-system-tray Task 11）：把 Tray /
 // Menu / nativeImage / app 的真实 API 适配成托盘控制器的端口。本文件是全仓唯一
-// new Tray / buildFromTemplate 的地方；托盘控制器（tray-controller.ts）不碰
+// new Tray / buildFromTemplate 的地方，也是全仓唯一调 app.focus 的地方
+//（bringToFrontActivated 的 darwin 激活，R-22）；托盘控制器（tray-controller.ts）不碰
 // Electron，测试经 electron-access 的 __setElectronApisForTest 注入假件
 //（先例 tray-icons.ts / agent-op-confirm.ts）。
 //

@@ -137,12 +137,12 @@ function cleanupTempUserData() {
   try { rmSync(tempUserData, { recursive: true, force: true }); } catch { /* 尽力而为 */ }
 }
 
-// 2 分钟兜底：脚本正常约 10 秒；任何挂起都不该让进程永不退出
+// 3 分钟兜底：脚本正常约 10 秒、成功路径上界约 8 张 × 16.6 秒 ≈ 133 秒；任何挂起都不该让进程永不退出
 const hardTimer = setTimeout(() => {
   console.error('[gen-tray-icons] 超时未完成，强制退出');
   cleanupTempUserData();
   app.exit(1);
-}, 2 * 60_000);
+}, 3 * 60_000);
 hardTimer.unref?.();
 
 // 受限环境排障：任何子进程 / 渲染进程异常与生命周期事件都留痕

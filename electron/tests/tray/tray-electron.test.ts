@@ -14,9 +14,9 @@ class FakeTray {
   static instances: FakeTray[] = [];
   /** 构造入参（创建用的图）与 setImage 依序混排 */
   readonly images: unknown[] = [];
-  /** 方法调用记录（setToolTip(...) / setImage / on(click) …） */
   /** 已注册的事件回调（trigger 用——click 唤窗路径的驱动入口） */
   readonly handlers: Record<string, () => void> = {};
+  /** 方法调用记录（setToolTip(...) / setImage / on(click) …） */
   readonly calls: string[] = [];
   constructor(image: unknown) {
     this.images.push(image);

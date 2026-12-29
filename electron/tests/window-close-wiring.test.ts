@@ -4,8 +4,8 @@
 // mock electron——锁两件事：
 //   1. close 处理器先 saveWindowState（照旧落盘）再 handleWindowClose（次序锁——
 //      关闭询问弹起前窗口状态必须已落盘）
-//   2. query-session-end（Windows 注销 / 关机）→ markAppQuitting 置位放行闩
-//      （Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有
+//   2. query-session-end 与 session-end（Windows 注销 / 关机）→ markAppQuitting
+//      置位放行闩（Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有
 //      session-end 事件，故注册点在主窗口而非 app——single-instance.test.ts
 //      的 app 级断言锁不到这里，本文件是它唯一的行为锁）
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -141,8 +141,11 @@ describe('主窗口关闭面接线（Task 11）', () => {
     expect(sessionEndHandlers).toHaveLength(1);
 
     expect(h.markAppQuitting).not.toHaveBeenCalled();
-    sessionEndHandlers[0]!({ preventDefault: vi.fn() });
+    const ev = { preventDefault: vi.fn() };
+    sessionEndHandlers[0]!(ev);
     expect(h.markAppQuitting).toHaveBeenCalledTimes(1);
+    // 关机闩只置位、不 preventDefault（不拖住 Windows 关机——本文件唯一的锁）
+    expect(ev.preventDefault).not.toHaveBeenCalled();
   });
 
   it('关机闩（Ruling R-19）：query-session-end 与 session-end 各挂一个、依次触发各置位一次', () => {
@@ -157,9 +160,14 @@ describe('主窗口关闭面接线（Task 11）', () => {
     // 依次触发：各置位一次（闩的「置位后 handleWindowClose 放行」语义由
     // close-behavior.test.ts 的既有用例锁定，这里锁窗口接线面）
     expect(h.markAppQuitting).not.toHaveBeenCalled();
-    queryHandlers[0]!({ preventDefault: vi.fn() });
+    const queryEv = { preventDefault: vi.fn() };
+    queryHandlers[0]!(queryEv);
     expect(h.markAppQuitting).toHaveBeenCalledTimes(1);
-    endHandlers[0]!({ preventDefault: vi.fn() });
+    const endEv = { preventDefault: vi.fn() };
+    endHandlers[0]!(endEv);
     expect(h.markAppQuitting).toHaveBeenCalledTimes(2);
+    // 两个关机回调都只置位、不 preventDefault（不拖住 Windows 关机——本文件唯一的锁）
+    expect(queryEv.preventDefault).not.toHaveBeenCalled();
+    expect(endEv.preventDefault).not.toHaveBeenCalled();
   });
 });

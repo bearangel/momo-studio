@@ -179,6 +179,29 @@ describe('close-behavior', () => {
     expect(deps.quit).not.toHaveBeenCalled();
   });
 
+  it('darwin 决策不读设置：getBehavior 抛错仍恒 hide（B1）——preventDefault 恰一次、窗口 hide、getBehavior 未被调、无 warn', () => {
+    const deps = makeDeps({
+      platform: 'darwin',
+      getBehavior: vi.fn(() => {
+        throw new Error('坏 JSON');
+      }),
+    });
+    installCloseBehavior(deps);
+    const { win, calls, send } = makeFakeWindow();
+    const ev = { preventDefault: vi.fn() };
+
+    handleWindowClose(win, ev);
+
+    // darwin 不读设置（B1）：设置读取抛错不影响决策——恒 hide，不是「按关闭处理」
+    expect(ev.preventDefault).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['hide']);
+    expect(deps.getBehavior).not.toHaveBeenCalled();
+    expect(deps.isTrayAvailable).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(deps.quit).not.toHaveBeenCalled();
+  });
+
   it('behavior=quit → preventDefault 后直接 deps.quit()，不缩回不询问', () => {
     const deps = makeDeps({ getBehavior: vi.fn((): CloseBehavior => 'quit') });
     installCloseBehavior(deps);

@@ -102,6 +102,10 @@ export interface HumanChangedEvent {
 /** human:changed 推送 sink 容器（装配时注册；null 注销） */
 let humanChangedSink: ((e: HumanChangedEvent) => void) | null = null;
 
+// 托盘监听器集（R-1 裁定：五处同形的集合逻辑收进 util/listener-set；本模块只
+// 持有集合并按各自命名导出 add / clear——集合是模块级状态，子进程侧恒空、零负担）
+const humanChangedListeners = createListenerSet<HumanChangedEvent>();
+
 export function setHumanChangedSink(fn: ((e: HumanChangedEvent) => void) | null): void {
   humanChangedSink = fn;
 }
@@ -118,10 +122,6 @@ export function emitHumanChanged(e: HumanChangedEvent): void {
   );
 }
 
-// 托盘监听器集（R-1 裁定：五处同形的集合逻辑收进 util/listener-set；本模块只
-// 持有集合并按各自命名导出 add / clear——集合是模块级状态，子进程侧恒空、零负担）
-const humanChangedListeners = createListenerSet<HumanChangedEvent>();
-
 /** human:changed 监听口（托盘订阅；sink 之后的第二发射面） */
 export function addHumanChangedListener(fn: (e: HumanChangedEvent) => void): () => void {
   return humanChangedListeners.add(fn);
@@ -136,6 +136,9 @@ export interface TaskRunChangedEvent {
 
 /** task:runChanged 推送 sink 容器（装配时注册；null 注销） */
 let taskRunChangedSink: ((e: TaskRunChangedEvent) => void) | null = null;
+
+// 托盘监听器集（同 humanChangedListeners——R-1 共享助手）
+const taskRunChangedListeners = createListenerSet<TaskRunChangedEvent>();
 
 export function setTaskRunChangedSink(fn: ((e: TaskRunChangedEvent) => void) | null): void {
   taskRunChangedSink = fn;
@@ -152,9 +155,6 @@ export function emitRunChanged(taskId: string, runId: string, status: TaskRunSta
     }),
   );
 }
-
-// 托盘监听器集（同 humanChangedListeners——R-1 共享助手）
-const taskRunChangedListeners = createListenerSet<TaskRunChangedEvent>();
 
 /** task:runChanged 监听口（托盘订阅；sink 之后的第二发射面） */
 export function addTaskRunChangedListener(fn: (e: TaskRunChangedEvent) => void): () => void {
