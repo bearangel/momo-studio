@@ -52,6 +52,10 @@
 // ⑪ 1.13.0 面（远端会话帧投影 pin bump v0.7.5）：ViewFrame 类型族 +
 //    ViewSessionSummary.delegationId? + ViewSubscribeReq/Res wire?:2 +
 //    VIEW_FRAME_REQUIRED_MINOR=13 常量（帧投影载荷能力门，不入方法门槛）
+// ⑬ 1.15.0 面（远端会话 hub 1.15 pin bump v0.7.8）：session.send / stop / events
+//    三方法 + SESSION_RPC_REQUIRED_MINOR=15 门槛常量的镜像同步锁在
+//    tests/hub/session-wire-sync.test.ts（studio 本地镜像 session-wire.ts ↔ 协议包
+//    逐值核对，pin 升级后自动生效）；本文件只钉 pin 版本与 PROTOCOL_VERSION 对齐
 // 版本 introspection 直读包内 package.json：单入口规则（protocol.ts）约束的是协议符号
 // import；此处是 pin 锁定断言，目的不同，不走协议面。
 import { readFileSync } from 'node:fs';
@@ -62,6 +66,8 @@ import {
   METHOD_REQUIRED_MINOR,
   PROTOCOL_VERSION,
   RPC_ERROR_CODES,
+  SESSION_RPC,
+  SESSION_RPC_REQUIRED_MINOR,
   TASK_HITL_REQUIRED_MINOR,
   TASK_RPC,
   TASK_STEER_REQUIRED_MINOR,
@@ -130,7 +136,7 @@ function manifestSample(resources: unknown): unknown {
   };
 }
 
-describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
+describe('hub pin v0.7.8（1.15.0 远端会话 hub 1.15 底座）', () => {
   it('1.14.0 面：task.continue 方法 + task.continued 事件 + 门槛常量 + deliverable 可选字段', async () => {
     const proto = await import('../../src/main/hub/protocol');
     expect(proto.TASK_RPC.continue).toBe('task.continue');
@@ -146,8 +152,15 @@ describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
     expect(payload.deliverable).toEqual({ summary: 'x' });
   });
 
-  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.7（electron/package.json #v0.7.7）', () => {
-    expect(pkg.version).toBe('0.7.7');
+  it('1.15.0 面：SESSION_RPC 三方法 + REQUIRED_MINOR 门槛常量（镜像同步锁在 session-wire-sync）', () => {
+    expect(SESSION_RPC.send).toBe('session.send');
+    expect(SESSION_RPC.stop).toBe('session.stop');
+    expect(SESSION_RPC.events).toBe('session.events');
+    expect(SESSION_RPC_REQUIRED_MINOR).toBe(15);
+  });
+
+  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.8（electron/package.json #v0.7.8）', () => {
+    expect(pkg.version).toBe('0.7.8');
   });
 
   it('v0.1.5 语义目录样本过 validateHubCatalog（生产消费链同校验器）', () => {
@@ -350,8 +363,8 @@ describe('hub pin v0.7.7（1.14.0 验收继续底座）', () => {
   });
 
   describe('1.12.0：v2 HITL + steer——submitted 八态 / runNo 三时刻 / 干预族 / 双向结构化答复 / task.steer', () => {
-    it('协议版本对齐：PROTOCOL_VERSION = 1.14.0（验收继续底座）', () => {
-      expect(PROTOCOL_VERSION).toBe('1.14.0');
+    it('协议版本对齐：PROTOCOL_VERSION = 1.15.0（远端会话 hub 1.15 底座）', () => {
+      expect(PROTOCOL_VERSION).toBe('1.15.0');
     });
 
     it('TASK_HITL_REQUIRED_MINOR = 11（v2 版本门单源——studio 派发闸与 hub 门禁共用，勿硬编码）', () => {
