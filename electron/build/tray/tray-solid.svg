@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  托盘图标 · 提醒（实心圆角徽标，M 镂空）（设计 2026-12-29 系统托盘，附录 B.2 定值，负责人已确认）
+  16×16 viewBox；圆角方 x=1.5 y=1.5 w=13 h=13 rx=3.5 填充；M 路径 stroke-width 2
+  （圆头圆角）经 SVG <mask> 镂空（mask = 白底 + 黑笔的 M 路径），不带节点。
+  前景色用 currentColor——生成脚本 gen-tray-icons.mjs 渲染时套目标色
+  （macOS #000000 → tray-alert-template*.png；Windows/Linux #5E6AD2 → tray-alert*.png）。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <defs>
+    <mask id="m-cutout">
+      <rect x="0" y="0" width="16" height="16" fill="white"/>
+      <path d="M3.5 13 V3 L8 8.5 L12.5 3 V13" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="1.5" y="1.5" width="13" height="13" rx="3.5" fill="currentColor" mask="url(#m-cutout)"/>
+</svg>

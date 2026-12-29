@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  托盘图标 · 常态（线框 M + 中心节点）（设计 2026-12-29 系统托盘，附录 B.2 定值，负责人已确认）
+  16×16 viewBox；M 路径 stroke-width 1.75、圆头圆角、无填充；节点圆 (8, 8.5) r=1.6 实心。
+  前景色用 currentColor——生成脚本 gen-tray-icons.mjs 渲染时套目标色
+  （macOS #000000 → tray-template*.png；Windows/Linux #5E6AD2 → tray*.png）。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path d="M3.5 13 V3 L8 8.5 L12.5 3 V13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="8" cy="8.5" r="1.6" fill="currentColor"/>
+</svg>

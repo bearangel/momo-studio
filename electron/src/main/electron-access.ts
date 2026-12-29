@@ -13,7 +13,7 @@
 // 子进程可达的共享模块禁止顶层 import 'electron'，须经 loadElectronApis()
 // 惰性取用并处理不可用降级。回归锁：tests/agent/runtime-child-electron-isolation.test.ts。
 
-import type { App } from 'electron';
+import type { App, NativeImage } from 'electron';
 
 /** webContents 的结构性子集（browser/ipc.ts WebContentsLike 同型——注入友好） */
 export interface WebContentsLike {
@@ -33,11 +33,17 @@ export interface IpcMainLike {
 /** app 的结构性子集（消费方用 getPath / isPackaged 与生命周期 on()；真实 App 满足） */
 export type AppLike = Pick<App, 'getPath' | 'on' | 'isPackaged'>;
 
+/** nativeImage 模块的结构性子集（托盘图标加载用；真实 electron 的 nativeImage 满足） */
+export interface NativeImageApiLike {
+  createFromPath(path: string): NativeImage;
+}
+
 /** electron 主进程 API 子集（结构性类型——生产真件与测试假件共用同一契约） */
 export interface ElectronApis {
   app: AppLike;
   BrowserWindow: BrowserWindowLike;
   ipcMain: IpcMainLike;
+  nativeImage: NativeImageApiLike;
 }
 
 /** 缓存结果：require 同步且模块级缓存，但避免每条 stream chunk 重复走 try/catch */
