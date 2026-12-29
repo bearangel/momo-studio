@@ -107,6 +107,8 @@ import {
 } from './receipt-delivery';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
+// 托盘监听口（spec 2026-12-29-system-tray §5.2.3）：监听器集的共享小助手（叶子）
+import { createListenerSet } from '../util/listener-set';
 import { getProvider } from './provider-crud';
 import { resolveVisionCapability } from './spawn-helpers';
 // 会话临时模型解析链（spec 2026-12-15-member-session-model-override §5.3 #7 / #8、§6.4）：
@@ -468,10 +470,48 @@ const stoppedSessions = new Set<string>();
 /** 已提醒标记：`sessionId#cycleNo` → true */
 const cycleReminderMarks = new Set<string>();
 
-/** 测试用：清空停止标记与提醒标记（用例隔离） */
+// === 会话安静边沿（spec 2026-12-29-system-tray §5.2.2 / §5.2.3）===
+// 该会话 leader 的回合收尾后没有新回合被叫起、没有周期开着、没有在途链——
+// 托盘「一轮做完了」的一路信号。发射点全部在 onPmIdle（按 §5.2.2 的表逐行）；
+// 用户自己按的停止（stoppedSessions，stopAll 打标）不通知。
+
+/** 会话安静的类别（spec §5.2.2）：done=正常收尾后安静；budget_exhausted=预算
+ *  耗尽挂起；forced=其它强制收尾（出错 / 被中断 / 循环检测终止 / 崩溃） */
+export type SessionQuietKind = 'done' | 'budget_exhausted' | 'forced';
+
+/** 会话安静事件（addSessionQuietListener 的载荷形状） */
+export interface SessionQuietEvent {
+  sessionId: string;
+  kind: SessionQuietKind;
+}
+
+// 托盘监听器集（R-1 裁定：集合逻辑收进 util/listener-set 共享助手）
+const sessionQuietListeners = createListenerSet<SessionQuietEvent>();
+
+/** 会话安静监听口（托盘订阅；onPmIdle 各边沿的发射面） */
+export function addSessionQuietListener(fn: (e: SessionQuietEvent) => void): () => void {
+  return sessionQuietListeners.add(fn);
+}
+
+/**
+ * 会话安静通知（onPmIdle 各边沿调用；也可被测试直调）。emit 逐监听器隔离、
+ * 绝不向外抛——空闲边沿是收尾路径，订阅方异常不得打断它。
+ */
+export function notifySessionQuiet(sessionId: string, kind: SessionQuietKind): void {
+  sessionQuietListeners.emit({ sessionId, kind }, (err) =>
+    logger.warn('session-quiet 监听器抛错（已隔离）', {
+      sessionId,
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+}
+
+/** 测试用：清空停止标记与提醒标记（用例隔离）；一并清空会话安静监听器集
+ *  （spec §5.2.2「测试清扫：__resetIdleEdgeStateForTest 一并置空」） */
 export function __resetIdleEdgeStateForTest(): void {
   stoppedSessions.clear();
   cycleReminderMarks.clear();
+  sessionQuietListeners.clear();
 }
 
 /** 测试用：读取停止标记与提醒标记的快照（只读——B5 / L16 的生命周期断言面） */
@@ -3191,6 +3231,11 @@ export class RouterService {
    *      b. 无未决链 → `endCycle('natural')`
    *      c. 未提醒过 → 记标记（键 `会话#周期号`，闭合时清除）+ 叫起提醒（D22）
    *      d. 已提醒过 → 落交接行（§7.5）再 `endCycle('natural')`
+    * 托盘发射点（spec 2026-12-29-system-tray §5.2.2 的表，逐行）：步骤 1 →
+    * `budget_exhausted`；步骤 2 / 2.5 叫起了回合 → 不发；步骤 3 → `forced`；
+    * 步骤 4 按 closeOrRemindOnIdle 返回值——`no-cycle` / `closed` 发 `done`，
+    * `waiting` / `reminded` 不发。用户自己按的停止（stoppedSessions）步骤 1 / 3
+    * 都不通知。
    * forcedExit / finishReason 自此承载闭合判定；补投机器（markPmIdle /
    * persistUndeliveredReceipts）已随投递队列退役。roundStartedAt 形参保留
    * 签名形状（5 参调用方兼容）、已无消费方（B8：重投日志收敛到
@@ -3226,6 +3271,9 @@ export class RouterService {
         sessionId,
         assignmentId,
       });
+      // 托盘：预算耗尽挂起（spec §5.2.2 步骤 1）——agent 停下了要人看；
+      // 用户自己按的停止（stoppedSessions，stopAll 打标）不通知
+      if (!stoppedSessions.has(sessionId)) notifySessionQuiet(sessionId, 'budget_exhausted');
       return;
     }
     // 2. 空闲边沿重投未确认回执（D19）；叫起了回合 → 到此为止
@@ -3238,28 +3286,44 @@ export class RouterService {
     //     会话的周期闭合 / 收尾提醒不能被吞）；结束会话被叫起 → 到此为止
     if (this.flushPendingHumanAnswers(sessionId, assignmentId)) return;
     // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
-    //    出错 / 被中断不闭合、投护照常）
-    if (forcedExit) return;
-    // 4. 正常收尾的闭合判定（§6.6）
-    this.closeOrRemindOnIdle(sessionId, assignmentId);
+    //    出错 / 被中断不闭合、投护照常）。托盘：其它强制收尾（spec §5.2.2 步骤 3）
+    //    要人看；用户自己按的停止不通知
+    if (forcedExit) {
+      if (!stoppedSessions.has(sessionId)) notifySessionQuiet(sessionId, 'forced');
+      return;
+    }
+    // 4. 正常收尾的闭合判定（§6.6）；托盘按结果发射（spec §5.2.2 步骤 4）——
+    //    no-cycle（单 agent 会话 / 不派发的回合 / 已被硬超时闭合）与 closed
+    //    （本次 natural 闭合）都是「一轮做完、安静下来」；waiting / reminded
+    //    还有后续（链落定 / 提醒回合的边沿再判），不发
+    const closeOutcome = this.closeOrRemindOnIdle(sessionId, assignmentId);
+    if (closeOutcome === 'no-cycle' || closeOutcome === 'closed') {
+      notifySessionQuiet(sessionId, 'done');
+    }
   }
 
   /**
    * 正常收尾的闭合判定（设计 §6.6 / D22，onPmIdle 第 3 步展开）。失败只
    * warn 不抛——空闲边沿是收尾增强，判定异常不得拖垮收尾链路。
+   * 返回结果字符串（spec §5.2.2 的表，托盘发射点据此分流）：
+   *   - 'no-cycle'：没有开放周期（单 agent 会话 / 不派发的回合 / 已被硬超时闭合）
+   *   - 'waiting'：仍有在途链；或判定整体抛错（同表「等链落定后的那次边沿」口径
+   *     ——异常时按保守不发处理，既有 warn 日志保留）
+   *   - 'closed'：本次 natural 闭合（含落交接行后的闭合）
+   *   - 'reminded'：首次收尾提醒（叫起了回合，那一回合的边沿再判）
    */
-  private closeOrRemindOnIdle(sessionId: string, assignmentId: string): void {
+  private closeOrRemindOnIdle(sessionId: string, assignmentId: string): 'no-cycle' | 'waiting' | 'closed' | 'reminded' {
     try {
       const probe = hasOpenCycle(sessionId);
-      if (!probe.open || probe.cycleNo === undefined) return;
+      if (!probe.open || probe.cycleNo === undefined) return 'no-cycle';
       const cycleNo = probe.cycleNo;
       // a. 仍有在途链 → 等 in-flight 归零的那次叫起（§6.6：不提醒）
-      if (countInFlightCycleChains(sessionId) > 0) return;
+      if (countInFlightCycleChains(sessionId) > 0) return 'waiting';
       // b. 无未决链 → 自然闭合
       const undecided = listUndecidedCycleChains(sessionId, cycleNo);
       if (undecided.length === 0) {
         this.endCycle(sessionId, 'natural');
-        return;
+        return 'closed';
       }
       const reminderKey = `${sessionId}#${cycleNo}`;
       if (!cycleReminderMarks.has(reminderKey)) {
@@ -3279,18 +3343,21 @@ export class RouterService {
         void this.wakeLeader(sessionId, assignmentId, buildReminderBody(pending), {
           reason: `收尾提醒（周期 #${cycleNo}）`,
         });
-        return;
+        return 'reminded';
       }
       // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决 / 等用户答复的链随闭合
       //    被中止——endCycle 既有收口）
       this.writeHandoffRows(sessionId, cycleNo, undecided);
       this.endCycle(sessionId, 'natural');
+      return 'closed';
     } catch (err) {
       logger.warn('空闲边沿闭合判定失败（不阻断收尾链路）', {
         sessionId,
         assignmentId,
         error: err instanceof Error ? err.message : String(err),
       });
+      // 判定抛错按「没判出来」处理：不通知（托盘等下一次真实边沿）
+      return 'waiting';
     }
   }
 

@@ -62,6 +62,9 @@ import { spawnNextInstanceIfRecurring } from './recurrence';
 // agent/router-service 等重运行时依赖，不得经本模块进入 starter→tools 链的模块环
 import { AgentUnavailableError } from '../agent/definition-availability';
 import { sessionLeaderUnavailable } from './reception';
+// 托盘监听口（spec 2026-12-29-system-tray §5.2.3）：监听器集的共享小助手（叶子，
+// 只 import logger——不得把它弄进本模块所在的导入环）
+import { createListenerSet } from '../util/listener-set';
 
 /**
  * 人工答复注入回调（Task 14 循环依赖修复）：answerHuman 落【人工答复】系统消息
@@ -106,6 +109,22 @@ export function setHumanChangedSink(fn: ((e: HumanChangedEvent) => void) | null)
 /** 服务侧发射端（sweeper 等 import 本函数发射；sink 未装配 no-op） */
 export function emitHumanChanged(e: HumanChangedEvent): void {
   humanChangedSink?.(e);
+  // 托盘监听口（spec §5.2.1 #1 / §5.2.3）：既有 sink 之后逐个通知；监听器异常
+  // 单独隔离——renderer 推送与生命周期主路径不受托盘订阅方影响
+  humanChangedListeners.emit(e, (err) =>
+    logger.warn('human:changed 监听器抛错（已隔离）', {
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+}
+
+// 托盘监听器集（R-1 裁定：五处同形的集合逻辑收进 util/listener-set；本模块只
+// 持有集合并按各自命名导出 add / clear——集合是模块级状态，子进程侧恒空、零负担）
+const humanChangedListeners = createListenerSet<HumanChangedEvent>();
+
+/** human:changed 监听口（托盘订阅；sink 之后的第二发射面） */
+export function addHumanChangedListener(fn: (e: HumanChangedEvent) => void): () => void {
+  return humanChangedListeners.add(fn);
 }
 
 /** task:runChanged 推送事件：run 状态变化点（新建 / 每次状态转移后） */
@@ -126,6 +145,26 @@ export function setTaskRunChangedSink(fn: ((e: TaskRunChangedEvent) => void) | n
  *  导出供主进程 agent-runner 回放子进程转发的 lifecycle-event（2026-11-14 P1）。 */
 export function emitRunChanged(taskId: string, runId: string, status: TaskRunStatus): void {
   taskRunChangedSink?.({ taskId, runId, status });
+  // 托盘监听口（spec §5.2.1 #2 / §5.2.3）：既有 sink 之后逐个通知，异常单独隔离
+  taskRunChangedListeners.emit({ taskId, runId, status }, (err) =>
+    logger.warn('task:runChanged 监听器抛错（已隔离）', {
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+}
+
+// 托盘监听器集（同 humanChangedListeners——R-1 共享助手）
+const taskRunChangedListeners = createListenerSet<TaskRunChangedEvent>();
+
+/** task:runChanged 监听口（托盘订阅；sink 之后的第二发射面） */
+export function addTaskRunChangedListener(fn: (e: TaskRunChangedEvent) => void): () => void {
+  return taskRunChangedListeners.add(fn);
+}
+
+/** 测试清扫：清空两路托盘监听器集（用例隔离） */
+export function __clearLifecycleListenersForTest(): void {
+  humanChangedListeners.clear();
+  taskRunChangedListeners.clear();
 }
 
 // ── 远程干预桥 sink（P2 S2，spec 2026-11-13 §8.6 worker 侧）──
