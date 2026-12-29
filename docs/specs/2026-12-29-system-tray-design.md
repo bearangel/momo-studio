@@ -224,7 +224,7 @@ reset()                     stopBlink + unseen = false（退出 / 销毁）
 | `tray-alert.png` / `@2x` | Windows / Linux 高亮态 | 同一字形的另一种填色 / 加点 |
 
 - 字形：应用图标母题（节点 + 连线构成的 M）的极简版，在 16px 下轮廓可辨。矢量源 `electron/build/tray/*.svg` 是单一真相源；`electron/scripts/gen-tray-icons.mjs` 用仓库自己的 Electron（离屏 `BrowserWindow` 渲染 SVG → `capturePage().toPNG()`）产出 PNG——不引入新的栅格化依赖（本机无 sharp / rsvg / PIL，`canvas` 原生模块在 mac 上编不了）。PNG 入库，打包不需要生成步骤。
-- 路径解析单点在 `tray-icons.ts`：`app.isPackaged ? path.join(process.resourcesPath, 'tray', <name>) : path.join(__dirname, '..', '..', 'resources', 'tray', <name>)`（`window.ts` 解析 renderer 路径同款）；`nativeImage.createFromPath`（同目录 `@2x` 约定自动挂 2x 表示）。
+- 路径解析单点在 `tray-icons.ts`：`app.isPackaged ? path.join(process.resourcesPath, 'tray', <name>) : path.join(__dirname, '..', '..', '..', 'resources', 'tray', <name>)`——模块住在 `src/main/tray/`，比 `window.ts` 深一层，所以要三层 `..`（先例 `resolveBuiltinSkillsDir`；初稿误写成两层，实施期由实现者查出订正，2026-12-29）；`nativeImage.createFromPath`（同目录 `@2x` 约定自动挂 2x 表示）。
 - 字形与四态的实际样子走静态预览（§5.9）。
 
 ### 5.6 关闭行为（`close-behavior.ts`）

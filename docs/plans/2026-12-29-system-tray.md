@@ -288,7 +288,7 @@ open-external 一路同 Task 4 用 `describe.skipIf(process.platform !== 'darwin
 
 ```ts
 export function resolveTrayIconDir(isPackaged: boolean, resourcesPath: string): string
-// packaged → path.join(resourcesPath, 'tray')；否则 path.join(__dirname, '..', '..', 'resources', 'tray')
+// packaged → path.join(resourcesPath, 'tray')；否则 path.join(__dirname, '..', '..', '..', 'resources', 'tray')（源码在 src/main/tray/，三层 .. 才到 electron/；实施期订正，Ruling R-11）
 export function trayIconFileName(image: TrayImage, platform: NodeJS.Platform): string
 // darwin：'tray-template.png' | 'tray-alert-template.png'；其它：'tray.png' | 'tray-alert.png'
 export function loadTrayImages(platform: NodeJS.Platform, dir: string): Record<TrayImage, Electron.NativeImage>
