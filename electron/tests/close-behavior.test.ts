@@ -156,8 +156,44 @@ describe('close-behavior', () => {
     expect(deps.saveBehavior).not.toHaveBeenCalled();
   });
 
+  it('getBehavior 抛错（设置读取失败）→ 不 preventDefault、warn 一条、窗口零调用、不退出', () => {
+    const boom = new Error('坏 JSON');
+    const deps = makeDeps({ getBehavior: vi.fn(() => {
+      throw boom;
+    }) });
+    installCloseBehavior(deps);
+    const { win, calls, send } = makeFakeWindow();
+    const ev = { preventDefault: vi.fn() };
+
+    handleWindowClose(win, ev);
+
+    // 先算决策再拦截：决策抛错 → 不 preventDefault（按系统默认关闭处理），窗口零调用
+    expect(ev.preventDefault).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith('关闭决策计算失败，按关闭处理', { error: boom });
+    expect(calls).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    expect(deps.quit).not.toHaveBeenCalled();
+  });
+
+  it('behavior=quit → preventDefault 后直接 deps.quit()，不缩回不询问', () => {
+    const deps = makeDeps({ getBehavior: vi.fn((): CloseBehavior => 'quit') });
+    installCloseBehavior(deps);
+    const { win, calls, send } = makeFakeWindow();
+    const ev = { preventDefault: vi.fn() };
+
+    handleWindowClose(win, ev);
+
+    expect(ev.preventDefault).toHaveBeenCalledTimes(1);
+    expect(deps.quit).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    expect(deps.saveBehavior).not.toHaveBeenCalled();
+  });
+
   it('待答复期间再点关闭 → 发新 requestId（2），不是忽略', () => {
-    installCloseBehavior(makeDeps());
+    const deps = makeDeps();
+    installCloseBehavior(deps);
     const { win, send } = makeFakeWindow();
     const ev1 = { preventDefault: vi.fn() };
     handleWindowClose(win, ev1);
@@ -178,6 +214,7 @@ describe('close-behavior', () => {
     expect(resolveWindowClose(win, { requestId: 2, action: 'cancel', remember: false })).toEqual({
       ok: true,
     });
+    expect(deps.quit).not.toHaveBeenCalled(); // cancel 回答不退出
   });
 
   it('resolve tray + remember → hide 且 saveBehavior("tray")；cancel + remember → 不保存', () => {
@@ -204,10 +241,11 @@ describe('close-behavior', () => {
       ok: true,
     });
     expect(deps.saveBehavior).toHaveBeenCalledTimes(1); // 仍是第一轮那一次
-    expect(calls.filter((c) => c === 'quit')).toHaveLength(0); // cancel 不退出
+    expect(deps.quit).not.toHaveBeenCalled(); // cancel 不退出（quit 在 deps 上，不在窗口录制器里）
     expect(calls.filter((c) => c.startsWith('send'))).toHaveLength(2); // 每轮询问各一次，cancel 不再询问
     // 第二轮没有再次 hide / setSkipTaskbar(true)
     expect(calls.filter((c) => c === 'hide')).toHaveLength(1);
+    expect(calls.filter((c) => c === 'setSkipTaskbar(true)')).toHaveLength(1);
   });
 
   it('resolve 的 requestId 过期 → { ok: false } 且零副作用；win 为空 → { ok: false }', () => {
@@ -254,8 +292,24 @@ describe('close-behavior', () => {
     expect(warnSpy).toHaveBeenCalledWith('渲染层不可用，关闭询问降级为缩回托盘');
   });
 
+  it('渲染层 webContents 已销毁 → 降级 hide + warn，不发询问', () => {
+    const deps = makeDeps();
+    installCloseBehavior(deps);
+    const { win, calls, send } = makeFakeWindow({ wcDestroyed: true });
+    const ev = { preventDefault: vi.fn() };
+
+    handleWindowClose(win, ev);
+
+    expect(ev.preventDefault).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['hide', 'setSkipTaskbar(true)']);
+    expect(send).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith('渲染层不可用，关闭询问降级为缩回托盘');
+  });
+
   it('markAppQuitting 之后 handleClose 放行、不 preventDefault、不发询问——即使有待答复项', () => {
-    installCloseBehavior(makeDeps());
+    const deps = makeDeps();
+    installCloseBehavior(deps);
     const { win, send, calls } = makeFakeWindow();
 
     // 先来一次 close，留下待答复项 1
@@ -270,7 +324,11 @@ describe('close-behavior', () => {
     expect(ev.preventDefault).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(1); // 没有第二次询问
     expect(calls.filter((c) => c === 'hide')).toHaveLength(0); // 没有缩回
-    // 待答复项不被关闭路径消耗（放行分支直接 return）
+    // 待答复项不被关闭路径消耗（放行分支直接 return）：1 号回答仍然有效
+    expect(resolveWindowClose(win, { requestId: 1, action: 'cancel', remember: false })).toEqual({
+      ok: true,
+    });
+    expect(deps.quit).not.toHaveBeenCalled();
   });
 
   it('未 install 时 handleWindowClose 放行', () => {

@@ -25,9 +25,15 @@ export interface CloseBehaviorDeps {
 }
 
 let installed: CloseBehaviorDeps | null = null;
-/** 退出放行闩：markAppQuitting 置位后永远为真，放行一切关闭 */
+/** 退出放行闩：markAppQuitting 置位后永远为真，放行一切关闭（生产路径不可逆，仅 __resetCloseBehaviorForTest 复位） */
 let allowClose = false;
-/** 当前待答复的询问号；null = 没有待答复项 */
+/**
+ * 当前待答复的询问号；null = 没有待答复项。
+ * 有待答复项期间走 hide / quit 分支时旧询问号**保留不清**——hide（如 darwin）或
+ * quit（托盘不可用）缩回 / 退出后，窗口被带回前台时用户仍能看到那张询问卡；
+ * 他若亲自点「退出应用」，那是他当时的明确意图（Ruling R-15）。
+ * 另：installCloseBehavior 重装只换 deps，不重置 allowClose / 待答复号 / seq（生产只装一次）。
+ */
 let pendingRequestId: number | null = null;
 /** 询问号单调递增，不复用 */
 let seq = 0;
@@ -56,6 +62,7 @@ export function resolveCloseAction(input: {
 
 /**
  * 幂等安装（重装覆盖）：装配任务在主进程启动时调用一次；测试可反复重装。
+ * 重装只替换 deps，不重置 allowClose / 待答复号 / seq（生产只装一次）。
  */
 export function installCloseBehavior(deps: CloseBehaviorDeps): void {
   installed = deps;
@@ -63,7 +70,8 @@ export function installCloseBehavior(deps: CloseBehaviorDeps): void {
 
 /**
  * before-quit / query-session-end 时置位：之后 handleWindowClose 放行一切关闭
- * （置位不可逆——退出流程一旦开始就不应再被拦）。
+ * （置位不可逆——退出流程一旦开始就不应再被拦；生产路径不可逆，仅
+ * __resetCloseBehaviorForTest 复位）。
  */
 export function markAppQuitting(): void {
   allowClose = true;
@@ -71,19 +79,29 @@ export function markAppQuitting(): void {
 
 /**
  * 主窗口 close 事件的处理器：退出中 / 未安装 → 放行（不 preventDefault）；
- * 否则拦下并按决策表执行——hide 缩回、quit 退出、prompt 唤到前台后向渲染层发询问。
- * 每次现取设置与托盘可用性（设置改了立刻生效）；已有待答复项时再来 close 照样发新号。
+ * 否则**先算决策、再拦下**（preventDefault）并按决策表执行——hide 缩回、quit 退出、
+ * prompt 唤到前台后向渲染层发询问。每次现取设置与托盘可用性（设置改了立刻生效）；
+ * 已有待答复项时再来 close 照样发新号。
  */
 export function handleWindowClose(win: WindowPort, ev: { preventDefault(): void }): void {
   if (allowClose) return;
   if (!installed) return;
-  ev.preventDefault();
   const deps = installed;
-  const action = resolveCloseAction({
-    platform: deps.platform,
-    behavior: resolveCloseBehavior(deps.getBehavior()),
-    trayAvailable: deps.isTrayAvailable(),
-  });
+  // 先算决策再拦截：决策计算依赖读设置（getGlobalSettings 对坏 JSON 会抛），若先
+  // preventDefault 再抛错，窗口会留在原地且无提示。抛错时记 warn 并按系统默认关闭
+  // 处理（不 preventDefault）——与「未安装 → 放行」同口径（Ruling R-14）。
+  let action: CloseAction;
+  try {
+    action = resolveCloseAction({
+      platform: deps.platform,
+      behavior: resolveCloseBehavior(deps.getBehavior()),
+      trayAvailable: deps.isTrayAvailable(),
+    });
+  } catch (error) {
+    logger.warn('关闭决策计算失败，按关闭处理', { error });
+    return;
+  }
+  ev.preventDefault();
   if (action === 'hide') {
     hideToTray(win, deps.platform);
     return;
