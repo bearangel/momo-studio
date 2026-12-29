@@ -521,6 +521,20 @@ export function maxMessageCreatedAt(sessionId: string): number | null {
 }
 
 /**
+ * 会话内镜像行（source='hub'）的最大 created_at（远端事件复制器带时钟偏移时的单调
+ * 钳制游标）：本机行的 created_at 与换算后的对端时间是两个时间帧，混进游标会把
+ * 换算后的行全部钳到本机行之后（镜像乱序），所以只看镜像行。会话没有镜像行 → null。
+ */
+export function maxReplicatedMessageCreatedAt(sessionId: string): number | null {
+  const row = getDb()
+    .prepare(
+      "SELECT MAX(created_at) AS max_created FROM messages WHERE session_id = ? AND source = 'hub'",
+    )
+    .get(sessionId) as { max_created: unknown } | undefined;
+  return typeof row?.max_created === 'number' ? row.max_created : null;
+}
+
+/**
  * 会话里是否存在一条 sender='system' 且正文以 suffix 结尾的消息行
  * （首次同步旧指令去重：本地「【发起方指令】…」系统行与对端回来的 owner 行同文）。
  * 用 substr 比较而非 LIKE——suffix 里的 % / _ 必须按字面比较。

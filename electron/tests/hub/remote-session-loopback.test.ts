@@ -296,7 +296,7 @@ function flushChildBuffer(): void {
   __flushEventBufferForTest();
 }
 
-// ─── 主节点内存仓库（ReplicatorPorts 八成员逐一如实实现） ────────────────────
+// ─── 主节点内存仓库（ReplicatorPorts 九成员逐一如实实现） ────────────────────
 
 interface MemEvent {
   seq: number;
@@ -314,6 +314,8 @@ interface MemEvent {
  *     `COALESCE(MAX(seq), -1) + 1`——首条 seq 是 0）；
  *   - lastRemoteSeqOf = 该消息事件里 payload.remoteSeq 的最大值（没有 → null），
  *     与 events-repo 的 SQL 口径一致；
+ *   - maxReplicatedCreatedAt 与生产 repo 实现同口径：只看 source='hub' 的行——
+ *     镜像行游标不得混入本机行（另一个时间帧）；
  *   - hasSystemRowEndingWith 与生产 repo 实现同口径：空后缀短路 false（endsWith
  *     与生产的 substr 比较一样按字面、不解释通配符）。
  */
@@ -392,6 +394,15 @@ function makeMemoryRepo(): ReplicatorPorts & {
       let max: number | null = null;
       for (const row of messages.values()) {
         if (row.sessionId !== sessionId) continue;
+        if (max === null || row.createdAt > max) max = row.createdAt;
+      }
+      return max;
+    },
+    // 与生产 repo 同口径：镜像行游标只看 source='hub' 的行（本机行是另一个时间帧）
+    maxReplicatedCreatedAt: (sessionId) => {
+      let max: number | null = null;
+      for (const row of messages.values()) {
+        if (row.sessionId !== sessionId || row.source !== 'hub') continue;
         if (max === null || row.createdAt > max) max = row.createdAt;
       }
       return max;
@@ -513,7 +524,7 @@ function makeLoopback(
     // session.* 会被预检拦下）；回环缺省按 1.15.0 走通链路，负例显式传 1.14.0
     ownProtoVer: () => opts.ownProtoVer ?? '1.15.0',
     now: () => Date.now() + clock.ms,
-    // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 八成员）
+    // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 九成员）
     replicate: (binding: Parameters<typeof replicateEvents>[0], page: SessionEventsRes, opts: { firstSync: boolean }) =>
       replicateEvents(binding, page, opts, {
         getMessage: mem.getMessage,
@@ -522,6 +533,7 @@ function makeLoopback(
         appendEvent: mem.appendEvent,
         lastRemoteSeqOf: mem.lastRemoteSeqOf,
         maxMessageCreatedAt: mem.maxMessageCreatedAt,
+        maxReplicatedCreatedAt: mem.maxReplicatedCreatedAt,
         hasSystemRowEndingWith: mem.hasSystemRowEndingWith,
         workspaceIdOfSession: mem.workspaceIdOfSession,
       }),

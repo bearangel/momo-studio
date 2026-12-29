@@ -242,6 +242,43 @@ describe('replicate：镜像专用缓冲与推送', () => {
     expect(received).toHaveLength(1);
     expect(received[0]!.channel).toBe('session:message_event_batch');
   });
+
+  it('生产端口 maxReplicatedCreatedAt 只看 hub 行：带偏移时游标不混入本地行', () => {
+    const ports = makePorts();
+    // 本机行更晚（9_000）但不算游标；镜像行（source:'hub'，5_000）才是带偏移时的游标
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '本机行',
+      createdAt: 9_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '镜像行',
+      createdAt: 5_000,
+      source: 'hub',
+    });
+    const page: SessionEventsRes = {
+      messages: [agentHead({ id: 'm-cursor', status: 'done', body: '新镜像', createdAt: 6_000 })],
+      events: [],
+      agents: [],
+      hasMore: false,
+      pageMaxSeq: 0,
+    };
+    // 引擎端口的 opts 形参仍是 { firstSync }（引擎尚未产出偏移，后续任务接线）；
+    // 局部变量携带可选 peerOffsetMs——端口把 opts 原样传给 replicateEvents，带偏移时
+    // 才走「游标只看镜像行」的分支（对象字面量直传会触发多余属性检查）
+    const withOffset: { firstSync: boolean; peerOffsetMs?: number } = {
+      firstSync: false,
+      peerOffsetMs: 0,
+    };
+    ports.replicate(binding, page, withOffset);
+    // 6_000 > 镜像游标 5_000 → 原样落库；若游标混入本地行（9_000）会被钳成 9_001
+    expect(getMessage('m-cursor')!.createdAt).toBe(6_000);
+  });
 });
 
 describe('afterRound：消息行推送与会话活跃时间', () => {

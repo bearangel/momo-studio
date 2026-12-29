@@ -21,6 +21,7 @@ import {
   updateMessageStatus,
   getMessage,
   maxMessageCreatedAt,
+  maxReplicatedMessageCreatedAt,
   hasSystemRowEndingWith,
 } from '../../src/main/storage/messages/repo';
 import {
@@ -89,6 +90,7 @@ function makePorts(): ReplicatorPorts {
     },
     lastRemoteSeqOf,
     maxMessageCreatedAt,
+    maxReplicatedCreatedAt: maxReplicatedMessageCreatedAt,
     hasSystemRowEndingWith,
     workspaceIdOfSession: (sid) => (sid === sessionId ? wsId : null),
   };
@@ -492,6 +494,257 @@ describe('时间规则', () => {
       ports,
     );
     expect(getMessage('m-empty')!.createdAt).toBe(1234);
+  });
+});
+
+describe('时钟偏移校正（设计附录 C）', () => {
+  // 对端时钟比本机快 77_307 ms（线上实录量级）；A 是本机时间帧的基准毫秒
+  const SKEW = 77_307;
+  const A = 1_000_000;
+
+  it('对端快 77307 ms · 首次同步：三个终态头换算回本机帧，里程碑行落在回复与验收之间', () => {
+    const ports = makePorts();
+    // 本机里程碑行（回执行）：换算前对端原始时间会把回复排到它之后，换算后各归其位
+    const milestone = insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '里程碑',
+      createdAt: A + 69_000,
+    });
+    replicateEvents(
+      binding,
+      page({
+        messages: [
+          agentHead({ id: 'm-start', status: 'done', body: '任务启动', createdAt: A + SKEW }),
+          agentHead({ id: 'm-reply', status: 'done', body: '回复', createdAt: A + SKEW }),
+          ownerHead({
+            id: 'm-accept',
+            sender: 'system',
+            body: '验收通过',
+            createdAt: A + 93_000 + SKEW,
+          }),
+        ],
+      }),
+      { firstSync: true, peerOffsetMs: SKEW },
+      ports,
+    );
+    expect(getMessage('m-start')!.createdAt).toBe(A);
+    expect(getMessage('m-reply')!.createdAt).toBe(A);
+    expect(getMessage('m-accept')!.createdAt).toBe(A + 93_000);
+    // 里程碑落在回复与验收之间（A < A + 69_000 < A + 93_000，用真实行断言）
+    expect(getMessage('m-reply')!.createdAt).toBeLessThan(milestone.createdAt);
+    expect(milestone.createdAt).toBeLessThan(getMessage('m-accept')!.createdAt);
+  });
+
+  it('对端快 · 非首次同步 · 两条直发之间的回复各归其位：游标只看镜像行', () => {
+    const ports = makePorts();
+    const first = insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '第一条',
+      createdAt: 5_000_000,
+    });
+    const mirror = insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '旧镜像',
+      createdAt: 4_000_000,
+      source: 'hub',
+    });
+    const second = insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '第二条',
+      createdAt: 5_040_000,
+    });
+    replicateEvents(
+      binding,
+      page({
+        messages: [
+          agentHead({ id: 'm-r1', status: 'done', body: '回复一', createdAt: 5_001_000 + SKEW }),
+          agentHead({ id: 'm-r2', status: 'done', body: '回复二', createdAt: 5_052_000 + SKEW }),
+        ],
+      }),
+      { firstSync: false, peerOffsetMs: SKEW },
+      ports,
+    );
+    expect(getMessage('m-r1')!.createdAt).toBe(5_001_000);
+    expect(getMessage('m-r2')!.createdAt).toBe(5_052_000);
+    // 各归其位：旧游标（含本机行 5_040_000）会把第一条回复钳到 5_040_001；换算后的
+    // 时间线里第一条回复落在两条直发之间、第二条在第二条直发之后
+    expect(getMessage('m-r1')!.createdAt).toBeGreaterThan(first.createdAt);
+    expect(getMessage('m-r1')!.createdAt).toBeLessThan(second.createdAt);
+    expect(getMessage('m-r1')!.createdAt).toBeGreaterThan(mirror.createdAt);
+    expect(getMessage('m-r2')!.createdAt).toBeGreaterThan(second.createdAt);
+  });
+
+  it('在途回复落在第二条用户消息之前：换算后不钳到本机行之后（旧游标会钳成 6_001_001）', () => {
+    const ports = makePorts();
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '甲',
+      createdAt: 6_000_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '乙',
+      createdAt: 6_001_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '旧镜像',
+      createdAt: 5_000_000,
+      source: 'hub',
+    });
+    replicateEvents(
+      binding,
+      page({
+        messages: [
+          agentHead({ id: 'm-inflight', status: 'done', body: '在途回复', createdAt: 6_000_500 + SKEW }),
+        ],
+      }),
+      { firstSync: false, peerOffsetMs: SKEW },
+      ports,
+    );
+    expect(getMessage('m-inflight')!.createdAt).toBe(6_000_500);
+    expect(getMessage('m-inflight')!.createdAt).toBeLessThan(6_001_000);
+  });
+
+  it('对端慢 5000 ms：换算把对端时间拨回本机帧（落库晚于本机行）', () => {
+    const ports = makePorts();
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '本机行',
+      createdAt: 7_000_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '旧镜像',
+      createdAt: 6_000_000,
+      source: 'hub',
+    });
+    // 对端慢 5000（peerOffsetMs = -5_000）：本机时刻 7_007_000 在对端时钟上是 7_002_000
+    replicateEvents(
+      binding,
+      page({
+        messages: [agentHead({ id: 'm-slow', status: 'done', body: '慢回复', createdAt: 7_002_000 })],
+      }),
+      { firstSync: false, peerOffsetMs: -5_000 },
+      ports,
+    );
+    expect(getMessage('m-slow')!.createdAt).toBe(7_007_000);
+    expect(getMessage('m-slow')!.createdAt).toBeGreaterThan(7_000_000);
+  });
+
+  it('对端时钟回拨 → 镜像行游标兜单调：游标不看本地行', () => {
+    const ports = makePorts();
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '镜像顶',
+      createdAt: 8_100_000,
+      source: 'hub',
+    });
+    // 本机行更晚（9_000_000）：旧游标（全会话最大值）会把两个头钳成 9_000_001 / 9_000_002
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '本地更晚',
+      createdAt: 9_000_000,
+    });
+    replicateEvents(
+      binding,
+      page({
+        messages: [
+          agentHead({ id: 'm-back-1', status: 'done', body: '回拨一', createdAt: 8_050_000 }),
+          agentHead({ id: 'm-back-2', status: 'done', body: '回拨二', createdAt: 8_060_000 }),
+        ],
+      }),
+      // peerOffsetMs: 0 也算「带偏移」——游标选型看键在不在，不看数值真值
+      { firstSync: false, peerOffsetMs: 0 },
+      ports,
+    );
+    expect(getMessage('m-back-1')!.createdAt).toBe(8_100_001);
+    expect(getMessage('m-back-2')!.createdAt).toBe(8_100_002);
+  });
+
+  it('不带 peerOffsetMs → 旧规则逐字不变（不换算、游标看全会话最大值）', () => {
+    const ports = makePorts();
+    // 与「在途回复」同一本机场景：不带偏移时对端时钟即本机帧，头 6_000_500 落在两条
+    // 用户消息之间——旧规则钳成本地最大值 + 1；新代码不传偏移时必须逐字走旧路径
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '甲',
+      createdAt: 6_000_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '乙',
+      createdAt: 6_001_000,
+    });
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '旧镜像',
+      createdAt: 5_000_000,
+      source: 'hub',
+    });
+    replicateEvents(
+      binding,
+      page({
+        messages: [agentHead({ id: 'm-oldrule', status: 'done', body: '旧规则', createdAt: 6_000_500 })],
+      }),
+      NOT_FIRST,
+      ports,
+    );
+    expect(getMessage('m-oldrule')!.createdAt).toBe(6_001_001);
+  });
+
+  it('主节点自己的 owner 行不被换算：头不改写本机行', () => {
+    const ports = makePorts();
+    const local = insertMessage({
+      id: 'm-own',
+      sessionId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '本机发言',
+      createdAt: 9_000_000,
+    });
+    const res = replicateEvents(
+      binding,
+      page({
+        messages: [
+          ownerHead({ id: 'm-own', source: 'hub', body: '对端回来', createdAt: 9_077_307 }),
+        ],
+      }),
+      { firstSync: false, peerOffsetMs: SKEW },
+      ports,
+    );
+    expect(getMessage('m-own')!.createdAt).toBe(9_000_000);
+    expect(getMessage('m-own')!.body).toBe(local.body);
+    expect(getMessage('m-own')!.createdAt).toBe(local.createdAt);
+    expect(res.touchedMessageIds).not.toContain('m-own');
   });
 });
 

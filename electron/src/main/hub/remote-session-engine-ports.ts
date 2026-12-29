@@ -20,6 +20,7 @@ import {
   hasSystemRowEndingWith,
   insertMessage,
   maxMessageCreatedAt,
+  maxReplicatedMessageCreatedAt,
   updateMessageStatus,
   type MessageRow,
 } from '../storage/messages/repo';
@@ -174,6 +175,7 @@ export function createRemoteSessionEnginePorts(hub: {
         appendEvent: (evt) => buffer.append(evt),
         lastRemoteSeqOf,
         maxMessageCreatedAt,
+        maxReplicatedCreatedAt: maxReplicatedMessageCreatedAt,
         hasSystemRowEndingWith,
         workspaceIdOfSession: (sessionId) => getSession(sessionId)?.workspaceId ?? null,
       });
