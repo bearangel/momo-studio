@@ -229,11 +229,10 @@ describe('createTrayController', () => {
     const c = createTrayController(h.deps);
 
     expect(c.available).toBe(false);
-    // 恰一条 warn，带 error.message
-    expect(h.warns).toHaveLength(1);
-    expect(JSON.stringify(h.warns[0])).toContain('boom');
-
-    // 失败路径不订阅焦点事件、不建菜单
+    // 恰一条 warn，形状精确：event 固定、message 带 error.message
+    expect(h.warns).toEqual([{ event: 'tray_create_failed', message: 'boom' }]);
+    // 失败路径不记 info、不订阅焦点事件、不建菜单
+    expect(h.infos).toHaveLength(0);
     expect(h.focusCallbacks).toHaveLength(0);
     expect(h.onQuitCallbacks).toHaveLength(0);
 
@@ -241,7 +240,9 @@ describe('createTrayController', () => {
     expect(() => c.notify(info())).not.toThrow();
     expect(() => c.showWindow()).not.toThrow();
     expect(() => c.destroy()).not.toThrow();
-    // 失败路径没有焦点退订可调
+    // 失败路径整体 no-op（R-16 / R-17）：不建闪烁定时器、不 bringToFront、无焦点退订
+    expect(h.scheduler.intervals).toHaveLength(0);
+    expect(h.bringToFrontCalls).toHaveLength(0);
     expect(h.unsubscribeCalls).toHaveLength(0);
   });
 
@@ -305,10 +306,38 @@ describe('createTrayController', () => {
     expect(h.scheduler.intervals).toHaveLength(1);
     expect(h.scheduler.intervals[0]?.ms).toBe(BLINK_INTERVAL_MS);
 
+    // 先经应用级焦点事件回常态（ack），再置有焦点发通知——状态机此时不在闪烁，
+    // 「有焦点 → 不高亮」才是可观测的（闪烁中两种取向的输出相同，断言是空的）
+    h.focusCallbacks[0]?.();
+    expect(h.tray.images).toEqual([IMG_NORMAL, IMG_ALERT, IMG_NORMAL]);
+
     h.window!.focused = true;
     c.notify(info());
-    expect(h.tray.images).toEqual([IMG_NORMAL, IMG_ALERT]); // 有焦点 → 无新增
+    expect(h.tray.images).toEqual([IMG_NORMAL, IMG_ALERT, IMG_NORMAL]); // 有焦点 → 无新增
     expect(h.scheduler.intervals).toHaveLength(1); // 不新建定时器
+  });
+
+  it('主窗口已销毁时按无焦点处理：notify 照常高亮、showWindow 不 bringToFront 也不抛', () => {
+    const h = makeDeps({ platform: 'win32' });
+    const c = createTrayController(h.deps);
+
+    // 对照段：窗口未销毁且有焦点 → notify 不高亮（钉住 isDestroyed 支路的判别力——
+    // 若「有焦点」判定被替换成恒 false，这一段先红）
+    h.window!.focused = true;
+    c.notify(info());
+    expect(h.tray.images).toEqual([IMG_NORMAL]);
+    expect(h.scheduler.intervals).toHaveLength(0);
+
+    // 窗口标记已销毁（isDestroyed()=true），焦点标志仍为 true → 按无焦点处理
+    h.window!.destroyedWin = true;
+    c.notify(info());
+    expect(h.tray.images).toEqual([IMG_NORMAL, IMG_ALERT]);
+    expect(h.scheduler.intervals).toHaveLength(1);
+
+    // showWindow：已销毁窗口不 bringToFront、不抛（ack 照常收敛）
+    expect(() => c.showWindow()).not.toThrow();
+    expect(h.bringToFrontCalls).toHaveLength(0);
+    expect(h.tray.images).toEqual([IMG_NORMAL, IMG_ALERT, IMG_NORMAL]);
   });
 
   it('应用级焦点事件（主窗口）→ ack（停止闪烁）', () => {
@@ -383,5 +412,6 @@ describe('createTrayController', () => {
     expect(h.bringToFrontCalls).toHaveLength(bringsAfterDestroy);
     expect(h.unsubscribeCalls).toHaveLength(1); // 焦点退订只发生一次
     expect(h.scheduler.clearedHandles).toHaveLength(1); // 定时器只清一次
+    expect(h.scheduler.intervals).toHaveLength(1); // 销毁后的 notify 不新建闪烁定时器
   });
 });
