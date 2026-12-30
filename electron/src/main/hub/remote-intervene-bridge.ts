@@ -13,6 +13,14 @@
 // P2 S3（本文件下半部）：worker 消费远端代答——hub 定向 task.interventionAnswered
 // 事件 → 本地 answerHuman 统一路由（详见 handleInterventionAnswered 头注释）。
 //
+// 远端会话步 2（2026-12-30，设计 §6.1）：sendIntervene 增会话键分流——任务键不可用
+// （submitted 待验收 / 终态 / 无任务，intervention-key.ts 的判据）但会话在
+// session_remote_owners 登记了所有者 → session.intervene 转发给所有者；hub 幂等重投
+// 的已答形态立即补答（handleInterventionAnswered 同路消费）；hub 转 online 后对
+// 会话键 pending 重发（resendPendingSessionIntervenes，delegation-runner 的
+// handleOnline 端口触发）；代答解析 parseInterventionAnswer 放行 scope 粒度
+// （四字面量，answerHuman → tool_gate 消费链落对应粒度的本地授权）。
+//
 // 桥判定（worker 视角单源，与 delegation-sync/delegation-ports 同口径）：
 // tasks.delegation_id 非空 且（delegation_role='in' 或 routing node 变体
 // targetNodeId=本机——peer-draft 承接行无 delegation_role，按路由判向）。
@@ -27,11 +35,14 @@ import { getSessionMembersInfo } from '../im/session-ops';
 import type { HubClient } from './client';
 import { TASK_RPC, TASK_HITL_REQUIRED_MINOR, type InterventionKind, type InterventionRequest } from './protocol';
 import { TASK_WIRE } from './delegation-wire';
+import { SESSION_RPC, type SessionInterveneRes } from './session-wire';
+import { hasUsableTaskKey } from './intervention-key';
 import { getDb } from '../storage/db';
 import {
   getHumanRequest,
   insertHumanRequest,
   findRemoteMirrorRequest,
+  listRequests,
   type HumanRequestRow,
 } from '../storage/tasks/human-requests-repo';
 import { getTask, type TaskRow } from '../storage/tasks/repo';
@@ -109,6 +120,28 @@ function writeDegradedMilestone(input: {
   );
 }
 
+/**
+ * 会话键降级里程碑（远端会话步 2）：writeDegradedMilestone 要 TaskRow（写进任务的
+ * executionSessionId）——会话键没有任务行，另写按会话 id 落系统行的变体；正文与
+ * 任务键降级同句（「已转本地等待，节点所有者可在请求面板处理」），meta 同形
+ * （kind='intervene_degraded' + reason + code?）。写后 pushSessionMessage 实时推
+ * renderer（writeSessionMilestone 同款，不唤醒 agent）。
+ */
+function writeSessionDegradedMilestone(sessionId: string, reason: string, code?: string): void {
+  const row = insertMessage({
+    sessionId,
+    sender: 'system',
+    eventType: 'delegation_milestone',
+    body: `干预上报降级（${reason}）：已转本地等待，节点所有者可在请求面板处理`,
+    contextJson: JSON.stringify({
+      kind: 'intervene_degraded',
+      reason,
+      ...(code !== undefined ? { code } : {}),
+    }),
+  });
+  pushSessionMessage(row);
+}
+
 /** 进程/DB 边界端口（唯一 mock 面；生产接线 hub/index.ts） */
 export interface RemoteInterveneBridgePorts {
   /** 当前 hub 连接惰性取用（连接随 hubConfigure/Forget 重建——不持有过期引用） */
@@ -122,6 +155,20 @@ export interface RemoteInterveneBridgePorts {
   findActiveTaskByExecutionSession(sessionId: string): TaskRow | null;
   /** 降级兜底：本地验收（P1「单方完成」语义；lifecycle-runs acceptTask） */
   acceptTask(taskId: string): Promise<void>;
+  /**
+   * 会话归属查询（远端会话步 2，设计 §6.1）：会话在 session_remote_owners 的登记行
+   * （ownerNodeId / groupId）；未登记 → null。可选端口——生产装配点 hub/index.ts 的
+   * ensureRemoteInterveneBridge（产品实现 delegation-ports.wireSessionKeyBridgePorts，
+   * 接线随步 2 的 B4 落地）；未装配时按「未登记」处理（会话键路径静默返回）。
+   */
+  remoteOwnerOf?(sessionId: string): { ownerNodeId: string; groupId: string | null } | null;
+  /**
+   * lf 组解析（远端会话步 2）：登记行 group_id 为空（步 1 回填路径）时回落——
+   * 「本机是成员 ∧ leaderNodeId === ownerNodeId ∧ mode !== 'peer'」的组 id；
+   * 找不到 → null。异步端口（组清单唯一来源是 hub RPC group.list——网络边界，
+   * 离线 / 失败一律 null 降级不抛）。可选端口（装配面同 remoteOwnerOf）。
+   */
+  lfGroupOfOwner?(ownerNodeId: string): Promise<string | null>;
 }
 
 /** 桥输入（= lifecycle-runs RemoteInterveneEvent；别名仅为其独立命名面） */
@@ -182,6 +229,30 @@ function parseInterventionOptions(
   }
 }
 
+/**
+ * InterventionRequest 载荷构造单源（任务键 / 会话键共用；远端会话步 2 抽取——两路径
+ * 的载荷形状一致，只有 runNo 来源不同：任务键 = 活动 run 的 runNo 兜底 1，会话键恒 1）。
+ * interventionId = 本机 human_requests.id（hub 侧幂等键与代答回投的锚定键）。
+ */
+function buildInterventionRequest(
+  request: HumanRequestRow,
+  runNo: number,
+  kind: InterventionKind,
+): InterventionRequest {
+  const payload = parsePayloadObject(request);
+  const options = parseInterventionOptions(request);
+  return {
+    interventionId: request.id,
+    runNo,
+    kind,
+    title: request.title,
+    prompt: request.prompt,
+    ...(payload !== undefined ? { payload } : {}),
+    ...(options !== undefined ? { options } : {}),
+    ...(request.deadlineAt !== null ? { deadlineAt: request.deadlineAt } : {}),
+  };
+}
+
 const FILES_MAX = 20;
 const ARTIFACTS_MAX = 10;
 
@@ -220,6 +291,27 @@ export function buildDeliverableReason(deliverable: {
  * 「重复 submitted 幂等忽略」兜底（H7 行为锁）。stale 守卫：任务已离开
  * submitted/completed（打回 assigned / 取消 / 失败）或活动 run 已换号 → 事件过期跳过。
  */
+
+/** 会话键重发闭包的装配槽（createRemoteInterveneHandler 装配即登记——导出的
+ *  resendPendingSessionIntervenes 按最近装配的端口工作；生产装配单例（hub/index
+ *  initHub 的幂等 flag 只建一次），测试里每次建桥覆盖） */
+let armedResend: (() => Promise<void>) | null = null;
+
+/**
+ * 重连重发（远端会话步 2，设计 §6.1）：对本机仍 pending 的干预请求（question /
+ * manual_action / tool_gate），会话已登记所有者且无可用任务键的各经
+ * session.intervene 重发一次（幂等键 interventionId——hub 按 id 三态收敛：重投
+ * pending 幂等、已被代答回补答）。有可用任务键的请求不重发（事件驱动与 S7 对账
+ * 归口任务键路径）。调用点：delegation-runner.handleOnline（hub 转 online 后），
+ * 经 DelegationRunPorts 的可选重发端口（生产接线 delegation-ports）。
+ * total 语义：任何失败只 warn（不得打断 handleOnline 的委派对账链）。
+ */
+export function resendPendingSessionIntervenes(): Promise<void> {
+  const resend = armedResend;
+  if (resend === null) return Promise.resolve();
+  return resend();
+}
+
 export function createRemoteInterveneHandler(
   ports: RemoteInterveneBridgePorts,
 ): (e: RemoteInterveneEventInput) => void {
@@ -230,6 +322,24 @@ export function createRemoteInterveneHandler(
       request.taskId !== null
         ? ports.getTask(request.taskId)
         : ports.findActiveTaskByExecutionSession(request.sessionId);
+    // 会话键分流（远端会话步 2，设计 §6.1）：有可用任务键（delegationId 非空 ∧ 在途
+    // 五态 ∧ 本机执行方）→ 既有 task.intervene 路径逐字不变；否则会话在
+    // session_remote_owners 登记了所有者 → session.intervene 转发给所有者（submitted
+    // 待验收与终态都归会话键——hub task.intervene 对两者回 conflict）；都不成立 →
+    // 静默返回（既有 delegationId null / 外派镜像行的行为）。
+    const taskKeyUsable =
+      task !== null &&
+      task.delegationId !== null &&
+      hasUsableTaskKey(task) &&
+      isWorkerExecution(task, ports.selfNodeId());
+    if (!taskKeyUsable) {
+      const owner = ports.remoteOwnerOf?.(request.sessionId) ?? null;
+      if (owner === null) return;
+      void sendSessionIntervene(request, kind, owner);
+      return;
+    }
+    // ── 既有任务键路径（taskKeyUsable 已保证 task / delegationId 非空——守卫保留
+    //    为类型收窄，行为逐字不变）──
     if (!task || task.delegationId === null) return;
     if (!isWorkerExecution(task, ports.selfNodeId())) return;
     const client = ports.clientGetter();
@@ -248,8 +358,6 @@ export function createRemoteInterveneHandler(
       });
       return;
     }
-    const payload = parsePayloadObject(request);
-    const options = parseInterventionOptions(request);
     const activeRun = ports.getActiveRun(task.id);
     if (activeRun === null) {
       // S2 评审顺手项：?? 1 兜底命中即锚定弱化（hub/对端按 runNo 对不上旧请求）——
@@ -260,16 +368,7 @@ export function createRemoteInterveneHandler(
         kind: request.kind,
       });
     }
-    const intervention: InterventionRequest = {
-      interventionId: request.id,
-      runNo: activeRun?.runNo ?? 1,
-      kind,
-      title: request.title,
-      prompt: request.prompt,
-      ...(payload !== undefined ? { payload } : {}),
-      ...(options !== undefined ? { options } : {}),
-      ...(request.deadlineAt !== null ? { deadlineAt: request.deadlineAt } : {}),
-    };
+    const intervention = buildInterventionRequest(request, activeRun?.runNo ?? 1, kind);
     // 不重试（S2 单发语义）：失败即降级本地，幂等重发由 S7 重连对账负责
     void client
       .request(TASK_RPC.intervene, { taskId: task.delegationId, intervention })
@@ -298,6 +397,136 @@ export function createRemoteInterveneHandler(
         });
       });
   };
+
+  /**
+   * 会话键转发（远端会话步 2）：把本机 human_requests 行按会话归属经
+   * session.intervene 转给所有者（hub 本地落表后定向通知所有者；所有者代答 →
+   * session.interventionAnswered 事件回本机）。groupId 取登记行，为空回落
+   * lfGroupOfOwner；runNo 恒 1（会话键无任务行，hub 只按 interventionId 幂等）。
+   * 降级三出口（hub 离线 / 组解析不到 / 请求失败）→ writeSessionDegradedMilestone
+   * （按会话 id 落系统行，正文与任务键降级同句）；不重试——幂等重发由重连 resend 兜。
+   * total 语义：内部异常吞掉只 warn（分流点在 requestHuman 落行路径上）。
+   */
+  const sendSessionIntervene = async (
+    request: HumanRequestRow,
+    kind: InterventionKind,
+    owner: { ownerNodeId: string; groupId: string | null },
+  ): Promise<void> => {
+    try {
+      const sessionId = request.sessionId;
+      const client = ports.clientGetter();
+      // 非 online 同任务键路径一并降级（半开连接上发 RPC 只会挂到超时）
+      if (client === null || client.state() !== 'online') {
+        logger.warn('干预桥降级：hub 未连接，请求转本地等待（会话所有者自答）', {
+          requestId: request.id,
+          sessionId,
+          ownerNodeId: owner.ownerNodeId,
+        });
+        writeSessionDegradedMilestone(sessionId, 'hub 离线');
+        return;
+      }
+      // groupId：登记行优先（步 3 open 路径非空）；步 1 回填路径的 NULL 回落 lf 组
+      const groupId = owner.groupId ?? (await ports.lfGroupOfOwner?.(owner.ownerNodeId)) ?? null;
+      if (groupId === null) {
+        logger.warn('干预桥降级：会话所有者的组无法解析，请求转本地等待（会话所有者自答）', {
+          requestId: request.id,
+          sessionId,
+          ownerNodeId: owner.ownerNodeId,
+        });
+        writeSessionDegradedMilestone(sessionId, '会话所有者的组无法解析');
+        return;
+      }
+      const intervention = buildInterventionRequest(request, 1, kind);
+      void client
+        .request<SessionInterveneRes>(SESSION_RPC.intervene, {
+          groupId,
+          ownerNodeId: owner.ownerNodeId,
+          sessionId,
+          intervention,
+        })
+        .then((res) => {
+          // hub 幂等重投形态：同 id 已被代答 → 立即按事件同路补答（子节点重连后的
+          // 补答路径；answeredBy 无来源信息，留痕 'remote:hub'）
+          if (res.accepted === false && res.disposition === 'answered' && res.answer !== undefined) {
+            handleInterventionAnswered({
+              sessionId,
+              interventionId: request.id,
+              answer: res.answer,
+              answeredBy: 'hub',
+            });
+            return;
+          }
+          logger.info('干预请求已上报 hub（会话键 session.intervene）', {
+            requestId: request.id,
+            sessionId,
+            ownerNodeId: owner.ownerNodeId,
+            kind: request.kind,
+            delivered: res.delivered,
+          });
+        })
+        .catch((err: unknown) => {
+          const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : undefined;
+          logger.warn('干预桥降级：session.intervene 失败，请求转本地等待（会话所有者自答）', {
+            requestId: request.id,
+            sessionId,
+            code,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          writeSessionDegradedMilestone(
+            sessionId,
+            `session.intervene 失败：${err instanceof Error ? err.message : String(err)}`,
+            code,
+          );
+        });
+    } catch (err) {
+      // total 语义：分流点在 requestHuman 落行路径上，桥故障不得打断本地生命周期
+      logger.warn('会话键干预转发内部异常（请求保留本地等待）', {
+        requestId: request.id,
+        sessionId: request.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  /**
+   * 会话键重发闭包（装配即登记进 armedResend——导出 resendPendingSessionIntervenes
+   * 按它访问本桥端口；见该导出的头注释）。逐请求的发送同 sendSessionIntervene
+   * 一条路（降级里程碑 / 幂等补答语义一致）。
+   */
+  const resendPending = async (): Promise<void> => {
+    try {
+      const client = ports.clientGetter();
+      // 非 online 静默（handleOnline 触发时刚转 online；窗口期掉线等下次重连再补）
+      if (client === null || client.state() !== 'online') return;
+      const pending = listRequests({ status: 'pending' });
+      for (const request of pending) {
+        const kind = request.kind;
+        // 只重发三种干预 kind（acceptance 走验收通道，不进会话键）
+        if (kind !== 'question' && kind !== 'manual_action' && kind !== 'tool_gate') continue;
+        const owner = ports.remoteOwnerOf?.(request.sessionId) ?? null;
+        if (owner === null) continue;
+        const task =
+          request.taskId !== null
+            ? ports.getTask(request.taskId)
+            : ports.findActiveTaskByExecutionSession(request.sessionId);
+        // 有可用任务键的不重发（判据与 sendIntervene 分流同源——intervention-key）
+        if (
+          task !== null &&
+          task.delegationId !== null &&
+          hasUsableTaskKey(task) &&
+          isWorkerExecution(task, ports.selfNodeId())
+        ) {
+          continue;
+        }
+        void sendSessionIntervene(request, kind, owner);
+      }
+    } catch (err) {
+      logger.warn('会话键干预重发内部异常（忽略，下次重连再补）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+  armedResend = resendPending;
 
   const degradeSubmit = (taskId: string, delegationId: string, cause: string): void => {
     logger.warn('提交桥降级：report submitted 未送达，回落 P1 单方完成', {
@@ -398,12 +627,23 @@ export function createRemoteInterveneHandler(
 
 // ── worker 消费远端代答（P2 S3，spec 2026-11-13 §8.6）─────────────────────────
 
-/** 协议 InterventionAnswer → 本地 HumanAnswerInput：字段同名直传
+/**
+ * 协议 InterventionAnswer → 本地 HumanAnswerInput：字段同名直传
  *  （decision/text/selected/completed），任一字段异形整包丢弃不消费（协议宽容
- *  「hub 不校验组合」——形状守卫是本端唯一防线） */
+ *  「hub 不校验组合」——形状守卫是本端唯一防线）。
+ *  scope（远端会话步 2，协议 1.16）：四个字面量才透传，其余（异形 / 非法值）丢键
+ *  不报错——与 hub 侧 parseInterventionAnswer 同口径；透传后经 answerHuman 落
+ *  answer_json 并由 tool_gate 消费链（resolvePermissionToolGate → approve(entry,
+ *  scope)）落对应粒度的本地授权。 */
 function parseInterventionAnswer(raw: unknown): HumanAnswerInput | null {
   if (typeof raw !== 'object' || raw === null) return null;
-  const a = raw as { decision?: unknown; text?: unknown; selected?: unknown; completed?: unknown };
+  const a = raw as {
+    decision?: unknown;
+    text?: unknown;
+    selected?: unknown;
+    completed?: unknown;
+    scope?: unknown;
+  };
   if (a.decision !== undefined && a.decision !== 'approve' && a.decision !== 'deny') return null;
   if (a.text !== undefined && typeof a.text !== 'string') return null;
   if (
@@ -413,44 +653,59 @@ function parseInterventionAnswer(raw: unknown): HumanAnswerInput | null {
     return null;
   }
   if (a.completed !== undefined && typeof a.completed !== 'boolean') return null;
+  // scope：字面量判等收窄到 PermissionScope（不用 ReadonlySet.has——集合谓词只给 string）
+  const scope = a.scope;
+  const scopeLiteral =
+    scope === 'once' || scope === 'session' || scope === 'workspace' || scope === 'forever'
+      ? scope
+      : undefined;
   return {
     ...(a.decision !== undefined ? { decision: a.decision } : {}),
     ...(a.text !== undefined ? { text: a.text } : {}),
     ...(a.selected !== undefined ? { selected: a.selected } : {}),
     ...(a.completed !== undefined ? { completed: a.completed } : {}),
+    ...(scopeLiteral !== undefined ? { scope: scopeLiteral } : {}),
   };
 }
 
 /**
- * task.interventionAnswered 事件消费（hub/index onEvent 装配；hub 定向→本机
- * worker）：interventionId = 本地 human_requests.id（S2 桥单点生成约定，taskId
- * 是 hub 账本 id 非本地 tasks.id——仅日志用）。统一走 answerHuman 一条路覆盖
- * 三 kind（question/manual_action 注入唤醒链、tool_gate 授权回调钩——P1 kind
- * 分派单源，零特判）；answeredBy 记 `remote:<答方节点id>`（区分本地 'local'/
- * 超时 'system:timeout'）。幂等收敛：行不存在 / 已非 pending → 静默丢弃
- * logger.info（hub 侧 first_wins 已收敛，迟到重放无消费面）；total 语义——
- * 事件处理绝不向上抛（onEvent 无错误回传通道）。
+ * task.interventionAnswered / session.interventionAnswered 事件消费（hub/index
+ * onEvent 装配；hub 定向→本机 worker）：interventionId = 本地 human_requests.id
+ * （S2 桥单点生成约定，taskId 是 hub 账本 id 非本地 tasks.id——仅日志用）。
+ * 载荷两种形态（远端会话步 2）：任务键 `{ taskId, interventionId, answer, answeredBy }`
+ * 与会话键 `{ sessionId, interventionId, answer, answeredBy }`——落答案一律按
+ * interventionId（= 本机 human_requests.id），sessionId 仅日志留痕。会话键事件由
+ * 步 2 的 onEvent 分支（B4）装配；sendSessionIntervene 收到 hub 幂等重投的已答形态
+ * 也经本函数补答（answeredBy='hub'）。统一走 answerHuman 一条路覆盖三 kind
+ * （question/manual_action 注入唤醒链、tool_gate 授权回调钩——P1 kind 分派单源，
+ * 零特判）；answeredBy 记 `remote:<答方节点id>`（区分本地 'local'/超时
+ * 'system:timeout'；缺席/异形防御收敛 'hub'——补答与旧 hub 缺键形态的留痕）。
+ * 幂等收敛：行不存在 / 已非 pending → 静默丢弃 logger.info（hub 侧 first_wins 已
+ * 收敛，迟到重放无消费面）；total 语义——事件处理绝不向上抛（onEvent 无错误回传通道）。
  */
 export function handleInterventionAnswered(payload: unknown): void {
   try {
     if (typeof payload !== 'object' || payload === null) return;
     const p = payload as {
       taskId?: unknown;
+      sessionId?: unknown;
       interventionId?: unknown;
       answer?: unknown;
       answeredBy?: unknown;
     };
     if (typeof p.interventionId !== 'string' || p.interventionId === '') return;
-    if (typeof p.answeredBy !== 'string') return;
+    const answeredBy = typeof p.answeredBy === 'string' && p.answeredBy !== '' ? p.answeredBy : 'hub';
     const answer = parseInterventionAnswer(p.answer);
     if (answer === null) return;
     const taskIdForLog = typeof p.taskId === 'string' ? p.taskId : undefined;
+    const sessionIdForLog = typeof p.sessionId === 'string' ? p.sessionId : undefined;
 
     const req = getHumanRequest(p.interventionId);
     if (req === null) {
       logger.info('远端代答到达但本地无此人工请求（幂等收敛，丢弃）', {
         interventionId: p.interventionId,
         taskId: taskIdForLog,
+        sessionId: sessionIdForLog,
       });
       return;
     }
@@ -462,13 +717,14 @@ export function handleInterventionAnswered(payload: unknown): void {
       });
       return;
     }
-    const disp = answerHuman(req.id, answer, `remote:${p.answeredBy}`);
+    const disp = answerHuman(req.id, answer, `remote:${answeredBy}`);
     logger.info('远端代答已消费（answerHuman 统一路由）', {
       interventionId: req.id,
       taskId: taskIdForLog,
+      sessionId: sessionIdForLog,
       kind: req.kind,
       disposition: disp.disposition,
-      answeredBy: p.answeredBy,
+      answeredBy,
     });
   } catch (err) {
     logger.warn('远端代答消费内部异常（事件丢弃，本地行为不受影响）', {

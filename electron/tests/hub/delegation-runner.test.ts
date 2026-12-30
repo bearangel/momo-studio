@@ -928,6 +928,23 @@ describe('重连续传', () => {
   });
 });
 
+// ── 远端会话步 2：会话键干预重发接线（生产端口 delegation-ports → 桥导出） ─────
+
+describe('会话键干预重发接线', () => {
+  it('handleOnline 调用可选重发端口（hub 转 online 后对会话键 pending 各重发一次的钩子）', async () => {
+    const resend = vi.fn(async (): Promise<void> => undefined);
+    const h = makeHarness({ resendPendingSessionIntervenes: resend });
+    await h.runner.handleOnline();
+    expect(resend).toHaveBeenCalledTimes(1);
+  });
+
+  it('端口未装配（旧 fake / 旧装配）→ handleOnline 照常完成、不抛', async () => {
+    const h = makeHarness();
+    h.setInterrupted([]); // 零中断任务：handleOnline 走到尾
+    await expect(h.runner.handleOnline()).resolves.toBeUndefined();
+  });
+});
+
 // ── 取消（T11 三态） ───────────────────────────────────────────────────────
 
 describe('取消三态', () => {

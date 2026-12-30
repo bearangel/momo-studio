@@ -165,6 +165,13 @@ export interface DelegationRunPorts {
    * （实测 T-034：镜像 agent 工具集缺闭合工具）。返回是否实际提交。
    */
   autoSubmitWorkerTask(taskId: string, summary: string): boolean;
+  /**
+   * 会话键干预重发（远端会话步 2，设计 §6.1）：hub 转 online 后对会话键 pending
+   * 人工请求各重发一次（幂等键 interventionId；桥侧 resendPendingSessionIntervenes，
+   * 生产接线 delegation-ports → 桥导出）。可选端口（旧 fake / 旧装配不提供时跳过
+   * ——与 registerRemoteOwner 同款纪律）。实现侧 total 语义（失败只留日志）。
+   */
+  resendPendingSessionIntervenes?(): Promise<void> | void;
 }
 
 interface ActiveRun {
@@ -948,6 +955,13 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
     async handleOnline() {
       // 冲一拍（断线期间缓冲的 pendingBeat 立即续传）
       tick();
+      // 远端会话步 2：会话键 pending 干预重发（幂等键 interventionId；fire-and-forget
+      // ——不阻塞下面的委派对账；实现在桥侧 total 语义，失败只留日志下次重连再补）
+      void Promise.resolve(ports.resendPendingSessionIntervenes?.()).catch((err: unknown) => {
+        logger.warn('会话键干预重发失败（下次重连再补）', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
       let interrupted: Array<{ taskId: string; title: string; workspaceName: string }> = [];
       try {
         interrupted = await ports.listInterruptedDelegations();

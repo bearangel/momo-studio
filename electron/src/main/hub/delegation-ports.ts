@@ -15,7 +15,11 @@ import { createCollabSession } from '../im/session-ops';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
 import { getSession } from '../storage/sessions/repo';
-import { isRemoteOwnedSession, upsertRemoteOwner } from '../storage/sessions/remote-owners';
+import {
+  getRemoteOwner,
+  isRemoteOwnedSession,
+  upsertRemoteOwner,
+} from '../storage/sessions/remote-owners';
 import { backfillDirectBodyEvents } from '../storage/messages/direct-body-backfill';
 import { insertTask, updateTask } from '../storage/tasks/repo';
 import { countPendingNonAcceptanceByTask } from '../storage/tasks/human-requests-repo';
@@ -26,12 +30,16 @@ import { listPendingWriteBlocked } from '../sandbox/write-blocked-emit';
 import { listPendingPermissions } from '../sandbox/permissions/service';
 import { createGroupBindingStore } from './group-binding-store';
 import { planRunPolicy, type PermissionTier } from './run-policy';
-import { findTaskByDelegationId } from './remote-intervene-bridge';
+import {
+  findTaskByDelegationId,
+  resendPendingSessionIntervenes,
+  type RemoteInterveneBridgePorts,
+} from './remote-intervene-bridge';
 import type { DelegationRunPorts, DelegationTail, TurnTerminal } from './delegation-runner';
 import type { HubDelegationSettings } from './delegation-settings';
 import { TASK_WIRE, type TaskReportPayload } from './delegation-wire';
+import { RPC, TASK_RPC, type GroupListRes } from './protocol';
 import type { HubClient } from './client';
-import { TASK_RPC } from './protocol';
 import { logger } from '../logger';
 
 /** agent 流行终态轮询周期（1s——messages.status 单一真相源，非高频面） */
@@ -345,6 +353,68 @@ export function autoSubmitWorkerTaskProduct(
   }
 }
 
+// ── 远端会话步 2：干预桥会话键端口的产品实现 ─────────────────────────────────
+//
+// 桥的 RemoteInterveneBridgePorts 在步 2 增 remoteOwnerOf / lfGroupOfOwner 两个可选
+// 会话键端口（未装配时会话键路径静默，与「未登记」同形）。产品实现单点住本文件；
+// 装配点 hub/index.ts 的 ensureRemoteInterveneBridge（该文件归步 2 的 B4 任务，接线
+// 随其落地——wireSessionKeyBridgePorts 供其一行展开）。
+
+/** 会话归属查询（session_remote_owners 直读——storage 层单源 getRemoteOwner） */
+export function remoteOwnerOfProduct(
+  sessionId: string,
+): { ownerNodeId: string; groupId: string | null } | null {
+  return getRemoteOwner(sessionId);
+}
+
+/**
+ * lf 组解析产品：会话归属行 group_id 为空（步 1 回填路径）时回落——「本机是成员 ∧
+ * leaderNodeId === ownerNodeId ∧ mode !== 'peer'」的组 id。组清单唯一来源是 hub RPC
+ * group.list（网络边界）——离线 / 失败一律 null 降级不抛（桥按「回落不到」落降级
+ * 里程碑转本地等待）。mode 缺省按 leader-follower 兜底（协议 GroupInfo.mode 旧 hub
+ * 不回该字段的既有口径）。
+ */
+export function lfGroupOfOwnerProduct(input: {
+  clientGetter: () => HubClient | null;
+  selfNodeId: () => string | null;
+}): (ownerNodeId: string) => Promise<string | null> {
+  return async (ownerNodeId) => {
+    const client = input.clientGetter();
+    const self = input.selfNodeId();
+    if (client === null || client.state() !== 'online' || self === null) return null;
+    try {
+      const res = await client.request<GroupListRes>(RPC.group.list, {});
+      const hit = res.groups.find(
+        (g) =>
+          g.leaderNodeId === ownerNodeId &&
+          (g.mode ?? 'leader-follower') !== 'peer' &&
+          g.members.some((m) => m.nodeId === self),
+      );
+      return hit?.groupId ?? null;
+    } catch (err) {
+      logger.warn('lf 组解析失败（降级为找不到，会话键干预转本地等待）', {
+        ownerNodeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  };
+}
+
+/** 干预桥会话键端口的装配对（ensureRemoteInterveneBridge 一行展开用） */
+export function wireSessionKeyBridgePorts(input: {
+  clientGetter: () => HubClient | null;
+  selfNodeId: () => string | null;
+}): {
+  remoteOwnerOf: RemoteInterveneBridgePorts['remoteOwnerOf'];
+  lfGroupOfOwner: RemoteInterveneBridgePorts['lfGroupOfOwner'];
+} {
+  return {
+    remoteOwnerOf: remoteOwnerOfProduct,
+    lfGroupOfOwner: lfGroupOfOwnerProduct(input),
+  };
+}
+
 export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): DelegationRunPorts {
   const { clientGetter, selfNodeId, settings } = opts;
   return {
@@ -520,5 +590,8 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
     startLifecycleRun: startLifecycleRunProduct,
     pendingHumanRequests: pendingHumanRequestsProduct,
     autoSubmitWorkerTask: autoSubmitWorkerTaskProduct,
+    // 远端会话步 2：重连重发会话键 pending 干预（桥导出；armed 槽未装配时 no-op——
+    // ensureRemoteInterveneBridge 先于 startClient 装配，handleOnline 触发时已在册）
+    resendPendingSessionIntervenes: () => resendPendingSessionIntervenes(),
   };
 }

@@ -20,6 +20,7 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask, type TaskRow } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
+import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import {
   insertHumanRequest,
@@ -33,9 +34,12 @@ import {
 } from '../../src/main/task/lifecycle-runs';
 import { TASK_RPC } from '../../src/main/hub/protocol';
 import { TASK_WIRE } from '../../src/main/hub/delegation-wire';
+import { SESSION_RPC } from '../../src/main/hub/session-wire';
 import { RpcRemoteError, type HubClient } from '../../src/main/hub/client';
 import {
   createRemoteInterveneHandler,
+  handleInterventionAnswered,
+  resendPendingSessionIntervenes,
   type RemoteInterveneBridgePorts,
   type RemoteInterveneEventInput,
 } from '../../src/main/hub/remote-intervene-bridge';
@@ -89,8 +93,17 @@ function mkFakeClient(opts?: {
 }
 
 /** handler 工厂：DB 面全真（getTask/getActiveRun/acceptTask 直连真实库），
- *  仅 hub client 与节点身份注入。acceptTask 包记录供降级路径断言。 */
-function mkBridge(client: HubClient, opts?: { selfNodeId?: string | null }): {
+ *  仅 hub client 与节点身份注入。acceptTask 包记录供降级路径断言。
+ *  会话键端口（remoteOwnerOf / lfGroupOfOwner）按 opts 可选注入——不注入时
+ *  桥按「未装配」处理（会话键路径静默），与生产旧装配同形。 */
+function mkBridge(
+  client: HubClient,
+  opts?: {
+    selfNodeId?: string | null;
+    remoteOwnerOf?: RemoteInterveneBridgePorts['remoteOwnerOf'];
+    lfGroupOfOwner?: RemoteInterveneBridgePorts['lfGroupOfOwner'];
+  },
+): {
   handler: (e: RemoteInterveneEventInput) => void;
   acceptCalls: string[];
 } {
@@ -115,12 +128,21 @@ function mkBridge(client: HubClient, opts?: { selfNodeId?: string | null }): {
       acceptCalls.push(id);
       await acceptTask(id);
     },
+    ...(opts?.remoteOwnerOf !== undefined ? { remoteOwnerOf: opts.remoteOwnerOf } : {}),
+    ...(opts?.lfGroupOfOwner !== undefined ? { lfGroupOfOwner: opts.lfGroupOfOwner } : {}),
   };
   return { handler: createRemoteInterveneHandler(ports), acceptCalls };
 }
 
 /** wireBridge：注册进 lifecycle-runs sink（生产装配同形——submitRun/requestHuman 直接触发） */
-function wireBridge(client: HubClient, opts?: { selfNodeId?: string | null }): {
+function wireBridge(
+  client: HubClient,
+  opts?: {
+    selfNodeId?: string | null;
+    remoteOwnerOf?: RemoteInterveneBridgePorts['remoteOwnerOf'];
+    lfGroupOfOwner?: RemoteInterveneBridgePorts['lfGroupOfOwner'];
+  },
+): {
   handler: (e: RemoteInterveneEventInput) => void;
   acceptCalls: string[];
 } {
@@ -129,15 +151,16 @@ function wireBridge(client: HubClient, opts?: { selfNodeId?: string | null }): {
   return bridge;
 }
 
-/** 种 delegation-bound 任务（peer-draft 承接形：delegation_id 挂接 + routing 指向本机） */
-function seedDelegatedTask(delegationId: string | null): string {
+/** 种 delegation-bound 任务（peer-draft 承接形：delegation_id 挂接 + routing 指向本机）。
+ *  sessionId 缺省 = 全局执行会话（既有用例同形）；重发用例按会话分侧传显式 id。 */
+function seedDelegatedTask(delegationId: string | null, sessionId: string = execSessionId): string {
   const t = insertTask({
     workspaceId: 'ws1',
     title: '委派任务',
     creatorUserId: '@owner:home',
     assigneeAgentId: 'inst-1',
     status: 'assigned',
-    executionSessionId: execSessionId,
+    executionSessionId: sessionId,
     ...(delegationId !== null
       ? {
           delegationId,
@@ -521,5 +544,340 @@ describe('run_submitted → task.report submitted', () => {
     expect(parsed.files).toEqual([]);
     expect(parsed.artifacts).toEqual([]);
     expect(payload.deliverable.summary).toBe('长'.repeat(800));
+  });
+});
+
+// ── 4) 会话键分流（远端会话步 2，设计 2026-12-30 §6.1）────────────────────────
+//
+// 任务键不可用（submitted 待验收 / 终态 / 无任务）但会话在 session_remote_owners
+// 登记了所有者 → 经 session.intervene 转发；载荷 { groupId, ownerNodeId, sessionId,
+// intervention }（interventionId = 本机 human_requests.id、runNo 恒 1，其余字段与
+// 任务键路径同形）。groupId 取登记行；为空回落 lfGroupOfOwner；回落不到 / hub 离线 /
+// 请求失败 → 会话级降级里程碑（按会话 id 落系统行，正文含「已转本地等待」）。
+
+const OWNER_NODE = 'node-owner';
+
+/** 登记会话所有者（session_remote_owners 直写——分流判据的 DB 半边） */
+function registerOwner(sessionId: string, groupId: string | null): void {
+  upsertRemoteOwner({ sessionId, ownerNodeId: OWNER_NODE, groupId });
+}
+
+describe('会话键分流：任务键可用 → 既有 task.intervene 逐字不变', () => {
+  it('任务 in_progress ∧ 会话已登记 → 只发 task.intervene，零 session.intervene', async () => {
+    const client = mkFakeClient();
+    registerOwner(execSessionId, 'g-9');
+    wireBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    const taskId = seedDelegatedTask('dl-20');
+    const run = startRun(taskId, { trigger: 'initial', executionSessionId: execSessionId });
+    requestHuman({
+      sessionId: execSessionId,
+      kind: 'question',
+      title: '需要确认',
+      prompt: '选 A 还是 B',
+      taskId,
+      runId: run.id,
+    });
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    const [method] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
+    expect(method).toBe(TASK_RPC.intervene);
+  });
+});
+
+describe('会话键分流：任务键不可用 → session.intervene', () => {
+  /** 会话键分流用桥（已登记 execSessionId → OWNER_NODE，groupId 可控） */
+  function mkSessionKeyBridge(
+    client: HubClient,
+    opts?: { groupId?: string | null; lfGroupId?: string | null },
+  ): { handler: (e: RemoteInterveneEventInput) => void } {
+    const groupId = opts?.groupId === undefined ? 'g-9' : opts.groupId;
+    const lfGroupId = opts?.lfGroupId;
+    return mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId } : null,
+      ...(lfGroupId !== undefined ? { lfGroupOfOwner: async () => lfGroupId } : {}),
+    });
+  }
+
+  it('任务 submitted（待验收）∧ 会话已登记 → 发 session.intervene（载荷与任务键路径同形、runNo=1），零 task.intervene', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkSessionKeyBridge(client);
+
+    const taskId = seedDelegatedTask('dl-21');
+    startRun(taskId, { trigger: 'initial', executionSessionId: execSessionId });
+    getDb().prepare("UPDATE tasks SET status = 'submitted' WHERE id = ?").run(taskId);
+    const row = insertHumanRequest({
+      sessionId: execSessionId,
+      kind: 'question',
+      title: '需要确认',
+      prompt: '选 A 还是 B',
+      payloadJson: JSON.stringify({ context: { stage: 2 } }),
+      optionsJson: JSON.stringify([{ id: 'a', label: '方案A' }]),
+      deadlineAt: Date.now() + 30 * 60_000,
+    });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    const [method, payload] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
+    expect(method).toBe(SESSION_RPC.intervene);
+    expect(payload).toEqual({
+      groupId: 'g-9',
+      ownerNodeId: OWNER_NODE,
+      sessionId: execSessionId,
+      intervention: {
+        interventionId: row.id,
+        runNo: 1,
+        kind: 'question',
+        title: '需要确认',
+        prompt: '选 A 还是 B',
+        payload: { context: { stage: 2 } },
+        options: [{ id: 'a', label: '方案A' }],
+        deadlineAt: row.deadlineAt,
+      },
+    });
+  });
+
+  it('无任务（taskId null、无活动任务）∧ 已登记 → 同样发 session.intervene', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkSessionKeyBridge(client);
+
+    const row = insertHumanRequest({
+      sessionId: execSessionId,
+      kind: 'tool_gate',
+      title: '写授权：npm run build',
+      prompt: 'bash 命令需要写入以下目录，请审批：',
+      payloadJson: JSON.stringify({
+        toolGate: { toolName: 'bash', command: 'npm run build', dirs: ['/tmp/w'] },
+      }),
+      deadlineAt: Date.now() + 15 * 60_000,
+      timeoutPolicy: 'deny_and_wrap',
+    });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    const [method, payload] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
+    expect(method).toBe(SESSION_RPC.intervene);
+    expect(payload).toEqual({
+      groupId: 'g-9',
+      ownerNodeId: OWNER_NODE,
+      sessionId: execSessionId,
+      intervention: {
+        interventionId: row.id,
+        runNo: 1,
+        kind: 'tool_gate',
+        title: '写授权：npm run build',
+        prompt: 'bash 命令需要写入以下目录，请审批：',
+        payload: { toolGate: { toolName: 'bash', command: 'npm run build', dirs: ['/tmp/w'] } },
+        deadlineAt: row.deadlineAt,
+      },
+    });
+  });
+
+  it('未登记所有者 → 静默返回、零请求（含任务键不可用的新分流形态）', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkBridge(client, { remoteOwnerOf: () => null });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+    expect(client.request).not.toHaveBeenCalled();
+    expect(client.sendRes).not.toHaveBeenCalled();
+  });
+
+  it('登记行 groupId null → lfGroupOfOwner 回落 lf 组 id', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkSessionKeyBridge(client, { groupId: null, lfGroupId: 'g-lf' });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'manual_action', title: '重启', prompt: '重启后点完成' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    const [method, payload] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
+    expect(method).toBe(SESSION_RPC.intervene);
+    expect((payload as { groupId: string }).groupId).toBe('g-lf');
+    expect((payload as { ownerNodeId: string }).ownerNodeId).toBe(OWNER_NODE);
+  });
+
+  it('lf 组回落不到 → 会话级降级里程碑、零请求', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkSessionKeyBridge(client, { groupId: null, lfGroupId: null });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).not.toHaveBeenCalled();
+    const rows = milestoneRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.sender).toBe('system');
+    expect(rows[0]!.event_type).toBe('delegation_milestone');
+    expect(rows[0]!.task_id).toBeNull(); // 会话键：按会话 id 落行，无任务绑定
+    expect(rows[0]!.body).toContain('干预上报降级');
+    expect(rows[0]!.body).toContain('已转本地等待');
+    expect(JSON.parse(rows[0]!.context_json!)).toMatchObject({ kind: 'intervene_degraded' });
+  });
+
+  it('hub 非 online → 会话级降级里程碑（正文含「已转本地等待」）、零请求', async () => {
+    const client = mkFakeClient({ online: false });
+    const { handler } = mkSessionKeyBridge(client);
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).not.toHaveBeenCalled();
+    const rows = milestoneRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.task_id).toBeNull();
+    expect(rows[0]!.body).toContain('已转本地等待');
+  });
+
+  it('session.intervene 失败 → 会话级降级里程碑（meta reason/code 与任务键降级同形）', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => {
+        throw new RpcRemoteError('unsupported_method', '节点不支持的方法: session.intervene');
+      },
+    });
+    const { handler } = mkSessionKeyBridge(client);
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(getHumanRequest(row.id)?.status).toBe('pending'); // 降级：本地等待照旧
+    const rows = milestoneRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('已转本地等待');
+    expect(JSON.parse(rows[0]!.context_json!)).toEqual({
+      kind: 'intervene_degraded',
+      reason: 'session.intervene 失败：节点不支持的方法: session.intervene',
+      code: 'unsupported_method',
+    });
+  });
+});
+
+describe('会话键补答与 scope 解析（远端会话步 2）', () => {
+  it('应答 accepted:false + disposition answered → 立即对本机请求 answerHuman，答案含 scope', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => ({
+        accepted: false,
+        delivered: true,
+        disposition: 'answered',
+        answer: { decision: 'approve', scope: 'workspace' },
+      }),
+    });
+    const { handler } = mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    const after = getHumanRequest(row.id)!;
+    expect(after.status).toBe('answered');
+    expect(JSON.parse(after.answerJson!)).toEqual({ decision: 'approve', scope: 'workspace' });
+    expect(after.answeredByNodeId).toBe('remote:hub'); // 补答路径的留痕标记
+  });
+
+  it('handleInterventionAnswered 会话键载荷 { sessionId, interventionId, answer, answeredBy } → 按 interventionId 落答案、来源 remote:<answeredBy>', () => {
+    const row = insertHumanRequest({
+      sessionId: execSessionId,
+      kind: 'manual_action',
+      title: '重启服务',
+      prompt: '重启后点完成',
+    });
+    handleInterventionAnswered({
+      sessionId: execSessionId,
+      interventionId: row.id,
+      answer: { completed: true },
+      answeredBy: OWNER_NODE,
+    });
+    const after = getHumanRequest(row.id)!;
+    expect(after.status).toBe('answered');
+    expect(after.answeredByNodeId).toBe(`remote:${OWNER_NODE}`);
+    expect(JSON.parse(after.answerJson!)).toEqual({ completed: true });
+  });
+
+  it('answeredBy 缺席（防御容错）→ 仍按 interventionId 消费，来源 remote:hub', () => {
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handleInterventionAnswered({ sessionId: execSessionId, interventionId: row.id, answer: { text: '好' } });
+    const after = getHumanRequest(row.id)!;
+    expect(after.status).toBe('answered');
+    expect(after.answeredByNodeId).toBe('remote:hub');
+  });
+
+  it('parseInterventionAnswer scope 白名单：四字面量透传 / 非法值丢键 / 缺省不带键', () => {
+    // 经公共消费路径 handleInterventionAnswered → answerHuman 落 answer_json 断言
+    //（parseInterventionAnswer 是该路径唯一的答复解析点——变异删 scope 透传此组必红）
+    const answered = (answer: Record<string, unknown>): string => {
+      const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+      handleInterventionAnswered({
+        sessionId: execSessionId,
+        interventionId: row.id,
+        answer,
+        answeredBy: OWNER_NODE,
+      });
+      return row.id;
+    };
+    for (const scope of ['once', 'session', 'workspace', 'forever']) {
+      const id = answered({ decision: 'approve', scope });
+      expect(JSON.parse(getHumanRequest(id)!.answerJson!)).toEqual({ decision: 'approve', scope });
+    }
+    const bogus = answered({ decision: 'approve', scope: 'bogus' });
+    expect(JSON.parse(getHumanRequest(bogus)!.answerJson!)).toEqual({ decision: 'approve' });
+    const absent = answered({ text: '自由作答' });
+    expect(JSON.parse(getHumanRequest(absent)!.answerJson!)).toEqual({ text: '自由作答' });
+  });
+});
+
+describe('会话键重发（重连重发，设计 §6.1）', () => {
+  it('pending ∧ 已登记 ∧ 无可用任务键 → 各重发一次；有可用任务键 / 未登记的不重发', async () => {
+    // ① 会话级 pending（无任务）→ 重发
+    const sA = insertSession({ workspaceId: 'ws1', title: 'A', kind: 'chat' }).id;
+    const a = insertHumanRequest({ sessionId: sA, kind: 'question', title: 'q-a', prompt: 'p' });
+    // ② 任务 submitted 的 pending → 重发
+    const sB = insertSession({ workspaceId: 'ws1', title: 'B', kind: 'chat' }).id;
+    const tB = seedDelegatedTask('dl-30', sB);
+    startRun(tB, { trigger: 'initial', executionSessionId: sB });
+    getDb().prepare("UPDATE tasks SET status = 'submitted' WHERE id = ?").run(tB);
+    const b = insertHumanRequest({ sessionId: sB, kind: 'tool_gate', title: 'g-b', prompt: 'p' });
+    // ③ 任务 in_progress（可用任务键）的 pending → 不重发
+    const sC = insertSession({ workspaceId: 'ws1', title: 'C', kind: 'chat' }).id;
+    const tC = seedDelegatedTask('dl-31', sC);
+    startRun(tC, { trigger: 'initial', executionSessionId: sC });
+    insertHumanRequest({ sessionId: sC, kind: 'question', title: 'q-c', prompt: 'p' });
+    // ④ 未登记会话的 pending → 不重发
+    const sD = insertSession({ workspaceId: 'ws1', title: 'D', kind: 'chat' }).id;
+    insertHumanRequest({ sessionId: sD, kind: 'question', title: 'q-d', prompt: 'p' });
+
+    const client = mkFakeClient();
+    const owned = new Set([execSessionId, sA, sB, sC]);
+    mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        owned.has(sessionId) ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    await resendPendingSessionIntervenes();
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(2);
+    const sent = vi.mocked(client.request).mock.calls.map((call) => {
+      const [method, payload] = call as [string, unknown];
+      const p = payload as { sessionId: string; intervention: { interventionId: string } };
+      return { method, sessionId: p.sessionId, interventionId: p.intervention.interventionId };
+    });
+    expect(sent.every((s) => s.method === SESSION_RPC.intervene)).toBe(true);
+    expect(sent.map((s) => s.interventionId).sort()).toEqual([a.id, b.id].sort());
+    expect(sent.every((s) => s.sessionId === sA || s.sessionId === sB)).toBe(true);
   });
 });
