@@ -13,9 +13,10 @@
 // 镜像又有会话键镜像时以先落者为准）。超时沿用既有 sweeper 的五策略（deadline_at
 // 来自请求载荷）。
 //
-// 叶子纪律：不 import electron；静态依赖只允许 logger / storage/* / ./protocol /
-// ./session-wire / task/lifecycle-runs（emitHumanChanged——既有镜像函数同款）。
-// 不 import hub/index（会闭合大环，import-cycle-lock 基线）；装配点 hub/index.ts
+// 叶子纪律：不 import electron；静态依赖只允许 logger / storage/* /
+// task/lifecycle-runs（emitHumanChanged——既有镜像函数同款）。不 import ./protocol /
+// ./session-wire（线上载荷走 unknown 面防御解析，无需协议类型）、不 import
+// hub/index（会闭合大环，import-cycle-lock 基线）；装配点 hub/index.ts
 // 的 onEvent 分支与 reconnect-reconcile.ts 的阶段四。
 import { logger } from '../logger';
 import {
@@ -88,6 +89,21 @@ function parseInterventionForMirror(raw: unknown): MirrorIntervention | null {
 }
 
 /**
+ * 镜像行 payload_json 单点（与任务键镜像同形）：
+ *   - 剥执行方载荷自带的 remote 键——「不留执行方伪造面」：子节点模型若在 payload
+ *     里塞 remote.workstation，主节点徽标会照显（任务键镜像的 withRemoteSegment
+ *     同款语义，就地拷贝剥离；不 import 桥文件——它静态依赖 hub/* 重模块会成环）；
+ *   - 缺省落 SQL null（JSON.stringify 不吃 undefined——`payload ?? null` 会得到
+ *     字符串 'null' 假值，与任务键的 SQL NULL 不同形）。
+ */
+function buildMirrorPayloadJson(payload: Record<string, unknown> | undefined): string | null {
+  if (payload === undefined) return null;
+  const rest = { ...payload };
+  delete rest.remote;
+  return JSON.stringify(rest);
+}
+
+/**
  * session.intervention 事件消费（hub/index onEvent 装配；hub 定向→本机所有者）：
  * 按载荷 sessionId（对端会话 id）反查绑定行 → 本地会话 id → 落镜像人工请求行
  * （幂等键 UNIQUE(origin_node_id, remote_id)——行已存在即迟到重放，静默跳过）→
@@ -134,7 +150,7 @@ export async function handleSessionInterventionMirror(payload: unknown): Promise
       kind: intervention.kind,
       title: intervention.title,
       prompt: intervention.prompt,
-      payloadJson: JSON.stringify(intervention.payload ?? null),
+      payloadJson: buildMirrorPayloadJson(intervention.payload),
       optionsJson:
         intervention.options === undefined ? null : JSON.stringify(intervention.options),
       deadlineAt: intervention.deadlineAt ?? null,

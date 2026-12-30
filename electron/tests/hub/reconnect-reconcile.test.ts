@@ -811,13 +811,15 @@ function seedRemoteBinding(opts?: {
   remoteSessionId?: string | null;
   gone?: boolean;
   origin?: 'delegation' | 'direct';
+  /** 缺省 'g-1'；传空串 = 步 1 回填路径的无组绑定形态（group_id 列 NOT NULL） */
+  groupId?: string;
 }): string {
   const sessionId = opts?.sessionId ?? originSessionId;
   insertRemoteBinding({
     sessionId,
     origin: opts?.origin ?? 'direct',
     nodeId: opts?.nodeId !== undefined ? opts.nodeId : WORKER_NODE,
-    groupId: 'g-1',
+    groupId: opts?.groupId ?? 'g-1',
     workspaceName: 'Test',
     remoteSessionId: opts?.remoteSessionId !== undefined ? opts.remoteSessionId : 'remote-s-1',
   });
@@ -949,6 +951,12 @@ describe('9b) 阶段四：本地 pending 镜像行不在 hub 清单 → markExpi
 
     expect(getHumanRequest(goneId)!.status).toBe('expired');
     expect(getHumanRequest(keepId)!.status).toBe('pending');
+    // 过期清算同样推 human:changed（修复轮 1 Important）：翻 expired 的行推一条
+    // { kind: 'expired' }（渲染层只靠推送重拉）；在清单里保持 pending 的行不推
+    expect(humanEvents.filter((e) => e.kind === 'expired')).toEqual([
+      { sessionId: originSessionId, requestId: goneId, kind: 'expired' },
+    ]);
+    expect(humanEvents.some((e) => e.requestId === keepId && e.kind === 'expired')).toBe(false);
   });
 
   it('清算按绑定行隔离：本地非镜像行（remoteSessionRef NULL）不动；别的绑定的镜像行只看自己清单', async () => {
@@ -1012,6 +1020,16 @@ describe('9c) 阶段四：绑定行过滤（gone / remoteSessionId null 不请�
 
     expect(calls).toEqual([{ groupId: 'g-1', sessionId: 'remote-s-live' }]);
     expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-live')).not.toBeNull();
+  });
+
+  it('groupId 为空的绑定行（步 1 回填形态）零请求——空组 sessionId 载荷 hub 必拒，提前跳过', async () => {
+    seedRemoteBinding({ remoteSessionId: 'remote-s-empty', groupId: '' });
+    const calls: Array<{ groupId: string; sessionId: string }> = [];
+    await reconcileOnReconnect({
+      client: mkClient({ session: { calls, byRemoteSessionId: {} } }),
+      consumePorts: consumePorts().ports,
+    });
+    expect(calls).toEqual([]);
   });
 
   it('RPC 失败 → 不抛、该绑定不清算本地行（下次重连再对账）', async () => {

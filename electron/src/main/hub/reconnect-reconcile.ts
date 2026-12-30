@@ -322,7 +322,14 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
   const remoteBindings = (() => {
     try {
       return listRemoteBindings().filter(
-        (b) => !b.gone && b.remoteSessionId !== null && b.nodeId !== null,
+        (b) =>
+          !b.gone &&
+          b.remoteSessionId !== null &&
+          b.nodeId !== null &&
+          // group_id 列 NOT NULL，但步 1 回填路径对无组绑定写过空串（引擎侧约定
+          // 空串 = 无组，remote-session-engine 同款判）——空组的 sessionId 载荷
+          // 会被 hub 拒，提前跳过省一次 RPC（单绑定失败只 debug 的口径不变）
+          b.groupId !== '',
       );
     } catch (err) {
       logger.warn('重连对账：远端会话绑定行枚举失败（跳过会话键对账，下次重连再对账）', {
@@ -377,7 +384,14 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
           r.remoteId !== null &&
           !pendingIds.has(r.remoteId),
       );
-      for (const row of staleRows) markExpired(row.id);
+      for (const row of staleRows) {
+        // 过期清算同样推 human:changed（渲染层只靠推送重拉——漏推的卡在重连后继续
+        // 显示待答、点它只得 stale；与 sweeper 的 expired 推送、convergeMirrorAnswered
+        // 的 answered 推送同口径）。markExpired 返回 0 = 已被并发处置，不推。
+        if (markExpired(row.id) > 0) {
+          emitHumanChanged({ sessionId: row.sessionId, requestId: row.id, kind: 'expired' });
+        }
+      }
     } catch (err) {
       logger.warn('重连对账：会话键镜像行过期清算失败（该绑定跳过，下次重连再对账）', {
         sessionId: binding.sessionId,

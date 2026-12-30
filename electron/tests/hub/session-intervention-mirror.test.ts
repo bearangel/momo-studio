@@ -146,14 +146,31 @@ describe('1) session.intervention → 绑定行存在 → 镜像落卡', () => {
     expect(row.deadlineAt).toBe(deadline);
   });
 
-  it('载荷缺省字段：payloadJson = JSON.stringify(null)、optionsJson null、deadlineAt null（brief 字段契约）', async () => {
+  it('载荷缺省字段：payloadJson / optionsJson / deadlineAt 落 SQL NULL（与任务键镜像同形——不是字符串 "null"）', async () => {
     seedBinding();
     await handleSessionInterventionMirror(interventionPayload());
 
     const row = listPendingBySession(localSessionId)[0]!;
-    expect(row.payloadJson).toBe('null');
+    expect(row.payloadJson).toBeNull();
     expect(row.optionsJson).toBeNull();
     expect(row.deadlineAt).toBeNull();
+  });
+
+  it('载荷自带 remote 键 → 落库剥离（不留执行方伪造面——任务键 withRemoteSegment 同款语义），其余键照常透传', async () => {
+    seedBinding();
+    await handleSessionInterventionMirror(
+      interventionPayload({
+        kind: 'tool_gate',
+        payload: {
+          tool: 'bash',
+          command: 'echo hi',
+          remote: { workstation: CHILD_NODE, truncated: true },
+        },
+      }),
+    );
+
+    const row = listPendingBySession(localSessionId)[0]!;
+    expect(JSON.parse(row.payloadJson!)).toEqual({ tool: 'bash', command: 'echo hi' });
   });
 });
 
