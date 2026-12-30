@@ -401,13 +401,14 @@ export function lfGroupOfOwnerProduct(input: {
   };
 }
 
-/** 干预桥会话键端口的装配对（ensureRemoteInterveneBridge 一行展开用） */
+/** 干预桥会话键端口的装配对（ensureRemoteInterveneBridge 一行展开用）；
+ *  NonNullable 收紧——本装配恒提供两个端口（接口上的可选性面向旧装配） */
 export function wireSessionKeyBridgePorts(input: {
   clientGetter: () => HubClient | null;
   selfNodeId: () => string | null;
 }): {
-  remoteOwnerOf: RemoteInterveneBridgePorts['remoteOwnerOf'];
-  lfGroupOfOwner: RemoteInterveneBridgePorts['lfGroupOfOwner'];
+  remoteOwnerOf: NonNullable<RemoteInterveneBridgePorts['remoteOwnerOf']>;
+  lfGroupOfOwner: NonNullable<RemoteInterveneBridgePorts['lfGroupOfOwner']>;
 } {
   return {
     remoteOwnerOf: remoteOwnerOfProduct,

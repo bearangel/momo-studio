@@ -32,7 +32,7 @@ import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keych
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
-import { isRemoteOwnedSession } from '../../src/main/storage/sessions/remote-owners';
+import { isRemoteOwnedSession, upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 import { logger } from '../../src/main/logger';
 import { __resetEventBufferForTest, getEventBuffer } from '../../src/main/agent/stream-relay';
 import {
@@ -40,8 +40,15 @@ import {
   sessionServerPorts,
   wireDirectRowSink,
 } from '../../src/main/hub/session-server-ports';
-import { wireDelegationRunnerPorts } from '../../src/main/hub/delegation-ports';
+import {
+  lfGroupOfOwnerProduct,
+  remoteOwnerOfProduct,
+  wireDelegationRunnerPorts,
+  wireSessionKeyBridgePorts,
+} from '../../src/main/hub/delegation-ports';
 import type { DelegationRunPorts } from '../../src/main/hub/delegation-runner';
+import { RPC } from '../../src/main/hub/protocol';
+import type { HubClient } from '../../src/main/hub/client';
 
 let tmpRoot = '';
 let tearDownWireSink: (() => void) | null = null;
@@ -231,5 +238,130 @@ describe('registerRemoteOwner 登记后补直落行事件（复验缺陷 D8）',
       { event_type: 'direct_body', seq: 0, payload_json: JSON.stringify({ body: '发起方插话' }) },
     ]);
     expect(vi.mocked(logger.error).mock.calls).toEqual([]);
+  });
+});
+
+// ── 会话键端口产品实现（远端会话步 2 小修补测）────────────────────────────────
+//
+// remoteOwnerOfProduct = session_remote_owners 直读；lfGroupOfOwnerProduct =
+// 登记行 group_id 为空时的 lf 组回落——「本机是成员 ∧ leaderNodeId === ownerNodeId
+// ∧ mode !== 'peer'」的组 id（hub RPC group.list，离线/失败 null 降级不抛）。
+
+const SELF_NODE_ID = 'node-self';
+
+/** fake hub client（mock 边界唯一面）：state 与 group.list 应答可控 */
+function mkGroupClient(opts?: {
+  online?: boolean;
+  groups?: Array<{
+    groupId: string;
+    groupName: string;
+    leaderNodeId: string;
+    mode?: 'leader-follower' | 'peer';
+    members: Array<{ nodeId: string; name: string; online: boolean }>;
+  }>;
+  reject?: boolean;
+}): HubClient {
+  return {
+    start: () => undefined,
+    stop: () => undefined,
+    state: () => (opts?.online === false ? ('disconnected' as const) : ('online' as const)),
+    hubProtoVer: () => '1.15.0',
+    request: vi.fn(async () => {
+      if (opts?.reject) throw new Error('hub 连接已重置');
+      return { groups: opts?.groups ?? [] };
+    }) as unknown as HubClient['request'],
+    sendRes: vi.fn(() => true) as unknown as HubClient['sendRes'],
+  } as HubClient;
+}
+
+/** lf 组清单一行（可指定组 id / 模式 / 成员名单） */
+function lfGroup(input: {
+  groupId: string;
+  mode?: 'leader-follower' | 'peer';
+  members?: string[];
+}): {
+  groupId: string;
+  groupName: string;
+  leaderNodeId: string;
+  mode?: 'leader-follower' | 'peer';
+  members: Array<{ nodeId: string; name: string; online: boolean }>;
+} {
+  return {
+    groupId: input.groupId,
+    groupName: 'grp',
+    leaderNodeId: 'node-owner',
+    ...(input.mode !== undefined ? { mode: input.mode } : {}),
+    members: (input.members ?? [SELF_NODE_ID, 'node-owner']).map((nodeId) => ({
+      nodeId,
+      name: nodeId,
+      online: true,
+    })),
+  };
+}
+
+describe('会话键端口产品实现（remoteOwnerOf / lfGroupOfOwner）', () => {
+  it('remoteOwnerOfProduct：登记行命中返回 { ownerNodeId, groupId }；未登记 → null', () => {
+    seedWorkspace('ws-1');
+    const session = insertSession({ workspaceId: 'ws-1', title: '执行会话', kind: 'task_execution' });
+    expect(remoteOwnerOfProduct(session.id)).toBeNull(); // 未登记
+    upsertRemoteOwner({ sessionId: session.id, ownerNodeId: 'node-a', groupId: 'g-1' });
+    expect(remoteOwnerOfProduct(session.id)).toEqual({ ownerNodeId: 'node-a', groupId: 'g-1' });
+  });
+
+  it('lfGroupOfOwnerProduct 命中：本机是成员 ∧ 所有者是组长 ∧ lf 组 → 组 id', async () => {
+    const lf = lfGroupOfOwnerProduct({
+      clientGetter: () => mkGroupClient({ groups: [lfGroup({ groupId: 'g-hit' })] }),
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    await expect(lf('node-owner')).resolves.toBe('g-hit');
+  });
+
+  it('peer 组 / 非成员 / 离线 / group.list 失败 → null（不抛；离线零 RPC）', async () => {
+    // peer 组排除（mode !== 'peer' 的判据）
+    const peerPorts = lfGroupOfOwnerProduct({
+      clientGetter: () => mkGroupClient({ groups: [lfGroup({ groupId: 'g-peer', mode: 'peer' })] }),
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    await expect(peerPorts('node-owner')).resolves.toBeNull();
+    // 非成员排除（本机不在 members 里）
+    const nonMemberPorts = lfGroupOfOwnerProduct({
+      clientGetter: () =>
+        mkGroupClient({ groups: [lfGroup({ groupId: 'g-x', members: ['node-other'] })] }),
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    await expect(nonMemberPorts('node-owner')).resolves.toBeNull();
+    // 离线 → null 且零 RPC（半开连接上发 RPC 只会挂到超时）
+    const offlineClient = mkGroupClient({ online: false, groups: [lfGroup({ groupId: 'g-hit' })] });
+    const offlinePorts = lfGroupOfOwnerProduct({
+      clientGetter: () => offlineClient,
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    await expect(offlinePorts('node-owner')).resolves.toBeNull();
+    expect(offlineClient.request).not.toHaveBeenCalled();
+    // group.list reject → null 不抛（降级为「找不到」，桥侧落降级里程碑）
+    const rejectingPorts = lfGroupOfOwnerProduct({
+      clientGetter: () => mkGroupClient({ reject: true }),
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    await expect(rejectingPorts('node-owner')).resolves.toBeNull();
+  });
+
+  it('wireSessionKeyBridgePorts：装配对里两个端口都可用（remoteOwnerOf 直读 + lfGroupOfOwner 走同一产品）', async () => {
+    seedWorkspace('ws-1');
+    const session = insertSession({ workspaceId: 'ws-1', title: '执行会话', kind: 'task_execution' });
+    upsertRemoteOwner({ sessionId: session.id, ownerNodeId: 'node-owner', groupId: null });
+    const pair = wireSessionKeyBridgePorts({
+      clientGetter: () => mkGroupClient({ groups: [lfGroup({ groupId: 'g-lf' })] }),
+      selfNodeId: () => SELF_NODE_ID,
+    });
+    expect(pair.remoteOwnerOf(session.id)).toEqual({ ownerNodeId: 'node-owner', groupId: null });
+    await expect(pair.lfGroupOfOwner('node-owner')).resolves.toBe('g-lf');
+  });
+
+  it('lfGroupOfOwnerProduct 的 RPC 方法名 = RPC.group.list（契约面）', async () => {
+    const client = mkGroupClient({ groups: [lfGroup({ groupId: 'g-hit' })] });
+    const lf = lfGroupOfOwnerProduct({ clientGetter: () => client, selfNodeId: () => SELF_NODE_ID });
+    await lf('node-owner');
+    expect(client.request).toHaveBeenCalledWith(RPC.group.list, {});
   });
 });

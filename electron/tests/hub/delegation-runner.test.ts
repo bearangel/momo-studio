@@ -938,6 +938,16 @@ describe('会话键干预重发接线', () => {
     expect(resend).toHaveBeenCalledTimes(1);
   });
 
+  it('重发端口同步抛错（首个 await 之前 throw）→ 不打断 handleOnline（async IIFE 闭住）', async () => {
+    const resend = vi.fn((): void => {
+      throw new Error('端口同步异常');
+    });
+    const h = makeHarness({ resendPendingSessionIntervenes: resend });
+    h.setInterrupted([]);
+    await expect(h.runner.handleOnline()).resolves.toBeUndefined();
+    expect(resend).toHaveBeenCalledTimes(1);
+  });
+
   it('端口未装配（旧 fake / 旧装配）→ handleOnline 照常完成、不抛', async () => {
     const h = makeHarness();
     h.setInterrupted([]); // 零中断任务：handleOnline 走到尾

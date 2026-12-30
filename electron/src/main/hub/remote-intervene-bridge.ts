@@ -297,13 +297,21 @@ export function buildDeliverableReason(deliverable: {
  *  initHub 的幂等 flag 只建一次），测试里每次建桥覆盖） */
 let armedResend: (() => Promise<void>) | null = null;
 
+/** 测试用：清空会话键重发装配槽（进程内单例跨用例残留会互串——afterEach 复位，
+ *  防用例用到上一个用例的桥端口） */
+export function __resetSessionInterveneResenderForTest(): void {
+  armedResend = null;
+}
+
 /**
  * 重连重发（远端会话步 2，设计 §6.1）：对本机仍 pending 的干预请求（question /
  * manual_action / tool_gate），会话已登记所有者且无可用任务键的各经
- * session.intervene 重发一次（幂等键 interventionId——hub 按 id 三态收敛：重投
- * pending 幂等、已被代答回补答）。有可用任务键的请求不重发（事件驱动与 S7 对账
- * 归口任务键路径）。调用点：delegation-runner.handleOnline（hub 转 online 后），
- * 经 DelegationRunPorts 的可选重发端口（生产接线 delegation-ports）。
+ * session.intervene 重发一次（幂等键 interventionId——hub 按 id 三态收敛：不存在
+ * → 落行 pending；pending 且同会话 → 幂等重投；已 answered 且同会话 → 应答带
+ * disposition:'answered' 让本端补答；跨会话才 conflict）。有可用任务键的请求
+ * 不重发（事件驱动与 S7 对账归口任务键路径）。调用点：delegation-runner
+ * .handleOnline（hub 转 online 后），经 DelegationRunPorts 的可选重发端口
+ * （生产接线 delegation-ports）。
  * total 语义：任何失败只 warn（不得打断 handleOnline 的委派对账链）。
  */
 export function resendPendingSessionIntervenes(): Promise<void> {
@@ -317,31 +325,50 @@ export function createRemoteInterveneHandler(
 ): (e: RemoteInterveneEventInput) => void {
   const reportedSubmitted = new Set<string>();
 
-  const sendIntervene = (request: HumanRequestRow, kind: InterventionKind): void => {
+  /**
+   * 任务解析 + 任务键可用性判据的单源（远端会话步 2 小修抽取——sendIntervene 分流
+   * 与 resendPending 过滤原先各写一份四子句）。usable 四子句：任务行存在 ∧
+   * delegationId 非空 ∧ 在途五态（hasUsableTaskKey，intervention-key.ts）∧ 本机
+   * 执行方（isWorkerExecution）。task 单独返回供调用方做非 worker 显式早退。
+   */
+  const resolveTaskKey = (
+    request: HumanRequestRow,
+  ): { task: TaskRow | null; usable: boolean } => {
     const task =
       request.taskId !== null
         ? ports.getTask(request.taskId)
         : ports.findActiveTaskByExecutionSession(request.sessionId);
+    return {
+      task,
+      usable:
+        task !== null &&
+        task.delegationId !== null &&
+        hasUsableTaskKey(task) &&
+        isWorkerExecution(task, ports.selfNodeId()),
+    };
+  };
+
+  const sendIntervene = (request: HumanRequestRow, kind: InterventionKind): void => {
+    const { task, usable: taskKeyUsable } = resolveTaskKey(request);
+    // 非 worker 执行显式早退（isWorkerExecution 头注释「外派镜像行不桥」的前提）：
+    // 外派镜像行（'out' / 路由指向远端）的执行在远端，本地 lifecycle 事件不外发——
+    // 不走任务键、也不落会话键、不落里程碑。此前靠「发起方跟踪会话无
+    // session_remote_owners 登记行」这个不可达性撑着，此处把前提显式化。
+    if (task !== null && !isWorkerExecution(task, ports.selfNodeId())) return;
     // 会话键分流（远端会话步 2，设计 §6.1）：有可用任务键（delegationId 非空 ∧ 在途
-    // 五态 ∧ 本机执行方）→ 既有 task.intervene 路径逐字不变；否则会话在
-    // session_remote_owners 登记了所有者 → session.intervene 转发给所有者（submitted
-    // 待验收与终态都归会话键——hub task.intervene 对两者回 conflict）；都不成立 →
-    // 静默返回（既有 delegationId null / 外派镜像行的行为）。
-    const taskKeyUsable =
-      task !== null &&
-      task.delegationId !== null &&
-      hasUsableTaskKey(task) &&
-      isWorkerExecution(task, ports.selfNodeId());
+    // 五态 ∧ 本机执行方——上方早退已保证）→ 既有 task.intervene 路径逐字不变；否则
+    // 会话在 session_remote_owners 登记了所有者 → session.intervene 转发给所有者
+    // （submitted 待验收与终态都归会话键——hub task.intervene 对两者回 conflict）；
+    // 都不成立 → 静默返回（既有 delegationId null 行为）。
     if (!taskKeyUsable) {
       const owner = ports.remoteOwnerOf?.(request.sessionId) ?? null;
       if (owner === null) return;
       void sendSessionIntervene(request, kind, owner);
       return;
     }
-    // ── 既有任务键路径（taskKeyUsable 已保证 task / delegationId 非空——守卫保留
-    //    为类型收窄，行为逐字不变）──
+    // ── 既有任务键路径（taskKeyUsable + 上方早退已保证 task / delegationId 非空且
+    //    本机执行方——守卫保留为类型收窄，行为逐字不变）──
     if (!task || task.delegationId === null) return;
-    if (!isWorkerExecution(task, ports.selfNodeId())) return;
     const client = ports.clientGetter();
     // S2 评审顺手项：非 online 连接同 client === null 一并降级（对称 submitToHub——
     // 半开连接上发 RPC 只会挂到超时，降级本地等待是更快收敛路径）
@@ -456,6 +483,18 @@ export function createRemoteInterveneHandler(
             });
             return;
           }
+          // accepted:false 且非补答形态（conflict / forbidden 等不应出现的应答态）
+          // → 按失败处理：降级本地等待，不当成功记日志
+          if (res.accepted === false) {
+            const reason = `session.intervene 失败：hub 拒绝（disposition=${res.disposition ?? '无'}）`;
+            logger.warn('干预桥降级：hub 拒绝，请求转本地等待（会话所有者自答）', {
+              requestId: request.id,
+              sessionId,
+              disposition: res.disposition,
+            });
+            writeSessionDegradedMilestone(sessionId, reason);
+            return;
+          }
           logger.info('干预请求已上报 hub（会话键 session.intervene）', {
             requestId: request.id,
             sessionId,
@@ -479,12 +518,15 @@ export function createRemoteInterveneHandler(
           );
         });
     } catch (err) {
-      // total 语义：分流点在 requestHuman 落行路径上，桥故障不得打断本地生命周期
-      logger.warn('会话键干预转发内部异常（请求保留本地等待）', {
+      // total 语义：分流点在 requestHuman 落行路径上，桥故障不得打断本地生命周期；
+      // 与「任何失败都降级」同口径——内部异常也落降级里程碑（请求保留本地等待）
+      const message = err instanceof Error ? err.message : String(err);
+      logger.warn('会话键干预转发内部异常（请求转本地等待）', {
         requestId: request.id,
         sessionId: request.sessionId,
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
       });
+      writeSessionDegradedMilestone(request.sessionId, `会话键转发内部异常：${message}`);
     }
   };
 
@@ -505,19 +547,8 @@ export function createRemoteInterveneHandler(
         if (kind !== 'question' && kind !== 'manual_action' && kind !== 'tool_gate') continue;
         const owner = ports.remoteOwnerOf?.(request.sessionId) ?? null;
         if (owner === null) continue;
-        const task =
-          request.taskId !== null
-            ? ports.getTask(request.taskId)
-            : ports.findActiveTaskByExecutionSession(request.sessionId);
-        // 有可用任务键的不重发（判据与 sendIntervene 分流同源——intervention-key）
-        if (
-          task !== null &&
-          task.delegationId !== null &&
-          hasUsableTaskKey(task) &&
-          isWorkerExecution(task, ports.selfNodeId())
-        ) {
-          continue;
-        }
+        // 有可用任务键的不重发（判据单源 resolveTaskKey——与 sendIntervene 分流同源）
+        if (resolveTaskKey(request).usable) continue;
         void sendSessionIntervene(request, kind, owner);
       }
     } catch (err) {
@@ -679,7 +710,9 @@ function parseInterventionAnswer(raw: unknown): HumanAnswerInput | null {
  * 也经本函数补答（answeredBy='hub'）。统一走 answerHuman 一条路覆盖三 kind
  * （question/manual_action 注入唤醒链、tool_gate 授权回调钩——P1 kind 分派单源，
  * 零特判）；answeredBy 记 `remote:<答方节点id>`（区分本地 'local'/超时
- * 'system:timeout'；缺席/异形防御收敛 'hub'——补答与旧 hub 缺键形态的留痕）。
+ * 'system:timeout'）——**必填**（hub 事件恒带；sendSessionIntervene 的补答路径
+ * 自带 'hub'），缺失/异形整包丢弃不消费（与 decision 等字段的形状守卫同口径，
+ * 既有任务键事件路径的行为）。
  * 幂等收敛：行不存在 / 已非 pending → 静默丢弃 logger.info（hub 侧 first_wins 已
  * 收敛，迟到重放无消费面）；total 语义——事件处理绝不向上抛（onEvent 无错误回传通道）。
  */
@@ -694,7 +727,7 @@ export function handleInterventionAnswered(payload: unknown): void {
       answeredBy?: unknown;
     };
     if (typeof p.interventionId !== 'string' || p.interventionId === '') return;
-    const answeredBy = typeof p.answeredBy === 'string' && p.answeredBy !== '' ? p.answeredBy : 'hub';
+    if (typeof p.answeredBy !== 'string' || p.answeredBy === '') return;
     const answer = parseInterventionAnswer(p.answer);
     if (answer === null) return;
     const taskIdForLog = typeof p.taskId === 'string' ? p.taskId : undefined;
@@ -717,14 +750,14 @@ export function handleInterventionAnswered(payload: unknown): void {
       });
       return;
     }
-    const disp = answerHuman(req.id, answer, `remote:${answeredBy}`);
+    const disp = answerHuman(req.id, answer, `remote:${p.answeredBy}`);
     logger.info('远端代答已消费（answerHuman 统一路由）', {
       interventionId: req.id,
       taskId: taskIdForLog,
       sessionId: sessionIdForLog,
       kind: req.kind,
       disposition: disp.disposition,
-      answeredBy,
+      answeredBy: p.answeredBy,
     });
   } catch (err) {
     logger.warn('远端代答消费内部异常（事件丢弃，本地行为不受影响）', {

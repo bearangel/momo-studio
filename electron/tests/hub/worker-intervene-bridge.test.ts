@@ -37,6 +37,7 @@ import { TASK_WIRE } from '../../src/main/hub/delegation-wire';
 import { SESSION_RPC } from '../../src/main/hub/session-wire';
 import { RpcRemoteError, type HubClient } from '../../src/main/hub/client';
 import {
+  __resetSessionInterveneResenderForTest,
   createRemoteInterveneHandler,
   handleInterventionAnswered,
   resendPendingSessionIntervenes,
@@ -64,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setRemoteInterveneSink(null);
+  __resetSessionInterveneResenderForTest(); // 重发装配槽复位：防跨用例用到上一个用例的桥
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -680,7 +682,7 @@ describe('会话键分流：任务键不可用 → session.intervene', () => {
     });
   });
 
-  it('未登记所有者 → 静默返回、零请求（含任务键不可用的新分流形态）', async () => {
+  it('未登记所有者 → 静默返回、零请求、零里程碑（含任务键不可用的新分流形态）', async () => {
     const client = mkFakeClient();
     const { handler } = mkBridge(client, { remoteOwnerOf: () => null });
 
@@ -689,6 +691,34 @@ describe('会话键分流：任务键不可用 → session.intervene', () => {
     await flushAsync();
     expect(client.request).not.toHaveBeenCalled();
     expect(client.sendRes).not.toHaveBeenCalled();
+    expect(milestoneRows()).toHaveLength(0); // 静默 = 连降级里程碑都不落
+  });
+
+  it('非 worker 执行（外派镜像行）∧ 会话已登记所有者 → 零请求、零里程碑（显式早退，不落会话键）', async () => {
+    const client = mkFakeClient();
+    registerOwner(execSessionId, 'g-9');
+    const { handler } = mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    // 外派镜像行（routing 指向远端）：任务解析得到任务行、非本机执行方
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '外派行',
+      creatorUserId: '@owner:home',
+      status: 'assigned',
+      executionSessionId: execSessionId,
+      delegationId: 'dl-40',
+      routing: { mode: 'node', groupId: 'g-1', targetNodeId: 'node-other' },
+    });
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(getTask(t.id)?.delegationId).toBe('dl-40'); // 前提：任务行存在且非 worker 执行
+    expect(client.request).not.toHaveBeenCalled(); // 零请求（不落会话键）
+    expect(milestoneRows()).toHaveLength(0); // 零里程碑（显式早退，不落降级行）
   });
 
   it('登记行 groupId null → lfGroupOfOwner 回落 lf 组 id', async () => {
@@ -762,6 +792,26 @@ describe('会话键分流：任务键不可用 → session.intervene', () => {
       code: 'unsupported_method',
     });
   });
+
+  it('应答 accepted:false 且非补答形态（conflict）→ 按失败降级（里程碑 + 行仍 pending），不当成功', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => ({ accepted: false, delivered: false, disposition: 'conflict' }),
+    });
+    const { handler } = mkSessionKeyBridge(client);
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(getHumanRequest(row.id)?.status).toBe('pending'); // 未被当成功、未补答
+    const rows = milestoneRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('已转本地等待');
+    expect(JSON.parse(rows[0]!.context_json!)).toEqual({
+      kind: 'intervene_degraded',
+      reason: 'session.intervene 失败：hub 拒绝（disposition=conflict）',
+    });
+  });
 });
 
 describe('会话键补答与 scope 解析（远端会话步 2）', () => {
@@ -808,12 +858,17 @@ describe('会话键补答与 scope 解析（远端会话步 2）', () => {
     expect(JSON.parse(after.answerJson!)).toEqual({ completed: true });
   });
 
-  it('answeredBy 缺席（防御容错）→ 仍按 interventionId 消费，来源 remote:hub', () => {
-    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
-    handleInterventionAnswered({ sessionId: execSessionId, interventionId: row.id, answer: { text: '好' } });
-    const after = getHumanRequest(row.id)!;
-    expect(after.status).toBe('answered');
-    expect(after.answeredByNodeId).toBe('remote:hub');
+  it('answeredBy 缺失 / 空串 → 整包丢弃不消费（必填——既有任务键事件路径的形状守卫）', () => {
+    const absent = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q1', prompt: 'p' });
+    handleInterventionAnswered({ sessionId: execSessionId, interventionId: absent.id, answer: { text: '好' } });
+    const blank = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q2', prompt: 'p' });
+    handleInterventionAnswered({ sessionId: execSessionId, interventionId: blank.id, answer: { text: '好' }, answeredBy: '' });
+    // 两行都保持 pending、零留痕（缺失/异形不消费——控制者裁定恢复既有行为）
+    expect(getHumanRequest(absent.id)!.status).toBe('pending');
+    expect(getHumanRequest(absent.id)!.answeredByNodeId).toBeNull();
+    expect(getHumanRequest(blank.id)!.status).toBe('pending');
+    expect(getHumanRequest(blank.id)!.answeredByNodeId).toBeNull();
+    // 补答路径自带 answeredBy:'hub' → 照常消费（上一用例已断言 remote:hub）
   });
 
   it('parseInterventionAnswer scope 白名单：四字面量透传 / 非法值丢键 / 缺省不带键', () => {
@@ -859,9 +914,12 @@ describe('会话键重发（重连重发，设计 §6.1）', () => {
     // ④ 未登记会话的 pending → 不重发
     const sD = insertSession({ workspaceId: 'ws1', title: 'D', kind: 'chat' }).id;
     insertHumanRequest({ sessionId: sD, kind: 'question', title: 'q-d', prompt: 'p' });
+    // ⑤ acceptance kind（验收通道，不进会话键）→ 不重发
+    const sE = insertSession({ workspaceId: 'ws1', title: 'E', kind: 'chat' }).id;
+    const e = insertHumanRequest({ sessionId: sE, kind: 'acceptance', title: '验收', prompt: 'p' });
 
     const client = mkFakeClient();
-    const owned = new Set([execSessionId, sA, sB, sC]);
+    const owned = new Set([execSessionId, sA, sB, sC, sE]);
     mkBridge(client, {
       remoteOwnerOf: (sessionId) =>
         owned.has(sessionId) ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
@@ -879,5 +937,7 @@ describe('会话键重发（重连重发，设计 §6.1）', () => {
     expect(sent.every((s) => s.method === SESSION_RPC.intervene)).toBe(true);
     expect(sent.map((s) => s.interventionId).sort()).toEqual([a.id, b.id].sort());
     expect(sent.every((s) => s.sessionId === sA || s.sessionId === sB)).toBe(true);
+    // acceptance 行（已登记、无任务键）不在重发名单里——kind 过滤有牙
+    expect(sent.map((s) => s.interventionId)).not.toContain(e.id);
   });
 });

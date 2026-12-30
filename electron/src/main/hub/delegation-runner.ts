@@ -956,8 +956,11 @@ export function createDelegationRunner(opts: DelegationRunnerOpts): DelegationRu
       // 冲一拍（断线期间缓冲的 pendingBeat 立即续传）
       tick();
       // 远端会话步 2：会话键 pending 干预重发（幂等键 interventionId；fire-and-forget
-      // ——不阻塞下面的委派对账；实现在桥侧 total 语义，失败只留日志下次重连再补）
-      void Promise.resolve(ports.resendPendingSessionIntervenes?.()).catch((err: unknown) => {
+      // ——不阻塞下面的委派对账；实现在桥侧 total 语义，失败只留日志下次重连再补）。
+      // async IIFE 闭住同步抛错：端口实现在首个 await 之前同步 throw 时同样进 .catch
+      void (async () => {
+        await ports.resendPendingSessionIntervenes?.();
+      })().catch((err: unknown) => {
         logger.warn('会话键干预重发失败（下次重连再补）', {
           error: err instanceof Error ? err.message : String(err),
         });
