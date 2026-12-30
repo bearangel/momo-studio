@@ -1,14 +1,17 @@
 // electron/src/main/hub/session-wire.ts
 //
-// 远端会话私有 wire 契约（协议 1.15 的 studio 侧本地镜像）——叶子模块：常量、类型、
-// 两个应答解析函数（parseSessionEventsResponse / parseSessionSendResponse）与发言正文
-// 校验函数（validateSessionSendBody），不 import 任何带副作用的东西。
+// 远端会话私有 wire 契约（协议 1.15 面与 1.16 面的 studio 侧本地镜像）——叶子模块：
+// 常量、类型、两个应答解析函数（parseSessionEventsResponse / parseSessionSendResponse）
+// 与发言正文校验函数（validateSessionSendBody），不 import 任何带副作用的东西。
 //
-// 单源指针：momo-hub 协议 1.15 的 session.* 通道与 remoteView 扩展帧；类型经
+// 单源指针：momo-hub 协议 1.15 / 1.16 的 session.* 通道与 remoteView 扩展帧；类型经
 // ./protocol 取（本仓纪律：协议引用一律经 hub/protocol.ts，不直接写
-// 'momo-hub-protocol' 字面量）。pin 后续升级时按本指针核对 hub 侧值漂移——
-// 常量漂移由同步锁机械把关：tests/hub/session-wire-sync.test.ts（pin 升级后自动生效）。
-import type { ViewFrame } from './protocol';
+// 'momo-hub-protocol' 字面量）。pin 后续升级时按本指针核对 hub 侧值漂移——常量漂移由
+// 同步锁机械把关：tests/hub/session-wire-sync.test.ts（按协议 minor 拆面：1.15 面
+// pin ≥ 1.15 即生效，1.16 面按 protocolSupports(自报版本, 16) 在 pin 升级后自动生效）。
+// pin 未升前 1.16 面的事件名协议包 EVT 里还没有，先落本地镜像 SESSION_EVENTS
+// （delegation-wire.ts 的 EVT_CONTINUED 同款理由），升级后与协议包 EVT 逐值对齐。
+import type { InterventionAnswer, InterventionRecord, InterventionRequest, ViewFrame } from './protocol';
 
 /** session.* 通道所需最低协议 minor（握手版本门四象限判定用）。 */
 export const SESSION_RPC_REQUIRED_MINOR = 15;
@@ -61,7 +64,35 @@ export const SESSION_RPC = {
   stop: 'session.stop',
   /** 主节点 → 目标节点：按 seq 拉取远端会话原始事件页（单一向前方向）。 */
   events: 'session.events',
+  /** 组长 → hub → 组员（协议 1.16，门槛 minor 16）：在目标节点上新建远端会话（步 3「直接新建」）。 */
+  open: 'session.open',
+  /** 组员 → hub（协议 1.16，门槛 minor 16）：远端会话干预请求登记与定向通知——hub 本地处理、不转发。 */
+  intervene: 'session.intervene',
+  /** 组长 → hub（协议 1.16，门槛 minor 16）：拉取某远端会话仍 pending 的干预请求（重连对账）。 */
+  interventions: 'session.interventions',
+  /** 组长 → hub（协议 1.16，门槛 minor 16）：所有者代答远端会话的干预请求（first-wins 落账后事件给执行节点）。 */
+  answer: 'session.answer',
 } as const;
+
+/**
+ * 会话链路私有事件名（协议 1.16 的 studio 侧本地镜像）——pin 未升前协议包 EVT 没有
+ * 这两个键，先落本地镜像（delegation-wire.ts 的 EVT_CONTINUED 同款理由：升级前不依赖
+ * 协议包 EVT）；pin 升到提供 1.16 面的协议版本后与协议包 EVT 逐值对齐
+ * （同步锁 1.16 面机械把关，键名照 hub 侧 EVT：sessionIntervention / sessionInterventionAnswered）。
+ */
+export const SESSION_EVENTS = {
+  /** hub → 所有者：远端会话有新的待答干预请求（session.intervene 幂等落行后定向通知）。 */
+  intervention: 'session.intervention',
+  /** hub → 执行节点：所有者已代答（session.answer first-wins 落账后定向事件）。 */
+  interventionAnswered: 'session.interventionAnswered',
+} as const;
+
+/** session.open 请求的会话标题上限（协议 1.16；超出由发送侧拒绝）。 */
+export const SESSION_OPEN_TITLE_MAX = 200;
+/** session.open 请求的工作空间名上限（协议 1.16）。 */
+export const SESSION_OPEN_WORKSPACE_MAX = 255;
+/** session.open 临时组队的成员人数上限（协议 1.16；1..8 人、恰一个队长——hub 校验）。 */
+export const SESSION_OPEN_MEMBERS_MAX = 8;
 
 /** 远端会话成员信息（用于对端/主节点展示对象胶囊与模型名）。 */
 export interface SessionRemoteAgent {
@@ -350,3 +381,93 @@ export interface RemoteViewFrame extends Omit<ViewFrame, 'kind'> {
 export const SESSION_EVENTS_FORWARD_TIMEOUT_MS = 30_000;
 /** hub 转发 session.send / session.stop 的缺省超时（同上兜底结算）。 */
 export const SESSION_CONTROL_FORWARD_TIMEOUT_MS = 15_000;
+
+// ── 协议 1.16 面：session.open / intervene / interventions / answer（远端会话步 2 + 步 3）──
+//
+// 请求 / 应答镜像与 hub 侧 src/session.ts 逐字对齐（`SESSION_RPC_REQUIRED_MINOR` 仍为
+// 15——那是步 1 三方法的门槛；四个新方法各有 minor 16 的门槛）。pin 未升前协议包的
+// InterventionAnswer 还没有 scope 字段，带答复字段的镜像一律用 InterventionAnswerWire
+// （新代码读 / 写 answer.scope 才可类型化）；pin 升到 1.16 后它与协议包
+// InterventionAnswer 同形。
+// 转发面：只有 session.open 经 hub 转发（转发超时沿用 SESSION_CONTROL_FORWARD_TIMEOUT_MS）；
+// intervene / interventions / answer 在 hub 本地处理、不转发，走客户端缺省请求超时。
+
+/** 代答粒度（协议 1.16 的 InterventionAnswer.scope）：四粒度，与本地审批层的四粒度同款。 */
+export type InterventionAnswerScope = 'once' | 'session' | 'workspace' | 'forever';
+
+/**
+ * 带「代答粒度」的干预答复线上形态（协议 1.16 在协议包 InterventionAnswer 之上加可选
+ * scope）。pin 未升前协议包 InterventionAnswer 没有 scope——新代码（任务键与会话键的
+ * 转发映射、session.answer 请求构造）一律用本类型；hub / 子节点两道解析白名单只认
+ * 四个字面量、其余丢弃不报错。
+ */
+export type InterventionAnswerWire = InterventionAnswer & { scope?: InterventionAnswerScope };
+
+/** session.open 的 target：单智能体，或临时组队（成员 1..SESSION_OPEN_MEMBERS_MAX、恰一个队长——hub 校验）。 */
+export type SessionOpenTarget =
+  | { agentSlug: string }
+  | { team: { members: Array<{ name: string; isLeader: boolean }> } };
+
+/** session.open 请求载荷（组长 → hub → 组员；title 可选——缺省由子节点按工作空间名起）。 */
+export interface SessionOpenReq {
+  groupId: string;
+  targetNodeId: string;
+  workspaceName: string;
+  target: SessionOpenTarget;
+  title?: string;
+}
+
+/** session.open 应答载荷（子节点建会成功后回；hub 先写会话归属行再结算挂起项，保证随后的 session.send 已能过授权）。 */
+export interface SessionOpenRes {
+  session: {
+    sessionId: string;
+    title: string;
+    agents: SessionRemoteAgent[];
+  };
+}
+
+/** session.intervene 请求载荷（组员 → hub，不挂起；intervention 为本机 human_requests 行镜像——会话键的 runNo 恒填 1）。 */
+export interface SessionInterveneReq {
+  groupId: string;
+  ownerNodeId: string;
+  sessionId: string;
+  intervention: InterventionRequest;
+}
+
+/**
+ * session.intervene 应答载荷。accepted=false 且 disposition='answered' 时 answer 为 hub
+ * 已落库的答案（同 id 幂等重投时让子节点把答案补上，不走错误码）；delivered=false =
+ * 所有者离线，行留在 hub 表里等所有者重连对账。
+ */
+export interface SessionInterveneRes {
+  accepted: boolean;
+  delivered: boolean;
+  disposition?: 'answered';
+  answer?: InterventionAnswerWire;
+}
+
+/** session.interventions 请求载荷（组长 → hub，不转发；重连对账用）。 */
+export interface SessionInterventionsReq {
+  groupId: string;
+  sessionId: string;
+}
+
+/** session.interventions 应答载荷——该会话仍 pending 的请求（按 created_at 升序；InterventionRecord 直接用协议包类型）。 */
+export interface SessionInterventionsRes {
+  interventions: InterventionRecord[];
+}
+
+/** session.answer 请求载荷（所有者 → hub，不挂起；hub first-wins 落账后给执行节点发 SESSION_EVENTS.interventionAnswered）。 */
+export interface SessionAnswerReq {
+  groupId: string;
+  targetNodeId: string;
+  sessionId: string;
+  interventionId: string;
+  answer: InterventionAnswerWire;
+}
+
+/** session.answer 应答载荷（stale = 该请求已不是 pending；node_offline 不作为错误——delivered:false，行仍落 answered）。 */
+export interface SessionAnswerRes {
+  disposition: 'answered' | 'stale';
+  delivered: boolean;
+}
