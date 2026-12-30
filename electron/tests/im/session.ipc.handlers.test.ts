@@ -157,6 +157,7 @@ vi.mock('../../src/main/im/remote-session-summary', () => remoteSummaryMocks);
 
 import {
   registerSessionIpcHandlers,
+  REMOTE_STOP_WAIT_MS,
   sanitizeMessageContext,
   setRemoteSessionHooks,
 } from '../../src/main/im/session.ipc.handlers';
@@ -554,11 +555,13 @@ describe('session:delete handler', () => {
     expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-1');
   });
 
-  // ── 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.4）：
-  // 删除 direct 会话先尽力停止对端当前回合——绑定行非 null 且 !gone 才发 session.stop，
-  // fire-and-forget 不等待、拒绝静默吞掉；hooks.stop 经装配注入（ipc/index.ts 接引擎）。
+  // ── 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.4，
+  // 评审修复轮 1 裁定）：删除 direct 会话先**有界等待**引擎 stop 落定（上限
+  // REMOTE_STOP_WAIT_MS，到点未落定照删）再删本地数据，只对 origin='direct' 的绑定做；
+  // 拒绝静默吞掉。此前 fire-and-forget 的写法生产恒为空操作（同步删行让引擎预检在首个
+  // await 后读到 null）。hooks.stop 经装配注入（ipc/index.ts 接引擎）。
 
-  it('绑定行非 null 且 !gone → 删除路径 fire-and-forget 调 hooks.stop，不等待删除照走', async () => {
+  it('direct 绑定 → 删除先等 hooks.stop 落定再删（stop 先于 deleteSessionOp）', async () => {
     const stop = vi.fn<(sessionId: string) => Promise<void>>(async () => undefined);
     setRemoteSessionHooks({
       prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
@@ -569,6 +572,7 @@ describe('session:delete handler', () => {
     remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
     remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
       sessionId: 'sess-remote',
+      origin: 'direct',
       gone: false,
     }));
 
@@ -576,7 +580,7 @@ describe('session:delete handler', () => {
     expect(res).toEqual({ ok: true });
     expect(stop).toHaveBeenCalledTimes(1);
     expect(stop).toHaveBeenCalledWith('sess-remote');
-    // 不等待：删除照走（stop 与删除都发生；顺序上 stop 先登记）
+    // 有界等待：stop 落定之后才删（await 语义——stop 的调用先于删除登记）
     expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
     expect(stop.mock.invocationCallOrder[0]).toBeLessThan(
       sessionOpsMocks.deleteSessionOp.mock.invocationCallOrder[0]!,
@@ -584,7 +588,68 @@ describe('session:delete handler', () => {
     setRemoteSessionHooks(null);
   });
 
-  it('stop 拒绝被静默吞掉（不冒 unhandled rejection）、删除照走', async () => {
+  it('origin=delegation 的跟踪会话 → 不发 session.stop、照删（删本地镜像不杀对端回合）', async () => {
+    const stop = vi.fn<(sessionId: string) => Promise<void>>(async () => undefined);
+    setRemoteSessionHooks({
+      prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+      send: vi.fn<(sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>>(async () => ({})),
+      setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+      stop,
+    });
+    remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
+    remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
+      sessionId: 'sess-delegation',
+      origin: 'delegation',
+      gone: false,
+    }));
+
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-delegation');
+    expect(res).toEqual({ ok: true });
+    expect(stop).not.toHaveBeenCalled();
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-delegation');
+    setRemoteSessionHooks(null);
+  });
+
+  it('stop 永不落定 → 假计时器推进到上限后删除照常完成（评审 Critical 1 的有界等待锁）', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseStop: (() => void) | null = null;
+      const stop = vi.fn<(sessionId: string) => Promise<void>>(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseStop = resolve; // 永不调用——stop 挂起不落定
+          }),
+      );
+      setRemoteSessionHooks({
+        prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+        send: vi.fn<(sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>>(async () => ({})),
+        setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+        stop,
+      });
+      remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
+      remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
+        sessionId: 'sess-remote',
+        origin: 'direct',
+        gone: false,
+      }));
+
+      const handler = ipcHandlers.get('session:delete')!({} as never, 'sess-remote') as Promise<unknown>;
+      // 上限未到：删除还没走
+      await vi.advanceTimersByTimeAsync(REMOTE_STOP_WAIT_MS - 1);
+      expect(sessionOpsMocks.deleteSessionOp).not.toHaveBeenCalled();
+      // 到上限：放行删除（尽力而为的边界——照删）
+      await vi.advanceTimersByTimeAsync(1);
+      await handler;
+      expect(releaseStop).not.toBeNull();
+      expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
+      expect(stop).toHaveBeenCalledTimes(1);
+      setRemoteSessionHooks(null);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stop 拒绝 → 吞掉、照删（不冒 unhandled rejection、不中断删除）', async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (err: unknown): void => {
       unhandled.push(err);
@@ -602,13 +667,14 @@ describe('session:delete handler', () => {
       remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
       remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
         sessionId: 'sess-remote',
+        origin: 'direct',
         gone: false,
       }));
 
       const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
       expect(res).toEqual({ ok: true });
       expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
-      // 让 fire-and-forget 的 rejection 走完 catch（微任务队列排空）
+      // 让拒绝路径的微任务走完（有界等待内部已吞——不得冒 unhandled rejection）
       await new Promise((resolve) => setImmediate(resolve));
       expect(unhandled).toEqual([]);
     } finally {
@@ -628,6 +694,7 @@ describe('session:delete handler', () => {
     remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
     remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
       sessionId: 'sess-remote',
+      origin: 'direct',
       gone: true,
     }));
     await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');

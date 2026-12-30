@@ -112,10 +112,6 @@ export function __resetChildDepsForTest(): void {
   childDepsLoading = null;
 }
 
-/** 成员实例 → 成员的 slug / name（定义上的展示身份；成员行或定义行不存在 → null）：
- *  实现在零依赖叶子 storage/sessions/member-identity.ts（远端会话步 3 自本文件迁出——
- *  remote-session-open 的目标翻译复用同一取法，不各写一份 SQL）。 */
-
 /** 消息发送者（agent_user_id）→ 成员的 slug / name（解析不出 → null） */
 function agentLabelOfSender(sender: string): { slug?: string; name?: string } | null {
   try {

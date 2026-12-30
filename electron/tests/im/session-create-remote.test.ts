@@ -283,4 +283,79 @@ describe('session:createRemote 落库形状（真实库 + 生产端口）', () =
     expect(sessCount.n).toBe(0);
     expect(bindCount.n).toBe(0);
   });
+
+  // ── 评审 Important 3：hub 成功后的四步本地写入包进单事务——任一步抛错整体回滚，
+  // 不留半写的会话行（此前 insertRemoteBinding 抛会留下一条无绑定的空 chat 行）。──
+
+  it('落库中途失败（insertRemoteBinding 抛）→ 单事务回滚：sessions / session_remote_bindings 零行、错误上抛', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1', '真实空间');
+    seedAgentDef(db, 'def1', 'General-Assistant');
+    seedMember(db, 'inst1', 'ws1', 'def1');
+
+    const { ports } = makePorts();
+    const fail = (): never => {
+      throw new Error('落库在 insertRemoteBinding 阶段失败');
+    };
+    const failingPorts = { ...ports, insertRemoteBinding: fail };
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws1', title: undefined, target: { type: 'agent', instanceId: 'inst1' }, nodeId: 'node-b', groupId: 'g-1' },
+        failingPorts,
+      ),
+    ).rejects.toThrow('落库在 insertRemoteBinding 阶段失败');
+
+    const sessCount = getDb().prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number };
+    const bindCount = getDb().prepare('SELECT COUNT(*) AS n FROM session_remote_bindings').get() as { n: number };
+    expect(sessCount.n).toBe(0);
+    expect(bindCount.n).toBe(0);
+  });
+
+  it('落库中途失败（updateRemoteBinding 抛）→ 单事务回滚：sessions / session_remote_bindings 零行、错误上抛', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1', '真实空间');
+    seedAgentDef(db, 'def1', 'General-Assistant');
+    seedMember(db, 'inst1', 'ws1', 'def1');
+
+    const { ports } = makePorts();
+    const fail = (): never => {
+      throw new Error('落库在 updateRemoteBinding 阶段失败');
+    };
+    const failingPorts = { ...ports, updateRemoteBinding: fail };
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws1', title: undefined, target: { type: 'agent', instanceId: 'inst1' }, nodeId: 'node-b', groupId: 'g-1' },
+        failingPorts,
+      ),
+    ).rejects.toThrow('落库在 updateRemoteBinding 阶段失败');
+
+    const sessCount = getDb().prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number };
+    const bindCount = getDb().prepare('SELECT COUNT(*) AS n FROM session_remote_bindings').get() as { n: number };
+    expect(sessCount.n).toBe(0);
+    expect(bindCount.n).toBe(0);
+  });
+
+  it('落库中途失败（touchSessionLastMessage 抛）→ 单事务回滚：sessions / session_remote_bindings 零行、错误上抛', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1', '真实空间');
+    seedAgentDef(db, 'def1', 'General-Assistant');
+    seedMember(db, 'inst1', 'ws1', 'def1');
+
+    const { ports } = makePorts();
+    const fail = (): never => {
+      throw new Error('落库在 touchSessionLastMessage 阶段失败');
+    };
+    const failingPorts = { ...ports, touchSessionLastMessage: fail };
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws1', title: undefined, target: { type: 'agent', instanceId: 'inst1' }, nodeId: 'node-b', groupId: 'g-1' },
+        failingPorts,
+      ),
+    ).rejects.toThrow('落库在 touchSessionLastMessage 阶段失败');
+
+    const sessCount = getDb().prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number };
+    const bindCount = getDb().prepare('SELECT COUNT(*) AS n FROM session_remote_bindings').get() as { n: number };
+    expect(sessCount.n).toBe(0);
+    expect(bindCount.n).toBe(0);
+  });
 });

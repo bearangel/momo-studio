@@ -115,6 +115,13 @@ export interface CreateRemoteOpenPorts {
     teamId: string,
   ): { name: string; members: Array<{ agentName: string; isLeader: boolean }> } | null;
   hubRequest<T>(method: string, payload: unknown, timeoutMs?: number): Promise<T>;
+  /**
+   * 单事务执行（生产 = `db.transaction`，先例 im/session-ops.ts 的
+   * updateEmptySessionTarget / deleteSessionOp）：hub 成功后的四步本地写入（会话行 /
+   * 绑定行 / 成员快照 / touch）同成同败——任一步失败整体回滚，不留半写的会话行
+   * （设计 §5.2 第 5 条：失败零落库）。fn 抛错原样上抛。
+   */
+  transaction<T>(fn: () => T): T;
   insertSession(input: { workspaceId: string; title: string; kind: 'chat'; titleAuto: boolean }): SessionRow;
   insertRemoteBinding(input: {
     sessionId: string;
@@ -142,11 +149,16 @@ export interface RemoteOpenPrecheckArgs {
 }
 
 /**
- * 复核九条，返回第一条不满足的固定人话；全满足 null。顺序即判定顺序
- * （设计 §5.2 第 1 条）：工作空间 → hub 在线 → 自身版本 → hub 版本 → 组长与组模式 →
- * 节点在组且在线 → 节点版本 → 节点查看开关 → 镜像登记。
+ * 本机定论（前四条——工作空间 / hub 在线 / 自身版本 / hub 版本，全部不需要 hub 往返）。
+ * checkRemoteOpenPreconditions 的前四条与 createRemoteSession 的 listGroups 前置闸共用：
+ * 离线 / 版本过旧在组清单往返之前就以九句里的固定人话拒绝（引擎 precheckSync 同款
+ * 次序——hub 客户端未连接时的原话「hub 未连接，请稍后重试」不给用户看）。
  */
-export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): string | null {
+function localOpenVerdict(args: {
+  workspace: RemoteOpenWorkspace | null;
+  status: RemoteOpenStatus;
+  protocolVersion: string;
+}): string | null {
   if (args.workspace === null) return PRECHECK_ERROR_TEXT.noWorkspace;
   if (args.status.state !== 'online') return PRECHECK_ERROR_TEXT.hubOffline;
   if (!protocolSupports(args.protocolVersion, SESSION_OPEN_REQUIRED_MINOR)) {
@@ -155,6 +167,19 @@ export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): stri
   if (args.status.hubProtoVer === null || !protocolSupports(args.status.hubProtoVer, SESSION_OPEN_REQUIRED_MINOR)) {
     return PRECHECK_ERROR_TEXT.hubTooOld;
   }
+  return null;
+}
+
+/**
+ * 复核九条，返回第一条不满足的固定人话；全满足 null。顺序即判定顺序
+ * （设计 §5.2 第 1 条）：工作空间 → hub 在线 → 自身版本 → hub 版本 → 组长与组模式 →
+ * 节点在组且在线 → 节点版本 → 节点查看开关 → 镜像登记。前四条委托 localOpenVerdict。
+ */
+export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): string | null {
+  const localFail = localOpenVerdict(args);
+  if (localFail !== null) return localFail;
+  // 本机定论第一条已挡 null——此处收窄仅供 TS（不可达分支，同文案）
+  if (args.workspace === null) return PRECHECK_ERROR_TEXT.noWorkspace;
   if (args.group === undefined || args.group.leaderNodeId !== args.status.nodeId || args.group.mode === 'peer') {
     return PRECHECK_ERROR_TEXT.notLeader;
   }
@@ -200,6 +225,11 @@ function translateTarget(
       ),
     };
   }
+  // IPC 面的 target 形状不可信（renderer 类型只是编译期约定）——未知 type 若落到
+  // members 分支会对 instanceIds.length 抛 TypeError，先用人话拒绝（含未知类型名）
+  if (target.type !== 'members') {
+    throw new Error(`不支持的协作目标类型: ${String((target as { type?: unknown }).type)}`);
+  }
   return {
     team: expandMembersPayload(workspaceId, target.instanceIds, target.leaderInstanceId, {
       getMemberByInstanceId: ports.getMemberByInstanceId,
@@ -240,58 +270,71 @@ export async function createRemoteSession(
   ports: CreateRemoteOpenPorts,
 ): Promise<SessionRow> {
   // ── 复核（渲染层传来的 nodeId / groupId 不信任）──
+  // 本机定论排最前（评审 Minor ④）：离线 / 未连接 / 自身或 hub 版本过旧不需要任何
+  // hub 往返——在 listGroups 之前定论，离线时给用户的是九句里的「hub 未连接」而不是
+  // hub 客户端的「hub 未连接，请稍后重试」原话（引擎预检同款次序）
   const workspace = ports.workspaceById(input.workspaceId);
   const status = ports.status();
+  const protocolVersion = ports.protocolVersion();
+  const localFail = localOpenVerdict({ workspace, status, protocolVersion });
+  if (localFail !== null) throw new Error(localFail);
+  // 本机定论第一条已挡 null——此处收窄仅供 TS（不可达分支，同文案）
+  if (workspace === null) throw new Error(PRECHECK_ERROR_TEXT.noWorkspace);
+  const workspaceName = workspace.name;
   const group = (await ports.listGroups()).groups.find((g) => g.groupId === input.groupId);
-  const mirroredNodeIds =
-    workspace !== null ? ports.mirrorRegistry(workspace.name).map((r) => r.targetNodeId) : [];
+  const mirroredNodeIds = ports.mirrorRegistry(workspace.name).map((r) => r.targetNodeId);
   const precheckFail = checkRemoteOpenPreconditions({
     workspace,
     status,
-    protocolVersion: ports.protocolVersion(),
+    protocolVersion,
     group,
     nodeId: input.nodeId,
     mirroredNodeIds,
   });
   if (precheckFail !== null) throw new Error(precheckFail);
-  // 复核第一条已挡 null——此处收窄仅供 TS（不可达分支，同文案）
-  if (workspace === null) throw new Error(PRECHECK_ERROR_TEXT.noWorkspace);
-  const workspaceName = workspace.name;
 
   // ── 目标翻译（解析不到 / 形态不满足 → 人话 throw，零发请求）──
   const target = translateTarget(input.target, input.workspaceId, workspaceName, ports);
 
   // ── session.open（经 hub；超时 = 协议转发超时 + 传输余量——与引擎 session.* 同推导，
   //    不另写 60_000 字面量；无标题时不带 title 键，缺省由子节点按工作空间名起）──
-  const title = input.title !== undefined && input.title !== '' ? input.title : null;
+  // 标题归一与 createCollabSession 同款（session-ops.ts：null/undefined/空串/全空白 → 无标题）
+  const userTitle = input.title?.trim() || null;
   const payload: SessionOpenReq = {
     groupId: input.groupId,
     targetNodeId: input.nodeId,
     workspaceName,
     target,
-    ...(title !== null ? { title } : {}),
+    ...(userTitle !== null ? { title: userTitle } : {}),
   };
   const timeoutMs = ports.controlForwardTimeoutMs() + SESSION_RPC_TRANSMIT_MARGIN_MS;
   const raw = await ports.hubRequest<unknown>(SESSION_RPC.open, payload, timeoutMs);
   const res = parseSessionOpenPayload(raw);
 
-  // ── 本地落库（hub 成功之后；中途失败错误原样上抛、不做补偿性的 session.stop）──
-  const row = ports.insertSession({
-    workspaceId: input.workspaceId,
-    title: title ?? PLACEHOLDER_TITLE,
-    kind: 'chat',
-    titleAuto: title === null,
+  // ── 本地落库（hub 成功之后；四步包进单事务同成同败——中途失败整体回滚、不留半写的
+  //    会话行（设计 §5.2 第 5 条：失败零落库）；失败错误原样上抛、不做补偿性的
+  //    session.stop；sessionStarted 插件事件在事务内发出，与 createCollabSession 先例
+  //    同时序（已接受））──
+  const row = ports.transaction(() => {
+    const inserted = ports.insertSession({
+      workspaceId: input.workspaceId,
+      title: userTitle ?? PLACEHOLDER_TITLE,
+      kind: 'chat',
+      titleAuto: userTitle === null,
+    });
+    ports.insertRemoteBinding({
+      sessionId: inserted.id,
+      origin: 'direct',
+      nodeId: input.nodeId,
+      groupId: input.groupId,
+      workspaceName,
+      remoteSessionId: res.sessionId,
+    });
+    ports.updateRemoteBinding(inserted.id, { agentsJson: JSON.stringify(res.agents) });
+    ports.touchSessionLastMessage(inserted.id);
+    return inserted;
   });
-  ports.insertRemoteBinding({
-    sessionId: row.id,
-    origin: 'direct',
-    nodeId: input.nodeId,
-    groupId: input.groupId,
-    workspaceName,
-    remoteSessionId: res.sessionId,
-  });
-  ports.updateRemoteBinding(row.id, { agentsJson: JSON.stringify(res.agents) });
-  ports.touchSessionLastMessage(row.id);
+  // 广播在事务提交之后（事务里的行已可见；事务内抛错时不会广播）
   ports.broadcastSessionListChanged();
   return row;
 }

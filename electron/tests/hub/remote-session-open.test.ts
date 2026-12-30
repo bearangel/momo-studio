@@ -106,6 +106,7 @@ interface PortsSpy {
   getTeamSnapshot: ReturnType<typeof vi.fn>;
   listGroups: ReturnType<typeof vi.fn>;
   mirrorRegistry: ReturnType<typeof vi.fn>;
+  transaction: ReturnType<typeof vi.fn>;
 }
 
 /** 内存替身端口（默认满足全部复核条件 + session.open 成功）；带 spies 供逐项断言。
@@ -153,6 +154,9 @@ function makePorts(overrides: Partial<CreateRemoteOpenPorts> = {}): { ports: Cre
   );
   const listGroups = vi.fn(async (): Promise<GroupListRes> => ({ groups: [makeGroup()] }));
   const mirrorRegistry = vi.fn((_workspaceName?: string): MirrorRegistryRow[] => MIRROR_ROWS);
+  // transaction 走 raw mock + 泛型适配器（vi.fn 会把泛型实现放宽成非泛型 Mock，
+  // 塞不进端口的 <T>(fn: () => T) => T 签名；断言对着 raw mock）
+  const transaction = vi.fn((fn: () => unknown): unknown => fn());
   const ports: CreateRemoteOpenPorts = {
     status: () => ({ state: 'online', hubProtoVer: '1.16.0', clientProtoVer: '1.16.0', nodeId: 'node-a' }),
     listGroups,
@@ -164,6 +168,7 @@ function makePorts(overrides: Partial<CreateRemoteOpenPorts> = {}): { ports: Cre
     getTeamSnapshot,
     hubRequest: <T>(method: string, payload: unknown, timeoutMs?: number): Promise<T> =>
       hubRequest(method, payload, timeoutMs) as Promise<T>,
+    transaction: <T>(fn: () => T): T => transaction(fn) as T,
     insertSession,
     insertRemoteBinding,
     updateRemoteBinding,
@@ -187,6 +192,7 @@ function makePorts(overrides: Partial<CreateRemoteOpenPorts> = {}): { ports: Cre
       getTeamSnapshot,
       listGroups,
       mirrorRegistry,
+      transaction,
     },
   };
 }
@@ -526,6 +532,37 @@ describe('createRemoteSession', () => {
     expect(row.titleAuto).toBe(false);
   });
 
+  it('标题归一与 createCollabSession 同款（评审 Minor ⑥）：trim 后传对端；纯空白当无标题', async () => {
+    const { ports, spies } = makePorts();
+    await createRemoteSession(
+      { workspaceId: 'ws-1', title: '  投标  ', target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+      ports,
+    );
+    const [, payload] = spies.hubRequest.mock.calls[0] as [string, { title?: string }];
+    expect(payload.title).toBe('投标');
+    expect(spies.insertSession).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      title: '投标',
+      kind: 'chat',
+      titleAuto: false,
+    });
+
+    // 纯空白 → 不带 title 键、本地占位标题 + titleAuto=true（与 session-ops 的 || null 归一一致）
+    const trimmed = makePorts();
+    await createRemoteSession(
+      { workspaceId: 'ws-1', title: '   ', target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+      trimmed.ports,
+    );
+    const [, blankPayload] = trimmed.spies.hubRequest.mock.calls[0] as [string, { title?: string }];
+    expect(Object.prototype.hasOwnProperty.call(blankPayload, 'title')).toBe(false);
+    expect(trimmed.spies.insertSession).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      title: '新会话',
+      kind: 'chat',
+      titleAuto: true,
+    });
+  });
+
   it('成功：insertSession（占位 titleAuto=true）→ insertRemoteBinding(direct) → updateRemoteBinding(agentsJson) → touch → 广播，次序固定，返回会话行', async () => {
     const { ports, spies } = makePorts();
     const row = await createRemoteSession(
@@ -551,13 +588,29 @@ describe('createRemoteSession', () => {
     });
     expect(spies.touchSessionLastMessage).toHaveBeenCalledWith('sess-1');
     expect(spies.broadcastSessionListChanged).toHaveBeenCalledTimes(1);
-    // 次序锁：insertSession < insertRemoteBinding < updateRemoteBinding < touch < broadcast
+    // 次序锁：四步写入包进单事务（transaction 先于并包住四步），广播在事务提交之后
     const at = (fn: ReturnType<typeof vi.fn>): number => fn.mock.invocationCallOrder[0]!;
+    expect(at(spies.transaction)).toBeLessThan(at(spies.insertSession));
     expect(at(spies.insertSession)).toBeLessThan(at(spies.insertRemoteBinding));
     expect(at(spies.insertRemoteBinding)).toBeLessThan(at(spies.updateRemoteBinding));
     expect(at(spies.updateRemoteBinding)).toBeLessThan(at(spies.touchSessionLastMessage));
     expect(at(spies.touchSessionLastMessage)).toBeLessThan(at(spies.broadcastSessionListChanged));
     expect(row.id).toBe('sess-1');
+  });
+
+  it('落库中途失败 → 错误上抛、广播零调用（广播在事务之外，事务抛错不广播）', async () => {
+    const { ports, spies } = makePorts({
+      updateRemoteBinding: vi.fn((_sessionId: string, _patch: unknown): void => {
+        throw new Error('成员快照写失败');
+      }),
+    });
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: undefined, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('成员快照写失败');
+    expect(spies.broadcastSessionListChanged).not.toHaveBeenCalled();
   });
 
   it('hubRequest reject → 抛原话、insertSession / insertRemoteBinding 零调用（hub 成功之前零本地写入）', async () => {
@@ -579,7 +632,7 @@ describe('createRemoteSession', () => {
     expect(spies.broadcastSessionListChanged).not.toHaveBeenCalled();
   });
 
-  it('复核不通过 → 抛人话、hubRequest 零调用', async () => {
+  it('复核不通过 → 抛人话、hubRequest 零调用、四步本地写入与广播零调用', async () => {
     const { ports, spies } = makePorts({
       listGroups: vi.fn(async (): Promise<GroupListRes> => ({
         groups: [makeGroup({ members: [{ nodeId: 'node-a', name: '本机', online: true, protoVer: '1.16.0' }] })],
@@ -591,6 +644,57 @@ describe('createRemoteSession', () => {
         ports,
       ),
     ).rejects.toThrow('所选节点不在线');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.insertSession).not.toHaveBeenCalled();
+    expect(spies.insertRemoteBinding).not.toHaveBeenCalled();
+    expect(spies.updateRemoteBinding).not.toHaveBeenCalled();
+    expect(spies.touchSessionLastMessage).not.toHaveBeenCalled();
+    expect(spies.broadcastSessionListChanged).not.toHaveBeenCalled();
+  });
+
+  it('本机定论排最前（评审 Minor ④）：离线在 listGroups 往返之前以「hub 未连接」拒绝，组清单零调用', async () => {
+    const { ports, spies } = makePorts({
+      status: () => ({ state: 'disconnected', hubProtoVer: null, nodeId: 'node-a' }),
+    });
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: undefined, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('hub 未连接');
+    expect(spies.listGroups).not.toHaveBeenCalled();
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.insertSession).not.toHaveBeenCalled();
+  });
+
+  it('本机定论排最前：自身版本过旧（pin 未升）在 listGroups 往返之前拒绝', async () => {
+    const { ports, spies } = makePorts({
+      protocolVersion: () => '1.15.0',
+    });
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: undefined, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('当前版本不支持在远端节点上新建会话，请升级');
+    expect(spies.listGroups).not.toHaveBeenCalled();
+  });
+
+  it('未知目标类型 → 人话拒绝（含类型名）、hubRequest 零调用（评审 Minor ⑨）', async () => {
+    const { ports, spies } = makePorts();
+    await expect(
+      createRemoteSession(
+        {
+          workspaceId: 'ws-1',
+          title: undefined,
+          // IPC 面形状不可信：未知 type 此前会落到 members 分支对 instanceIds.length 抛 TypeError
+          target: { type: 'party' } as unknown as Parameters<typeof createRemoteSession>[0]['target'],
+          nodeId: 'node-b',
+          groupId: 'g-1',
+        },
+        ports,
+      ),
+    ).rejects.toThrow(/目标类型.*party|party.*目标类型/);
     expect(spies.hubRequest).not.toHaveBeenCalled();
     expect(spies.insertSession).not.toHaveBeenCalled();
   });

@@ -17,6 +17,7 @@
 import { getMemberByInstanceId } from '../agent/agent-queries';
 import { listTeams } from '../agent/team';
 import { broadcastSessionListChanged } from '../im/session-service';
+import { getDb } from '../storage/db';
 import { identityOfInstance } from '../storage/sessions/member-identity';
 import { insertRemoteBinding, updateRemoteBinding } from '../storage/sessions/remote-bindings';
 import { insertSession, touchSessionLastMessage } from '../storage/sessions/repo';
@@ -65,6 +66,10 @@ export function createRemoteSessionOpenPorts(hub: RemoteOpenHubCaps): CreateRemo
       };
     },
     hubRequest: (method, payload, timeoutMs) => hub.hubRequest(method, payload, timeoutMs),
+    // 单事务（评审 Important 3）：hub 成功后的四步本地写入同成同败——生产绑 better-sqlite3
+    // 的 db.transaction（fn 抛错整体回滚并原样上抛），先例 im/session-ops.ts 的
+    // updateEmptySessionTarget / deleteSessionOp
+    transaction: <T>(fn: () => T): T => getDb().transaction(fn)(),
     insertSession: (input) => insertSession(input),
     insertRemoteBinding: (input) => insertRemoteBinding(input),
     updateRemoteBinding: (sessionId, patch) => updateRemoteBinding(sessionId, patch),

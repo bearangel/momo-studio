@@ -261,8 +261,10 @@ export interface RemoteSessionHooks {
   send(sessionId: string, body: string): Promise<{ mode?: 'turn' | 'steer' }>;
   setViewed(sessionId: string, viewed: boolean): void;
   /**
-   * 停止对端当前回合（session.stop；步 3 设计 §5.4）：删除 direct 会话的「尽力 stop」用。
-   * 可选（装配处可缺省）；调用方 fire-and-forget 且吞掉拒绝，失败不挡删除。
+   * 停止对端当前回合（session.stop；步 3 设计 §5.4）：删除 **direct** 会话的「尽力 stop」
+   * 用——调用方有界等待它落定（上限 REMOTE_STOP_WAIT_MS，到点照删）再删本地数据，只对
+   * origin='direct' 的绑定调（delegation 跟踪会话不发）。可选（装配处可缺省）；实现方的
+   * 拒绝由调用方吞掉，不中断删除、不删对端会话。
    */
   stop?(sessionId: string): Promise<void>;
 }
@@ -297,6 +299,38 @@ export interface SessionIpcOpts {
    * 复核 / 翻译 / hub 失败的错误原话上抛给 renderer，零落库。
    */
   createRemote?: (input: CreateRemoteSessionInput) => Promise<SessionRow>;
+}
+
+/**
+ * 删除 direct 会话时等待引擎 stop 落定的上限（毫秒）。评审裁定：有界等待——设计 §5.4
+ * 是「先尽力发 session.stop，再走既有删除流程」，fire-and-forget 在生产里恒为空操作
+ * （deleteSessionOp 同步删掉绑定行，引擎 stop 的预检在首个 await——peerProtoVer 的
+ * 组清单往返——之后重读绑定行读到 null、抛 notReady 被 .catch 吞掉，session.stop 一帧
+ * 都发不出去）。到点仍未落定照删（尽力而为的边界）；错误吞掉：对端离线 / 版本过旧 /
+ * 未定位都不该挡删除。
+ */
+export const REMOTE_STOP_WAIT_MS = 5_000;
+
+/**
+ * 有界等待远端 stop 落定：stop 赢则提前返回（清掉计时器），到点未落定由计时器放行
+ * （调用方随后照删）；stop 的拒绝在这里吞掉，不冒到删除流程。
+ */
+function awaitRemoteStopBounded(sessionId: string): Promise<void> {
+  const stop = remoteSessionHooks?.stop;
+  if (stop === undefined) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => resolve(), REMOTE_STOP_WAIT_MS);
+    stop(sessionId).then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+    );
+  });
 }
 
 /** 注册全部 session: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
@@ -420,12 +454,15 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       }
     }
     opts.stopSessionStreams?.(sessionId);
-    // 远端会话步 3（设计 §5.4）：删除 direct 会话先尽力停止对端当前回合——fire-and-forget
-    // 不等待（stop 里那轮 RPC 自己走完）、不删对端会话；绑定行已 gone（对端会话早没了）
-    // 或 hooks 未装配时跳过，拒绝静默吞掉（对端离线 / 版本过旧 / 未定位都不该挡删除）。
+    // 远端会话步 3（设计 §5.4）：删除 direct 会话先尽力停止对端当前回合——**有界等待**
+    // 引擎 stop 落定（上限 REMOTE_STOP_WAIT_MS，到点未落定照删）再走删除流程。只对
+    // origin='direct' 的绑定做：delegation 跟踪会话是本地镜像，删镜像不得杀对端在跑的
+    // 回合（assertSessionDeletable 只挡 in_progress/waiting_human/submitted，终态或
+    // paused 任务的跟踪会话都能删）。失败吞掉：对端离线 / 版本过旧 / 未定位都不该挡
+    // 删除；不删对端会话（已知限制）。hooks 未装配（测试 / 未接引擎的装配）跳过。
     const remoteBinding = getRemoteBinding(sessionId);
-    if (remoteBinding !== null && !remoteBinding.gone) {
-      void remoteSessionHooks?.stop?.(sessionId)?.catch(() => undefined);
+    if (remoteBinding !== null && remoteBinding.origin === 'direct' && !remoteBinding.gone) {
+      await awaitRemoteStopBounded(sessionId);
     }
     deleteSessionOp(sessionId);
     return { ok: true } as const;
