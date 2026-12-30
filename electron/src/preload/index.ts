@@ -480,6 +480,15 @@ const api: ApiSurface = {
     createQuick: (workspaceId: string) => invoke('session:createQuick', workspaceId),
     createCollab: (workspaceId: string, title: string | undefined, target: CollabTarget) =>
       invoke('session:createCollab', workspaceId, title, target),
+    // 远端会话步 3（设计 2026-12-30 §5.2）：发起器「运行在」——在子节点新建会话。
+    // 复核不通过 / hub 失败时 invoke 抛错（人话原话），零落库；成功返回新会话摘要
+    createRemote: (
+      workspaceId: string,
+      title: string | undefined,
+      target: CollabTarget,
+      nodeId: string,
+      groupId: string,
+    ) => invoke('session:createRemote', workspaceId, title, target, nodeId, groupId),
     // 空会话原地换目标（spec 2026-12-14 §4.2）：仅空 chat 会话允许，返回最新权威 SessionSummary
     updateTarget: (sessionId: string, target: CollabTarget) =>
       invoke('session:updateTarget', sessionId, target),

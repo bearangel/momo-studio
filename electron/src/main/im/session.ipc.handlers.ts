@@ -39,10 +39,13 @@ import { SESSION_COMMANDS } from './commands';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
 import { assertSessionDeletable } from '../storage/tasks/repo';
 // 远端会话 · 步 1 任务 6：摘要 remote 投影 + 远端绑定会话的本机闸（换对象 / 斜杠命令）
-import { isRemoteBoundSession } from '../storage/sessions/remote-bindings';
+import { getRemoteBinding, isRemoteBoundSession } from '../storage/sessions/remote-bindings';
 import { remoteInfoOf } from './remote-session-summary';
 // 远端会话发言正文校验单点（终审修复波 F6）：session:send 的远端分支与子节点应答器共用
 import { validateSessionSendBody } from '../hub/session-wire';
+// 远端会话步 3：只取类型（入口回调的入参形状）——运行时实现在 hub/remote-session-open.ts，
+// 经 opts.createRemote 由装配处（ipc/index.ts）注入生产端口，im/ 不 import hub/index
+import type { CreateRemoteSessionInput } from '../hub/remote-session-open';
 import {
   listRecentMessagesBySession,
   listMessagesBySession,
@@ -257,6 +260,11 @@ export interface RemoteSessionHooks {
   prepare(sessionId: string): Promise<void>;
   send(sessionId: string, body: string): Promise<{ mode?: 'turn' | 'steer' }>;
   setViewed(sessionId: string, viewed: boolean): void;
+  /**
+   * 停止对端当前回合（session.stop；步 3 设计 §5.4）：删除 direct 会话的「尽力 stop」用。
+   * 可选（装配处可缺省）；调用方 fire-and-forget 且吞掉拒绝，失败不挡删除。
+   */
+  stop?(sessionId: string): Promise<void>;
 }
 
 let remoteSessionHooks: RemoteSessionHooks | null = null;
@@ -281,6 +289,14 @@ export interface SessionIpcOpts {
    * 不删会话（停不住就不删）。
    */
   stopSessionStreams?: (sessionId: string) => void;
+  /**
+   * 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.2）：
+   * 在子节点新建会话——发起器「运行在」的主进程入口。装配处绑到
+   * `createRemoteSession(input, createRemoteSessionOpenPorts(hub 能力))`（hub/ 层，
+   * im/ 不 import hub/index）。缺省 = 未装配（调用报「远端会话通道未装配」）。
+   * 复核 / 翻译 / hub 失败的错误原话上抛给 renderer，零落库。
+   */
+  createRemote?: (input: CreateRemoteSessionInput) => Promise<SessionRow>;
 }
 
 /** 注册全部 session: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
@@ -323,6 +339,34 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       const summary = toSummary(row);
       maybeReconfigureBaseLeader(summary);
       return summary;
+    },
+  );
+
+  // 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.2）：
+  // 在子节点新建会话——发起器「运行在」的主进程入口。复核（工作空间 / hub / 组长 /
+  // 节点在线·版本·查看开关 / 镜像登记）→ 目标翻译 → session.open（经 hub）→ 本地建
+  // chat 会话 + direct 绑定行，全部在 hub/remote-session-open.ts（纯逻辑 + 端口注入），
+  // 入口经 opts.createRemote 注入——im/ 不 import hub/index（与 RemoteSessionHooks 同纪律）。
+  // 复核不通过 / hub 失败 → 错误原话上抛（renderer 原样展示）、零落库。
+  ipcMain.handle(
+    'session:createRemote',
+    async (
+      _evt,
+      workspaceId: string,
+      title: string | undefined,
+      target: CollabTarget,
+      nodeId: string,
+      groupId: string,
+    ) => {
+      if (opts.createRemote === undefined) throw new Error('远端会话通道未装配');
+      const row = await opts.createRemote({ workspaceId, title, target, nodeId, groupId });
+      logger.info('远端会话已创建', {
+        sessionId: row.id,
+        workspaceId,
+        nodeId,
+        targetType: target.type,
+      });
+      return toSummary(row);
     },
   );
 
@@ -376,6 +420,13 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       }
     }
     opts.stopSessionStreams?.(sessionId);
+    // 远端会话步 3（设计 §5.4）：删除 direct 会话先尽力停止对端当前回合——fire-and-forget
+    // 不等待（stop 里那轮 RPC 自己走完）、不删对端会话；绑定行已 gone（对端会话早没了）
+    // 或 hooks 未装配时跳过，拒绝静默吞掉（对端离线 / 版本过旧 / 未定位都不该挡删除）。
+    const remoteBinding = getRemoteBinding(sessionId);
+    if (remoteBinding !== null && !remoteBinding.gone) {
+      void remoteSessionHooks?.stop?.(sessionId)?.catch(() => undefined);
+    }
     deleteSessionOp(sessionId);
     return { ok: true } as const;
   });

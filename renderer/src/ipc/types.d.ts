@@ -2331,8 +2331,8 @@ export interface SetMemberModelInput {
  * v2.0 P1 Task 8：session: 命名空间 IPC 契约（会话内核，纯 SQLite 无 Matrix）。
  *
  * v25 Task 6（spec §5）：泛化 create 退役 → createQuick / createCollab。
- * invoke 通道 11 个（session.ipc.handlers.ts）：
- *   list / get / createQuick / createCollab / rename / delete / send /
+ * invoke 通道 12 个（session.ipc.handlers.ts）：
+ *   list / get / createQuick / createCollab / createRemote / rename / delete / send /
  *   getMessages / loadOlder / exportMessages / stopAll
  * 推送通道 3 个：
  *   session:message             消息行实时推送（载荷 ImMessage）
@@ -2358,6 +2358,19 @@ export interface SessionApiSurface {
     workspaceId: string,
     title: string | undefined,
     target: CollabTarget,
+  ): Promise<SessionSummary>;
+  /**
+   * 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.2）：
+   * 发起器「运行在」——在子节点新建会话（经 hub 的 session.open）。nodeId / groupId 由
+   * 界面取自组清单候选，主进程复核；复核不通过 / hub 请求失败时 reject（人话原话，
+   * 发起器错误行原样展示）、零落库。成功返回新会话摘要（chat、无成员、direct 绑定行已落）。
+   */
+  createRemote(
+    workspaceId: string,
+    title: string | undefined,
+    target: CollabTarget,
+    nodeId: string,
+    groupId: string,
   ): Promise<SessionSummary>;
   /**
    * 空会话原地换目标（spec 2026-12-14 §4.2）：仅无消息、无关联任务的 chat 会话允许。

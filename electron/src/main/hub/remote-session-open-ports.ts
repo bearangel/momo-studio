@@ -1,0 +1,78 @@
+// electron/src/main/hub/remote-session-open-ports.ts
+//
+// 远端会话步 3 的生产端口装配（session:createRemote 的 CreateRemoteOpenPorts 实现，
+// 设计 docs/specs/2026-12-30-remote-session-step2-step3 §5.2）：纯逻辑
+// hub/remote-session-open.ts 的 IO 面绑到真库仓库函数与本地查询。
+//
+// 边界纪律（与 remote-session-engine-ports.ts 同款）：
+//   - 不 import hub/index——hub 层能力（状态 / hubRequest / 镜像登记表）由装配点
+//     （ipc/index.ts）传入；本模块只被装配根与测试引用，不得被任何导入环成员 import
+//     （它引用 im/session-service——主进程大环成员）。
+//   - 不 import electron。
+//   - 落库面：会话行走仓库 insertSession（kind='chat'、无成员、session_type NULL——
+//     非经 im/session-ops 的建会编排：那条路会展开成员与协作语义，远端会话的本地
+//     行只是个空 chat 壳），绑定行走 insertRemoteBinding 直调（不经
+//     hub/tracking-session.ts 的 ensureRemoteBinding——它写死 kind='task_execution'
+//     与 origin='delegation'）。
+import { getMemberByInstanceId } from '../agent/agent-queries';
+import { listTeams } from '../agent/team';
+import { broadcastSessionListChanged } from '../im/session-service';
+import { identityOfInstance } from '../storage/sessions/member-identity';
+import { insertRemoteBinding, updateRemoteBinding } from '../storage/sessions/remote-bindings';
+import { insertSession, touchSessionLastMessage } from '../storage/sessions/repo';
+import { listWorkspaces } from '../workspace/crud';
+import { createGroupClient } from './groups';
+import type { MirrorRegistryRow } from './mirror-registry';
+import { PROTOCOL_VERSION } from './protocol';
+import type { CreateRemoteOpenPorts, RemoteOpenStatus } from './remote-session-open';
+import { SESSION_CONTROL_FORWARD_TIMEOUT_MS } from './session-wire';
+
+/** hub 层能力（装配点传入——hub/index.ts 的同款函数） */
+export interface RemoteOpenHubCaps {
+  status(): RemoteOpenStatus;
+  hubRequest<T>(method: string, payload: unknown, timeoutMs?: number): Promise<T>;
+  mirrorRegistry(workspaceName?: string): MirrorRegistryRow[];
+}
+
+export function createRemoteSessionOpenPorts(hub: RemoteOpenHubCaps): CreateRemoteOpenPorts {
+  // 组清单客户端（与 hub/dispatch-ports.ts / remote-session-engine-ports.ts 同形：
+  // 绑定注入的 hubRequest，不 import hub/index）
+  const groups = createGroupClient(
+    <T>(method: string, payload: unknown, timeoutMs?: number): Promise<T> =>
+      hub.hubRequest(method, payload, timeoutMs) as Promise<T>,
+  );
+  return {
+    status: () => hub.status(),
+    listGroups: () => groups.list(),
+    mirrorRegistry: (workspaceName) => hub.mirrorRegistry(workspaceName),
+    workspaceById: (workspaceId) => listWorkspaces().find((w) => w.id === workspaceId) ?? null,
+    identityOfInstance: (instanceId) => identityOfInstance(instanceId),
+    getMemberByInstanceId: (instanceId) => {
+      const member = getMemberByInstanceId(instanceId);
+      return member === null ? null : { agentName: member.agentName };
+    },
+    // 团队快照展开（与 hub/dispatch-ports.ts 的 getTeamSnapshot 同一取法：name=agentName、
+    // leader 按定义的 leaderInstanceId 判——外派 team 段名单与镜像按名对齐同口径）
+    getTeamSnapshot: (workspaceId, teamId) => {
+      const team = listTeams(workspaceId).find((t) => t.id === teamId);
+      if (!team) return null;
+      return {
+        name: team.name,
+        members: team.members.map((m) => ({
+          agentName: m.agentName,
+          isLeader: m.instanceId === team.leaderInstanceId,
+        })),
+      };
+    },
+    hubRequest: (method, payload, timeoutMs) => hub.hubRequest(method, payload, timeoutMs),
+    insertSession: (input) => insertSession(input),
+    insertRemoteBinding: (input) => insertRemoteBinding(input),
+    updateRemoteBinding: (sessionId, patch) => updateRemoteBinding(sessionId, patch),
+    touchSessionLastMessage: (sessionId) => touchSessionLastMessage(sessionId),
+    broadcastSessionListChanged: () => broadcastSessionListChanged(),
+    protocolVersion: () => PROTOCOL_VERSION,
+    // session.open 是 hub 唯一转发的 1.16 新方法，转发超时沿用控制转发的 15 秒
+    // （session-wire 的注释与设计 §3 一致）；studio 侧请求超时在纯逻辑里加传输余量
+    controlForwardTimeoutMs: () => SESSION_CONTROL_FORWARD_TIMEOUT_MS,
+  };
+}

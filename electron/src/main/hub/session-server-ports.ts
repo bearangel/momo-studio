@@ -21,6 +21,7 @@ import {
   upsertRemoteOwner,
 } from '../storage/sessions/remote-owners';
 import { listSessionMembers } from '../storage/sessions/repo';
+import { identityOfInstance } from '../storage/sessions/member-identity';
 import { setInsertMessageSink } from '../storage/messages/repo';
 import { backfillDirectBodyEvents as runDirectBodyBackfill } from '../storage/messages/direct-body-backfill';
 import { createHubDelegationSettingsStore } from './delegation-settings';
@@ -50,11 +51,6 @@ interface MessageSqlRow {
   status: string;
   body: string;
   created_at: number;
-}
-
-interface IdentityRow {
-  slug: string;
-  name: string;
 }
 
 /** 子节点远端会话的重依赖（启动期动态 import 预加载后填入；类型查询不构成静态导入） */
@@ -116,18 +112,9 @@ export function __resetChildDepsForTest(): void {
   childDepsLoading = null;
 }
 
-/** 成员实例 → 成员的 slug / name（定义上的展示身份；成员行或定义行不存在 → null） */
-function identityOfInstance(instanceId: string): IdentityRow | null {
-  const row = getDb()
-    .prepare(
-      `SELECT d.slug AS slug, d.name AS name
-         FROM workspace_agent_members m
-         JOIN agent_definitions d ON d.id = m.agent_definition_id
-        WHERE m.instance_id = ?`,
-    )
-    .get(instanceId) as IdentityRow | undefined;
-  return row ?? null;
-}
+/** 成员实例 → 成员的 slug / name（定义上的展示身份；成员行或定义行不存在 → null）：
+ *  实现在零依赖叶子 storage/sessions/member-identity.ts（远端会话步 3 自本文件迁出——
+ *  remote-session-open 的目标翻译复用同一取法，不各写一份 SQL）。 */
 
 /** 消息发送者（agent_user_id）→ 成员的 slug / name（解析不出 → null） */
 function agentLabelOfSender(sender: string): { slug?: string; name?: string } | null {
@@ -140,7 +127,7 @@ function agentLabelOfSender(sender: string): { slug?: string; name?: string } | 
           WHERE m.agent_user_id = ?
           LIMIT 1`,
       )
-      .get(sender) as IdentityRow | undefined;
+      .get(sender) as { slug: string; name: string } | undefined;
     if (!row) return null;
     const label: { slug?: string; name?: string } = {};
     if (typeof row.slug === 'string') label.slug = row.slug;
@@ -163,7 +150,7 @@ function sessionAgentsOf(sessionId: string): SessionRemoteAgent[] {
   const { resolveMemberModel } = requireChildDeps();
   const out: SessionRemoteAgent[] = [];
   for (const member of listSessionMembers(sessionId)) {
-    let identity: IdentityRow | null;
+    let identity: { slug: string; name: string } | null;
     try {
       identity = identityOfInstance(member.instanceId);
     } catch (err) {

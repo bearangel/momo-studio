@@ -62,6 +62,8 @@ const {
     // remote-session-summary.test.ts 对真实 SQLite 锁定，此处 mock 边界）
     remoteBindingsMocks: {
       isRemoteBoundSession: vi.fn<(sessionId: string) => boolean>(() => false),
+      // 步 3：删除路径的「尽力 stop」读绑定行（非 null 且 !gone 才发 session.stop）
+      getRemoteBinding: vi.fn<(sessionId: string) => unknown>(() => null),
     },
     remoteSummaryMocks: {
       remoteInfoOf: vi.fn<(sessionId: string) => unknown>(() => null),
@@ -244,6 +246,8 @@ beforeEach(() => {
   Object.values(remoteBindingsMocks).forEach((m) => m.mockClear());
   remoteBindingsMocks.isRemoteBoundSession.mockReset();
   remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => false);
+  remoteBindingsMocks.getRemoteBinding.mockReset();
+  remoteBindingsMocks.getRemoteBinding.mockImplementation(() => null);
   Object.values(remoteSummaryMocks).forEach((m) => m.mockClear());
   vi.mocked(logger.warn).mockClear();
   setRemoteSessionHooks(null);
@@ -257,6 +261,7 @@ describe('session/ipc.handlers 注册', () => {
       'session:get',
       'session:createQuick',
       'session:createCollab',
+      'session:createRemote',
       'session:rename',
       'session:delete',
       'session:send',
@@ -396,6 +401,68 @@ describe('session:createCollab handler', () => {
   });
 });
 
+describe('session:createRemote handler（远端会话步 3）', () => {
+  it('委托注入的 createRemote(input)（五参原样收进 input）并返回 SessionSummary', async () => {
+    const createRemote = vi.fn<(input: unknown) => Promise<SessionRow>>(async () => ({
+      ...sessionRow,
+      id: 'sess-remote',
+      title: '新会话',
+      titleAuto: true,
+    }));
+    registerSessionIpcHandlers({ createRemote });
+
+    const target = { type: 'agent' as const, instanceId: 'inst-7' };
+    const res = await ipcHandlers.get('session:createRemote')!(
+      {} as never,
+      'ws-1',
+      undefined,
+      target,
+      'node-b',
+      'g-1',
+    );
+
+    expect(createRemote).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      title: undefined,
+      target,
+      nodeId: 'node-b',
+      groupId: 'g-1',
+    });
+    expect(res).toMatchObject({ id: 'sess-remote', title: '新会话' });
+  });
+
+  it('createRemote 抛错（复核 / hub 失败的人话原话）原样传播', async () => {
+    const createRemote = vi.fn<(input: unknown) => Promise<SessionRow>>(async () => {
+      throw new Error('所选节点不在线');
+    });
+    registerSessionIpcHandlers({ createRemote });
+    await expect(
+      ipcHandlers.get('session:createRemote')!(
+        {} as never,
+        'ws-1',
+        undefined,
+        { type: 'agent', instanceId: 'inst-7' },
+        'node-b',
+        'g-1',
+      ),
+    ).rejects.toThrow('所选节点不在线');
+  });
+
+  it('未注入 createRemote（远端建会通道未装配）→ 人话拒绝', async () => {
+    // beforeEach 已按无参注册：opts.createRemote 缺省
+    await expect(
+      ipcHandlers.get('session:createRemote')!(
+        {} as never,
+        'ws-1',
+        undefined,
+        { type: 'agent', instanceId: 'inst-7' },
+        'node-b',
+        'g-1',
+      ),
+    ).rejects.toThrow('远端会话通道未装配');
+  });
+});
+
 describe('session:rename handler', () => {
   it('委托 session-ops.renameSession(id, title) 并回传 { ok: true }', async () => {
     const res = await ipcHandlers.get('session:rename')!({} as never, 'sess-1', '新名字');
@@ -485,6 +552,92 @@ describe('session:delete handler', () => {
     expect(res).toEqual({ ok: true });
     expect(tasksRepoMocks.assertSessionDeletable).toHaveBeenCalledWith('sess-1');
     expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-1');
+  });
+
+  // ── 远端会话步 3（设计 docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.4）：
+  // 删除 direct 会话先尽力停止对端当前回合——绑定行非 null 且 !gone 才发 session.stop，
+  // fire-and-forget 不等待、拒绝静默吞掉；hooks.stop 经装配注入（ipc/index.ts 接引擎）。
+
+  it('绑定行非 null 且 !gone → 删除路径 fire-and-forget 调 hooks.stop，不等待删除照走', async () => {
+    const stop = vi.fn<(sessionId: string) => Promise<void>>(async () => undefined);
+    setRemoteSessionHooks({
+      prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+      send: vi.fn<(sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>>(async () => ({})),
+      setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+      stop,
+    });
+    remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
+    remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
+      sessionId: 'sess-remote',
+      gone: false,
+    }));
+
+    const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
+    expect(res).toEqual({ ok: true });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledWith('sess-remote');
+    // 不等待：删除照走（stop 与删除都发生；顺序上 stop 先登记）
+    expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
+    expect(stop.mock.invocationCallOrder[0]).toBeLessThan(
+      sessionOpsMocks.deleteSessionOp.mock.invocationCallOrder[0]!,
+    );
+    setRemoteSessionHooks(null);
+  });
+
+  it('stop 拒绝被静默吞掉（不冒 unhandled rejection）、删除照走', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown): void => {
+      unhandled.push(err);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      setRemoteSessionHooks({
+        prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+        send: vi.fn<(sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>>(async () => ({})),
+        setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+        stop: vi.fn<(sessionId: string) => Promise<void>>(async () => {
+          throw new Error('节点离线，恢复后可继续发送');
+        }),
+      });
+      remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
+      remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
+        sessionId: 'sess-remote',
+        gone: false,
+      }));
+
+      const res = await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
+      expect(res).toEqual({ ok: true });
+      expect(sessionOpsMocks.deleteSessionOp).toHaveBeenCalledWith('sess-remote');
+      // 让 fire-and-forget 的 rejection 走完 catch（微任务队列排空）
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      setRemoteSessionHooks(null);
+    }
+  });
+
+  it('绑定行 gone（对端会话早没了）/ 无绑定行 → 不发 session.stop', async () => {
+    const stop = vi.fn<(sessionId: string) => Promise<void>>(async () => undefined);
+    setRemoteSessionHooks({
+      prepare: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+      send: vi.fn<(sessionId: string, body: string) => Promise<{ mode?: 'turn' | 'steer' }>>(async () => ({})),
+      setViewed: vi.fn<(sessionId: string, viewed: boolean) => void>(),
+      stop,
+    });
+    remoteBindingsMocks.isRemoteBoundSession.mockImplementation(() => true);
+    remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => ({
+      sessionId: 'sess-remote',
+      gone: true,
+    }));
+    await ipcHandlers.get('session:delete')!({} as never, 'sess-remote');
+    expect(stop).not.toHaveBeenCalled();
+
+    // 无绑定行（本机会话）
+    remoteBindingsMocks.getRemoteBinding.mockImplementation((_sessionId: string) => null);
+    await ipcHandlers.get('session:delete')!({} as never, 'sess-1');
+    expect(stop).not.toHaveBeenCalled();
+    setRemoteSessionHooks(null);
   });
 
   it('装配源码锁：ipc/index.ts 给 session:delete 注入停流回调（RouterService.stopAll），im/ 不直连 router-bootstrap', () => {
@@ -1737,8 +1890,11 @@ describe('远端会话：session:delete 退订与装配', () => {
     expect(hooksCall).toContain('remoteSessionEngine()');
     expect(hooksCall).toContain('.prepare(');
     expect(hooksCall).toContain('.send(');
-    expect(hooksCall).not.toContain('.stop(');
+    // 步 3（设计 2026-12-30 §5.4）：删除 direct 会话的「尽力 stop」经 hooks 接引擎的
+    // session.stop——此前步 1 只留急停（registerInterruptIpc 的 remoteStop），
+    // hooks 不带 stop 的旧裁定被步 3 取代（远端 stop 与急停并存、消费面不同）
     expect(hooksCall).toContain('.onViewed(');
+    expect(hooksCall).toContain('stop: (sessionId) => remoteSessionEngine().stop(sessionId)');
 
     const interruptCall = extractCallExpression(ipcSrc, 'registerInterruptIpc');
     expect(interruptCall).not.toBe('');

@@ -24,6 +24,7 @@ import {
   TASK_HITL_REQUIRED_MINOR,
   TEAM_DELEGATION_REQUIRED_MINOR,
 } from './protocol';
+import { SESSION_OPEN_MEMBERS_MAX } from './session-wire';
 import { logger } from '../logger';
 
 /**
@@ -311,6 +312,38 @@ export function expandTeamPayload(
     );
   }
   return { members: snap.members.map((m) => ({ name: m.agentName, isLeader: m.isLeader })) };
+}
+
+/**
+ * session.open 的临时组队展开（远端会话步 3，设计 docs/specs/2026-12-30-remote-session-
+ * step2-step3-design.md §5.2 第 2 条）：多选成员 + 主 agent → 协议 members 名单
+ * （name=agentName——与 expandTeamPayload 同一取法）。提交时早失败（零落库零发请求）：
+ * 队长不在所选成员里、成员解析不到、人数不在 1..SESSION_OPEN_MEMBERS_MAX（hub 同限，
+ * 协议 1.16 上限 8——协议包单源常量，不写死数字）→ 人话 throw。导出供
+ * hub/remote-session-open.ts 复用（与 expandTeamPayload 同源，不各写一份展开）。
+ */
+export function expandMembersPayload(
+  workspaceId: string,
+  instanceIds: string[],
+  leaderInstanceId: string,
+  ports: { getMemberByInstanceId(instanceId: string): { agentName: string } | null },
+): { members: Array<{ name: string; isLeader: boolean }> } {
+  if (instanceIds.length < 1 || instanceIds.length > SESSION_OPEN_MEMBERS_MAX) {
+    throw new Error(
+      `所选成员人数须在 1..${SESSION_OPEN_MEMBERS_MAX} 人（当前 ${instanceIds.length} 人）`,
+    );
+  }
+  if (!instanceIds.includes(leaderInstanceId)) {
+    throw new Error('主 agent 必须是所选成员之一');
+  }
+  const members = instanceIds.map((instanceId) => {
+    const member = ports.getMemberByInstanceId(instanceId);
+    if (member === null) {
+      throw new Error(`所选成员不存在或不可用: ${instanceId}（工作空间 ${workspaceId}）`);
+    }
+    return { name: member.agentName, isLeader: instanceId === leaderInstanceId };
+  });
+  return { members };
 }
 
 /**

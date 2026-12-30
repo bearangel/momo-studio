@@ -1,0 +1,297 @@
+// electron/src/main/hub/remote-session-open.ts
+//
+// 远端会话步 3「直接新建」的主进程纯逻辑（设计 docs/specs/2026-12-30-remote-session-step2-step3
+// §5.2）：发起器「运行在」某个子节点后，主进程入口 session:createRemote 的实现——
+//   复核（工作空间 / hub 在线 / 双端协议版本 / 组长与组模式 / 目标节点在线·版本·查看开关 /
+//   镜像登记）→ 目标翻译（本地 CollabTarget → 协议 SessionOpenTarget）→
+//   hubRequest(SESSION_RPC.open, …, 转发超时 + 传输余量) → 本地建 chat 会话 + direct 绑定行
+//   → 成员快照 → touch → 广播。
+//
+// 纪律：
+//   - 纯逻辑、端口注入：不 import hub/index、不 import electron；所有 IO 走 CreateRemoteOpenPorts
+//     （生产实现见 remote-session-open-ports.ts，装配在 ipc/index.ts）。
+//   - 渲染层传来的 nodeId / groupId 不信任，一律经 checkRemoteOpenPreconditions 复核。
+//   - hub 调用成功之前零本地写入（§5.2 第 5 条：失败抛错给渲染层，零落库）；本地落库失败
+//     错误原样上抛，不做补偿性的 session.stop（§2：session.open 不做幂等、不删对端会话）。
+//   - 顺序就是 复核 → 翻译 → hubRequest → 落库，四段各自失败原样抛人话。
+import { protocolSupports, type GroupListRes } from './protocol';
+import {
+  SESSION_RPC,
+  type SessionOpenReq,
+  type SessionOpenTarget,
+  type SessionRemoteAgent,
+} from './session-wire';
+import { SESSION_RPC_TRANSMIT_MARGIN_MS } from './remote-session-engine';
+import { expandMembersPayload, expandTeamPayload } from './dispatch-submit';
+import { PLACEHOLDER_TITLE } from '../im/session-title';
+import type { CollabTarget } from '../im/session-ops';
+import type { SessionRow } from '../storage/sessions/repo';
+import type { RemoteBindingPatch, RemoteBindingRow } from '../storage/sessions/remote-bindings';
+import type { MirrorRegistryRow } from './mirror-registry';
+
+/**
+ * session.open 的协议门槛 minor（设计 §3：四个 1.16 新方法各登记 minor 16；步 1 三方法
+ * 仍是 SESSION_RPC_REQUIRED_MINOR = 15）。pin 未升的窗口里自身协议包是 1.15.0——
+ * protocolSupports 判 false，远端新建挡在复核第三条（渲染层候选取则由步 3 的界面任务
+ * 按 `clientProtoVer` / `hubProtoVer` 同款判定隐藏入口）。
+ */
+export const SESSION_OPEN_REQUIRED_MINOR = 16;
+
+/** 复核九条的固定人话（顺序即判定顺序——返回第一条不满足的） */
+const PRECHECK_ERROR_TEXT = {
+  noWorkspace: '工作空间不存在',
+  hubOffline: 'hub 未连接',
+  ownTooOld: '当前版本不支持在远端节点上新建会话，请升级',
+  hubTooOld: 'hub 版本过低',
+  notLeader: '所选工作组不存在或你不是组长',
+  nodeOffline: '所选节点不在线',
+  nodeTooOld: '所选节点版本过低，请升级',
+  viewClosed: '所选节点已关闭本组查看',
+} as const;
+
+/** session.open 应答不成形的固定人话（与引擎 session.stop 应答校验同风格，不透原文） */
+const OPEN_RES_MALFORMED_TEXT = 'session.open 应答不成形';
+
+/** hub 状态的复核视图（生产 = hubGetStatus()；多出的字段如 configured 对本模块不可见） */
+export interface RemoteOpenStatus {
+  state: string;
+  hubProtoVer: string | null;
+  clientProtoVer?: string;
+  nodeId: string | null;
+}
+
+/** 组清单成员的复核视图（协议 GroupMember 的窄投影 + 1.16 面的 allowsView） */
+export interface RemoteOpenGroupMember {
+  nodeId: string;
+  online: boolean;
+  protoVer?: string;
+  /**
+   * 「允许本组查看」开关（协议 1.16，hub 按 view.consent 内存态投影）。pin 未升前旧 hub
+   * 不回键 → 判定恒通过；显式 false 才拒（与 hub 的 `viewConsentOf(target) === false`
+   * 同口径，双端各挡一次）。
+   */
+  allowsView?: boolean;
+}
+
+/** 组清单单组的复核视图（协议 GroupInfo 的窄投影；多余字段如 groupName 对本模块不可见） */
+export interface RemoteOpenGroupView {
+  groupId: string;
+  /** 1.10.0 组模式：'peer' = 平行组，远端新建只限组长组（leader-follower）。 */
+  mode?: string;
+  leaderNodeId: string;
+  members: RemoteOpenGroupMember[];
+}
+
+/** 工作空间的复核视图（Workspace 的窄投影） */
+export interface RemoteOpenWorkspace {
+  id: string;
+  name: string;
+}
+
+/** session:createRemote 的入参（渲染层「运行在」提交；nodeId / groupId 不信任） */
+export interface CreateRemoteSessionInput {
+  workspaceId: string;
+  title?: string | undefined;
+  target: CollabTarget;
+  nodeId: string;
+  groupId: string;
+}
+
+/**
+ * createRemoteSession 的注入端口。生产实现 = remote-session-open-ports.ts（装配在
+ * ipc/index.ts）；测试用内存替身。落库面只收窄到本流程用到的两行写与会话 touch——
+ * 不给仓库层开门（写路径红线：会话行走仓库 insert、绑定行走 insertRemoteBinding，
+ * 不写任务 / run / 人工请求）。
+ */
+export interface CreateRemoteOpenPorts {
+  status(): RemoteOpenStatus;
+  listGroups(): Promise<GroupListRes>;
+  mirrorRegistry(workspaceName?: string): MirrorRegistryRow[];
+  workspaceById(workspaceId: string): RemoteOpenWorkspace | null;
+  identityOfInstance(instanceId: string): { slug: string; name: string } | null;
+  getMemberByInstanceId(instanceId: string): { agentName: string } | null;
+  getTeamSnapshot(
+    workspaceId: string,
+    teamId: string,
+  ): { name: string; members: Array<{ agentName: string; isLeader: boolean }> } | null;
+  hubRequest<T>(method: string, payload: unknown, timeoutMs?: number): Promise<T>;
+  insertSession(input: { workspaceId: string; title: string; kind: 'chat'; titleAuto: boolean }): SessionRow;
+  insertRemoteBinding(input: {
+    sessionId: string;
+    origin: 'direct';
+    nodeId: string;
+    groupId: string;
+    workspaceName: string;
+    remoteSessionId: string;
+  }): RemoteBindingRow;
+  updateRemoteBinding(sessionId: string, patch: RemoteBindingPatch): void;
+  touchSessionLastMessage(sessionId: string): void;
+  broadcastSessionListChanged(): void;
+  protocolVersion(): string;
+  controlForwardTimeoutMs(): number;
+}
+
+/** 复核入参（status 携带本机 nodeId = 「自己」；nodeId = 所选目标节点） */
+export interface RemoteOpenPrecheckArgs {
+  workspace: RemoteOpenWorkspace | null;
+  status: RemoteOpenStatus;
+  protocolVersion: string;
+  group: RemoteOpenGroupView | undefined;
+  nodeId: string;
+  mirroredNodeIds: string[];
+}
+
+/**
+ * 复核九条，返回第一条不满足的固定人话；全满足 null。顺序即判定顺序
+ * （设计 §5.2 第 1 条）：工作空间 → hub 在线 → 自身版本 → hub 版本 → 组长与组模式 →
+ * 节点在组且在线 → 节点版本 → 节点查看开关 → 镜像登记。
+ */
+export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): string | null {
+  if (args.workspace === null) return PRECHECK_ERROR_TEXT.noWorkspace;
+  if (args.status.state !== 'online') return PRECHECK_ERROR_TEXT.hubOffline;
+  if (!protocolSupports(args.protocolVersion, SESSION_OPEN_REQUIRED_MINOR)) {
+    return PRECHECK_ERROR_TEXT.ownTooOld;
+  }
+  if (args.status.hubProtoVer === null || !protocolSupports(args.status.hubProtoVer, SESSION_OPEN_REQUIRED_MINOR)) {
+    return PRECHECK_ERROR_TEXT.hubTooOld;
+  }
+  if (args.group === undefined || args.group.leaderNodeId !== args.status.nodeId || args.group.mode === 'peer') {
+    return PRECHECK_ERROR_TEXT.notLeader;
+  }
+  const member = args.group.members.find((m) => m.nodeId === args.nodeId);
+  if (member === undefined || member.online !== true) return PRECHECK_ERROR_TEXT.nodeOffline;
+  if (member.protoVer === undefined || !protocolSupports(member.protoVer, SESSION_OPEN_REQUIRED_MINOR)) {
+    return PRECHECK_ERROR_TEXT.nodeTooOld;
+  }
+  if (member.allowsView === false) return PRECHECK_ERROR_TEXT.viewClosed;
+  if (!args.mirroredNodeIds.includes(args.nodeId)) {
+    return `所选节点尚未镜像工作空间「${args.workspace.name}」`;
+  }
+  return null;
+}
+
+/** 目标翻译所需的端口子集 */
+type TargetPorts = Pick<CreateRemoteOpenPorts, 'identityOfInstance' | 'getMemberByInstanceId' | 'getTeamSnapshot'>;
+
+/**
+ * 目标翻译（设计 §5.2 第 2 条）：本地 CollabTarget → 协议 SessionOpenTarget。
+ * 单 agent → 成员定义的 slug（identityOfInstance 先例）；团队 / 多选 → 成员名单
+ * （expandTeamPayload / expandMembersPayload 单源展开，同形 `{ team: { members } }`，
+ * 提交时早失败——解析不到 / 形态不满足人话 throw，零发请求）。
+ */
+function translateTarget(
+  target: CollabTarget,
+  workspaceId: string,
+  workspaceName: string,
+  ports: TargetPorts,
+): SessionOpenTarget {
+  if (target.type === 'agent') {
+    const identity = ports.identityOfInstance(target.instanceId);
+    if (identity === null) {
+      throw new Error(`所选智能体不存在或不可用: ${target.instanceId}`);
+    }
+    return { agentSlug: identity.slug };
+  }
+  if (target.type === 'team') {
+    return {
+      team: expandTeamPayload(
+        { workspaceId, workspaceName, teamId: target.teamId },
+        { getTeamSnapshot: ports.getTeamSnapshot },
+      ),
+    };
+  }
+  return {
+    team: expandMembersPayload(workspaceId, target.instanceIds, target.leaderInstanceId, {
+      getMemberByInstanceId: ports.getMemberByInstanceId,
+    }),
+  };
+}
+
+/**
+ * session.open 应答的最小形状校验（hub 原样透传子节点载荷；应答不成形按失败抛固定
+ * 人话——与引擎 stopResponseAccepted 同风格）。成员快照只校验到数组层：元素形状是
+ * 子节点应答器的契约（session.events 同一个 sessionAgents 端口产出），本流程只把它
+ * 原样 JSON 进绑定行 agentsJson。
+ */
+function parseSessionOpenPayload(raw: unknown): { sessionId: string; title: string; agents: SessionRemoteAgent[] } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(OPEN_RES_MALFORMED_TEXT);
+  }
+  const session = (raw as { session?: unknown }).session;
+  if (typeof session !== 'object' || session === null || Array.isArray(session)) {
+    throw new Error(OPEN_RES_MALFORMED_TEXT);
+  }
+  const s = session as { sessionId?: unknown; title?: unknown; agents?: unknown };
+  if (typeof s.sessionId !== 'string' || s.sessionId === '') {
+    throw new Error(OPEN_RES_MALFORMED_TEXT);
+  }
+  if (typeof s.title !== 'string') throw new Error(OPEN_RES_MALFORMED_TEXT);
+  if (!Array.isArray(s.agents)) throw new Error(OPEN_RES_MALFORMED_TEXT);
+  return { sessionId: s.sessionId, title: s.title, agents: s.agents as SessionRemoteAgent[] };
+}
+
+/**
+ * 远端新建主链（设计 §5.2）：复核 → 目标翻译 → session.open（经 hub）→ 本地落库。
+ * 返回本地会话行（kind='chat'、无成员、session_type NULL——列表按快速会话归类；
+ * 绑定行一开始就带 remoteSessionId，引擎 isLocated 为真，查看照常轮询、发言走 session.send）。
+ */
+export async function createRemoteSession(
+  input: CreateRemoteSessionInput,
+  ports: CreateRemoteOpenPorts,
+): Promise<SessionRow> {
+  // ── 复核（渲染层传来的 nodeId / groupId 不信任）──
+  const workspace = ports.workspaceById(input.workspaceId);
+  const status = ports.status();
+  const group = (await ports.listGroups()).groups.find((g) => g.groupId === input.groupId);
+  const mirroredNodeIds =
+    workspace !== null ? ports.mirrorRegistry(workspace.name).map((r) => r.targetNodeId) : [];
+  const precheckFail = checkRemoteOpenPreconditions({
+    workspace,
+    status,
+    protocolVersion: ports.protocolVersion(),
+    group,
+    nodeId: input.nodeId,
+    mirroredNodeIds,
+  });
+  if (precheckFail !== null) throw new Error(precheckFail);
+  // 复核第一条已挡 null——此处收窄仅供 TS（不可达分支，同文案）
+  if (workspace === null) throw new Error(PRECHECK_ERROR_TEXT.noWorkspace);
+  const workspaceName = workspace.name;
+
+  // ── 目标翻译（解析不到 / 形态不满足 → 人话 throw，零发请求）──
+  const target = translateTarget(input.target, input.workspaceId, workspaceName, ports);
+
+  // ── session.open（经 hub；超时 = 协议转发超时 + 传输余量——与引擎 session.* 同推导，
+  //    不另写 60_000 字面量；无标题时不带 title 键，缺省由子节点按工作空间名起）──
+  const title = input.title !== undefined && input.title !== '' ? input.title : null;
+  const payload: SessionOpenReq = {
+    groupId: input.groupId,
+    targetNodeId: input.nodeId,
+    workspaceName,
+    target,
+    ...(title !== null ? { title } : {}),
+  };
+  const timeoutMs = ports.controlForwardTimeoutMs() + SESSION_RPC_TRANSMIT_MARGIN_MS;
+  const raw = await ports.hubRequest<unknown>(SESSION_RPC.open, payload, timeoutMs);
+  const res = parseSessionOpenPayload(raw);
+
+  // ── 本地落库（hub 成功之后；中途失败错误原样上抛、不做补偿性的 session.stop）──
+  const row = ports.insertSession({
+    workspaceId: input.workspaceId,
+    title: title ?? PLACEHOLDER_TITLE,
+    kind: 'chat',
+    titleAuto: title === null,
+  });
+  ports.insertRemoteBinding({
+    sessionId: row.id,
+    origin: 'direct',
+    nodeId: input.nodeId,
+    groupId: input.groupId,
+    workspaceName,
+    remoteSessionId: res.sessionId,
+  });
+  ports.updateRemoteBinding(row.id, { agentsJson: JSON.stringify(res.agents) });
+  ports.touchSessionLastMessage(row.id);
+  ports.broadcastSessionListChanged();
+  return row;
+}

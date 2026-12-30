@@ -51,7 +51,17 @@ import { registerHubIpc } from '../hub/ipc.handlers';
 // ——hub/index 与 task/ipc.handlers 双向零 import（setMirrorAnswerForwarder 等
 // setter 注入，setSessionRouter / setRemoteInterveneSink 同款纪律）。
 // A3/F3：presence 快照同款注入（human.ipc.handlers 原 hub/index 顶层 import 清除）
-import { hubGetPresenceNodes, hubRequest, remoteSessionEngine } from '../hub/index';
+// 远端会话步 3（设计 2026-12-30 §5.2）：hubGetStatus / hubListMirrorRegistry 是
+// session:createRemote 生产端口的 hub 层能力——端口模块不 import hub/index
+import {
+  hubGetPresenceNodes,
+  hubGetStatus,
+  hubListMirrorRegistry,
+  hubRequest,
+  remoteSessionEngine,
+} from '../hub/index';
+import { createRemoteSession } from '../hub/remote-session-open';
+import { createRemoteSessionOpenPorts } from '../hub/remote-session-open-ports';
 // 工作空间删除后的 hub 组解绑（设计 2026-12-19-workspace-delete-teardown §5.2 ③-2）：组客户端
 // 在此装配注入 workspace/ipc.handlers——与 hub/ipc.handlers 同款工厂形态，workspace/ 不 import hub/index
 import { createGroupClient } from '../hub/groups';
@@ -148,7 +158,21 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
     isRemoteSession: isRemoteBoundSession,
   });
   // 解散会话用同一个停流回调（注入见上方 registerWorkspaceHandlers 处的注释）
-  registerSessionIpcHandlers({ stopSessionStreams });
+  // 远端会话步 3（设计 2026-12-30 §5.2）：session:createRemote 的生产端口在这里装配——
+  // hub 层能力（状态 / hubRequest / 镜像登记）闭包传入，端口模块不 import hub/index；
+  // 端口全是无状态函数引用，构造一次复用，复核 → 翻译 → session.open → 落库的顺序
+  // 在 createRemoteSession 单点
+  const remoteOpenPorts = createRemoteSessionOpenPorts({
+    status: () => hubGetStatus(),
+    // hub/index 的 hubRequest 与端口签名同形（<T>(method, payload, timeoutMs?) => Promise<T>）
+    // ——直接传函数引用，泛型 T 原样透传
+    hubRequest,
+    mirrorRegistry: (workspaceName) => hubListMirrorRegistry(workspaceName),
+  });
+  registerSessionIpcHandlers({
+    stopSessionStreams,
+    createRemote: (input) => createRemoteSession(input, remoteOpenPorts),
+  });
   // 会话分组/置顶七通道（spec 2026-10-22 §7）
   registerSessionGroupIpcHandlers();
   registerMcpHandlers();
@@ -225,10 +249,12 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
     (nodeId) => hubGetPresenceNodes().find((n) => n.nodeId === nodeId)?.nodeName ?? null,
   );
   // 远端会话 · 步 1 任务 9：会话 IPC 的远端分支绑到引擎（im/ 不 import hub/index）
+  // 步 3（设计 §5.4）：stop 挂到引擎的 session.stop——删除 direct 会话的「尽力 stop」用
   setRemoteSessionHooks({
     prepare: (sessionId) => remoteSessionEngine().prepare(sessionId),
     send: (sessionId, body) => remoteSessionEngine().send(sessionId, body),
     setViewed: (sessionId, viewed) => remoteSessionEngine().onViewed(sessionId, viewed),
+    stop: (sessionId) => remoteSessionEngine().stop(sessionId),
   });
   setRemoteTerminalForwarder(async ({ delegationId, outcome, reason }) => {
     await hubRequest(
