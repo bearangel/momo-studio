@@ -231,6 +231,9 @@ const mockApi = {
     get: vi.fn(),
     createQuick: vi.fn(),
     createCollab: vi.fn(),
+    // 远端会话步 3（设计 2026-12-30 §5.2）：在子节点新建会话——返回 SessionSummary，
+    // 与 createCollab 同形状（mock 保真度：返回形状必须与生产一致）
+    createRemote: vi.fn(),
     updateTarget: vi.fn(),
     // 会话临时模型（spec 2026-12-15 §7.2）：返回更新后的会话成员清单
     setModelOverride: vi.fn(),
@@ -331,6 +334,8 @@ beforeEach(() => {
   mockApi.session.moveToGroup.mockResolvedValue(undefined);
   mockApi.session.createCollab.mockReset();
   mockApi.session.createCollab.mockResolvedValue(MOCK_COLLAB_SESSION);
+  mockApi.session.createRemote.mockReset();
+  mockApi.session.createRemote.mockResolvedValue(MOCK_COLLAB_SESSION);
   mockApi.session.updateTarget.mockReset();
   mockApi.session.setModelOverride.mockReset();
   // 订阅 mock 只清调用记录（保留返回值实现），保证 toHaveBeenCalledTimes 按用例计数
@@ -1392,6 +1397,85 @@ describe('session.store — createQuickSession / createCollabSession（v25 spec 
     expect(useSessionStore.getState().needsDefaultAgent).toBe(true);
     useSessionStore.getState().reset();
     expect(useSessionStore.getState().needsDefaultAgent).toBe(false);
+  });
+});
+
+describe('session.store — createRemoteSession（远端会话 · 步 3 直接新建）', () => {
+  it('成功路径与 createCollabSession 同形：createRemote 五参透传 + 激活 + selectSession + 归组（pendingCreateGroupId）+ revealSessionId', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    useSessionStore.getState().setPendingCreateGroupId('g-2');
+    // 归组后的权威重拉带新会话（与既有「归组建会：reveal 信号在权威重拉之后置位」同法——
+    // 列表 mock 不含新会话时，assignToGroup 的重拉会把它冲掉，测的就不是生产行为）
+    mockApi.session.list.mockResolvedValueOnce([
+      { ...MOCK_COLLAB_SESSION, groupId: 'g-2', groupName: '二组' },
+    ]);
+
+    const ok = await useSessionStore.getState().createRemoteSession(
+      'ws-a',
+      undefined,
+      { type: 'agent', instanceId: 'inst-1' },
+      'node-b',
+      'g-hub',
+    );
+
+    expect(ok).toBe(true);
+    expect(mockApi.session.createRemote).toHaveBeenCalledWith(
+      'ws-a',
+      undefined,
+      { type: 'agent', instanceId: 'inst-1' },
+      'node-b',
+      'g-hub',
+    );
+    const st = useSessionStore.getState();
+    expect(st.activeSessionId).toBe('sess-collab');
+    // 列表行带归组后的 groupId（权威重拉已落定，reveal 信号随后才置位的时序由上一条既有锁盖住）
+    expect(st.sessions.find((s) => s.id === 'sess-collab')?.groupId).toBe('g-2');
+    expect(mockApi.session.getMessages).toHaveBeenCalledWith('sess-collab');
+    expect(mockApi.session.get).toHaveBeenCalledWith('sess-collab');
+    // 归组用 pendingCreateGroupId（本地会话组，不是第 5 参的 hub 组 id）
+    expect(mockApi.session.moveToGroup).toHaveBeenCalledWith('sess-collab', 'g-2');
+    expect(st.pendingCreateGroupId).toBeNull();
+    expect(st.revealSessionId).toBe('sess-collab');
+    expect(st.error).toBeNull();
+  });
+
+  it('title 透传（undefined = 动态命名占位起步）', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    await useSessionStore.getState().createRemoteSession(
+      'ws-a',
+      undefined,
+      { type: 'team', teamId: 'team-1' },
+      'node-b',
+      'g-hub',
+    );
+    expect(mockApi.session.createRemote).toHaveBeenCalledWith(
+      'ws-a',
+      undefined,
+      { type: 'team', teamId: 'team-1' },
+      'node-b',
+      'g-hub',
+    );
+  });
+
+  it('失败 set({ error }) 回 false：不激活、不归组、revealSessionId 不置位', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    mockApi.session.createRemote.mockRejectedValueOnce(
+      new Error('所选节点尚未镜像工作空间「投标项目部」'),
+    );
+
+    const ok = await useSessionStore.getState().createRemoteSession(
+      'ws-a',
+      undefined,
+      { type: 'agent', instanceId: 'inst-1' },
+      'node-b',
+      'g-hub',
+    );
+
+    expect(ok).toBe(false);
+    expect(useSessionStore.getState().error).toBe('所选节点尚未镜像工作空间「投标项目部」');
+    expect(useSessionStore.getState().activeSessionId).toBe('sess-a1');
+    expect(mockApi.session.moveToGroup).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().revealSessionId).toBeNull();
   });
 });
 

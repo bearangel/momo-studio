@@ -28,6 +28,7 @@ import {
   ChevronRight,
   Crown,
   FolderPlus,
+  Monitor,
   Pin,
   Plus,
   Search,
@@ -47,6 +48,7 @@ import {
   searchLauncherItems,
   type ResolvedLauncherItem,
 } from '../../lib/session-launcher-model';
+import { useRunOnCandidates, type RunOnCandidate } from '../../lib/use-run-on-candidates';
 import { useAgentStore } from '../../stores/agent.store';
 import { useSessionStore } from '../../stores/session.store';
 import {
@@ -56,6 +58,7 @@ import {
   useUiStore,
 } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { RunOnPicker } from './RunOnPicker';
 import { TeamDialog } from '../agent/TeamDialog';
 import { Button } from '../ui/Button';
 import { Segmented, type SegmentedOption } from '../ui/Segmented';
@@ -396,6 +399,8 @@ export function SessionLauncher({
     addMember,
   } = useAgentStore();
   const createCollabSession = useSessionStore((s) => s.createCollabSession);
+  // 远端会话步 3（设计 2026-12-30 §5.1）：选了「运行在」节点 → 提交走 createRemoteSession
+  const createRemoteSession = useSessionStore((s) => s.createRemoteSession);
 
   const launcherHeight = useUiStore((s) => s.launcherHeight);
   const setLauncherHeight = useUiStore((s) => s.setLauncherHeight);
@@ -421,6 +426,16 @@ export function SessionLauncher({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [prefs, setPrefs] = useState<LauncherPrefs>(() => loadLauncherPrefs(workspaceId));
+  // 远端会话步 3：「运行在」选中节点（null = 本机）。默认「本机」、每次打开都重置（§5.1）——
+  // 重置在 open 由 false 变 true 的 effect 里做（不在渲染期）
+  const [runOn, setRunOn] = useState<RunOnCandidate | null>(null);
+
+  // 「运行在」候选：仅在发起器打开且 create 模式时现取（关闭 / switch 传 null = 不发请求、
+  // 状态回到空）——发起器是常驻挂载组件，不给它挂着常开的后台轮询
+  const { candidates: runOnCandidates } = useRunOnCandidates(
+    open && !isSwitch && workspaceId !== '' ? workspaceId : null,
+    open && !isSwitch ? (workspace?.name ?? null) : null,
+  );
 
   // 视口尺寸与拖拽预览高度（Review Focus #2：实时钳制不写回 store）
   const [viewport, setViewport] = useState(() => ({
@@ -487,6 +502,8 @@ export function SessionLauncher({
       setError(null);
       setSubmitting(false);
       setPreviewHeight(null);
+      // 「运行在」每次打开都重置为「本机」（远端运行花的是另一台机器的资源，每次都要显式选）
+      setRunOn(null);
     }
 
     setPrefs(loadLauncherPrefs(workspaceId));
@@ -661,9 +678,16 @@ export function SessionLauncher({
           return;
         }
         const trimmedTitle = title.trim() || undefined;
-        const ok = targetGroupId
-          ? await createCollabSession(workspaceId, trimmedTitle, target, targetGroupId)
-          : await createCollabSession(workspaceId, trimmedTitle, target);
+        // 远端会话步 3（设计 §5.1）：选了「运行在」节点 → 提交走 session.createRemote
+        //（nodeId / groupId 取自候选，主进程复核）；失败原话显示在错误行、面板不关
+        let ok: boolean;
+        if (runOn !== null) {
+          ok = await createRemoteSession(workspaceId, trimmedTitle, target, runOn.nodeId, runOn.groupId);
+        } else if (targetGroupId) {
+          ok = await createCollabSession(workspaceId, trimmedTitle, target, targetGroupId);
+        } else {
+          ok = await createCollabSession(workspaceId, trimmedTitle, target);
+        }
         if (ok) {
           onClose();
         } else {
@@ -676,7 +700,18 @@ export function SessionLauncher({
         setSubmitting(false);
       }
     },
-    [submitting, isSwitch, onPickTarget, onClose, workspaceId, title, targetGroupId, createCollabSession],
+    [
+      submitting,
+      isSwitch,
+      onPickTarget,
+      onClose,
+      workspaceId,
+      title,
+      targetGroupId,
+      createCollabSession,
+      runOn,
+      createRemoteSession,
+    ],
   );
 
   // 提交多选协作班底
@@ -1116,10 +1151,15 @@ export function SessionLauncher({
           </div>
         )}
 
-        {/* 2. 分段过滤条（固定） */}
+        {/* 2. 分段过滤条（固定）。定值 9：原右侧三态元素改左对齐、紧跟 Segmented（不再
+            justify-between），「运行在」ml-auto 贴右——仅 create 模式渲染（switch 只快切、
+            不建会话） */}
         <div
           data-testid="launcher-filter-bar"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-subtle px-2.5 py-1.5"
+          className={cn(
+            'flex shrink-0 items-center gap-2 border-b border-subtle px-2.5 py-1.5',
+            isSwitch && 'justify-between',
+          )}
         >
           <Segmented
             aria-label="发起器分类"
@@ -1151,7 +1191,37 @@ export function SessionLauncher({
               <span>切换</span>
             </span>
           )}
+
+          {!isSwitch && (
+            <div className="ml-auto shrink-0">
+              <RunOnPicker
+                candidates={runOnCandidates}
+                workspaceName={workspace?.name ?? ''}
+                value={runOn}
+                onChange={setRunOn}
+              />
+            </div>
+          )}
         </div>
+
+        {/* 2b. 「运行在」提示行（定值 10，选了子节点才出现）：px 12 py 4、11px、
+            bg-surface-2、下边框；Monitor 12 取强调色 */}
+        {!isSwitch && runOn !== null && (
+          <div
+            data-testid="launcher-run-on-hint"
+            className="flex shrink-0 items-center gap-1.5 border-b border-subtle bg-surface-2 px-3 py-1 text-[11px] leading-4 text-secondary"
+          >
+            <Monitor
+              size={12}
+              strokeWidth={1.75}
+              className="shrink-0 text-accent-600 dark:text-accent-300"
+              aria-hidden
+            />
+            <span className="truncate">
+              将在 {runOn.nodeName} 的「{workspace?.name ?? ''}」上运行 · 使用该节点的模型与文件
+            </span>
+          </div>
+        )}
 
         {/* 3. 多选已选胶囊带（条件固定显示） */}
         {isMultiSelect && (

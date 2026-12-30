@@ -307,6 +307,21 @@ interface SessionState {
     groupId?: string,
   ) => Promise<boolean>;
   /**
+   * 远端会话步 3（设计 2026-12-30 §5.1 / §5.2）：发起器「运行在」——在子节点的同名工作空间
+   * 里新建会话（经 hub 的 session.open）。nodeId / groupId 取自「运行在」候选，主进程复核；
+   * 复核不通过 / hub 请求失败 reject（人话原话）→ error 写入并返回 false，零落库。
+   * 成功路径与 createCollabSession 同形（activateNewSession → selectSession → 归组 →
+   * revealSessionId）；本地归组组 id 只取 pendingCreateGroupId（第 5 参 groupId 是 hub 组 id，
+   * 不参与本地归组）。
+   */
+  createRemoteSession: (
+    workspaceId: string,
+    title: string | undefined,
+    target: CollabTarget,
+    nodeId: string,
+    groupId: string,
+  ) => Promise<boolean>;
+  /**
    * 空会话原地更换目标（spec 2026-12-14 §4.2）：
    * 成功覆写 sessions 对应行、同步刷新激活会话成员与只读态并记录最近使用；失败写入 error 返回 false。
    */
@@ -987,6 +1002,29 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     try {
       const session = await ipc.session.createCollab(workspaceId, title, target);
       // spec 2026-12-14 §4.4：通过统一发起器 / 卡片 / 克隆建会写入最近使用（⚡ 快速会话不写）
+      recordRecentPreset(workspaceId, presetFromTarget(target));
+      activateNewSession(set, session);
+      set((s) => ({ inputFocusTick: s.inputFocusTick + 1 }));
+      await get().selectSession(session.id);
+      await assignToGroup(get, set, session.id, targetGroup, workspaceId);
+      set({ revealSessionId: session.id });
+      return true;
+    } catch (err) {
+      set({ error: (err as Error).message });
+      return false;
+    }
+  },
+
+  // 远端会话步 3（设计 2026-12-30 §5.2）：与 createCollabSession 同形的远端新建——
+  // IPC 换 session.createRemote（nodeId / groupId 由主进程复核），本地收尾（激活 /
+  // selectSession / 归组 / reveal）一致；失败人话写 error 回 false，零落库
+  createRemoteSession: async (workspaceId, title, target, nodeId, groupId) => {
+    set({ error: null });
+    const targetGroup = get().pendingCreateGroupId;
+    try {
+      const session = await ipc.session.createRemote(workspaceId, title, target, nodeId, groupId);
+      // 最近使用与 createCollabSession 同口径（统一发起器建会写入；记录的是目标班底，
+      // 与运行在哪个节点无关）
       recordRecentPreset(workspaceId, presetFromTarget(target));
       activateNewSession(set, session);
       set((s) => ({ inputFocusTick: s.inputFocusTick + 1 }));

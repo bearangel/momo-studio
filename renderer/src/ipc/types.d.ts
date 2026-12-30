@@ -857,6 +857,12 @@ export interface HumanRequestRow {
   /** human:list 投影响应键（spec 2026-11-18 DEC-2）：本端是否可裁决；
    *  仅 acceptance 行在执行方（delegation_role='in'）为 false，其余恒缺省 true。 */
   canDecide?: boolean;
+  /**
+   * 远端会话步 2（设计 2026-12-30 §6.2）：会话键镜像行的绑定——远端会话 id（对端的
+   * messages.id）；主进程 human:list 投影自 Task B2 起下发。任务键行为 null；
+   * 渲染层代答路由（answerHumanRouted 的会话键分支）与面板展示据此区分镜像行键型。
+   */
+  remoteSessionRef?: string | null;
 }
 
 /** human:attention 单会话聚合值 */
@@ -4271,6 +4277,12 @@ export interface HubGroupMember {
   bound?: boolean;
   boundWorkspaceName?: string;
   acceptsMirror?: boolean;
+  /**
+   * 1.16.0：「允许本组查看」开关（hub 按 view.consent 内存态投影，远端会话步 3 的
+   * 「运行在」候选过滤消费——显式 false 的节点不能在其上新建远端会话）。旧 hub 缺省
+   * 不回键 = 不拒；消费方判定一律写 `allowsView !== false`。
+   */
+  allowsView?: boolean;
 }
 
 /** 工作组信息（协议 GroupInfo 镜像） */

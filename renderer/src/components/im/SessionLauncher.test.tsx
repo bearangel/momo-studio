@@ -11,6 +11,8 @@
 //   8. 底缘拖拽调高 + 双击重置 + 小视口钳制不覆写存储值（Review Focus #2）
 //   9. mode="switch" 单选快切版（340px 宽、无多选/标题/拖拽、当前项对勾、onPickTarget）
 //  10. Esc 两级退出与点击外部遮罩关闭
+//  12. 「运行在」选择（远端会话 · 步 3）：create 模式渲染 / switch 不渲染、菜单候选、
+//      提示行（定值 10）、关闭重开回「本机」、远端提交分支（createRemoteSession）与失败错误行
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import fs from 'node:fs';
@@ -1219,5 +1221,193 @@ describe('SessionLauncher — 11. 独立审阅回归锁（焦点 / 轻点手柄 
       `agent:${MEMBER_OFF.instanceId}`,
       'agent:inst-2',
     ]);
+  });
+});
+
+// ═══════════ 12. 「运行在」选择（远端会话 · 步 3 直接新建） ═══════════
+//
+// hub 桩（window.api.hub）：候选世界 = 本机 node-self 组长 + 两个已镜像「测试工作空间」的
+// 在线 1.16 成员（node-b 办公机 / node-c 家里台式机）；放在文件末尾的 describe，
+// beforeEach 里安装的 window.api 不回卷——前置 describe 不经 ipc（store 动作全部 mock
+// 在 store 层），泄漏无影响。「运行在」的提交走 store 的 createRemoteSession（mock 在
+// store 层，与既有 createCollabSession mock 同法）。
+const hubStub = {
+  getStatus: vi.fn(),
+  getNodes: vi.fn(),
+  groupList: vi.fn(),
+  mirrorRegistry: vi.fn(),
+};
+
+const createRemoteSession = vi.fn();
+
+const RUN_ON_STATUS = {
+  configured: true,
+  state: 'online',
+  hubUrl: 'http://hub',
+  nodeName: '主节点',
+  nodeId: 'node-self',
+  lastError: null,
+  lastErrorCode: null,
+  hubProtoVer: '1.16.0',
+  clientProtoVer: '1.16.0',
+};
+
+/** 组齐两个候选的组清单（组长是本机 node-self） */
+function stubGroupsWithCandidates(): { groups: Array<Record<string, unknown>> } {
+  return {
+    groups: [
+      {
+        groupId: 'g-hub',
+        groupName: '工作组',
+        leaderNodeId: 'node-self',
+        mode: 'leader-follower',
+        members: [
+          { nodeId: 'node-self', name: '主节点', online: true, protoVer: '1.16.0' },
+          { nodeId: 'node-b', name: '办公机', online: true, protoVer: '1.16.0' },
+          { nodeId: 'node-c', name: '家里台式机', online: true, protoVer: '1.16.0' },
+        ],
+      },
+    ],
+  };
+}
+
+function stubMirrorsWithCandidates(): { mirrors: Array<Record<string, unknown>> } {
+  return {
+    mirrors: [
+      { id: 1, groupId: 'g-hub', targetNodeId: 'node-b', workspaceName: '测试工作空间', snapshotId: 'snap-1', mirroredAt: 1 },
+      { id: 2, groupId: 'g-hub', targetNodeId: 'node-c', workspaceName: '测试工作空间', snapshotId: 'snap-2', mirroredAt: 2 },
+    ],
+  };
+}
+
+/** 打开菜单并等到候选落地，点选一个候选（异步取数菜单：先等候选再断言） */
+async function openMenuAndPick(nodeName: string): Promise<void> {
+  fireEvent.click(screen.getByTestId('launcher-run-on'));
+  const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+  fireEvent.click(within(m).getByRole('menuitem', { name: nodeName }));
+}
+
+describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
+  beforeEach(() => {
+    (globalThis.window as unknown as { api: unknown }).api = { hub: hubStub };
+    hubStub.getStatus.mockReset().mockResolvedValue({ ...RUN_ON_STATUS });
+    hubStub.groupList.mockReset().mockResolvedValue(stubGroupsWithCandidates());
+    hubStub.mirrorRegistry.mockReset().mockResolvedValue(stubMirrorsWithCandidates());
+    createRemoteSession.mockReset().mockResolvedValue(true);
+    useSessionStore.setState({ error: null, createRemoteSession });
+  });
+
+  it('create 模式渲染「运行在」按钮，switch 模式不渲染（正向对照：同夹具 create 下在场）', () => {
+    // switch 先行：按钮与提示行都不渲染（switch 只快切、不建会话）
+    const sw = render(<SessionLauncher open mode="switch" onClose={() => {}} />);
+    expect(screen.queryByTestId('launcher-run-on')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('launcher-run-on-hint')).not.toBeInTheDocument();
+    sw.unmount();
+
+    // 正向对照：同一夹具 create 模式下按钮在场
+    render(<SessionLauncher open onClose={() => {}} />);
+    expect(screen.getByTestId('launcher-run-on')).toBeInTheDocument();
+  });
+
+  it('默认「本机」；菜单展开列分组头与候选；选「办公机」→ 提示行出现（定值 10）', async () => {
+    render(<SessionLauncher open onClose={() => {}} />);
+    const btn = screen.getByTestId('launcher-run-on');
+    expect(btn).toHaveTextContent('运行在：本机');
+
+    fireEvent.click(btn);
+    const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+    expect(within(m).getByRole('menuitemradio', { name: '本机' })).toHaveAttribute('aria-checked', 'true');
+    expect(within(m).getByText('子节点 · 已镜像「测试工作空间」')).toBeInTheDocument();
+    expect(within(m).getByRole('menuitem', { name: '办公机' })).toBeInTheDocument();
+    expect(within(m).getByRole('menuitem', { name: '家里台式机' })).toBeInTheDocument();
+
+    fireEvent.click(within(m).getByRole('menuitem', { name: '办公机' }));
+
+    // 按钮进选中态文案 + 提示行（定值 10 文案逐字）
+    await waitFor(() => {
+      expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：办公机');
+    });
+    expect(screen.getByTestId('launcher-run-on-hint')).toHaveTextContent(
+      '将在 办公机 的「测试工作空间」上运行 · 使用该节点的模型与文件',
+    );
+    expect(screen.queryByTestId('launcher-run-on-menu')).not.toBeInTheDocument();
+
+    // 再选「本机」→ 提示行消失、按钮回默认
+    fireEvent.click(screen.getByTestId('launcher-run-on'));
+    const m2 = screen.getByTestId('launcher-run-on-menu');
+    fireEvent.click(within(m2).getByRole('menuitemradio', { name: '本机' }));
+    expect(screen.queryByTestId('launcher-run-on-hint')).not.toBeInTheDocument();
+    expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：本机');
+  });
+
+  it('关闭后重开 → 回到「本机」（默认重置，不记住上次的选择）', async () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<SessionLauncher open onClose={onClose} />);
+
+    await openMenuAndPick('办公机');
+    await waitFor(() => {
+      expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：办公机');
+    });
+
+    rerender(<SessionLauncher open={false} onClose={onClose} />);
+    rerender(<SessionLauncher open onClose={onClose} />);
+    expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：本机');
+    expect(screen.queryByTestId('launcher-run-on-hint')).not.toBeInTheDocument();
+  });
+
+  it('选了节点后提交 → createRemoteSession(workspaceId, title, target, nodeId, groupId) 被调、createCollabSession 零调用', async () => {
+    const onClose = vi.fn();
+    render(<SessionLauncher open onClose={onClose} />);
+
+    await openMenuAndPick('办公机');
+    await waitFor(() => {
+      expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：办公机');
+    });
+    fireEvent.click(screen.getByTestId('launcher-row-agent:inst-1'));
+
+    await waitFor(() => {
+      expect(createRemoteSession).toHaveBeenCalledWith(
+        'ws-1',
+        undefined,
+        { type: 'agent', instanceId: 'inst-1' },
+        'node-b',
+        'g-hub',
+      );
+    });
+    expect(createCollabSession).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('远端发起失败 → 错误行显示 store 的 error、面板不关（可改选重试）', async () => {
+    const onClose = vi.fn();
+    createRemoteSession.mockImplementation(async () => {
+      // 与真实 store action 同语义：失败把主进程原话写进 error 再回 false
+      useSessionStore.setState({ error: '所选节点尚未镜像工作空间「测试工作空间」' });
+      return false;
+    });
+    render(<SessionLauncher open onClose={onClose} />);
+
+    await openMenuAndPick('办公机');
+    await waitFor(() => {
+      expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：办公机');
+    });
+    fireEvent.click(screen.getByTestId('launcher-row-agent:inst-1'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('所选节点尚未镜像工作空间「测试工作空间」');
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+  });
+
+  it('候选为空（hub 版本过旧 / 无已镜像节点）→ 菜单只有「本机」、无分组头', async () => {
+    hubStub.groupList.mockResolvedValue({ groups: [] });
+    render(<SessionLauncher open onClose={() => {}} />);
+
+    fireEvent.click(screen.getByTestId('launcher-run-on'));
+    const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+    expect(within(m).getByRole('menuitemradio', { name: '本机' })).toBeInTheDocument();
+    expect(within(m).queryByText(/已镜像/)).not.toBeInTheDocument();
+    expect(within(m).queryAllByRole('menuitem')).toHaveLength(0);
   });
 });
