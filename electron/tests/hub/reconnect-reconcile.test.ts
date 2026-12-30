@@ -33,6 +33,24 @@ const { routeHumanAnswerMock, pushSessionMessageMock, mockBroadcastDeny } = vi.h
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
   mockBroadcastDeny: vi.fn((): boolean => false),
 }));
+
+/** 自身协议版本替身（阶段四预检读协议包的 PROTOCOL_VERSION，与引擎生产端口同源）；
+ *  真协议包 pin 0.7.8 = 1.15.0 过不了 minor 16 预检——缺省 1.16.0，负向用例现改 */
+const m = vi.hoisted(() => ({
+  selfProtoVer: '1.16.0',
+}));
+
+// 协议包版本替身（remote-session-engine-wiring.test.ts 同款）：只换 PROTOCOL_VERSION，
+// 其余导出原样——阶段四的自身版本预检读同一绑定，负向用例换成 1.15.0 验跳过
+vi.mock('../../src/main/hub/protocol', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/hub/protocol')>();
+  return {
+    ...actual,
+    get PROTOCOL_VERSION(): string {
+      return m.selfProtoVer;
+    },
+  };
+});
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
   getRouterService: () => ({ routeHumanAnswer: routeHumanAnswerMock }),
 }));
@@ -115,6 +133,7 @@ beforeEach(() => {
   pushSessionMessageMock.mockClear();
   mockBroadcastDeny.mockClear();
   mockSend.mockClear();
+  m.selfProtoVer = '1.16.0';
 });
 
 afterEach(() => {
@@ -811,15 +830,13 @@ function seedRemoteBinding(opts?: {
   remoteSessionId?: string | null;
   gone?: boolean;
   origin?: 'delegation' | 'direct';
-  /** 缺省 'g-1'；传空串 = 步 1 回填路径的无组绑定形态（group_id 列 NOT NULL） */
-  groupId?: string;
 }): string {
   const sessionId = opts?.sessionId ?? originSessionId;
   insertRemoteBinding({
     sessionId,
     origin: opts?.origin ?? 'direct',
     nodeId: opts?.nodeId !== undefined ? opts.nodeId : WORKER_NODE,
-    groupId: opts?.groupId ?? 'g-1',
+    groupId: 'g-1',
     workspaceName: 'Test',
     remoteSessionId: opts?.remoteSessionId !== undefined ? opts.remoteSessionId : 'remote-s-1',
   });
@@ -1022,16 +1039,6 @@ describe('9c) 阶段四：绑定行过滤（gone / remoteSessionId null 不请�
     expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-live')).not.toBeNull();
   });
 
-  it('groupId 为空的绑定行（步 1 回填形态）零请求——空组 sessionId 载荷 hub 必拒，提前跳过', async () => {
-    seedRemoteBinding({ remoteSessionId: 'remote-s-empty', groupId: '' });
-    const calls: Array<{ groupId: string; sessionId: string }> = [];
-    await reconcileOnReconnect({
-      client: mkClient({ session: { calls, byRemoteSessionId: {} } }),
-      consumePorts: consumePorts().ports,
-    });
-    expect(calls).toEqual([]);
-  });
-
   it('RPC 失败 → 不抛、该绑定不清算本地行（下次重连再对账）', async () => {
     seedRemoteBinding();
     const keepId = seedSessionMirrorRow('remote-s-1', 'iv-s9-fail');
@@ -1042,5 +1049,23 @@ describe('9c) 阶段四：绑定行过滤（gone / remoteSessionId null 不请�
       }),
     ).resolves.toBeUndefined();
     expect(getHumanRequest(keepId)!.status).toBe('pending');
+  });
+});
+
+describe('9d) 阶段四：自身版本预检（自身过旧时 session.* 一个都不发——D6 不变量）', () => {
+  it('自身协议 1.15.0（不支持 minor 16）→ 阶段四零请求、零清算', async () => {
+    seedRemoteBinding();
+    const keepId = seedSessionMirrorRow('remote-s-1', 'iv-s9-old');
+    m.selfProtoVer = '1.15.0';
+    const calls: Array<{ groupId: string; sessionId: string }> = [];
+    await reconcileOnReconnect({
+      client: mkClient({ session: { calls, byRemoteSessionId: {} } }),
+      consumePorts: consumePorts().ports,
+    });
+
+    expect(calls).toEqual([]);
+    // 本地镜像行不清算（预检在枚举之前——整个阶段四跳过，清单拿不到）
+    expect(getHumanRequest(keepId)!.status).toBe('pending');
+    expect(humanEvents.some((e) => e.kind === 'expired')).toBe(false);
   });
 });

@@ -15,6 +15,13 @@ import type { InterventionAnswer, InterventionRecord, InterventionRequest, ViewF
 
 /** session.* 通道所需最低协议 minor（握手版本门四象限判定用）。 */
 export const SESSION_RPC_REQUIRED_MINOR = 15;
+/**
+ * session.interventions 所需最低协议 minor（重连对账阶段四的自身版本预检——自身
+ * 不支持时整个阶段四跳过，恢复「自身协议过旧时 session.* 一个都不发」的不变量，
+ * 验收缺陷 D6 同款口径）。hub METHOD_REQUIRED_MINOR 的四个 1.16 新方法
+ * （session.open / intervene / interventions / answer）都是 16。
+ */
+export const SESSION_INTERVENTIONS_REQUIRED_MINOR = 16;
 /** 会话发言正文字节上限（32 KiB，按 UTF-8 字节计）；超出由发送侧拒绝。 */
 export const SESSION_SEND_BODY_MAX = 32 * 1024;
 /** 远端会话发言正文校验的人话错误——空白正文（子节点应答器 bad_request 与主节点本机拒绝同文）。 */

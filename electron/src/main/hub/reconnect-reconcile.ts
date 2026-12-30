@@ -51,8 +51,8 @@
 // （同 delegation 多行形态免逐行重复 RPC，失败同样按 delegation 记忆跳过同行）。
 import { logger } from '../logger';
 import type { HubClient } from './client';
-import { TASK_RPC, type InterventionRecord, type TaskRecord } from './protocol';
-import { SESSION_RPC } from './session-wire';
+import { TASK_RPC, protocolSupports, PROTOCOL_VERSION, type InterventionRecord, type TaskRecord } from './protocol';
+import { SESSION_INTERVENTIONS_REQUIRED_MINOR, SESSION_RPC } from './session-wire';
 import { getDb } from '../storage/db';
 import { getTask } from '../storage/tasks/repo';
 import { getActiveRun } from '../storage/tasks/runs-repo';
@@ -310,6 +310,17 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
   }
 
   // ── 阶段四：会话键镜像对账（远端会话步 2，设计 §6.4，任务 B4）──
+  // 自身版本预检（与引擎 ownSupportsSessionRpc 同源——都读协议包的 PROTOCOL_VERSION，
+  // 验收缺陷 D6 的不变量「自身协议过旧时 session.* 一个都不发」）：session.interventions
+  // 是协议 1.16 的方法，自身过旧时整个阶段四跳过（零请求、一条 debug）——重连对账
+  // 不因它发出版本外的请求。
+  if (!protocolSupports(PROTOCOL_VERSION, SESSION_INTERVENTIONS_REQUIRED_MINOR)) {
+    logger.debug('重连对账：自身协议版本不支持 session.interventions（跳过会话键镜像对账）', {
+      ownProtoVer: PROTOCOL_VERSION,
+      requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
+    });
+    return;
+  }
   // 按绑定行（两种 origin）枚举，逐绑定向 hub 拉取该远端会话仍 pending 的干预请求：
   //   - pending → handleSessionInterventionMirror 补镜像（幂等键
   //     UNIQUE(origin_node_id, remote_id)，重复事件零重复行）
@@ -322,14 +333,7 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
   const remoteBindings = (() => {
     try {
       return listRemoteBindings().filter(
-        (b) =>
-          !b.gone &&
-          b.remoteSessionId !== null &&
-          b.nodeId !== null &&
-          // group_id 列 NOT NULL，但步 1 回填路径对无组绑定写过空串（引擎侧约定
-          // 空串 = 无组，remote-session-engine 同款判）——空组的 sessionId 载荷
-          // 会被 hub 拒，提前跳过省一次 RPC（单绑定失败只 debug 的口径不变）
-          b.groupId !== '',
+        (b) => !b.gone && b.remoteSessionId !== null && b.nodeId !== null,
       );
     } catch (err) {
       logger.warn('重连对账：远端会话绑定行枚举失败（跳过会话键对账，下次重连再对账）', {

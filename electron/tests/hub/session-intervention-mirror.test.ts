@@ -6,10 +6,11 @@
 //   1) 绑定行存在 → 落镜像人工请求行（字段逐一断言：delegationId null、
 //      remoteSessionRef = 对端会话 id、originNodeId = 绑定 nodeId、remoteId =
 //      interventionId）+ human:changed（kind='inserted'）推送
-//   2) 载荷缺省字段：payloadJson = JSON.stringify(null)、optionsJson null、
-//      deadlineAt null（brief 字段契约逐字）
+//   2) 载荷缺省字段：payloadJson / optionsJson / deadlineAt 落 SQL NULL（与任务键
+//      镜像同形——不是字符串 "null"；载荷自带 remote 键被剥除）
 //   3) 同一 interventionId 重复事件 → UNIQUE(origin_node_id, remote_id) 幂等，
-//      只有一行；同一 id 既有任务键镜像时以先落者为准（共用幂等键）
+//      只有一行（读侧判重守卫先行——零 warn；守卫缺失时 UNIQUE 冲突落 catch 的
+//      warn，由 warn 锁把守）；同一 id 既有任务键镜像时以先落者为准（共用幂等键）
 //   4) 绑定不存在（未知对端会话 id）→ 零行、不抛（logger.debug 收敛）
 //   5) 绑定行缺 nodeId（步 1 回填窗口）→ 零行不抛（origin_node_id 不可空——
 //      双 NULL 不幂等；nodeId 回填后由重连对账阶段四补镜像）
@@ -20,11 +21,12 @@
 // mock 边界（momo-test-rules #5）：只挂 human:changed sink spy；DB 真实
 // （reconnect-reconcile.test.ts 同款 AP_USER_DATA_DIR 临时库）。载荷入参走
 // handleSessionInterventionMirror 的 unknown 面——异形样本不需类型断言。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
+import { logger } from '../../src/main/logger';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { insertRemoteBinding } from '../../src/main/storage/sessions/remote-bindings';
@@ -177,13 +179,16 @@ describe('1) session.intervention → 绑定行存在 → 镜像落卡', () => {
 // ── 2) 幂等：同一 id 重复事件 → 只有一行 ─────────────────────────────────────
 
 describe('2) 同一 interventionId 重复事件 → UNIQUE 幂等只有一行', () => {
-  it('二次消费零重复行、零重复推送', async () => {
+  it('二次消费零重复行、零重复推送、零 warn（读侧判重守卫先行——守卫缺失时 UNIQUE 冲突落 catch 的 warn）', async () => {
     seedBinding();
+    const warnSpy = vi.spyOn(logger, 'warn');
     await handleSessionInterventionMirror(interventionPayload());
     await handleSessionInterventionMirror(interventionPayload());
 
     expect(listPendingBySession(localSessionId)).toHaveLength(1);
     expect(humanEvents).toHaveLength(1);
+    expect(warnSpy).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 
   it('同一 id 既有任务键镜像时以先落者为准（共用幂等键）', async () => {
