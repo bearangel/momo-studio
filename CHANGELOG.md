@@ -6,6 +6,20 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 远端会话 · 步 2「请求转发」+ 步 3「直接新建」（分支 `feat/remote-session-step2-step3`；hub 分支 `feat/session-1.16`〔协议 1.16.0，未发版〕；2026-12-30）
+
+取舍一句话：**hub 加两张表（`session_owners` 归属登记、`session_interventions` 待达请求），`session.*` 授权从单一委派账本改成「账本 ∪ 归属表」两源；子节点在任务键不可用时改走会话键 `session.intervene`，主节点按绑定行镜像落卡并经 `session.answer` 代答（带四种粒度——让 agent 可以无人值守）；直接新建 = 发起器「运行在」选节点 → 主进程 `session:createRemote` 翻译目标 → `session.open` → 本地建 `chat` 会话 + 直填 `remoteSessionId` 的 `direct` 绑定行**。依据 spec `docs/specs/2026-12-30-remote-session-step2-step3-design.md`（附录 A 裁定 C1–C14、附录 B 执行期裁定 E1–E14、§9 已知限制、§12 实施记录与门禁数字），计划 `docs/plans/2026-12-30-remote-session-step2-step3.md`；消费面矩阵 `.omo/feature-matrices/2026-12-30-remote-session-step2-step3.md`（gitignored）。
+
+**hub 0.7.9（本地分支，发版 / 部署由负责人定）**：协议 1.16.0——四个新方法 `session.open / intervene / interventions / answer`（门槛 minor 16，步 1 三方法仍 15）、两个事件 `session.intervention / interventionAnswered`、`InterventionAnswer.scope?`、`group.list` 成员带 `allowsView?`、`SessionOpenReq extends SessionFromNode`（hub 转发时把 `fromNodeId` 改写成调用方）；`SessionRouter` 两源授权（`AUTHORIZED_SQL` / `INTERVENTION_ANCHOR_SQL` 各带委派账本支与归属表支——只认登记的发起方、不要求现任组长、不看组模式；退组即收回）、`session.open` 转发（组长闸 → 成员闸 → 目标版本门 → 查看开关内存态预检〔未上报 = 不拒〕→ 结算挂起项后在应答写出前落归属行）、干预三方法（三态幂等、重投发库里的行、非 answered 回 `intervention_stale`、`answer` first-wins 且 `AND session_id`）。
+
+**studio 步 2**：协议镜像同步锁按 minor 拆面（1.16 面 pin ≥ 1.16 才跑）；`human_requests.remote_session_ref` 接进仓库；子节点会话键转发（`resolveTaskKey`：任务键优先，`submitted` / 终态归会话键；非 worker 执行早退；首发 / 重发先按自身版本预检；重连重发与补答）；主节点镜像落卡（`session-intervention-mirror.ts`：按绑定行落镜像行、`UNIQUE` 幂等、载荷 `remote` 键剥除）、会话键代答（`answerHumanRouted` 新分支 → `session.answer`；两条 forwarder 共用 `toInterventionAnswer`，`scope` 四字面量白名单）、重连对账阶段四（自身版本预检 → 每绑定 `session.interventions` → 补镜像 / 清算推 `human:changed`）。
+
+**studio 步 3**：`session:createRemote`（复核九句人话、本机定论排最前 → 目标翻译〔`agentSlug` / 团队 / 临时组队〕→ `session.open`〔超时 = 控制转发超时 + 引擎余量〕→ 单事务落库：会话行 + `direct` 绑定 + `agentsJson` + 触达，广播在提交后；hub 成功之前零本地写入）；删除 direct 会话先有界等待 `session.stop`（上限 5 秒、只对 direct 绑定、错误吞掉照删）；`identityOfInstance` 搬到零依赖叶子 `storage/sessions/member-identity.ts`；子节点 `open` 应答器（形状〔码元口径、`fromNodeId` fail-closed〕→ `acceptTasks` → `allowGroupView` → 同名工作空间 → 目标解析 → 建会话 → 登记所有者 → 应答；重依赖经 `RemoteSessionChildDeps` 串行预加载）；发起器「运行在」（`RunOnPicker` + `use-run-on-candidates`：候选 = 本机当组长 ∧ 在线 ∧ 协议 ≥ 1.16 ∧ `allowsView !== false` ∧ 已镜像当前工作空间，数据源自取三份快照、每次打开重拉；提示行、`menuitemradio` 选中态、键盘可达、内滚；store action 六参——第 5 参 hub 组 id、第 6 参本地组 id）。
+
+**执行期修订（评审查出的计划缺陷，设计附录 B）**：删除时的「尽力 stop」从 fire-and-forget 改为有界等待（原写法在生产里恒不生效——引擎 `stop` 在首个 await 后重读绑定行、删除同 tick 抹掉它）；`title` / `workspaceName` 上限按码元（计划写「字节」是笔误，hub `boundedStr` 是 `raw.length`）；重连对账阶段四补自身版本预检——恢复「自身过旧时 `session.*` 一个都不发」的不变量（全量套件里一条自 B4 起红的 D6 由 C1 的实现者撞到）；归组的 action 签名补第 6 参；`RUN_ON_REQUIRED_MINOR` 补主进程同值锁。**窗口期形态**（hub 0.7.9 已发、pin 未升）：发起器只有「本机」、`session:createRemote` 以「当前版本不支持在远端节点上新建会话，请升级」收口、会话键转发退回今天的本地等待里程碑、重连对账阶段四跳过并记一条 info——升 pin 后自动放行。
+
+门禁（2026-12-30）：studio 在 `7549e194` 上取数（先 `build`，两个 workspace 依次各跑一遍）——build / typecheck / lint 退 0；electron 884 文件 / 11286 用例〔881 文件 / 11262 用例通过，3 文件 / 24 用例跳过 = 20 条平台条件 + 同步锁 1.16 面 4 条；零失败〕；renderer 343 文件 / 5838 用例全绿；改动的 15 个 electron 测试文件手工 eslint 0；导入环锁 18/18；真实库只读核对前后一致。hub 在 `8472e54` 上——build / typecheck / lint / test 退 0；25 文件 / 528 用例全绿。**待负责人**：hub 0.7.9 的发版 / 部署与 studio pin 升级（`#v0.7.9`）最好同批落地（合并进 main ≠ 发版，pin 升级前别从 main 打 alpha 包）；D2 双节点真机验收与整分支终审（进行中，结果回填设计稿 §12）；Windows 实机与真实模型未验。
+
 ## [未发布] — 会话底部整宽渐变透明区域（分支 `feat/session-bottom-gradient`，合并 `670c4989`；2026-12-29 / 30）
 
 悬浮输入框上线后负责人追加：输入框所在的**整个宽度区域**做透明 / 渐变，输入卡片本身保持不透明，消息列表滚动时可进入该区域；在 A 渐变 / B 全透明 / C 毛玻璃中选 A。依据 spec `docs/specs/2026-12-25-session-floating-composer-design.md` §8（8.4 为验收反馈修订）。取舍：「**输入框所在的整个宽度区域做 70%→90% 渐变透明、上下各外扩 16px，输入卡片本身保持不透明；消息列表滚到输入卡片后方**」

@@ -94,7 +94,7 @@ git commit -m "feat(hub): 协议 1.16.0——session.open / intervene / interven
     - 「平行组 → `forbidden`」；「组员 `protoVer` 1.15 → `node_unsupported` 且不转发」；「组员离线 → `node_offline` 且 `session_owners` 零行」
     - 「组员回失败（`ok:false`）→ `session_owners` 零行」
     - 「`viewConsentOf(target) === false` → `forbidden`、零转发」（`SessionRouter` 构造时注入 `viewConsentOf: (id) => id === w.nodeId ? false : undefined`）；「返回 `undefined`（未上报）→ 照常转发」
-    - 「形状：`members` 9 人 / 两个队长 / `workspaceName` 256 字节 / `title` 201 字节 → `bad_request`，零转发」
+    - 「形状：`members` 9 人 / 两个队长 / `workspaceName` 256 字符 / `title` 201 字符 → `bad_request`，零转发」（上限按码元计——执行期订正：计划原稿写「字节」，hub `boundedStr` 实为 `raw.length`）
   - `session-intervention.test.ts`（先 `session.open` 建好归属行，或直接 `db.exec` 插一行 `session_owners`）：
     - 「组员 `session.intervene` → `session_interventions` 落 `pending`；组长在线收到事件 `session.intervention { sessionId, intervention }`，应答 `{ accepted:true, delivered:true }`」
     - 「组长离线 → `delivered:false`，行仍 `pending`；组长重连后 `session.interventions { groupId, sessionId }` 列出它」
@@ -303,7 +303,7 @@ Expected: PASS
   - 「`{ team: { members:[{name:'甲',isLeader:true},{name:'乙',isLeader:false}] } }` → `createChatSession` 收到 `{ type:'members', instanceIds:[…], leaderInstanceId: 甲的实例 }`」
   - 「工作空间不存在 → `not_found`「工作空间「X」不存在」、零建会话」；「slug 解析不到 → `not_found`「智能体「X」不可用」」；「成员名解析不到 → `not_found`」；「两个队长 / 零队长 → `bad_request`」
   - 「`acceptTasks` 假 → `forbidden`」；「`allowGroupView` 假 → `forbidden` 且零建会话」
-  - 「`title` 201 字节 / `workspaceName` 256 字节 / `members` 9 人 → `bad_request`」
+  - 「`title` 201 字符 / `workspaceName` 256 字符 / `members` 9 人 → `bad_request`」（上限按码元计、与 hub `boundedStr` 同口径——执行期订正：计划原稿写「字节」是控制者笔误，按字节的实现被 C2 评审判 Important、修复轮改回码元并补中文边界用例）
   - `session-server-ports.test.ts`：「`loadRemoteSessionChildDeps` 后新端口可用；未加载时调 `createChatSession` 抛『远端会话子节点依赖未加载』」；「`session-server-ports.ts` 与 `session-server.ts` 不静态 import `im/session-ops` / `hub/delegation-ports` / `workspace/*`」（源码读取型断言）。
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -372,4 +372,14 @@ Expected: PASS
 
 ## 执行期核对
 
-（执行时回填：与计划的出入、评审发现与修复、门禁数字。）
+（2026-12-30 回填；逐条裁定与每轮评审结果见台账 `.superpowers/sdd/2026-12-30-remote-session-step2-step3/progress.md` 与设计稿附录 B / §12。）
+
+**任务与提交**：A1 `c68fdde` + 控制者补丁 `ee3c7da`；A2 `3abcebd` + 修复轮 `94e873e` + `8472e54`；B1 `f6fbfabd` + `3027b87a` / `c5ee4e24`；B2 `d7bf2507`；B3 `b25f206c` + 小修 `c4c0a43a`；B4 `5ebbad6d` + 修复轮 `3a6e492c` / `7cfe21cb`；C1 `336e6ad0` + 修复轮 `3e661d53`；C2 `de26b288` + 修复轮 `b8696242`；C3 `1f7b80cd` + 修复轮 `7549e194`；跨文件 Minor 清扫波 `0e298e38` + `b0855922`；D1 文档回填（本提交）。三次撞「5 小时使用上限」中断（B4 与 A2 修复轮、C2、B4 复审），现场核对后续做、无半成品丢失。
+
+**与计划的出入**（设计附录 B）：E3 上限按码元（本计划 :97 / :306 的「字节」是笔误，已就地改准）；E4 会话键两个端口做成可选成员、生产实现单点 `wireSessionKeyBridgePorts`、由 B4 在 `hub/index.ts` 展开（B3 与 B4 之间生产上会话键路径静默——合入前 B4 必到）；E5 删除 direct 会话的「尽力 stop」改有界等待 5 秒后再删、只对 direct 绑定（任务书的「不等待」在生产里恒不生效）+ `session:createRemote` 本地四步写入单事务；E7 发起器 store action 加第 6 参 `localGroupId`（任务书签名的缺陷：第 5 参是 hub 组 id）；E8 `RUN_ON_REQUIRED_MINOR` 补主进程同值锁；E9 `fromNodeId` fail-closed、建会与登记不做事务补偿；E10 / E11 重连对账阶段四与子节点 `session.intervene` 首发 / 重发补自身版本预检（D6 不变量；B4 修复轮 2）；E12 `answeredBy` 恢复必填（任务书写成可选是笔误）；E14 `SESSION_INTERVENTIONS_REQUIRED_MINOR` 新常量、`SESSION_OPEN_REQUIRED_MINOR` 留在 `remote-session-open.ts`。
+
+**评审结果**：A1 Approved；A2 Needs fixes → 修复轮 1 全部 ADDRESSED；B1 / B2 Approved；B3 Approved（12 Minor，11 条补做）；B4 Needs fixes → 两轮全部 ADDRESSED；C1 Needs fixes（1 Critical / 2 Important）→ 全部 ADDRESSED；C2 Needs fixes（1 Important）→ 全部 ADDRESSED；C3 Needs fixes（2 Important）→ 全部 ADDRESSED；Minor 清扫波 Approved。
+
+**门禁**（设计稿 §12.3）：studio 在 `7549e194` 上 build / typecheck / lint 0、electron 884 文件 / 11286 用例零失败（24 跳过）、renderer 343 文件 / 5838 用例全绿、导入环锁 18/18、真实库只读核对一致；hub 在 `8472e54` 上 build / typecheck / lint / test 0、25 文件 / 528 用例全绿。
+
+**D2 双节点真机验收**：〔待执行后回填〕。**整分支终审**：〔待执行后回填〕。

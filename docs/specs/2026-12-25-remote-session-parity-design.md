@@ -390,6 +390,8 @@ remote?: {
 
 ### 7.8 第二步：远端回合里的人工请求
 
+> **已实施（2026-12-30 加注）**——现行设计以 `docs/specs/2026-12-30-remote-session-step2-step3-design.md` §6 / §4 为准（在本稿基础上修订过：会话键的授权锚是 hub 新增的 `session_owners` 归属表，授权 = 委派账本 ∪ 归属表；待达请求落 hub 表；代答带四种粒度；协议门槛 1.16）。本小节保留为原始设想。
+
 **为什么必须有**：任务结束后接着聊的那几轮、以及直接新建的会话，都没有活动任务。智能体请求授权或提问时，今天的转发桥要求 `task.delegationId` 非空（`remote-intervene-bridge.ts` 的 `sendIntervene`），请求只会落在子节点上，主节点看到的是干等。
 
 **子节点**：`human_requests` 落行时，若没有任务键转发可用（行没有 `task_id`，或任务已终态）且会话在 `session_remote_owners` 里 → `session.intervene { ownerNodeId, sessionId, intervention }`。hub 不可达 → 降级为本地等待并落里程碑（沿用今天「干预桥降级：请求转本地等待」的做法）；组长不在线由 hub 留在待达清单里。子节点自己重连时，对远端会话里仍 pending 的请求重发一次（幂等键 `remote_id`）。
@@ -403,6 +405,8 @@ remote?: {
 验收类请求（acceptance）不在范围内——普通对话没有验收。
 
 ### 7.9 第三步：直接新建入口
+
+> **已实施（2026-12-30 加注）**——现行设计以 `docs/specs/2026-12-30-remote-session-step2-step3-design.md` §5 为准。本小节的候选条件（协议 ≥ 1.15、打开时现拉 `view.workspaces`）已修订为「在线 ∧ 协议 ≥ 1.16 ∧ `allowsView !== false` ∧ 已在本机镜像登记当前工作空间」；授权锚定为 `session.open` 成功时 hub 登记的发起方（`session_owners`）。本小节保留为原始设想。
 
 - 发起器过滤条右侧加「运行在」选择（定值见 §9），默认「本机」，每次打开都重置、不记住上次的选择（远端运行花的是另一台机器的资源，每次都要显式选）。
 - 候选 = 自己担任组长的 leader-follower 组里，同时满足四条的组员节点：在线；hub 协议 ≥ 1.15；该节点协议 ≥ 1.15（`memberProtoVerOf`，`group.list` 成员 hello 上报）；对端有与当前工作空间同名的工作空间（打开选择器时现拉 `view.workspaces`，拉不到按无候选处理）。不满足的不列出。
@@ -539,6 +543,8 @@ remote?: {
 | 12 | 系统卡文案 | 「任务已完成 · 验收通过」为示意，落地时沿用现有里程碑文案 |
 
 ## 10. 落地步骤
+
+> 2026-12-30 加注：步 1（本稿）、hub 1.15 配套（`2026-12-27-remote-session-hub-1.15-design.md`）、步 2「请求转发」与步 3「直接新建」（`2026-12-30-remote-session-step2-step3-design.md`）均已实施；各步的现行行为以对应设计稿为准。
 
 三步 studio 侧 + 一步 hub 侧。每步独立可验收。
 

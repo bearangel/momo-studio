@@ -319,6 +319,8 @@ SELECT 1 FROM delegations d
 
 ## 9. 已知限制与待负责人
 
+- **步 2 / 步 3 已实施（2026-12-30 加注）**：`session.open / intervene / interventions / answer` 与两个事件已加到 hub 本地分支 `feat/session-1.16`（协议 1.16.0，未发版）；下面「`session.open`（步 3）的授权锚未定」自此有了答案——`session.open` 成功时 hub 把发起方登记进 `session_owners`，两源授权 = 委派账本 ∪ 归属表（只认登记的发起方、不要求现任组长、不看组模式）。见 `docs/specs/2026-12-30-remote-session-step2-step3-design.md` §4。
+
 - **发版与 pin**：hub 0.7.8 的版本号提交、tag、推送、发包，以及 studio `electron/package.json` 的 pin 升级（`#v0.7.8`）——负责人。pin 升级后 `session-wire-sync.test.ts` 自动生效；之后可按步 1 设计 §10「收尾」把镜像切成协议包导出。
 - **WS 上限 1 → 4 MiB 是安全参数变化**：hub 的内存上限从「每条消息 1 MiB」变成「4 MiB」；只有已认证节点能连。请负责人知悉，不同意的话出路是 studio 把页预算降到 1 MiB 以下（往返翻倍）。
 - **退组 / 组解散即收回访问**是按最小权限做的裁定：离开组之后主节点留着自己已同步的副本可读，但不能再拉、不能再发。若希望「委派关系存续期间仍可访问」，改 §5.2 的 SQL 去掉两个存在性判断即可。
