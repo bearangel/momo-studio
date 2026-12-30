@@ -429,6 +429,9 @@ export function SessionLauncher({
   // 远端会话步 3：「运行在」选中节点（null = 本机）。默认「本机」、每次打开都重置（§5.1）——
   // 重置在 open 由 false 变 true 的 effect 里做（不在渲染期）
   const [runOn, setRunOn] = useState<RunOnCandidate | null>(null);
+  // 「运行在」菜单开着（RunOnPicker 上报）：开着时发起器的全局键盘完全让位——Tab / ↑↓
+  // 不再被切分段 / 移列表行拿走，键盘用户才能进菜单项（修复轮 1）
+  const [runOnMenuOpen, setRunOnMenuOpen] = useState(false);
 
   // 「运行在」候选：仅在发起器打开且 create 模式时现取（关闭 / switch 传 null = 不发请求、
   // 状态回到空）——发起器是常驻挂载组件，不给它挂着常开的后台轮询
@@ -682,7 +685,16 @@ export function SessionLauncher({
         //（nodeId / groupId 取自候选，主进程复核）；失败原话显示在错误行、面板不关
         let ok: boolean;
         if (runOn !== null) {
-          ok = await createRemoteSession(workspaceId, trimmedTitle, target, runOn.nodeId, runOn.groupId);
+          // 第 6 参 = 本地归组（分组右键入口的 targetGroupId；第 5 参是 hub 组 id，两套不同）。
+          // 缺它时分组右键建会 + 选远端节点的组合下，面板显示「将归入分组：X」而会话不进组
+          ok = await createRemoteSession(
+            workspaceId,
+            trimmedTitle,
+            target,
+            runOn.nodeId,
+            runOn.groupId,
+            targetGroupId ?? undefined,
+          );
         } else if (targetGroupId) {
           ok = await createCollabSession(workspaceId, trimmedTitle, target, targetGroupId);
         } else {
@@ -788,9 +800,10 @@ export function SessionLauncher({
     [workspaceId, loadTeams],
   );
 
-  // 键盘导航与快捷键（TeamDialog 打开时完全让位，确保 Esc 层级正确）
+  // 键盘导航与快捷键（TeamDialog 打开时完全让位，确保 Esc 层级正确；「运行在」菜单开着时
+  // 同样完全让位——Tab / ↑↓ 归菜单的焦点移动，键盘用户才能进菜单项）
   useEffect(() => {
-    if (!open || teamDialogOpen) return;
+    if (!open || teamDialogOpen || runOnMenuOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent): void => {
       if (e.isComposing) return;
@@ -876,6 +889,7 @@ export function SessionLauncher({
   }, [
     open,
     teamDialogOpen,
+    runOnMenuOpen,
     onClose,
     isSearching,
     tab,
@@ -1199,6 +1213,7 @@ export function SessionLauncher({
                 workspaceName={workspace?.name ?? ''}
                 value={runOn}
                 onChange={setRunOn}
+                onMenuOpenChange={setRunOnMenuOpen}
               />
             </div>
           )}

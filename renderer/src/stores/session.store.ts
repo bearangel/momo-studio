@@ -311,8 +311,10 @@ interface SessionState {
    * 里新建会话（经 hub 的 session.open）。nodeId / groupId 取自「运行在」候选，主进程复核；
    * 复核不通过 / hub 请求失败 reject（人话原话）→ error 写入并返回 false，零落库。
    * 成功路径与 createCollabSession 同形（activateNewSession → selectSession → 归组 →
-   * revealSessionId）；本地归组组 id 只取 pendingCreateGroupId（第 5 参 groupId 是 hub 组 id，
-   * 不参与本地归组）。
+   * revealSessionId）。本地归组组 id 取 localGroupId ?? pendingCreateGroupId（与
+   * createCollabSession 的 groupId ?? pending 同形）：localGroupId 是本地会话分组的 id
+   * （分组右键「新建会话…」入口的 targetGroupId），第 5 参 groupId 是 hub 组 id、不参与
+   * 本地归组——两套组 id 位置相邻，不要混。
    */
   createRemoteSession: (
     workspaceId: string,
@@ -320,6 +322,7 @@ interface SessionState {
     target: CollabTarget,
     nodeId: string,
     groupId: string,
+    localGroupId?: string,
   ) => Promise<boolean>;
   /**
    * 空会话原地更换目标（spec 2026-12-14 §4.2）：
@@ -1018,9 +1021,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   // 远端会话步 3（设计 2026-12-30 §5.2）：与 createCollabSession 同形的远端新建——
   // IPC 换 session.createRemote（nodeId / groupId 由主进程复核），本地收尾（激活 /
   // selectSession / 归组 / reveal）一致；失败人话写 error 回 false，零落库
-  createRemoteSession: async (workspaceId, title, target, nodeId, groupId) => {
+  createRemoteSession: async (workspaceId, title, target, nodeId, groupId, localGroupId) => {
     set({ error: null });
-    const targetGroup = get().pendingCreateGroupId;
+    // 归组与 createCollabSession 同形：显式本地组优先，缺省回落 pendingCreateGroupId
+    const targetGroup = localGroupId ?? get().pendingCreateGroupId;
     try {
       const session = await ipc.session.createRemote(workspaceId, title, target, nodeId, groupId);
       // 最近使用与 createCollabSession 同口径（统一发起器建会写入；记录的是目标班底，

@@ -14,7 +14,7 @@
 //  12. 「运行在」选择（远端会话 · 步 3）：create 模式渲染 / switch 不渲染、菜单候选、
 //      提示行（定值 10）、关闭重开回「本机」、远端提交分支（createRemoteSession）与失败错误行
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
@@ -1284,7 +1284,7 @@ function stubMirrorsWithCandidates(): { mirrors: Array<Record<string, unknown>> 
 async function openMenuAndPick(nodeName: string): Promise<void> {
   fireEvent.click(screen.getByTestId('launcher-run-on'));
   const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
-  fireEvent.click(within(m).getByRole('menuitem', { name: nodeName }));
+  fireEvent.click(within(m).getByRole('menuitemradio', { name: nodeName }));
 }
 
 describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
@@ -1318,10 +1318,10 @@ describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
     const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
     expect(within(m).getByRole('menuitemradio', { name: '本机' })).toHaveAttribute('aria-checked', 'true');
     expect(within(m).getByText('子节点 · 已镜像「测试工作空间」')).toBeInTheDocument();
-    expect(within(m).getByRole('menuitem', { name: '办公机' })).toBeInTheDocument();
-    expect(within(m).getByRole('menuitem', { name: '家里台式机' })).toBeInTheDocument();
+    expect(within(m).getByRole('menuitemradio', { name: '办公机' })).toBeInTheDocument();
+    expect(within(m).getByRole('menuitemradio', { name: '家里台式机' })).toBeInTheDocument();
 
-    fireEvent.click(within(m).getByRole('menuitem', { name: '办公机' }));
+    fireEvent.click(within(m).getByRole('menuitemradio', { name: '办公机' }));
 
     // 按钮进选中态文案 + 提示行（定值 10 文案逐字）
     await waitFor(() => {
@@ -1372,10 +1372,35 @@ describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
         { type: 'agent', instanceId: 'inst-1' },
         'node-b',
         'g-hub',
+        // 无分组右键入口：第 6 参（本地归组）为 undefined，store 回落 pendingCreateGroupId
+        undefined,
       );
     });
     expect(createCollabSession).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('分组右键入口（targetGroupId）下选远端节点提交 → createRemoteSession 第 6 参带本地组 id（建成后归该组）', async () => {
+    const onClose = vi.fn();
+    render(<SessionLauncher open targetGroupId="grp-1" onClose={onClose} />);
+
+    await openMenuAndPick('办公机');
+    await waitFor(() => {
+      expect(screen.getByTestId('launcher-run-on')).toHaveTextContent('运行在：办公机');
+    });
+    fireEvent.click(screen.getByTestId('launcher-row-agent:inst-1'));
+
+    await waitFor(() => {
+      expect(createRemoteSession).toHaveBeenCalledWith(
+        'ws-1',
+        undefined,
+        { type: 'agent', instanceId: 'inst-1' },
+        'node-b',
+        'g-hub',
+        // 第 6 参 = 本地会话分组的 id（与第 5 参的 hub 组 id g-hub 是两套）
+        'grp-1',
+      );
+    });
   });
 
   it('远端发起失败 → 错误行显示 store 的 error、面板不关（可改选重试）', async () => {
@@ -1400,14 +1425,74 @@ describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
     expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
   });
 
-  it('候选为空（hub 版本过旧 / 无已镜像节点）→ 菜单只有「本机」、无分组头', async () => {
-    hubStub.groupList.mockResolvedValue({ groups: [] });
+  /**
+   * 等「运行在」hook 的三份取数落定（groupList 是 hook 里最后一份 await；先渲染空候选，
+   * 落定后才进终态）——不等落定就断言「只有本机」会在「加载中」的空候选上空转（修复轮 1 ⑥）。
+   * groups 应答经延迟 resolve 精确控制落定时机，render 在这里做。
+   */
+  async function renderAndSettleGroups(groups: { groups: Array<Record<string, unknown>> }): Promise<void> {
+    let resolveGroups!: (v: { groups: Array<Record<string, unknown>> }) => void;
+    hubStub.groupList.mockImplementation(
+      () => new Promise<{ groups: Array<Record<string, unknown>> }>((res) => { resolveGroups = res; }),
+    );
     render(<SessionLauncher open onClose={() => {}} />);
+    await waitFor(() => expect(hubStub.groupList).toHaveBeenCalled());
+    await act(async () => {
+      resolveGroups(groups);
+    });
+  }
+
+  it('候选为空（hub 无已镜像节点）→ 取数落定后菜单只有「本机」、无分组头', async () => {
+    await renderAndSettleGroups({ groups: [] });
 
     fireEvent.click(screen.getByTestId('launcher-run-on'));
     const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
     expect(within(m).getByRole('menuitemradio', { name: '本机' })).toBeInTheDocument();
     expect(within(m).queryByText(/已镜像/)).not.toBeInTheDocument();
-    expect(within(m).queryAllByRole('menuitem')).toHaveLength(0);
+    expect(within(m).queryByText('办公机')).not.toBeInTheDocument();
+    // 按 role 数：整个菜单只有「本机」一个 menuitemradio
+    expect(within(m).queryAllByRole('menuitemradio')).toHaveLength(1);
+  });
+
+  it('版本门：clientProtoVer 1.15.0（自身 < 1.16）→ 候选为空、菜单只有「本机」（组与镜像齐全也不列）', async () => {
+    hubStub.getStatus.mockResolvedValue({ ...RUN_ON_STATUS, clientProtoVer: '1.15.0' });
+    // 组清单与镜像登记都是齐全候选——只有版本门能拦住它，区分于上一条的「hub 无候选」
+    await renderAndSettleGroups(stubGroupsWithCandidates());
+
+    fireEvent.click(screen.getByTestId('launcher-run-on'));
+    const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+    expect(within(m).getByRole('menuitemradio', { name: '本机' })).toBeInTheDocument();
+    expect(within(m).queryByText(/已镜像/)).not.toBeInTheDocument();
+    expect(within(m).queryByText('办公机')).not.toBeInTheDocument();
+    expect(within(m).queryAllByRole('menuitemradio')).toHaveLength(1);
+  });
+
+  it('「运行在」菜单开着时发起器的全局键盘让位——Tab 不切分段、↑↓ 移菜单焦点；收起后恢复', async () => {
+    render(<SessionLauncher open onClose={() => {}} />);
+    // 键从搜索框派发（键盘用户的真实路径：焦点在输入框上按键，事件冒泡到发起器挂
+    // window 的全局处理器——直接在 window 上派发的合成事件 target 不是 Element，
+    // 会撞上「targetEl === titleInputRef.current 两侧皆 null」的既有形态）
+    const input = screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…');
+    fireEvent.click(screen.getByTestId('launcher-run-on'));
+    const m = await waitFor(() => {
+      const el = screen.getByTestId('launcher-run-on-menu');
+      // 先等候选落地（异步取数菜单）
+      expect(within(el).getByRole('menuitemradio', { name: '办公机' })).toBeInTheDocument();
+      return el;
+    });
+
+    // 菜单开着：Tab 不切分段（发起器 keydown 早退，默认分段「推荐」不动）
+    fireEvent.keyDown(input, { key: 'Tab' });
+    expect(screen.getByRole('radio', { name: '推荐' })).toHaveAttribute('aria-checked', 'true');
+
+    // ↑↓ 归菜单：移的是菜单项焦点（展开已聚焦「本机」，↓ 到「办公机」）
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(within(m).getByRole('menuitemradio', { name: '办公机' }));
+
+    // 对照：收起菜单后 Tab 恢复切分段（推荐 → 团队）——让位只在菜单开着期间
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByTestId('launcher-run-on-menu')).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Tab' });
+    expect(screen.getByRole('radio', { name: /团队/ })).toHaveAttribute('aria-checked', 'true');
   });
 });

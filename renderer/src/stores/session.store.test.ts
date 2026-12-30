@@ -1439,6 +1439,39 @@ describe('session.store — createRemoteSession（远端会话 · 步 3 直接�
     expect(st.error).toBeNull();
   });
 
+  it('显式本地组（第 6 参）→ moveToGroup 用它，pendingCreateGroupId 残留非 null 时显式参优先', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    // pendingCreateGroupId 故意残留非 null：显式第 6 参必须压过它（优先级锁）
+    useSessionStore.getState().setPendingCreateGroupId('g-2');
+    mockApi.session.list.mockResolvedValueOnce([
+      { ...MOCK_COLLAB_SESSION, groupId: 'g-1', groupName: '一组' },
+    ]);
+
+    const ok = await useSessionStore.getState().createRemoteSession(
+      'ws-a',
+      undefined,
+      { type: 'agent', instanceId: 'inst-1' },
+      'node-b',
+      'g-hub',
+      'g-1',
+    );
+
+    expect(ok).toBe(true);
+    // createRemote 仍只带五个参数（第 6 参是本地归组，不进远端 IPC）
+    expect(mockApi.session.createRemote).toHaveBeenCalledWith(
+      'ws-a',
+      undefined,
+      { type: 'agent', instanceId: 'inst-1' },
+      'node-b',
+      'g-hub',
+    );
+    // 归组用显式本地组（g-1），不是残留的 pendingCreateGroupId（g-2）
+    expect(mockApi.session.moveToGroup).toHaveBeenCalledWith('sess-collab', 'g-1');
+    expect(
+      useSessionStore.getState().sessions.find((s) => s.id === 'sess-collab')?.groupId,
+    ).toBe('g-1');
+  });
+
   it('title 透传（undefined = 动态命名占位起步）', async () => {
     await useSessionStore.getState().loadSessions('ws-a');
     await useSessionStore.getState().createRemoteSession(

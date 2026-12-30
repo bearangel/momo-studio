@@ -22,8 +22,10 @@ import { groupListWithTimeout } from './hub-snapshot';
 
 /**
  * 「运行在」要求的最低协议 minor（协议 1.16 的 session.open 面；与主进程
- * remote-session-open.ts 的 SESSION_OPEN_REQUIRED_MINOR 同值——渲染层不能 import
- * electron 侧模块，两侧各持一份、由评审核对）。
+ * remote-session-open.ts 的 SESSION_OPEN_REQUIRED_MINOR、session-wire.ts 的
+ * SESSION_INTERVENTIONS_REQUIRED_MINOR 同值——渲染层不能 import electron 侧模块，
+ * 两侧各持一份，由 use-run-on-candidates.test.ts 的「版本门槛同值锁」读两份源码
+ * 把字面量钉在一起（照 lib/remote-session.test.ts 整分支终审修复波 S13 的先例）。
  */
 export const RUN_ON_REQUIRED_MINOR = 16;
 

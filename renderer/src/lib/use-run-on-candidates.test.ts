@@ -9,8 +9,11 @@
 //     groupList 短超时），先渲染空数组；任一份失败按该份缺省收敛空候选（不抛未处理拒绝）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { HubGroupInfo, HubGroupMember, HubMirrorRegistryRow, HubStatus } from '../ipc/types';
-import { filterRunOnCandidates, useRunOnCandidates } from './use-run-on-candidates';
+import { filterRunOnCandidates, useRunOnCandidates, RUN_ON_REQUIRED_MINOR } from './use-run-on-candidates';
 
 // ── 夹具 ──
 
@@ -285,5 +288,29 @@ describe('useRunOnCandidates', () => {
     expect(mockApi.hub.groupList).not.toHaveBeenCalled();
     expect(result.current.candidates).toEqual([]);
     expect(result.current.loaded).toBe(false);
+  });
+});
+
+describe('与主进程的版本门槛同值锁（源码读取型，照 lib/remote-session.test.ts S13 先例）', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const read = (rel: string): string => readFileSync(path.join(here, rel), 'utf8');
+
+  // RUN_ON_REQUIRED_MINOR 此前「两侧各持一份、由评审核对」——对手是主进程两处 1.16 门槛常量。
+  // 一边升了另一边不跟，就是「渲染层列得出候选、主进程复核拒绝」（或反过来）。读三份源码的
+  // 字面量比对，并核对与导入值一致（防「源码里一个数、导出的是另一个」的改法）。
+  it('RUN_ON_REQUIRED_MINOR 与主进程 SESSION_OPEN_REQUIRED_MINOR / SESSION_INTERVENTIONS_REQUIRED_MINOR 是同一个数字', () => {
+    const openSrc = read('../../../electron/src/main/hub/remote-session-open.ts');
+    const openMatch = /export const SESSION_OPEN_REQUIRED_MINOR = (\d+);/.exec(openSrc);
+    expect(openMatch, 'remote-session-open.ts 里找不到 SESSION_OPEN_REQUIRED_MINOR 的字面量').not.toBeNull();
+    const wireSrc = read('../../../electron/src/main/hub/session-wire.ts');
+    const wireMatch = /export const SESSION_INTERVENTIONS_REQUIRED_MINOR = (\d+);/.exec(wireSrc);
+    expect(wireMatch, 'session-wire.ts 里找不到 SESSION_INTERVENTIONS_REQUIRED_MINOR 的字面量').not.toBeNull();
+    const ownSrc = readFileSync(path.join(here, 'use-run-on-candidates.ts'), 'utf8');
+    const ownMatch = /export const RUN_ON_REQUIRED_MINOR = (\d+);/.exec(ownSrc);
+    expect(ownMatch, 'use-run-on-candidates.ts 里找不到 RUN_ON_REQUIRED_MINOR 的字面量').not.toBeNull();
+    expect(Number(ownMatch![1])).toBe(Number(openMatch![1]));
+    expect(Number(ownMatch![1])).toBe(Number(wireMatch![1]));
+    // 与导入值一致
+    expect(RUN_ON_REQUIRED_MINOR).toBe(Number(openMatch![1]));
   });
 });
