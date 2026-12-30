@@ -28,7 +28,7 @@ import { applyMirrorSnapshot } from './mirror-applier';
 import { bridgeGroupChanged, createGroupClient, pickWorkstationFromGroups } from './groups';
 import type { HubResponderResult } from './client';
 import { createDelegationRunner, type AssignedTaskEvent, type DelegationRunner } from './delegation-runner';
-import { sessionWaitingProduct, wireDelegationRunnerPorts } from './delegation-ports';
+import { sessionWaitingProduct, wireDelegationRunnerPorts, wireSessionKeyBridgePorts } from './delegation-ports';
 import { TASK_ANSWER_WIRE, EVT_CONTINUED } from './delegation-wire';
 import { handleTaskAnswerRequest, type TaskAnswerPorts } from './delegation-answer';
 import { grantWriteDirs } from '../sandbox/write-grant';
@@ -60,6 +60,10 @@ import {
   handleTaskSubmittedMirror,
   type WorkerTerminalConsumePorts,
 } from './remote-intervene-bridge';
+import {
+  handleSessionInterventionAnsweredMirror,
+  handleSessionInterventionMirror,
+} from './session-intervention-mirror';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { reconcileOnReconnect } from './reconnect-reconcile';
 import { createMirrorRegistry, type MirrorRegistryRow } from './mirror-registry';
@@ -67,7 +71,7 @@ import { ViewServer } from './view-server';
 import { createHubViewSettingsStore, type HubViewSettings } from './view-settings';
 import { VIEW_WIRE } from './view-wire';
 import { VIEW_RPC } from './protocol';
-import { SESSION_RPC } from './session-wire';
+import { SESSION_RPC, SESSION_EVENT_NAMES } from './session-wire';
 import { createSessionServer } from './session-server';
 import {
   bootRemoteSessionChildSide,
@@ -315,7 +319,8 @@ function ensureViewServer(): ViewServer {
   return viewServer;
 }
 
-// 远端会话应答器模块级单例（session.* 三方法）：无内存态，ports 每次取用现读设置。
+// 远端会话应答器模块级单例（session.* 七方法——步 1 三方法 + 协议 1.16 四方法）：
+// 无内存态，ports 每次取用现读设置。
 let sessionServer: ReturnType<typeof createSessionServer> | null = null;
 
 function ensureSessionServer(): ReturnType<typeof createSessionServer> {
@@ -575,7 +580,8 @@ async function handleHubRequest(req: RequestEnvelope): Promise<HubResponderResul
   if ((Object.values(VIEW_RPC) as readonly string[]).includes(req.method)) {
     return ensureViewServer().handleViewRequest(req);
   }
-  // session.* 三方法（远端会话 · 步 1，设计附录 B2）：子节点是正本的会话应答器。
+  // session.* 七方法（远端会话步 1 三方法 + 协议 1.16 四方法，设计附录 B2）：子节点
+  // 是正本的会话应答器。
   // 分发前先等启动期重依赖预加载（幂等；请求早于预加载完成时在此等它）。预加载失败则
   // 这里的 await 直接 reject，由 client.ts 的应答分发（dispatchRequest 的 catch）收成
   // `internal: 节点处理失败: …` 的错误应答——走不到下面的应答器与端口实现；失败会清掉
@@ -741,6 +747,23 @@ function startClient(
         // S9（A4）：镜像行经组清单解析工作站段（失败降级 null——桥内自吞）
         if (evt.method === EVT.taskIntervention) void handleTaskInterventionMirror(evt.payload, originMirrorPorts);
         else void handleTaskSubmittedMirror(evt.payload, originMirrorPorts);
+        return;
+      }
+      if (evt.method === SESSION_EVENT_NAMES.intervention) {
+        // 发起方镜像消费（远端会话步 2，设计 §6.2，任务 B4）：hub 定向→本机所有者
+        // （对端会话键干预登记后通知）→ session-intervention-mirror 按绑定行反查
+        // 本地会话落镜像人工请求卡（幂等键 UNIQUE(origin_node_id, remote_id)，与
+        // 任务键镜像共用）。断连窗口沿 S3/S4 口径：onEvent 只在 online 后触发——
+        // 错过的事件由重连对账阶段四兜底。
+        void handleSessionInterventionMirror(evt.payload);
+        return;
+      }
+      if (evt.method === SESSION_EVENT_NAMES.interventionAnswered) {
+        // 主节点不是 session.answer 的答复面（答复经 answerHumanRouted 会话键分支
+        // 本地收口，hub 把 interventionAnswered 定向给执行节点）——此分支只在异常
+        // 路径可达（防御性收敛，设计 §6.2「今天不会发生」）：载荷带 sessionId 时
+        // 按绑定行反查本地镜像行，仍 pending 则 tryAnswer（不注入不唤醒）。
+        handleSessionInterventionAnsweredMirror(evt.payload);
         return;
       }
       // ── leader 侧委派事件桥（M2e T12）：hub 定向→本机 leader 的账本迁移与进度拍，
@@ -1042,6 +1065,14 @@ function ensureRemoteInterveneBridge(): void {
   const handler = createRemoteInterveneHandler({
     clientGetter: () => client,
     selfNodeId: () => configStore().read()?.nodeId ?? null,
+    // 会话键端口（远端会话步 2，任务 B4 接线）：子节点侧的 session.intervene 分流
+    // 依赖这两个可选端口——缺省（不展开）时会话键路径静默（与「未登记」同形），
+    // 生产装配在此一行展开点亮（wireSessionKeyBridgePorts 的产品实现单点在
+    // delegation-ports.ts）。
+    ...wireSessionKeyBridgePorts({
+      clientGetter: () => client,
+      selfNodeId: () => configStore().read()?.nodeId ?? null,
+    }),
     getTask: (id) => getTask(id),
     getActiveRun: (id) => getActiveRun(id),
     // requestHumanFromAgent 的 activeTask 解析同口径：执行会话最新非终态任务

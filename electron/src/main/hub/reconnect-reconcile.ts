@@ -34,6 +34,13 @@
 //   函数）：run 懒建 + 行态直写 + acceptance 镜像行（remote_id=
 //   `${delegationId}#${runNo}` 幂等键）；镜像行已存在即整单跳过。
 //
+//   ── 会话键镜像对账（阶段四，远端会话步 2，设计 §6.4）──
+//   按 session_remote_bindings（两种 origin）逐绑定行调 session.interventions
+//   {groupId, sessionId}：hub 仍 pending 的干预 → handleSessionInterventionMirror
+//   补镜像（UNIQUE(origin_node_id, remote_id) 幂等）；本地 pending 镜像行不在
+//   hub 清单 → markExpired（对端已答 / 已超时——清单只回 pending）。gone /
+//   remoteSessionId null 的绑定行不请求；单绑定失败只 debug 跳过、不清算本地行。
+//
 // 全程失败容忍：任一 RPC 失败 logger.warn 继续，绝不向上抛（装配点
 // hub/index onStateChange(online) fire-and-forget——与 handleOnline 并列，
 // 对账故障不得阻塞重连主链）。
@@ -45,12 +52,20 @@
 import { logger } from '../logger';
 import type { HubClient } from './client';
 import { TASK_RPC, type InterventionRecord, type TaskRecord } from './protocol';
+import { SESSION_RPC } from './session-wire';
 import { getDb } from '../storage/db';
 import { getTask } from '../storage/tasks/repo';
 import { getActiveRun } from '../storage/tasks/runs-repo';
 import { isTerminal } from '../storage/tasks/state-machine';
-import { findRemoteMirrorRequest, tryAnswer } from '../storage/tasks/human-requests-repo';
+import {
+  findRemoteMirrorRequest,
+  listPendingBySession,
+  markExpired,
+  tryAnswer,
+} from '../storage/tasks/human-requests-repo';
+import { listRemoteBindings } from '../storage/sessions/remote-bindings';
 import { emitHumanChanged } from '../task/lifecycle-runs';
+import { handleSessionInterventionMirror } from './session-intervention-mirror';
 import {
   handleInterventionAnswered,
   handleTaskAccepted,
@@ -105,7 +120,7 @@ function convergeMirrorAnswered(rec: InterventionRecord, workerNodeId: string): 
 
 /**
  * 重连对账单点（hub/index onStateChange(online) 装配，fire-and-forget）。
- * 三个阶段各自失败容忍（warn 继续），全函数不抛。
+ * 四个阶段各自失败容忍（warn 继续），全函数不抛。
  */
 export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promise<void> {
   // A2（F4）：workstation 解析轮内缓存（per-pass Map——不跨轮，见文件头注）；
@@ -292,5 +307,83 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
     logger.warn('重连对账：task.list submitted 拉取失败（下次重连再对账）', {
       error: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  // ── 阶段四：会话键镜像对账（远端会话步 2，设计 §6.4，任务 B4）──
+  // 按绑定行（两种 origin）枚举，逐绑定向 hub 拉取该远端会话仍 pending 的干预请求：
+  //   - pending → handleSessionInterventionMirror 补镜像（幂等键
+  //     UNIQUE(origin_node_id, remote_id)，重复事件零重复行）
+  //   - 本地该绑定的 pending 镜像行不在 hub 清单里 → markExpired（对端已答 /
+  //     已超时——session.interventions 只回 pending）
+  // 节点在线不做前置闸：session.interventions 在 hub 本地处理、不转发（离线节点的
+  // pending 清单照样可拉，onHubOnline 晚于 online 也不依赖它）；单绑定 RPC 失败只
+  // debug 跳过（不清算本地行——清单拿不到时无法判对端已答）。失败容忍：该阶段
+  // 整体不抛（与阶段一~三同口径——装配点 fire-and-forget）。
+  const remoteBindings = (() => {
+    try {
+      return listRemoteBindings().filter(
+        (b) => !b.gone && b.remoteSessionId !== null && b.nodeId !== null,
+      );
+    } catch (err) {
+      logger.warn('重连对账：远端会话绑定行枚举失败（跳过会话键对账，下次重连再对账）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  })();
+  for (const binding of remoteBindings) {
+    const remoteSessionId = binding.remoteSessionId;
+    if (remoteSessionId === null) continue; // 收窄（filter 已保证，防御）
+    let records: InterventionRecord[];
+    try {
+      const res = await deps.client.request<{ interventions: InterventionRecord[] }>(
+        SESSION_RPC.interventions,
+        { groupId: binding.groupId, sessionId: remoteSessionId },
+      );
+      records = res.interventions ?? [];
+    } catch (err) {
+      logger.debug('重连对账：session.interventions 拉取失败（该绑定跳过，下次重连再对账）', {
+        sessionId: binding.sessionId,
+        remoteSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+    const pendingIds = new Set<string>();
+    for (const rec of records) {
+      // session.interventions 契约只回 pending（防御过滤——非 pending 不镜像不清算）
+      if (rec.status !== 'pending') continue;
+      pendingIds.add(rec.interventionId);
+      try {
+        // await 串行（阶段二同口径——消费函数 total 语义，此处再包一层防
+        // repo 调用抛错打断整轮对账）
+        await handleSessionInterventionMirror({
+          sessionId: remoteSessionId,
+          intervention: rec,
+        });
+      } catch (err) {
+        logger.warn('重连对账：会话键干预镜像应用失败（该记录跳过，下次重连再对账）', {
+          sessionId: binding.sessionId,
+          remoteSessionId,
+          interventionId: rec.interventionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    try {
+      const staleRows = listPendingBySession(binding.sessionId).filter(
+        (r) =>
+          r.remoteSessionRef === remoteSessionId &&
+          r.remoteId !== null &&
+          !pendingIds.has(r.remoteId),
+      );
+      for (const row of staleRows) markExpired(row.id);
+    } catch (err) {
+      logger.warn('重连对账：会话键镜像行过期清算失败（该绑定跳过，下次重连再对账）', {
+        sessionId: binding.sessionId,
+        remoteSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }

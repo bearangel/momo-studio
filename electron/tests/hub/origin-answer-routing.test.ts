@@ -11,6 +11,16 @@
 //     5) 本地行 → answerHuman 直达（零转发）
 //     6) 镜像 acceptance 行 → answerHuman 通道守卫（验收走 task:accept/reject）
 //     7) 转发器未装配 → 人话（hub 未接入）
+//   C. 会话键镜像行分支（远端会话步 2，设计 §6.3，任务 B4）：
+//     12) 会话键镜像行（delegationId 空 ∧ remoteSessionRef 非空）→ session.answer
+//         转发器收到 { groupId, targetNodeId, remoteSessionRef, remoteId, answer }，
+//         answer.scope 原样透传 → answered 收口 + human:changed
+//     13) 绑定行不存在 → 人话拒「远端会话绑定已不存在」
+//     14) 会话键转发器未装 → 与任务键同一句「hub 未接入…」
+//     15) stale 透传 / 转发失败人话（行保持 pending 可重试）
+//     16) 会话键无任务行 → 不写留痕里程碑（对比任务键 A1b）
+//   M. toInterventionAnswer 映射（ipc/index 两条 forwarder 共用的 answer 段单源）：
+//     scope 四字面量透传、异形值丢键、reason 并进 text（既有行为）、decision 收敛
 //   B. task:accept / task:reject 远端通知（acceptTaskRouted / rejectTaskRouted）：
 //     8) 先本地后远端：forwarder 调用时本地已 completed（顺序锁）+ 载荷
 //        { delegationId, outcome:'accepted' }
@@ -28,6 +38,7 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask, updateTask, type TaskRow } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertRemoteBinding } from '../../src/main/storage/sessions/remote-bindings';
 import { insertRun } from '../../src/main/storage/tasks/runs-repo';
 import {
   insertHumanRequest,
@@ -37,14 +48,21 @@ import {
 import {
   answerHumanRouted,
   setMirrorAnswerForwarder,
+  setSessionAnswerForwarder,
   type MirrorAnswerForwardInput,
+  type SessionAnswerForwardInput,
 } from '../../src/main/task/human.ipc.handlers';
+import { setHumanChangedSink, type HumanChangedEvent } from '../../src/main/task/lifecycle-runs';
+import type { HumanAnswerInput } from '../../src/main/task/human-answer-shared';
 import {
   acceptTaskRouted,
   rejectTaskRouted,
   setRemoteTerminalForwarder,
   type RemoteTerminalForwardInput,
 } from '../../src/main/task/ipc.handlers';
+// 映射单源（brief：两条 forwarder 共用；导出面仅测试——forwarder 工厂在
+// registerIpcHandlers 内装配，无法直调）
+import { toInterventionAnswer } from '../../src/main/ipc/index';
 
 const WORKER_NODE = 'node-worker';
 const DELEGATION_ID = 'dl-s6-2';
@@ -67,7 +85,9 @@ beforeEach(() => {
 
 afterEach(() => {
   setMirrorAnswerForwarder(null);
+  setSessionAnswerForwarder(null);
   setRemoteTerminalForwarder(null);
+  setHumanChangedSink(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -275,6 +295,193 @@ describe('A7) 转发器未装配 → 人话', () => {
     await expect(answerHumanRouted(row.id, { text: 'x' })).rejects.toThrow(
       'hub 未接入，无法代答远端请求——请在执行节点处理或重新接入 momo-hub',
     );
+  });
+});
+
+// ── C. 会话键镜像行分支（远端会话步 2，设计 §6.3）────────────────────────────
+//
+// 会话键镜像行 = session.intervention 镜像落卡的行（delegationId 空 ∧
+// remoteSessionRef 非空），种行须先种绑定行（answerHumanRouted 按绑定行取
+// targetNodeId / groupId）。
+
+/** 种会话绑定 + 会话键镜像行（tool_gate——scope 粒度只对它有意义） */
+function seedSessionBindingAndMirror(opts?: {
+  remoteSessionId?: string;
+  nodeId?: string;
+  groupId?: string;
+}) {
+  const remoteSessionId = opts?.remoteSessionId ?? 'remote-s-1';
+  insertRemoteBinding({
+    sessionId,
+    origin: 'direct',
+    nodeId: opts?.nodeId ?? WORKER_NODE,
+    groupId: opts?.groupId ?? 'g-1',
+    workspaceName: 'Test',
+    remoteSessionId,
+  });
+  return insertHumanRequest({
+    sessionId,
+    taskId: null,
+    runId: null,
+    kind: 'tool_gate',
+    title: '需要写入授权',
+    prompt: '写入 ~/.zshrc',
+    payloadJson: JSON.stringify({ tool: 'bash', command: 'echo hi >> ~/.zshrc' }),
+    delegationId: null,
+    originNodeId: WORKER_NODE,
+    remoteId: 'iv-s1',
+    remoteSessionRef: remoteSessionId,
+  });
+}
+
+describe('C12) 会话键镜像行 → session.answer 转发器载荷 + answered 收口', () => {
+  it('载荷 { groupId, targetNodeId, remoteSessionRef, remoteId, answer(scope 原样在) }；answered 后本地行落 answered + human:changed', async () => {
+    const row = seedSessionBindingAndMirror();
+    const seen: SessionAnswerForwardInput[] = [];
+    setSessionAnswerForwarder(async (input) => {
+      seen.push(input);
+      return 'answered';
+    });
+    const humanEvents: HumanChangedEvent[] = [];
+    setHumanChangedSink((e) => humanEvents.push(e));
+
+    const res = await answerHumanRouted(row.id, {
+      decision: 'approve',
+      text: '允许',
+      scope: 'workspace',
+    });
+
+    expect(seen).toEqual([
+      {
+        groupId: 'g-1',
+        targetNodeId: WORKER_NODE,
+        remoteSessionRef: 'remote-s-1',
+        remoteId: 'iv-s1',
+        answer: { decision: 'approve', text: '允许', scope: 'workspace' },
+      },
+    ]);
+    expect(res).toEqual({ disposition: 'answered' });
+    const after = getHumanRequest(row.id)!;
+    expect(after.status).toBe('answered');
+    expect(JSON.parse(after.answerJson!)).toEqual({
+      decision: 'approve',
+      text: '允许',
+      scope: 'workspace',
+    });
+    expect(humanEvents).toEqual([
+      { sessionId, requestId: row.id, kind: 'answered' },
+    ]);
+  });
+
+  it('message 附言并入 text 后随载荷转发（merged 形态透传）', async () => {
+    const row = seedSessionBindingAndMirror();
+    const seen: SessionAnswerForwardInput[] = [];
+    setSessionAnswerForwarder(async (input) => {
+      seen.push(input);
+      return 'answered';
+    });
+
+    await answerHumanRouted(row.id, { text: '选 A' }, '补充说明');
+
+    expect(seen[0]!.answer).toEqual({ text: '选 A\n补充说明' });
+  });
+});
+
+describe('C13) 绑定行不存在 → 人话拒「远端会话绑定已不存在」', () => {
+  it('remoteSessionRef 指向无绑定行的会话 id：零转发、行保持 pending', async () => {
+    const row = seedSessionBindingAndMirror({ remoteSessionId: 'remote-real' });
+    // 把镜像行指到不存在的绑定上（remote_session_ref 无对应绑定行）
+    getDb()
+      .prepare(`UPDATE human_requests SET remote_session_ref = 'remote-gone' WHERE id = ?`)
+      .run(row.id);
+    const forward = vi.fn(async () => 'answered' as const);
+    setSessionAnswerForwarder(forward);
+
+    await expect(answerHumanRouted(row.id, { text: 'x' })).rejects.toThrow('远端会话绑定已不存在');
+    expect(forward).not.toHaveBeenCalled();
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+});
+
+describe('C14) 会话键转发器未装 → 与任务键同一句「hub 未接入…」', () => {
+  it('绑定行在、转发器 null：行保持 pending', async () => {
+    const row = seedSessionBindingAndMirror();
+    setSessionAnswerForwarder(null);
+
+    await expect(answerHumanRouted(row.id, { text: 'x' })).rejects.toThrow(
+      'hub 未接入，无法代答远端请求——请在执行节点处理或重新接入 momo-hub',
+    );
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+});
+
+describe('C15) stale 透传 / 转发失败人话（行保持 pending 可重试）', () => {
+  it('forwarder 回 stale → { disposition: "stale" }，行保持 pending', async () => {
+    const row = seedSessionBindingAndMirror();
+    setSessionAnswerForwarder(async () => 'stale');
+
+    expect(await answerHumanRouted(row.id, { text: '晚到的答复' })).toEqual({
+      disposition: 'stale',
+    });
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+
+  it('forwarder 抛错 → 「代答发送失败：」前缀 + hub 原文，行保持 pending', async () => {
+    const row = seedSessionBindingAndMirror();
+    setSessionAnswerForwarder(async () => {
+      throw new Error('hub 未连接，请先在设置中接入 momo-hub');
+    });
+
+    await expect(answerHumanRouted(row.id, { text: 'x' })).rejects.toThrow(
+      '代答发送失败：hub 未连接，请先在设置中接入 momo-hub',
+    );
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+});
+
+describe('C16) 会话键无任务行 → 不写留痕里程碑（对比任务键 A1b）', () => {
+  it('answered 后零 delegation_milestone 行', async () => {
+    const row = seedSessionBindingAndMirror();
+    setSessionAnswerForwarder(async () => 'answered');
+
+    await answerHumanRouted(row.id, { decision: 'approve', text: '允许' });
+
+    const rows = getDb()
+      .prepare(`SELECT COUNT(*) AS n FROM messages WHERE event_type = 'delegation_milestone'`)
+      .get() as { n: number };
+    expect(rows.n).toBe(0);
+  });
+});
+
+// ── M. toInterventionAnswer 映射（两条 forwarder 共用的 answer 段单源）────────
+
+describe('M) toInterventionAnswer 映射', () => {
+  it('scope 四字面量透传', () => {
+    expect(toInterventionAnswer({ scope: 'once' })).toEqual({ scope: 'once' });
+    expect(toInterventionAnswer({ scope: 'session' })).toEqual({ scope: 'session' });
+    expect(toInterventionAnswer({ scope: 'workspace' })).toEqual({ scope: 'workspace' });
+    expect(toInterventionAnswer({ scope: 'forever' })).toEqual({ scope: 'forever' });
+  });
+
+  it('scope 异形值丢键不报错（renderer 线上载荷不受类型约束）', () => {
+    expect(toInterventionAnswer({ scope: 'bogus' } as unknown as HumanAnswerInput)).toEqual({});
+    expect(toInterventionAnswer({})).toEqual({});
+  });
+
+  it('decision 收敛 + reason 并进 text（既有行为）+ selected / completed 透传', () => {
+    expect(
+      toInterventionAnswer({
+        decision: 'approve',
+        text: 'a',
+        reason: 'b',
+        selected: ['x'],
+        completed: true,
+      }),
+    ).toEqual({ decision: 'approve', text: 'a\nb', selected: ['x'], completed: true });
+    expect(toInterventionAnswer({ decision: 'deny' })).toEqual({ decision: 'deny' });
+    expect(toInterventionAnswer({ decision: 'reject' })).toEqual({ decision: 'deny' });
+    expect(toInterventionAnswer({ text: 'a', reason: '' })).toEqual({ text: 'a' });
+    expect(toInterventionAnswer({})).toEqual({});
   });
 });
 

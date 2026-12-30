@@ -36,6 +36,7 @@ import {
   tryAnswer,
   type HumanRequestRow,
 } from '../storage/tasks/human-requests-repo';
+import { findRemoteBindingByRemoteSessionId } from '../storage/sessions/remote-bindings';
 import { getTask } from '../storage/tasks/repo';
 
 /** 推送到当前主窗口 renderer（session-service pushToMainWindow 同法：按推送时点
@@ -184,7 +185,9 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
 // 镜像行（origin_node_id 非空——S5 发起方镜像消费落的行）的答复不投本地
 // answerHuman（本地无执行、注入无落点），改转 hub task.answer（结构化
 // interventionId+answer；hub 权威校验 + first_wins 收敛）→ 对端 worker 经
-// interventionAnswered 事件统一路由。转发器与 presence 快照均由 hub 域注入
+// interventionAnswered 事件统一路由。远端会话步 2（设计 §6.3）增会话键分支：
+// session.intervention 镜像落卡的行（delegation_id 空 ∧ remote_session_ref 非空）
+// 经 session.answer 送回所有者节点。两个转发器与 presence 快照均由 hub 域注入
 // （ipc/index.ts 装配——两域模块零 import hub/index，防循环）；未注入（hub 域
 // 未装配，测试/单机）时镜像行人话拒 / originNodeName 降级 null。
 
@@ -207,6 +210,29 @@ export function setMirrorAnswerForwarder(
   fn: ((input: MirrorAnswerForwardInput) => Promise<MirrorAnswerDisposition>) | null,
 ): void {
   mirrorAnswerForwarder = fn;
+}
+
+/** 会话键镜像行代答转发入参（session.answer 载荷的发起方投影，远端会话步 2） */
+export interface SessionAnswerForwardInput {
+  groupId: string;
+  /** 所有者节点 id（绑定行 node_id——hub 按 targetNodeId 鉴权） */
+  targetNodeId: string;
+  /** 对端会话 id（镜像行 remote_session_ref → session.answer 的 sessionId） */
+  remoteSessionRef: string;
+  /** 对端 interventionId（镜像行 remote_id） */
+  remoteId: string;
+  answer: HumanAnswerInput;
+}
+
+let sessionAnswerForwarder:
+  | ((input: SessionAnswerForwardInput) => Promise<'answered' | 'stale'>)
+  | null = null;
+
+/** hub 域注入点（ipc/index.ts 装配；null 注销） */
+export function setSessionAnswerForwarder(
+  fn: ((input: SessionAnswerForwardInput) => Promise<'answered' | 'stale'>) | null,
+): void {
+  sessionAnswerForwarder = fn;
 }
 
 /** hub 在线节点快照提供者（hub/index hubGetPresenceNodes 同形；A3/F3 注入化——
@@ -273,6 +299,9 @@ export function projectHumanListRows(rows: HumanRequestRow[]): HumanRequestWireR
 /**
  * 代答路由（human:answer 通道单点，导出供测试直调）：
  *   - 本地行（origin_node_id 空）→ 既有 answerHuman 直达（零变化）
+ *   - 会话键镜像行（delegation_id 空 ∧ remote_session_ref 非空——session.intervention
+ *     镜像落卡，远端会话步 2）→ session.answer 转发器送回所有者节点；成功后本地
+ *     镜像行落 answered（无任务行、不写留痕里程碑）
  *   - 镜像行 × 平行组（外派行 origin='peer_draft'）→ 人话拒（双层防线主进程
  *     层——UI 无入口 + hub forbidden 三层兜底）
  *   - 镜像行 × 主从组 → hub task.answer { taskId: delegation_id,
@@ -305,6 +334,46 @@ export async function answerHumanRouted(
   }
 
   const task = req.taskId !== null ? getTask(req.taskId) : null;
+
+  // ── 会话键镜像行分支（远端会话步 2，设计 §6.3）：插在 peer_draft 判定之前——
+  //    会话键行 taskId 恒 null，外派 origin 判定对它不适用；与任务键分支互斥
+  //    （任务键行 delegation_id 非空、remote_session_ref 恒 NULL）。originNodeId /
+  //    remoteId 非空已由上方镜像行守卫收窄。
+  if (req.delegationId === null && req.remoteSessionRef !== null) {
+    const binding = findRemoteBindingByRemoteSessionId(req.remoteSessionRef);
+    if (binding === null || binding.nodeId === null) {
+      // 绑定行被删（解散 / 删除工作空间收尾）或 nodeId 缺失——卡已无处可答
+      throw new Error('远端会话绑定已不存在');
+    }
+    const forwardSession = sessionAnswerForwarder;
+    if (forwardSession === null) {
+      // 与任务键分支同一句（hub 域未接线——单机 / 测试形态）
+      throw new Error('hub 未接入，无法代答远端请求——请在执行节点处理或重新接入 momo-hub');
+    }
+    let sessionDisposition: 'answered' | 'stale';
+    try {
+      sessionDisposition = await forwardSession({
+        groupId: binding.groupId,
+        targetNodeId: binding.nodeId,
+        remoteSessionRef: req.remoteSessionRef,
+        remoteId: req.remoteId,
+        answer: merged,
+      });
+    } catch (err) {
+      // 对端离线 / RPC 错误 → 人话回 renderer（面板 toast），行保持 pending 可重试
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`代答发送失败：${detail}`);
+    }
+    if (sessionDisposition === 'stale') return { disposition: 'stale' };
+
+    // 本地镜像行落 answered（幂等门闩：并发窗口内已被处置 → stale 透传）；
+    // 会话键无任务行——不写留痕里程碑（Q4 留痕仅任务键分支）
+    const res = tryAnswer(requestId, JSON.stringify(merged), resolveLocalNodeId());
+    if (!res.ok) return { disposition: 'stale' };
+    emitHumanChanged({ sessionId: req.sessionId, requestId, kind: 'answered' });
+    return { disposition: 'answered' };
+  }
+
   if (task?.origin === 'peer_draft') {
     throw new Error('平行组不转发人工请求，请在执行节点处理');
   }

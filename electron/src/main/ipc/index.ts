@@ -57,8 +57,9 @@ import { hubGetPresenceNodes, hubRequest, remoteSessionEngine } from '../hub/ind
 import { createGroupClient } from '../hub/groups';
 import { TASK_RPC } from '../hub/protocol';
 import { TASK_CONTINUE_WIRE } from '../hub/delegation-wire';
-import type { InterventionAnswer } from '../hub/protocol';
-import { setMirrorAnswerForwarder, setPresenceNodesProvider } from '../task/human.ipc.handlers';
+import { SESSION_RPC, type InterventionAnswerWire, type SessionAnswerReq, type SessionAnswerRes } from '../hub/session-wire';
+import { setMirrorAnswerForwarder, setPresenceNodesProvider, setSessionAnswerForwarder } from '../task/human.ipc.handlers';
+import type { HumanAnswerInput } from '../task/human-answer-shared';
 import { setRemoteTerminalForwarder, setSteerForwarder, setContinueForwarder } from '../task/ipc.handlers';
 // 新装引导（spec 2026-10-10）：status / 方案生成 / 方案应用 / 完成标记
 import { registerOnboardingHandlers } from '../onboarding/ipc.handlers';
@@ -66,6 +67,42 @@ import type { WorkspaceIpcOpts } from '../workspace/ipc.handlers';
 
 // 组管理客户端（绑定 hubRequest；纯函数集，无状态）——只供工作空间删除链路解绑 hub 组
 const hubGroups = createGroupClient((method, payload, timeoutMs) => hubRequest(method, payload, timeoutMs));
+
+/**
+ * HumanAnswerInput → InterventionAnswerWire 收敛映射（协议 1.16 的 answer 段单源）
+ * ——任务键 task.answer 与会话键 session.answer 两条转发器共用：
+ *   - decision：'deny' | 'reject' → 'deny'，其余已定义值 → 'approve'（既有行为）；
+ *   - reason 非空并入 text（换行拼接——既有行为）；
+ *   - scope（代答粒度，仅 tool_gate 有意义，设计 §6.3）：只在四个字面量内才带，
+ *     'bogus' 等异形值丢键不报错——hub 与子节点两道解析白名单同口径；缺省不带键。
+ * 导出面仅测试（forwarder 工厂在 registerIpcHandlers 内装配，无法直调）。
+ */
+export function toInterventionAnswer(answer: HumanAnswerInput): InterventionAnswerWire {
+  const decision =
+    answer.decision === 'deny' || answer.decision === 'reject'
+      ? 'deny'
+      : answer.decision !== undefined
+        ? 'approve'
+        : undefined;
+  const text =
+    answer.reason !== undefined && answer.reason !== ''
+      ? [answer.text, answer.reason].filter((s) => s !== undefined && s !== '').join('\n')
+      : answer.text;
+  const scope =
+    answer.scope === 'once' ||
+    answer.scope === 'session' ||
+    answer.scope === 'workspace' ||
+    answer.scope === 'forever'
+      ? answer.scope
+      : undefined;
+  return {
+    ...(decision !== undefined ? { decision } : {}),
+    ...(text !== undefined && text !== '' ? { text } : {}),
+    ...(answer.selected !== undefined ? { selected: answer.selected } : {}),
+    ...(answer.completed !== undefined ? { completed: answer.completed } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+  };
+}
 
 /**
  * 注册全部 IPC handlers（app ready 后调用一次）。
@@ -146,35 +183,40 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   // 未连接人话 / hub 原文 / 超时）。task.answer 顶层 decision 为协议旧兼容
   // 必填（interventionId 在场时 hub 只消费 answer 段）；HumanAnswerInput 的
   // accept/reject 决策与 reason 字段按协议 InterventionAnswer 收敛映射。
+  // 远端会话步 2（设计 §6.3）：两条转发器的 answer 段共用 toInterventionAnswer
+  // 单源（scope 粒度只在四个字面量内才带）。
   setMirrorAnswerForwarder(async ({ delegationId, remoteId, answer }) => {
-    const decision =
-      answer.decision === 'deny' || answer.decision === 'reject'
-        ? 'deny'
-        : answer.decision !== undefined
-          ? 'approve'
-          : undefined;
-    const text =
-      answer.reason !== undefined && answer.reason !== ''
-        ? [answer.text, answer.reason].filter((s) => s !== undefined && s !== '').join('\n')
-        : answer.text;
-    const interventionAnswer: InterventionAnswer = {
-      ...(decision !== undefined ? { decision } : {}),
-      ...(text !== undefined && text !== '' ? { text } : {}),
-      ...(answer.selected !== undefined ? { selected: answer.selected } : {}),
-      ...(answer.completed !== undefined ? { completed: answer.completed } : {}),
-    };
+    const interventionAnswer = toInterventionAnswer(answer);
     return (
       await hubRequest<{ disposition: 'granted' | 'denied' | 'stale' | 'answered' }>(
         TASK_RPC.answer,
         {
           taskId: delegationId,
-          decision: decision ?? 'approve',
+          decision: interventionAnswer.decision ?? 'approve',
           interventionId: remoteId,
           answer: interventionAnswer,
         },
         undefined,
       )
     ).disposition;
+  });
+  // 远端会话步 2：会话键镜像行代答转发（session.answer，hub first-wins 落账后给
+  // 执行节点发 session.interventionAnswered；应答 delivered=false = 执行节点离线，
+  // 行仍落 answered、子节点重连后补答——不作为错误）。scope 粒度经
+  // toInterventionAnswer 与任务键同源透传。
+  setSessionAnswerForwarder(async ({ groupId, targetNodeId, remoteSessionRef, remoteId, answer }) => {
+    const res = await hubRequest<SessionAnswerRes>(
+      SESSION_RPC.answer,
+      {
+        groupId,
+        targetNodeId,
+        sessionId: remoteSessionRef,
+        interventionId: remoteId,
+        answer: toInterventionAnswer(answer),
+      } satisfies SessionAnswerReq,
+      undefined,
+    );
+    return res.disposition;
   });
   // A3/F3：presence 快照注入（originNodeName 名解析数据源——hub 域单点）
   setPresenceNodesProvider(hubGetPresenceNodes);

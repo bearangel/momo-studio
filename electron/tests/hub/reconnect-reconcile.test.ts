@@ -60,6 +60,8 @@ import {
 } from '../../src/main/task/lifecycle-runs';
 import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 import { reconcileOnReconnect } from '../../src/main/hub/reconnect-reconcile';
+import { SESSION_RPC } from '../../src/main/hub/session-wire';
+import { insertRemoteBinding } from '../../src/main/storage/sessions/remote-bindings';
 import {
   handleTaskAccepted,
   handleTaskSubmittedMirror,
@@ -217,6 +219,12 @@ function mkClient(snapshot: {
   submitted?: TaskRecord[];
   /** 阶段 1.5 全量 task.list 响应（不带 status 过滤的调用） */
   tasks?: TaskRecord[];
+  /** 阶段四（远端会话步 2）：session.interventions 按 payload.sessionId（对端会话
+   *  id）分发的快照 + 调用记录（calls 由调用方提供数组，断言「哪些绑定被请求」） */
+  session?: {
+    byRemoteSessionId?: Record<string, InterventionRecord[]>;
+    calls?: Array<{ groupId: string; sessionId: string }>;
+  };
   fail?: boolean;
 }): HubClient {
   return {
@@ -233,6 +241,19 @@ function mkClient(snapshot: {
           return { interventions: snapshot.byTask?.[p.taskId] ?? [] };
         }
         return { interventions: snapshot.all ?? [] };
+      }
+      if (method === SESSION_RPC.interventions) {
+        const p = payload as { groupId?: string; sessionId?: string } | null;
+        snapshot.session?.calls?.push({
+          groupId: p?.groupId ?? '',
+          sessionId: p?.sessionId ?? '',
+        });
+        return {
+          interventions:
+            (p && typeof p.sessionId === 'string'
+              ? snapshot.session?.byRemoteSessionId?.[p.sessionId]
+              : undefined) ?? [],
+        };
       }
       if (method === TASK_RPC.list) {
         // 阶段 3（submitted 补收）带 status:'submitted' 过滤；阶段 1.5（worker
@@ -773,5 +794,235 @@ describe('8) A2 对账轮内缓存：workstation 按 nodeId 轮内合并、不�
     );
     expect(perDelegationCalls).toHaveLength(1); // 双行共享单次 RPC（delegationId 分组合并）
     expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-merge-1')).not.toBeNull();
+  });
+});
+
+// ── 9) 阶段四：会话键镜像对账（远端会话步 2，设计 §6.4，任务 B4）──────────────
+//
+// 按绑定行（两种 origin）枚举：hub 仍 pending 的干预补镜像（UNIQUE 幂等）、
+// 本地 pending 镜像行不在 hub 清单 → markExpired（对端已答 / 已超时——
+// session.interventions 只回 pending）；gone / remoteSessionId null 的绑定行
+// 不请求；单绑定 RPC 失败只 debug、不 expiry。
+
+/** 种远端会话绑定行（挂在发起方跟踪会话上；nodeId = 执行节点） */
+function seedRemoteBinding(opts?: {
+  sessionId?: string;
+  nodeId?: string | null;
+  remoteSessionId?: string | null;
+  gone?: boolean;
+  origin?: 'delegation' | 'direct';
+}): string {
+  const sessionId = opts?.sessionId ?? originSessionId;
+  insertRemoteBinding({
+    sessionId,
+    origin: opts?.origin ?? 'direct',
+    nodeId: opts?.nodeId !== undefined ? opts.nodeId : WORKER_NODE,
+    groupId: 'g-1',
+    workspaceName: 'Test',
+    remoteSessionId: opts?.remoteSessionId !== undefined ? opts.remoteSessionId : 'remote-s-1',
+  });
+  if (opts?.gone === true) {
+    getDb()
+      .prepare(`UPDATE session_remote_bindings SET gone = 1 WHERE session_id = ?`)
+      .run(sessionId);
+  }
+  return sessionId;
+}
+
+/** 种本地会话键 pending 镜像行（挂在该绑定的本地会话上） */
+function seedSessionMirrorRow(remoteSessionId: string, remoteId: string): string {
+  return seedSessionMirrorRowOn(originSessionId, remoteSessionId, remoteId);
+}
+
+/** 种指定会话上的会话键 pending 镜像行（清算隔离用例的多绑定形态） */
+function seedSessionMirrorRowOn(
+  sessionId: string,
+  remoteSessionId: string,
+  remoteId: string,
+): string {
+  return insertHumanRequest({
+    sessionId,
+    taskId: null,
+    kind: 'question',
+    title: '会话键镜像',
+    prompt: 'p',
+    delegationId: null,
+    originNodeId: WORKER_NODE,
+    remoteId,
+    remoteSessionRef: remoteSessionId,
+  }).id;
+}
+
+describe('9) 阶段四：hub pending 干预 → 补镜像（幂等）', () => {
+  it('session.interventions 返回 pending → 经 handleSessionInterventionMirror 落行 + 推送', async () => {
+    seedRemoteBinding();
+    await reconcileOnReconnect({
+      client: mkClient({
+        session: {
+          byRemoteSessionId: {
+            'remote-s-1': [
+              rec({ interventionId: 'iv-s9-1', kind: 'question', status: 'pending' }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    });
+
+    const mirror = findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-1');
+    expect(mirror).not.toBeNull();
+    expect(mirror!.sessionId).toBe(originSessionId);
+    expect(mirror!.delegationId).toBeNull();
+    expect(mirror!.remoteSessionRef).toBe('remote-s-1');
+    expect(mirror!.originNodeId).toBe(WORKER_NODE);
+    expect(mirror!.status).toBe('pending');
+    expect(humanEvents.some((e) => e.requestId === mirror!.id && e.kind === 'inserted')).toBe(true);
+  });
+
+  it('幂等：二次对账零重复（同 id 不重复落行）', async () => {
+    seedRemoteBinding();
+    const deps = {
+      client: mkClient({
+        session: {
+          byRemoteSessionId: {
+            'remote-s-1': [
+              rec({ interventionId: 'iv-s9-idem', kind: 'question', status: 'pending' }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    };
+    await reconcileOnReconnect(deps);
+    await reconcileOnReconnect(deps);
+    expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-idem')).not.toBeNull();
+    expect(
+      getDb()
+        .prepare(`SELECT COUNT(*) AS n FROM human_requests WHERE remote_id = 'iv-s9-idem'`)
+        .get() as { n: number },
+    ).toEqual({ n: 1 });
+    expect(
+      humanEvents.filter((e) => e.kind === 'inserted' && e.sessionId === originSessionId),
+    ).toHaveLength(1);
+  });
+
+  it('answered 记录不镜像（session.interventions 只回 pending——生产契约，防御过滤）', async () => {
+    seedRemoteBinding();
+    await reconcileOnReconnect({
+      client: mkClient({
+        session: {
+          byRemoteSessionId: {
+            'remote-s-1': [
+              rec({
+                interventionId: 'iv-s9-ans',
+                kind: 'question',
+                status: 'answered',
+                answer: { text: 'A' },
+              }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    });
+    expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-ans')).toBeNull();
+  });
+});
+
+describe('9b) 阶段四：本地 pending 镜像行不在 hub 清单 → markExpired', () => {
+  it('hub 清单里没有的本地行 → expired；在清单里的保持 pending', async () => {
+    seedRemoteBinding();
+    const goneId = seedSessionMirrorRow('remote-s-1', 'iv-s9-gone');
+    const keepId = seedSessionMirrorRow('remote-s-1', 'iv-s9-keep');
+    await reconcileOnReconnect({
+      client: mkClient({
+        session: {
+          byRemoteSessionId: {
+            'remote-s-1': [
+              rec({ interventionId: 'iv-s9-keep', kind: 'question', status: 'pending' }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    });
+
+    expect(getHumanRequest(goneId)!.status).toBe('expired');
+    expect(getHumanRequest(keepId)!.status).toBe('pending');
+  });
+
+  it('清算按绑定行隔离：本地非镜像行（remoteSessionRef NULL）不动；别的绑定的镜像行只看自己清单', async () => {
+    seedRemoteBinding({ remoteSessionId: 'remote-s-1' });
+    const otherSessionId = insertSession({ workspaceId: 'ws1', title: '另一远端', kind: 'chat' }).id;
+    seedRemoteBinding({ sessionId: otherSessionId, remoteSessionId: 'remote-s-2' });
+    // 本地非镜像行（origin_node_id / remote_session_ref 双 NULL）——同会话有绑定也不清
+    const localRowId = insertHumanRequest({
+      sessionId: originSessionId,
+      taskId: null,
+      kind: 'question',
+      title: '本地提问',
+      prompt: 'p',
+    }).id;
+    const otherMirrorId = seedSessionMirrorRowOn(otherSessionId, 'remote-s-2', 'iv-other-1');
+    await reconcileOnReconnect({
+      client: mkClient({
+        session: {
+          byRemoteSessionId: {
+            // remote-s-1 清单为空（该绑定下无 pending——只清它自己的镜像行）
+            'remote-s-1': [],
+            'remote-s-2': [
+              rec({ interventionId: 'iv-other-1', kind: 'question', status: 'pending' }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    });
+
+    expect(getHumanRequest(localRowId)!.status).toBe('pending');
+    expect(getHumanRequest(otherMirrorId)!.status).toBe('pending');
+  });
+});
+
+describe('9c) 阶段四：绑定行过滤（gone / remoteSessionId null 不请求）', () => {
+  it('gone=true 与 remoteSessionId=null 的绑定行零请求；有效绑定行照常请求', async () => {
+    seedRemoteBinding({ sessionId: originSessionId, remoteSessionId: 'remote-s-live' });
+    const deadSessionId = insertSession({ workspaceId: 'ws1', title: '已结束', kind: 'chat' }).id;
+    seedRemoteBinding({
+      sessionId: deadSessionId,
+      remoteSessionId: 'remote-s-dead',
+      gone: true,
+    });
+    const orphanSessionId = insertSession({ workspaceId: 'ws1', title: '未定位', kind: 'chat' }).id;
+    seedRemoteBinding({ sessionId: orphanSessionId, remoteSessionId: null });
+    const calls: Array<{ groupId: string; sessionId: string }> = [];
+    await reconcileOnReconnect({
+      client: mkClient({
+        session: {
+          calls,
+          byRemoteSessionId: {
+            'remote-s-live': [
+              rec({ interventionId: 'iv-s9-live', kind: 'question', status: 'pending' }),
+            ],
+          },
+        },
+      }),
+      consumePorts: consumePorts().ports,
+    });
+
+    expect(calls).toEqual([{ groupId: 'g-1', sessionId: 'remote-s-live' }]);
+    expect(findRemoteMirrorRequest(WORKER_NODE, 'iv-s9-live')).not.toBeNull();
+  });
+
+  it('RPC 失败 → 不抛、该绑定不清算本地行（下次重连再对账）', async () => {
+    seedRemoteBinding();
+    const keepId = seedSessionMirrorRow('remote-s-1', 'iv-s9-fail');
+    await expect(
+      reconcileOnReconnect({
+        client: mkClient({ fail: true }),
+        consumePorts: consumePorts().ports,
+      }),
+    ).resolves.toBeUndefined();
+    expect(getHumanRequest(keepId)!.status).toBe('pending');
   });
 });
