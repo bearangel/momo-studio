@@ -25,7 +25,7 @@ import { describe, expect, it } from 'vitest';
 import {
   SESSION_AGENTS_MAX,
   SESSION_CONTROL_FORWARD_TIMEOUT_MS,
-  SESSION_EVENTS,
+  SESSION_EVENT_NAMES,
   SESSION_EVENTS_FORWARD_TIMEOUT_MS,
   SESSION_EVENTS_PAGE_BYTES_MAX,
   SESSION_EVENTS_PAGE_ENVELOPE_MAX,
@@ -121,7 +121,7 @@ const protocolSupportsOf =
 /** 1.16 面（session.open / intervene / interventions / answer 与配套常量、事件名）进协议的 minor。 */
 const SESSION_OPEN_INTRODUCED_MINOR = 16;
 
-/** 1.16 面启停：协议包自报版本支持 minor 16 → run，否则 skip（当前 pin v0.7.8 / 协议 1.15.0 的情形）。 */
+/** 1.16 面启停：只看协议包自报版本——支持 minor 16 → run，否则 skip（pin 未升到提供 1.16 面的版本时整组 skip）。 */
 function decideFace16Mode(): 'run' | 'skip' {
   if (protocolSupportsOf === null || typeof protocol.PROTOCOL_VERSION !== 'string') return 'skip';
   return protocolSupportsOf(protocol.PROTOCOL_VERSION, SESSION_OPEN_INTRODUCED_MINOR) ? 'run' : 'skip';
@@ -132,7 +132,7 @@ const face16Mode = decideFace16Mode();
 if (face16Mode === 'skip') {
   console.info(
     `session-wire 同步锁 1.16 面跳过：当前 pin 的 momo-hub-protocol 自报协议版本 ${String(protocol.PROTOCOL_VERSION)}`
-    + `（protocolSupports 探测${protocolSupportsOf === null ? '不到' : '结果'}不支持 minor ${SESSION_OPEN_INTRODUCED_MINOR}）`
+    + `（protocolSupports ${protocolSupportsOf === null ? '探测不到，视为' : '探测结果'}不支持 minor ${SESSION_OPEN_INTRODUCED_MINOR}）`
     + `，session.open / intervene / interventions / answer 与配套常量、事件名无从核对`
     + `；协议包升到提供 1.16 面的版本后本组自动生效`,
   );
@@ -173,6 +173,8 @@ describe.skipIf(face16Mode !== 'run')('session-wire 镜像与 momo-hub-protocol 
     expect(protoRpc?.intervene).toBe(SESSION_RPC.intervene);
     expect(protoRpc?.interventions).toBe(SESSION_RPC.interventions);
     expect(protoRpc?.answer).toBe(SESSION_RPC.answer);
+    // 键集精确（恢复拆面前整体 toStrictEqual 的强度：协议包多一个键也红）
+    expect(Object.keys(protoRpc ?? {}).sort()).toStrictEqual(Object.keys(SESSION_RPC).sort());
   });
 
   it('三个 session.open 线上上限常量与协议包逐值一致', () => {
@@ -183,8 +185,8 @@ describe.skipIf(face16Mode !== 'run')('session-wire 镜像与 momo-hub-protocol 
 
   it('两个事件名与协议包 EVT 逐值一致（键名照 hub 侧 EVT：sessionIntervention / sessionInterventionAnswered）', () => {
     const evt = asRecord(protocol.EVT);
-    expect(evt?.sessionIntervention).toBe(SESSION_EVENTS.intervention);
-    expect(evt?.sessionInterventionAnswered).toBe(SESSION_EVENTS.interventionAnswered);
+    expect(evt?.sessionIntervention).toBe(SESSION_EVENT_NAMES.intervention);
+    expect(evt?.sessionInterventionAnswered).toBe(SESSION_EVENT_NAMES.interventionAnswered);
   });
 });
 
@@ -218,15 +220,15 @@ describe('session-wire 本地镜像的 1.16 面常量值锁（不依赖协议包
   });
 
   it('两个事件名镜像逐字一致（pin 未升前的本地单源——hub 侧 EVT.sessionIntervention{,Answered} 同值）', () => {
-    expect(SESSION_EVENTS.intervention).toBe('session.intervention');
-    expect(SESSION_EVENTS.interventionAnswered).toBe('session.interventionAnswered');
+    expect(SESSION_EVENT_NAMES.intervention).toBe('session.intervention');
+    expect(SESSION_EVENT_NAMES.interventionAnswered).toBe('session.interventionAnswered');
   });
 });
 
 // 判定本身的锁——不随 pin 跳过：skip 必须严格等价于「pin 的协议版本早于 1.15」
 describe('session-wire 同步锁的启停判定（hub 1.15 任务 9a）', () => {
   const cases: Array<{ protoVer: unknown; missing: string[]; expected: SyncLockMode; note: string }> = [
-    { protoVer: '1.14.0', missing: ['SESSION_RPC'], expected: 'skip', note: 'pin < 1.15 且缺导出 → skip（当前 pin 的情形）' },
+    { protoVer: '1.14.0', missing: ['SESSION_RPC'], expected: 'skip', note: 'pin < 1.15 且缺导出 → skip' },
     { protoVer: '1.14.0', missing: [], expected: 'skip', note: 'pin < 1.15 即使导出齐全也 skip（本锁只为 1.15 起的常量而设）' },
     { protoVer: '1.9', missing: ['SESSION_RPC'], expected: 'skip', note: '两位版本串照常取 minor' },
     { protoVer: '0.20.0', missing: ['SESSION_RPC'], expected: 'skip', note: 'major 更小 → 更旧 → skip' },
