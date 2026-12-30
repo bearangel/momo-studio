@@ -50,7 +50,7 @@
 | `session.interventions` | 组长 → hub（不转发） | `{ groupId, sessionId }` | `{ interventions: SessionInterventionRecord[] }`——该会话仍 `pending` 的请求 | `forbidden`（调用方不是所有者也不是执行节点） |
 | `session.answer` | 组长 → hub（不挂起）→ 事件给组员 | `{ groupId, targetNodeId, sessionId, interventionId, answer }` | `{ disposition: 'answered' | 'stale'; delivered: boolean }` | `forbidden`（调用方不是所有者）；`node_offline` 不作为错误——`delivered:false`，行仍落 `answered`，子节点重连后经 `session.intervene` 的幂等路径取回答案 |
 
-- 组清单成员信息（`group.list` 的 `members[]`）增可选字段 `allowsView?: boolean`（节点 hello 上报的「允许本组查看」开关，hub 已有该数据）——发起器候选据此提前排掉关了开关的节点。
+- 组清单成员信息（`group.list` 的 `members[]`）增可选字段 `allowsView?: boolean`（「允许本组查看」开关）。hub 侧该开关**只是内存态**——`RemoteViewRouter` 的 `consents: Map<nodeId, boolean>`（`packages/hub/src/remote-view.ts:197`，hello 后 `handleConsent` 写入、断连即删），不在任何表里；所以不落表、不加列：给 `GroupHandlerContext` 与 `SessionRouter` 各注入一个读端口 `viewConsentOf(nodeId): boolean | undefined`（`RemoteViewRouter` 暴露 `consentOf(nodeId)`），`handleList` 对在线成员填 `allowsView`（未上报过则省略键），`session.open` 对 `viewConsentOf(target) === false` 直接回 `forbidden`「目标节点已关闭本组查看，无法在其上新建远端会话」——不白跑一趟子节点。
 - `InterventionAnswer` 增 `scope?: 'once' | 'session' | 'workspace' | 'forever'`（可选；旧端缺省——子节点按既有缺省 `'session'` 处理，`permissions/service.ts:710-714` 的现行口径不变）。
 - `SessionInterventionRecord = InterventionRequest & { status; answer?; answeredBy?; answeredAt?; createdAt }`（与任务干预的记录同形）。
 
@@ -77,7 +77,7 @@ CREATE INDEX idx_session_interventions_session ON session_interventions(session_
 ### 4.2 `SessionRouter`（`packages/hub/src/session.ts`）
 
 - **授权改成两源**（`send / stop / events / intervene / interventions / answer` 共用）：步 1 的委派账本 SQL 原样保留，`OR` 上 `session_owners.session_id = ? AND owner_node_id = 调用方 AND target_node_id = 目标`，并要求 `session_owners.group_id` 的组里同时有调用方与目标（两个 `group_members` 存在性）。**不看组长、不看组模式**（与步 1 一致）。`intervene` 的方向相反：调用方须是该会话的执行节点（`delegations.target_node_id` 或 `session_owners.target_node_id`），`payload.ownerNodeId` 须等于账本的 `by_node_id` 或归属表的 `owner_node_id`——所以**任务结束后接着聊的委派会话**（账本行还在）与**直接新建的会话**（归属行）都能转发。不命中一律 `forbidden`，不泄露会话是否存在。
-- **`session.open`**：形状校验（上表上限；`members` 1..8、恰一个队长、名字非空）→ 授权：组存在且 `mode = 'leader-follower'`、`groups.leader_node_id = 调用方`、调用方与目标都在 `group_members` → 目标版本门（minor ≥ 16，不足 `node_unsupported`）→ 换 id 转发（`payload.fromNodeId` 置为调用方）→ 子节点成功应答后**先写 `session_owners` 再结算挂起项**（保证主节点拿到应答后紧接着的 `session.send` 已能过授权）。失败应答不落行。不做幂等（§2）。
+- **`session.open`**：形状校验（上表上限；`members` 1..8、恰一个队长、名字非空）→ 授权：组存在且 `mode = 'leader-follower'`、`groups.leader_node_id = 调用方`、调用方与目标都在 `group_members` → `viewConsentOf(target) === false` 即 `forbidden`（见 §3）→ 目标版本门（minor ≥ 16，不足 `node_unsupported`）→ 换 id 转发（`payload.fromNodeId` 置为调用方）→ 子节点成功应答后**先写 `session_owners` 再结算挂起项**（保证主节点拿到应答后紧接着的 `session.send` 已能过授权）。失败应答不落行。不做幂等（§2）。
 - **`session.intervene`**：校验 → 授权（见上）→ 按 `interventionId` 三态：不存在 → 插入 `status='pending'`；存在且 `pending` 且同会话 → 幂等重投；存在且 `answered` 且同会话 → `{ accepted:false, disposition:'answered', answer }`（让子节点把答案补上，不走错误码）；存在但属于别的会话 → `conflict`。随后给所有者发事件 `session.intervention { sessionId, intervention }`——所有者在线 `delivered:true`，离线 `delivered:false`（行留在表里，等所有者重连对账）。不挂起、不等子节点确认。
 - **`session.interventions`**：调用方是所有者或执行节点 → `status='pending'` 的行（按 `created_at` 升序）。
 - **`session.answer`**：调用方是所有者 → `UPDATE … SET status='answered', answer_json, answered_by, answered_at WHERE id=? AND status='pending'`（first-wins；0 行 → `stale`）→ 给执行节点发 `session.interventionAnswered { sessionId, interventionId, answer, answeredBy }` → `{ disposition:'answered', delivered }`。不挂起对账。
@@ -209,7 +209,7 @@ hub 已发 0.7.9 而 studio pin 未升的窗口：studio 在 hello 里报 1.15.0
 | C8 | direct 会话本地形态 = `chat` + 无成员 + `title_auto` | 步 1 设计 §7.9；胶囊已覆盖远端分支 | 列表里与本机会话无从区分 |
 | C9 | hub 版本 0.7.9 / 协议 1.16.0，四个方法门槛 16 | 新方法各有消费者再进协议 | 多一次发版与 pin 升级 |
 | C10 | 请求转发的授权只认账本 / 归属表登记的发起方，不要求现任组长、不看组模式 | 与步 1 `session.*` 同一语义；平行组的委派会话与转移组长后的直接会话都能转发 | 组里任何曾是成员、且被登记为发起方的人才能操作——边界与步 1 相同 |
-| C11 | 对端关「允许本组查看」时 `session.open` 直接拒；hub 组清单成员带 `allowsView`，候选提前排掉 | 否则会话建得成、读不到，每次发起都在对端留一个看不到的会话 | hub 的 `group.list` 载荷多一个可选字段 |
+| C11 | 对端关「允许本组查看」时 `session.open` 直接拒（hub 按内存里的开关先拒、子节点再兜一道）；hub 组清单成员带 `allowsView`，候选提前排掉 | 否则会话建得成、读不到，每次发起都在对端留一个看不到的会话 | hub 的 `group.list` 载荷多一个可选字段；开关是内存态，hub 重启后节点重新 hello 才有值（未上报省略键、不排掉） |
 | C12 | 待验收（`submitted`）与终态的任务都归会话键转发 | hub 对这两种状态回 `conflict`；待验收期间同一会话的后续回合也要能转发 | 与今天「conflict 后降级」相比是行为改进，无回退面 |
 | C13 | 会话键的 `InterventionRequest.runNo` 恒填 `1` | 类型保持必填，不为会话另造请求类型 | hub 账本里的 runNo 对会话键无意义 |
 | C14 | studio 同步锁先按 minor 拆面（1.15 面严格 / 1.16 面 pin ≥ 1.16 才跑） | 整体 `toStrictEqual` 在 pin 未升时必红 | pin 升级前 1.16 面没有锁，靠 hub 仓的协议测试兜 |
