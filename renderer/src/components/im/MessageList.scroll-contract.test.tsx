@@ -411,9 +411,9 @@ describe('头脚组件三态接线（components.Header/Footer）', () => {
   it('TimelineFooter：启动期排队占位（pendingDispatch）→ 占位气泡渲染；无占位不渲染', () => {
     const { rerender } = render(<MessageList />);
     expect(screen.queryByTestId('pending-dispatch-bubble')).not.toBeInTheDocument();
-    // 底部悬浮输入区占位：高度跟随主体的 --composer-overlay-height（默认 106px）+ 8px 间隙
+    // 底部悬浮输入区占位：高度跟随主体的 --composer-overlay-height（默认 122px = 上留白 16 + 卡片 90 + 下留白 16）
     const spacer = screen.getByTestId('composer-overlay-spacer');
-    expect(spacer.style.height).toBe('calc(var(--composer-overlay-height, 106px) + 8px)');
+    expect(spacer.style.height).toBe('var(--composer-overlay-height, 122px)');
     const pending: PendingDispatchState = {
       sessionId: 'sess-room',
       count: 2,

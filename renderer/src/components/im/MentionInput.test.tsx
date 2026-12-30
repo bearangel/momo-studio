@@ -2226,6 +2226,8 @@ describe('MentionInput 悬浮输入框形态', () => {
     expect(col.className).toContain('mx-auto');
     expect(col.className).toContain('relative');
     expect(col.parentElement?.className).toContain('pb-4');
+    // 输入卡片与整宽渐变区域上下各留 16px（pt-4 / pb-4）
+    expect(col.parentElement?.className).toContain('pt-4');
     expect(col.parentElement?.className).not.toContain('border-t');
     expect(col.parentElement?.className).not.toContain('bg-surface-1');
     // 底部整宽区域渐变透明（70%→90% 不透明度，上虚下实）；输入列可交互、根不拦截穿透

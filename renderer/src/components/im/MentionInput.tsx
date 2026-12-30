@@ -1410,7 +1410,7 @@ export function MentionInput() {
   };
 
   return (
-    <div className="pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pb-4">
+    <div className="pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pt-4 pb-4">
       <div data-testid="composer-column" className="pointer-events-auto relative mx-auto w-[72%]">
       {/* 统一菜单（@ = agent+文件 / # = 任务 / = 命令+技能）：跨组扁平序列，
           组头分隔；键盘高亮 data-active，hover 同步索引 */}

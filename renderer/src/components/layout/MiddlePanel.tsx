@@ -81,7 +81,7 @@ const LOCAL_TASK_EXCLUDED_KINDS = ['acceptance'] as const;
  * 主体底部；自身不拦截指针（透明区域可点穿到消息列表），子内容各自 pointer-events-auto。
  * 高度变化经 ResizeObserver 写进父级 CSS 变量 --composer-overlay-height，供消息列表
  * 底部占位使用（最后一条消息滚到底时停在输入卡片上方）。jsdom 无布局时回落 106px
- * （输入卡片 90 + 底部留白 16）。
+ * （输入卡片 90 + 上下各 16px 留白）。
  */
 function ComposerOverlay({ children }: { children: ReactNode }) {
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -90,7 +90,7 @@ function ComposerOverlay({ children }: { children: ReactNode }) {
     const host = overlay?.parentElement;
     if (overlay === null || host == null) return;
     const apply = (): void => {
-      const height = overlay.getBoundingClientRect().height || overlay.offsetHeight || 106;
+      const height = overlay.getBoundingClientRect().height || overlay.offsetHeight || 122;
       host.style.setProperty('--composer-overlay-height', `${Math.ceil(height)}px`);
     };
     apply();

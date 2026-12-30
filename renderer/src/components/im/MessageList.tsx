@@ -148,12 +148,13 @@ function TimelineFooter(): JSX.Element {
   return (
     <div>
       {activeSessionId && pendingDispatch ? <PendingDispatchBubble state={pendingDispatch} /> : null}
-      {/* 底部悬浮输入区占位：高度跟随主体的 --composer-overlay-height（默认 106px）+ 8px 间隙，
-          让最后一条消息滚到底时停在输入卡片上方；滚动过程中消息可进入底部渐变区域 */}
+      {/* 底部悬浮输入区占位：高度跟随主体的 --composer-overlay-height（默认 122px =
+          上留白 16 + 输入卡片 90 + 下留白 16），让最后一条消息滚到底时停在渐变区域上沿
+          （输入卡片上方 16px）；滚动过程中消息可进入底部渐变区域 */}
       <div
         data-testid="composer-overlay-spacer"
         aria-hidden
-        style={{ height: 'calc(var(--composer-overlay-height, 106px) + 8px)' }}
+        style={{ height: 'var(--composer-overlay-height, 122px)' }}
       />
     </div>
   );

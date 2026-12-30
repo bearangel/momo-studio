@@ -246,9 +246,9 @@ describe('MiddlePanel 远端会话与未绑定跟踪会话（任务 11：旧远�
     expect(overlay).toHaveClass('pointer-events-none', 'absolute', 'inset-x-0', 'bottom-0');
     expect(within(overlay).getByTestId('human-request-stub')).toBeInTheDocument();
     expect(within(overlay).getByTestId('mention-input-stub')).toBeInTheDocument();
-    // jsdom 无布局：测量回落 106px（卡片 90 + 底部留白 16），CSS 变量驱动列表底部留白
+    // jsdom 无布局：测量回落 122px（渐变区上留白 16 + 卡片 90 + 下留白 16），CSS 变量驱动列表底部留白
     await waitFor(() => {
-      expect(body.style.getPropertyValue('--composer-overlay-height')).toBe('106px');
+      expect(body.style.getPropertyValue('--composer-overlay-height')).toBe('122px');
     });
   });
 
