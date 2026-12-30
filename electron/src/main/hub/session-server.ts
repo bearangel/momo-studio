@@ -2,27 +2,40 @@
 //
 // 子节点远端会话应答器（远端会话 · 步 1，设计 2026-12-25 附录 B2）——纯逻辑，
 // 端口注入（不 import electron / agent / im / storage 的运行期模块；类型可用 import type）。
-// 三个方法：session.send（发言 / 插话）、session.stop（停止当前回合）、
-// session.events（按 seq 向前分页拉原始事件 + 消息头 + 成员快照）。
+// 四个方法：session.send（发言 / 插话）、session.stop（停止当前回合）、
+// session.events（按 seq 向前分页拉原始事件 + 消息头 + 成员快照）、
+// session.open（远端会话步 3「直接新建」，设计 2026-12-30 §5.3——在子节点的同名工作空间里
+// 建一个真实会话并登记发起方为所有者）。
 //
 // 写侧校验顺序（send）：登记（session_remote_owners）→ acceptTasks → 正文（校验单点
 // validateSessionSendBody 在 hub/session-wire——主节点 session:send 的远端分支发 RPC 之前调同一个函数）；
 // 读侧顺序（events）：登记 → allowGroupView → 参数归一 → 读取 → 清洗 → 成头 → 成员快照 →
 // 页信封预算（fitEventsPage，hub/session-page-budget——按序列化字节做单条事件 / 正文 / 整页 / 成员清单
 // 四层上限并定游标，设计 2026-12-27 §6.1）。
+// open 的顺序（设计 2026-12-30 §5.3）：形状校验（fromNodeId fail-closed）→ acceptTasks →
+// allowGroupView → 同名工作空间 → 目标解析 → 建会话 → 登记所有者 → 应答；请求方核对跳过
+// （此刻还没有登记行，发起方身份由 hub 的组长 → 组员授权兜底）。
 import { randomUUID } from 'node:crypto';
 import type { RequestEnvelope, RpcErrorPayload } from './protocol';
 import type { HubResponderResult } from './client';
 import type { MessageRow } from '../storage/messages/repo';
+// 类型引用不构成静态导入（CollabTarget 所在的 im/session-ops 在主进程大导入环里——
+// 运行期依赖只经 session-server-ports.ts 的 loadRemoteSessionChildDeps 动态预加载）
+import type { CollabTarget } from '../im/session-ops';
+import type { SessionRow } from '../storage/sessions/repo';
 import { fitEventsPage } from './session-page-budget';
 import {
   SESSION_EVENTS_PAGE_MAX,
+  SESSION_OPEN_MEMBERS_MAX,
+  SESSION_OPEN_TITLE_MAX,
+  SESSION_OPEN_WORKSPACE_MAX,
   SESSION_RPC,
   SESSION_SEND_BODY_INVALID_TEXT,
   SESSION_SEND_BODY_TOO_LARGE_TEXT,
   validateSessionSendBody,
   type SessionEventWire,
   type SessionMessageHead,
+  type SessionOpenTarget,
   type SessionRemoteAgent,
 } from './session-wire';
 
@@ -87,12 +100,33 @@ export interface SessionServerPorts {
    * 行为不变。
    */
   onRequesterMismatch?(input: { method: string; sessionId: string; fromNodeId: string }): void;
+  // ── session.open 的五个端口（远端会话步 3，设计 2026-12-30 §5.3）────────────────────
+  /** 按名字找同名工作空间（生产 = listWorkspaces 现查；没有 → null） */
+  workspaceIdByName(name: string): string | null;
+  /** 按定义 slug 解析工作空间成员实例 id（解析不到 / 不可用 → null——名单排除与委派进站解析同口径） */
+  resolveAgentBySlug(workspaceId: string, agentSlug: string): string | null;
+  /** 按成员名（定义名）解析工作空间成员实例 id（解析不到 / 不可用 → null） */
+  resolveAgentByName(workspaceId: string, agentName: string): string | null;
+  /**
+   * 建协作会话（生产 = createCollabSession(kind: 'chat')——写路径红线：会话行只走它）。
+   * title null = 占位标题 + title_auto=1（createCollabSession 的留空语义）。
+   */
+  createChatSession(input: { workspaceId: string; title: string | null; target: CollabTarget }): SessionRow;
+  /**
+   * 登记远端所有者（生产 = upsertRemoteOwner）：open 路径的 group_id 非空——与步 1 回填
+   * 路径写 NULL 不同；session.send 的请求方核对与步 2 的会话键转发都读这张表。
+   */
+  registerOwner(input: { sessionId: string; ownerNodeId: string; groupId: string }): void;
 }
 
 export const SESSION_ERROR_TEXT = {
   acceptOff: '本节点已关闭任务委派接受，不受理远端会话消息',
   notFound: '会话不存在或不受理远端会话消息',
   viewOff: '本节点已关闭「允许本组查看」，不提供远端会话内容',
+  // session.open 的两条开关文案（设计 2026-12-30 §5.3）——与 send / events 的既有文案区分：
+  // open 是「会话建不成」，send / events 是「不发 / 不读」
+  openAcceptOff: '该节点未开启「接受任务委派」',
+  openViewOff: '该节点关闭了「允许本组查看」，无法在其上新建远端会话',
   // 正文两条是校验单点（validateSessionSendBody）的返回值——主节点本机拒绝同文
   bodyInvalid: SESSION_SEND_BODY_INVALID_TEXT,
   bodyTooLarge: SESSION_SEND_BODY_TOO_LARGE_TEXT,
@@ -225,6 +259,114 @@ function requesterMatchesOwner(
   return false;
 }
 
+/** session.open 形状校验的解析产物（非法时 parseSessionOpenShape 返回人话错误） */
+interface SessionOpenShape {
+  /** hub 权威置位的发起方节点 id（登记所有者用；形状校验已保证非空字符串） */
+  fromNodeId: string;
+  groupId: string;
+  workspaceName: string;
+  /** null = 缺省 / 显式 null（建会走占位标题 + title_auto=1）；字符串 = 原样透传 */
+  title: string | null;
+  target: SessionOpenTarget;
+}
+
+/**
+ * session.open 请求形状校验（设计 2026-12-30 §5.3 第 1 条）：hub 侧 parseOpenPayload 之外
+ * 子节点自己的自检——不信任 hub 与调用方，hub 校验过一遍这里再校验一遍。合法 → 解析产物；
+ * 非法 → 人话错误（bad_request）。子节点侧与 hub 侧两处有意不同：
+ *   - fromNodeId 缺失或不是非空字符串 → bad_request（fail-closed）：hub 恒注入发起方节点 id，
+ *     拿不到它就不能登记会话所有者（session.send 的授权与步 2 的会话键转发都读这张表），宁可拒建；
+ *   - title / workspaceName 的上限按 UTF-8 字节计（Buffer.byteLength——会话标题是要落库的
+ *     本机持久数据，按字节收紧；hub 侧按字符数只做转发前的早拒绝）。
+ */
+function parseSessionOpenShape(p: Record<string, unknown>): SessionOpenShape | string {
+  const fromNodeId = typeof p.fromNodeId === 'string' && p.fromNodeId !== '' ? p.fromNodeId : null;
+  if (fromNodeId === null) return 'fromNodeId 缺失（发起方节点 id 必须由 hub 注入）';
+  if (typeof p.groupId !== 'string' || p.groupId === '') return 'groupId 缺失';
+  const workspaceName =
+    typeof p.workspaceName === 'string' &&
+    p.workspaceName !== '' &&
+    Buffer.byteLength(p.workspaceName, 'utf8') <= SESSION_OPEN_WORKSPACE_MAX
+      ? p.workspaceName
+      : null;
+  if (workspaceName === null) return `workspaceName 缺失或超过 ${SESSION_OPEN_WORKSPACE_MAX} 字节`;
+  let title: string | null = null;
+  if (p.title !== undefined && p.title !== null) {
+    if (typeof p.title !== 'string' || Buffer.byteLength(p.title, 'utf8') > SESSION_OPEN_TITLE_MAX) {
+      return `title 非法或超过 ${SESSION_OPEN_TITLE_MAX} 字节`;
+    }
+    title = p.title;
+  }
+  const target = p.target;
+  if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+    return 'target 缺失或不是对象';
+  }
+  const t = target as Record<string, unknown>;
+  const hasAgent = t.agentSlug !== undefined;
+  const hasTeam = t.team !== undefined;
+  if (hasAgent === hasTeam) return 'target 必须是 { agentSlug } 或 { team: { members } } 二选一';
+  if (hasAgent) {
+    if (typeof t.agentSlug !== 'string' || t.agentSlug === '') return 'target.agentSlug 缺失或非法';
+    return { fromNodeId, groupId: p.groupId, workspaceName, title, target: { agentSlug: t.agentSlug } };
+  }
+  const team = t.team;
+  if (typeof team !== 'object' || team === null || Array.isArray(team)) return 'target.team 必须是对象';
+  const members = (team as Record<string, unknown>).members;
+  if (!Array.isArray(members)) return 'target.team.members 必须是数组';
+  if (members.length < 1 || members.length > SESSION_OPEN_MEMBERS_MAX) {
+    return `target.team.members 必须是 1-${SESSION_OPEN_MEMBERS_MAX} 人`;
+  }
+  let leaders = 0;
+  const parsedMembers: Array<{ name: string; isLeader: boolean }> = [];
+  for (const m of members) {
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+      return 'target.team.members 每项必须是对象';
+    }
+    const item = m as Record<string, unknown>;
+    if (typeof item.name !== 'string' || item.name === '') return 'target.team.members[].name 缺失或非法';
+    if (typeof item.isLeader !== 'boolean') return 'target.team.members[].isLeader 必须为布尔';
+    if (item.isLeader) leaders += 1;
+    parsedMembers.push({ name: item.name, isLeader: item.isLeader });
+  }
+  if (leaders !== 1) return 'target.team.members 必须恰有一个队长（isLeader=true）';
+  return { fromNodeId, groupId: p.groupId, workspaceName, title, target: { team: { members: parsedMembers } } };
+}
+
+/**
+ * session.open 的目标解析（设计 §5.3 第 4 条）：形状已合法的 target → 本地 CollabTarget。
+ * agentSlug → resolveAgentBySlug；团队名单 → 逐个 resolveAgentByName（队长按 isLeader 标记取
+ * 实例 id——恰一个队长已在形状校验保证）。解析不到一律 not_found（名单排除口径：不可用的
+ * 成员当作找不到，与委派进站解析同源端口），零建会话。
+ */
+function resolveSessionOpenTarget(
+  target: SessionOpenTarget,
+  workspaceId: string,
+  ports: SessionServerPorts,
+): { ok: true; target: CollabTarget } | { ok: false; code: 'not_found' | 'bad_request'; message: string } {
+  if ('agentSlug' in target) {
+    const instanceId = ports.resolveAgentBySlug(workspaceId, target.agentSlug);
+    if (instanceId === null) {
+      return { ok: false, code: 'not_found', message: `智能体「${target.agentSlug}」不可用` };
+    }
+    return { ok: true, target: { type: 'agent', instanceId } };
+  }
+  const instanceIds: string[] = [];
+  let leaderInstanceId: string | null = null;
+  for (const member of target.team.members) {
+    const instanceId = ports.resolveAgentByName(workspaceId, member.name);
+    if (instanceId === null) {
+      return { ok: false, code: 'not_found', message: `智能体「${member.name}」不存在或不可用` };
+    }
+    instanceIds.push(instanceId);
+    if (member.isLeader) leaderInstanceId = instanceId;
+  }
+  // 恰一个队长已在形状校验保证——此处非空仅为 TS 收窄（不可达分支按 bad_request 拒）
+  if (leaderInstanceId === null) {
+    return { ok: false, code: 'bad_request', message: 'target.team.members 必须恰有一个队长（isLeader=true）' };
+  }
+  return { ok: true, target: { type: 'members', instanceIds, leaderInstanceId } };
+}
+
 export function createSessionServer(ports: SessionServerPorts): {
   handleSessionRequest(req: RequestEnvelope): Promise<HubResponderResult>;
 } {
@@ -348,6 +490,43 @@ export function createSessionServer(ports: SessionServerPorts): {
         // 的数组引用，上面的按引用对账（fitted.events[i] === events[i]）不受影响；fitEventsPage
         // 本身不改（session-page-budget.test.ts 有元素同一性测试）。
         return { ok: true, payload: { ...fitted, peerNow: Date.now() } };
+      }
+      case SESSION_RPC.open: {
+        // 请求方核对跳过（设计 2026-12-30 §5.3 第 1 条）：此刻还没有登记行——会话正在被创建，
+        // 发起方身份由 hub 的组长 → 组员授权兜底；建会成功后才把 fromNodeId 登记为所有者。
+        const shape = parseSessionOpenShape(p);
+        if (typeof shape === 'string') return err('bad_request', shape);
+        if (!ports.acceptTasks()) {
+          return err('forbidden', SESSION_ERROR_TEXT.openAcceptOff);
+        }
+        if (!ports.allowGroupView()) {
+          return err('forbidden', SESSION_ERROR_TEXT.openViewOff);
+        }
+        const workspaceId = ports.workspaceIdByName(shape.workspaceName);
+        if (workspaceId === null) {
+          return err('not_found', `工作空间「${shape.workspaceName}」不存在`);
+        }
+        const resolved = resolveSessionOpenTarget(shape.target, workspaceId, ports);
+        if (!resolved.ok) return err(resolved.code, resolved.message);
+        let row: SessionRow;
+        try {
+          // 会话行走 createCollabSession（写路径红线）；异常映射 internal——错误原文给调用方
+          //（与 sendRemoteMessage 的 catch 同风格）
+          row = ports.createChatSession({ workspaceId, title: shape.title, target: resolved.target });
+        } catch (e) {
+          return err('internal', e instanceof Error ? e.message : String(e));
+        }
+        try {
+          // 所有者登记（group_id 非空）。失败 → internal：会话已建但登记失败，hub 不结算挂起项
+          //（失败应答不落归属行），主节点拿到失败应答可重试——open 不做幂等是已知限制（设计 §9）
+          ports.registerOwner({ sessionId: row.id, ownerNodeId: shape.fromNodeId, groupId: shape.groupId });
+        } catch (e) {
+          return err('internal', e instanceof Error ? e.message : String(e));
+        }
+        return {
+          ok: true,
+          payload: { session: { sessionId: row.id, title: row.title, agents: ports.sessionAgents(row.id) } },
+        };
       }
       default:
         return err('unknown_method', `节点不支持的会话方法: ${req.method}`);

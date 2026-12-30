@@ -415,8 +415,14 @@ export type SessionOpenTarget =
   | { agentSlug: string }
   | { team: { members: Array<{ name: string; isLeader: boolean }> } };
 
-/** session.open 请求载荷（组长 → hub → 组员；title 可选——缺省由子节点按工作空间名起）。 */
+/** session.open 请求载荷（组长 → hub → 组员；title 可选——缺省由子节点按 null 建会，占位标题 + title_auto=1）。 */
 export interface SessionOpenReq {
+  /**
+   * hub 权威置位：发起该请求的节点 id（hub 转发时写入并覆盖客户端携带值，§4.3）——
+   * 子节点据它登记会话所有者（session_remote_owners），缺失或非法按 bad_request 拒（fail-closed：
+   * 拿不到发起方就不能登记所有者，session.send 的授权与步 2 的会话键转发都靠这张表）。
+   */
+  fromNodeId?: string;
   groupId: string;
   targetNodeId: string;
   workspaceName: string;

@@ -18,12 +18,16 @@ import {
   SESSION_EVENTS_PAGE_ENVELOPE_MAX,
   SESSION_EVENT_WIRE_MAX,
   SESSION_HEAD_BODY_MAX,
+  SESSION_OPEN_MEMBERS_MAX,
+  SESSION_OPEN_TITLE_MAX,
+  SESSION_OPEN_WORKSPACE_MAX,
   SESSION_RPC,
   SESSION_SEND_BODY_MAX,
   validateSessionSendBody,
   type SessionEventsRes,
   type SessionRemoteAgent,
 } from '../../src/main/hub/session-wire';
+import type { SessionRow } from '../../src/main/storage/sessions/repo';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
@@ -55,6 +59,37 @@ function req(method: string, payload: Record<string, unknown>) {
   };
 }
 
+/** session.open 应答里建会端口返回的会话行（形状按 SessionRow 全键给） */
+function makeSessionRow(overrides: Partial<SessionRow> = {}): SessionRow {
+  return {
+    id: 's-new',
+    workspaceId: 'ws-1',
+    title: '新会话',
+    titleAuto: true,
+    kind: 'chat',
+    settingsJson: null,
+    createdAt: 1,
+    updatedAt: 1,
+    lastMessageAt: null,
+    pinnedAt: null,
+    groupId: null,
+    sessionType: 'quick',
+    teamId: null,
+    ...overrides,
+  };
+}
+
+/** session.open 请求的合法载荷底座（open 组测试按需覆写） */
+function openPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    fromNodeId: 'n-master',
+    groupId: 'g-1',
+    workspaceName: '项目甲',
+    target: { agentSlug: 'general-assistant' },
+    ...overrides,
+  };
+}
+
 async function createServer(
   overrides: Partial<SessionServerPorts>,
 ): Promise<{ server: ReturnType<typeof createSessionServer>; ports: SessionServerPorts }> {
@@ -73,6 +108,13 @@ async function createServer(
       messages: [],
       hasMore: false,
     })),
+    // session.open 的五个端口（远端会话步 3）：默认全成功路径——工作空间按名命中 ws-1、
+    // slug 命中 inst-general、按名解析默认 null（团队用例显式覆写）
+    workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>(() => 'ws-1'),
+    resolveAgentBySlug: vi.fn<SessionServerPorts['resolveAgentBySlug']>(() => 'inst-general'),
+    resolveAgentByName: vi.fn<SessionServerPorts['resolveAgentByName']>(() => null),
+    createChatSession: vi.fn<SessionServerPorts['createChatSession']>(() => makeSessionRow()),
+    registerOwner: vi.fn<SessionServerPorts['registerOwner']>(),
     ...overrides,
   };
   // 显式读回创建的函数（fixture 用于断言）
@@ -1059,6 +1101,245 @@ describe('请求方核对（payload.fromNodeId）', () => {
       method: SESSION_RPC.stop,
       sessionId: 's-1',
       fromNodeId: OWNER_NODE_ID,
+    });
+  });
+});
+
+// ── session.open（远端会话步 3「直接新建」的子节点一侧，设计 2026-12-30 §5.3）──────────
+//
+// 处理次序（任务书 C2）：形状校验（常量上限、members 1..8 恰一队长、fromNodeId fail-closed）
+// → acceptTasks → allowGroupView → 同名工作空间 → 目标解析 → 建会话 → 登记所有者 → 应答。
+// 请求方核对跳过：此刻还没有登记行（会话正在被创建），发起方身份由 hub 的组长 → 组员授权兜底；
+// 建会成功后才把 fromNodeId 登记为所有者（session.send 的授权与步 2 的会话键转发都靠这张表）。
+describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => {
+  it('合法 agent 目标：建会话 → 登记所有者 → 成员快照 → 应答 { session: { sessionId, title, agents } }；title 缺省与 null 传 null、给定原样', async () => {
+    const createChatSession = vi.fn<SessionServerPorts['createChatSession']>(() =>
+      makeSessionRow({ id: 's-new', title: '投标', titleAuto: false }),
+    );
+    const sessionAgents = vi.fn<SessionServerPorts['sessionAgents']>(() => makeAgents(2));
+    const registerOwner = vi.fn<SessionServerPorts['registerOwner']>();
+    const { server, ports } = await createServer({ createChatSession, registerOwner, sessionAgents });
+
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({
+      ok: true,
+      payload: { session: { sessionId: 's-new', title: '投标', agents: makeAgents(2) } },
+    });
+    expect(ports.workspaceIdByName).toHaveBeenCalledWith('项目甲');
+    expect(ports.resolveAgentBySlug).toHaveBeenCalledWith('ws-1', 'general-assistant');
+    expect(createChatSession).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      title: null,
+      target: { type: 'agent', instanceId: 'inst-general' },
+    });
+    expect(registerOwner).toHaveBeenCalledWith({ sessionId: 's-new', ownerNodeId: 'n-master', groupId: 'g-1' });
+    expect(sessionAgents).toHaveBeenCalledWith('s-new');
+    // 次序锁：建会话 → 登记所有者 → 成员快照（应答前的最后一步）
+    expect(createChatSession.mock.invocationCallOrder[0]).toBeLessThan(registerOwner.mock.invocationCallOrder[0]!);
+    expect(registerOwner.mock.invocationCallOrder[0]).toBeLessThan(sessionAgents.mock.invocationCallOrder[0]!);
+
+    // title: null 显式携带 → 同样按 null 传给建会（协议 title 可选，null 与缺省同义）
+    await server.handleSessionRequest(req(SESSION_RPC.open, openPayload({ title: null })));
+    expect(createChatSession).toHaveBeenLastCalledWith(expect.objectContaining({ title: null }));
+    // title 给定 → 原样透传（不做 trim——主节点发起侧已按 createCollabSession 同款归一）
+    await server.handleSessionRequest(req(SESSION_RPC.open, openPayload({ title: '投标' })));
+    expect(createChatSession).toHaveBeenLastCalledWith(expect.objectContaining({ title: '投标' }));
+  });
+
+  it('团队目标：成员逐个按名解析 → createChatSession 收到 { type: members, instanceIds, leaderInstanceId = 队长的实例 }', async () => {
+    const resolveAgentByName = vi.fn<SessionServerPorts['resolveAgentByName']>((_ws, name) =>
+      name === '甲' ? 'inst-a' : name === '乙' ? 'inst-b' : null,
+    );
+    const { server, ports } = await createServer({ resolveAgentByName });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({
+        target: { team: { members: [{ name: '甲', isLeader: true }, { name: '乙', isLeader: false }] } },
+      })),
+    );
+    expect(r.ok).toBe(true);
+    expect(resolveAgentByName).toHaveBeenCalledWith('ws-1', '甲');
+    expect(resolveAgentByName).toHaveBeenCalledWith('ws-1', '乙');
+    expect(ports.createChatSession).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      title: null,
+      target: { type: 'members', instanceIds: ['inst-a', 'inst-b'], leaderInstanceId: 'inst-a' },
+    });
+  });
+
+  it('同名工作空间不存在 → not_found「工作空间「X」不存在」，零建会话、零登记', async () => {
+    const { server, ports } = await createServer({
+      workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>(() => null),
+    });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ workspaceName: '不存在' })),
+    );
+    expect(r).toEqual({ ok: false, payload: { code: 'not_found', message: '工作空间「不存在」不存在' } });
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+    expect(ports.registerOwner).not.toHaveBeenCalled();
+  });
+
+  it('slug 解析不到 → not_found「智能体「X」不可用」，零建会话', async () => {
+    const { server, ports } = await createServer({
+      resolveAgentBySlug: vi.fn<SessionServerPorts['resolveAgentBySlug']>(() => null),
+    });
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({
+      ok: false,
+      payload: { code: 'not_found', message: '智能体「general-assistant」不可用' },
+    });
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+  });
+
+  it('成员名解析不到 → not_found「智能体「X」不存在或不可用」，零建会话', async () => {
+    const { server, ports } = await createServer({
+      resolveAgentByName: vi.fn<SessionServerPorts['resolveAgentByName']>(() => null),
+    });
+    const r = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({
+        target: { team: { members: [{ name: '甲', isLeader: true }] } },
+      })),
+    );
+    expect(r).toEqual({ ok: false, payload: { code: 'not_found', message: '智能体「甲」不存在或不可用' } });
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+  });
+
+  it('acceptTasks 假 → forbidden「该节点未开启「接受任务委派」」；查看开关与后续端口未被调（次序在形状校验之后、工作空间之前）', async () => {
+    const { server, ports } = await createServer({
+      acceptTasks: vi.fn<SessionServerPorts['acceptTasks']>(() => false),
+    });
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({ ok: false, payload: { code: 'forbidden', message: SESSION_ERROR_TEXT.openAcceptOff } });
+    expect(ports.allowGroupView).not.toHaveBeenCalled();
+    expect(ports.workspaceIdByName).not.toHaveBeenCalled();
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+    expect(ports.registerOwner).not.toHaveBeenCalled();
+  });
+
+  it('allowGroupView 假 → forbidden「该节点关闭了「允许本组查看」…」且零建会话——否则会话建得成、此后 events 恒 forbidden，每次发起都在对端留看不到的会话', async () => {
+    const { server, ports } = await createServer({
+      allowGroupView: vi.fn<SessionServerPorts['allowGroupView']>(() => false),
+    });
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({ ok: false, payload: { code: 'forbidden', message: SESSION_ERROR_TEXT.openViewOff } });
+    expect(ports.workspaceIdByName).not.toHaveBeenCalled();
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+    expect(ports.registerOwner).not.toHaveBeenCalled();
+  });
+
+  it('形状校验：title 201 字节 / workspaceName 256 字节 / members 9 人 / 两个队长 / 零队长 → bad_request，零建会话；恰在上限的通过形状校验', async () => {
+    // 工作空间按真实名字命中（边界用例要区分「形状没过」与「形状过了但空间不存在」）
+    const { server, ports } = await createServer({
+      workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>((name) =>
+        name === '项目甲' ? 'ws-1' : null,
+      ),
+    });
+    const bad = async (payload: Record<string, unknown>, message?: RegExp): Promise<void> => {
+      const r = await server.handleSessionRequest(req(SESSION_RPC.open, payload));
+      expect(r.ok, JSON.stringify(Object.keys(payload))).toBe(false);
+      if (r.ok) return;
+      expect(r.payload.code).toBe('bad_request');
+      if (message !== undefined) expect(r.payload.message).toMatch(message);
+    };
+
+    await bad(openPayload({ title: 'a'.repeat(SESSION_OPEN_TITLE_MAX + 1) })); // title 201 字节
+    await bad(openPayload({ workspaceName: 'a'.repeat(SESSION_OPEN_WORKSPACE_MAX + 1) })); // 256 字节
+    await bad(openPayload({
+      target: {
+        team: {
+          members: Array.from({ length: SESSION_OPEN_MEMBERS_MAX + 1 }, (_, i) => ({
+            name: `成员${i}`,
+            isLeader: i === 0,
+          })),
+        },
+      },
+    })); // members 9 人（上限 8）
+    await bad(openPayload({
+      target: { team: { members: [{ name: '甲', isLeader: true }, { name: '乙', isLeader: true }] } },
+    }), /恰有一个队长/);
+    await bad(openPayload({
+      target: { team: { members: [{ name: '甲', isLeader: false }] } },
+    }), /恰有一个队长/);
+
+    // 边界：恰在上限的 title 通过形状校验并建会；恰在上限的 workspaceName 形状通过、
+    // 落到「同名工作空间不存在」的 not_found（不再是 bad_request）
+    const titleAtMax = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ title: 'a'.repeat(SESSION_OPEN_TITLE_MAX) })),
+    );
+    expect(titleAtMax.ok).toBe(true);
+    const wsAtMax = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ workspaceName: 'a'.repeat(SESSION_OPEN_WORKSPACE_MAX) })),
+    );
+    expect(wsAtMax.ok).toBe(false);
+    if (!wsAtMax.ok) expect(wsAtMax.payload.code).toBe('not_found');
+    expect(ports.createChatSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('fromNodeId 缺失 / 非字符串 / 空串 / null → bad_request（fail-closed：拿不到发起方就不能登记所有者，不建会话）', async () => {
+    const { server, ports } = await createServer({});
+    for (const fromNodeId of [undefined, 42, '', null]) {
+      const payload = { ...openPayload() };
+      if (fromNodeId === undefined) delete payload.fromNodeId;
+      else payload.fromNodeId = fromNodeId;
+      const r = await server.handleSessionRequest(req(SESSION_RPC.open, payload));
+      expect(r.ok, `fromNodeId = ${String(fromNodeId)}`).toBe(false);
+      if (!r.ok) expect(r.payload.code).toBe('bad_request');
+    }
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+    expect(ports.registerOwner).not.toHaveBeenCalled();
+  });
+
+  it('target 形状非法（两形态同场 / 都缺 / agentSlug 非法 / members 非数组 / 成员项缺名字或 isLeader 非布尔）→ bad_request', async () => {
+    const { server, ports } = await createServer({});
+    const bad = async (target: Record<string, unknown>, message?: RegExp): Promise<void> => {
+      const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload({ target })));
+      expect(r.ok, JSON.stringify(target)).toBe(false);
+      if (r.ok) return;
+      expect(r.payload.code).toBe('bad_request');
+      if (message !== undefined) expect(r.payload.message).toMatch(message);
+    };
+
+    await bad({ agentSlug: 'x', team: { members: [{ name: '甲', isLeader: true }] } }, /二选一/);
+    await bad({}, /二选一/);
+    await bad({ agentSlug: '' });
+    await bad({ agentSlug: 42 });
+    await bad({ team: { members: 'not-array' } }, /必须是数组/);
+    await bad({ team: { members: [{ name: '', isLeader: true }] } }, /name/);
+    await bad({ team: { members: [{ name: '甲', isLeader: 'yes' }] } }, /isLeader/);
+    expect(ports.createChatSession).not.toHaveBeenCalled();
+  });
+
+  it('open 不走请求方核对（还没有登记行，hub 的组长授权兜底）：isRemoteOwnedSession / remoteOwnerOf 未被调', async () => {
+    const { server, ports } = await createServer({});
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r.ok).toBe(true);
+    expect(ports.isRemoteOwnedSession).not.toHaveBeenCalled();
+    expect(ports.remoteOwnerOf).not.toHaveBeenCalled();
+  });
+
+  it('createChatSession 抛错 → internal + 错误原文，registerOwner 未被调', async () => {
+    const { server, ports } = await createServer({
+      createChatSession: vi.fn<SessionServerPorts['createChatSession']>(() => {
+        throw new Error('成员不存在或不属于当前工作空间');
+      }),
+    });
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({
+      ok: false,
+      payload: { code: 'internal', message: '成员不存在或不属于当前工作空间' },
+    });
+    expect(ports.registerOwner).not.toHaveBeenCalled();
+  });
+
+  it('registerOwner 抛错 → internal + 错误原文（会话已建、登记失败——失败应答不结算，主节点可重试；open 不做幂等是已知限制）', async () => {
+    const { server } = await createServer({
+      registerOwner: vi.fn<SessionServerPorts['registerOwner']>(() => {
+        throw new Error('FOREIGN KEY constraint failed');
+      }),
+    });
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({
+      ok: false,
+      payload: { code: 'internal', message: 'FOREIGN KEY constraint failed' },
     });
   });
 });

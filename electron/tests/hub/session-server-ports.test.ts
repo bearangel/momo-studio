@@ -38,6 +38,7 @@ import {
   wireDirectRowSink,
 } from '../../src/main/hub/session-server-ports';
 import { SESSION_EVENTS_PAGE_BYTES_MAX } from '../../src/main/hub/session-wire';
+import { PLACEHOLDER_TITLE } from '../../src/main/im/session-title';
 import { logger } from '../../src/main/logger';
 
 let tmpRoot = '';
@@ -589,5 +590,185 @@ describe('sessionServerPorts — 脏载荷', () => {
       expect.stringContaining('载荷'),
       expect.objectContaining({ messageId: m.id, seq: rowid }),
     );
+  });
+});
+
+// ─── session.open 生产端口（远端会话步 3「直接新建」的子节点一侧，设计 2026-12-30 §5.3）──
+// 同名工作空间解析、目标解析（slug / 成员名，名单排除口径与委派进站解析同源）、
+// 建会（写路径红线：会话行走 createCollabSession）、登记所有者（upsertRemoteOwner，
+// group_id 在 open 路径非空）。重依赖经 RemoteSessionChildDeps 动态预加载。
+
+function seedWorkspaceNamed(id: string, name: string): void {
+  seedWorkspace(id);
+  getDb().prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(name, id);
+}
+
+describe('sessionServerPorts — session.open 生产端口（远端会话步 3）', () => {
+  it('workspaceIdByName：按名字找到同名工作空间 id；找不到 → null', () => {
+    seedWorkspaceNamed('ws-2', '项目甲');
+    const ports = sessionServerPorts();
+    expect(ports.workspaceIdByName('项目甲')).toBe('ws-2');
+    expect(ports.workspaceIdByName('ws-1')).toBe('ws-1');
+    expect(ports.workspaceIdByName('不存在的空间')).toBeNull();
+  });
+
+  it('resolveAgentBySlug / resolveAgentByName：按定义 slug / 定义名解析工作空间成员实例；解析不到 → null', () => {
+    seedDef('def-g', '通用助手', 'general-assistant', { providerId: null, name: 'unused' });
+    seedAgent('inst-g', 'agent-g-aaaaaa', 'def-g');
+    seedDef('def-jia', '甲', 'jia', { providerId: null, name: 'unused' });
+    seedAgent('inst-jia', 'agent-jia-aaaaaa', 'def-jia');
+    const ports = sessionServerPorts();
+    expect(ports.resolveAgentBySlug('ws-1', 'general-assistant')).toBe('inst-g');
+    expect(ports.resolveAgentBySlug('ws-1', 'nope')).toBeNull();
+    // 按名解析的 agentName 是定义名（镜像成员与快照名同口径）
+    expect(ports.resolveAgentByName('ws-1', '甲')).toBe('inst-jia');
+    expect(ports.resolveAgentByName('ws-1', '不存在')).toBeNull();
+  });
+
+  it('createChatSession：agent 目标建 chat 会话（单成员 quick、给定标题 title_auto=0）；registerOwner 落非空 group_id', () => {
+    seedDef('def-g', '通用助手', 'general-assistant', { providerId: null, name: 'unused' });
+    seedAgent('inst-g', 'agent-g-aaaaaa', 'def-g');
+    const ports = sessionServerPorts();
+
+    const row = ports.createChatSession({
+      workspaceId: 'ws-1',
+      title: '投标',
+      target: { type: 'agent', instanceId: 'inst-g' },
+    });
+    expect(row.kind).toBe('chat');
+    expect(row.title).toBe('投标');
+    expect(row.titleAuto).toBe(false);
+    expect(row.sessionType).toBe('quick');
+    expect(row.workspaceId).toBe('ws-1');
+    const members = getDb()
+      .prepare('SELECT instance_id, is_leader FROM session_members WHERE session_id = ?')
+      .all(row.id) as Array<{ instance_id: string; is_leader: number }>;
+    expect(members).toEqual([{ instance_id: 'inst-g', is_leader: 1 }]);
+
+    ports.registerOwner({ sessionId: row.id, ownerNodeId: 'node-master', groupId: 'g-1' });
+    expect(getRemoteOwner(row.id)).toEqual({ ownerNodeId: 'node-master', groupId: 'g-1' });
+  });
+
+  it('createChatSession：null 标题 → 占位标题 + title_auto=1；members 目标（含队长）→ collab + is_leader 快照', () => {
+    seedDef('def-jia', '甲', 'jia', { providerId: null, name: 'unused' });
+    seedAgent('inst-jia', 'agent-jia-aaaaaa', 'def-jia');
+    seedDef('def-yi', '乙', 'yi', { providerId: null, name: 'unused' });
+    seedAgent('inst-yi', 'agent-yi-aaaaaa', 'def-yi');
+    const ports = sessionServerPorts();
+
+    const row = ports.createChatSession({
+      workspaceId: 'ws-1',
+      title: null,
+      target: { type: 'members', instanceIds: ['inst-jia', 'inst-yi'], leaderInstanceId: 'inst-jia' },
+    });
+    expect(row.title).toBe(PLACEHOLDER_TITLE);
+    expect(row.titleAuto).toBe(true);
+    expect(row.sessionType).toBe('collab');
+    const members = getDb()
+      .prepare('SELECT instance_id, is_leader FROM session_members WHERE session_id = ? ORDER BY is_leader DESC')
+      .all(row.id) as Array<{ instance_id: string; is_leader: number }>;
+    expect(members).toEqual([
+      { instance_id: 'inst-jia', is_leader: 1 },
+      { instance_id: 'inst-yi', is_leader: 0 },
+    ]);
+  });
+});
+
+describe('session.open 生产端口 — 依赖未加载（启动期预加载合同）', () => {
+  it('未加载时四个解析 / 建会端口抛「远端会话子节点依赖未加载」；registerOwner 不依赖预加载、照常登记', async () => {
+    __resetChildDepsForTest();
+    try {
+      const ports = sessionServerPorts();
+      expect(() => ports.workspaceIdByName('ws-1')).toThrow('远端会话子节点依赖未加载');
+      expect(() => ports.resolveAgentBySlug('ws-1', 'x')).toThrow('远端会话子节点依赖未加载');
+      expect(() => ports.resolveAgentByName('ws-1', 'x')).toThrow('远端会话子节点依赖未加载');
+      expect(() =>
+        ports.createChatSession({
+          workspaceId: 'ws-1',
+          title: null,
+          target: { type: 'agent', instanceId: 'inst-g' },
+        }),
+      ).toThrow('远端会话子节点依赖未加载');
+
+      // registerOwner 用静态 import 的 upsertRemoteOwner，不依赖预加载
+      const s = insertSession({ workspaceId: 'ws-1', title: '未加载态登记' });
+      expect(() => ports.registerOwner({ sessionId: s.id, ownerNodeId: 'n-1', groupId: 'g-1' })).not.toThrow();
+      expect(getRemoteOwner(s.id)).toEqual({ ownerNodeId: 'n-1', groupId: 'g-1' });
+    } finally {
+      await loadRemoteSessionChildDeps();
+    }
+  });
+
+  it('重新加载后 session.open 端口恢复可用（幂等预加载）', async () => {
+    await expect(loadRemoteSessionChildDeps()).resolves.toBeUndefined();
+    seedWorkspaceNamed('ws-2', '项目甲');
+    seedDef('def-g', '通用助手', 'general-assistant', { providerId: null, name: 'unused' });
+    seedAgent('inst-g', 'agent-g-aaaaaa', 'def-g');
+    const ports = sessionServerPorts();
+    expect(ports.workspaceIdByName('项目甲')).toBe('ws-2');
+    // seedAgent 固定种在 ws-1——按名建会也在 ws-1（这里锁的是「预加载后端口可用」，
+    // 不锁跨空间解析）
+    expect(ports.resolveAgentBySlug('ws-1', 'general-assistant')).toBe('inst-g');
+    const row = ports.createChatSession({
+      workspaceId: 'ws-1',
+      title: null,
+      target: { type: 'agent', instanceId: 'inst-g' },
+    });
+    expect(row.workspaceId).toBe('ws-1');
+    expect(row.kind).toBe('chat');
+  });
+});
+
+// ─── session.open 依赖的静态导入纪律（源码读取型锁，任务书 C2）────────────────────────
+// im/session-ops、hub/delegation-ports、workspace/crud 都在主进程大导入环里——
+// session-server.ts / session-server-ports.ts 只能经 RemoteSessionChildDeps 动态预加载
+//（loadRemoteSessionChildDeps 的串行 await import 链），静态 import 会闭合大环。
+// 口径与导入环锁一致：跳过 `import type` 语句与类型位置的 `import('…')`。
+
+/** 源码里的静态值 import 指定符清单（去掉 import type 语句与类型位置的动态 import 后按 from 取） */
+function staticValueImportSpecs(source: string): string[] {
+  const withoutTypeImports = source.replace(
+    /^\s*import\s+type\s+[^;]*?from\s*['"][^'"]+['"];?\s*$/gm,
+    '',
+  );
+  const withoutDynamic = withoutTypeImports.replace(/import\(\s*['"][^'"]+['"]\s*\)/g, '');
+  return [...withoutDynamic.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((m) => m[1]!);
+}
+
+const SESSION_OPEN_BANNED_SPECS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /im\/session-ops$/, label: 'im/session-ops' },
+  { pattern: /hub\/delegation-ports$/, label: 'hub/delegation-ports' },
+  { pattern: /\/workspace\//, label: 'workspace/*' },
+];
+
+describe('session.open 依赖的静态导入纪律（源码读取型锁）', () => {
+  it('session-server.ts / session-server-ports.ts 不静态 import im/session-ops、hub/delegation-ports、workspace/*（只能动态预加载）', () => {
+    for (const rel of [
+      '../../src/main/hub/session-server.ts',
+      '../../src/main/hub/session-server-ports.ts',
+    ]) {
+      const source = fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
+      const banned = staticValueImportSpecs(source)
+        .map((spec) => {
+          const hit = SESSION_OPEN_BANNED_SPECS.find(({ pattern }) => pattern.test(spec));
+          return hit ? hit.label : null;
+        })
+        .filter((label): label is string => label !== null);
+      expect(banned, `${rel} 静态 import 了重依赖（${banned.join(', ')}）——只能经 RemoteSessionChildDeps 动态预加载`).toEqual([]);
+    }
+  });
+
+  it('锁有牙（正向对照）：同一判法能从源码里读出真实的静态值 import（session-wire）', () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, '../../src/main/hub/session-server.ts'),
+      'utf8',
+    );
+    expect(staticValueImportSpecs(source)).toContain('./session-wire');
+    // 类型 import 不算：session-server.ts 对 im/session-ops 只允许 import type
+    const sessionServerSource = source;
+    expect(sessionServerSource).toMatch(/import\s+type\s+\{ CollabTarget \}\s+from\s+'\.\.\/im\/session-ops'/);
+    expect(
+      staticValueImportSpecs(sessionServerSource).filter((spec) => spec.includes('im/session-ops')),
+    ).toEqual([]);
   });
 });

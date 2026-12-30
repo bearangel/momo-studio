@@ -9,7 +9,8 @@
 //
 // 纪律：本模块不 import hub/index（避免成环）；hub 层能力一律由 hub/index 在调用点用。
 // 重依赖（agent/stream-relay、agent/session-lane、agent/member-model、
-// agent/router-bootstrap、im/session-service）在主进程静态导入图里与本模块成环——
+// agent/router-bootstrap、im/session-service，以及 session.open 的三段——
+// im/session-ops、hub/delegation-ports、workspace/crud）在主进程静态导入图里与本模块成环——
 // 一律只经 loadRemoteSessionChildDeps() 的动态 import 预加载（initHub fire-and-forget、
 // handleHubRequest 的 session.* 分发前 await），未加载时用它们的端口实现抛明确错误，
 // 不静默。
@@ -60,6 +61,13 @@ interface RemoteSessionChildDeps {
   resolveMemberModel: typeof import('../agent/member-model')['resolveMemberModel'];
   getRouterService: typeof import('../agent/router-bootstrap')['getRouterService'];
   sendUserMessage: typeof import('../im/session-service')['sendUserMessage'];
+  // ── session.open（远端会话步 3）的三段重依赖：im/session-ops、hub/delegation-ports、
+  // workspace/crud 都在主进程大导入环里——只经这里的动态 import 预加载，本模块与
+  // session-server.ts 不得静态 import（源码读取型锁在 session-server-ports.test.ts）
+  createCollabSession: typeof import('../im/session-ops')['createCollabSession'];
+  resolveAgentInstanceProduct: typeof import('./delegation-ports')['resolveAgentInstanceProduct'];
+  resolveAgentInstanceByNameProduct: typeof import('./delegation-ports')['resolveAgentInstanceByNameProduct'];
+  listWorkspaces: typeof import('../workspace/crud')['listWorkspaces'];
 }
 
 let childDeps: RemoteSessionChildDeps | null = null;
@@ -91,12 +99,22 @@ export function loadRemoteSessionChildDeps(): Promise<void> {
       const memberModel = await import('../agent/member-model');
       const routerBootstrap = await import('../agent/router-bootstrap');
       const sessionService = await import('../im/session-service');
+      // session.open（步 3）的三段重依赖——保持串行（头注的死锁结论对它们同样成立；
+      // delegation-ports / session-ops 彼此重叠拉起的模块大都在前面已经加载，追加在尾部
+      // 只补各自缺的那段）
+      const sessionOps = await import('../im/session-ops');
+      const delegationPorts = await import('./delegation-ports');
+      const workspaceCrud = await import('../workspace/crud');
       childDeps = {
         getEventBuffer: streamRelay.getEventBuffer,
         isLaneOccupied: sessionLane.isLaneOccupied,
         resolveMemberModel: memberModel.resolveMemberModel,
         getRouterService: routerBootstrap.getRouterService,
         sendUserMessage: sessionService.sendUserMessage,
+        createCollabSession: sessionOps.createCollabSession,
+        resolveAgentInstanceProduct: delegationPorts.resolveAgentInstanceProduct,
+        resolveAgentInstanceByNameProduct: delegationPorts.resolveAgentInstanceByNameProduct,
+        listWorkspaces: workspaceCrud.listWorkspaces,
       };
     })().catch((err: unknown) => {
       childDepsLoading = null; // 允许重试
@@ -315,6 +333,24 @@ export function sessionServerPorts(): SessionServerPorts {
       requireChildDeps().getRouterService()?.stopAll(sessionId);
     },
     readEvents: readEventsFromDb,
+    // ── session.open 的五个端口（远端会话步 3，设计 2026-12-30 §5.3）──────────────────────
+    // 同名工作空间 / 目标解析 / 建会三段走预加载的重依赖（未加载抛明确错误）；登记所有者
+    // 用静态 import 的 upsertRemoteOwner——不依赖预加载。
+    workspaceIdByName: (name) =>
+      requireChildDeps()
+        .listWorkspaces()
+        .find((w) => w.name === name)?.id ?? null,
+    // slug / 成员名解析与委派进站解析同源（delegation-ports 的名单排除口径——不可用的成员
+    // 当作找不到，由应答器的 not_found 分支接管）
+    resolveAgentBySlug: (workspaceId, agentSlug) =>
+      requireChildDeps().resolveAgentInstanceProduct(workspaceId, agentSlug),
+    resolveAgentByName: (workspaceId, agentName) =>
+      requireChildDeps().resolveAgentInstanceByNameProduct(workspaceId, agentName),
+    // 写路径红线：会话行只走 createCollabSession（kind 恒 'chat'）；title null = 占位标题
+    createChatSession: (input) =>
+      requireChildDeps().createCollabSession(input.workspaceId, input.title, input.target, { kind: 'chat' }),
+    // open 路径的 group_id 非空（与步 1 回填路径写 NULL 不同）
+    registerOwner: (input) => upsertRemoteOwner(input),
     // 线上有损处置的留痕：只带会话 / 事件标识与原字节数，不带载荷内容（设计 2026-12-27 §6.1 第 1 条）
     onEventCapped: (info) => logger.warn('远端会话事件超过线上上限，载荷以占位替换', info),
     // 请求方不匹配的留痕（设计 2026-12-27 §6.2 的配套）：应答仍是 not_found（同码同文、不泄露），
