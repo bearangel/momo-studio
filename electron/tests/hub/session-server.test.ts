@@ -1226,7 +1226,7 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(ports.registerOwner).not.toHaveBeenCalled();
   });
 
-  it('形状校验：title 201 字节 / workspaceName 256 字节 / members 9 人 / 两个队长 / 零队长 → bad_request，零建会话；恰在上限的通过形状校验', async () => {
+  it('形状校验：title 201 字符 / workspaceName 256 字符 / members 9 人 / 两个队长 / 零队长 → bad_request，零建会话；恰在上限的（含多字节中文）通过形状校验', async () => {
     // 工作空间按真实名字命中（边界用例要区分「形状没过」与「形状过了但空间不存在」）
     const { server, ports } = await createServer({
       workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>((name) =>
@@ -1241,8 +1241,8 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
       if (message !== undefined) expect(r.payload.message).toMatch(message);
     };
 
-    await bad(openPayload({ title: 'a'.repeat(SESSION_OPEN_TITLE_MAX + 1) })); // title 201 字节
-    await bad(openPayload({ workspaceName: 'a'.repeat(SESSION_OPEN_WORKSPACE_MAX + 1) })); // 256 字节
+    await bad(openPayload({ title: 'a'.repeat(SESSION_OPEN_TITLE_MAX + 1) })); // title 201 字符
+    await bad(openPayload({ workspaceName: 'a'.repeat(SESSION_OPEN_WORKSPACE_MAX + 1) })); // 256 字符
     await bad(openPayload({
       target: {
         team: {
@@ -1272,6 +1272,42 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(wsAtMax.ok).toBe(false);
     if (!wsAtMax.ok) expect(wsAtMax.payload.code).toBe('not_found');
     expect(ports.createChatSession).toHaveBeenCalledTimes(1);
+  });
+
+  // 上限口径与 hub 的 boundedStr 同口径——码元（length），不是 UTF-8 字节：hub 是线上上限的
+  // 权威，子节点不得比 hub 更严。多字节中文是区分两种口径的探针：150 个汉字 = 150 码元 /
+  // 450 字节，按码元放行、按字节会 bad_request——这条用例钉住码元口径。
+  it('上限按码元计：150 / 200 个汉字的标题过形状校验（按字节计它们会被误拒）；201 个汉字 → bad_request', async () => {
+    const { server, ports } = await createServer({});
+    for (const chars of [150, SESSION_OPEN_TITLE_MAX]) {
+      const r = await server.handleSessionRequest(
+        req(SESSION_RPC.open, openPayload({ title: '汉'.repeat(chars) })),
+      );
+      expect(r.ok, `${chars} 个汉字 = ${chars} 码元（UTF-8 ${chars * 3} 字节）应放行`).toBe(true);
+    }
+    expect(ports.createChatSession).toHaveBeenCalledTimes(2);
+
+    const over = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ title: '汉'.repeat(SESSION_OPEN_TITLE_MAX + 1) })),
+    );
+    expect(over).toMatchObject({ ok: false, payload: { code: 'bad_request' } });
+    expect(ports.createChatSession).toHaveBeenCalledTimes(2); // 零建会话
+  });
+
+  it('工作空间名上限按码元计：255 个汉字形状通过（落到 not_found）；256 个汉字 → bad_request', async () => {
+    const { server, ports } = await createServer({
+      workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>(() => null),
+    });
+    const atMax = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ workspaceName: '空'.repeat(SESSION_OPEN_WORKSPACE_MAX) })),
+    );
+    expect(atMax.ok).toBe(false);
+    if (!atMax.ok) expect(atMax.payload.code).toBe('not_found'); // 形状已过、空间不存在
+    const over = await server.handleSessionRequest(
+      req(SESSION_RPC.open, openPayload({ workspaceName: '空'.repeat(SESSION_OPEN_WORKSPACE_MAX + 1) })),
+    );
+    expect(over).toMatchObject({ ok: false, payload: { code: 'bad_request' } });
+    expect(ports.createChatSession).not.toHaveBeenCalled();
   });
 
   it('fromNodeId 缺失 / 非字符串 / 空串 / null → bad_request（fail-closed：拿不到发起方就不能登记所有者，不建会话）', async () => {
@@ -1330,7 +1366,7 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(ports.registerOwner).not.toHaveBeenCalled();
   });
 
-  it('registerOwner 抛错 → internal + 错误原文（会话已建、登记失败——失败应答不结算，主节点可重试；open 不做幂等是已知限制）', async () => {
+  it('registerOwner 抛错 → internal + 错误原文（会话已建、登记失败——hub 照常结算失败应答但不落归属行，子节点留下无登记的普通本机会话；主节点可重试，open 不做幂等是已知限制）', async () => {
     const { server } = await createServer({
       registerOwner: vi.fn<SessionServerPorts['registerOwner']>(() => {
         throw new Error('FOREIGN KEY constraint failed');

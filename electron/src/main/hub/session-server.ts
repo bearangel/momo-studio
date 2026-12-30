@@ -273,11 +273,12 @@ interface SessionOpenShape {
 /**
  * session.open 请求形状校验（设计 2026-12-30 §5.3 第 1 条）：hub 侧 parseOpenPayload 之外
  * 子节点自己的自检——不信任 hub 与调用方，hub 校验过一遍这里再校验一遍。合法 → 解析产物；
- * 非法 → 人话错误（bad_request）。子节点侧与 hub 侧两处有意不同：
+ * 非法 → 人话错误（bad_request）。子节点侧与 hub 侧一处有意不同：
  *   - fromNodeId 缺失或不是非空字符串 → bad_request（fail-closed）：hub 恒注入发起方节点 id，
  *     拿不到它就不能登记会话所有者（session.send 的授权与步 2 的会话键转发都读这张表），宁可拒建；
- *   - title / workspaceName 的上限按 UTF-8 字节计（Buffer.byteLength——会话标题是要落库的
- *     本机持久数据，按字节收紧；hub 侧按字符数只做转发前的早拒绝）。
+ *   - title / workspaceName 的上限与 hub 的 boundedStr 同口径——码元（`length`，不是 UTF-8
+ *     字节）：hub 协议包是线上上限的权威，子节点不得比 hub 更严，否则 hub 放行、子节点
+ *     拒建（150 个汉字的标题 / ≥ 86 个汉字的空间名会永远建不成）。
  */
 function parseSessionOpenShape(p: Record<string, unknown>): SessionOpenShape | string {
   const fromNodeId = typeof p.fromNodeId === 'string' && p.fromNodeId !== '' ? p.fromNodeId : null;
@@ -286,14 +287,14 @@ function parseSessionOpenShape(p: Record<string, unknown>): SessionOpenShape | s
   const workspaceName =
     typeof p.workspaceName === 'string' &&
     p.workspaceName !== '' &&
-    Buffer.byteLength(p.workspaceName, 'utf8') <= SESSION_OPEN_WORKSPACE_MAX
+    p.workspaceName.length <= SESSION_OPEN_WORKSPACE_MAX
       ? p.workspaceName
       : null;
-  if (workspaceName === null) return `workspaceName 缺失或超过 ${SESSION_OPEN_WORKSPACE_MAX} 字节`;
+  if (workspaceName === null) return `workspaceName 缺失或超过 ${SESSION_OPEN_WORKSPACE_MAX} 字符`;
   let title: string | null = null;
   if (p.title !== undefined && p.title !== null) {
-    if (typeof p.title !== 'string' || Buffer.byteLength(p.title, 'utf8') > SESSION_OPEN_TITLE_MAX) {
-      return `title 非法或超过 ${SESSION_OPEN_TITLE_MAX} 字节`;
+    if (typeof p.title !== 'string' || p.title.length > SESSION_OPEN_TITLE_MAX) {
+      return `title 非法或超过 ${SESSION_OPEN_TITLE_MAX} 字符`;
     }
     title = p.title;
   }
@@ -517,8 +518,11 @@ export function createSessionServer(ports: SessionServerPorts): {
           return err('internal', e instanceof Error ? e.message : String(e));
         }
         try {
-          // 所有者登记（group_id 非空）。失败 → internal：会话已建但登记失败，hub 不结算挂起项
-          //（失败应答不落归属行），主节点拿到失败应答可重试——open 不做幂等是已知限制（设计 §9）
+          // 所有者登记（group_id 非空）。失败 → internal：会话已建但登记失败，子节点留下一个
+          // 普通本机会话（无登记行 → 此后 session.send / events 对它按 not_found 拒）——hub 对
+          // 失败应照样常结算并回给调用方、只是不落归属行（session_owners），主节点拿到失败
+          // 应答可重试；重试会在对端再建一个会话——open 不做幂等是已知限制（设计 §9）。
+          // 不做事务补偿（控制者裁定）：同进程两条同步 SQLite 写，失败窗口只在库级故障。
           ports.registerOwner({ sessionId: row.id, ownerNodeId: shape.fromNodeId, groupId: shape.groupId });
         } catch (e) {
           return err('internal', e instanceof Error ? e.message : String(e));

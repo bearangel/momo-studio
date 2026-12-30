@@ -10,10 +10,13 @@
 // 纪律：本模块不 import hub/index（避免成环）；hub 层能力一律由 hub/index 在调用点用。
 // 重依赖（agent/stream-relay、agent/session-lane、agent/member-model、
 // agent/router-bootstrap、im/session-service，以及 session.open 的三段——
-// im/session-ops、hub/delegation-ports、workspace/crud）在主进程静态导入图里与本模块成环——
-// 一律只经 loadRemoteSessionChildDeps() 的动态 import 预加载（initHub fire-and-forget、
+// im/session-ops、hub/delegation-ports、workspace/crud）只经
+// loadRemoteSessionChildDeps() 的动态 import 预加载（initHub fire-and-forget、
 // handleHubRequest 的 session.* 分发前 await），未加载时用它们的端口实现抛明确错误，
-// 不静默。
+// 不静默。环归属（扫描器实测）：im/session-ops 与 hub/delegation-ports 在 38 成员的大环里
+//（hub/index 就在环上），本模块对它们加静态 import 会闭合大环——导入环锁
+//（tests/scripts/import-cycle-lock.test.ts）会红；workspace/crud 不在任何环里，
+// 但同样走预加载（与另两段同一装载时机，避免未加载态行为分叉）。
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import {
@@ -61,9 +64,11 @@ interface RemoteSessionChildDeps {
   resolveMemberModel: typeof import('../agent/member-model')['resolveMemberModel'];
   getRouterService: typeof import('../agent/router-bootstrap')['getRouterService'];
   sendUserMessage: typeof import('../im/session-service')['sendUserMessage'];
-  // ── session.open（远端会话步 3）的三段重依赖：im/session-ops、hub/delegation-ports、
-  // workspace/crud 都在主进程大导入环里——只经这里的动态 import 预加载，本模块与
-  // session-server.ts 不得静态 import（源码读取型锁在 session-server-ports.test.ts）
+  // ── session.open（远端会话步 3）的三段重依赖：只经这里的动态 import 预加载——
+  // im/session-ops 与 hub/delegation-ports 在 38 成员的大环里（hub/index 在环上），本模块
+  // 对它们静态 import 会闭合大环、导入环锁会红；workspace/crud 不在任何环里，但同样走
+  // 预加载。本模块与 session-server.ts 都不得静态 import（源码读取型锁在
+  // session-server-ports.test.ts）
   createCollabSession: typeof import('../im/session-ops')['createCollabSession'];
   resolveAgentInstanceProduct: typeof import('./delegation-ports')['resolveAgentInstanceProduct'];
   resolveAgentInstanceByNameProduct: typeof import('./delegation-ports')['resolveAgentInstanceByNameProduct'];
@@ -81,11 +86,12 @@ function requireChildDeps(): RemoteSessionChildDeps {
 
 /**
  * 启动期预加载子节点远端会话的重依赖（幂等：已加载直接返回）。
- * 这五个模块经静态 import 会闭合主进程大环（hub/index → 本模块 → agent/im 层 → 回
- * hub/index），只在这里动态 import。失败时清掉在途 Promise 允许下一次调用重试；
- * 失败本身由调用方（bootRemoteSessionChildSide / handleHubRequest）按各自纪律处置。
+ * 这八个模块经静态 import 会闭合主进程大环（hub/index → 本模块 → agent/im 层 → 回
+ * hub/index；workspace/crud 虽不在环里，与另七段同批预加载），只在这里动态 import。
+ * 失败时清掉在途 Promise 允许下一次调用重试；失败本身由调用方
+ *（bootRemoteSessionChildSide / handleHubRequest）按各自纪律处置。
  *
- * 五个 import 必须串行：vite ESM runner（electron 测试套件）下对共享大循环静态图的
+ * 八个 import 必须串行：vite ESM runner（electron 测试套件）下对共享大循环静态图的
  * 多个模块并行 Promise.all 动态 import 会死锁（探针实测并行 30s 不返回、串行全部
  * <1s）；生产主进程是 CJS require 不受影响，串行在这两边语义一致（只是预加载完成
  * 时刻略晚，幂等保护下无调用方可见差异）。
@@ -437,7 +443,7 @@ export function backfillDirectBodyEvents(): number {
  * 装直落行挂钩 → 登记回填 → 存量直落行补 direct_body。各自 try/catch + warn，
  * 任何失败都不挡 hub 连接启动。
  *
- * 预加载失败只落它自己那一条 warn：后三步不依赖那五个重依赖，照常执行、不落 warn
+ * 预加载失败只落它自己那一条 warn：后三步不依赖那八个重依赖，照常执行、不落 warn
  * （直落行挂钩照装——它真要追加事件时才在 insertMessage 的挂钩兜底里落一条 warn，
  * 消息行照常落库、只少一条 direct_body 事件）。session.* 请求进来时 hub/index 会再试
  * 一次预加载（loadRemoteSessionChildDeps 失败后允许重试）。

@@ -720,9 +720,10 @@ describe('session.open 生产端口 — 依赖未加载（启动期预加载合�
 });
 
 // ─── session.open 依赖的静态导入纪律（源码读取型锁，任务书 C2）────────────────────────
-// im/session-ops、hub/delegation-ports、workspace/crud 都在主进程大导入环里——
-// session-server.ts / session-server-ports.ts 只能经 RemoteSessionChildDeps 动态预加载
-//（loadRemoteSessionChildDeps 的串行 await import 链），静态 import 会闭合大环。
+// im/session-ops 与 hub/delegation-ports 在 38 成员的大导入环里（hub/index 在环上——本模块
+// 对它们加静态 import 会闭合大环、导入环锁会红，扫描器实测 38 → 39 成员）；workspace/crud
+// 不在任何环里，但同样只经预加载（与另两段同一装载时机）。session-server.ts /
+// session-server-ports.ts 一律只能经 RemoteSessionChildDeps 动态预加载。
 // 口径与导入环锁一致：跳过 `import type` 语句与类型位置的 `import('…')`。
 
 /** 源码里的静态值 import 指定符清单（去掉 import type 语句与类型位置的动态 import 后按 from 取） */
