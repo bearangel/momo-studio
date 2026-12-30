@@ -6,6 +6,32 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 会话底部整宽渐变透明区域（分支 `feat/session-bottom-gradient`，合并 `670c4989`；2026-12-29 / 30）
+
+悬浮输入框上线后负责人追加：输入框所在的**整个宽度区域**做透明 / 渐变，输入卡片本身保持不透明，消息列表滚动时可进入该区域；在 A 渐变 / B 全透明 / C 毛玻璃中选 A。依据 spec `docs/specs/2026-12-25-session-floating-composer-design.md` §8（8.4 为验收反馈修订）。取舍：「**输入框所在的整个宽度区域做 70%→90% 渐变透明、上下各外扩 16px，输入卡片本身保持不透明；消息列表滚到输入卡片后方**」
+
+### 改动
+
+- 纯 renderer（主进程 / IPC / DB 零改动）。`MiddlePanel` 普通会话主体改 `chat-body`（`relative flex-1 min-h-0`）：`MessageList` 以 `absolute inset-0` 铺满整列；人工请求面板 + `MentionInput` 放进底部悬浮层 `ComposerOverlay`（`pointer-events-none absolute inset-x-0 bottom-0 z-10`，子内容各自 `pointer-events-auto`——带自身不拦截消息点击），`ResizeObserver` 把悬浮层高度写进 `--composer-overlay-height`（jsdom 回落 122px）
+- `MentionInput` 根 `pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pt-4 pb-4`：整宽渐变带、上虚下实、上下各 16px 留白；输入列 `pointer-events-auto relative mx-auto w-[72%]`，卡片保持不透明
+- `TimelineFooter` 底部占位 `height: var(--composer-overlay-height, 122px)`：最后一条消息滚到底停在渐变带上沿（与输入卡片隔 16px 渐变留白），滚动过程中消息可进入带内卡片两侧
+- `legacyTracking`（未绑定跟踪会话）分支保持原上下排布，不套底部悬浮层
+
+### 2026-12-30 验收反馈修订：输入卡片与透明区域之间的 16px 边距（`cce9dc98`）
+
+负责人指出首版「会话输入框和透明背景」之间缺 16px 边距。原因是已批准预览的 `.band` 高 106px、卡片 `bottom: 16px`——带上沿与卡片顶齐平，预览本身没画上方留白，首版照预览落码。修订：输入面根加 `pt-4`、jsdom 回落 106 → 122、底部占位由 `calc(var(--composer-overlay-height, 106px) + 8px)` 改为恰等于悬浮层高度。
+
+### 门禁与验收
+
+- 分支门禁（16px 修订后）：renderer 338 文件 / 5775 用例全绿，typecheck / lint / build 退 0
+- 隔离真机（build 直启 + 隔离 profile + CDP，视口 1470×858；报告 `.omo/qa-reports/2026-12-29-session-bottom-gradient/report.md`，gitignored）：pass 10 / 总 13（fail 0 · blocked 0 · n-a 3）——带上沿→卡片顶 16 / 卡片底→带底 16、带相对会话主体左 / 右 / 底偏移均为 0、`--composer-overlay-height` 122 / 底部占位 122 / 卡片 90、滚到底最后一行底→卡片顶 16；上滑时消息穿过上沿 16px 条带进入带内；明暗双套
+- 合并门禁（2026-12-30 在合并结果 `670c4989` 上取数——先把 `main@a8bf4b6e` 并入分支，`AGENTS.md` 两侧条目自动合并无冲突、本分支六个代码文件相对分支尖端零变化；在独立 worktree 里重建 `electron/dist` / `renderer/dist`，两个 workspace 依次各跑一遍）：build / typecheck / lint 退 0；electron 879 文件 / 11133 用例〔876 文件 / 11113 用例通过，3 文件 / 20 用例为平台条件跳过；零失败；已知计时偶红这次都没红、未单跑〕；renderer 341 文件 / 5791 用例全绿；真实库 `immutable` 只读核对前后一致（2 个工作空间）
+
+### 已知限制与待负责人
+
+- 三点只有单测佐证、真机未构造：有待处理请求卡时输入区上移与列表留白跟随（`ResizeObserver` 分支）；点击带内两侧点穿到消息列表（只验了 computed `pointer-events`）；`legacyTracking` 分支
+- Windows 实机未验
+
 ## [未发布] — 远端会话时钟偏移校正（2026-12-29 / 30）
 
 背景（负责人 Windows 双主机 + 服务器各部署 hub 与 App，hub 1.15 上手首验）：主节点的远端会话副本「#T-170 · → jjl-45」消息顺序错乱——直发的用户消息与「远端已提交验收」里程碑排在任务启动、回复与「验收通过」之前，两条连发的用户消息后面跟着对前一条的回复。两节点库对照：同一条直发消息在主节点本地行与从节点行的 `created_at` 分别差 77298 / 77317 / 77307 ms（五对「回复写完 / 应用终态」时刻也是恒定的 77–78 秒）——**从节点的时钟比主节点快约 77.3 秒**。
