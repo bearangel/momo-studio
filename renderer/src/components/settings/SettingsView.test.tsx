@@ -31,6 +31,10 @@ const STUB_WORKSPACE: Workspace = {
 
 // 桩 ipc：渲染分支时各组件会触发挂载副作用；本测试不验证副作用内容
 const mockApi = {
+  system: {
+    // 外观面板挂载读平台（darwin 不渲染「关闭窗口时」行）；win32 按非 darwin 渲染
+    getPlatform: () => 'win32',
+  },
   provider: {
     list: vi.fn().mockResolvedValue([]),
   },

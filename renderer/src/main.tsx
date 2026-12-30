@@ -3,6 +3,7 @@ import './monaco-setup';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
+import { ClosePromptHost } from './components/notices/ClosePromptHost';
 import { useUiStore } from './stores/ui.store';
 import { useSessionStore } from './stores/session.store';
 import { useStreamStore } from './stores/stream.store';
@@ -29,6 +30,12 @@ if (typeof window !== 'undefined') {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {/* 关闭询问卡的根层宿主（spec 2026-12-29 §5.7）：渲染为 <App /> 的兄弟节点
+        ——不经 App 的分支结构，引导向导 / 工作空间必填页 / 启动未完成时点关闭也
+        有人应答；宿主在 App 之后 → 同级 z-50 时盖在其它 Tier A 卡之上 */}
+    <>
+      <App />
+      <ClosePromptHost />
+    </>
   </React.StrictMode>,
 );

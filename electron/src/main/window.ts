@@ -5,6 +5,9 @@ import { logger } from './logger';
 import { loadWindowState, saveWindowState, clampToDisplays } from './window-state';
 import { attachRendererDiagnostics } from './renderer-diagnostics';
 import { isAllowedPreviewNavigation } from './window-preview-nav';
+// 关闭协调器（spec 2026-12-29-system-tray Task 11）：close 事件按设置决定
+// 缩回托盘 / 退出 / 弹询问；query-session-end 置退出放行闩
+import { handleWindowClose, markAppQuitting } from './close-behavior';
 
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL; // e.g. http://localhost:5173
 
@@ -96,10 +99,22 @@ export function createMainWindow(): BrowserWindow {
 
   // 状态持久化：close 时保存当前 bounds。getNormalBounds 在最大化期间返回
   // 「还原后的」窗口坐标，避免把全屏尺寸写进状态导致下次启动窗口撑满。
-  win.on('close', () => {
+  win.on('close', (e) => {
     const bounds = win.getNormalBounds();
     saveWindowState({ ...bounds, maximized: win.isMaximized() });
+    // 关闭协调器（spec 2026-12-29-system-tray Task 11）：窗口状态照旧先保存，
+    // 再按设置决定缩回托盘 / 退出 / 弹询问（退出中或未装配时直接放行不拦截）
+    handleWindowClose(win, e);
   });
+
+  // Windows 会话结束（注销 / 关机，Task 11 + Ruling R-19）：置退出放行闩，与
+  // before-quit 同口径——该事件先于 close 到达，不置位的话关闭拦截会吞掉系统
+  // 退出。Electron 44 的类型面上两个事件都是 BaseWindow 事件（App 没有
+  // session-end 事件），因此挂在主窗口上而非 app 上；主窗口唯一出生点是本文件，
+  // 不会漏挂。两个都挂（R-19）：WM_ENDSESSION 之后 Electron 是否再经 close 事件
+  // 没有把握，只置位、不 preventDefault——尊重用户关机选择
+  win.on('query-session-end', () => markAppQuitting());
+  win.on('session-end', () => markAppQuitting());
 
   // maximized 推送（自绘 titlebar 最大化按钮图标切换用，window-ipc/preload 消费）
   const sendMax = (): void => {

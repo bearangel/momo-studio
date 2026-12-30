@@ -20,13 +20,22 @@ export interface ReplicatorPorts {
   }): void;
   lastRemoteSeqOf(messageId: string): number | null;
   maxMessageCreatedAt(sessionId: string): number | null;
+  /** 会话内镜像行（source='hub'）的最大 created_at——带 peerOffsetMs 时的单调钳制游标（只看镜像行） */
+  maxReplicatedCreatedAt(sessionId: string): number | null;
   hasSystemRowEndingWith(sessionId: string, suffix: string): boolean;
   workspaceIdOfSession(sessionId: string): string | null;
 }
 
-/** 本轮是否「首次同步」（绑定行 history_exhausted 为假） */
+/**
+ * 本轮是否「首次同步」（绑定行 history_exhausted 为假）。
+ * peerOffsetMs = 对端时钟偏移（对端快为正，对端慢为负）：带时每个头的落库时间换算到
+ * 本机时间帧（对端时刻 − 偏移），且单调钳制游标只看镜像行；不带时逐字维持旧规则。
+ * 契约：有限整数毫秒。唯一的生产者是引擎（按 peerNow − round((t0 + t1) / 2) 算出）；
+ * 非有限 / 非整数的值由上游丢弃，不在这里守卫。
+ */
 export interface ReplicateOptions {
   firstSync: boolean;
+  peerOffsetMs?: number;
 }
 
 export interface ReplicateResult {
@@ -94,8 +103,17 @@ export function replicateEvents(
     touched.push(id);
   };
 
-  // 时间钳制的游标每次调用重算一次；firstSync 时不用它（对端真实时间）
-  let cursor = opts.firstSync ? 0 : (ports.maxMessageCreatedAt(binding.sessionId) ?? 0);
+  // 时间钳制的游标每次调用重算一次；firstSync 时不用它（换算后的对端时间直接落库）。
+  // 带 peerOffsetMs（时钟偏移校正，设计附录 C）时只看镜像行（source='hub'）——本机行的
+  // created_at 与换算后的对端时间不同帧，混进游标会把换算后的行全部钳到本机行之后；
+  // 不带时维持旧规则（全会话最大值）。选型看值是不是 undefined（键恒在，引擎恒传这个键、
+  // 旧对端的值是 undefined），不看数值真值（peerOffsetMs: 0 也算带）。
+  const hasPeerOffset = opts.peerOffsetMs !== undefined;
+  let cursor = opts.firstSync
+    ? 0
+    : hasPeerOffset
+      ? (ports.maxReplicatedCreatedAt(binding.sessionId) ?? 0)
+      : (ports.maxMessageCreatedAt(binding.sessionId) ?? 0);
   // 首次同步旧指令去重跳过的消息 id：该消息的事件也不落
   const skippedForDedup = new Set<string>();
 
@@ -125,11 +143,10 @@ export function replicateEvents(
       continue;
     }
     const terminal = isTerminalStatus(head.status);
-    const createdAt = opts.firstSync
-      ? head.createdAt
-      : head.createdAt > cursor
-        ? head.createdAt
-        : cursor + 1;
+    // 对端时间 → 本机时间帧：本机时刻 = 对端时刻 − 对端偏移（对端快为正）。
+    // 不带偏移时 peerLocal === head.createdAt，逐字等于旧规则。
+    const peerLocal = head.createdAt - (opts.peerOffsetMs ?? 0);
+    const createdAt = opts.firstSync ? peerLocal : peerLocal > cursor ? peerLocal : cursor + 1;
     if (!opts.firstSync) cursor = createdAt;
     ports.insertMessage({
       id: head.id,

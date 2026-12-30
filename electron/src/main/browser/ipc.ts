@@ -25,6 +25,8 @@
 
 import { logger } from '../logger';
 import { USER_OP_CTX } from './op-protocol';
+// 托盘监听口（spec 2026-12-29-system-tray §5.2.3）：监听器集的共享小助手（叶子）
+import { createListenerSet } from '../util/listener-set';
 import type { BrowserManager, BrowserManagerHooks, SidebarRect } from './manager';
 import type { BrowserPolicy } from './policy';
 import type { BrowserSettingsPatch, BrowserSettingsStore } from './settings-store';
@@ -192,16 +194,42 @@ function sanitizeSettingsPatch(raw: unknown): BrowserSettingsPatch {
 // 统一推送钩子（manager 构造注入 → webContents.send）
 // =================================================================================
 
+// 托盘监听器集（spec §5.2.1 #5 / §5.2.3）：所有 kind 都通知（信任卡 / 释放卡与
+// 死信 toast 一视同仁），trust-request / agent-waiting-release 的过滤留给订阅方
+// （tray-signals）。发射点在 pushNotice 的 webContents.send 之后。
+const browserNoticeListeners = createListenerSet<BrowserNotice>();
+
+/** 浏览器通知监听口（托盘订阅；send 之后的发射面，所有 kind） */
+export function addBrowserNoticeListener(fn: (notice: BrowserNotice) => void): () => void {
+  return browserNoticeListeners.add(fn);
+}
+
+/** 测试清扫：清空托盘监听器集（用例隔离） */
+export function __clearBrowserNoticeListenersForTest(): void {
+  browserNoticeListeners.clear();
+}
+
 /** 把 manager 的 pushState/pushNotice 钩子接到 m→r 推送通道（§3.6）。
  *  pushNotice 第 4 参 durationMs 透传进载荷（未携带时省略该键——形状与旧 kind 完全一致）。 */
 export function createBrowserPushHooks(webContentsLike: WebContentsLike): BrowserManagerHooks {
   return {
     pushState: (state) => webContentsLike.send('browser:state', state),
-    pushNotice: (kind, text, workspaceId, durationMs) =>
-      webContentsLike.send(
-        'browser:notice',
-        { kind, text, workspaceId, ...(durationMs !== undefined ? { durationMs } : {}) } satisfies BrowserNotice,
-      ),
+    pushNotice: (kind, text, workspaceId, durationMs) => {
+      const notice: BrowserNotice = {
+        kind,
+        text,
+        workspaceId,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      };
+      webContentsLike.send('browser:notice', notice);
+      // 托盘监听口（spec §5.2.1 #5）：send 之后逐个通知；监听器异常单独隔离——
+      // renderer 通知面与通知主路径不受托盘订阅方影响
+      browserNoticeListeners.emit(notice, (err) =>
+        logger.warn('browser:notice 监听器抛错（已隔离）', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    },
   };
 }
 

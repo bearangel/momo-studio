@@ -94,7 +94,7 @@ import {
   __resetMirrorBufferForTest,
   createRemoteSessionEnginePorts,
 } from '../../src/main/hub/remote-session-engine-ports';
-import { replicateEvents, type ReplicatorPorts } from '../../src/main/hub/remote-session-replicator';
+import { replicateEvents, type ReplicateOptions, type ReplicatorPorts } from '../../src/main/hub/remote-session-replicator';
 import { RpcRemoteError } from '../../src/main/hub/client';
 import { SESSION_EVENTS_PAGE_MAX, SESSION_RPC, type SessionEventsRes } from '../../src/main/hub/session-wire';
 import { createHubDelegationSettingsStore } from '../../src/main/hub/delegation-settings';
@@ -179,6 +179,9 @@ beforeEach(() => {
   // 路由派发 mock 成 no-op spy（sendUserMessage 会走到这里；照 session-service.test 的注入方式）
   const routeUserChat = vi.fn().mockResolvedValue(undefined);
   setSessionRouter({ routeUserChat } as unknown as Parameters<typeof setSessionRouter>[0]);
+  // 回环时钟钉死（只 mock Date，不开假定时器）：子节点的 peerNow 与主节点 t0/t1 都
+  // 确定到毫秒，首同步的精确时间断言不再随往返跨毫秒偶红；afterEach 还原
+  vi.setSystemTime(LOOPBACK_T);
   // afterEach 的「零 warn」不变量：mock 是模块级 vi.fn，调用记录跨用例累积——每用例清零
   vi.mocked(logger.warn).mockClear();
 });
@@ -193,6 +196,9 @@ afterEach(() => {
     // 断言并清零）
     expect(logger.warn).not.toHaveBeenCalled();
   } finally {
+    // 时钟还原在最先：哪怕零 warn 断言抛了也要把 Date 交还给真实时钟（forks 池按文件
+    // 隔离，但同文件其后的用例不应在冻结的 Date 上跑）
+    vi.useRealTimers();
     for (const engine of activeEngines) engine.destroy();
     activeEngines.length = 0;
     disposeSink?.();
@@ -296,7 +302,7 @@ function flushChildBuffer(): void {
   __flushEventBufferForTest();
 }
 
-// ─── 主节点内存仓库（ReplicatorPorts 八成员逐一如实实现） ────────────────────
+// ─── 主节点内存仓库（ReplicatorPorts 九成员逐一如实实现） ────────────────────
 
 interface MemEvent {
   seq: number;
@@ -314,6 +320,8 @@ interface MemEvent {
  *     `COALESCE(MAX(seq), -1) + 1`——首条 seq 是 0）；
  *   - lastRemoteSeqOf = 该消息事件里 payload.remoteSeq 的最大值（没有 → null），
  *     与 events-repo 的 SQL 口径一致；
+ *   - maxReplicatedCreatedAt 与生产 repo 实现同口径：只看 source='hub' 的行——
+ *     镜像行游标不得混入本机行（另一个时间帧）；
  *   - hasSystemRowEndingWith 与生产 repo 实现同口径：空后缀短路 false（endsWith
  *     与生产的 substr 比较一样按字面、不解释通配符）。
  */
@@ -396,6 +404,15 @@ function makeMemoryRepo(): ReplicatorPorts & {
       }
       return max;
     },
+    // 与生产 repo 同口径：镜像行游标只看 source='hub' 的行（本机行是另一个时间帧）
+    maxReplicatedCreatedAt: (sessionId) => {
+      let max: number | null = null;
+      for (const row of messages.values()) {
+        if (row.sessionId !== sessionId || row.source !== 'hub') continue;
+        if (max === null || row.createdAt > max) max = row.createdAt;
+      }
+      return max;
+    },
     hasSystemRowEndingWith: (sessionId, suffix) => {
       if (suffix === '') return false;
       for (const row of messages.values()) {
@@ -447,9 +464,21 @@ interface Loopback {
 }
 
 /**
+ * 回环的时钟锚点：beforeEach 用 vi.setSystemTime 钉死（只 mock Date、不开假定时器——
+ * 热轮询用例的 vi.waitFor 与生产 setTimer 都走真实计时器，不能被打架）。子节点的
+ * peerNow（session-server 装配结束时取 Date.now()）与主节点引擎的 t0/t1 都由此确定——
+ * 不钉死的话一次往返跨毫秒，peerOffsetMs 会抖出 ±1，首同步的精确时间断言偶红。
+ */
+const LOOPBACK_T = 1_700_000_000_000;
+
+/**
  * 装一回环：子节点 = 生产应答器（sessionServerPorts 真库，stopSession 用生产实现的
  * spy 包装供观察）；主节点 = 生产引擎端口打底，写面与 hasStreamingRows 换内存仓库版，
  * 绑定行 / 会话行相关端口照用生产实现。
+ * opts.clock：主节点引擎的时钟偏移量（毫秒，可变对象，now() = LOOPBACK_T + clock.ms）。
+ *   clock.ms 自时钟偏移校正（设计附录 C）起同时驱动两件事：isHot 的热窗口判断与偏移
+ *   换算（t0/t1 取自 now、peerOffsetMs = peerNow − 往返中点）——不只是热窗口跳时；
+ *   非零偏移用例把它设成负值即可表达「主节点慢」。
  * opts.hubFromNodeId：假 hub 转发 session.* 时写进载荷的请求方节点 id（hub 权威置位，
  * 设计 2026-12-27 §4.3）——缺省 = MASTER_NODE_ID（登记表里的 owner，正例）；填错的值
  * 供「请求方核对」负例用例注入。
@@ -512,9 +541,15 @@ function makeLoopback(
     // 自身协议版本（验收缺陷 D6）：生产端口读协议包的 PROTOCOL_VERSION（当前 pin = 1.14.0，
     // session.* 会被预检拦下）；回环缺省按 1.15.0 走通链路，负例显式传 1.14.0
     ownProtoVer: () => opts.ownProtoVer ?? '1.15.0',
-    now: () => Date.now() + clock.ms,
-    // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 八成员）
-    replicate: (binding: Parameters<typeof replicateEvents>[0], page: SessionEventsRes, opts: { firstSync: boolean }) =>
+    // 引擎时钟 = 锚点 + clock.ms（不读 Date）：t0/t1 与热窗口共用，确定到毫秒——
+    // 偏移换算（peerOffsetMs = peerNow − 往返中点）不再掺入真实墙钟的毫秒抖动
+    now: () => LOOPBACK_T + clock.ms,
+    // 主节点写面换内存仓库：真复制器 + 内存端口（ReplicatorPorts 九成员）
+    replicate: (
+      binding: Parameters<typeof replicateEvents>[0],
+      page: SessionEventsRes,
+      opts: ReplicateOptions,
+    ) =>
       replicateEvents(binding, page, opts, {
         getMessage: mem.getMessage,
         insertMessage: mem.insertMessage,
@@ -522,6 +557,7 @@ function makeLoopback(
         appendEvent: mem.appendEvent,
         lastRemoteSeqOf: mem.lastRemoteSeqOf,
         maxMessageCreatedAt: mem.maxMessageCreatedAt,
+        maxReplicatedCreatedAt: mem.maxReplicatedCreatedAt,
         hasSystemRowEndingWith: mem.hasSystemRowEndingWith,
         workspaceIdOfSession: mem.workspaceIdOfSession,
       }),
@@ -589,10 +625,12 @@ function countChildRows(): number {
 describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节点复制器）', () => {
   it('prepare 首次同步：内存仓库按序落三类行、镜像事件带 mirror、思考正文不出子节点、绑定行对齐子节点', async () => {
     // 子节点三条消息：owner 直落行（source 'hub'——主节点没有这条 id 的存量形态，
-    // 复制器照头建 owner 行）、agent 一轮完整回复、system 直落行
-    const owner = seedChildOwnerRow('你好', 1000);
-    const agent = seedChildAgentTurn({ body: '第一段第二段', createdAt: 2000 });
-    const system = seedChildSystemRow('里程碑正文', 3000);
+    // 复制器照头建 owner 行）、agent 一轮完整回复、system 直落行。
+    // 种子行在锚点 LOOPBACK_T 附近（诚实子节点的形状：头的落库时刻 ≤ 装配时刻 peerNow，
+    // 一致性闸放行）；时钟钉死后偏移恰为 0，首次同步按对端时刻原样落库、确定到毫秒
+    const owner = seedChildOwnerRow('你好', LOOPBACK_T - 3000);
+    const agent = seedChildAgentTurn({ body: '第一段第二段', createdAt: LOOPBACK_T - 2000 });
+    const system = seedChildSystemRow('里程碑正文', LOOPBACK_T - 1000);
     flushChildBuffer();
 
     const { engine, mem, childPorts, pushedRows } = makeLoopback();
@@ -601,9 +639,9 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     // 三类行按序（对端真实时间——首次同步例外不钳制）、发送者映射与正文/状态正确
     const rows = mem.rowsOfSession(masterId).sort((a, b) => a.rowId - b.rowId);
     expect(rows.map((r) => [r.sender, r.body, r.status, r.createdAt])).toEqual([
-      ['owner', '你好', 'done', 1000],
-      ['remote-agent:architect', '第一段第二段', 'done', 2000],
-      ['system', '里程碑正文', 'done', 3000],
+      ['owner', '你好', 'done', LOOPBACK_T - 3000],
+      ['remote-agent:architect', '第一段第二段', 'done', LOOPBACK_T - 2000],
+      ['system', '里程碑正文', 'done', LOOPBACK_T - 1000],
     ]);
     // afterRound 推送的 id 集合 = 本轮被触碰的消息 id 集合（三类行各推一次、去重）
     expect(pushedRows.length).toBe(3);
@@ -642,6 +680,58 @@ describe('远端会话回环（主节点引擎 → 子节点应答器 → 主节
     expect(binding.lastRemoteSeq).toBe(childEventStats().maxRowid);
     expect(binding.historyExhausted).toBe(true);
     expect(JSON.parse(binding.agentsJson ?? 'null')).toEqual(childPorts.sessionAgents(childId));
+  });
+
+  it('非零偏移端到端：主节点慢 77.3 秒——子节点回复镜像行的落库时间落在两条直发之间（时钟偏移校正）', async () => {
+    // 时钟故事（与一致性闸自洽）：T 是子节点帧的锚点、主节点慢 77_307ms（对端快为正）。
+    // 两边时钟同步走过 2000ms——子节点在它的 T+2000 产生回复（装配时刻 peerNow 同为
+    // T+2000，头不晚于装配时钟，一致性闸放行）；主节点此刻在 T−75_307，测得的偏移
+    // 恰为 77_307（对端快为正）。
+    const clock = { ms: 0 };
+    const { engine, mem } = makeLoopback({ clock });
+    // 主节点帧的两条本机直发行：主节点此刻（T−77_307）+1 秒与 +50 秒发出
+    const first = mem.insertMessage({
+      id: 'own-first',
+      sessionId: masterId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '第一条',
+      status: 'done',
+      source: 'local',
+      workspaceId: wsId,
+      createdAt: LOOPBACK_T - 77_307 + 1000,
+    });
+    const second = mem.insertMessage({
+      id: 'own-second',
+      sessionId: masterId,
+      sender: 'owner',
+      eventType: 'm.room.message',
+      body: '第二条',
+      status: 'done',
+      source: 'local',
+      workspaceId: wsId,
+      createdAt: LOOPBACK_T - 77_307 + 50_000,
+    });
+    // 子节点时钟走到 T+2000 并产生回复（行值 = 此刻的对端时钟）
+    vi.setSystemTime(LOOPBACK_T + 2000);
+    const reply = seedChildAgentTurn({ body: '对端回复', createdAt: LOOPBACK_T + 2000 });
+    flushChildBuffer();
+    // 主节点时钟同步走过 2000ms：now = T − 77_307 + 2000（clock.ms 表达「慢 77.3 秒」）
+    clock.ms = 2000 - 77_307;
+
+    await engine.syncForward(masterId);
+
+    // 偏移 = peerNow(T+2000) − 往返中点(T−75_307) = 77_307；回复的对端时刻换算到
+    // 主节点帧 = (T+2000) − 77_307 = T−75_307——落在两条直发之间
+    const mirrored = mem.getMessage(reply.id)!;
+    expect(mirrored).toBeDefined();
+    expect(mirrored.sender).toBe('remote-agent:architect');
+    expect(mirrored.createdAt).toBe(LOOPBACK_T - 75_307);
+    expect(mirrored.createdAt).toBeGreaterThan(first.createdAt);
+    expect(mirrored.createdAt).toBeLessThan(second.createdAt);
+    // 本机直发行原样不动（换算只作用于镜像行）
+    expect(mem.getMessage(first.id)!.createdAt).toBe(LOOPBACK_T - 77_307 + 1000);
+    expect(mem.getMessage(second.id)!.createdAt).toBe(LOOPBACK_T - 77_307 + 50_000);
   });
 
   it('send：子节点落 source=hub 的 owner 行（id = 内存仓库那条 owner 行）；回流后该 id 只有一行、正文与时间都不被头改写', async () => {

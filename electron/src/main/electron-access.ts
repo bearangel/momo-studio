@@ -13,7 +13,7 @@
 // 子进程可达的共享模块禁止顶层 import 'electron'，须经 loadElectronApis()
 // 惰性取用并处理不可用降级。回归锁：tests/agent/runtime-child-electron-isolation.test.ts。
 
-import type { App } from 'electron';
+import type { App, Menu, NativeImage, Tray } from 'electron';
 
 /** webContents 的结构性子集（browser/ipc.ts WebContentsLike 同型——注入友好） */
 export interface WebContentsLike {
@@ -30,14 +30,30 @@ export interface IpcMainLike {
   handle<A extends unknown[]>(channel: string, listener: (event: unknown, ...args: A) => unknown): void;
 }
 
-/** app 的结构性子集（消费方用 getPath / isPackaged 与生命周期 on()；真实 App 满足） */
-export type AppLike = Pick<App, 'getPath' | 'on' | 'isPackaged'>;
+/**
+ * app 的结构性子集（消费方用 getPath / on / off / focus / isPackaged 与生命周期
+ * on()；真实 App 满足）。off / focus 供托盘焦点退订与 darwin 显式激活应用用
+ * （spec 2026-12-29-system-tray Task 11 / Ruling R-22）。
+ */
+export type AppLike = Pick<App, 'getPath' | 'on' | 'off' | 'focus' | 'isPackaged'>;
+
+/** nativeImage 模块的结构性子集（托盘图标加载用；真实 electron 的 nativeImage 满足） */
+export interface NativeImageApiLike {
+  createFromPath(path: string): NativeImage;
+  // 判空说明：isEmpty() 是 NativeImage 实例的方法（nativeImage 模块对象上没有）——
+  // createFromPath 对缺失 / 不可读的路径不抛、返回空图，调用方在实例上 isEmpty() 判定 fail-fast。
+}
 
 /** electron 主进程 API 子集（结构性类型——生产真件与测试假件共用同一契约） */
 export interface ElectronApis {
   app: AppLike;
   BrowserWindow: BrowserWindowLike;
   ipcMain: IpcMainLike;
+  nativeImage: NativeImageApiLike;
+  /** 托盘装配用（spec 2026-12-29-system-tray Task 11）：真实 electron 的 Tray 类（实例面满足 tray-types 的 TrayPort） */
+  Tray: typeof Tray;
+  /** 托盘菜单构建用（同上）：真实 electron 的 Menu 类 */
+  Menu: typeof Menu;
 }
 
 /** 缓存结果：require 同步且模块级缓存，但避免每条 stream chunk 重复走 try/catch */
@@ -60,7 +76,8 @@ export function __setElectronApisForTest(apis: Partial<ElectronApis> | null): vo
  *
  * 返回 Partial：调用方按需解构并自行判空降级（`const { BrowserWindow } =
  * loadElectronApis(); if (!BrowserWindow) return;`）。三种环境语义：
- * - 主进程（真实 Electron）：返回内建模块，三 API 齐备
+ * - 主进程（真实 Electron）：返回内建模块，六 API 齐备（app / BrowserWindow /
+ *   ipcMain / nativeImage / Tray / Menu）
  * - dev 子进程：electron npm 包导出二进制路径字符串 → 判非对象 → 空 Partial
  * - 打包子进程 / 测试未注入：require 抛 MODULE_NOT_FOUND → 空 Partial
  */

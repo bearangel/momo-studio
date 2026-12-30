@@ -5,6 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '../logger';
 import { loadElectronApis } from '../electron-access';
+// 托盘监听口（spec 2026-12-29-system-tray §5.2.3）：监听器集的共享小助手（叶子）
+import { createListenerSet } from '../util/listener-set';
 
 export const AGENT_OP_CONFIRM_REQUEST_CHANNEL = 'agent-op-confirm:request';
 export const CONFIRM_WAIT_MS = 10 * 60_000; // 对齐 write-grant F5（spec §7.2）
@@ -33,6 +35,20 @@ interface PendingEntry {
 }
 
 const pending = new Map<string, PendingEntry>();
+
+// 托盘监听器集（spec §5.2.1 #3 / §5.2.3）：只在卡确实弹出（winCount > 0 且登记
+// 进 pending）之后发射——无可用窗口被立即拒绝的路径没有卡，不通知
+const confirmListeners = createListenerSet<AgentOpConfirmPayload>();
+
+/** 扩权确认卡弹出监听口（托盘订阅；登记进 pending 之后的发射面） */
+export function addAgentOpConfirmListener(fn: (payload: AgentOpConfirmPayload) => void): () => void {
+  return confirmListeners.add(fn);
+}
+
+/** 测试清扫：清空托盘监听器集（用例隔离） */
+export function __clearAgentOpConfirmListenersForTest(): void {
+  confirmListeners.clear();
+}
 
 function broadcast(channel: string, payload: unknown): number {
   const { BrowserWindow } = loadElectronApis();
@@ -69,6 +85,13 @@ export function requestAgentOpConfirm(
     const timer = setTimeout(() => settle(payload.requestId, { allowed: false, reason: `确认超时（${CONFIRM_WAIT_MS / 60000} 分钟未处置），已拒绝` }), CONFIRM_WAIT_MS);
     timer.unref?.();
     pending.set(payload.requestId, { payload, resolve, childKey, timer });
+    // 托盘监听口（spec §5.2.1 #3）：卡确实弹出（pending.set 之后）才通知；
+    // 监听器异常单独隔离——确认通道主路径不受托盘订阅方影响
+    confirmListeners.emit(payload, (err) =>
+      logger.warn('agent-op-confirm 监听器抛错（已隔离）', {
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   });
 }
 

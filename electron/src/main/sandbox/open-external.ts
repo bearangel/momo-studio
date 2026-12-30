@@ -10,6 +10,8 @@
 // 模块禁止顶层 import 'electron'）。本模块不 import agent/*——childKey 由 spawner 传入。
 import { logger } from '../logger';
 import { loadElectronApis } from '../electron-access';
+// 托盘监听口（spec 2026-12-29-system-tray §5.2.3）：监听器集的共享小助手（叶子）
+import { createListenerSet } from '../util/listener-set';
 import { addPermissionGrant, appendUserRule } from './permissions/store';
 import {
   deleteOpenExternalPending,
@@ -52,6 +54,27 @@ export interface OpenExternalRequestContext {
   workspaceId: string;
   agentName: string;
   childKey: string;
+}
+
+// 托盘监听器集（spec §5.2.1 #4 / §5.2.3）：只在卡确实弹出（live > 0 且登记进
+// 在途表）之后发射——已允许 / 无可用窗口被立即回包的路径没有卡，不通知。
+// 载荷是卡片展示用的归属三元组（与 registerOpenExternalPending 的入参同源）。
+const openExternalListeners = createListenerSet<{
+  requestId: string;
+  sessionId: string | null;
+  workspaceId: string | null;
+}>();
+
+/** 打开外部应用申请卡弹出监听口（托盘订阅；登记在途之后的发射面） */
+export function addOpenExternalRequestListener(
+  fn: (info: { requestId: string; sessionId: string | null; workspaceId: string | null }) => void,
+): () => void {
+  return openExternalListeners.add(fn);
+}
+
+/** 测试清扫：清空托盘监听器集（用例隔离） */
+export function __clearOpenExternalListenersForTest(): void {
+  openExternalListeners.clear();
 }
 
 // 失败原因清单单点住在协议叶子（M5）；这里只提供主进程侧的中文文案表
@@ -406,6 +429,16 @@ export async function handleOpenExternalRequest(
     send,
     onTimeout: () => settle(requestId, failure('timeout')),
   });
+  // 托盘监听口（spec §5.2.1 #4）：卡确实弹出（登记在途之后）才通知；监听器
+  // 异常单独隔离——申请登记主路径不受托盘订阅方影响
+  openExternalListeners.emit(
+    { requestId, sessionId, workspaceId: pendingWorkspaceId },
+    (err) =>
+      logger.warn('open-external 监听器抛错（已隔离）', {
+        requestId,
+        error: errorText(err),
+      }),
+  );
   logger.info('打开外部应用申请已弹卡', {
     requestId,
     workspaceId: pendingWorkspaceId,

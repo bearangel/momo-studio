@@ -66,6 +66,13 @@ import { wireKeychainScope } from './storage/keychain';
 // OAuth 模块（spec 2026-11-10）：MCP 认证解析器接线 + 令牌生命周期扫描
 import { wireMcpOAuth } from './oauth/adapters/mcp';
 import { startOAuthLifecycle, stopOAuthLifecycle } from './oauth/lifecycle';
+// 系统托盘（spec 2026-12-29-system-tray Task 11）：Electron 装配层 + 信号汇总
+import { createSystemTray, bringToFrontActivated } from './tray/tray-electron';
+import { connectTraySignals } from './tray/tray-signals';
+import type { TrayController } from './tray/tray-controller';
+// 关闭协调器：窗口 close 按设置决定缩回托盘 / 退出 / 弹询问；退出放行闩
+import { installCloseBehavior, markAppQuitting, resolveCloseBehavior, resolveCloseDecisionPlatform } from './close-behavior';
+import { getGlobalSettings, updateGlobalSettings } from './settings/crud';
 
 // 单实例锁（v2.10 Windows 全平台化 Task 4）：同一用户数据目录只允许一个实例。
 // 无锁 = 已有实例在运行——app.quit() 后不进入任何 boot（whenReady 不注册、
@@ -77,19 +84,24 @@ if (!app.requestSingleInstanceLock()) {
   // 浏览器子系统句柄提升到本层：app.on('activate') 窗口重建路径需要再接线
   // （boot 期 whenReady 内组装赋值；未完成时为 null，重建路径可选链安全跳过）
   let browserBootRef: BrowserBootHandle | null = null;
+  // 托盘句柄与信号断开器提升到本层（与 browserBootRef 同款）：before-quit 的
+  // stop-tray 步骤要销毁托盘、断开六路信号——before-quit 注册在 whenReady 之外，
+  // 闭包吃不到 boot 内的局部量。boot 未完成时为 null / no-op，stop-tray 安全跳过
+  // （spec 2026-12-29-system-tray Task 11）
+  let tray: TrayController | null = null;
+  let disconnectTraySignals: () => void = () => {};
   // 退出序列进行中标志（设计 §5.7）：序列启动后忽略 second-instance，避免把正在退出的窗口重新拉起
   let quitting = false;
 
   app.on('second-instance', () => {
     if (quitting) return;
-    // 兜底取第一个可见窗口（主窗口引用不可用时经 BrowserWindow 全局面获取；
-    // 不可见窗口不抢焦点；无可见窗口时安静返回）
-    const win = BrowserWindow.getAllWindows().find((w) => w.isVisible());
-    if (!win) return;
-    if (win.isMinimized()) {
-      win.show();
-    }
-    win.focus();
+    // 兜底取第一个未销毁窗口（主窗口引用不可用时经 BrowserWindow 全局面获取）。
+    // 隐藏 / 最小化也一并唤回（Task 11）：关闭到托盘后再次启动是唯一的带回前台
+    // 路径，不再要求窗口可见——最小化先还原、再显示、聚焦，darwin 再显式激活
+    // 应用（R-22，bringToFrontActivated 单点）
+    const win = BrowserWindow.getAllWindows()[0];
+    if (!win || win.isDestroyed()) return;
+    bringToFrontActivated(win);
   });
 
   // v2.7 McpBrowser：browser-shot:// 截图协议注册为 privileged scheme——
@@ -351,6 +363,35 @@ if (!app.requestSingleInstanceLock()) {
         });
       });
 
+      // 系统托盘装配（spec 2026-12-29-system-tray Task 11）：先于主窗口创建——
+      // 关闭协调器的托盘可用性闸在首个 close 事件之前必须就位。托盘创建失败
+      // （缺图标 / 环境不支持）返回 null：应用照常运行，只是没有托盘。
+      const createdTray = createSystemTray({
+        getMainWindow: () => BrowserWindow.getAllWindows()[0] ?? null,
+        quit: () => app.quit(),
+      });
+      tray = createdTray;
+      // 有托盘才接六路信号（无托盘时断开器是 no-op，退出步骤照常调用）
+      disconnectTraySignals = createdTray
+        ? connectTraySignals((info) => createdTray.notify(info))
+        : () => {};
+      installCloseBehavior({
+        platform: process.platform,
+        // Ruling R-9：仅验收用的决策平台覆盖——macOS 关闭恒隐藏、询问卡永不
+        // 出现，借 MOMO_CLOSE_DECISION_PLATFORM 才能在 mac 真机上走完整决策流；
+        // hideToTray / bringToFront 的平台分支仍用真实 platform
+        decisionPlatform: resolveCloseDecisionPlatform(
+          process.env.MOMO_CLOSE_DECISION_PLATFORM,
+          process.platform,
+        ),
+        isTrayAvailable: () => tray !== null && tray.available,
+        // 存储原始值经 resolveCloseBehavior 收敛（缺省 / 非法回落 'ask'）——
+        // handleWindowClose 内部会再解析一次，双解析幂等
+        getBehavior: () => resolveCloseBehavior(getGlobalSettings().closeBehavior),
+        saveBehavior: (b) => updateGlobalSettings({ closeBehavior: b }),
+        quit: () => setImmediate(() => app.quit()),
+      });
+
       const win = createMainWindow();
       // 推送目标窗口不在此注入：session-service 各推送按推送时点动态解析当前窗口
       // （窗口销毁重建后不断链，2026-11-04 主机 P0）
@@ -368,7 +409,7 @@ if (!app.requestSingleInstanceLock()) {
       // 是唯一状态源（Task 5：仅恢复用户意图为「在线」的 agent）
       try {
         await initTaskDrivenRuntime();
-  getPluginBus().dispatch('appReady', {});
+        getPluginBus().dispatch('appReady', {});
         logger.info('Task-driven runtime initialized');
         broadcastRuntimeChanged();
       } catch (err) {
@@ -388,8 +429,20 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') app.quit();
   });
 
+  // Windows 会话结束（注销 / 关机）的退出放行闩注册在主窗口上（window.ts）——
+  // Electron 44 的 query-session-end 是 BaseWindow 事件、App 没有 session-end
+  // 事件：app.on('query-session-end') 能过编译（App 有通用 on(string) 重载）
+  // 但运行时不触发——该事件是 BaseWindow 级。主窗口唯一出生点是
+  // createMainWindow，行为锁见 tests/window-close-wiring.test.ts
+
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length !== 0) return;
+    // 已有窗口（含关闭到托盘后的隐藏窗口）→ 唤回前台，不重建（Task 11）：
+    // macOS 红绿灯「关闭到托盘」后 dock 重开走这里带回；darwin 再显式激活应用
+    const existing = BrowserWindow.getAllWindows()[0];
+    if (existing && !existing.isDestroyed()) {
+      bringToFrontActivated(existing);
+      return;
+    }
     const win = createMainWindow();
     // 窗口重建再接线（macOS 关窗 → dock 重开，2026-11-04 姊妹 P0）：浏览器子系统
     // 挂载面换新 contentView（setMountTarget 迁移存活 tab/overlay 视图）+ 推送面
@@ -404,10 +457,22 @@ if (!app.requestSingleInstanceLock()) {
     'before-quit',
     createQuitHandler({
       run: () => {
+        // 退出放行闩（close-behavior）首行置位（Task 11）：置位不可逆，之后的
+        // 窗口 close 一律放行——退出流程一旦开始就不应再被关闭拦截吞掉
+        markAppQuitting();
         quitting = true;
         const quitStartedAt = Date.now();
         let pluginStopPromise: Promise<unknown> = Promise.resolve();
         const steps: QuitStep[] = [
+          {
+            // 托盘先行（Task 11）：退出中图标不该继续闪烁 / 响应点击，六路信号
+            // 同步断开。托盘创建失败时 tray=null、断开器是 no-op——零抛错
+            name: 'stop-tray',
+            run: async () => {
+              tray?.destroy();
+              disconnectTraySignals();
+            },
+          },
           {
             name: 'stop-runtimes',
             run: async () => {

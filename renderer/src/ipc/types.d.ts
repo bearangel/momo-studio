@@ -1367,6 +1367,13 @@ export interface GlobalSettings {
    * 解析——此处不设默认值（updateGlobal 读改写合并会烤进 JSON 污染缺省判定）。
    */
   fileIo?: { mode?: FileIoMode; nodePath?: string; strictCipherCheck?: boolean };
+  /**
+   * 主窗口关闭行为（系统托盘设计 2026-12-29 §5.6）：ask=点关闭弹询问（缺省）/
+   * tray=缩回托盘 / quit=直接退出。缺省语义在 electron 端 close-behavior 的
+   * resolveCloseBehavior 解析——此处不设默认值（updateGlobal 读改写合并会烤进
+   * JSON 污染缺省判定，sandboxNetworkPolicy 先例）。
+   */
+  closeBehavior?: 'ask' | 'tray' | 'quit';
 }
 
 /** 会话级配置（v1.4 + B9；v23 起存 sessions.settings_json），与 electron 端 SessionSettings 对齐 */
@@ -3924,6 +3931,10 @@ export interface ApiSurface {
     close(): void;
     isMaximized(): Promise<boolean>;
     onMaximizedChanged(callback: (maximized: boolean) => void): () => void;
+    /** 系统托盘设计（spec 2026-12-29 §5.6）：订阅主进程的关闭询问推送（载荷 { requestId }）；返回退订函数 */
+    onCloseRequested(callback: (e: { requestId: number }) => void): () => void;
+    /** 系统托盘设计（spec 2026-12-29 §5.6）：把用户对关闭询问的回答传回主进程（remember=true 且非 cancel 时主进程记住该选择） */
+    resolveClose(input: { requestId: number; action: 'tray' | 'quit' | 'cancel'; remember: boolean }): Promise<{ ok: boolean }>;
   };
   /** 新装引导（spec 2026-10-10）——main 侧 onboarding/ipc.handlers.ts */
   onboarding: OnboardingApiSurface;

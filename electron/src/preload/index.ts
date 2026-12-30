@@ -1026,6 +1026,21 @@ const api: ApiSurface = {
         ipcRenderer.off('window:maximized-changed', handler);
       };
     },
+    // 系统托盘设计（spec 2026-12-29 §5.6）：主进程拦下主窗口关闭后经本通道推送
+    // 询问（载荷 { requestId }）；渲染层弹询问卡，用户选完经 resolveClose 传回。
+    onCloseRequested: (callback: (e: { requestId: number }) => void) => {
+      const handler = (_evt: IpcRendererEvent, e: { requestId: number }): void => callback(e);
+      ipcRenderer.on('window:closeRequested', handler);
+      return () => {
+        ipcRenderer.off('window:closeRequested', handler);
+      };
+    },
+    // 系统托盘设计（spec 2026-12-29 §5.6）：把用户对关闭询问的回答传回主进程
+    // （action + remember）。sandbox preload 不可运行时导入主进程模块，通道名是
+    // 字面量，与主进程 WINDOW_RESOLVE_CLOSE_CHANNEL 的一致性由
+    // tests/ipc/window-close-prompt-contract.test.ts 契约锁机械比对（改通道名须两端同 commit）。
+    resolveClose: (input: { requestId: number; action: 'tray' | 'quit' | 'cancel'; remember: boolean }) =>
+      invoke<{ ok: boolean }>('window:resolveClose', input),
   },
 };
 
