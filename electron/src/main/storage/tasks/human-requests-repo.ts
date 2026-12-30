@@ -33,6 +33,8 @@ export interface HumanRequestRow {
   delegationId: string | null;
   originNodeId: string | null;
   remoteId: string | null;
+  /** 远端会话引用（迁移 100 新列；远端会话步 2 起接进仓库，本地落行不传恒 null） */
+  remoteSessionRef: string | null;
   kind: HumanRequestKind;
   status: HumanRequestStatus;
   title: string;
@@ -60,6 +62,7 @@ interface HumanRequestDbRow {
   delegation_id: string | null;
   origin_node_id: string | null;
   remote_id: string | null;
+  remote_session_ref: string | null;
   kind: string;
   status: string;
   title: string;
@@ -87,6 +90,7 @@ function rowToCamel(row: HumanRequestDbRow): HumanRequestRow {
     delegationId: row.delegation_id,
     originNodeId: row.origin_node_id,
     remoteId: row.remote_id,
+    remoteSessionRef: row.remote_session_ref,
     kind: row.kind as HumanRequestKind,
     status: row.status as HumanRequestStatus,
     title: row.title,
@@ -122,6 +126,7 @@ export function insertHumanRequest(input: {
   delegationId?: string | null;
   originNodeId?: string | null;
   remoteId?: string | null;
+  remoteSessionRef?: string | null;
 }): HumanRequestRow {
   const now = Date.now();
   const row: HumanRequestRow = {
@@ -132,6 +137,7 @@ export function insertHumanRequest(input: {
     delegationId: input.delegationId ?? null,
     originNodeId: input.originNodeId ?? null,
     remoteId: input.remoteId ?? null,
+    remoteSessionRef: input.remoteSessionRef ?? null,
     kind: input.kind,
     status: 'pending',
     title: input.title,
@@ -152,10 +158,10 @@ export function insertHumanRequest(input: {
   getDb()
     .prepare(
       `INSERT INTO human_requests (id, task_id, run_id, session_id, delegation_id,
-         origin_node_id, remote_id, kind, status, title, prompt, payload_json, options_json,
+         origin_node_id, remote_id, remote_session_ref, kind, status, title, prompt, payload_json, options_json,
          assignee_node_id, authority_json, deadline_at, timeout_policy, last_reminded_at,
          answer_json, answered_by_node_id, answered_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       row.id,
@@ -165,6 +171,7 @@ export function insertHumanRequest(input: {
       row.delegationId,
       row.originNodeId,
       row.remoteId,
+      row.remoteSessionRef,
       row.kind,
       row.status,
       row.title,

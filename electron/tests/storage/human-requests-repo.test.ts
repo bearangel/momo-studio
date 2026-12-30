@@ -25,6 +25,8 @@ import {
   getHumanRequest,
   listPendingBySession,
   listByTask,
+  listRequests,
+  findRemoteMirrorRequest,
   countPendingNonAcceptance,
   tryAnswer,
   markExpired,
@@ -269,5 +271,45 @@ describe('human_requests repo', () => {
     insertHumanRequest({ sessionId: 'ses1', kind: 'question', title: 'l1' });
     insertHumanRequest({ sessionId: 'ses1', kind: 'question', title: 'l2' });
     expect(listPendingBySession('ses1')).toHaveLength(3);
+  });
+});
+
+describe('human_requests.remote_session_ref（远端会话步 2 地基，列见迁移 100）', () => {
+  it('insert 带 remoteSessionRef 落库并可回读；不带落 null（insert 返回行同形）', () => {
+    const withRef = insertHumanRequest({
+      sessionId: 'ses1',
+      kind: 'question',
+      title: '远端卡',
+      remoteSessionRef: 'rs-1',
+    });
+    const withoutRef = insertHumanRequest({ sessionId: 'ses1', kind: 'question', title: '本地卡' });
+    // insert 返回行也带该字段（HumanRequestRow 形状单源）
+    expect(withRef.remoteSessionRef).toBe('rs-1');
+    expect(withoutRef.remoteSessionRef).toBeNull();
+    // getHumanRequest 从库里回读——证 INSERT 真写了列、SELECT 真读了列
+    expect(getHumanRequest(withRef.id)).toMatchObject({ remoteSessionRef: 'rs-1' });
+    expect(getHumanRequest(withoutRef.id)).toMatchObject({ remoteSessionRef: null });
+  });
+
+  it('listPendingBySession / listRequests / findRemoteMirrorRequest 返回的行带 remoteSessionRef', () => {
+    const mirror = insertHumanRequest({
+      sessionId: 'ses1',
+      kind: 'question',
+      title: '镜像卡',
+      originNodeId: 'nodeA',
+      remoteId: 'rq-9',
+      remoteSessionRef: 'rs-9',
+    });
+    const local = insertHumanRequest({ sessionId: 'ses1', kind: 'question', title: '本地卡' });
+    const pending = listPendingBySession('ses1');
+    expect(pending.find((r) => r.id === mirror.id)?.remoteSessionRef).toBe('rs-9');
+    expect(pending.find((r) => r.id === local.id)?.remoteSessionRef).toBeNull();
+    const all = listRequests({ sessionId: 'ses1', status: 'all' });
+    expect(all.find((r) => r.id === mirror.id)?.remoteSessionRef).toBe('rs-9');
+    expect(all.find((r) => r.id === local.id)?.remoteSessionRef).toBeNull();
+    // 镜像幂等查重入口（origin_node_id + remote_id 双键）返回的行同样带字段
+    const found = findRemoteMirrorRequest('nodeA', 'rq-9');
+    expect(found).not.toBeNull();
+    expect(found!.remoteSessionRef).toBe('rs-9');
   });
 });
