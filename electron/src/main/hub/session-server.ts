@@ -273,12 +273,14 @@ interface SessionOpenShape {
 /**
  * session.open 请求形状校验（设计 2026-12-30 §5.3 第 1 条）：hub 侧 parseOpenPayload 之外
  * 子节点自己的自检——不信任 hub 与调用方，hub 校验过一遍这里再校验一遍。合法 → 解析产物；
- * 非法 → 人话错误（bad_request）。子节点侧与 hub 侧一处有意不同：
+ * 非法 → 人话错误（bad_request）。子节点侧与 hub 侧两处有意分歧：
  *   - fromNodeId 缺失或不是非空字符串 → bad_request（fail-closed）：hub 恒注入发起方节点 id，
  *     拿不到它就不能登记会话所有者（session.send 的授权与步 2 的会话键转发都读这张表），宁可拒建；
- *   - title / workspaceName 的上限与 hub 的 boundedStr 同口径——码元（`length`，不是 UTF-8
- *     字节）：hub 协议包是线上上限的权威，子节点不得比 hub 更严，否则 hub 放行、子节点
- *     拒建（150 个汉字的标题 / ≥ 86 个汉字的空间名会永远建不成）。
+ *   - title 接受 null / 空串（null = 走占位标题）：hub 的 boundedStr 对 null 与空串都返回
+ *     null、上游就拒——子节点这里更宽，无实害。
+ * 另一处有意对齐：title / workspaceName 的上限与 hub 的 boundedStr 同口径——码元（`length`，
+ * 不是 UTF-8 字节）：hub 协议包是线上上限的权威，子节点不得比 hub 更严，否则 hub 放行、
+ * 子节点拒建（150 个汉字的标题 / ≥ 86 个汉字的空间名会永远建不成）。
  */
 function parseSessionOpenShape(p: Record<string, unknown>): SessionOpenShape | string {
   const fromNodeId = typeof p.fromNodeId === 'string' && p.fromNodeId !== '' ? p.fromNodeId : null;

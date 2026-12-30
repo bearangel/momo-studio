@@ -1226,7 +1226,7 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(ports.registerOwner).not.toHaveBeenCalled();
   });
 
-  it('形状校验：title 201 字符 / workspaceName 256 字符 / members 9 人 / 两个队长 / 零队长 → bad_request，零建会话；恰在上限的（含多字节中文）通过形状校验', async () => {
+  it('形状校验：title 201 字符 / workspaceName 256 字符 / members 9 人 / 两个队长 / 零队长 → bad_request，零建会话；恰在上限的通过形状校验（多字节中文的边界见下面两条）', async () => {
     // 工作空间按真实名字命中（边界用例要区分「形状没过」与「形状过了但空间不存在」）
     const { server, ports } = await createServer({
       workspaceIdByName: vi.fn<SessionServerPorts['workspaceIdByName']>((name) =>
