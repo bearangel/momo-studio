@@ -98,20 +98,27 @@
 
 ### 8.1 定值与结构
 - 会话主体（`chat-body`）：`relative flex-1 min-h-0`；消息列表以 `absolute inset-0` 铺满整列（不再与输入区上下排布）。
-- 底部悬浮层（`composer-overlay`）：`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col`；内部人工请求面板与输入面各自 `pointer-events-auto`；高度经 `ResizeObserver` 写入父级 CSS 变量 `--composer-overlay-height`（jsdom 无布局时回落 `106px` = 卡片 90 + 底部留白 16）。
-- 输入面根（`MentionInput` 最外层）：`pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pb-4`——整宽、从上到下 70%→90% 不透明度渐变（上虚下实），不拦截消息点击；输入列 `pointer-events-auto relative mx-auto w-[72%]`，卡片保持不透明 `bg-surface-2`。
-- 消息列表底部占位（`TimelineFooter`）：`height: calc(var(--composer-overlay-height, 106px) + 8px)`，让最后一条消息滚到底时停在输入卡片上方；滚动过程中消息可进入底部渐变区域。
+- 底部悬浮层（`composer-overlay`）：`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col`；内部人工请求面板与输入面各自 `pointer-events-auto`；高度经 `ResizeObserver` 写入父级 CSS 变量 `--composer-overlay-height`（jsdom 无布局时回落 `122px` = 上留白 16 + 卡片 90 + 下留白 16）。
+- 输入面根（`MentionInput` 最外层）：`pointer-events-none relative shrink-0 bg-gradient-to-b from-canvas/70 to-canvas/90 pt-4 pb-4`——整宽、从上到下 70%→90% 不透明度渐变（上虚下实），不拦截消息点击；输入列 `pointer-events-auto relative mx-auto w-[72%]`，卡片保持不透明 `bg-surface-2`。
+- 消息列表底部占位（`TimelineFooter`）：`height: var(--composer-overlay-height, 122px)`，让最后一条消息滚到底时停在渐变区域上沿（输入卡片上方 16px）；滚动过程中消息可进入底部渐变区域。
 - 顶部边距：消息列表头已有 `h-4`（16px）占位，与底部 16px 一致，本追加不再改顶部。
 - 人工请求面板（`HumanRequestPanel`）随输入面一起放进底部悬浮层（在其上方），其高度也计入 `--composer-overlay-height`。
 
 ### 8.2 行为不变量
 - 输入卡片本身始终不透明、可交互；渐变只作用于其所在的整宽底部区域。
-- 消息列表可滚动到输入卡片后方；最后一条消息滚到底时与输入卡片保持约 8px 间隙。
+- 消息列表可滚动到输入卡片后方；最后一条消息滚到底时与输入卡片保持 16px 间隙（渐变区域上留白）。
 - 悬浮层不拦截两侧消息点击；卡片、工具按钮、人工请求面板可正常交互。
 - `legacyTracking`（未绑定跟踪会话）分支保持原上下排布与只读占位，不套用底部悬浮层。
 
 ### 8.3 验收
-- `MentionInput.test.tsx`：根带 `bg-gradient-to-b from-canvas/70 to-canvas/90 pointer-events-none`，输入列 `pointer-events-auto`。
-- `MiddlePanel.test.tsx`：普通会话渲染 `chat-body` + `composer-overlay`，请求面板与输入框在悬浮层内；CSS 变量回落 `106px`。
-- `MessageList.scroll-contract.test.tsx`：底部占位高度为 `calc(var(--composer-overlay-height, 106px) + 8px)`。
-- 真机（隔离实例）：渐变 computed `linear-gradient(rgba(255,255,255,0.7), rgba(255,255,255,0.9))`、根 `pointer-events: none`、列 `auto`、overlay 高 106 / 卡片 90 / 占位 114；长会话滚动时消息进入底部渐变区域，输入卡片保持不透明。证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/001-light.png`、`002-dark.png`、`005-light-underlap.png`、`006-dark-underlap.png`。
+- `MentionInput.test.tsx`：根带 `bg-gradient-to-b from-canvas/70 to-canvas/90 pointer-events-none` 与上下留白 `pt-4 pb-4`，输入列 `pointer-events-auto`。
+- `MiddlePanel.test.tsx`：普通会话渲染 `chat-body` + `composer-overlay`，请求面板与输入框在悬浮层内；CSS 变量回落 `122px`。
+- `MessageList.scroll-contract.test.tsx`：底部占位高度为 `var(--composer-overlay-height, 122px)`。
+- 真机（隔离实例，2026-12-30 修订后复验；视口 1470×858）：渐变 computed `linear-gradient(rgba(255,255,255,0.7), rgba(255,255,255,0.9))`（暗色 `rgba(8, 9, 10, 0.7→0.9)`）、根 `pointer-events: none`、列 `auto`、带 padding `16px 16px`、带上沿→卡片顶 16 / 卡片底→带底 16、带与会话主体左 / 右 / 底偏移均为 0（整宽贴底）、`--composer-overlay-height` 122 / 底部占位 122 / 卡片 90、滚到底时最后一行底→卡片顶 16；上滑后有一行同时穿过上沿 16px 条带与卡片后方（带内两侧可见、渐变压淡），卡片背景不透明（`rgb(241,241,243)` / 暗色 `rgb(24,26,31)`）。证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/008-light-bottom.png`、`008b-light-bottom-closeup.png`、`009-light-underlap.png`、`009b-light-underlap-closeup.png`、`010-dark-underlap.png`、`011-dark-bottom.png`、`011b-dark-bottom-closeup.png`；报告 `report.md`。同目录 `001`–`006` 是修订前（带高 106、无上留白）的首轮截图，仅作历史对照。
+
+### 8.4 2026-12-30 验收反馈修订：输入卡片与透明区域之间的 16px 边距
+- **反馈**：负责人看过首版后指出「会话输入框和透明背景有一个 16px 的边距——没有做吗？」。
+- **原因**：已批准预览 `.omo/previews/2026-12-29-session-bottom-band.html` 的 `.band` 高 106px（卡片 90 + 下留白 16）、卡片 `bottom: 16px`，**带上沿与卡片顶齐平、没有上方留白**；首版照预览落码，所以 106 / `pb-4` / 占位 `calc(var + 8px)` 都与预览一致——偏离的是预览本身没把这条边距画出来。
+- **修订**（P2：负责人给出确切值、单组件）：输入面根加 `pt-4`（带上留白 16，与下留白 16 对称）→ 带高 122；`ComposerOverlay` 的 jsdom 回落 106 → 122；底部占位由 `calc(var(--composer-overlay-height, 106px) + 8px)` 改为**恰等于悬浮层高度** `var(--composer-overlay-height, 122px)`——最后一条消息滚到底停在渐变带上沿，与输入卡片之间隔着 16px 的渐变留白。
+- **不变量**：渐变带始终整宽贴底；卡片始终不透明；带自身不拦截指针；`legacyTracking` 分支不动。
+- **门禁**（修订后新鲜取数）：renderer 338 文件 / 5775 用例全绿，typecheck / lint / build 退 0；三条断言先红后绿（`pt-4` / 122px / 占位表达式）。

@@ -305,7 +305,14 @@ git commit -m "docs: 会话底部悬浮输入框设计、计划与门禁记录"
 ## 2026-12-29 追加：底部整宽渐变透明区域
 
 负责人在悬浮输入框上线后追加：输入框所在整宽区域做透明/渐变，输入卡片不透明，消息列表滚动时可进入该区域；在 A 渐变 / B 全透明 / C 毛玻璃中选 A（渐变带，无模糊）。实施：
-- `MiddlePanel` 普通会话主体改 `chat-body`（`relative flex-1 min-h-0`），`MessageList` `absolute inset-0` 铺满；`HumanRequestPanel` + `MentionInput` 放进底部 `ComposerOverlay`（`pointer-events-none absolute inset-x-0 bottom-0 z-10`，子内容 `pointer-events-auto`），`ResizeObserver` 写 `--composer-overlay-height`（jsdom 回落 106px）。
-- `MentionInput` 根 `bg-gradient-to-b from-canvas/70 to-canvas/90 pointer-events-none`，输入列 `pointer-events-auto`；卡片保持不透明。
-- `TimelineFooter` 底部占位 `calc(var(--composer-overlay-height, 106px) + 8px)`。
-- 测试：`MentionInput.test.tsx`（根渐变 + pointer-events）、`MiddlePanel.test.tsx`（`chat-body` / `composer-overlay` / CSS 变量 106px）、`MessageList.scroll-contract.test.tsx`（占位高度）先红后绿；全量 renderer **338 文件 / 5775 用例全绿**，typecheck / lint / build 退 0；真机证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/001-light.png`、`002-dark.png`、`005-light-underlap.png`、`006-dark-underlap.png`。
+- `MiddlePanel` 普通会话主体改 `chat-body`（`relative flex-1 min-h-0`），`MessageList` `absolute inset-0` 铺满；`HumanRequestPanel` + `MentionInput` 放进底部 `ComposerOverlay`（`pointer-events-none absolute inset-x-0 bottom-0 z-10`，子内容 `pointer-events-auto`），`ResizeObserver` 写 `--composer-overlay-height`（jsdom 回落 122px）。
+- `MentionInput` 根 `bg-gradient-to-b from-canvas/70 to-canvas/90 pt-4 pb-4 pointer-events-none`（上下各 16px 留白），输入列 `pointer-events-auto`；卡片保持不透明。
+- `TimelineFooter` 底部占位 `var(--composer-overlay-height, 122px)`（恰等于悬浮层高度 = 上留白 16 + 卡片 90 + 下留白 16）。
+- 测试：`MentionInput.test.tsx`（根渐变 + `pt-4 pb-4` + pointer-events）、`MiddlePanel.test.tsx`（`chat-body` / `composer-overlay` / CSS 变量 122px）、`MessageList.scroll-contract.test.tsx`（占位高度）先红后绿；全量 renderer **338 文件 / 5775 用例全绿**，typecheck / lint / build 退 0。
+
+### 2026-12-30 验收反馈修订：输入卡片与透明区域之间的 16px 边距
+
+负责人看过首版后指出输入卡片与透明背景之间应有 16px 边距。原因是已批准预览的 `.band` 高 106px、卡片 `bottom: 16px`——带上沿与卡片顶齐平、预览本身没画上方留白，首版照预览落码（设计 §8.4）。修订：
+- `MentionInput` 根加 `pt-4`；`ComposerOverlay` jsdom 回落 106 → 122；底部占位由 `calc(var(--composer-overlay-height, 106px) + 8px)` 改为 `var(--composer-overlay-height, 122px)`（最后一条消息停在渐变带上沿，与卡片隔 16px 渐变留白）。
+- 三条断言先红后绿；修订后门禁：renderer **338 文件 / 5775 用例全绿**，typecheck / lint / build 退 0。
+- 隔离真机复验（build 直启 + 隔离 profile + CDP，视口 1470×858）：带 padding `16px 16px`、带上沿→卡片顶 16 / 卡片底→带底 16、`--composer-overlay-height` 122 / 占位 122 / 卡片 90、滚到底最后一行底→卡片顶 16、带相对会话主体左 / 右 / 底偏移 0；明暗两套静止 + 上滑穿过截图与特写。证据 `.omo/qa-reports/2026-12-29-session-bottom-gradient/evidence/008-light-bottom.png`、`008b-light-bottom-closeup.png`、`009-light-underlap.png`、`009b-light-underlap-closeup.png`、`010-dark-underlap.png`、`011-dark-bottom.png`、`011b-dark-bottom-closeup.png`；报告同目录 `report.md`。同目录 `001`–`006` 是修订前的首轮截图（带高 106、无上留白），仅作历史对照。
