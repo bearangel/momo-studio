@@ -182,13 +182,18 @@ describe('2) 同一 interventionId 重复事件 → UNIQUE 幂等只有一行', 
   it('二次消费零重复行、零重复推送、零 warn（读侧判重守卫先行——守卫缺失时 UNIQUE 冲突落 catch 的 warn）', async () => {
     seedBinding();
     const warnSpy = vi.spyOn(logger, 'warn');
-    await handleSessionInterventionMirror(interventionPayload());
-    await handleSessionInterventionMirror(interventionPayload());
+    try {
+      await handleSessionInterventionMirror(interventionPayload());
+      await handleSessionInterventionMirror(interventionPayload());
 
-    expect(listPendingBySession(localSessionId)).toHaveLength(1);
-    expect(humanEvents).toHaveLength(1);
-    expect(warnSpy).not.toHaveBeenCalled();
-    warnSpy.mockRestore();
+      expect(listPendingBySession(localSessionId)).toHaveLength(1);
+      expect(humanEvents).toHaveLength(1);
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      // 恢复必须在 finally（小修 F）——断言先红时 mockRestore 不执行，本用例的 spy
+      // 会漏到同一 worker 里后面的用例（别人的 warn 计数被它污染）
+      warnSpy.mockRestore();
+    }
   });
 
   it('同一 id 既有任务键镜像时以先落者为准（共用幂等键）', async () => {

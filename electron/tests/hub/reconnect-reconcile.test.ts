@@ -66,6 +66,7 @@ import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, updateTask, getTask, type TaskRow } from '../../src/main/storage/tasks/repo';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { logger } from '../../src/main/logger';
 import { getActiveRun, listRuns } from '../../src/main/storage/tasks/runs-repo';
 import { getHumanRequest, insertHumanRequest, findRemoteMirrorRequest } from '../../src/main/storage/tasks/human-requests-repo';
 import {
@@ -1053,19 +1054,54 @@ describe('9c) 阶段四：绑定行过滤（gone / remoteSessionId null 不请�
 });
 
 describe('9d) 阶段四：自身版本预检（自身过旧时 session.* 一个都不发——D6 不变量）', () => {
-  it('自身协议 1.15.0（不支持 minor 16）→ 阶段四零请求、零清算', async () => {
+  it('自身协议 1.15.0（不支持 minor 16）→ 阶段四零请求、零清算、跳过留痕 info（小修 C——写明自身版本与所需 minor）', async () => {
     seedRemoteBinding();
     const keepId = seedSessionMirrorRow('remote-s-1', 'iv-s9-old');
     m.selfProtoVer = '1.15.0';
+    const infoSpy = vi.spyOn(logger, 'info');
+    try {
+      const calls: Array<{ groupId: string; sessionId: string }> = [];
+      await reconcileOnReconnect({
+        client: mkClient({ session: { calls, byRemoteSessionId: {} } }),
+        consumePorts: consumePorts().ports,
+      });
+
+      expect(calls).toEqual([]);
+      // 本地镜像行不清算（预检在枚举之前——整个阶段四跳过，清单拿不到）
+      expect(getHumanRequest(keepId)!.status).toBe('pending');
+      expect(humanEvents.some((e) => e.kind === 'expired')).toBe(false);
+      // 跳过留痕 info（小修 C——生产日志级别是 info，窗口期不该静默无痕）：
+      // 消息写明自身版本与所需 minor（排障一眼可判是 pin 没升）
+      expect(infoSpy).toHaveBeenCalledWith(
+        expect.stringContaining('session.interventions'),
+        expect.objectContaining({ ownProtoVer: '1.15.0', requiredMinor: 16 }),
+      );
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+});
+
+describe('9e) 阶段四：空 groupId 的绑定照常进对账（小修 E——hub 对 groupId 不校验也不消费）', () => {
+  it("group_id = '' 的绑定行 → 仍发出一条 session.interventions（groupId 原样空串透传）", async () => {
+    insertRemoteBinding({
+      sessionId: originSessionId,
+      origin: 'direct',
+      nodeId: WORKER_NODE,
+      groupId: '',
+      workspaceName: 'Test',
+      remoteSessionId: 'remote-s-empty-g',
+    });
     const calls: Array<{ groupId: string; sessionId: string }> = [];
     await reconcileOnReconnect({
-      client: mkClient({ session: { calls, byRemoteSessionId: {} } }),
+      client: mkClient({
+        session: { calls, byRemoteSessionId: { 'remote-s-empty-g': [] } },
+      }),
       consumePorts: consumePorts().ports,
     });
 
-    expect(calls).toEqual([]);
-    // 本地镜像行不清算（预检在枚举之前——整个阶段四跳过，清单拿不到）
-    expect(getHumanRequest(keepId)!.status).toBe('pending');
-    expect(humanEvents.some((e) => e.kind === 'expired')).toBe(false);
+    // 绑定行的过滤只认 gone / remoteSessionId / nodeId——groupId 空串不剔除
+    //（变异：把 b.groupId !== '' 过滤加回去 → 本用例红，calls 变空）
+    expect(calls).toEqual([{ groupId: '', sessionId: 'remote-s-empty-g' }]);
   });
 });

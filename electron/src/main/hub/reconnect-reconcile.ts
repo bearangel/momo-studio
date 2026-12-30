@@ -35,7 +35,9 @@
 //   `${delegationId}#${runNo}` 幂等键）；镜像行已存在即整单跳过。
 //
 //   ── 会话键镜像对账（阶段四，远端会话步 2，设计 §6.4）──
-//   按 session_remote_bindings（两种 origin）逐绑定行调 session.interventions
+//   自身版本预检先于枚举（session.interventions 是协议 1.16 的方法——自身过旧时整个
+//   阶段四跳过，D6 不变量「自身协议过旧时 session.* 一个都不发」）。此后按
+//   session_remote_bindings（两种 origin）逐绑定行调 session.interventions
 //   {groupId, sessionId}：hub 仍 pending 的干预 → handleSessionInterventionMirror
 //   补镜像（UNIQUE(origin_node_id, remote_id) 幂等）；本地 pending 镜像行不在
 //   hub 清单 → markExpired（对端已答 / 已超时——清单只回 pending）。gone /
@@ -312,13 +314,22 @@ export async function reconcileOnReconnect(deps: ReconnectReconcileDeps): Promis
   // ── 阶段四：会话键镜像对账（远端会话步 2，设计 §6.4，任务 B4）──
   // 自身版本预检（与引擎 ownSupportsSessionRpc 同源——都读协议包的 PROTOCOL_VERSION，
   // 验收缺陷 D6 的不变量「自身协议过旧时 session.* 一个都不发」）：session.interventions
-  // 是协议 1.16 的方法，自身过旧时整个阶段四跳过（零请求、一条 debug）——重连对账
-  // 不因它发出版本外的请求。
+  // 是协议 1.16 的方法，自身过旧时整个阶段四跳过（零请求）——重连对账不因它发出版本外的
+  // 请求。
+  // ⚠️ 约束：下方的早退 `return` 依赖「阶段四是本函数的末段」——预检放行后阶段四一路
+  // 跑到函数收尾、不会再有别的阶段。今后在阶段四之后追加新阶段时，这里必须改成条件块
+  // （把阶段四包进 `if`），否则新阶段会被本次跳过一并吞掉。
   if (!protocolSupports(PROTOCOL_VERSION, SESSION_INTERVENTIONS_REQUIRED_MINOR)) {
-    logger.debug('重连对账：自身协议版本不支持 session.interventions（跳过会话键镜像对账）', {
-      ownProtoVer: PROTOCOL_VERSION,
-      requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
-    });
+    // 留痕用 info（生产日志级别——窗口期自身过旧时跳过不该静默无痕），消息写明自身
+    // 版本与所需 minor（排障一眼可判：是 pin 没升而不是对端 / hub 出问题）。
+    logger.info(
+      `重连对账：自身协议版本 ${PROTOCOL_VERSION} 不支持 session.interventions`
+      + `（需 1.${SESSION_INTERVENTIONS_REQUIRED_MINOR}+，跳过会话键镜像对账）`,
+      {
+        ownProtoVer: PROTOCOL_VERSION,
+        requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
+      },
+    );
     return;
   }
   // 按绑定行（两种 origin）枚举，逐绑定向 hub 拉取该远端会话仍 pending 的干预请求：

@@ -33,9 +33,9 @@ import { logger } from '../logger';
 import { getRouterService } from '../agent/router-bootstrap';
 import { getSessionMembersInfo } from '../im/session-ops';
 import type { HubClient } from './client';
-import { TASK_RPC, TASK_HITL_REQUIRED_MINOR, type InterventionKind, type InterventionRequest } from './protocol';
+import { TASK_RPC, TASK_HITL_REQUIRED_MINOR, PROTOCOL_VERSION, protocolSupports, type InterventionKind, type InterventionRequest } from './protocol';
 import { TASK_WIRE } from './delegation-wire';
-import { SESSION_RPC, type SessionInterveneRes } from './session-wire';
+import { SESSION_INTERVENTIONS_REQUIRED_MINOR, SESSION_RPC, type SessionInterveneRes } from './session-wire';
 import { hasUsableTaskKey } from './intervention-key';
 import { getDb } from '../storage/db';
 import {
@@ -188,6 +188,17 @@ function hubMinorOf(ver: string | null): number | null {
   if (ver === null) return null;
   const m = /^(\d+)\.(\d+)(?:\.|$)/.exec(ver);
   return m ? Number(m[2]) : null;
+}
+
+/**
+ * 自身协议版本预检（小修 A——D6 不变量「自身协议过旧时 session.* 一个都不发」的桥侧版）：
+ * session.intervene / session.interventions 都是协议 1.16 的方法，自身（协议包
+ * PROTOCOL_VERSION，与引擎 ownProtoVer 的生产值同源——重连对账阶段四同判据）不支持
+ * minor 16 时一个都不发。读模块常量而非端口：桥没有 ownProtoVer 端口，协议包的
+ * PROTOCOL_VERSION 就是本进程自报版本的唯一来源。
+ */
+function ownSupportsSessionIntervene(): boolean {
+  return protocolSupports(PROTOCOL_VERSION, SESSION_INTERVENTIONS_REQUIRED_MINOR);
 }
 
 /** payload_json → InterventionRequest.payload（畸形/非对象 → undefined 不带键） */
@@ -441,6 +452,22 @@ export function createRemoteInterveneHandler(
   ): Promise<void> => {
     try {
       const sessionId = request.sessionId;
+      // 自身版本预检（小修 A，首发）：session.intervene 是协议 1.16 的方法——自身不支持
+      // 时直接走既有降级出口（与「hub 拒绝」同一形态：会话级降级里程碑 + 请求保留本地
+      // pending），零网络请求；重发侧同判据静默跳过（resendPending）。
+      if (!ownSupportsSessionIntervene()) {
+        logger.warn('干预桥降级：自身协议版本不支持 session.intervene，请求转本地等待（会话所有者自答）', {
+          requestId: request.id,
+          sessionId,
+          ownProtoVer: PROTOCOL_VERSION,
+          requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
+        });
+        writeSessionDegradedMilestone(
+          sessionId,
+          `自身协议版本不支持（${PROTOCOL_VERSION}，session.intervene 需 1.16+）`,
+        );
+        return;
+      }
       const client = ports.clientGetter();
       // 非 online 同任务键路径一并降级（半开连接上发 RPC 只会挂到超时）
       if (client === null || client.state() !== 'online') {
@@ -537,6 +564,17 @@ export function createRemoteInterveneHandler(
    */
   const resendPending = async (): Promise<void> => {
     try {
+      // 自身版本预检（小修 A，重发）：session.intervene 是协议 1.16 的方法——自身不支持
+      // 时整个重发静默跳过（零请求、不落里程碑，请求保留本地 pending；pin 升级后下次
+      // 重连自动补发）。留 info 痕（生产日志级别——窗口期重发静默无痕难排障，与重连
+      // 对账阶段四的跳过留痕同口径）。
+      if (!ownSupportsSessionIntervene()) {
+        logger.info('会话键干预重发跳过：自身协议版本不支持 session.intervene', {
+          ownProtoVer: PROTOCOL_VERSION,
+          requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
+        });
+        return;
+      }
       const client = ports.clientGetter();
       // 非 online 静默（handleOnline 触发时刚转 online；窗口期掉线等下次重连再补）
       if (client === null || client.state() !== 'online') return;
@@ -548,7 +586,13 @@ export function createRemoteInterveneHandler(
         const owner = ports.remoteOwnerOf?.(request.sessionId) ?? null;
         if (owner === null) continue;
         // 有可用任务键的不重发（判据单源 resolveTaskKey——与 sendIntervene 分流同源）
-        if (resolveTaskKey(request).usable) continue;
+        const { task, usable } = resolveTaskKey(request);
+        if (usable) continue;
+        // 非 worker 执行的行同款早退（小修 B——与 sendIntervene 的显式早退同口径）：
+        // 外派镜像行（'out' / 路由指向远端）的执行在远端，本地 lifecycle 事件不外发，
+        // 重发也不得落会话键；此前这类行按 usable=false 落会话键，所有者已登记时会被
+        // 错误转发给对端。
+        if (task !== null && !isWorkerExecution(task, ports.selfNodeId())) continue;
         void sendSessionIntervene(request, kind, owner);
       }
     } catch (err) {

@@ -11,7 +11,7 @@
 // 的组清单往返）之后重读绑定行读到 null、抛 notReady 被吞，session.stop 一帧都发不出去。
 // 有界等待之后：session.stop 发出那一刻绑定行必须还在（请求记录器在处理 session.stop 时
 // 抓 getRemoteBinding），删除在 stop 落定之后才完成。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -121,7 +121,7 @@ vi.mock('../../src/main/hub/client', async (importOriginal) => {
 });
 
 import * as manager from '../../src/main/hub/index';
-import { registerSessionIpcHandlers, setRemoteSessionHooks } from '../../src/main/im/session.ipc.handlers';
+import { REMOTE_STOP_WAIT_MS, registerSessionIpcHandlers, setRemoteSessionHooks } from '../../src/main/im/session.ipc.handlers';
 import { RPC } from '../../src/main/hub/protocol';
 import { SESSION_RPC } from '../../src/main/hub/session-wire';
 import { createHubConfigStore } from '../../src/main/hub/config-store';
@@ -239,6 +239,80 @@ describe('删除 direct 会话：有界等待引擎 stop 后再删（生产装�
 
     // 绑定已定位、对端在线、版本满足——origin 闸是唯一拦住 stop 的东西
     expect(rec.requests.filter((r) => r.method.startsWith('session.'))).toHaveLength(0);
+    expect(getSession(sessionId)).toBeNull();
+    expect(getRemoteBinding(sessionId)).toBeNull();
+  });
+});
+
+describe('有界等待吞掉钩子的 executor 级故障（小修 G——错误吞掉、照删）', () => {
+  /** direct 绑定 + 钩子照生产装配形态接引擎（stop 由各用例自定） */
+  function seedDirectWithHooks(stop: (sessionId: string) => Promise<void>): void {
+    insertRemoteBinding({
+      sessionId,
+      origin: 'direct',
+      nodeId: 'node-peer',
+      groupId: 'g-1',
+      workspaceName: 'WS',
+      remoteSessionId: 'rs-peer-1',
+    });
+    setRemoteSessionHooks({
+      prepare: (id) => manager.remoteSessionEngine().prepare(id),
+      send: (id, body) => manager.remoteSessionEngine().send(id, body),
+      setViewed: (id, viewed) => manager.remoteSessionEngine().onViewed(id, viewed),
+      stop,
+    });
+  }
+
+  it('钩子同步抛错 → 照删、假计时器推进 5 秒无残留回调', async () => {
+    seedDirectWithHooks(() => {
+      throw new Error('钩子同步抛错');
+    });
+    await bringPeerOnline();
+
+    vi.useFakeTimers();
+    let timerCallbackFired = false;
+    let setSpy: MockInstance<typeof setTimeout> | undefined;
+    try {
+      // fake timers 已接管 setTimeout——透传 spy 在回调体里置位：计时器若未被清，
+      // 推进 5 秒会触发回调（timerCallbackFired 置位 = 残留证据）
+      const fakeSetTimeout = globalThis.setTimeout;
+      setSpy = vi
+        .spyOn(globalThis, 'setTimeout')
+        .mockImplementation(((fn: () => void, ms?: number) => {
+          return fakeSetTimeout(() => {
+            timerCallbackFired = true;
+            fn();
+          }, ms);
+        }) as unknown as typeof globalThis.setTimeout);
+
+      const deletePromise = ipcHandlers.get('session:delete')!({} as never, sessionId) as Promise<unknown>;
+      // 先排空微任务：修复后有界等待的同步抛错在 onRejected 收敛（清计时器 + 放行），
+      // 删除不需要等 5 秒就能完成
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(REMOTE_STOP_WAIT_MS); // 未被清的计时器在这里回调
+      await deletePromise;
+
+      // 无残留回调（被清的计时器到点不触发）
+      expect(timerCallbackFired).toBe(false);
+      // 照删：会话行与绑定行（级联）都没了——修复前 handler 的 await 抛出、删除不执行
+      expect(getSession(sessionId)).toBeNull();
+      expect(getRemoteBinding(sessionId)).toBeNull();
+    } finally {
+      setSpy?.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('钩子返回非 Promise（undefined）→ 同类 executor 级故障，同样吞掉照删', async () => {
+    seedDirectWithHooks((() => undefined) as unknown as (sessionId: string) => Promise<void>);
+    await bringPeerOnline();
+
+    // 修复前：undefined.then → executor 同步 TypeError → handler 的 await 抛出、不删
+    // 修复后：Promise.resolve().then 把非 Promise 返回值按已落定收敛，照删
+    await expect(ipcHandlers.get('session:delete')!({} as never, sessionId)).resolves.toEqual({
+      ok: true,
+    });
     expect(getSession(sessionId)).toBeNull();
     expect(getRemoteBinding(sessionId)).toBeNull();
   });

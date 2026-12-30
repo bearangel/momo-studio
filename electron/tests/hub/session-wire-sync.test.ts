@@ -32,6 +32,7 @@ import {
   SESSION_EVENTS_PAGE_MAX,
   SESSION_EVENT_WIRE_MAX,
   SESSION_HEAD_BODY_MAX,
+  SESSION_INTERVENTIONS_REQUIRED_MINOR,
   SESSION_OPEN_MEMBERS_MAX,
   SESSION_OPEN_TITLE_MAX,
   SESSION_OPEN_WORKSPACE_MAX,
@@ -183,6 +184,10 @@ describe.skipIf(face16Mode !== 'run')('session-wire 镜像与 momo-hub-protocol 
     expect(protocol.SESSION_OPEN_MEMBERS_MAX).toBe(SESSION_OPEN_MEMBERS_MAX);
   });
 
+  it('session.interventions 的门槛常量与协议包逐值一致（小修 D——mirror 16 = hub 侧）', () => {
+    expect(protocol.SESSION_INTERVENTIONS_REQUIRED_MINOR).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
+  });
+
   it('两个事件名与协议包 EVT 逐值一致（键名照 hub 侧 EVT：sessionIntervention / sessionInterventionAnswered）', () => {
     const evt = asRecord(protocol.EVT);
     expect(evt?.sessionIntervention).toBe(SESSION_EVENT_NAMES.intervention);
@@ -198,6 +203,10 @@ describe('session-wire 本地镜像的 1.16 面常量值锁（不依赖协议包
     expect(SESSION_OPEN_TITLE_MAX).toBe(200);
     expect(SESSION_OPEN_WORKSPACE_MAX).toBe(255);
     expect(SESSION_OPEN_MEMBERS_MAX).toBe(8);
+  });
+
+  it('session.interventions 的门槛常量为 16（小修 D——登记进本地值锁，窗口期有人看着）', () => {
+    expect(SESSION_INTERVENTIONS_REQUIRED_MINOR).toBe(16);
   });
 
   it('SESSION_RPC 恰为七个键、方法名逐键一致（多一个键 / 少一个键 / 改名都红）', () => {

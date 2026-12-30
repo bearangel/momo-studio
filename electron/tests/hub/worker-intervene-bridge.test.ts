@@ -45,6 +45,23 @@ import {
   type RemoteInterveneEventInput,
 } from '../../src/main/hub/remote-intervene-bridge';
 
+// 自身协议版本替身（reconnect-reconcile.test.ts 同款——小修 A）：预检读协议包的
+// PROTOCOL_VERSION，真 pin 0.7.8 = 1.15.0 过不了 minor 16——缺省 1.16.0（既有用例
+// 全部按「自身支持」跑），负向用例现改成 1.15.0 验跳过。
+const m = vi.hoisted(() => ({
+  selfProtoVer: '1.16.0',
+}));
+
+vi.mock('../../src/main/hub/protocol', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/hub/protocol')>();
+  return {
+    ...actual,
+    get PROTOCOL_VERSION(): string {
+      return m.selfProtoVer;
+    },
+  };
+});
+
 const SELF_NODE = 'node-self';
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -66,6 +83,7 @@ beforeEach(() => {
 afterEach(() => {
   setRemoteInterveneSink(null);
   __resetSessionInterveneResenderForTest(); // 重发装配槽复位：防跨用例用到上一个用例的桥
+  m.selfProtoVer = '1.16.0'; // 自身版本替身复位：负向用例改掉的值不漏到后面的用例
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -939,5 +957,106 @@ describe('会话键重发（重连重发，设计 §6.1）', () => {
     expect(sent.every((s) => s.sessionId === sA || s.sessionId === sB)).toBe(true);
     // acceptance 行（已登记、无任务键）不在重发名单里——kind 过滤有牙
     expect(sent.map((s) => s.interventionId)).not.toContain(e.id);
+  });
+});
+
+// ── 5) 自身版本预检与非 worker 重发早退（小修 A / B）────────────────────────────
+//
+// pin 窗口期（自身 1.15.0）的不变量「自身协议过旧时 session.* 一个都不发」在桥侧：
+// 首发走既有降级出口（会话级降级里程碑 + 请求保留 pending，零网络请求）；重发静默
+// 跳过（零请求、零新里程碑）。自身 1.16.0 时既有路径不变（本文件全部既有用例的
+// 前提——替身缺省 1.16.0，负向用例现改成 1.15.0）。
+
+describe('会话键转发的自身版本预检（小修 A——窗口期 session.* 一个都不发）', () => {
+  /** 已登记所有者的桥（会话键必经分流点） */
+  function mkOwnedBridge(client: HubClient): { handler: (e: RemoteInterveneEventInput) => void } {
+    return mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+  }
+
+  it('自身 1.15.0：首发零请求、落会话级降级里程碑、请求保留 pending', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkOwnedBridge(client);
+    m.selfProtoVer = '1.15.0';
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    // 零网络请求（预检在 client 检查之前——连 hub 在线与否都不看）
+    expect(client.request).not.toHaveBeenCalled();
+    expect(client.sendRes).not.toHaveBeenCalled();
+    // 与「hub 拒绝」同一降级出口：会话级里程碑 + 请求保留本地等待
+    const rows = milestoneRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.task_id).toBeNull();
+    expect(rows[0]!.body).toContain('已转本地等待');
+    expect(JSON.parse(rows[0]!.context_json!)).toMatchObject({
+      kind: 'intervene_degraded',
+      reason: expect.stringContaining('自身协议版本不支持'),
+    });
+    expect(getHumanRequest(row.id)?.status).toBe('pending');
+  });
+
+  it('自身 1.15.0：重发静默跳过——零请求、零新里程碑、请求保留', async () => {
+    const client = mkFakeClient();
+    mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+    m.selfProtoVer = '1.15.0';
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+
+    await resendPendingSessionIntervenes();
+    await flushAsync();
+
+    expect(client.request).not.toHaveBeenCalled();
+    expect(milestoneRows()).toHaveLength(0); // 静默：重发不落里程碑
+    expect(getHumanRequest(row.id)?.status).toBe('pending'); // 请求保留，pin 升级后下次重连再补
+  });
+
+  it('自身 1.16.0：既有路径不变（首发照发 session.intervene）', async () => {
+    const client = mkFakeClient();
+    const { handler } = mkOwnedBridge(client); // 替身缺省 1.16.0
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    const [method] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
+    expect(method).toBe(SESSION_RPC.intervene);
+  });
+});
+
+describe('会话键重发对非 worker 执行的行早退（小修 B——与首发显式早退同口径）', () => {
+  it('非 worker 执行（外派镜像行）∧ 会话已登记所有者 → 重发零请求、零里程碑', async () => {
+    // 外派镜像行：delegation_id 挂接 + routing 指向远端——任务解析得到任务行、非本机执行方
+    insertTask({
+      workspaceId: 'ws1',
+      title: '外派行',
+      creatorUserId: '@owner:home',
+      status: 'assigned',
+      executionSessionId: execSessionId,
+      delegationId: 'dl-50',
+      routing: { mode: 'node', groupId: 'g-1', targetNodeId: 'node-other' },
+    });
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+
+    const client = mkFakeClient();
+    mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    await resendPendingSessionIntervenes();
+    await flushAsync();
+
+    // 变异：去掉重发闭包的同款早退 → 这类行按 usable=false 落会话键、请求发出，本用例红
+    expect(client.request).not.toHaveBeenCalled();
+    expect(milestoneRows()).toHaveLength(0);
+    expect(getHumanRequest(row.id)?.status).toBe('pending');
   });
 });

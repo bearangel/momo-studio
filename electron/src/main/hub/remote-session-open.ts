@@ -297,7 +297,8 @@ export async function createRemoteSession(
   const target = translateTarget(input.target, input.workspaceId, workspaceName, ports);
 
   // ── session.open（经 hub；超时 = 协议转发超时 + 传输余量——与引擎 session.* 同推导，
-  //    不另写 60_000 字面量；无标题时不带 title 键，缺省由子节点按工作空间名起）──
+  //    不另写 60_000 字面量；无标题时不带 title 键，缺省由子节点按 null 建会——占位
+  //    标题 + title_auto=1，session-wire SessionOpenReq 的 title 契约）──
   // 标题归一与 createCollabSession 同款（session-ops.ts：null/undefined/空串/全空白 → 无标题）
   const userTitle = input.title?.trim() || null;
   const payload: SessionOpenReq = {

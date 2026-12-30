@@ -719,21 +719,47 @@ describe('session.open 生产端口 — 依赖未加载（启动期预加载合�
   });
 });
 
-// ─── session.open 依赖的静态导入纪律（源码读取型锁，任务书 C2）────────────────────────
+// ─── session.open 依赖的静态导入纪律（源码读取型锁，任务书 C2）──────────────────────
 // im/session-ops 与 hub/delegation-ports 在 38 成员的大导入环里（hub/index 在环上——本模块
 // 对它们加静态 import 会闭合大环、导入环锁会红，扫描器实测 38 → 39 成员）；workspace/crud
 // 不在任何环里，但同样只经预加载（与另两段同一装载时机）。session-server.ts /
 // session-server-ports.ts 一律只能经 RemoteSessionChildDeps 动态预加载。
-// 口径与导入环锁一致：跳过 `import type` 语句与类型位置的 `import('…')`。
+// 口径与导入环锁一致：跳过 `import type` 语句（行尾带注释的也算）与类型位置的
+// `import('…')`；抓取面覆盖 import…from / 副作用 import / require('…') 三种静态值
+// 导入形态（小修 H——此前只认 from，副作用与 require 形态漏检）。
 
-/** 源码里的静态值 import 指定符清单（去掉 import type 语句与类型位置的动态 import 后按 from 取） */
+/** 源码里的静态值导入指定符清单（去掉 import type 语句〔行尾带注释也算〕与类型位置的
+ *  动态 import 后按三种形态取：import…from 的 from 指定符、无 from 子句的副作用 import、
+ *  CommonJS require('…')）。
+ *  行尾注释剥离只做在 import type 的剥离规则里——通用的「整行剥 // 注释」会把字符串
+ *  字面量里的 `//`（如 https:// URL）一起吃掉，这里不需要那个口径。 */
 function staticValueImportSpecs(source: string): string[] {
   const withoutTypeImports = source.replace(
-    /^\s*import\s+type\s+[^;]*?from\s*['"][^'"]+['"];?\s*$/gm,
+    /^\s*import\s+type\s+[^;]*?from\s*['"][^'"]+['"];?\s*(?:\/\/[^\n]*)?$/gm,
     '',
   );
   const withoutDynamic = withoutTypeImports.replace(/import\(\s*['"][^'"]+['"]\s*\)/g, '');
-  return [...withoutDynamic.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((m) => m[1]!);
+  const fromSpecs = [...withoutDynamic.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((m) => m[1]!);
+  // 副作用 import（无 from 子句）：`import '../im/session-ops';`——与小修前只认 from 的
+  // 判法相比，这种形态此前完全漏检
+  const sideEffectSpecs = [...withoutDynamic.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)].map(
+    (m) => m[1]!,
+  );
+  // CommonJS require：`require('…')`——编译产物里的静态值导入形态，源码纪律同样适用
+  const requireSpecs = [...withoutDynamic.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
+    (m) => m[1]!,
+  );
+  return [...fromSpecs, ...sideEffectSpecs, ...requireSpecs];
+}
+
+/** 指定符清单 → 命中禁入清单的标签（主锁与「锁有牙」用例共用同一判法） */
+function bannedSpecLabels(specs: ReadonlyArray<string>): string[] {
+  return specs
+    .map((spec) => {
+      const hit = SESSION_OPEN_BANNED_SPECS.find(({ pattern }) => pattern.test(spec));
+      return hit ? hit.label : null;
+    })
+    .filter((label): label is string => label !== null);
 }
 
 const SESSION_OPEN_BANNED_SPECS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
@@ -749,12 +775,7 @@ describe('session.open 依赖的静态导入纪律（源码读取型锁）', () 
       '../../src/main/hub/session-server-ports.ts',
     ]) {
       const source = fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
-      const banned = staticValueImportSpecs(source)
-        .map((spec) => {
-          const hit = SESSION_OPEN_BANNED_SPECS.find(({ pattern }) => pattern.test(spec));
-          return hit ? hit.label : null;
-        })
-        .filter((label): label is string => label !== null);
+      const banned = bannedSpecLabels(staticValueImportSpecs(source));
       expect(banned, `${rel} 静态 import 了重依赖（${banned.join(', ')}）——只能经 RemoteSessionChildDeps 动态预加载`).toEqual([]);
     }
   });
@@ -771,5 +792,31 @@ describe('session.open 依赖的静态导入纪律（源码读取型锁）', () 
     expect(
       staticValueImportSpecs(sessionServerSource).filter((spec) => spec.includes('im/session-ops')),
     ).toEqual([]);
+  });
+
+  // 小修 H——此前锁的三个盲区：副作用 import（无 from 子句）、require('…')、
+  // 行尾带注释的 import type 误报。以下用例用合成源码核对判法本身（真实源文件
+  // 之所以干净，正是靠这些判法把守——变异：把判法退回只认 from 的旧版 → 红）。
+  it('副作用 import（无 from 子句）也被抓：import \'<重依赖>\' 同样算静态值导入', () => {
+    const specs = staticValueImportSpecs(`import './session-wire';\nimport '../im/session-ops';\n`);
+    expect(specs).toContain('./session-wire');
+    expect(specs).toContain('../im/session-ops');
+    expect(bannedSpecLabels(specs)).toEqual(['im/session-ops']);
+  });
+
+  it("require('…') 也被抓：CommonJS 形态的静态值导入同判", () => {
+    const specs = staticValueImportSpecs(
+      `const x = require('./session-wire');\nconst y = require('../hub/delegation-ports');\n`,
+    );
+    expect(specs).toContain('./session-wire');
+    expect(bannedSpecLabels(specs)).toEqual(['hub/delegation-ports']);
+  });
+
+  it("行尾带注释的 import type 不误报：`import type … from '…'; // 注释` 照常剥离", () => {
+    const specs = staticValueImportSpecs(
+      `import type { CollabTarget } from '../im/session-ops'; // 类型位置——允许\nimport { A } from './session-wire';\n`,
+    );
+    expect(specs).toEqual(['./session-wire']);
+    expect(bannedSpecLabels(specs)).toEqual([]);
   });
 });

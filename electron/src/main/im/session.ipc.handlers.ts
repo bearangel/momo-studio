@@ -320,16 +320,23 @@ function awaitRemoteStopBounded(sessionId: string): Promise<void> {
   if (stop === undefined) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const timer = setTimeout(() => resolve(), REMOTE_STOP_WAIT_MS);
-    stop(sessionId).then(
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-    );
+    // stop() 的故障必须在受控面收敛（小修 G）：executor 里裸调 stop——钩子同步抛错或
+    // 返回非 Promise 时外层 Promise 直接 reject、下方 .then(_, onRejected) 根本没挂上
+    // → handler 的 await 抛出、deleteSessionOp 不执行（与「错误吞掉、照删」的注释相反），
+    // 且留下一个 5 秒的空转计时器。经 Promise.resolve().then 触发，同步抛错转成
+    // onRejected 收敛的 rejection（照删、清计时器），非 Promise 返回值同样按已落定收敛。
+    Promise.resolve()
+      .then(() => stop(sessionId))
+      .then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+      );
   });
 }
 
