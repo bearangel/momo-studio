@@ -9,7 +9,7 @@
 // 'momo-hub-protocol' 字面量）。pin 后续升级时按本指针核对 hub 侧值漂移——常量漂移由
 // 同步锁机械把关：tests/hub/session-wire-sync.test.ts（按协议 minor 拆面：1.15 面
 // pin ≥ 1.15 即生效，1.16 面按 protocolSupports(自报版本, 16) 在 pin 升级后自动生效）。
-// pin 未升前 1.16 面的事件名协议包 EVT 里还没有，先落本地镜像 SESSION_EVENTS
+// pin 未升前 1.16 面的事件名协议包 EVT 里还没有，先落本地镜像 SESSION_EVENT_NAMES
 // （delegation-wire.ts 的 EVT_CONTINUED 同款理由），升级后与协议包 EVT 逐值对齐。
 import type { InterventionAnswer, InterventionRecord, InterventionRequest, ViewFrame } from './protocol';
 
@@ -80,7 +80,7 @@ export const SESSION_RPC = {
  * 协议包 EVT）；pin 升到提供 1.16 面的协议版本后与协议包 EVT 逐值对齐
  * （同步锁 1.16 面机械把关，键名照 hub 侧 EVT：sessionIntervention / sessionInterventionAnswered）。
  */
-export const SESSION_EVENTS = {
+export const SESSION_EVENT_NAMES = {
   /** hub → 所有者：远端会话有新的待答干预请求（session.intervene 幂等落行后定向通知）。 */
   intervention: 'session.intervention',
   /** hub → 执行节点：所有者已代答（session.answer first-wins 落账后定向事件）。 */
@@ -457,7 +457,7 @@ export interface SessionInterventionsRes {
   interventions: InterventionRecord[];
 }
 
-/** session.answer 请求载荷（所有者 → hub，不挂起；hub first-wins 落账后给执行节点发 SESSION_EVENTS.interventionAnswered）。 */
+/** session.answer 请求载荷（所有者 → hub，不挂起；hub first-wins 落账后给执行节点发 SESSION_EVENT_NAMES.interventionAnswered）。 */
 export interface SessionAnswerReq {
   groupId: string;
   targetNodeId: string;
