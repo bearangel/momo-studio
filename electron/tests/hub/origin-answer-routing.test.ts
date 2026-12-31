@@ -63,6 +63,9 @@ import {
 // 映射单源（brief：两条 forwarder 共用；导出面仅测试——forwarder 工厂在
 // registerIpcHandlers 内装配，无法直调）
 import { toInterventionAnswer } from '../../src/main/ipc/index';
+import { buildSessionAnswerReq } from '../../src/main/task/intervention-answer-mapping';
+import { SESSION_ANSWER_TEXT_MAX } from '../../src/main/hub/session-wire';
+import type { PermissionScope } from '../../src/main/sandbox/permissions/types';
 
 const WORKER_NODE = 'node-worker';
 const DELEGATION_ID = 'dl-s6-2';
@@ -568,5 +571,98 @@ describe('B11) 本地 acceptance（非镜像提交）→ 零转发', () => {
 
     expect(getTask(task.id)!.status).toBe('completed');
     expect(forward).not.toHaveBeenCalled();
+  });
+});
+
+// ── 终审修复 A4 / A7（远端会话步 2 / 3 整分支终审修复波）─────────────────────
+
+describe('终审 A4) 远端代答正文超限 → 人话预检（转发前拒绝，零转发、行保持 pending）', () => {
+  it('任务键镜像行：text > 512 码元 → 「代答备注过长…」、镜像转发器零调用', async () => {
+    const task = seedTask();
+    const row = seedMirrorRequest(task.id);
+    let calls = 0;
+    setMirrorAnswerForwarder(async () => {
+      calls += 1;
+      return 'answered';
+    });
+
+    await expect(
+      answerHumanRouted(row.id, { text: 'x'.repeat(SESSION_ANSWER_TEXT_MAX + 1) }),
+    ).rejects.toThrow('代答备注过长（最多 512 字符），请缩短后重试');
+
+    expect(calls).toBe(0);
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+
+  it('会话键镜像行：message 附言并入后的线上 text 超限也算（预检长度 = toInterventionAnswer 的 text）', async () => {
+    const row = seedSessionBindingAndMirror();
+    let calls = 0;
+    setSessionAnswerForwarder(async () => {
+      calls += 1;
+      return 'answered';
+    });
+
+    await expect(
+      answerHumanRouted(row.id, { text: '选 A' }, '附'.repeat(SESSION_ANSWER_TEXT_MAX)),
+    ).rejects.toThrow('代答备注过长');
+
+    expect(calls).toBe(0);
+    expect(getHumanRequest(row.id)!.status).toBe('pending');
+  });
+
+  it('恰好 512 码元不拦（边界）——照常转发并收口 answered', async () => {
+    const task = seedTask();
+    const row = seedMirrorRequest(task.id);
+    setMirrorAnswerForwarder(async () => 'answered');
+
+    const res = await answerHumanRouted(row.id, { text: 'x'.repeat(SESSION_ANSWER_TEXT_MAX) });
+
+    expect(res).toEqual({ disposition: 'answered' });
+    expect(getHumanRequest(row.id)!.status).toBe('answered');
+  });
+
+  it('本地行（origin_node_id 空）不走预检——超限正文照旧落 answerHuman 的既有截断语义', async () => {
+    const row = insertHumanRequest({
+      sessionId,
+      kind: 'question',
+      title: 'q',
+      prompt: 'p',
+    });
+    const res = await answerHumanRouted(row.id, { text: 'x'.repeat(SESSION_ANSWER_TEXT_MAX + 50) });
+    expect(res).toEqual({ disposition: 'answered' });
+    expect(getHumanRequest(row.id)!.status).toBe('answered');
+  });
+});
+
+describe('终审 A7) session.answer 线上载荷构造单源（buildSessionAnswerReq）', () => {
+  it('五个键各归各位：sessionId 收对端会话 id、interventionId 收对端 interventionId（不可互换）', () => {
+    const wire = buildSessionAnswerReq({
+      groupId: 'g-1',
+      targetNodeId: WORKER_NODE,
+      remoteSessionRef: 'remote-s-9',
+      remoteId: 'iv-9',
+      answer: { decision: 'approve', text: '允许', scope: 'workspace' },
+    });
+    // 整对象断言（不toMatchObject）：线上载荷字段集与值逐一钉死——位置互换类笔误即红
+    expect(wire).toEqual({
+      groupId: 'g-1',
+      targetNodeId: WORKER_NODE,
+      sessionId: 'remote-s-9',
+      interventionId: 'iv-9',
+      answer: { decision: 'approve', text: '允许', scope: 'workspace' },
+    });
+  });
+
+  it('answer 段经 toInterventionAnswer 同源收敛（scope 异形丢键、reason 并入 text）', () => {
+    // scope 异形值在类型层不可表达（HumanAnswerInput.scope 是 PermissionScope）——
+    // 断言的是运行时白名单丢键，与 worker-intervene-bridge 的 scope 白名单组同口径
+    const wire = buildSessionAnswerReq({
+      groupId: 'g-1',
+      targetNodeId: WORKER_NODE,
+      remoteSessionRef: 'remote-s-9',
+      remoteId: 'iv-9',
+      answer: { text: '选 A', reason: '因为 B', scope: 'bogus' as PermissionScope },
+    });
+    expect(wire.answer).toEqual({ text: '选 A\n因为 B' });
   });
 });

@@ -100,6 +100,14 @@ export const SESSION_OPEN_TITLE_MAX = 200;
 export const SESSION_OPEN_WORKSPACE_MAX = 255;
 /** session.open 临时组队的成员人数上限（协议 1.16；1..8 人、恰一个队长——hub 校验）。 */
 export const SESSION_OPEN_MEMBERS_MAX = 8;
+/**
+ * 干预答复正文的字符上限（终审修复 A4 的镜像常量）。协议包未导出（hub 仓
+ * packages/hub/src/delegations.ts 的实现私有常量 ANSWER_MESSAGE_MAX = 512，
+ * answer.text 经 optBoundedStr 按码元校验）——此值是它的 studio 侧镜像，hub 升版
+ * 改值时这里要跟着对齐（人话预检用；主节点代答正文超限时在转发前拒绝，不再把
+ * hub 的「answer 非法」原文抛给用户）。
+ */
+export const SESSION_ANSWER_TEXT_MAX = 512;
 
 /** 远端会话成员信息（用于对端/主节点展示对象胶囊与模型名）。 */
 export interface SessionRemoteAgent {
@@ -451,12 +459,16 @@ export interface SessionInterveneReq {
  * session.intervene 应答载荷。accepted=false 且 disposition='answered' 时 answer 为 hub
  * 已落库的答案（同 id 幂等重投时让子节点把答案补上，不走错误码）；delivered=false =
  * 所有者离线，行留在 hub 表里等所有者重连对账。
+ * answeredBy（终审修复 A8，hub 1.16 配套）：补答应答里的代答来源节点 id（hub 审计面
+ * 回带）——子节点补答路径用它留痕（answeredByNodeId 记 remote:<节点id>）；旧 hub
+ * 不带键 → 子节点回落 'hub'（与既有 'remote:hub' 留痕同口径）。
  */
 export interface SessionInterveneRes {
   accepted: boolean;
   delivered: boolean;
   disposition?: 'answered';
   answer?: InterventionAnswerWire;
+  answeredBy?: string;
 }
 
 /** session.interventions 请求载荷（组长 → hub，不转发；重连对账用）。 */

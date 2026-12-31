@@ -41,7 +41,8 @@
 //   {groupId, sessionId}：hub 仍 pending 的干预 → handleSessionInterventionMirror
 //   补镜像（UNIQUE(origin_node_id, remote_id) 幂等）；本地 pending 镜像行不在
 //   hub 清单 → markExpired（对端已答 / 已超时——清单只回 pending）。gone /
-//   remoteSessionId null 的绑定行不请求；单绑定失败只 debug 跳过、不清算本地行。
+//   remoteSessionId null / nodeId null 的绑定行不请求（filter 三条件同口径）；
+//   单绑定失败只 debug 跳过、不清算本地行。
 //
 // 全程失败容忍：任一 RPC 失败 logger.warn 继续，绝不向上抛（装配点
 // hub/index onStateChange(online) fire-and-forget——与 handleOnline 并列，

@@ -34,7 +34,7 @@ import {
 } from '../../src/main/task/lifecycle-runs';
 import { TASK_RPC } from '../../src/main/hub/protocol';
 import { TASK_WIRE } from '../../src/main/hub/delegation-wire';
-import { SESSION_RPC } from '../../src/main/hub/session-wire';
+import { SESSION_RPC, SESSION_INTERVENTIONS_REQUIRED_MINOR } from '../../src/main/hub/session-wire';
 import { RpcRemoteError, type HubClient } from '../../src/main/hub/client';
 import {
   __resetSessionInterveneResenderForTest,
@@ -995,7 +995,10 @@ describe('会话键转发的自身版本预检（小修 A——窗口期 session
     expect(rows[0]!.body).toContain('已转本地等待');
     expect(JSON.parse(rows[0]!.context_json!)).toMatchObject({
       kind: 'intervene_degraded',
-      reason: expect.stringContaining('自身协议版本不支持'),
+      // 终审修复 A5：门槛 minor 插值——常量升版时文案自动跟上（此处一并钉住插值形态）
+      reason: expect.stringContaining(
+        `自身协议版本不支持（1.15.0，session.intervene 需 1.${SESSION_INTERVENTIONS_REQUIRED_MINOR}+）`,
+      ),
     });
     expect(getHumanRequest(row.id)?.status).toBe('pending');
   });
@@ -1028,6 +1031,85 @@ describe('会话键转发的自身版本预检（小修 A——窗口期 session
     expect(client.request).toHaveBeenCalledTimes(1);
     const [method] = vi.mocked(client.request).mock.calls[0] as [string, unknown];
     expect(method).toBe(SESSION_RPC.intervene);
+  });
+});
+
+// ── 终审修复 A3 / A8（远端会话步 2 / 3 整分支终审修复波）──────────────────────
+
+describe('终审 A3：重发失败不重复落降级里程碑（首发失败已落过一条）', () => {
+  it('首发失败落一条里程碑；此后重发再失败 → 零新增（只 warn），行保留 pending', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => {
+        throw new Error('boom');
+      },
+    });
+    const { handler } = mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    // 首发失败：照旧落一条降级里程碑、行保留 pending
+    expect(milestoneRows()).toHaveLength(1);
+    expect(getHumanRequest(row.id)?.status).toBe('pending');
+
+    // 重发同样失败：不再新增里程碑（此前每次 handleOnline 都会再写一条，同一次故障
+    // 在会话里刷成多条系统行）
+    await resendPendingSessionIntervenes();
+    await flushAsync();
+    expect(client.request).toHaveBeenCalledTimes(2); // 重发确实又发了（失败路径走到了）
+    expect(milestoneRows()).toHaveLength(1); // 不再新增——A3 的目标行为
+    expect(getHumanRequest(row.id)?.status).toBe('pending');
+  });
+});
+
+describe('终审 A8：补答路径的留痕用 hub 应答的 answeredBy（没有才回落 hub）', () => {
+  it('hub 幂等重投应答带 answeredBy → answeredByNodeId 记 remote:<answeredBy>', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => ({
+        accepted: false,
+        delivered: true,
+        disposition: 'answered',
+        answer: { decision: 'approve', text: '允许' },
+        answeredBy: OWNER_NODE,
+      }),
+    });
+    const { handler } = mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    const after = getHumanRequest(row.id)!;
+    expect(after.status).toBe('answered');
+    expect(after.answeredByNodeId).toBe(`remote:${OWNER_NODE}`);
+  });
+
+  it('旧 hub 不带 answeredBy → 回落 remote:hub（与既有口径一致）', async () => {
+    const client = mkFakeClient({
+      requestImpl: async () => ({
+        accepted: false,
+        delivered: true,
+        disposition: 'answered',
+        answer: { decision: 'approve' },
+      }),
+    });
+    const { handler } = mkBridge(client, {
+      remoteOwnerOf: (sessionId) =>
+        sessionId === execSessionId ? { ownerNodeId: OWNER_NODE, groupId: 'g-9' } : null,
+    });
+
+    const row = insertHumanRequest({ sessionId: execSessionId, kind: 'question', title: 'q', prompt: 'p' });
+    handler({ kind: 'request_created', request: row });
+    await flushAsync();
+
+    expect(getHumanRequest(row.id)!.answeredByNodeId).toBe('remote:hub');
   });
 });
 

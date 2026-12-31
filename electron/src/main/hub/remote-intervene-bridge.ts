@@ -443,15 +443,26 @@ export function createRemoteInterveneHandler(
    * lfGroupOfOwner；runNo 恒 1（会话键无任务行，hub 只按 interventionId 幂等）。
    * 降级三出口（hub 离线 / 组解析不到 / 请求失败）→ writeSessionDegradedMilestone
    * （按会话 id 落系统行，正文与任务键降级同句）；不重试——幂等重发由重连 resend 兜。
-   * total 语义：内部异常吞掉只 warn（分流点在 requestHuman 落行路径上）。
+   * 降级里程碑只落首发（终审修复 A3）：opts.degradedMilestone = false 的重发路径
+   * 失败只 warn 不再写——首发失败已落过一条，此后每次 handleOnline 都再写一条会把
+   * 同一次故障在会话里刷成多条系统行。total 语义：内部异常吞掉只 warn
+   * （分流点在 requestHuman 落行路径上）。
    */
   const sendSessionIntervene = async (
     request: HumanRequestRow,
     kind: InterventionKind,
     owner: { ownerNodeId: string; groupId: string | null },
+    opts?: { degradedMilestone?: boolean },
   ): Promise<void> => {
+    // 终审修复 A3：降级里程碑只落首发（缺省 true）；重发路径传 false——失败出口
+    // 只走 logger.warn，请求行保留本地 pending 照旧
+    const degradedMilestone = opts?.degradedMilestone ?? true;
+    const sessionId = request.sessionId;
+    const degrade = (reason: string, code?: string): void => {
+      if (!degradedMilestone) return;
+      writeSessionDegradedMilestone(sessionId, reason, code);
+    };
     try {
-      const sessionId = request.sessionId;
       // 自身版本预检（小修 A，首发）：session.intervene 是协议 1.16 的方法——自身不支持
       // 时直接走既有降级出口（与「hub 拒绝」同一形态：会话级降级里程碑 + 请求保留本地
       // pending），零网络请求；重发侧同判据静默跳过（resendPending）。
@@ -462,9 +473,9 @@ export function createRemoteInterveneHandler(
           ownProtoVer: PROTOCOL_VERSION,
           requiredMinor: SESSION_INTERVENTIONS_REQUIRED_MINOR,
         });
-        writeSessionDegradedMilestone(
-          sessionId,
-          `自身协议版本不支持（${PROTOCOL_VERSION}，session.intervene 需 1.16+）`,
+        degrade(
+          // 终审修复 A5：门槛 minor 插值——常量升版时文案自动跟上，不再写死「1.16+」
+          `自身协议版本不支持（${PROTOCOL_VERSION}，session.intervene 需 1.${SESSION_INTERVENTIONS_REQUIRED_MINOR}+）`,
         );
         return;
       }
@@ -476,7 +487,7 @@ export function createRemoteInterveneHandler(
           sessionId,
           ownerNodeId: owner.ownerNodeId,
         });
-        writeSessionDegradedMilestone(sessionId, 'hub 离线');
+        degrade('hub 离线');
         return;
       }
       // groupId：登记行优先（步 3 open 路径非空）；步 1 回填路径的 NULL 回落 lf 组
@@ -487,7 +498,7 @@ export function createRemoteInterveneHandler(
           sessionId,
           ownerNodeId: owner.ownerNodeId,
         });
-        writeSessionDegradedMilestone(sessionId, '会话所有者的组无法解析');
+        degrade('会话所有者的组无法解析');
         return;
       }
       const intervention = buildInterventionRequest(request, 1, kind);
@@ -500,13 +511,15 @@ export function createRemoteInterveneHandler(
         })
         .then((res) => {
           // hub 幂等重投形态：同 id 已被代答 → 立即按事件同路补答（子节点重连后的
-          // 补答路径；answeredBy 无来源信息，留痕 'remote:hub'）
+          // 补答路径）。终审修复 A8：hub 应答带 answeredBy（代答来源节点 id）时用它
+          // 留痕（区别本地 'local'/超时 'system:timeout'）；旧 hub 不带键 → 回落 'hub'
+          //（来源只有 hub 一个，留痕 'remote:hub' 与既有口径一致）。
           if (res.accepted === false && res.disposition === 'answered' && res.answer !== undefined) {
             handleInterventionAnswered({
               sessionId,
               interventionId: request.id,
               answer: res.answer,
-              answeredBy: 'hub',
+              answeredBy: res.answeredBy ?? 'hub',
             });
             return;
           }
@@ -519,7 +532,7 @@ export function createRemoteInterveneHandler(
               sessionId,
               disposition: res.disposition,
             });
-            writeSessionDegradedMilestone(sessionId, reason);
+            degrade(reason);
             return;
           }
           logger.info('干预请求已上报 hub（会话键 session.intervene）', {
@@ -538,11 +551,7 @@ export function createRemoteInterveneHandler(
             code,
             error: err instanceof Error ? err.message : String(err),
           });
-          writeSessionDegradedMilestone(
-            sessionId,
-            `session.intervene 失败：${err instanceof Error ? err.message : String(err)}`,
-            code,
-          );
+          degrade(`session.intervene 失败：${err instanceof Error ? err.message : String(err)}`, code);
         });
     } catch (err) {
       // total 语义：分流点在 requestHuman 落行路径上，桥故障不得打断本地生命周期；
@@ -553,14 +562,15 @@ export function createRemoteInterveneHandler(
         sessionId: request.sessionId,
         error: message,
       });
-      writeSessionDegradedMilestone(request.sessionId, `会话键转发内部异常：${message}`);
+      degrade(`会话键转发内部异常：${message}`);
     }
   };
 
   /**
    * 会话键重发闭包（装配即登记进 armedResend——导出 resendPendingSessionIntervenes
    * 按它访问本桥端口；见该导出的头注释）。逐请求的发送同 sendSessionIntervene
-   * 一条路（降级里程碑 / 幂等补答语义一致）。
+   * 一条路（幂等补答语义一致）；降级里程碑不随重发落（终审修复 A3——首发失败已
+   * 落过，degradedMilestone: false 时失败只 warn）。
    */
   const resendPending = async (): Promise<void> => {
     try {
@@ -593,7 +603,9 @@ export function createRemoteInterveneHandler(
         // 重发也不得落会话键；此前这类行按 usable=false 落会话键，所有者已登记时会被
         // 错误转发给对端。
         if (task !== null && !isWorkerExecution(task, ports.selfNodeId())) continue;
-        void sendSessionIntervene(request, kind, owner);
+        // 终审修复 A3：重发路径降级里程碑不再落（首发失败已落过一条；opts 缺省 true
+        // 只归首发路径）——失败只 warn，请求行保留本地 pending 照旧
+        void sendSessionIntervene(request, kind, owner, { degradedMilestone: false });
       }
     } catch (err) {
       logger.warn('会话键干预重发内部异常（忽略，下次重连再补）', {
@@ -755,7 +767,8 @@ function parseInterventionAnswer(raw: unknown): HumanAnswerInput | null {
  * （question/manual_action 注入唤醒链、tool_gate 授权回调钩——P1 kind 分派单源，
  * 零特判）；answeredBy 记 `remote:<答方节点id>`（区分本地 'local'/超时
  * 'system:timeout'）——**必填**（hub 事件恒带；sendSessionIntervene 的补答路径
- * 自带 'hub'），缺失/异形整包丢弃不消费（与 decision 等字段的形状守卫同口径，
+ * 用 hub 幂等重投应答的 answeredBy（终审修复 A8），旧 hub 不带键回落 'hub'），
+ * 缺失/异形整包丢弃不消费（与 decision 等字段的形状守卫同口径，
  * 既有任务键事件路径的行为）。
  * 幂等收敛：行不存在 / 已非 pending → 静默丢弃 logger.info（hub 侧 first_wins 已
  * 收敛，迟到重放无消费面）；total 语义——事件处理绝不向上抛（onEvent 无错误回传通道）。
