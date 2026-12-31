@@ -759,10 +759,19 @@ function startClient(
         return;
       }
       if (evt.method === SESSION_EVENT_NAMES.interventionAnswered) {
-        // 主节点不是 session.answer 的答复面（答复经 answerHumanRouted 会话键分支
-        // 本地收口，hub 把 interventionAnswered 定向给执行节点）——此分支只在异常
-        // 路径可达（防御性收敛，设计 §6.2「今天不会发生」）：载荷带 sessionId 时
-        // 按绑定行反查本地镜像行，仍 pending 则 tryAnswer（不注入不唤醒）。
+        // 执行节点消费（终审修复 A1 = 验收 D2 P1）：hub 把 session.answer 的 first-wins
+        // 落账事件**定向给执行节点**——本机（执行会话所在节点）登记会话的干预请求行在
+        // 这里消费（answerHuman 统一路由，对非 pending 行幂等静默）。这是稳定连接下
+        // 会话键代答的唯一消费点：此前只调下方主节点侧的防御收敛，而执行节点上没有
+        // 绑定行（findRemoteBindingByRemoteSessionId 恒 null）→ 事件静默丢弃、子节点行
+        // 滞留 pending（agent 阻塞），只有重连重发才补答。
+        handleInterventionAnswered(evt.payload);
+        // 主节点不是 session.answer 的答复面（答复经 answerHumanRouted 会话键分支在
+        // 所有者节点本地收口；hub 本来也不把本事件发给所有者）。若因账本/对端异常
+        // 在镜像侧收到（防御性收敛，设计 §6.2「今天不会发生」）：载荷带 sessionId 时
+        // 按绑定行反查本地镜像行，仍 pending 则 tryAnswer（不注入不唤醒）。与上一行
+        // 互不干扰：handleInterventionAnswered 对本地无此 id 的行 info 丢弃、对非
+        // pending 行幂等——两个消费面都 total。
         handleSessionInterventionAnsweredMirror(evt.payload);
         return;
       }

@@ -121,7 +121,13 @@ import { insertTask, updateTask } from '../../src/main/storage/tasks/repo';
 import { setInsertMessageSink } from '../../src/main/storage/messages/repo';
 import { createHubConfigStore } from '../../src/main/hub/config-store';
 import { EVT, VIEW_RPC, RPC } from '../../src/main/hub/protocol';
-import { SESSION_RPC } from '../../src/main/hub/session-wire';
+import { SESSION_RPC, SESSION_EVENT_NAMES } from '../../src/main/hub/session-wire';
+import { insertHumanRequest, getHumanRequest, listPendingBySession } from '../../src/main/storage/tasks/human-requests-repo';
+import { requestHuman, setToolGateHandler } from '../../src/main/task/lifecycle-runs';
+import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
+import { requestPermission, resolvePermissionToolGate, __resetPermissionServiceForTest } from '../../src/main/sandbox/permissions/service';
+import { handleToolGateAnswer } from '../../src/main/sandbox/write-blocked-emit';
+import { listWorkspaceGrants } from '../../src/main/sandbox/permissions/store';
 
 let tmpRoot = '';
 let sessionId = '';
@@ -481,6 +487,129 @@ describe('D5 残留：hub 的 group.changed 接到引擎', () => {
     groupChanged({ groupId: 42, kind: 'joined', nodeId: 'node-peer' });
     await vi.waitFor(() => {
       expect(requestsOf(rec, VIEW_RPC.sessions).length).toBe(before + 2);
+    });
+  });
+});
+
+// ── 终审修复 A1 / A2（远端会话步 2 / 3 整分支终审修复波）──
+
+/** 把假 client 置于 online（session 键路径的 hub 在线判据） */
+async function bringSelfOnline(): Promise<FakeClientRecord> {
+  await manager.initHub();
+  const rec = m.clients[0]!;
+  rec.state = 'online';
+  rec.opts.onStateChange('online');
+  return rec;
+}
+
+describe('终审 A1：session.interventionAnswered 在执行节点接消费（验收 D2 P1）', () => {
+  afterEach(() => {
+    setToolGateHandler(null);
+    __resetPermissionServiceForTest();
+  });
+
+  it('question 行：onEvent 注入 → 行 answered、answered_by_node_id = remote:<答方>、答案原文落 answer_json', async () => {
+    const rec = await bringSelfOnline();
+    const row = insertHumanRequest({ sessionId, kind: 'question', title: 'q', prompt: 'p' });
+
+    // hub 把 session.answer 的 first-wins 落账事件定向发给执行节点（本机）——
+    // 此前 onEvent 分支只调主节点侧防御收敛，执行节点上没有绑定行 → 静默丢弃
+    rec.opts.onEvent({
+      v: 1,
+      kind: 'evt',
+      method: SESSION_EVENT_NAMES.interventionAnswered,
+      payload: {
+        sessionId,
+        interventionId: row.id,
+        answer: { decision: 'approve', text: '同意', scope: 'workspace' },
+        answeredBy: 'owner-node',
+      },
+    });
+    await settle();
+
+    const after = getHumanRequest(row.id);
+    expect(after!.status).toBe('answered');
+    expect(after!.answeredByNodeId).toBe('remote:owner-node');
+    expect(JSON.parse(after!.answerJson!)).toMatchObject({
+      decision: 'approve',
+      text: '同意',
+      scope: 'workspace',
+    });
+  });
+
+  it('tool_gate 行 + 在途权限申请：workspace 粒度授权随事件落地（permission_grant_workspace_*）', async () => {
+    const rec = await bringSelfOnline();
+    // 权限服务需要窗口广播与流归属（与 sandbox/permissions/service.test.ts 的夹具同形，
+    // 只保留本用例需要的最小面）
+    const windows = [{ isDestroyed: () => false, webContents: { send: vi.fn() } }];
+    __setElectronApisForTest({ BrowserWindow: { getAllWindows: () => windows } });
+    // 流归属：messages 行把 stream-iv 映射到本会话（resolveOwnerSession 读它）
+    getDb()
+      .prepare(
+        'INSERT INTO messages (id, session_id, sender, event_type, body, stream_session_id, workspace_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('msg-iv-1', sessionId, 'agent-test', 'message', '', 'stream-iv', 'ws-1', Date.now(), Date.now());
+    // 生产装配的 tool_gate 答复分派（sandbox/ipc.handlers.ts registerSandboxIpc 的
+    // handler 表达式同形——本文件不跑主进程全量装配，只装这一段）
+    setToolGateHandler((rowId, answer) => resolvePermissionToolGate(rowId, answer) || handleToolGateAnswer(rowId, answer));
+    const target = path.join(tmpRoot, 'outside', 'file');
+    const pending = requestPermission({
+      requestId: 'req-iv-1',
+      streamSessionId: 'stream-iv',
+      workspaceId: 'ws-1',
+      childKey: 'child-1',
+      toolName: 'write_file',
+      command: 'write',
+      resource: {
+        kind: 'file_write',
+        targets: [{ display: target, canonical: target, match: 'exact' }] as [
+          { display: string; canonical: string; match: 'exact' },
+        ],
+      },
+    });
+    // 服务落行的 tool_gate 行（interventionId = 本机 human_requests.id）
+    const row = listPendingBySession(sessionId)[0]!;
+    expect(row.kind).toBe('tool_gate');
+
+    rec.opts.onEvent({
+      v: 1,
+      kind: 'evt',
+      method: SESSION_EVENT_NAMES.interventionAnswered,
+      payload: {
+        sessionId,
+        interventionId: row.id,
+        answer: { decision: 'approve', scope: 'workspace' },
+        answeredBy: 'owner-node',
+      },
+    });
+    await settle();
+
+    const after = getHumanRequest(row.id);
+    expect(after!.status).toBe('answered');
+    expect(after!.answeredByNodeId).toBe('remote:owner-node');
+    await expect(pending).resolves.toMatchObject({ kind: 'allow', scope: 'workspace' });
+    expect(listWorkspaceGrants('ws-1')).toHaveLength(1);
+  });
+});
+
+describe('终审 A2：会话键端口装配（wireSessionKeyBridgePorts）经 requestHuman 触达 client.request', () => {
+  it('登记所有者 + requestHuman（request_created）→ session.intervene 到达假 client（载荷带组与所有者）', async () => {
+    // session.intervene 是协议 1.16 的方法——自身版本预检要放行
+    m.ownProtoVer = '1.16.0';
+    const rec = await bringSelfOnline();
+    // 独立 chat 会话（夹具里的跟踪会话挂着外派任务，非 worker 执行会显式早退——
+    // 那是分流另一分支的行为，不在本用例范围内）
+    const ownSession = insertSession({ workspaceId: 'ws-1', title: '远端会话', kind: 'chat' }).id;
+    upsertRemoteOwner({ sessionId: ownSession, ownerNodeId: 'node-owner', groupId: 'g-1' });
+
+    requestHuman({ sessionId: ownSession, kind: 'question', title: 'q', prompt: 'p' });
+    await vi.waitFor(() => {
+      expect(requestsOf(rec, SESSION_RPC.intervene)).toHaveLength(1);
+    });
+    expect(requestsOf(rec, SESSION_RPC.intervene)[0]!.payload).toMatchObject({
+      groupId: 'g-1',
+      ownerNodeId: 'node-owner',
+      sessionId: ownSession,
     });
   });
 });

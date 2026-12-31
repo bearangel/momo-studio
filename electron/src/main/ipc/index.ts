@@ -67,9 +67,14 @@ import { createRemoteSessionOpenPorts } from '../hub/remote-session-open-ports';
 import { createGroupClient } from '../hub/groups';
 import { TASK_RPC } from '../hub/protocol';
 import { TASK_CONTINUE_WIRE } from '../hub/delegation-wire';
-import { SESSION_RPC, type InterventionAnswerWire, type SessionAnswerReq, type SessionAnswerRes } from '../hub/session-wire';
+import { SESSION_RPC, type SessionAnswerRes } from '../hub/session-wire';
+// answer 段映射与 session.answer 载荷构造的叶子单源（终审修复 A4 / A7 抽出——
+// human.ipc.handlers 的代答预检也要算线上 text 长度，ipc/index 不得成为它的依赖）；
+// toInterventionAnswer 在此 import 值（任务键转发器在 :188 用它）并 re-export
+// 保持既有导入面（origin-answer-routing.test.ts）
+import { buildSessionAnswerReq, toInterventionAnswer } from '../task/intervention-answer-mapping';
+export { toInterventionAnswer };
 import { setMirrorAnswerForwarder, setPresenceNodesProvider, setSessionAnswerForwarder } from '../task/human.ipc.handlers';
-import type { HumanAnswerInput } from '../task/human-answer-shared';
 import { setRemoteTerminalForwarder, setSteerForwarder, setContinueForwarder } from '../task/ipc.handlers';
 // 新装引导（spec 2026-10-10）：status / 方案生成 / 方案应用 / 完成标记
 import { registerOnboardingHandlers } from '../onboarding/ipc.handlers';
@@ -77,42 +82,6 @@ import type { WorkspaceIpcOpts } from '../workspace/ipc.handlers';
 
 // 组管理客户端（绑定 hubRequest；纯函数集，无状态）——只供工作空间删除链路解绑 hub 组
 const hubGroups = createGroupClient((method, payload, timeoutMs) => hubRequest(method, payload, timeoutMs));
-
-/**
- * HumanAnswerInput → InterventionAnswerWire 收敛映射（协议 1.16 的 answer 段单源）
- * ——任务键 task.answer 与会话键 session.answer 两条转发器共用：
- *   - decision：'deny' | 'reject' → 'deny'，其余已定义值 → 'approve'（既有行为）；
- *   - reason 非空并入 text（换行拼接——既有行为）；
- *   - scope（代答粒度，仅 tool_gate 有意义，设计 §6.3）：只在四个字面量内才带，
- *     'bogus' 等异形值丢键不报错——hub 与子节点两道解析白名单同口径；缺省不带键。
- * 导出面仅测试（forwarder 工厂在 registerIpcHandlers 内装配，无法直调）。
- */
-export function toInterventionAnswer(answer: HumanAnswerInput): InterventionAnswerWire {
-  const decision =
-    answer.decision === 'deny' || answer.decision === 'reject'
-      ? 'deny'
-      : answer.decision !== undefined
-        ? 'approve'
-        : undefined;
-  const text =
-    answer.reason !== undefined && answer.reason !== ''
-      ? [answer.text, answer.reason].filter((s) => s !== undefined && s !== '').join('\n')
-      : answer.text;
-  const scope =
-    answer.scope === 'once' ||
-    answer.scope === 'session' ||
-    answer.scope === 'workspace' ||
-    answer.scope === 'forever'
-      ? answer.scope
-      : undefined;
-  return {
-    ...(decision !== undefined ? { decision } : {}),
-    ...(text !== undefined && text !== '' ? { text } : {}),
-    ...(answer.selected !== undefined ? { selected: answer.selected } : {}),
-    ...(answer.completed !== undefined ? { completed: answer.completed } : {}),
-    ...(scope !== undefined ? { scope } : {}),
-  };
-}
 
 /**
  * 注册全部 IPC handlers（app ready 后调用一次）。
@@ -226,18 +195,13 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   });
   // 远端会话步 2：会话键镜像行代答转发（session.answer，hub first-wins 落账后给
   // 执行节点发 session.interventionAnswered；应答 delivered=false = 执行节点离线，
-  // 行仍落 answered、子节点重连后补答——不作为错误）。scope 粒度经
+  // 行仍落 answered、子节点重连后补答——不作为错误）。线上载荷经 buildSessionAnswerReq
+  // 叶子单源构造（终审修复 A7——字段位置只在一处拼装）；scope 粒度经
   // toInterventionAnswer 与任务键同源透传。
   setSessionAnswerForwarder(async ({ groupId, targetNodeId, remoteSessionRef, remoteId, answer }) => {
     const res = await hubRequest<SessionAnswerRes>(
       SESSION_RPC.answer,
-      {
-        groupId,
-        targetNodeId,
-        sessionId: remoteSessionRef,
-        interventionId: remoteId,
-        answer: toInterventionAnswer(answer),
-      } satisfies SessionAnswerReq,
+      buildSessionAnswerReq({ groupId, targetNodeId, remoteSessionRef, remoteId, answer }),
       undefined,
     );
     return res.disposition;

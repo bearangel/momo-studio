@@ -37,6 +37,8 @@ import {
   type HumanRequestRow,
 } from '../storage/tasks/human-requests-repo';
 import { findRemoteBindingByRemoteSessionId } from '../storage/sessions/remote-bindings';
+import { SESSION_ANSWER_TEXT_MAX } from '../hub/session-wire';
+import { toInterventionAnswer } from './intervention-answer-mapping';
 import { getTask } from '../storage/tasks/repo';
 
 /** 推送到当前主窗口 renderer（session-service pushToMainWindow 同法：按推送时点
@@ -331,6 +333,18 @@ export async function answerHumanRouted(
     // 本地行直达；acceptance kind（含镜像 acceptance）由 answerHuman 通道守卫
     // 人话拒——验收走 task:accept / task:reject（S6 路由见 task/ipc.handlers）
     return answerHuman(requestId, merged, resolveLocalNodeId());
+  }
+
+  // ── 远端转发的人话预检（终审修复 A4）：线上 answer.text 有 512 码元上限
+  //    （hub delegations.ts 的 ANSWER_MESSAGE_MAX——协议包未导出，镜像常量在
+  //    session-wire.ts）。text / reason / message 三处拼接后的线上长度超限时在
+  //    转发前拒绝（行保持 pending、卡不动），不再把 hub 的「answer 非法（…）」
+  //    原话包进「代答发送失败」抛给用户。只判远端分支——本地行的答复不进线上，
+  //    仍走 answerHuman 的既有截断语义。映射单源 toInterventionAnswer（叶子）：
+  //    预检的长度 = 真正上线的 text 长度（reason 并入后的），不是 merged.text。
+  const wireTextLength = toInterventionAnswer(merged).text?.length ?? 0;
+  if (wireTextLength > SESSION_ANSWER_TEXT_MAX) {
+    throw new Error(`代答备注过长（最多 ${SESSION_ANSWER_TEXT_MAX} 字符），请缩短后重试`);
   }
 
   const task = req.taskId !== null ? getTask(req.taskId) : null;
