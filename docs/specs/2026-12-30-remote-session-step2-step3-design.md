@@ -264,6 +264,7 @@ pass 8 / fail 4 / blocked 0 / n-a 1（总 13）+ 终审追加观察点 3 条成�
 
 - hub：`ccdf435` 上 build / typecheck / lint / test 退 0；25 文件 / 539 用例全绿（较修复波前多 11 条）。
 - studio：`5daecbcc` 上（先 build，两个 workspace 依次各跑一遍，2026-12-31）：build / typecheck / lint 退 0；electron 884 文件 / 11319 用例〔881 文件 / 11295 用例通过，3 文件 / 24 用例跳过 = 20 条平台条件 + 同步锁 1.16 面 4 条；零失败〕；renderer 343 文件 / 5849 用例全绿；改动的 20 个 electron 测试文件手工 eslint 0；导入环锁 18/18；真实库只读核对前后一致。较首轮门禁（`7549e194`：11262 通过 / 5838）多 33 条 electron 用例与 11 条 renderer 用例——全部来自终审修复波与微收尾的锁。
+- pin 升级门禁（2026-12-31，`144bc81a`：pin `#v0.7.9` / 协议 1.16.0；先 `pnpm install` 与 build）：build / typecheck / lint 退 0；electron 884 文件 / 11320 用例〔881 文件 / 11300 用例通过，3 文件 / 20 用例为平台条件跳过——同步锁 1.16 面的 4 条由跳过变实跑并通过；零失败〕；renderer 343 文件 / 5849 用例全绿；导入环锁 18/18。
 
 ### 12.9 定点复验（2026-12-31，`momo-acceptance`，被测产物 = `53db8fb5` 的构建 + hub `ccdf435`）
 
@@ -271,7 +272,7 @@ pass 8 / fail 4 / blocked 0 / n-a 1（总 13）+ 终审追加观察点 3 条成�
 
 ### 12.10 待负责人
 
-§11 不变；另：hub 0.7.9 的发版 / 部署与 studio pin 升级（`#v0.7.9`）最好同批落地（合并进 main ≠ 发版——pin 升级前别从 main 打 alpha 包）；hub `session_interventions` 的保留期（E16）；归属源会话的 `forbidden` 文案批次（M8）；验收缺陷 D6（周期芯片可访问名是裸 JSON，main 既有）；Windows 实机与真实模型未验；AOCI 之外的小项：`lfGroupOfOwnerProduct` 的第三种组判定口径、`agentSlug` 的 64 码元上限预检、A2 锁不覆盖 `lfGroupOfOwner` 单独缺失。
+§11 不变；另：hub 0.7.9 已打 tag（`v0.7.9`@`83ed3f9`，hub main 已推送）、studio pin 已升到 `#v0.7.9`（`144bc81a`，2026-12-31）、负责人的本地 hub 已重启到 0.7.9——**服务器 hub 的部署**仍待负责人（旧 hub < 1.16 时远端会话退回步 1 行为）；hub `session_interventions` 的保留期（E16）；归属源会话的 `forbidden` 文案批次（M8）；验收缺陷 D6（周期芯片可访问名是裸 JSON，main 既有）；Windows 实机与真实模型未验；AOCI 之外的小项：`lfGroupOfOwnerProduct` 的第三种组判定口径、`agentSlug` 的 64 码元上限预检、A2 锁不覆盖 `lfGroupOfOwner` 单独缺失。
 
 ## 附录 A：控制者裁定（负责人可逐条核对）
 
