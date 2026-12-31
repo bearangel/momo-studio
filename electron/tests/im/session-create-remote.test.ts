@@ -65,6 +65,8 @@ const GROUPS: GroupListRes & { groups: Array<GroupInfo & { members: StubGroupMem
     {
       groupId: 'g-1',
       groupName: '山海小队',
+      // mode 给基座值（终审修复 B3：组判定改 mode !== 'leader-follower'，缺省 / peer 不列）
+      mode: 'leader-follower',
       leaderNodeId: 'node-a',
       members: [
         { nodeId: 'node-a', name: '本机', online: true, protoVer: '1.16.0' },

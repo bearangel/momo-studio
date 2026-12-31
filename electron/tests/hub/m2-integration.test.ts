@@ -45,6 +45,10 @@ vi.mock('../../src/main/logger', () => ({
 vi.mock('../../src/main/im/session-service', () => ({
   sendUserMessage: vi.fn(async () => undefined),
   broadcastSessionListChanged: vi.fn(),
+  // 终审修复 B2：delegation-ports 的 createDelegatedSession 建会后调
+  // maybeReconfigureBaseLeader（无团多成员 leader 基础作用域重配）——整模块替身补齐
+  // 导出，否则委派建会路径撞 vitest 的「no export defined」直接打断集成链
+  maybeReconfigureBaseLeader: vi.fn(),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
   getRouterService: vi.fn(() => null),

@@ -57,6 +57,10 @@ const {
     sessionServiceMocks: {
       sendUserMessage: vi.fn(),
       handleSessionCommand: vi.fn(),
+      // 终审修复 B2：session.ipc.handlers 从 session-service import maybeReconfigureBaseLeader
+      //（createCollab / updateTarget 落成无团多人会话后的共享重配）——整模块替身要补齐
+      // 这个导出，否则 handler 一进无团多成员路径就撞 vitest 的「no export defined」
+      maybeReconfigureBaseLeader: vi.fn(),
     },
     // 远端会话 · 步 1 任务 6：绑定表与摘要投影是 DB 边界（真实 SQL 语义由
     // remote-session-summary.test.ts 对真实 SQLite 锁定，此处 mock 边界）

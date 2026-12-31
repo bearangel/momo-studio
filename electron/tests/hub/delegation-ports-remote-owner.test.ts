@@ -19,6 +19,10 @@ vi.mock('electron', () => ({
 vi.mock('../../src/main/im/session-service', () => ({
   sendUserMessage: vi.fn(async () => undefined),
   broadcastSessionListChanged: vi.fn(),
+  // 终审修复 B2：delegation-ports 静态 import maybeReconfigureBaseLeader（建会收尾
+  // 的共享重配）——整模块替身补齐导出（module-eval 期引用即撞「no export defined」，
+  // 本文件全组 skip 就是它把收集阶段打挂的）
+  maybeReconfigureBaseLeader: vi.fn(),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
   getRouterService: vi.fn(() => null),
