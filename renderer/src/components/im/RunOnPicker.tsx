@@ -20,8 +20,13 @@
 //     max-h-60 只兜候选多的高度、兜不住面板本身装不下）——照
 //     ModelCascadePopover.tsx 的先例按 triggerRef.getBoundingClientRect() 换算
 //     fixed 坐标（右缘对齐），z-50 盖过面板；点外判定把菜单节点算内部；滚动 /
-//     resize 跟随重算（照先例）。锁只能锁形态（portal 存在 / 菜单不在组件根子树里），
-//     jsdom 量不了裁切。
+//     resize 跟随重算（照先例）。落点（横向钳制 + 纵向钳制）抽成纯函数
+//     computeMenuPosition 并有单测（复审后小项 ④——补「下方放不下上翻、都放不下
+//     贴底」，照 computeCascadePosition）；形态锁（portal 存在 / 菜单不在组件根子树
+//     里 / 类名契约）之外的真实裁切，jsdom 量不了、归隔离实例目视。
+//   - 触发按钮给确定宽度上限 max-w-[240px]（复审后小项 ③ / C6 的落点修正）：组件根
+//     与 SessionLauncher 的包装层都 shrink-0、根宽由内容决定，原先的 max-w-full 失去
+//     约束——名字 span 的 min-w-0 truncate 永远不出省略号。类名契约锁在测试里。
 //   - 焦点离开即收起（终审修复 C3）：focusin 监听——activeElement 不在菜单 /
 //     触发按钮内即收起（Tab 走出菜单、点到别处输入框都算）。
 //   - 提示行（定值 10，testid launcher-run-on-hint）是发起器面板布局里的一整行，
@@ -36,6 +41,55 @@ import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Monitor } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { RunOnCandidate } from '../../lib/use-run-on-candidates';
+
+/** 菜单宽度（定值 11）：落点钳制与 className 的 w-[…] 同一常量（终审修复 C2 的同值收口） */
+export const MENU_WIDTH = 280;
+/** 与视口边缘的最小间距（照 ModelCascadePopover 的 VIEWPORT_MARGIN） */
+const VIEWPORT_MARGIN = 8;
+/** 菜单与触发按钮的垂直间距（ModelCascadePopover 的 ANCHOR_GAP 同款） */
+const ANCHOR_GAP = 4;
+/** 菜单最大高度（className 的 max-h-60 = 15rem；高度量不到时的兜底） */
+const MENU_MAX_HEIGHT = 240;
+/** 菜单 className 的宽度段——由 MENU_WIDTH 拼出，改宽两处一起变 */
+const MENU_WIDTH_CLASS = `w-[${MENU_WIDTH}px]`;
+/** 触发按钮的确定宽度上限（复审后小项 ③ / 终审修复 C6 的落点修正）：组件根与
+ *  SessionLauncher 的包装层都 shrink-0、根宽由内容决定，max-w-full 失去约束——名字
+ *  再长也压不出省略号。240 与菜单宽 280 协调（按钮名上限 < 菜单宽） */
+const TRIGGER_MAX_WIDTH_CLASS = 'max-w-[240px]';
+
+/** 落点入参（触发按钮 rect 的投影，照 ModelCascadePopover 的 AnchorBox） */
+interface AnchorBox {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+/**
+ * 菜单落点（复审后小项 ④，照 ModelCascadePopover 的 computeCascadePosition）：
+ * 横向右缘对齐触发按钮并钳进视口；纵向默认在按钮下方（锚底 + 4px），下方放不下且
+ * 上方放得下 → 上翻到按钮上方，上下都放不下 → 贴视口底。
+ */
+export function computeMenuPosition(
+  anchor: AnchorBox,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { left: number; top: number } {
+  const rawLeft = anchor.right - MENU_WIDTH;
+  const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - MENU_WIDTH - VIEWPORT_MARGIN);
+  const left = Math.min(Math.max(VIEWPORT_MARGIN, rawLeft), maxLeft);
+  const below = anchor.bottom + ANCHOR_GAP;
+  let top = below;
+  if (menuHeight > viewportHeight - VIEWPORT_MARGIN - below) {
+    const above = anchor.top - ANCHOR_GAP - menuHeight;
+    top =
+      above >= VIEWPORT_MARGIN
+        ? above
+        : Math.max(VIEWPORT_MARGIN, viewportHeight - VIEWPORT_MARGIN - menuHeight);
+  }
+  return { left, top };
+}
 
 export interface RunOnPickerProps {
   /** 候选节点（useRunOnCandidates 的过滤结果；空 = 只有「本机」一项） */
@@ -133,14 +187,16 @@ export function RunOnPicker({
   }, [menuOpen]);
 
   // 定位（终审修复 C2，照 ModelCascadePopover 先例）：挂载时、窗口缩放 / 任意容器
-  // 滚动时按触发按钮的当前 rect 重算——fixed 菜单不再随面板滚动错位
+  // 滚动时按触发按钮的当前 rect 重算——fixed 菜单不再随面板滚动错位；横向钳制与
+  // 纵向钳制（复审后小项 ④：下方放不上翻、都放不下贴底）都收在 computeMenuPosition
   const reposition = useCallback(() => {
     const trigger = triggerRef.current;
     if (trigger === null) return;
     const rect = trigger.getBoundingClientRect();
-    // 宽 280 与菜单 className 同值；右缘对齐触发按钮、夹进视口（窄窗口不溢出）
-    const left = Math.max(8, Math.min(rect.right - 280, window.innerWidth - 288));
-    const top = rect.bottom + 4;
+    // 菜单高度现量（max-h-60 内滚——候选少时是实际内容高）；量不到按上限兜底。
+    // jsdom 的 offsetHeight 恒 0 → 恒走「下方放得下」分支（与纯函数单测无关）
+    const menuHeight = menuRef.current?.offsetHeight ?? MENU_MAX_HEIGHT;
+    const { left, top } = computeMenuPosition(rect, menuHeight, window.innerWidth, window.innerHeight);
     setPos((prev) => (prev.left === left && prev.top === top ? prev : { left, top }));
   }, []);
   useLayoutEffect(() => {
@@ -181,7 +237,10 @@ export function RunOnPicker({
         disabled={disabled}
         onClick={() => setMenuOpen((prev) => !prev)}
         className={cn(
-          'inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-[3px] text-[11.5px] leading-4 transition-colors',
+          'inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-[3px] text-[11.5px] leading-4 transition-colors',
+          // 复审后小项 ③：确定宽度上限——根与包装层都 shrink-0，max-w-full 失去约束；
+          // min-w-0 链路从按钮通到名字 span，超宽出省略号（类名契约锁在测试里）
+          TRIGGER_MAX_WIDTH_CLASS,
           'disabled:cursor-not-allowed disabled:opacity-50',
           value !== null
             ? 'bg-surface-active font-medium text-accent-600 dark:text-accent-300'
@@ -190,7 +249,7 @@ export function RunOnPicker({
         )}
       >
         <Monitor size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
-        {/* 长节点名截断（终审修复 C6）：按钮不把过滤条挤爆，名字超宽出省略号 */}
+        {/* 长节点名截断（终审修复 C6 + 复审后小项 ③）：按钮有确定上限后，名字超宽出省略号 */}
         <span className="min-w-0 truncate">运行在：{value !== null ? value.nodeName : '本机'}</span>
         <ChevronDown size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
       </button>
@@ -207,7 +266,7 @@ export function RunOnPicker({
             role="menu"
             aria-label="选择运行节点"
             style={{ left: pos.left, top: pos.top }}
-            className="fixed z-50 max-h-60 w-[280px] overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg"
+            className={`fixed z-50 max-h-60 ${MENU_WIDTH_CLASS} overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg`}
           >
             <button
               ref={firstItemRef}

@@ -632,7 +632,7 @@ describe('createRemoteSession', () => {
         { workspaceId: 'ws-1', title: '长'.repeat(SESSION_OPEN_TITLE_MAX + 1), target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
         ports,
       ),
-    ).rejects.toThrow('标题过长（最多 200 字符）');
+    ).rejects.toThrow(`标题过长（最多 ${SESSION_OPEN_TITLE_MAX} 字符）`);
     expect(spies.hubRequest).not.toHaveBeenCalled();
     expect(spies.insertSession).not.toHaveBeenCalled();
   });
@@ -904,6 +904,26 @@ describe('createRemoteSession', () => {
     ).rejects.toThrow('workspaceId 须为非空字符串');
     expect(spies.hubRequest).not.toHaveBeenCalled();
     expect(spies.listGroups).not.toHaveBeenCalled();
+  });
+
+  it('B9（复审后小项 ⑥）：title 非字符串 / null → 「title 须为字符串或省略」人话错误，不静默丢标题、hubRequest 零调用', async () => {
+    const { ports, spies } = makePorts();
+    // 数字形态——此前会落到归一处之后才出错（或类型面静默放过）
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: 123 as unknown as string, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('title 须为字符串或省略');
+    // null 不在协议可选里（string | undefined）——此前会经归一处（title?.trim() || null）静默丢成占位标题
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: null as unknown as string, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('title 须为字符串或省略');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.insertSession).not.toHaveBeenCalled();
   });
 
   it('B10：members 目标里混入别的空间的成员 → 「所选成员不属于工作空间」人话拒绝、hubRequest 零调用', async () => {

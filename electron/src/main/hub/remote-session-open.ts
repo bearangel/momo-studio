@@ -51,7 +51,9 @@ const PRECHECK_ERROR_TEXT = {
   nodeOffline: '所选节点不在线',
   nodeTooOld: '所选节点版本过低，请升级',
   viewClosed: '所选节点已关闭本组查看',
-  titleTooLong: '标题过长（最多 200 字符）',
+  // 复审后小项 ⑤：上限数字插值协议常量 SESSION_OPEN_TITLE_MAX（与 memberNameTooLong
+  // 同形）——hub 侧抬上限时文案跟着变，不再两处手写同值
+  titleTooLong: (): string => `标题过长（最多 ${SESSION_OPEN_TITLE_MAX} 字符）`,
   workspaceNameTooLong: '工作空间名称过长，无法在远端节点上新建会话',
   memberNameTooLong: (name: string): string => `成员名过长：${name}`,
 } as const;
@@ -106,9 +108,10 @@ export interface CreateRemoteSessionInput {
 
 /**
  * 入参形状先验（终审修复 B9，`setSessionModelOverride` 的 assert 先例——IPC 载荷不可信，
- * 人话报错而不是裸 TypeError）：workspaceId / nodeId / groupId 非空字符串、target 是对象；
- * members 目标须带 instanceIds 数组（否则 translateTarget 的 instanceIds.length 会抛
- * 裸 TypeError）。业务校验（存在性 / 复核九条 / 成员归属）照旧走各自入口。
+ * 人话报错而不是裸 TypeError）：workspaceId / nodeId / groupId 非空字符串、title 须为
+ * 字符串或省略（复审后小项 ⑥——null / 非字符串会在归一处静默丢标题或抛裸错）、target
+ * 是对象；members 目标须带 instanceIds 数组（否则 translateTarget 的 instanceIds.length
+ * 会抛裸 TypeError）。业务校验（存在性 / 复核九条 / 成员归属）照旧走各自入口。
  */
 function assertCreateRemoteSessionInput(input: CreateRemoteSessionInput): void {
   const bad = (why: string): string => `入参格式不正确（应为 { workspaceId, title?, target, nodeId, groupId }）：${why}`;
@@ -123,6 +126,11 @@ function assertCreateRemoteSessionInput(input: CreateRemoteSessionInput): void {
   }
   if (typeof input.groupId !== 'string' || input.groupId === '') {
     throw new Error(bad('groupId 须为非空字符串'));
+  }
+  // 复审后小项 ⑥：title 类型先验——协议只收 string | undefined；null / 数字等形态
+  // 此前会经归一处（title?.trim() || null）静默丢成占位标题，人话拒绝
+  if (input.title !== undefined && typeof input.title !== 'string') {
+    throw new Error(bad('title 须为字符串或省略'));
   }
   const target: unknown = input.target;
   if (typeof target !== 'object' || target === null || Array.isArray(target)) {
@@ -360,7 +368,7 @@ export async function createRemoteSession(
   //    SESSION_OPEN_MEMBER_NAME_MAX 64——session-wire 镜像常量），超限整请求被拒且回
   //    hub 的「非法」原话。复核通过后在转发前以人话拒绝（零发请求）。
   if (userTitle !== null && userTitle.length > SESSION_OPEN_TITLE_MAX) {
-    throw new Error(PRECHECK_ERROR_TEXT.titleTooLong);
+    throw new Error(PRECHECK_ERROR_TEXT.titleTooLong());
   }
   if (workspaceName.length > SESSION_OPEN_WORKSPACE_MAX) {
     throw new Error(PRECHECK_ERROR_TEXT.workspaceNameTooLong);

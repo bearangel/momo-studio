@@ -35,6 +35,9 @@ import { addMember, saveAgentDefinition } from '../../src/main/agent/crud';
 import type { AgentDefinition } from '../../src/main/agent/types';
 import { wireDelegationRunnerPorts, resolveAgentInstanceByNameProduct } from '../../src/main/hub/delegation-ports';
 import { broadcastSessionListChanged, maybeReconfigureBaseLeader } from '../../src/main/im/session-service';
+// logger 模块在本文件被整模块替身（顶部 vi.mock）——导入拿到的是替身对象，收尾兜底
+// 用例（复审后小项 ①）用它断言恰一条 warn
+import { logger } from '../../src/main/logger';
 
 let tmpRoot = '';
 const memStore = new Map<string, string>();
@@ -218,6 +221,29 @@ describe('createDelegatedSession 会话列表广播（外派会话实时可见�
     ).toThrow();
     expect(maybeReconfigureBaseLeader).not.toHaveBeenCalled();
     expect(broadcastSessionListChanged).not.toHaveBeenCalled();
+  });
+
+  // 复审后小项 ①：收尾重配各自兜底——会话已建、广播已发，重配抛错再上抛会让本次
+  // 委派整体失败（执行方把委派重来一遍、再建一个会话）。失败只留一条 warn、建会生效。
+  it('maybeReconfigureBaseLeader 抛错 → createDelegatedSession 照常返回（会话已建）+ 恰一条 warn', async () => {
+    const wsId = await seedWorkspace('ws-b2-guard', ['Solo']);
+    const solo = resolveAgentInstanceByNameProduct(wsId, 'Solo')!;
+    vi.mocked(maybeReconfigureBaseLeader).mockImplementationOnce(() => {
+      throw new Error('reconfigure boom');
+    });
+    vi.mocked(logger.warn).mockClear();
+
+    const sid = ports().createDelegatedSession({
+      workspaceId: wsId,
+      title: '重配抛错外派',
+      memberInstanceId: solo,
+    });
+    expect(sessionKind(sid)).toBe('task_execution');
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      expect.stringContaining('重配'),
+      expect.objectContaining({ sessionId: sid }),
+    );
   });
 });
 

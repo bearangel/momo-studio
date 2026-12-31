@@ -24,6 +24,9 @@ import type { MessageRow } from '../storage/messages/repo';
 import type { CollabTarget } from '../im/session-ops';
 import type { SessionRow } from '../storage/sessions/repo';
 import { fitEventsPage } from './session-page-budget';
+// logger 是 util 层（不在「不 import electron / agent / im / storage」的禁列里）：建会收尾
+// 两步的兜底留痕要用（复审后小项 ①）——收尾失败只留痕，不把已成功的 open 变成 internal。
+import { logger } from '../logger';
 import {
   SESSION_EVENTS_PAGE_MAX,
   SESSION_OPEN_MEMBERS_MAX,
@@ -555,8 +558,26 @@ export function createSessionServer(ports: SessionServerPorts): {
         // createDelegatedSession）与主节点 session:createRemote（remote-session-open）都
         // 广播；重配同形缺步会让 leader 拿不到派发面。两者都只在登记成功后走——
         // 上方 internal 出口零推送、零重配。
-        ports.notifySessionListChanged?.();
-        ports.reconfigureBaseLeader?.(row.id);
+        // 复审后小项 ①：两步各自兜底——此刻会话与所有者登记已落库，任一步抛错若上抛
+        // 会落到 client.ts 应答器包装的 catch 变成 internal 应答，主节点把「已成功」当
+        // 失败重试（open 无幂等是已知限制，对端再建一个会话）。失败只留一条 warn、
+        // 应答照常 ok；两步互不牵连（一步抛错另一步照走）。
+        try {
+          ports.notifySessionListChanged?.();
+        } catch (err) {
+          logger.warn('建会收尾广播失败（登记已生效，忽略）', {
+            sessionId: row.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        try {
+          ports.reconfigureBaseLeader?.(row.id);
+        } catch (err) {
+          logger.warn('建会收尾 leader 重配失败（登记已生效，忽略）', {
+            sessionId: row.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return {
           ok: true,
           payload: { session: { sessionId: row.id, title: row.title, agents: ports.sessionAgents(row.id) } },

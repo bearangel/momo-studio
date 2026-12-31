@@ -29,6 +29,13 @@ import {
 } from '../../src/main/hub/session-wire';
 import type { SessionRow } from '../../src/main/storage/sessions/repo';
 
+// 复审后小项 ①：建会收尾两步各自兜底的留痕走 logger.warn——mock 掉 logger 模块，
+// 用提升的 spy 断言「恰一条 warn」（本文件此前不加载 logger）
+const { loggerWarnSpy } = vi.hoisted(() => ({ loggerWarnSpy: vi.fn() }));
+vi.mock('../../src/main/logger', () => ({
+  logger: { info: vi.fn(), warn: loggerWarnSpy, error: vi.fn(), debug: vi.fn() },
+}));
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
 /** 请求方核对用例的登记 owner（fake ports 的 remoteOwnerOf 返回值） */
@@ -1212,6 +1219,48 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(r).toEqual({ ok: false, payload: { code: 'internal', message: 'db locked' } });
     expect(notifySessionListChanged).not.toHaveBeenCalled();
     expect(reconfigureBaseLeader).not.toHaveBeenCalled();
+  });
+
+  // 复审后小项 ①：收尾两步各自兜底——此刻会话与所有者登记已落库，任一步抛错若上抛
+  // 会落到应答器包装（client.ts）的 catch 变成 internal，主节点把「已成功」当失败重试
+  // （open 无幂等是已知限制，对端再建一个会话）。失败只留一条 warn、应答照常 ok；
+  // 两步互不牵连（一步抛错另一步照走）。
+  it('收尾两步各自兜底：广播抛错 → 仍回 ok、重配照常调用、恰一条 warn', async () => {
+    loggerWarnSpy.mockClear();
+    const notifySessionListChanged = vi.fn<NonNullable<SessionServerPorts['notifySessionListChanged']>>(() => {
+      throw new Error('broadcast boom');
+    });
+    const reconfigureBaseLeader = vi.fn<NonNullable<SessionServerPorts['reconfigureBaseLeader']>>();
+    const { server } = await createServer({ notifySessionListChanged, reconfigureBaseLeader });
+
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r.ok).toBe(true);
+    expect(notifySessionListChanged).toHaveBeenCalledTimes(1);
+    expect(reconfigureBaseLeader).toHaveBeenCalledTimes(1);
+    expect(loggerWarnSpy).toHaveBeenCalledTimes(1);
+    expect(loggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('广播'),
+      expect.objectContaining({ sessionId: 's-new' }),
+    );
+  });
+
+  it('收尾两步各自兜底：重配抛错 → 仍回 ok（广播已发）、恰一条 warn', async () => {
+    loggerWarnSpy.mockClear();
+    const notifySessionListChanged = vi.fn<NonNullable<SessionServerPorts['notifySessionListChanged']>>();
+    const reconfigureBaseLeader = vi.fn<NonNullable<SessionServerPorts['reconfigureBaseLeader']>>(() => {
+      throw new Error('reconfigure boom');
+    });
+    const { server } = await createServer({ notifySessionListChanged, reconfigureBaseLeader });
+
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r.ok).toBe(true);
+    expect(notifySessionListChanged).toHaveBeenCalledTimes(1);
+    expect(reconfigureBaseLeader).toHaveBeenCalledTimes(1);
+    expect(loggerWarnSpy).toHaveBeenCalledTimes(1);
+    expect(loggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('重配'),
+      expect.objectContaining({ sessionId: 's-new' }),
+    );
   });
 
   it('slug 解析不到 → not_found「智能体「X」不可用」，零建会话', async () => {

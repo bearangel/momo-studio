@@ -13,7 +13,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { useState, type ReactElement } from 'react';
 import { render, screen, fireEvent, within, act } from '@testing-library/react';
-import { RunOnPicker, type RunOnPickerProps } from './RunOnPicker';
+import { computeMenuPosition, MENU_WIDTH, RunOnPicker, type RunOnPickerProps } from './RunOnPicker';
 import type { RunOnCandidate } from '../../lib/use-run-on-candidates';
 
 const OFFICE: RunOnCandidate = { nodeId: 'node-b', groupId: 'g-1', nodeName: '办公机' };
@@ -342,5 +342,46 @@ describe('RunOnPicker · 终审修复 C2 / C3', () => {
     expect(button()).toHaveFocus();
     fireEvent.click(button());
     expect(menu()).toBeInTheDocument();
+  });
+});
+
+// ── 复审后小项 ③ / ④（C6 落点修正 + C2 纵向钳制）────────────────────────────────
+describe('RunOnPicker · 复审后小项（触发按钮宽度上限 / 菜单纵向钳制）', () => {
+  // ③ 类名契约锁：jsdom 量不了布局——组件根与 SessionLauncher 的包装层都 shrink-0、
+  // 根宽由内容决定，按钮必须有确定上限，名字 span 的 min-w-0 truncate 才压得出省略号；
+  // 真实截断形态归隔离实例目视验收（报告里已注明）
+  it('③ 类名契约：触发按钮带确定上限 max-w-[240px] 与 min-w-0；菜单宽类名与 MENU_WIDTH 同源', () => {
+    renderPicker();
+    const btn = button();
+    expect(btn).toHaveClass('max-w-[240px]');
+    expect(btn).toHaveClass('min-w-0');
+    // min-w-0 链路通到名字 span（truncate 的收缩前提）
+    const triggerName = btn.querySelector('span.truncate');
+    expect(triggerName).not.toBeNull();
+    expect(triggerName).toHaveClass('min-w-0');
+    // 菜单宽类名由 MENU_WIDTH 单源拼出（终审修复 C2 的同值收口——落点钳制与类名不再各写一份 280）
+    fireEvent.click(btn);
+    expect(menu()).toHaveClass(`w-[${MENU_WIDTH}px]`);
+  });
+
+  // ④ 纯函数单测（照 ModelCascadePopover 的 computeCascadePosition 用例形态）：
+  // 横向右缘对齐并钳进视口；纵向默认在按钮下方，下方放不上翻、都放不下贴底
+  it('④ computeMenuPosition：横向钳进视口；下方放不下 → 上翻到按钮上方；上下都放不下 → 贴视口底', () => {
+    // 下方放得下：top = 按钮底 + 4；left = 390 − 280 = 110，在 [8, 1000−280−8] 内不动
+    expect(computeMenuPosition({ top: 10, bottom: 30, left: 390, right: 390 }, 100, 1000, 600)).toEqual({
+      left: 110,
+      top: 34,
+    });
+    // 右缘贴视口右缘：left = 1000 − 280 = 720 > 1000 − 280 − 8 = 712 → 钳到 712
+    expect(computeMenuPosition({ top: 10, bottom: 30, left: 1000, right: 1000 }, 100, 1000, 600).left).toBe(712);
+    // 窄窗口伸出左缘 → 钳回 8
+    expect(computeMenuPosition({ top: 10, bottom: 30, left: 10, right: 10 }, 100, 300, 600).left).toBe(8);
+    // 下方只剩 600 − 8 − 524 = 68 < 300 高 → 上翻：top = 锚顶 500 − 4 − 300 = 196
+    expect(computeMenuPosition({ top: 500, bottom: 520, left: 10, right: 390 }, 300, 1000, 600)).toEqual({
+      left: 110,
+      top: 196,
+    });
+    // 上下都放不下（锚很靠上、菜单比剩余空间高）→ 贴视口底：600 − 8 − 560 = 32
+    expect(computeMenuPosition({ top: 30, bottom: 50, left: 10, right: 390 }, 560, 1000, 600).top).toBe(32);
   });
 });

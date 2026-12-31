@@ -454,7 +454,16 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       // 终审修复 B2：无团多成员会话的 leader 基础作用域重配与两个 IPC handler、
       // 子节点 session.open 同口径（multi-member 分支建的是多成员 collab 会话；
       // 单 agent 分支由实现内部按成员数跳过——同一函数、零特判）。
-      maybeReconfigureBaseLeader(sessionId);
+      // 复审后小项 ①：同形各自兜底——会话已建、广播已发，重配抛错再上抛会让本次
+      // 委派整体失败（执行方把委派重来一遍、再建一个会话）。失败只留痕、建会照常生效。
+      try {
+        maybeReconfigureBaseLeader(sessionId);
+      } catch (err) {
+        logger.warn('外派建会收尾 leader 重配失败（会话已建，忽略）', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return sessionId;
     },
     registerRemoteOwner(input) {

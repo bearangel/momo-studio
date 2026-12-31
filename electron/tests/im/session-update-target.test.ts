@@ -48,6 +48,14 @@ vi.mock('../../src/main/agent/runtime-registry', async (importOriginal) => {
   };
 });
 
+// ── import 顺序前提（复审后小项 ②——此前只在收尾报告里提过，测试注释当时并没有落盘）──
+// 本文件依赖「im/session-service 先于 im/session.ipc.handlers 进模块图」：vitest 手工
+// mock 的工厂在 importOriginal() 期间不对调用栈上的模块生效（vitest/dist/chunks/execute.*.js
+// 的拦截豁免），而 runtime-registry → resource-ops-bridge → session-service 是静态环——
+// 若 runtime-registry 的 mock 工厂先经其它路径触发，session-service 会在工厂求值期间被
+// 真模块定型、拿不到 reconfigureScopeRuntime 的 spy。违反时的形态：正向接线用例（spy
+// 断言）变红、负向用例空转变绿。下方 beforeEach 里的 assertReconfigureSpyPremise 是
+// 不依赖进入顺序的显式守卫；改动本文件 import 顺序时两者都要留意。
 import { maybeReconfigureBaseLeader } from '../../src/main/im/session-service';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import {
@@ -98,6 +106,36 @@ function seedWorld(): void {
   seedMember(INST_DISABLED, WS, AV.pluginDef);
 }
 
+/**
+ * 复审后小项 ②：本文件的显式前提守卫（不靠模块图进入顺序）——上方 import 顺序前提
+ * （im/session-service 先于 im/session.ipc.handlers 求值，否则 runtime-registry 的 mock
+ * 工厂经 importOriginal() 把 session-service 定型成真模块、spy 打不到）如果被破坏，
+ * 正向接线用例只会以费解的断言失败收场、负向用例空转照绿。金丝雀在真库里建一个无团
+ * 多成员会话并调 maybeReconfigureBaseLeader：健康形态下 spy 必被打到；打不到（或走真
+ * 模块时同步抛）就抛带说明的错，让违反前提的改动当场显形。
+ */
+function assertReconfigureSpyPremise(): void {
+  const canary = createCollabSession(WS, null, {
+    type: 'members',
+    instanceIds: [INST_A, INST_B],
+    leaderInstanceId: INST_B,
+  });
+  try {
+    maybeReconfigureBaseLeader(canary.id);
+  } catch {
+    // 前提破坏形态下走真模块——真 reconfigureScopeRuntime 可能同步抛；统一按前提不成立处理
+  }
+  if (reconfigureScopeRuntimeSpy.mock.calls.length === 0) {
+    throw new Error(
+      'B2 测试前提不成立：maybeReconfigureBaseLeader 没有打到 reconfigureScopeRuntimeSpy——' +
+        '本文件的工程模块 import 顺序要求 im/session-service 先于 im/session.ipc.handlers 求值' +
+        '（vitest 手工 mock 的工厂在 importOriginal() 期间不对调用栈上的模块生效，先经其它' +
+        '路径进 runtime-registry 的 mock 工厂会让 session-service 拿到真模块）。检查文件顶部' +
+        'import 顺序是否被改动。',
+    );
+  }
+}
+
 beforeEach(() => {
   closeDb();
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-session-update-target-'));
@@ -109,6 +147,12 @@ beforeEach(() => {
   reconfigureScopeRuntimeSpy.mockResolvedValue(true);
   loggerWarnSpy.mockClear();
   registerSessionIpcHandlers();
+  // 复审后小项 ②：显式前提守卫（见 assertReconfigureSpyPremise 的注释）——先金丝雀、
+  // 再重置，保证每个用例拿到与原先相同的干净基线
+  assertReconfigureSpyPremise();
+  reconfigureScopeRuntimeSpy.mockReset();
+  reconfigureScopeRuntimeSpy.mockResolvedValue(true);
+  loggerWarnSpy.mockClear();
 });
 
 afterEach(() => {
