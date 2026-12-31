@@ -350,7 +350,7 @@ describe('RunOnPicker · 复审后小项（触发按钮宽度上限 / 菜单纵�
   // ③ 类名契约锁：jsdom 量不了布局——组件根与 SessionLauncher 的包装层都 shrink-0、
   // 根宽由内容决定，按钮必须有确定上限，名字 span 的 min-w-0 truncate 才压得出省略号；
   // 真实截断形态归隔离实例目视验收（报告里已注明）
-  it('③ 类名契约：触发按钮带确定上限 max-w-[240px] 与 min-w-0；菜单宽类名与 MENU_WIDTH 同源', () => {
+  it('③ 类名契约：触发按钮带确定上限 max-w-[240px] 与 min-w-0；菜单宽度走 style.width 与 MENU_WIDTH 同源', () => {
     renderPicker();
     const btn = button();
     expect(btn).toHaveClass('max-w-[240px]');
@@ -359,9 +359,11 @@ describe('RunOnPicker · 复审后小项（触发按钮宽度上限 / 菜单纵�
     const triggerName = btn.querySelector('span.truncate');
     expect(triggerName).not.toBeNull();
     expect(triggerName).toHaveClass('min-w-0');
-    // 菜单宽类名由 MENU_WIDTH 单源拼出（终审修复 C2 的同值收口——落点钳制与类名不再各写一份 280）
+    // 菜单宽度由 style.width 给（终审修复 C2 的同值收口——落点钳制与宽度同一常量）。
+    // 不锁 w-[280px] 类名：Tailwind 3.4 扫描器只认源码字面量，模板串拼出的任意值类名
+    // 下一次构建不会生成——jsdom 只查 className 字符串、抓不到这种丢失，style 断言才锁得住
     fireEvent.click(btn);
-    expect(menu()).toHaveClass(`w-[${MENU_WIDTH}px]`);
+    expect(menu().style.width).toBe(`${MENU_WIDTH}px`);
   });
 
   // ④ 纯函数单测（照 ModelCascadePopover 的 computeCascadePosition 用例形态）：

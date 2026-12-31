@@ -42,7 +42,11 @@ import { Check, ChevronDown, Monitor } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { RunOnCandidate } from '../../lib/use-run-on-candidates';
 
-/** 菜单宽度（定值 11）：落点钳制与 className 的 w-[…] 同一常量（终审修复 C2 的同值收口） */
+/**
+ * 菜单宽度（定值 11）：落点钳制（computeMenuPosition）与菜单节点的 style.width 同一
+ * 常量（终审修复 C2 的同值收口）。宽度不走 `w-[280px]` 任意值类名——Tailwind 3.4 的
+ * 扫描器只认源码字面量，模板串拼出的类名不会被生成（下一次构建会丢宽度）。
+ */
 export const MENU_WIDTH = 280;
 /** 与视口边缘的最小间距（照 ModelCascadePopover 的 VIEWPORT_MARGIN） */
 const VIEWPORT_MARGIN = 8;
@@ -50,11 +54,10 @@ const VIEWPORT_MARGIN = 8;
 const ANCHOR_GAP = 4;
 /** 菜单最大高度（className 的 max-h-60 = 15rem；高度量不到时的兜底） */
 const MENU_MAX_HEIGHT = 240;
-/** 菜单 className 的宽度段——由 MENU_WIDTH 拼出，改宽两处一起变 */
-const MENU_WIDTH_CLASS = `w-[${MENU_WIDTH}px]`;
 /** 触发按钮的确定宽度上限（复审后小项 ③ / 终审修复 C6 的落点修正）：组件根与
  *  SessionLauncher 的包装层都 shrink-0、根宽由内容决定，max-w-full 失去约束——名字
- *  再长也压不出省略号。240 与菜单宽 280 协调（按钮名上限 < 菜单宽） */
+ *  再长也压不出省略号。240 与菜单宽 280 协调（按钮名上限 < 菜单宽）。
+ *  字面量类名——Tailwind 扫描器认字面量，不受上一条限制 */
 const TRIGGER_MAX_WIDTH_CLASS = 'max-w-[240px]';
 
 /** 落点入参（触发按钮 rect 的投影，照 ModelCascadePopover 的 AnchorBox） */
@@ -257,7 +260,9 @@ export function RunOnPicker({
       {/* 定值 11 ·「运行在」菜单：宽 280、圆角 6、bg-surface-1、shadow-lg；经
           createPortal 挂 body + fixed 定位（终审修复 C2）——面板是 overflow-hidden
           的内容高度面板，absolute 菜单底部被裁掉，max-h-60 只兜候选多的高度、兜不住
-          面板本身装不下；锚在按钮右下、按 rect 换算坐标（C2 的 reposition） */}
+          面板本身装不下；锚在按钮右下、按 rect 换算坐标（C2 的 reposition）。
+          宽度由 style.width 给（MENU_WIDTH，与落点钳制同一常量）——Tailwind 任意值
+          类名不能用模板串拼（扫描器只认源码字面量，拼出的类下一次构建不会生成） */}
       {menuOpen &&
         createPortal(
           <div
@@ -265,8 +270,8 @@ export function RunOnPicker({
             data-testid="launcher-run-on-menu"
             role="menu"
             aria-label="选择运行节点"
-            style={{ left: pos.left, top: pos.top }}
-            className={`fixed z-50 max-h-60 ${MENU_WIDTH_CLASS} overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg`}
+            style={{ left: pos.left, top: pos.top, width: MENU_WIDTH }}
+            className="fixed z-50 max-h-60 overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg"
           >
             <button
               ref={firstItemRef}
