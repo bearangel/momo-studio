@@ -16,6 +16,10 @@ vi.mock('electron', () => ({
 vi.mock('../../src/main/im/session-service', () => ({
   sendUserMessage: vi.fn(async () => undefined),
   broadcastSessionListChanged: vi.fn(),
+  // 终审修复 B2：createDelegatedSession 建会后还要做无团多成员 leader 基础作用域重配
+  //（与两个 IPC handler、子节点 session.open 同口径）；本文件整模块替身，判定面
+  //（多成员才调）由 session-update-target.test.ts 的共享函数锁把守，这里只锁调用接线
+  maybeReconfigureBaseLeader: vi.fn(),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
   getRouterService: vi.fn(() => null),
@@ -30,7 +34,7 @@ import { createWorkspace } from '../../src/main/workspace/crud';
 import { addMember, saveAgentDefinition } from '../../src/main/agent/crud';
 import type { AgentDefinition } from '../../src/main/agent/types';
 import { wireDelegationRunnerPorts, resolveAgentInstanceByNameProduct } from '../../src/main/hub/delegation-ports';
-import { broadcastSessionListChanged } from '../../src/main/im/session-service';
+import { broadcastSessionListChanged, maybeReconfigureBaseLeader } from '../../src/main/im/session-service';
 
 let tmpRoot = '';
 const memStore = new Map<string, string>();
@@ -180,6 +184,39 @@ describe('createDelegatedSession 会话列表广播（外派会话实时可见�
         memberInstanceId: 'no-such-instance',
       }),
     ).toThrow();
+    expect(broadcastSessionListChanged).not.toHaveBeenCalled();
+  });
+
+  // 终审修复 B2：建会收尾第二步——无团多成员 leader 基础作用域重配（此前 M5.3
+  // 缺这一步，leader 池热起时队长整个会话生命周期拿不到派发面）
+  it('单 agent 与多成员建会 → 都调 maybeReconfigureBaseLeader（多成员判定在函数内部）；建会抛错 → 不调', async () => {
+    const wsId = await seedWorkspace('ws-bcast-b2', ['Solo', 'L', 'M']);
+    vi.mocked(maybeReconfigureBaseLeader).mockClear();
+    const solo = resolveAgentInstanceByNameProduct(wsId, 'Solo')!;
+    ports().createDelegatedSession({
+      workspaceId: wsId,
+      title: '单 agent 外派',
+      memberInstanceId: solo,
+    });
+    expect(maybeReconfigureBaseLeader).toHaveBeenCalledTimes(1);
+    const ids = ['L', 'M'].map((n) => resolveAgentInstanceByNameProduct(wsId, n)!);
+    ports().createDelegatedSession({
+      workspaceId: wsId,
+      title: '团队外派',
+      members: ids.map((id, i) => ({ instanceId: id, isLeader: i === 0 })),
+    });
+    expect(maybeReconfigureBaseLeader).toHaveBeenCalledTimes(2);
+
+    vi.mocked(maybeReconfigureBaseLeader).mockClear();
+    vi.mocked(broadcastSessionListChanged).mockClear();
+    expect(() =>
+      ports().createDelegatedSession({
+        workspaceId: wsId,
+        title: '坏成员',
+        memberInstanceId: 'no-such-instance',
+      }),
+    ).toThrow();
+    expect(maybeReconfigureBaseLeader).not.toHaveBeenCalled();
     expect(broadcastSessionListChanged).not.toHaveBeenCalled();
   });
 });

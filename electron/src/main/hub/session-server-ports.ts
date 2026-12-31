@@ -73,6 +73,11 @@ interface RemoteSessionChildDeps {
   resolveAgentInstanceProduct: typeof import('./delegation-ports')['resolveAgentInstanceProduct'];
   resolveAgentInstanceByNameProduct: typeof import('./delegation-ports')['resolveAgentInstanceByNameProduct'];
   listWorkspaces: typeof import('../workspace/crud')['listWorkspaces'];
+  // ── session.open 建会收尾两步（终审修复 B1 / B2）：广播会话列表与无团多成员
+  // leader 基础作用域重配，都住 im/session-service（已在上面预加载的同一模块——
+  // sendUserMessage 同源，不加新的 import 段）
+  broadcastSessionListChanged: typeof import('../im/session-service')['broadcastSessionListChanged'];
+  maybeReconfigureBaseLeader: typeof import('../im/session-service')['maybeReconfigureBaseLeader'];
 }
 
 let childDeps: RemoteSessionChildDeps | null = null;
@@ -122,6 +127,9 @@ export function loadRemoteSessionChildDeps(): Promise<void> {
         resolveAgentInstanceProduct: delegationPorts.resolveAgentInstanceProduct,
         resolveAgentInstanceByNameProduct: delegationPorts.resolveAgentInstanceByNameProduct,
         listWorkspaces: workspaceCrud.listWorkspaces,
+        // session.open 建会收尾两步（终审修复 B1 / B2）——与 sendUserMessage 同模块
+        broadcastSessionListChanged: sessionService.broadcastSessionListChanged,
+        maybeReconfigureBaseLeader: sessionService.maybeReconfigureBaseLeader,
       };
     })().catch((err: unknown) => {
       childDepsLoading = null; // 允许重试
@@ -358,6 +366,10 @@ export function sessionServerPorts(): SessionServerPorts {
       requireChildDeps().createCollabSession(input.workspaceId, input.title, input.target, { kind: 'chat' }),
     // open 路径的 group_id 非空（与步 1 回填路径写 NULL 不同）
     registerOwner: (input) => upsertRemoteOwner(input),
+    // session.open 建会收尾两步（终审修复 B1 / B2）：广播会话列表 + 无团多成员
+    // leader 基础作用域重配——与 M5.3 外派建会 / 主节点 createRemote 同口径
+    notifySessionListChanged: () => requireChildDeps().broadcastSessionListChanged(),
+    reconfigureBaseLeader: (sessionId) => requireChildDeps().maybeReconfigureBaseLeader(sessionId),
     // 线上有损处置的留痕：只带会话 / 事件标识与原字节数，不带载荷内容（设计 2026-12-27 §6.1 第 1 条）
     onEventCapped: (info) => logger.warn('远端会话事件超过线上上限，载荷以占位替换', info),
     // 请求方不匹配的留痕（设计 2026-12-27 §6.2 的配套）：应答仍是 not_found（同码同文、不泄露），

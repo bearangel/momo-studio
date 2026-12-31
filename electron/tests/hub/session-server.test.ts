@@ -1178,6 +1178,42 @@ describe('session.open（远端会话步 3，设计 2026-12-30 §5.3）', () => 
     expect(ports.registerOwner).not.toHaveBeenCalled();
   });
 
+  // 终审修复 B1 / B2（= 验收 D4 / D3）：建会收尾两步——广播会话列表 + 无团多成员
+  // leader 基础作用域重配。可选端口：生产装配（session-server-ports）提供，不注入时
+  // 行为不变（上方既有用例即不注入形态——旧装配零感知）。
+  it('建会收尾两步：登记成功后调 notifySessionListChanged 与 reconfigureBaseLeader（次序在登记之后、应答之前）', async () => {
+    const notifySessionListChanged = vi.fn<NonNullable<SessionServerPorts['notifySessionListChanged']>>();
+    const reconfigureBaseLeader = vi.fn<NonNullable<SessionServerPorts['reconfigureBaseLeader']>>();
+    const registerOwner = vi.fn<SessionServerPorts['registerOwner']>();
+    const { server } = await createServer({ registerOwner, notifySessionListChanged, reconfigureBaseLeader });
+
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r.ok).toBe(true);
+    expect(notifySessionListChanged).toHaveBeenCalledTimes(1);
+    expect(reconfigureBaseLeader).toHaveBeenCalledTimes(1);
+    expect(reconfigureBaseLeader).toHaveBeenCalledWith('s-new');
+    // 次序锁：登记所有者 → 广播 → 重配
+    expect(registerOwner.mock.invocationCallOrder[0]).toBeLessThan(notifySessionListChanged.mock.invocationCallOrder[0]!);
+    expect(notifySessionListChanged.mock.invocationCallOrder[0]).toBeLessThan(reconfigureBaseLeader.mock.invocationCallOrder[0]!);
+  });
+
+  it('登记所有者失败（internal 出口）→ 收尾两步零调用（不广播、不重配）', async () => {
+    const notifySessionListChanged = vi.fn<NonNullable<SessionServerPorts['notifySessionListChanged']>>();
+    const reconfigureBaseLeader = vi.fn<NonNullable<SessionServerPorts['reconfigureBaseLeader']>>();
+    const { server } = await createServer({
+      registerOwner: vi.fn<SessionServerPorts['registerOwner']>(() => {
+        throw new Error('db locked');
+      }),
+      notifySessionListChanged,
+      reconfigureBaseLeader,
+    });
+
+    const r = await server.handleSessionRequest(req(SESSION_RPC.open, openPayload()));
+    expect(r).toEqual({ ok: false, payload: { code: 'internal', message: 'db locked' } });
+    expect(notifySessionListChanged).not.toHaveBeenCalled();
+    expect(reconfigureBaseLeader).not.toHaveBeenCalled();
+  });
+
   it('slug 解析不到 → not_found「智能体「X」不可用」，零建会话', async () => {
     const { server, ports } = await createServer({
       resolveAgentBySlug: vi.fn<SessionServerPorts['resolveAgentBySlug']>(() => null),

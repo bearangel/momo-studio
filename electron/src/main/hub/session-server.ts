@@ -117,6 +117,23 @@ export interface SessionServerPorts {
    * 路径写 NULL 不同；session.send 的请求方核对与步 2 的会话键转发都读这张表。
    */
   registerOwner(input: { sessionId: string; ownerNodeId: string; groupId: string }): void;
+  /**
+   * 建会成功后广播会话列表变化（终审修复 B1 = 验收 D4；生产 = session-service 的
+   * broadcastSessionListChanged）：兄弟路径（M5.3 团队外派建会、主节点
+   * session:createRemote、M2e 定时任务建执行会话）都广播——缺它则子节点用户停留在
+   * 会话视图时看不到本机新建的远端会话（renderer 对不在列表里的会话直接跳过），
+   * 切走再切回才出现。可选端口：不注入时行为不变（旧装配 / 只验纯逻辑的测试）。
+   * 只在 registerOwner 成功后调用——登记失败的 internal 出口零推送（B1 锁）。
+   */
+  notifySessionListChanged?(): void;
+  /**
+   * 建会成功后的无团多成员 leader 基础作用域重配（终审修复 B2 = 验收 D3；生产 =
+   * session-service 的 maybeReconfigureBaseLeader，经 RemoteSessionChildDeps 预加载）：
+   * leader 池在 open 之前已热起时，其旧 AGENT_CONFIG.subAgents 不含本会话新选入的成员
+   * ——不重配则队长整个会话生命周期拿不到派发面（首轮无 dispatch / 不能 request_human）。
+   * 可选端口同上；单成员 / 团队会话由实现内部跳过。
+   */
+  reconfigureBaseLeader?(sessionId: string): void;
 }
 
 export const SESSION_ERROR_TEXT = {
@@ -529,6 +546,13 @@ export function createSessionServer(ports: SessionServerPorts): {
         } catch (e) {
           return err('internal', e instanceof Error ? e.message : String(e));
         }
+        // 登记成功后的两步收尾（终审修复 B1 / B2）：广播会话列表 + 无团多成员 leader
+        // 基础作用域重配。与兄弟路径同口径——M5.3 团队外派建会（delegation-ports 的
+        // createDelegatedSession）与主节点 session:createRemote（remote-session-open）都
+        // 广播；重配同形缺步会让 leader 拿不到派发面。两者都只在登记成功后走——
+        // 上方 internal 出口零推送、零重配。
+        ports.notifySessionListChanged?.();
+        ports.reconfigureBaseLeader?.(row.id);
         return {
           ok: true,
           payload: { session: { sessionId: row.id, title: row.title, agents: ports.sessionAgents(row.id) } },

@@ -25,7 +25,9 @@ import { getSession, touchSessionLastMessage } from '../storage/sessions/repo';
 // /compact 运行中拒绝判定（spec §5.4）：只读 runner 注册表。与文件头 SessionRouter
 // 「避免直接依赖 agent 模块」不冲突——runtime-registry 对本模块的反向引用仅经
 // router-bootstrap 动态 import，无静态回边。
-import { isSessionRunning } from '../agent/runtime-registry';
+// 终审修复 B2：reconfigureScopeRuntime 与 isSessionRunning 同源同边（本模块对
+// runtime-registry 的静态边既有，此处只扩导入名、不新增环内边）。
+import { isSessionRunning, reconfigureScopeRuntime } from '../agent/runtime-registry';
 // /compact 压缩（spec §4.5）：主进程 CompactionService 生成结构化摘要并写
 // session_compactions（covered_until 驱动历史收缩）；序列化复用 T2 纯函数
 import {
@@ -299,6 +301,36 @@ export function broadcastRuntimeChanged(): void {
  */
 export function broadcastSessionListChanged(): void {
   pushToMainWindow('session:listChanged');
+}
+
+/**
+ * 无团多成员会话建会/换目标后的基础作用域 leader 重配（spec 2026-12-14 §4.3）：
+ * 若 leader 的基础作用域（teamId: null）常驻池已热起，其旧 AGENT_CONFIG.subAgents 可能不含
+ * 刚选入的新子成员；fire-and-forget 触发配置代际刷新，不停机、不阻塞调用方、失败仅 warn。
+ * 团队会话（teamId !== null）走独立团队作用域懒拉起，单人会话无派发需求，均跳过。
+ *
+ * 终审修复 B2（= 验收 D3）：从 session.ipc.handlers 抽成共享导出（此前只有两个 IPC
+ * handler 走这里——子节点 session.open 建出的无团多成员会话与 M5.3 团队外派建会都
+ * 缺这一步，leader 池在会话建立前已热起时队长整个会话生命周期拿不到派发面）。
+ * 四路共用：session:createCollab / session:updateTarget 两个 IPC handler、子节点
+ * session.open 应答器（经 RemoteSessionChildDeps 预加载动态 import——hub/index 在大环上，
+ * 本模块对它的静态 import 不经此函数直达子进程侧）、hub/delegation-ports 的 M5.3
+ * 团队外派建会。入参改会话 id：成员数 / leader / teamId 现读（getSessionMembersInfo +
+ * getSession），与 toSummary 的投影同源；四路调用点不再各自备一份 summary。
+ */
+export function maybeReconfigureBaseLeader(sessionId: string): void {
+  if (getSession(sessionId)?.teamId != null) return;
+  const members = getSessionMembersInfo(sessionId);
+  if (members.length <= 1) return;
+  const leader = members.find((m) => m.isLeader);
+  if (!leader) return;
+  void reconfigureScopeRuntime({ instanceId: leader.instanceId, teamId: null }).catch((err) => {
+    logger.warn('无团多人会话 leader 基础作用域重配失败（不影响建会/换目标）', {
+      sessionId,
+      leaderInstanceId: leader.instanceId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
 }
 
 /**

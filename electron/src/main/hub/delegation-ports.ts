@@ -12,7 +12,7 @@ import { listAvailableMembers, getAgentDefinition } from '../agent/agent-queries
 // 插件智能体；接待者判定只经 definition-availability（可用性判定的唯一入口）
 import { memberUnavailableReason } from '../agent/definition-availability';
 import { createCollabSession } from '../im/session-ops';
-import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
+import { sendUserMessage, broadcastSessionListChanged, maybeReconfigureBaseLeader } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
 import { getSession } from '../storage/sessions/repo';
 import {
@@ -451,6 +451,10 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       }
       // 不可删：与 executor K10 同口径——外派建会不广播则 IM 视图看不到新会话（用户实测报障）
       broadcastSessionListChanged();
+      // 终审修复 B2：无团多成员会话的 leader 基础作用域重配与两个 IPC handler、
+      // 子节点 session.open 同口径（multi-member 分支建的是多成员 collab 会话；
+      // 单 agent 分支由实现内部按成员数跳过——同一函数、零特判）。
+      maybeReconfigureBaseLeader(sessionId);
       return sessionId;
     },
     registerRemoteOwner(input) {

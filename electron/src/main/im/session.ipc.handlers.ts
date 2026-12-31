@@ -30,11 +30,15 @@ import {
   type CollabTarget,
   type SessionModelRef,
 } from './session-ops';
-import { reconfigureScopeRuntime } from '../agent/runtime-registry';
+// 终审修复 B2：maybeReconfigureBaseLeader 抽到 session-service 共享（子节点
+// session.open 与 M5.3 团队外派建会同用）；reconfigureScopeRuntime 的直接 import
+// 随之移除（原唯一消费面就是那个函数）。
 import {
   sendUserMessage,
   handleSessionCommand,
-  listPendingDispatchStates } from './session-service';
+  listPendingDispatchStates,
+  maybeReconfigureBaseLeader,
+} from './session-service';
 import { SESSION_COMMANDS } from './commands';
 import { getSession, type SessionRow } from '../storage/sessions/repo';
 import { assertSessionDeletable } from '../storage/tasks/repo';
@@ -234,23 +238,9 @@ function alignVisibleEntries(rows: MessageRow[], topLevel: boolean): MessageRow[
 }
 
 /**
- * 无团多成员会话建会/换目标后的基础作用域 leader 重配（spec 2026-12-14 §4.3）：
- * 若 leader 的基础作用域（teamId: null）常驻池已热起，其旧 AGENT_CONFIG.subAgents 可能不含
- * 刚选入的新子成员；fire-and-forget 触发配置代际刷新，不停机、不阻塞 IPC、失败仅 warn。
- * 团队会话（teamId !== null）走独立团队作用域懒拉起，单人会话无派发需求，均跳过。
+ * （终审修复 B2：本函数已抽到 im/session-service.ts 作共享导出——四个消费面共用，
+ * 见该函数头注释。此处调用点改传会话 id。）
  */
-function maybeReconfigureBaseLeader(summary: SessionSummary): void {
-  if (summary.teamId !== null || summary.members.length <= 1) return;
-  const leader = summary.members.find((m) => m.isLeader);
-  if (!leader) return;
-  void reconfigureScopeRuntime({ instanceId: leader.instanceId, teamId: null }).catch((err) => {
-    logger.warn('无团多人会话 leader 基础作用域重配失败（不影响建会/换目标）', {
-      sessionId: summary.id,
-      leaderInstanceId: leader.instanceId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  });
-}
 
 /**
  * 远端会话钩子（远端会话 · 步 1 任务 9）：会话 IPC 的远端分支交给引擎，
@@ -377,9 +367,8 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
     async (_evt, workspaceId: string, title: string | undefined, target: CollabTarget) => {
       const row = createCollabSession(workspaceId, title ?? null, target);
       logger.info('协作会话已创建', { sessionId: row.id, workspaceId, targetType: target.type });
-      const summary = toSummary(row);
-      maybeReconfigureBaseLeader(summary);
-      return summary;
+      maybeReconfigureBaseLeader(row.id);
+      return toSummary(row);
     },
   );
 
@@ -420,9 +409,8 @@ export function registerSessionIpcHandlers(opts: SessionIpcOpts = {}): void {
       if (isRemoteBoundSession(sessionId)) throw new Error('远端会话不能更换对象');
       const row = updateEmptySessionTarget(sessionId, target);
       logger.info('空会话目标已更新', { sessionId: row.id, targetType: target.type });
-      const summary = toSummary(row);
-      maybeReconfigureBaseLeader(summary);
-      return summary;
+      maybeReconfigureBaseLeader(row.id);
+      return toSummary(row);
     },
   );
 

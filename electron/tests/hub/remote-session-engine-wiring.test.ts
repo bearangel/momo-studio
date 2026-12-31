@@ -22,6 +22,8 @@ interface CapturedOpts {
   onStateChange(state: string, err?: string, errCode?: string): void;
   onEvent(evt: unknown): void;
   onHelloSnapshot?: (nodes: Array<{ nodeId: string; nodeName: string }>) => void;
+  /** 被动应答器（生产 = handleHubRequest；B1 锁经它驱动 session.open） */
+  onRequest?: (req: { v: number; kind: string; id: string; method: string; payload: unknown }) => Promise<{ ok: boolean; payload: unknown }>;
 }
 
 interface FakeClientRecord {
@@ -128,6 +130,7 @@ import { upsertRemoteOwner } from '../../src/main/storage/sessions/remote-owners
 import { requestPermission, resolvePermissionToolGate, __resetPermissionServiceForTest } from '../../src/main/sandbox/permissions/service';
 import { handleToolGateAnswer } from '../../src/main/sandbox/write-blocked-emit';
 import { listWorkspaceGrants } from '../../src/main/sandbox/permissions/store';
+import { getRemoteOwner } from '../../src/main/storage/sessions/remote-owners';
 
 let tmpRoot = '';
 let sessionId = '';
@@ -611,6 +614,82 @@ describe('终审 A2：会话键端口装配（wireSessionKeyBridgePorts）经 re
       ownerNodeId: 'node-owner',
       sessionId: ownSession,
     });
+  });
+});
+
+// ── 终审修复 B1（= 验收 D4）：子节点 session.open 建会后广播会话列表 ──
+// 此前子节点建出远端会话不广播（M5.3 外派建会与主节点 createRemote 都广播）——
+// 渲染层对不在列表里的会话直接跳过，子节点用户看不到本机新建的远端会话。
+// 经真实装配锁：session.open 走 handleHubRequest 的 session.* 分发（预加载真依赖），
+// 登记成功 → pushToMainWindow 推一次 session:listChanged；失败出口（同名工作空间
+// 不存在）零推送。观察面 = 假窗口的 webContents.send。
+describe('终审 B1：子节点 session.open 建会后广播会话列表（验收 D4）', () => {
+  const MIRROR_WS_NAME = '镜像甲';
+
+  /** 种同名工作空间 + 可解析 slug 的成员（resolveAgentInstanceProduct 走真库） */
+  function seedMirrorWorkspace(): void {
+    const db = getDb();
+    db.prepare('INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_provider_id, model_name, icon_emoji) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('def-mirror', '镜像助手', 'mirrored-agent', '1', 'p', null, 'm', '🤖');
+    db.prepare('INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)')
+      .run('ws-mirror', MIRROR_WS_NAME, path.join(tmpRoot, 'ws-mirror'), '@owner:home');
+    db.prepare('INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id, last_running) VALUES (?, ?, ?, ?, 1)')
+      .run('inst-mirror', 'ws-mirror', 'def-mirror', 'agent-mirror');
+  }
+
+  it('session.open 成功 → 假窗口恰收一次 session:listChanged；登记行落库', async () => {
+    seedMirrorWorkspace();
+    const send = vi.fn();
+    __setElectronApisForTest({
+      BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send } }] },
+    });
+    await manager.initHub();
+    const rec = m.clients[0]!;
+
+    const res = await rec.opts.onRequest!({
+      v: 1,
+      kind: 'req',
+      id: 'rq-open-1',
+      method: SESSION_RPC.open,
+      payload: {
+        fromNodeId: 'n-master',
+        groupId: 'g-1',
+        workspaceName: MIRROR_WS_NAME,
+        target: { agentSlug: 'mirrored-agent' },
+      },
+    });
+    expect(res.ok).toBe(true);
+    const sessionId = (res.payload as { session: { sessionId: string } }).session.sessionId;
+    expect(typeof sessionId).toBe('string');
+
+    // 广播恰一次（B1）；登记行落库（group_id 非空——open 路径口径）
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith('session:listChanged');
+    expect(getRemoteOwner(sessionId)).toEqual({ ownerNodeId: 'n-master', groupId: 'g-1' });
+  });
+
+  it('open 失败（同名工作空间不存在）→ 零推送、零登记（B1 的失败出口口径）', async () => {
+    const send = vi.fn();
+    __setElectronApisForTest({
+      BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send } }] },
+    });
+    await manager.initHub();
+    const rec = m.clients[0]!;
+
+    const res = await rec.opts.onRequest!({
+      v: 1,
+      kind: 'req',
+      id: 'rq-open-2',
+      method: SESSION_RPC.open,
+      payload: {
+        fromNodeId: 'n-master',
+        groupId: 'g-1',
+        workspaceName: '不存在的工作空间',
+        target: { agentSlug: 'mirrored-agent' },
+      },
+    });
+    expect(res.ok).toBe(false);
+    expect(send).not.toHaveBeenCalled();
   });
 });
 

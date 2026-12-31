@@ -48,6 +48,7 @@ vi.mock('../../src/main/agent/runtime-registry', async (importOriginal) => {
   };
 });
 
+import { maybeReconfigureBaseLeader } from '../../src/main/im/session-service';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import {
   getSession,
@@ -407,5 +408,34 @@ describe('registerSessionIpcHandlers 接线锁：无团多人 leader 重配（sp
     expect(summary.sessionType).toBe('collab');
     await Promise.resolve();
     expect(loggerWarnSpy).toHaveBeenCalled();
+  });
+});
+
+// ── 终审修复 B2（= 验收 D3）：maybeReconfigureBaseLeader 抽成共享导出 ──────────
+// 此前只有两个 IPC handler 走这里——子节点 session.open 建出的无团多成员会话与
+// M5.3 团队外派建会都缺这一步（leader 池在会话建立前已热起时队长拿不到派发面）。
+// 本组直接锁共享函数本身的判定面；IPC 接线锁在上一组，子节点端口锁在
+// session-server.test.ts 的 session.open 组。
+describe('maybeReconfigureBaseLeader（共享导出，终审修复 B2）', () => {
+  it('无团多成员会话 → 调一次 { instanceId: leader, teamId: null }（真库现读成员与 leader）', () => {
+    const s = createCollabSession(WS, null, {
+      type: 'members',
+      instanceIds: [INST_A, INST_B],
+      leaderInstanceId: INST_B,
+    });
+    maybeReconfigureBaseLeader(s.id);
+    expect(reconfigureScopeRuntimeSpy).toHaveBeenCalledTimes(1);
+    expect(reconfigureScopeRuntimeSpy).toHaveBeenCalledWith({ instanceId: INST_B, teamId: null });
+  });
+
+  it('单成员 / 挂团会话 / 会话不存在 → 不调（判定面与原 summary 版同口径）', () => {
+    const single = createCollabSession(WS, null, { type: 'agent', instanceId: INST_A });
+    maybeReconfigureBaseLeader(single.id);
+    const team = createTeam(WS, '产品组', '👥', [INST_A, INST_B], INST_A);
+    const grouped = createCollabSession(WS, null, { type: 'team', teamId: team.id });
+    maybeReconfigureBaseLeader(grouped.id);
+    // 会话不存在：total 语义——不抛、不调
+    expect(maybeReconfigureBaseLeader('s-not-exist')).toBeUndefined();
+    expect(reconfigureScopeRuntimeSpy).not.toHaveBeenCalled();
   });
 });
