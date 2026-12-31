@@ -14,7 +14,7 @@
 //     行只是个空 chat 壳），绑定行走 insertRemoteBinding 直调（不经
 //     hub/tracking-session.ts 的 ensureRemoteBinding——它写死 kind='task_execution'
 //     与 origin='delegation'）。
-import { getMemberByInstanceId } from '../agent/agent-queries';
+import { getMemberByInstanceId, listMembers } from '../agent/agent-queries';
 import { listTeams } from '../agent/team';
 import { broadcastSessionListChanged } from '../im/session-service';
 import { getDb } from '../storage/db';
@@ -26,7 +26,6 @@ import { createGroupClient } from './groups';
 import type { MirrorRegistryRow } from './mirror-registry';
 import { PROTOCOL_VERSION } from './protocol';
 import type { CreateRemoteOpenPorts, RemoteOpenStatus } from './remote-session-open';
-import { SESSION_CONTROL_FORWARD_TIMEOUT_MS } from './session-wire';
 
 /** hub 层能力（装配点传入——hub/index.ts 的同款函数） */
 export interface RemoteOpenHubCaps {
@@ -52,6 +51,9 @@ export function createRemoteSessionOpenPorts(hub: RemoteOpenHubCaps): CreateRemo
       const member = getMemberByInstanceId(instanceId);
       return member === null ? null : { agentName: member.agentName };
     },
+    // 终审修复 B10：成员归属校验的名单（expandMembersPayload 的 listMembers 端口——
+    // getMemberByInstanceId 只按 instance_id 全局查、不看工作空间）
+    listMembers: (workspaceId) => listMembers(workspaceId),
     // 团队快照展开（与 hub/dispatch-ports.ts 的 getTeamSnapshot 同一取法：name=agentName、
     // leader 按定义的 leaderInstanceId 判——外派 team 段名单与镜像按名对齐同口径）
     getTeamSnapshot: (workspaceId, teamId) => {
@@ -76,8 +78,8 @@ export function createRemoteSessionOpenPorts(hub: RemoteOpenHubCaps): CreateRemo
     touchSessionLastMessage: (sessionId) => touchSessionLastMessage(sessionId),
     broadcastSessionListChanged: () => broadcastSessionListChanged(),
     protocolVersion: () => PROTOCOL_VERSION,
-    // session.open 是 hub 唯一转发的 1.16 新方法，转发超时沿用控制转发的 15 秒
-    // （session-wire 的注释与设计 §3 一致）；studio 侧请求超时在纯逻辑里加传输余量
-    controlForwardTimeoutMs: () => SESSION_CONTROL_FORWARD_TIMEOUT_MS,
+    // session.open 的 studio 侧请求超时 = SESSION_CONTROL_RPC_TIMEOUT_MS（协议转发超时
+    // 15 秒 + 传输余量 60 秒），纯逻辑直接 import 引擎常量（终审修复 B6——此前经
+    // controlForwardTimeoutMs 端口在此第二份推导，已删）
   };
 }

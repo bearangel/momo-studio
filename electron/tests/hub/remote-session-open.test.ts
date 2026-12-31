@@ -7,13 +7,16 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   SESSION_RPC,
+  SESSION_OPEN_MEMBER_NAME_MAX,
+  SESSION_OPEN_TITLE_MAX,
+  SESSION_OPEN_WORKSPACE_MAX,
   type SessionRemoteAgent,
 } from '../../src/main/hub/session-wire';
 import { SESSION_RPC_TRANSMIT_MARGIN_MS } from '../../src/main/hub/remote-session-engine';
 // expandMembersPayload 的家在 dispatch-submit（与 expandTeamPayload 同源）；
 // remote-session-open 只消费、不 re-export
 import { expandMembersPayload } from '../../src/main/hub/dispatch-submit';
-import type { GroupInfo, GroupMember, GroupListRes } from '../../src/main/hub/protocol';
+import type { GroupInfo, GroupMode, GroupMember, GroupListRes } from '../../src/main/hub/protocol';
 import type { RemoteBindingRow } from '../../src/main/storage/sessions/remote-bindings';
 import type { MirrorRegistryRow } from '../../src/main/hub/mirror-registry';
 import type { SessionRow } from '../../src/main/storage/sessions/repo';
@@ -43,6 +46,9 @@ function makeGroup(
   return {
     groupId: 'g-1',
     groupName: '山海小队',
+    // 终审修复 B3：组判定与 hub 同口径（mode !== 'leader-follower' 拒）——基座给
+    // leader-follower；mode 缺省 / peer / 其它值的负向用例在 checkRemoteOpenPreconditions 组
+    mode: 'leader-follower',
     leaderNodeId: 'node-a',
     members: [
       { nodeId: 'node-a', name: '本机', online: true, protoVer: '1.16.0' },
@@ -165,6 +171,10 @@ function makePorts(overrides: Partial<CreateRemoteOpenPorts> = {}): { ports: Cre
       workspaceId === 'ws-1' ? { id: 'ws-1', name: '真实空间' } : null,
     identityOfInstance,
     getMemberByInstanceId,
+    listMembers: (workspaceId: string): ReadonlyArray<{ instanceId: string }> =>
+      workspaceId === 'ws-1'
+        ? [{ instanceId: 'm-1' }, { instanceId: 'm-2' }]
+        : [],
     getTeamSnapshot,
     hubRequest: <T>(method: string, payload: unknown, timeoutMs?: number): Promise<T> =>
       hubRequest(method, payload, timeoutMs) as Promise<T>,
@@ -175,7 +185,6 @@ function makePorts(overrides: Partial<CreateRemoteOpenPorts> = {}): { ports: Cre
     touchSessionLastMessage,
     broadcastSessionListChanged,
     protocolVersion: () => '1.16.0',
-    controlForwardTimeoutMs: () => 15_000,
     ...overrides,
   };
   return {
@@ -219,6 +228,7 @@ describe('expandMembersPayload', () => {
     const res = expandMembersPayload('ws-1', ['m-1', 'm-2'], 'm-1', {
       getMemberByInstanceId: (instanceId: string) =>
         instanceId === 'm-1' ? { agentName: '甲' } : instanceId === 'm-2' ? { agentName: '乙' } : null,
+      listMembers: () => [{ instanceId: 'm-1' }, { instanceId: 'm-2' }],
     });
     expect(res).toEqual({
       members: [
@@ -232,6 +242,7 @@ describe('expandMembersPayload', () => {
     expect(() =>
       expandMembersPayload('ws-1', ['m-1', 'm-2'], 'm-9', {
         getMemberByInstanceId: () => ({ agentName: '甲' }),
+        listMembers: () => [{ instanceId: 'm-1' }, { instanceId: 'm-2' }],
       }),
     ).toThrow('主 agent 必须是所选成员之一');
   });
@@ -241,6 +252,7 @@ describe('expandMembersPayload', () => {
       expandMembersPayload('ws-1', ['m-1', 'm-404'], 'm-1', {
         getMemberByInstanceId: (instanceId: string) =>
           instanceId === 'm-1' ? { agentName: '甲' } : null,
+        listMembers: () => [{ instanceId: 'm-1' }, { instanceId: 'm-404' }],
       }),
     ).toThrow(/m-404/);
   });
@@ -250,6 +262,7 @@ describe('expandMembersPayload', () => {
     expect(() =>
       expandMembersPayload('ws-1', ids, 'm-0', {
         getMemberByInstanceId: () => ({ agentName: '甲' }),
+        listMembers: () => ids.map((instanceId) => ({ instanceId })),
       }),
     ).toThrow(/1\.\.8/);
   });
@@ -258,6 +271,7 @@ describe('expandMembersPayload', () => {
     expect(() =>
       expandMembersPayload('ws-1', [], 'm-1', {
         getMemberByInstanceId: () => ({ agentName: '甲' }),
+        listMembers: () => [{ instanceId: 'm-1' }],
       }),
     ).toThrow(/1\.\.8/);
   });
@@ -266,9 +280,31 @@ describe('expandMembersPayload', () => {
     const ids = Array.from({ length: 8 }, (_, i) => `m-${i}`);
     const res = expandMembersPayload('ws-1', ids, 'm-3', {
       getMemberByInstanceId: (instanceId: string) => ({ agentName: instanceId }),
+      listMembers: () => ids.map((instanceId) => ({ instanceId })),
     });
     expect(res.members).toHaveLength(8);
     expect(res.members.filter((m) => m.isLeader)).toEqual([{ name: 'm-3', isLeader: true }]);
+  });
+
+  // ── 终审修复 B8 / B10 ──────────────────────────────────────────────────────
+
+  it('B8：重复选择的成员按去重后的名单展开——不占人数上限、名单无重复行', () => {
+    const res = expandMembersPayload('ws-1', ['m-1', 'm-2', 'm-1', 'm-2'], 'm-1', {
+      getMemberByInstanceId: (instanceId: string) => ({ agentName: instanceId === 'm-1' ? '甲' : '乙' }),
+      listMembers: () => [{ instanceId: 'm-1' }, { instanceId: 'm-2' }],
+    });
+    expect(res.members).toEqual([
+      { name: '甲', isLeader: true },
+      { name: '乙', isLeader: false },
+    ]);
+  });
+
+  it('B8：去重后只剩 1 人也成立（leader 去重后仍在名单里）', () => {
+    const res = expandMembersPayload('ws-1', ['m-1', 'm-1', 'm-1'], 'm-1', {
+      getMemberByInstanceId: () => ({ agentName: '甲' }),
+      listMembers: () => [{ instanceId: 'm-1' }],
+    });
+    expect(res.members).toEqual([{ name: '甲', isLeader: true }]);
   });
 });
 
@@ -317,6 +353,29 @@ describe('checkRemoteOpenPreconditions', () => {
     ).toBe('所选工作组不存在或你不是组长');
     expect(checkRemoteOpenPreconditions(precheckArgs({ group: makeGroup({ mode: 'peer' }) }))).toBe(
       '所选工作组不存在或你不是组长',
+    );
+  });
+
+  // 终审修复 B3：组判定与 hub 同口径（mode !== 'leader-follower' 拒）——mode 缺省
+  // （旧 hub 不回该字段）与异形值同样拒，不再只有 peer 被挡
+  it('mode 缺省 / 异形值 → 同样按非 leader-follower 拒（B3）', () => {
+    expect(checkRemoteOpenPreconditions(precheckArgs({ group: makeGroup({ mode: undefined }) }))).toBe(
+      '所选工作组不存在或你不是组长',
+    );
+    // 异形值在类型层不可表达（GroupMode 是字面量联合）——断言运行时白名单，与
+    // origin-answer-routing 的 scope 异形用例同口径
+    expect(
+      checkRemoteOpenPreconditions(
+        precheckArgs({ group: makeGroup({ mode: 'mesh' as GroupMode }) }),
+      ),
+    ).toBe('所选工作组不存在或你不是组长');
+  });
+
+  // 终审修复 B4：主节点自指守卫——所选 nodeId 是本机 → 「所选节点不能是本机」
+  //（此前自指节点会走完全部成员判定并真的对本机发 session.open）
+  it('nodeId = 本机 nodeId → 所选节点不能是本机（B4）', () => {
+    expect(checkRemoteOpenPreconditions(precheckArgs({ nodeId: 'node-a' }))).toBe(
+      '所选节点不能是本机',
     );
   });
 
@@ -509,7 +568,8 @@ describe('createRemoteSession', () => {
       target: { agentSlug: 'general-assistant' },
     });
     expect(Object.prototype.hasOwnProperty.call(payload, 'title')).toBe(false);
-    // 传输余量复用引擎常量（不另写 60_000 字面量）：15s + 60s = 75s
+    // 超时 = 引擎单源的 SESSION_CONTROL_RPC_TIMEOUT_MS（终审修复 B6：协议转发超时 +
+    // 传输余量在此不再第二份推导）——15s + 60s = 75s
     expect(SESSION_RPC_TRANSMIT_MARGIN_MS).toBe(60_000);
     expect(timeoutMs).toBe(75_000);
   });
@@ -561,6 +621,71 @@ describe('createRemoteSession', () => {
       kind: 'chat',
       titleAuto: true,
     });
+  });
+
+  // ── 终审修复 B5：hub 三条上限的转发前人话预检（零发请求）──
+
+  it('B5：标题 > 200 码元 → 「标题过长（最多 200 字符）」、hubRequest 零调用', async () => {
+    const { ports, spies } = makePorts();
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: '长'.repeat(SESSION_OPEN_TITLE_MAX + 1), target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('标题过长（最多 200 字符）');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.insertSession).not.toHaveBeenCalled();
+  });
+
+  it('B5：workspaceName > 255 码元 → 人话拒绝、hubRequest 零调用（mirrorRegistry 都不查）', async () => {
+    const { ports, spies } = makePorts({
+      workspaceById: (workspaceId: string) =>
+        workspaceId === 'ws-1' ? { id: 'ws-1', name: '空'.repeat(SESSION_OPEN_WORKSPACE_MAX + 1) } : null,
+    });
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: undefined, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('工作空间名称过长，无法在远端节点上新建会话');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+  });
+
+  it('B5：成员名 > 64 码元 → 「成员名过长：X」、hubRequest 零调用；恰 64 不拦（边界）', async () => {
+    const { ports, spies } = makePorts({
+      getMemberByInstanceId: (instanceId: string) =>
+        instanceId === 'm-1' ? { agentName: '长'.repeat(SESSION_OPEN_MEMBER_NAME_MAX + 1) } : { agentName: '乙' },
+    });
+    await expect(
+      createRemoteSession(
+        {
+          workspaceId: 'ws-1',
+          title: undefined,
+          target: { type: 'members', instanceIds: ['m-1', 'm-2'], leaderInstanceId: 'm-1' },
+          nodeId: 'node-b',
+          groupId: 'g-1',
+        },
+        ports,
+      ),
+    ).rejects.toThrow(`成员名过长：${'长'.repeat(SESSION_OPEN_MEMBER_NAME_MAX + 1)}`);
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+
+    // 边界：恰 64 码元 → 照常转发
+    const boundary = makePorts({
+      getMemberByInstanceId: (instanceId: string) =>
+        instanceId === 'm-1' ? { agentName: '名'.repeat(SESSION_OPEN_MEMBER_NAME_MAX) } : { agentName: '乙' },
+    });
+    await createRemoteSession(
+      {
+        workspaceId: 'ws-1',
+        title: undefined,
+        target: { type: 'members', instanceIds: ['m-1', 'm-2'], leaderInstanceId: 'm-1' },
+        nodeId: 'node-b',
+        groupId: 'g-1',
+      },
+      boundary.ports,
+    );
+    expect(boundary.spies.hubRequest).toHaveBeenCalledTimes(1);
   });
 
   it('成功：insertSession（占位 titleAuto=true）→ insertRemoteBinding(direct) → updateRemoteBinding(agentsJson) → touch → 广播，次序固定，返回会话行', async () => {
@@ -752,5 +877,56 @@ describe('createRemoteSession', () => {
     ).rejects.toThrow('session.open 应答不成形');
     expect(spies.insertSession).not.toHaveBeenCalled();
     expect(spies.insertRemoteBinding).not.toHaveBeenCalled();
+  });
+
+  // ── 终审修复 B9 / B10 ──────────────────────────────────────────────────────
+
+  it('B9：入参形状先验——target 缺失 / members 缺 instanceIds / workspaceId 空 → 人话错误，不抛裸 TypeError、hubRequest 零调用', async () => {
+    const { ports, spies } = makePorts();
+    await expect(
+      createRemoteSession(
+        { workspaceId: 'ws-1', title: undefined, target: null as unknown as Parameters<typeof createRemoteSession>[0]['target'], nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('入参格式不正确');
+    await expect(
+      createRemoteSession(
+        // {type:'members'} 缺 instanceIds——此前在 translateTarget 的 instanceIds.length 抛裸 TypeError
+        { workspaceId: 'ws-1', title: undefined, target: { type: 'members' } as unknown as Parameters<typeof createRemoteSession>[0]['target'], nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('members 目标须带 instanceIds 数组');
+    await expect(
+      createRemoteSession(
+        { workspaceId: '', title: undefined, target: { type: 'agent', instanceId: 'm-1' }, nodeId: 'node-b', groupId: 'g-1' },
+        ports,
+      ),
+    ).rejects.toThrow('workspaceId 须为非空字符串');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.listGroups).not.toHaveBeenCalled();
+  });
+
+  it('B10：members 目标里混入别的空间的成员 → 「所选成员不属于工作空间」人话拒绝、hubRequest 零调用', async () => {
+    // getMemberByInstanceId 生产按 instance_id 全局查、不看工作空间——跨空间 id 能解析到
+    // 名字；归属校验（listMembers 端口）在此把它挡下
+    const { ports, spies } = makePorts({
+      getMemberByInstanceId: (instanceId: string) => ({ agentName: `别空间成员-${instanceId}` }),
+      listMembers: (workspaceId: string): ReadonlyArray<{ instanceId: string }> =>
+        workspaceId === 'ws-1' ? [{ instanceId: 'm-1' }] : [],
+    });
+    await expect(
+      createRemoteSession(
+        {
+          workspaceId: 'ws-1',
+          title: undefined,
+          target: { type: 'members', instanceIds: ['m-1', 'm-evil'], leaderInstanceId: 'm-1' },
+          nodeId: 'node-b',
+          groupId: 'g-1',
+        },
+        ports,
+      ),
+    ).rejects.toThrow('所选成员不属于工作空间');
+    expect(spies.hubRequest).not.toHaveBeenCalled();
+    expect(spies.insertSession).not.toHaveBeenCalled();
   });
 });

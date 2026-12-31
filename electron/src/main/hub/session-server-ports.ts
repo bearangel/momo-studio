@@ -91,9 +91,10 @@ function requireChildDeps(): RemoteSessionChildDeps {
 
 /**
  * 启动期预加载子节点远端会话的重依赖（幂等：已加载直接返回）。
- * 这八个模块里七个经静态 import 会闭合主进程大环（hub/index → 本模块 → agent/im 层 → 回
- * hub/index，见文件头的环归属注记）；workspace/crud 不在任何环里，与另七段同批预加载
- * ——八个一律只在这里动态 import。
+ * 八个模块一律只经预加载动态 import（终审修复 B11 的准确口径）——其中四个经静态
+ * import 会闭合主进程大环（hub/index → 本模块 → agent/im 层 → 回 hub/index 的既有环，
+ * 见文件头的环归属注记），另四个不在任何环的可达路径上、同批预加载只为统一装载时机
+ * （哪一个归属哪半边由 import-cycle-lock 的基线把守，不在此点名——点名会随环基线漂移过期）。
  * 失败时清掉在途 Promise 允许下一次调用重试；失败本身由调用方
  *（bootRemoteSessionChildSide / handleHubRequest）按各自纪律处置。
  *

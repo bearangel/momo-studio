@@ -101,6 +101,15 @@ export const SESSION_OPEN_WORKSPACE_MAX = 255;
 /** session.open 临时组队的成员人数上限（协议 1.16；1..8 人、恰一个队长——hub 校验）。 */
 export const SESSION_OPEN_MEMBERS_MAX = 8;
 /**
+ * session.open 单 agent slug / 临时组队成员名的字符上限（终审修复 B5 的镜像常量）。
+ * hub packages/hub 的 open 授权与转发按 boundedStr(64) 校验（协议包 version.js 注释
+ * 「每项 {name: 1..64, isLeader}」同口径）——协议包未导出，此值是 studio 侧镜像；
+ * 主节点在转发前以人话预检（成员名超限 → 「成员名过长：X」），不再把 hub 的
+ * 「非法」原文包进错误。子节点形状校验有意不查这条（session-server.ts 的
+ * 「第三处有意更宽」注释）——hub 已挡，双查无益。
+ */
+export const SESSION_OPEN_MEMBER_NAME_MAX = 64;
+/**
  * 干预答复正文的字符上限（终审修复 A4 的镜像常量）。协议包未导出（hub 仓
  * packages/hub/src/delegations.ts 的实现私有常量 ANSWER_MESSAGE_MAX = 512，
  * answer.text 经 optBoundedStr 按码元校验）——此值是它的 studio 侧镜像，hub 升版

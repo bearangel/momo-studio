@@ -270,17 +270,17 @@ describe('有界等待吞掉钩子的 executor 级故障（小修 G——错误�
     await bringPeerOnline();
 
     vi.useFakeTimers();
-    let timerCallbackFired = false;
+    let spyCallbackFired = false;
     let setSpy: MockInstance<typeof setTimeout> | undefined;
     try {
       // fake timers 已接管 setTimeout——透传 spy 在回调体里置位：计时器若未被清，
-      // 推进 5 秒会触发回调（timerCallbackFired 置位 = 残留证据）
+      // 推进 5 秒会触发回调（spyCallbackFired 置位 = 残留证据）
       const fakeSetTimeout = globalThis.setTimeout;
       setSpy = vi
         .spyOn(globalThis, 'setTimeout')
         .mockImplementation(((fn: () => void, ms?: number) => {
           return fakeSetTimeout(() => {
-            timerCallbackFired = true;
+            spyCallbackFired = true;
             fn();
           }, ms);
         }) as unknown as typeof globalThis.setTimeout);
@@ -293,8 +293,14 @@ describe('有界等待吞掉钩子的 executor 级故障（小修 G——错误�
       await vi.advanceTimersByTimeAsync(REMOTE_STOP_WAIT_MS); // 未被清的计时器在这里回调
       await deletePromise;
 
-      // 无残留回调（被清的计时器到点不触发）
-      expect(timerCallbackFired).toBe(false);
+      // 无残留回调（被清的计时器到点不触发）；有界等待的计时器经 spy 恰装一把（B12）
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(spyCallbackFired).toBe(false);
+      // 经同一 spy 的对照计时器自证（B12）：spy 机制本身有牙——推进后标志翻真，
+      // 上面的 false 不是 spy 空转的假阴性（globalThis.setTimeout 此刻就是 spy）
+      globalThis.setTimeout(() => undefined, REMOTE_STOP_WAIT_MS);
+      await vi.advanceTimersByTimeAsync(REMOTE_STOP_WAIT_MS);
+      expect(spyCallbackFired).toBe(true);
       // 照删：会话行与绑定行（级联）都没了——修复前 handler 的 await 抛出、删除不执行
       expect(getSession(sessionId)).toBeNull();
       expect(getRemoteBinding(sessionId)).toBeNull();

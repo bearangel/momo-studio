@@ -321,22 +321,39 @@ export function expandTeamPayload(
  * 队长不在所选成员里、成员解析不到、人数不在 1..SESSION_OPEN_MEMBERS_MAX（hub 同限，
  * 协议 1.16 上限 8——协议包单源常量，不写死数字）→ 人话 throw。导出供
  * hub/remote-session-open.ts 复用（与 expandTeamPayload 同源，不各写一份展开）。
+ * 终审修复 B8：先按 Set 去重再校验——同一成员重复选择此前会按多份计数挤占人数上限、
+ * 展开名单也出现重名两行。终审修复 B10：加 listMembers(workspaceId) 端口做成员归属
+ * 校验——getMemberByInstanceId 只按 instance_id 全局查、不看工作空间，跨空间的成员
+ * id 此前会被照常展开并转发（hub 按名字转发，对端建出别空间智能体的会话）。
  */
 export function expandMembersPayload(
   workspaceId: string,
   instanceIds: string[],
   leaderInstanceId: string,
-  ports: { getMemberByInstanceId(instanceId: string): { agentName: string } | null },
+  ports: {
+    getMemberByInstanceId(instanceId: string): { agentName: string } | null;
+    /** 本工作空间的成员清单（B10 归属校验——渲染层传来的 instanceIds 不信任） */
+    listMembers(workspaceId: string): ReadonlyArray<{ instanceId: string }>;
+  },
 ): { members: Array<{ name: string; isLeader: boolean }> } {
-  if (instanceIds.length < 1 || instanceIds.length > SESSION_OPEN_MEMBERS_MAX) {
+  // 终审修复 B8：先去重再校验（人数上限与队长判定都按去重后的名单）
+  const ids = [...new Set(instanceIds)];
+  if (ids.length < 1 || ids.length > SESSION_OPEN_MEMBERS_MAX) {
     throw new Error(
-      `所选成员人数须在 1..${SESSION_OPEN_MEMBERS_MAX} 人（当前 ${instanceIds.length} 人）`,
+      `所选成员人数须在 1..${SESSION_OPEN_MEMBERS_MAX} 人（当前 ${ids.length} 人）`,
     );
   }
-  if (!instanceIds.includes(leaderInstanceId)) {
+  if (!ids.includes(leaderInstanceId)) {
     throw new Error('主 agent 必须是所选成员之一');
   }
-  const members = instanceIds.map((instanceId) => {
+  // 终审修复 B10：归属校验——不属于该工作空间的成员 id 人话拒绝（零转发）
+  const owned = new Set(ports.listMembers(workspaceId).map((m) => m.instanceId));
+  for (const instanceId of ids) {
+    if (!owned.has(instanceId)) {
+      throw new Error(`所选成员不属于工作空间（工作空间 ${workspaceId}）: ${instanceId}`);
+    }
+  }
+  const members = ids.map((instanceId) => {
     const member = ports.getMemberByInstanceId(instanceId);
     if (member === null) {
       throw new Error(`所选成员不存在或不可用: ${instanceId}（工作空间 ${workspaceId}）`);

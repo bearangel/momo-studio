@@ -16,12 +16,15 @@
 //   - 顺序就是 复核 → 翻译 → hubRequest → 落库，四段各自失败原样抛人话。
 import { protocolSupports, type GroupListRes } from './protocol';
 import {
+  SESSION_OPEN_MEMBER_NAME_MAX,
+  SESSION_OPEN_TITLE_MAX,
+  SESSION_OPEN_WORKSPACE_MAX,
   SESSION_RPC,
   type SessionOpenReq,
   type SessionOpenTarget,
   type SessionRemoteAgent,
 } from './session-wire';
-import { SESSION_RPC_TRANSMIT_MARGIN_MS } from './remote-session-engine';
+import { SESSION_CONTROL_RPC_TIMEOUT_MS } from './remote-session-engine';
 import { expandMembersPayload, expandTeamPayload } from './dispatch-submit';
 import { PLACEHOLDER_TITLE } from '../im/session-title';
 import type { CollabTarget } from '../im/session-ops';
@@ -43,10 +46,14 @@ const PRECHECK_ERROR_TEXT = {
   hubOffline: 'hub 未连接',
   ownTooOld: '当前版本不支持在远端节点上新建会话，请升级',
   hubTooOld: 'hub 版本过低',
+  selfNode: '所选节点不能是本机',
   notLeader: '所选工作组不存在或你不是组长',
   nodeOffline: '所选节点不在线',
   nodeTooOld: '所选节点版本过低，请升级',
   viewClosed: '所选节点已关闭本组查看',
+  titleTooLong: '标题过长（最多 200 字符）',
+  workspaceNameTooLong: '工作空间名称过长，无法在远端节点上新建会话',
+  memberNameTooLong: (name: string): string => `成员名过长：${name}`,
 } as const;
 
 /** session.open 应答不成形的固定人话（与引擎 session.stop 应答校验同风格，不透原文） */
@@ -98,6 +105,35 @@ export interface CreateRemoteSessionInput {
 }
 
 /**
+ * 入参形状先验（终审修复 B9，`setSessionModelOverride` 的 assert 先例——IPC 载荷不可信，
+ * 人话报错而不是裸 TypeError）：workspaceId / nodeId / groupId 非空字符串、target 是对象；
+ * members 目标须带 instanceIds 数组（否则 translateTarget 的 instanceIds.length 会抛
+ * 裸 TypeError）。业务校验（存在性 / 复核九条 / 成员归属）照旧走各自入口。
+ */
+function assertCreateRemoteSessionInput(input: CreateRemoteSessionInput): void {
+  const bad = (why: string): string => `入参格式不正确（应为 { workspaceId, title?, target, nodeId, groupId }）：${why}`;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error(bad('不是对象'));
+  }
+  if (typeof input.workspaceId !== 'string' || input.workspaceId === '') {
+    throw new Error(bad('workspaceId 须为非空字符串'));
+  }
+  if (typeof input.nodeId !== 'string' || input.nodeId === '') {
+    throw new Error(bad('nodeId 须为非空字符串'));
+  }
+  if (typeof input.groupId !== 'string' || input.groupId === '') {
+    throw new Error(bad('groupId 须为非空字符串'));
+  }
+  const target: unknown = input.target;
+  if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+    throw new Error(bad('target 须为协作目标对象（{ type: "agent" | "team" | "members", … }）'));
+  }
+  if ((target as { type?: unknown }).type === 'members' && !Array.isArray((target as { instanceIds?: unknown }).instanceIds)) {
+    throw new Error(bad('members 目标须带 instanceIds 数组'));
+  }
+}
+
+/**
  * createRemoteSession 的注入端口。生产实现 = remote-session-open-ports.ts（装配在
  * ipc/index.ts）；测试用内存替身。落库面只收窄到本流程用到的两行写与会话 touch——
  * 不给仓库层开门（写路径红线：会话行走仓库 insert、绑定行走 insertRemoteBinding，
@@ -110,6 +146,9 @@ export interface CreateRemoteOpenPorts {
   workspaceById(workspaceId: string): RemoteOpenWorkspace | null;
   identityOfInstance(instanceId: string): { slug: string; name: string } | null;
   getMemberByInstanceId(instanceId: string): { agentName: string } | null;
+  /** 本工作空间的成员清单（终审修复 B10：expandMembersPayload 的归属校验——
+   *  生产 = agent-queries 的 listMembers；渲染层传来的 instanceIds 不信任） */
+  listMembers(workspaceId: string): ReadonlyArray<{ instanceId: string }>;
   getTeamSnapshot(
     workspaceId: string,
     teamId: string,
@@ -135,7 +174,6 @@ export interface CreateRemoteOpenPorts {
   touchSessionLastMessage(sessionId: string): void;
   broadcastSessionListChanged(): void;
   protocolVersion(): string;
-  controlForwardTimeoutMs(): number;
 }
 
 /** 复核入参（status 携带本机 nodeId = 「自己」；nodeId = 所选目标节点） */
@@ -180,7 +218,8 @@ export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): stri
   if (localFail !== null) return localFail;
   // 本机定论第一条已挡 null——此处收窄仅供 TS（不可达分支，同文案）
   if (args.workspace === null) return PRECHECK_ERROR_TEXT.noWorkspace;
-  if (args.group === undefined || args.group.leaderNodeId !== args.status.nodeId || args.group.mode === 'peer') {
+  if (args.nodeId === args.status.nodeId) return PRECHECK_ERROR_TEXT.selfNode;
+  if (args.group === undefined || args.group.leaderNodeId !== args.status.nodeId || args.group.mode !== 'leader-follower') {
     return PRECHECK_ERROR_TEXT.notLeader;
   }
   const member = args.group.members.find((m) => m.nodeId === args.nodeId);
@@ -196,7 +235,7 @@ export function checkRemoteOpenPreconditions(args: RemoteOpenPrecheckArgs): stri
 }
 
 /** 目标翻译所需的端口子集 */
-type TargetPorts = Pick<CreateRemoteOpenPorts, 'identityOfInstance' | 'getMemberByInstanceId' | 'getTeamSnapshot'>;
+type TargetPorts = Pick<CreateRemoteOpenPorts, 'identityOfInstance' | 'getMemberByInstanceId' | 'getTeamSnapshot' | 'listMembers'>;
 
 /**
  * 目标翻译（设计 §5.2 第 2 条）：本地 CollabTarget → 协议 SessionOpenTarget。
@@ -233,6 +272,7 @@ function translateTarget(
   return {
     team: expandMembersPayload(workspaceId, target.instanceIds, target.leaderInstanceId, {
       getMemberByInstanceId: ports.getMemberByInstanceId,
+      listMembers: ports.listMembers,
     }),
   };
 }
@@ -269,6 +309,8 @@ export async function createRemoteSession(
   input: CreateRemoteSessionInput,
   ports: CreateRemoteOpenPorts,
 ): Promise<SessionRow> {
+  // 入参形状先验（终审修复 B9）：人话拒绝，不抛裸 TypeError
+  assertCreateRemoteSessionInput(input);
   // ── 复核（渲染层传来的 nodeId / groupId 不信任）──
   // 本机定论排最前（评审 Minor ④）：离线 / 未连接 / 自身或 hub 版本过旧不需要任何
   // hub 往返——在 listGroups 之前定论，离线时给用户的是九句里的「hub 未连接」而不是
@@ -296,11 +338,33 @@ export async function createRemoteSession(
   // ── 目标翻译（解析不到 / 形态不满足 → 人话 throw，零发请求）──
   const target = translateTarget(input.target, input.workspaceId, workspaceName, ports);
 
-  // ── session.open（经 hub；超时 = 协议转发超时 + 传输余量——与引擎 session.* 同推导，
-  //    不另写 60_000 字面量；无标题时不带 title 键，缺省由子节点按 null 建会——占位
-  //    标题 + title_auto=1，session-wire SessionOpenReq 的 title 契约）──
+  // 临时组队成员名的码元上限（终审修复 B5——hub 按 boundedStr(64) 校验，超限在转发前
+  // 以人话拒绝；单 agent 的 slug 不在此列——它来自定义自己的 slug 校验，B5 范围外）
+  if ('team' in target && target.team !== undefined) {
+    for (const member of target.team.members) {
+      if (member.name.length > SESSION_OPEN_MEMBER_NAME_MAX) {
+        throw new Error(PRECHECK_ERROR_TEXT.memberNameTooLong(member.name));
+      }
+    }
+  }
+
+  // ── session.open（经 hub；超时 = SESSION_CONTROL_RPC_TIMEOUT_MS——协议转发超时 +
+  //    传输余量的单源推导（终审修复 B6：此前经 controlForwardTimeoutMs 端口在此第二份
+  //    推导，常量升版时要跟两处；现直接 import 引擎的同名常量）；无标题时不带 title 键，
+  //    缺省由子节点按 null 建会——占位标题 + title_auto=1，session-wire SessionOpenReq
+  //    的 title 契约）──
   // 标题归一与 createCollabSession 同款（session-ops.ts：null/undefined/空串/全空白 → 无标题）
   const userTitle = input.title?.trim() || null;
+  // ── hub 三条上限的人话预检（终审修复 B5）：hub 对 title / workspaceName / 成员名
+  //    各有码元上限（SESSION_OPEN_TITLE_MAX 200 / SESSION_OPEN_WORKSPACE_MAX 255 /
+  //    SESSION_OPEN_MEMBER_NAME_MAX 64——session-wire 镜像常量），超限整请求被拒且回
+  //    hub 的「非法」原话。复核通过后在转发前以人话拒绝（零发请求）。
+  if (userTitle !== null && userTitle.length > SESSION_OPEN_TITLE_MAX) {
+    throw new Error(PRECHECK_ERROR_TEXT.titleTooLong);
+  }
+  if (workspaceName.length > SESSION_OPEN_WORKSPACE_MAX) {
+    throw new Error(PRECHECK_ERROR_TEXT.workspaceNameTooLong);
+  }
   const payload: SessionOpenReq = {
     groupId: input.groupId,
     targetNodeId: input.nodeId,
@@ -308,8 +372,7 @@ export async function createRemoteSession(
     target,
     ...(userTitle !== null ? { title: userTitle } : {}),
   };
-  const timeoutMs = ports.controlForwardTimeoutMs() + SESSION_RPC_TRANSMIT_MARGIN_MS;
-  const raw = await ports.hubRequest<unknown>(SESSION_RPC.open, payload, timeoutMs);
+  const raw = await ports.hubRequest<unknown>(SESSION_RPC.open, payload, SESSION_CONTROL_RPC_TIMEOUT_MS);
   const res = parseSessionOpenPayload(raw);
 
   // ── 本地落库（hub 成功之后；四步包进单事务同成同败——中途失败整体回滚、不留半写的
