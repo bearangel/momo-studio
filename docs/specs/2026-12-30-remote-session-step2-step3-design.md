@@ -191,6 +191,20 @@ hub 已发 0.7.9 而 studio pin 未升的窗口：studio 在 hello 里报 1.15.0
 - 自身版本判定有两种形态：引擎经端口 `ownProtoVer()`，转发桥与重连对账直读协议包常量——同源、不漂移，日后收口。
 - 发起器「运行在」：点外收起不回灌触发按钮焦点（指针语义）；同一节点在两个本机组长的组里会出两行同名。
 
+整分支终审与双节点真机验收后的补充（2026-12-31；裁定见附录 B E15–E22）：
+
+- **hub 侧 `session_interventions` 永不过期、无清除写者**（只有 pending → answered 一条转移；清单无上限）——子节点本地早已超时的请求在 hub 里永远 pending，主节点每次重连对账都会拉回（镜像落行幂等、过期卡由 sweeper 收：功能正确、只是浪费）；子节点本地降级后 hub 行仍 pending（无撤销方法）→ 所有者日后升级到 1.16 时对账会镜像出一张过期的卡，代答到达时按幂等收口（最坏多一张卡）。发版前由负责人定保留期后另批（E16）。
+- **任务键先落、任务转终态后重发走会话键**：hub 多出一行永远答不了的 pending，主节点那张卡仍走任务键被 hub 回 `conflict`——卡卡死这一半是任务键路径的既有问题，步 2 没让它变好也没变坏。
+- **平行组**：会话键转发与代答不看组模式（C10）——与步 1「平行草稿发起方能读整个会话、能发言」同一模型，没有新增暴露面；任务键路径的「平行组不转发人工请求」是发起方还看不到会话的年代定下的口径（E17）。
+- **删除整个工作空间**不对 direct 会话发 `session.stop`（§5.4 只写单会话删除）；删除 direct 会话后子节点会话、子节点 `session_remote_owners` 行、hub `session_owners` 行都留下（「不删对端会话」的推论——hub 对已删绑定的授权仍成立，主节点不再发起请求）。
+- **两端标题各自演化**：主节点 `applyTitle`、子节点 LLM 自动命名，`session:rename` 不传导；主节点不采用应答里的 `res.title`（同代码库常量）。
+- 团队目标的远端会话在子节点落成**无团多人会话**（团队附加能力 / 团队作用域运行时不随行，§5.3 第 4 条选定）；**含停用插件成员的团队**远端恒 `not_found`（与 M5.3 委派口径一致——本地同名路径会剔除非队长的不可用成员后建成）。
+- 子节点本机用户也能往远端会话里打字（它在那边是普通本机会话——是特性：子节点上的本机监督）；远端来源的消息不触发子节点记忆提取（步 1 既有）。
+- 发起器：**键盘用户到达触发按钮依赖发起器既有的 Tab 策略**（空查询时 Tab / Shift+Tab 被拿去切分段，要先键入一个字符）；Esc 只收菜单的机制绑定「宿主是 window 冒泡监听」——放进 `ui/Dialog` 之前要先接 `registerEscapeConsumer`（E18）；打开期间不随 hub 连接态刷新候选；`runOn` 不随候选刷新校验（模态下不可达、主进程复核兜底）；菜单开着时 Enter / ⌘Enter 是原生选中聚焦项（提交要先选完）。
+- `deadlineAt` 是子节点时钟域（任务干预既有口径，附录 C 只管步 1 复制器）；`'sent'` 只代表进了 socket 缓冲（拉取式恢复是 C5）；所有权不随组长转移（C10）。
+- **hub 混合版本**：所有者侧版本门（E19）修后，< 1.16 的**在线**所有者 → `session.intervene` 回 `node_unsupported` → 子节点落会话级降级里程碑；所有者**离线**时上报仍落 pending，所有者随后以 1.15 重连则既拉不了也答不了——请求在子节点本地超时（残余窗口）。
+- 源码读取型锁（副作用 import / `require` 检测）是近似判法，真门禁是导入环锁；`maybeReconfigureBaseLeader` 接线锁依赖 vitest 手工 mock 的调用栈语义（测试文件里有注释与显式守卫）。
+
 ## 10. 落地步骤
 
 1. hub 0.7.9：协议 1.16.0、两张表、四个方法、两个事件、锁与测试——**本地分支实现，发版 / 部署到服务器由负责人定**。
@@ -226,9 +240,38 @@ hub 已发 0.7.9 而 studio pin 未升的窗口：studio 在 hello 里报 1.15.0
 
 A1 Approved（4 Minor）；A2 Needs fixes（1 Important：任务书明列的负向用例缺失、两道授权闸零覆盖）→ 修复轮 1 全部 ADDRESSED；B1 Approved；B2 Approved；B3 Approved（12 Minor，11 条补做于 `c4c0a43a`）；B4 Needs fixes（Important：清算后缺 `human:changed` 推送）→ 修复轮 1 全部 ADDRESSED → 修复轮 2（新发现：阶段四缺自身版本预检、`remote-session-engine-wiring` D6 恒红）全部 ADDRESSED；C1 Needs fixes（1 Critical / 2 Important：尽力 stop 在生产里恒不生效、未按 `origin` 收窄、本地落库非事务）→ 全部 ADDRESSED；C2 Needs fixes（1 Important：上限字节 / 码元）→ 全部 ADDRESSED；C3 Needs fixes（2 Important：归组缺口、同值锁）→ 全部 ADDRESSED；Minor 清扫波 Approved。留给整分支终审修复波的清单见消费面矩阵 W5 节。
 
-### 12.5 待负责人
+### 12.5 整分支终审（2026-12-31，glm-5.4，按领域切四路）
 
-§11 不变；另：整分支终审与 D2 双节点真机验收（见计划文末「执行期核对」）；hub 0.7.9 的发版 / 部署与 studio pin 升级（`#v0.7.9`）同批落地。
+| 路 | 范围 | 结论 | Critical / Important |
+|---|---|---|---|
+| R1 | hub 仓 `9dec6ef..8472e54` | With fixes | I1 `session.intervene` 缺所有者侧版本门（hub 1.16 + 子节点 1.16 + 所有者 1.15：hub 落行、向 1.15 所有者发它不认得的事件、仍回 `delivered:true` → 子节点不落降级里程碑——请求被静默吞掉，相对改前是回退）；协议 ↔ 镜像人眼逐项比对全部一致 |
+| R2 | studio 步 2 主进程 | With fixes | **C1** `session.interventionAnswered` 在执行节点被路由到主节点的防御分支——子节点的 `handleInterventionAnswered` 没有任何 `onEvent` 调用点，稳定连接下会话键代答静默丢弃（B3 写好了消费函数、B4 的分发器没接；没有任何测试让事件经过 `onEvent`）；I1 `...wireSessionKeyBridgePorts(...)` 的生产装配无锁 |
+| R3a | studio 步 3 主进程 + 子节点应答器 | With fixes | I1 子节点 `session.open` 建会后不广播 `session:listChanged`；I2 建出无团多成员会话后不重配 leader 基础作用域——同根：`session.open` 是子节点上第三条 `createCollabSession` 调用路径，照抄了 §5.3 的调用清单、漏了兄弟路径在建会后各自做的事 |
+| R3b | 渲染层 + 文档 | With fixes | I1 「运行在」菜单被内容高度的面板（`overflow-hidden`）截掉底部——搜索态只剩 1 行时恒触发、键盘路径必经；文档事实核对（门禁数字、附录 B 十四条 vs 台账、提交清单 vs `git log`、旧稿加注指向）全部通过 |
+
+四路合计 1 Critical / 5 Important / 38 Minor；Minor 的分诊与控制者对「Declined to judge」的裁定见附录 B E15–E22 与 §9 的补充段。
+
+### 12.6 双节点真机验收（2026-12-31，`momo-acceptance`）
+
+pass 8 / fail 4 / blocked 0 / n-a 1（总 13）+ 终审追加观察点 3 条成立、1 条 n-a。它独立复现了终审的 R2 C1 / R3a I1 / I2，并多抓到一条终审与任务评审都漏掉的 **P1**：`hub:mirrorRegistry` 的主进程 handler 返回数组、preload 与 `types.d.ts` 声明成 `{ mirrors }`、hook 读 `.mirrors` 的 TypeError 被 `.catch` 吞成 `[]`——步 3 的界面入口在真实 hub 下不可达；单测的 mock 按类型声明造形所以全绿（教训：「IPC 类型镜像 vs handler 真实返回形状」要有一把经真实 handler 的契约锁）。四粒度在子节点的落点各有实证（once 不落库 / `permission_grant_session_*` / `permission_grant_workspace_*` / `permission_rules_user_v1`）。口径：协议包装置换（pin 包 `dist/` 改名备份、拷入 hub 仓根 `dist/`；pin / 锁文件不动；收尾换回自检）；组经 IPC `hub.enroll` + `group.create` / `invite` / `join`；镜像登记 = 直接写 A 隔离库夹具行（真实镜像的 `replace` 会动 B 的同名空间）。报告 `.omo/qa-reports/2026-12-30-remote-session-step2-step3/report.md`（gitignored）。
+
+### 12.7 终审修复波（2026-12-31）
+
+- **hub**：`8b6675d`（所有者侧版本门、干预锚 `ORDER BY`、`forbidden` 留日志、`open` 自指与 `groupId` 上界、归属撞车回 `conflict`、事件送达有界等待、`delegations.session_id` 索引、幂等补答带 `answeredBy`、协议包注释改准）+ `ccdf435`（复审后七处注释 / 文案）。范围复审：全部 ADDRESSED，无新的 Critical / Important（复审者用临时库实证 0.7.8 → 0.7.9 的升级路径会建出索引）。
+- **studio**：`42d9cb55`（代答在执行节点接消费 + 装配锁）、`43385667`（重发失败不重复落里程碑、答复长度预检、补答复用 `answeredBy`、会话键载荷抽纯函数）、`a55e5ca9`（子节点建会后广播列表 + 重配 leader 作用域）、`82859523`（自指 / 上限 / 入参 / 成员归属预检、超时推导合一）、`5bbae01a`（`hub:mirrorRegistry` 形状契约）、`bb7b2543`（菜单 portal、焦点离开即收起、长名截断、ARIA group、显式在线判定、同值锁收口）、`53db8fb5`（夹具跟进）+ 微收尾 `e064613d`（建会后两步各自兜底、按钮宽度上限、菜单纵向钳制、测试前提注释与守卫、文案插值、`title` 类型校验）/ `5daecbcc`（菜单宽度改走 `style.width`——Tailwind 任意值类名不能用模板串拼）。范围复审：31 条里 30 条 ADDRESSED、C6 PARTIALLY（由微收尾补）；无新的 Critical / Important。微收尾由控制者读码核对（E20）。
+
+### 12.8 最终门禁
+
+- hub：`ccdf435` 上 build / typecheck / lint / test 退 0；25 文件 / 539 用例全绿（较修复波前多 11 条）。
+- studio：`5daecbcc` 上（先 build，两个 workspace 依次各跑一遍，2026-12-31）：build / typecheck / lint 退 0；electron 884 文件 / 11319 用例〔881 文件 / 11295 用例通过，3 文件 / 24 用例跳过 = 20 条平台条件 + 同步锁 1.16 面 4 条；零失败〕；renderer 343 文件 / 5849 用例全绿；改动的 20 个 electron 测试文件手工 eslint 0；导入环锁 18/18；真实库只读核对前后一致。较首轮门禁（`7549e194`：11262 通过 / 5838）多 33 条 electron 用例与 11 条 renderer 用例——全部来自终审修复波与微收尾的锁。
+
+### 12.9 定点复验（2026-12-31，`momo-acceptance`，被测产物 = `53db8fb5` 的构建 + hub `ccdf435`）
+
+**pass 7 / fail 0 / blocked 0 / n-a 1（总 8）**：R-D1 候选在真实 hub下可达（菜单列出「QA-B-执行方」、分组头与提示行文案正确、重开回「本机」）；R-D2 代答**不重连即消费**（B 的行立即 answered、工作空间级 grant 落子节点、同类操作不再弹卡；提问卡即时继续）；R-D3 团队目标直接新建后首条消息队长可派发、可 `request_human`；R-D4 B 的侧栏 +0.7–1.3 秒出现新会话；R-D5 补答复答者是 `remote:<A 节点 id>`；R-C2 短面板（搜索到只剩 1 行）下菜单经 portal 完整可点；回归冒烟（直接新建 → 回合落主节点；任务在途仍走任务键、实时代答送达）通过；n-a = hub「所有者 1.15 → `node_unsupported`」（两实例共用 `node_modules`，引 hub 单测「所有者侧版本门」）。残留缺陷 0。四条观察：O-a mock 14ms 回话造成 1ms 级镜像行倒序（附录 C.5 残差界限内）；O-b 周期芯片裸 JSON（D6，main 既有）；O-c 主节点侧栏把多成员远端会话画成「快速会话」且无「运行」页签（§9 既有限制：direct 会话本地 = `chat` + 无成员，类型按快速会话归类）；O-d 正打开的远端会话带「有未读消息」（步 1 复制行的已读标记——另立项候选）。**被测产物不含微收尾两提交**（`e064613d` / `5daecbcc`：建会后两步兜底、按钮宽度上限、菜单纵向钳制与宽度）——合并前在真机上看一眼菜单。报告 `.omo/qa-reports/2026-12-30-remote-session-step2-step3/report-recheck.md`（证据 `evidence-recheck/000`–`239`；装置由上一位验收者搭建、报告由接手者补写）。
+
+### 12.10 待负责人
+
+§11 不变；另：hub 0.7.9 的发版 / 部署与 studio pin 升级（`#v0.7.9`）最好同批落地（合并进 main ≠ 发版——pin 升级前别从 main 打 alpha 包）；hub `session_interventions` 的保留期（E16）；归属源会话的 `forbidden` 文案批次（M8）；验收缺陷 D6（周期芯片可访问名是裸 JSON，main 既有）；Windows 实机与真实模型未验；AOCI 之外的小项：`lfGroupOfOwnerProduct` 的第三种组判定口径、`agentSlug` 的 64 码元上限预检、A2 锁不覆盖 `lfGroupOfOwner` 单独缺失。
 
 ## 附录 A：控制者裁定（负责人可逐条核对）
 
@@ -260,12 +303,20 @@ A1 Approved（4 Minor）；A2 Needs fixes（1 Important：任务书明列的负�
 | E3 | `title` / `workspaceName` 上限按**码元**计（hub `boundedStr` 即 `raw.length`），子节点对齐、文案同 hub 说「字符」；计划原稿的「201 字节 / 256 字节」是控制者笔误 | hub 协议包是线上上限的权威，子节点不得比 hub 更严（按字节：150 个汉字的标题 hub 放行、子节点拒；≥ 86 个汉字的空间名永远不能当远端目标） | 无 |
 | E4 | 会话键的两个端口（`remoteOwnerOf?` / `lfGroupOfOwner?`）做成可选成员，生产实现单点 `delegation-ports.ts` 的 `wireSessionKeyBridgePorts`，由 B4 在 `hub/index.ts` 的端口字面量里展开；`lfGroupOfOwner` 为异步（组清单唯一来源是 hub RPC `group.list`），离线 / 失败按 null 降级 | 否则 typecheck 红在 B4 才能改的文件；同步签名生产不可实现 | B3 与 B4 之间生产上会话键路径静默（合入前 B4 必到） |
 | E5 | 删除 direct 会话的「尽力 stop」= **有界等待（上限 5 秒）后再删**、只对 `origin === 'direct'` 的绑定；stop 放 handler 层；`session:createRemote` hub 成功后的本地四步写入包进**单事务**（广播在提交之后） | 任务书的「不等待」fire-and-forget 在生产里恒不生效（引擎 `stop` 在首个 await 后重读绑定行，而删除同 tick 抹掉它；唯一真发得出帧的是设计没让停的空组 delegation 绑定）；计划 Review Focus 2「失败零落库」不能被半写破坏 | 删除 IPC 最坏多等 5 秒（仅 hub 往返挂起时）；回滚时可能有一条已发出的 `sessionStarted` 插件事件（与 `createCollabSession` 先例同时序）；已知限制见 §9 |
-| E6 | `remote-session-open.ts` 再次推导「控制转发超时 + 余量」而不复用引擎的 `SESSION_CONTROL_RPC_TIMEOUT_MS`——接受 | 纯逻辑文件不得 import 大环里的 `remote-session-engine.ts`（导入环锁） | 同一数字两处推导（无第二份字面量） |
+| E6 | ~~`remote-session-open.ts` 再次推导「控制转发超时 + 余量」而不复用引擎的 `SESSION_CONTROL_RPC_TIMEOUT_MS`——接受~~ **终审订正（R3a M5）**：`remote-session-engine.ts` 不在任何环上、`remote-session-open.ts` 本就静态 import 它的余量常量——原裁定「不得 import 大环文件」的前提不成立（控制者记错）。终审修复波已合一：直接 import `SESSION_CONTROL_RPC_TIMEOUT_MS`，删 `controlForwardTimeoutMs` 端口与第二份推导 | 导入环约束并不存在；两处推导同一数字是多余 | 无 |
 | E7 | 发起器 store action `createRemoteSession` 加可选第 6 参 `localGroupId?: string`，归组取 `localGroupId ?? pendingCreateGroupId`；调用点传 `targetGroupId ?? undefined` | 任务书签名缺陷：第 5 参是 hub 组 id，占了本地组 id 的位置——「分组右键建会 + 选远端节点」建成后不归组、顶部却写「将归入分组」 | 签名多一个可选参数 |
 | E8 | 渲染层 `RUN_ON_REQUIRED_MINOR = 16` 补源码读取型同值锁（对手：`SESSION_OPEN_REQUIRED_MINOR`、`SESSION_INTERVENTIONS_REQUIRED_MINOR`） | 与整分支终审修复波 S13 的先例同款（渲染层与主进程写同一个数字却没有任何东西钉在一起） | 一把十行的锁 |
 | E9 | 子节点 `fromNodeId` 缺失 / 非非空字符串 → `bad_request`（fail-closed，不建会话）；建会之后、登记所有者之前失败**不做事务补偿**，记已知限制 | hub 恒注入，拿不到发起方就不能登记所有者；同进程两条同步 SQLite 写、失败窗口只在库级故障 | 库级故障时子节点可能留下一个无主的本机会话 |
 | E10 | `session.interventions` 的 `groupId` 协议形状不动（hub 不消费、studio 恒发）；重连对账阶段四**不设「节点在线」前置闸**、加自身版本预检（minor 16）、撤回「空 `groupId` 过滤」 | hub 对 `groupId` 既不校验也不消费（授权走会话锚），过滤会让空组绑定被永久跳过对账；「自身过旧时 `session.*` 一个都不发」是 hub 1.15 的不变量（D6 测试自 B4 起红、修复轮 2 修掉） | 窗口期阶段四静默跳过（记 info）；线上多一个冗余字段 |
-| E11 | 子节点 `session.intervene` 的**首发与重发**补自身版本预检（首发直落既有降级路径、零请求；重发静默跳过）；主节点 `session.answer` 转发器与 `hub/index.ts` 的两个 `session.intervention*` onEvent 分支**不加** | 消掉 E4 接受的窗口期噪声（每次重连对会话键 pending 各落一条降级里程碑）；后两者窗口期没有镜像行的来源（hub 1.15 不投递、对账已门槛化），加了是死代码 | 若将来镜像行有了别的来源，转发器会在窗口期发一次注定被拒的请求（降级成中文报错） |
+| E11 | 子节点 `session.intervene` 的**首发与重发**补自身版本预检（首发直落既有降级路径、零请求；重发静默跳过）；主节点 `session.answer` 转发器与 `hub/index.ts` 的两个 `session.intervention*` onEvent 分支**不加**。**终审订正（R2 M3）**：后两者不是「窗口期不可达」——镜像行的另一来源是 onEvent 收 `session.intervention`，前提是 hub ≥ 1.16 且**执行节点** ≥ 1.16，与本节点版本无关；混合机群里 1.15 的主节点会落镜像卡、代答被 hub 以 `unsupported_method` 拒、报 hub 原文——可见但不可答，别据此删掉这条分支的防御 | 消掉 E4 接受的窗口期噪声（每次重连对会话键 pending 各落一条降级里程碑）；后两者在 pin 未升的严格窗口里没有镜像行的来源 | 混合版本下主节点看到卡却答不了（报 hub 原文）；若将来镜像行有了别的来源，转发器会在窗口期发一次注定被拒的请求 |
+| E15 | `SESSION_INTERVENTIONS_REQUIRED_MINOR` 与 `SESSION_OPEN_REQUIRED_MINOR` **不合并**（R3a 建议合并、R3b 建议不合并——取后者）：步 2 与步 3 的门槛各自可演化，正是分开的理由；渲染层 `RUN_ON_REQUIRED_MINOR` 的同值锁只对 `SESSION_OPEN_REQUIRED_MINOR` | 把两条特性的生命周期耦在一个数字上没有收益 | 两个同值常量并存 |
+| E16 | hub `session_interventions` 的过期 / 保留期 / 清单上限（R1 M2）**不在本次修复波** | studio 对账阶段四会随它「永不过期」每次重连拉回全部历史 pending，但镜像落行幂等、过期卡由 sweeper 收——功能正确只是浪费；保留期天数是负责人的决定 | 0.7.9 发布到下一版之间 hub 表只增不减、对账多拉 |
+| E17 | 平行组里会话键照转请求内容并可代答（R1 / R2 的 Declined）= **有意**（C10） | 步 1 起平行草稿的发起方就是该执行会话的登记所有者，能经 `session.events` 读整个会话（请求正文就在会话记录里）、能经 `session.send` 发言——会话键转发与代答没有新增暴露面，是「能看就能说」的延伸；hub 1.11「平行组不转发人工请求」针对的是任务键路径上发起方看不到会话的年代 | 平行组里任务结束后发起方可代答该会话的请求（他本就能读、能发言） |
+| E18 | Esc 机制与 `ui/Dialog` 的 `consumeEscape` 登记表对齐（C3 ③）**不在本次**——唯一宿主是发起器（window 冒泡监听），放进 Dialog 才失效；`RunOnPicker` 文件头写明宿主约束 | 今天不可达；对齐要改发起器的 Esc 分支先问登记表 | 宿主换成 Dialog 时要先接 `registerEscapeConsumer` |
+| E19 | hub `session.intervene` 的所有者侧版本门（终审 R1 I1）放在锚校验之后、`existing` 查询之前——< 1.16 的在线所有者连「重投取答案」也被拒（保守侧） | 已答行只可能由 ≥ 1.16 的所有者答出（`session.answer` 的调用方门槛 16），「已答行 + 在线 1.15 所有者」只可能来自降级；所有者离线时行为不变（落 pending） | 残余窗口：所有者离线上报落 pending、随后以 1.15 重连则请求卡在子节点本地超时（§9） |
+| E20 | 终审修复波：hub 与 studio 各一位实现者、各一次范围复审；复审留下的 Minor 由一次微收尾处理、**控制者读码核 diff + 覆盖测试、不另派复审席位**（改动是 try/catch 包裹、宽度上限、注释与守卫、文案插值、类型校验） | 改动无新逻辑面；再派评审席位的收益低于成本 | 微收尾未经独立评审——控制者读码时核出一处 Tailwind 字面量回归（模板串拼 `w-[280px]`，下一次构建会丢宽度），已修 `5daecbcc` |
+| E21 | R3a 的十三项 Declined to judge：工作空间删除不发 stop / 两端标题各自演化 / 团队落无团多人会话 / 含停用插件成员的团队恒 `not_found` / 不采用 `res.title` / 建会即 `touch` / 子节点跑 LLM 自动命名 / 子节点本机用户也能打字（特性）/ 删除后两侧归属行留下 / 远端消息不触发记忆提取 = **按现状、记 §9**；自指目标与上限预检 = 修（B4 / B5）；M5.3 团队外派建会缺 leader 重配 = 随 I2 的助手一并覆盖（既有行为改进、配测试） | 设计沉默或既有口径；同 bug 类一并修比留着便宜 | 见 §9 各条 |
+| E22 | R3b 的 Declined：菜单开着时 ⌘Enter 是原生选中聚焦项、打开期间不随 hub 连接态刷新、`runOn` 不随候选刷新校验、点遮罩同时收菜单与关发起器、选中远端节点后照写最近使用、归组失败只写 error 返回 true（既有语义）= **按现状** | 都是既有模型或不可达 / 有兜底 | 见 §9 |
 | E12 | `session.interventionAnswered` 的 `answeredBy` 恢复**必填**（缺失即丢弃） | 设计 §6.1 写的是非可选，任务书写成 `answeredBy?` 是控制者笔误；既有任务键事件路径上的行为不应被放宽 | 无 |
 | E13 | 发起器「运行在」：候选为空 / 加载中同样只渲染「本机」（不显示骨架）；`open` 由 false 变 true 的 effect 里重置 `runOn`（不在渲染期重置） | 短超时后自然落定；与渲染期重置的竞态 | 无 |
-| E14 | `SESSION_INTERVENTIONS_REQUIRED_MINOR = 16` 落 `hub/session-wire.ts`（与 `SESSION_RPC_REQUIRED_MINOR = 15` 并列）；C1 的 `SESSION_OPEN_REQUIRED_MINOR = 16` 留在 `remote-session-open.ts`（各有锁），终审可合并 | 文件归属与任务边界；hub `METHOD_REQUIRED_MINOR` 四个新方法都是 16 | 两个同值的常量 |
+| E14 | `SESSION_INTERVENTIONS_REQUIRED_MINOR = 16` 落 `hub/session-wire.ts`（与 `SESSION_RPC_REQUIRED_MINOR = 15` 并列）；C1 的 `SESSION_OPEN_REQUIRED_MINOR = 16` 留在 `remote-session-open.ts`（各有锁）。**终审裁定不合并**（E15） | 文件归属与任务边界；hub `METHOD_REQUIRED_MINOR` 四个新方法都是 16 | 两个同值的常量 |
