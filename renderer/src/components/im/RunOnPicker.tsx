@@ -7,12 +7,23 @@
 //     「运行在：本机」+ ChevronDown 12；选了子节点加 border-subtle + bg-surface-active +
 //     强调色 + 字重 500；菜单展开期间 border-focus。
 //   - 菜单（定值 11）：宽 280、圆角 6、bg-surface-1、shadow-lg；最大高度 240px 内滚
-//     （候选多时不再被面板的 overflow-hidden 裁掉，定值自拟——候选少时外观不变）；
+//     （候选多时内滚，定值自拟——候选少时外观不变）；经 createPortal 挂 body、
+//     fixed 定位（C2——absolute 形态被面板 overflow-hidden 裁掉的修复）；
 //     每项都是 menuitemradio + aria-checked（「本机」= value === null），当前项右侧
-//     Check 13 取强调色；有候选时分组头「子节点 · 已镜像「{工作空间名}」」+ 候选项
-//     （在线圆点 + 节点名，px 12 py 8、13px）。候选为空时只有「本机」、无分组头。
+//     Check 13 取强调色；有候选时 role="group" 分组（aria-label「子节点 · 已镜像
+//     「{工作空间名}」」，终审修复 C7）+ 候选项（在线圆点 + 节点名，px 12 py 8、13px、
+//     长名 min-w-0 truncate〔C6〕）。候选为空时只有「本机」、无分组。
 //   - 键盘可达（修复轮 1）：展开时聚焦首项、↑↓ 在菜单项间循环、Esc / 选中后焦点
 //     回触发按钮；展开态经 onMenuOpenChange 上报，发起器菜单开着时全局键盘让位。
+//   - 菜单经 createPortal 挂 body（终审修复 C2 = 验收里「菜单被裁掉」的形态修复）：
+//     发起器面板是 overflow-hidden 的内容高度面板，absolute 菜单底部仍被裁掉（
+//     max-h-60 只兜候选多的高度、兜不住面板本身装不下）——照
+//     ModelCascadePopover.tsx 的先例按 triggerRef.getBoundingClientRect() 换算
+//     fixed 坐标（右缘对齐），z-50 盖过面板；点外判定把菜单节点算内部；滚动 /
+//     resize 跟随重算（照先例）。锁只能锁形态（portal 存在 / 菜单不在组件根子树里），
+//     jsdom 量不了裁切。
+//   - 焦点离开即收起（终审修复 C3）：focusin 监听——activeElement 不在菜单 /
+//     触发按钮内即收起（Tab 走出菜单、点到别处输入框都算）。
 //   - 提示行（定值 10，testid launcher-run-on-hint）是发起器面板布局里的一整行，
 //     由 SessionLauncher 渲染，不在本组件。
 //
@@ -20,7 +31,8 @@
 // 收起但不抢焦点——用户点哪儿焦点在哪儿，回灌触发按钮会把用户点中的输入框焦点抢走；
 // 菜单开着时 Esc 只收菜单（document 级监听 + stopPropagation，先于发起器
 // 挂在 window 上的全局 Esc——那边会直接关面板）。
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Monitor } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { RunOnCandidate } from '../../lib/use-run-on-candidates';
@@ -51,8 +63,10 @@ export function RunOnPicker({
   onMenuOpenChange,
 }: RunOnPickerProps): ReactElement {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const firstItemRef = useRef<HTMLButtonElement>(null);
 
   // 菜单展开态上报（含卸载按收起上报，见 props 注释）
@@ -62,17 +76,30 @@ export function RunOnPicker({
     return () => onMenuOpenChange(false);
   }, [menuOpen, onMenuOpenChange]);
 
-  // 菜单开着时：点组件外收起 + Esc 只收菜单 + ↑↓ 在菜单项间循环移动焦点
+  // 菜单开着时：点组件外收起 + Esc 只收菜单 + ↑↓ 循环 + 焦点离开即收起
   useEffect(() => {
     if (!menuOpen) return undefined;
-    /** 菜单内的全部项（本机 + 候选，DOM 序 = 焦点序） */
+    /** 菜单内的全部项（本机 + 候选，DOM 序 = 焦点序）——菜单经 portal 挂 body（C2），
+     *  查 menuRef 而不是组件根 */
     const menuItems = (): HTMLButtonElement[] =>
-      Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+      Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+    /** 目标是否在菜单或触发按钮内（点外 / 焦点离开判定的「内部」口径——portal 后
+     *  菜单不在 rootRef 子树里，判定面 = rootRef ∪ menuRef） */
+    const inside = (target: Node): boolean =>
+      (rootRef.current !== null && rootRef.current.contains(target)) ||
+      (menuRef.current !== null && menuRef.current.contains(target));
     const onMouseDown = (e: MouseEvent): void => {
       const target = e.target instanceof Node ? e.target : null;
-      if (target !== null && rootRef.current !== null && !rootRef.current.contains(target)) {
+      if (target !== null && !inside(target)) {
         setMenuOpen(false);
       }
+    };
+    // 终审修复 C3：焦点离开即收起——activeElement 不在菜单 / 触发按钮内即收起
+    //（Tab 走出菜单、点别处输入框都算）。键盘流开菜单首项聚焦在菜单内，不受影响。
+    const onFocusIn = (): void => {
+      const active = document.activeElement;
+      if (active === null || !(active instanceof Node)) return;
+      if (!inside(active)) setMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.isComposing) return;
@@ -97,11 +124,35 @@ export function RunOnPicker({
     };
     document.addEventListener('mousedown', onMouseDown);
     document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusin', onFocusIn);
     return () => {
       document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
     };
   }, [menuOpen]);
+
+  // 定位（终审修复 C2，照 ModelCascadePopover 先例）：挂载时、窗口缩放 / 任意容器
+  // 滚动时按触发按钮的当前 rect 重算——fixed 菜单不再随面板滚动错位
+  const reposition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (trigger === null) return;
+    const rect = trigger.getBoundingClientRect();
+    // 宽 280 与菜单 className 同值；右缘对齐触发按钮、夹进视口（窄窗口不溢出）
+    const left = Math.max(8, Math.min(rect.right - 280, window.innerWidth - 288));
+    const top = rect.bottom + 4;
+    setPos((prev) => (prev.left === left && prev.top === top ? prev : { left, top }));
+  }, []);
+  useLayoutEffect(() => {
+    if (!menuOpen) return undefined;
+    reposition();
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
+  }, [menuOpen, reposition]);
 
   // 展开时聚焦首项（「本机」）：键盘流打开即有焦点起点，↑↓ 从它开始循环
   useEffect(() => {
@@ -130,7 +181,7 @@ export function RunOnPicker({
         disabled={disabled}
         onClick={() => setMenuOpen((prev) => !prev)}
         className={cn(
-          'inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-[3px] text-[11.5px] leading-4 transition-colors',
+          'inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-[3px] text-[11.5px] leading-4 transition-colors',
           'disabled:cursor-not-allowed disabled:opacity-50',
           value !== null
             ? 'bg-surface-active font-medium text-accent-600 dark:text-accent-300'
@@ -139,78 +190,87 @@ export function RunOnPicker({
         )}
       >
         <Monitor size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
-        <span>运行在：{value !== null ? value.nodeName : '本机'}</span>
+        {/* 长节点名截断（终审修复 C6）：按钮不把过滤条挤爆，名字超宽出省略号 */}
+        <span className="min-w-0 truncate">运行在：{value !== null ? value.nodeName : '本机'}</span>
         <ChevronDown size={12} strokeWidth={1.75} className="shrink-0" aria-hidden />
       </button>
 
-      {/* 定值 11 ·「运行在」菜单：宽 280、圆角 6、bg-surface-1、shadow-lg；锚在按钮右下；
-          max-h-60 + overflow-y-auto 是修复轮自拟定值——候选多时菜单不再被面板的
-          overflow-hidden 裁掉（候选少时内容不超高、外观不变） */}
-      {menuOpen && (
-        <div
-          data-testid="launcher-run-on-menu"
-          role="menu"
-          aria-label="选择运行节点"
-          className="absolute right-0 top-full z-20 mt-1 max-h-60 w-[280px] overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg"
-        >
-          <button
-            ref={firstItemRef}
-            type="button"
-            role="menuitemradio"
-            aria-checked={value === null}
-            onClick={() => pick(null)}
-            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] leading-5 text-primary transition-colors hover:bg-surface-2"
+      {/* 定值 11 ·「运行在」菜单：宽 280、圆角 6、bg-surface-1、shadow-lg；经
+          createPortal 挂 body + fixed 定位（终审修复 C2）——面板是 overflow-hidden
+          的内容高度面板，absolute 菜单底部被裁掉，max-h-60 只兜候选多的高度、兜不住
+          面板本身装不下；锚在按钮右下、按 rect 换算坐标（C2 的 reposition） */}
+      {menuOpen &&
+        createPortal(
+          <div
+            ref={menuRef}
+            data-testid="launcher-run-on-menu"
+            role="menu"
+            aria-label="选择运行节点"
+            style={{ left: pos.left, top: pos.top }}
+            className="fixed z-50 max-h-60 w-[280px] overflow-y-auto rounded-md border border-subtle bg-surface-1 py-1 shadow-lg"
           >
-            <Monitor size={13} strokeWidth={1.75} className="shrink-0 text-secondary" aria-hidden />
-            <span>本机</span>
-            {value === null && (
-              <Check
-                size={13}
-                strokeWidth={1.75}
-                className="ml-auto shrink-0 text-accent-600 dark:text-accent-300"
-                aria-hidden
-              />
-            )}
-          </button>
+            <button
+              ref={firstItemRef}
+              type="button"
+              role="menuitemradio"
+              aria-checked={value === null}
+              onClick={() => pick(null)}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] leading-5 text-primary transition-colors hover:bg-surface-2"
+            >
+              <Monitor size={13} strokeWidth={1.75} className="shrink-0 text-secondary" aria-hidden />
+              <span>本机</span>
+              {value === null && (
+                <Check
+                  size={13}
+                  strokeWidth={1.75}
+                  className="ml-auto shrink-0 text-accent-600 dark:text-accent-300"
+                  aria-hidden
+                />
+              )}
+            </button>
 
-          {candidates.length > 0 && (
-            <>
-              <div className="px-3 pb-0.5 pt-1.5 text-[11px] leading-4 text-tertiary">
-                子节点 · 已镜像「{workspaceName}」
+            {candidates.length > 0 && (
+              // 终审修复 C7：候选项包进 role="group"，分组说明进 aria-label（屏幕阅读
+              // 器念得出组归属；可视分组头保留）
+              <div role="group" aria-label={`子节点 · 已镜像「${workspaceName}」`}>
+                <div className="px-3 pb-0.5 pt-1.5 text-[11px] leading-4 text-tertiary">
+                  子节点 · 已镜像「{workspaceName}」
+                </div>
+                {candidates.map((candidate) => {
+                  // 当前项 = nodeId 与 groupId 都一致（同一节点可在两个组长组里各列一行，
+                  // 只认 nodeId 会把两行同时标成当前项）
+                  const isCurrent =
+                    value !== null &&
+                    value.nodeId === candidate.nodeId &&
+                    value.groupId === candidate.groupId;
+                  return (
+                    <button
+                      key={`${candidate.groupId}:${candidate.nodeId}`}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isCurrent}
+                      onClick={() => pick(candidate)}
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] leading-5 text-primary transition-colors hover:bg-surface-2"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-success" aria-hidden />
+                      {/* 长节点名截断（终审修复 C6） */}
+                      <span className="min-w-0 truncate">{candidate.nodeName}</span>
+                      {isCurrent && (
+                        <Check
+                          size={13}
+                          strokeWidth={1.75}
+                          className="ml-auto shrink-0 text-accent-600 dark:text-accent-300"
+                          aria-hidden
+                        />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
-              {candidates.map((candidate) => {
-                // 当前项 = nodeId 与 groupId 都一致（同一节点可在两个组长组里各列一行，
-                // 只认 nodeId 会把两行同时标成当前项）
-                const isCurrent =
-                  value !== null &&
-                  value.nodeId === candidate.nodeId &&
-                  value.groupId === candidate.groupId;
-                return (
-                  <button
-                    key={`${candidate.groupId}:${candidate.nodeId}`}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isCurrent}
-                    onClick={() => pick(candidate)}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] leading-5 text-primary transition-colors hover:bg-surface-2"
-                  >
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-success" aria-hidden />
-                    <span>{candidate.nodeName}</span>
-                    {isCurrent && (
-                      <Check
-                        size={13}
-                        strokeWidth={1.75}
-                        className="ml-auto shrink-0 text-accent-600 dark:text-accent-300"
-                        aria-hidden
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </>
-          )}
-        </div>
-      )}
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

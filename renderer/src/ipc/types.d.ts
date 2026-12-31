@@ -858,9 +858,11 @@ export interface HumanRequestRow {
    *  仅 acceptance 行在执行方（delegation_role='in'）为 false，其余恒缺省 true。 */
   canDecide?: boolean;
   /**
-   * 远端会话步 2（设计 2026-12-30 §6.2）：会话键镜像行的绑定——远端会话 id（对端的
-   * messages.id）；主进程 human:list 投影自 Task B2 起下发。任务键行为 null；
-   * 渲染层代答路由（answerHumanRouted 的会话键分支）与面板展示据此区分镜像行键型。
+   * 远端会话步 2（设计 2026-12-30 §6.2）：会话键镜像行的绑定——remoteSessionRef 是
+   * 对端会话 id（session.answer 的 sessionId；主进程据此走会话键转发）。渲染层经
+   * human:list 收到它但**当前不消费**（代答统一走 human:answer 路由到主进程，
+   * answerHumanRouted 自己按 remoteSessionRef 分流——终审修复 C8 改准：旧注释
+   * 「渲染层代答路由据此区分」不实，渲染层没有按它分支的代码）。任务键行为 null。
    */
   remoteSessionRef?: string | null;
 }
@@ -2337,9 +2339,8 @@ export interface SetMemberModelInput {
  * v2.0 P1 Task 8：session: 命名空间 IPC 契约（会话内核，纯 SQLite 无 Matrix）。
  *
  * v25 Task 6（spec §5）：泛化 create 退役 → createQuick / createCollab。
- * invoke 通道 12 个（session.ipc.handlers.ts）：
- *   list / get / createQuick / createCollab / createRemote / rename / delete / send /
- *   getMessages / loadOlder / exportMessages / stopAll
+ * invoke 通道清单以本接口（SessionApiSurface）的方法为准，不在此注释里另维护一份
+ * 会过期的清单（终审修复 C8——原「12 个」与逐通道列举自步 2 / 步 3 后已与实际不符）。
  * 推送通道 3 个：
  *   session:message             消息行实时推送（载荷 ImMessage）
  *   session:message_event_batch 流式 events 批量推送（MessageEventBuffer flush）

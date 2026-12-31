@@ -36,7 +36,9 @@ function member(extra: Partial<HubGroupMember> & { nodeId: string; name: string 
 }
 
 function group(extra: Partial<HubGroupInfo> & { members: HubGroupMember[] }): HubGroupInfo {
-  return { groupId: 'g-1', groupName: '工作组', leaderNodeId: 'node-self', ...extra };
+  // mode 给基座值（终审修复 C5：组判定改 mode !== 'leader-follower'，缺省 / peer /
+  // 异形值都不列——与主进程 B3 同口径）；peer 用例显式覆写
+  return { groupId: 'g-1', groupName: '工作组', leaderNodeId: 'node-self', mode: 'leader-follower', ...extra };
 }
 
 function mirror(nodeId: string, workspaceName = '投标项目部', id = 1): HubMirrorRegistryRow {
@@ -98,10 +100,10 @@ describe('filterRunOnCandidates · 组长组', () => {
     expect(filterRunOnCandidates(args)).toEqual([]);
   });
 
-  it('正向对照：mode 缺省（旧 hub 不回）按 leader-follower 兜底 → 列出', () => {
-    const args = fullArgs();
-    args.groups = { groups: [group({ mode: undefined, members: [member({ nodeId: 'node-b', name: '办公机' })] })] };
-    expect(filterRunOnCandidates(args)).toEqual([CANDIDATE_A]);
+  // 终审修复 C5：组判定与主进程 B3 同口径（mode !== 'leader-follower' 不列）——
+  // mode 缺省（旧 hub 不回该字段）不再兜底列出
+  it('mode 缺省（旧 hub 不回）→ 不列（C5 与主进程 B3 同口径）', () => {
+    expect(filterRunOnCandidates({ ...fullArgs(), groups: { groups: [group({ mode: undefined, members: [member({ nodeId: 'node-b', name: '办公机' })] })] } })).toEqual([]);
   });
 });
 
@@ -262,6 +264,42 @@ describe('useRunOnCandidates', () => {
     expect(result.current.candidates).toEqual([]);
   });
 
+  // ── 终审修复 C10：状态不过版本门即短路——hook 不再发 mirrorRegistry / groupList ──
+  // （pin 未升的窗口期里每开一次发起器，2 秒短超时的 groupList 都挂满 2 秒——
+  // 版本门不过时候选必然为空，这两个往返白费）
+
+  it('C10 短路：clientProtoVer 过旧 → getStatus 之后 mirrorRegistry / groupList 零调用', async () => {
+    mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.16.0', '1.15.0'));
+    const { result } = renderHook(() => useRunOnCandidates('ws-1', '投标项目部'));
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(mockApi.hub.mirrorRegistry).not.toHaveBeenCalled();
+    expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+    expect(result.current.candidates).toEqual([]);
+  });
+
+  it('C10 短路：hub 协议过旧 → 同样零调用；版本达标世界才发（对照）', async () => {
+    // 过旧世界
+    mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.15.0'));
+    const a = renderHook(() => useRunOnCandidates('ws-1', '投标项目部'));
+    await waitFor(() => {
+      expect(a.result.current.loaded).toBe(true);
+    });
+    expect(mockApi.hub.mirrorRegistry).not.toHaveBeenCalled();
+    expect(mockApi.hub.groupList).not.toHaveBeenCalled();
+
+    // 对照：版本达标世界照发两份（短路不误伤正常路径）——getStatus 先恢复达标值
+    //（mockResolvedValue 是常驻替身，不清掉的话对照 hook 也拿到过旧值）
+    mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.16.0'));
+    const b = renderHook(() => useRunOnCandidates('ws-1', '投标项目部'));
+    await waitFor(() => {
+      expect(b.result.current.loaded).toBe(true);
+    });
+    expect(mockApi.hub.mirrorRegistry).toHaveBeenCalledTimes(1);
+    expect(mockApi.hub.groupList).toHaveBeenCalledTimes(1);
+  });
+
   it('workspaceName 变化 → 重拉（mirrorRegistry 带新名），旧结果被作废不写入', async () => {
     // 第一次 groupList 悬着（慢），先切 workspaceName 再让旧结果到达
     const slowGroups = deferred<{ groups: HubGroupInfo[] }>();
@@ -316,21 +354,20 @@ describe('与主进程的版本门槛同值锁（源码读取型，照 lib/remot
   const here = path.dirname(fileURLToPath(import.meta.url));
   const read = (rel: string): string => readFileSync(path.join(here, rel), 'utf8');
 
-  // RUN_ON_REQUIRED_MINOR 此前「两侧各持一份、由评审核对」——对手是主进程两处 1.16 门槛常量。
-  // 一边升了另一边不跟，就是「渲染层列得出候选、主进程复核拒绝」（或反过来）。读三份源码的
-  // 字面量比对，并核对与导入值一致（防「源码里一个数、导出的是另一个」的改法）。
-  it('RUN_ON_REQUIRED_MINOR 与主进程 SESSION_OPEN_REQUIRED_MINOR / SESSION_INTERVENTIONS_REQUIRED_MINOR 是同一个数字', () => {
+  // RUN_ON_REQUIRED_MINOR 与主进程 session.open 的门槛常量同值。一边升了另一边不跟，就是
+  // 「渲染层列得出候选、主进程复核拒绝」（或反过来）。读两份源码的字面量比对（正则 ^ 锚
+  // 行首——终审修复 C9：不锚时注释 / 字符串里的同形字面量也会命中，锁会打到错误的对手上），
+  // 并核对与导入值一致（防「源码里一个数、导出的是另一个」的改法）。对手只留
+  // SESSION_OPEN_REQUIRED_MINOR——步 2 的 SESSION_INTERVENTIONS_REQUIRED_MINOR 是另一条
+  // 特性的门槛，不耦在一起（C9）。
+  it('RUN_ON_REQUIRED_MINOR 与主进程 SESSION_OPEN_REQUIRED_MINOR 是同一个数字', () => {
     const openSrc = read('../../../electron/src/main/hub/remote-session-open.ts');
-    const openMatch = /export const SESSION_OPEN_REQUIRED_MINOR = (\d+);/.exec(openSrc);
+    const openMatch = /^export const SESSION_OPEN_REQUIRED_MINOR = (\d+);/m.exec(openSrc);
     expect(openMatch, 'remote-session-open.ts 里找不到 SESSION_OPEN_REQUIRED_MINOR 的字面量').not.toBeNull();
-    const wireSrc = read('../../../electron/src/main/hub/session-wire.ts');
-    const wireMatch = /export const SESSION_INTERVENTIONS_REQUIRED_MINOR = (\d+);/.exec(wireSrc);
-    expect(wireMatch, 'session-wire.ts 里找不到 SESSION_INTERVENTIONS_REQUIRED_MINOR 的字面量').not.toBeNull();
     const ownSrc = readFileSync(path.join(here, 'use-run-on-candidates.ts'), 'utf8');
-    const ownMatch = /export const RUN_ON_REQUIRED_MINOR = (\d+);/.exec(ownSrc);
+    const ownMatch = /^export const RUN_ON_REQUIRED_MINOR = (\d+);/m.exec(ownSrc);
     expect(ownMatch, 'use-run-on-candidates.ts 里找不到 RUN_ON_REQUIRED_MINOR 的字面量').not.toBeNull();
     expect(Number(ownMatch![1])).toBe(Number(openMatch![1]));
-    expect(Number(ownMatch![1])).toBe(Number(wireMatch![1]));
     // 与导入值一致
     expect(RUN_ON_REQUIRED_MINOR).toBe(Number(openMatch![1]));
   });

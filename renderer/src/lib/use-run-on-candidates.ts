@@ -2,8 +2,9 @@
 //
 // 发起器「运行在」的候选过滤与数据源（远端会话 · 步 3，设计
 // docs/specs/2026-12-30-remote-session-step2-step3-design.md §5.1）：
-//   - filterRunOnCandidates 纯函数：版本门（自身 / hub 任一 < 1.16 或缺失 → 空）、
-//     组长组（非平行组且自己是组长）、成员面（在线 ∧ protoVer ≥ 1.16 ∧ allowsView !== false ∧
+//   - filterRunOnCandidates 纯函数：版本门（自身 / hub 任一 < 1.16 或缺失 → 空）与
+//     显式在线判定（C5）、组长组（mode !== 'leader-follower' 不列〔C5 与主进程 B3 同口径〕
+//     且自己是组长）、成员面（在线 ∧ protoVer ≥ 1.16 ∧ allowsView !== false ∧
 //     镜像登记命中当前工作空间），按节点名排序——判定口径与主进程 session:createRemote
 //     的复核同款（electron/src/main/hub/remote-session-open.ts 的 checkRemoteOpenPreconditions），
 //     清单陈旧时以发起失败的原话为准（已知限制，设计 §9）。
@@ -22,10 +23,11 @@ import { groupListWithTimeout } from './hub-snapshot';
 
 /**
  * 「运行在」要求的最低协议 minor（协议 1.16 的 session.open 面；与主进程
- * remote-session-open.ts 的 SESSION_OPEN_REQUIRED_MINOR、session-wire.ts 的
- * SESSION_INTERVENTIONS_REQUIRED_MINOR 同值——渲染层不能 import electron 侧模块，
- * 两侧各持一份，由 use-run-on-candidates.test.ts 的「版本门槛同值锁」读两份源码
- * 把字面量钉在一起（照 lib/remote-session.test.ts 整分支终审修复波 S13 的先例）。
+ * remote-session-open.ts 的 SESSION_OPEN_REQUIRED_MINOR 同值——渲染层不能 import
+ * electron 侧模块，两侧各持一份，由 use-run-on-candidates.test.ts 的「版本门槛同值锁」
+ * 读两份源码把字面量钉在一起（照 lib/remote-session.test.ts 整分支终审修复波 S13 的
+ * 先例）。对手只留 session.open 的门槛——步 2 干预三方法的
+ * SESSION_INTERVENTIONS_REQUIRED_MINOR 是另一条特性的门槛，不耦在一起（终审修复 C9）。
  */
 export const RUN_ON_REQUIRED_MINOR = 16;
 
@@ -58,10 +60,11 @@ function compareNodeName(a: RunOnCandidate, b: RunOnCandidate): number {
 
 /**
  * 「运行在」候选过滤（纯函数）：
- *   1. 版本门——自身（clientProtoVer）或 hub（hubProtoVer）任一 < 1.16 或缺失 → []
+ *   1. 版本门——自身（clientProtoVer）或 hub（hubProtoVer）任一 < 1.16 或缺失 → []、
+ *      状态非 online → []（终审修复 C5：显式在线判定）
  *     （pin 未升的窗口里 hub 对 session.open 回 unsupported_method，候选就不能列——设计 §5.1）；
- *   2. 组长组——组 mode !== 'peer'（缺省按 leader-follower 兜底，同既有口径）且
- *      leaderNodeId === 自己；
+ *   2. 组长组——组 mode !== 'leader-follower' 不列（终审修复 C5——与主进程 B3 同口径；
+ *      mode 缺省 / 异形值不列）且 leaderNodeId === 自己；
  *   3. 成员面——在线 ∧ protoVer ≥ 1.16（缺失 = 版本未知，与主进程复核 nodeTooOld 同拒）∧
  *      allowsView !== false（「允许本组查看」关闭拒；hub 1.16 才下发，缺省键 = 不拒）∧
  *      镜像登记里 (targetNodeId, workspaceName) 命中。
@@ -71,6 +74,9 @@ export function filterRunOnCandidates(args: FilterRunOnCandidatesArgs): RunOnCan
   const { workspaceName, groups, mirrors, status, selfNodeId } = args;
   // 版本门：status null = 状态读不到；clientProtoVer undefined = 旧主进程载荷缺字段
   if (status === null) return [];
+  // 在线判定显式化（终审修复 C5）：state 缺省按离线处理——此前的「不判 online」会让
+  // 陈旧快照里的非在线状态也参与过滤
+  if (status.state !== 'online') return [];
   if (
     status.clientProtoVer === undefined ||
     !hubSupportsMinor(status.clientProtoVer, RUN_ON_REQUIRED_MINOR)
@@ -91,8 +97,9 @@ export function filterRunOnCandidates(args: FilterRunOnCandidatesArgs): RunOnCan
 
   const out: RunOnCandidate[] = [];
   for (const group of groups.groups) {
-    // 组长组：平行组不列（mode 缺省 = leader-follower，旧 hub 兜底）
-    if (group.mode === 'peer') continue;
+    // 组长组：只列 leader-follower（终审修复 C5——与主进程 B3 同口径；mode 缺省
+    // / 异形值不列，旧 hub 不回 mode 时不给发起远端会话）
+    if (group.mode !== 'leader-follower') continue;
     if (group.leaderNodeId !== selfNodeId) continue;
     for (const member of group.members) {
       if (member.online !== true) continue;
@@ -149,18 +156,29 @@ export function useRunOnCandidates(
       } catch {
         // 状态读不到：自身节点与协议版本未知 → 空候选
       }
-      try {
-        // 终审修复 C1（= 验收 D1）：handler 返回就是数组（此前声明 { mirrors } 包装，
-        // 读 .mirrors 得 undefined → TypeError 被 catch 吞成空——「运行在」候选恒空）
-        mirrors = await ipc.hub.mirrorRegistry({ workspaceName });
-      } catch {
-        // 登记表读不到：按无镜像 → 空候选
-      }
-      try {
-        // 组清单是 hub WS 往返：2 秒短超时，失败 / 超时按无候选（hub-snapshot 单源）
-        groups = await groupListWithTimeout();
-      } catch {
-        groups = null;
+      // 终审修复 C10：状态不过版本门即短路——mirrorRegistry / groupList 两个往返都不发
+      // （自身 clientProtoVer 缺失或过旧、hub hubProtoVer 缺失或过旧时候选必然为空，
+      // 这两个请求白费；短超时 2 秒的 groupList 在旧窗口期每开一次发起器都挂满 2 秒）
+      const versionGatePassed =
+        status !== null &&
+        status.clientProtoVer !== undefined &&
+        hubSupportsMinor(status.clientProtoVer, RUN_ON_REQUIRED_MINOR) &&
+        status.hubProtoVer !== null &&
+        hubSupportsMinor(status.hubProtoVer, RUN_ON_REQUIRED_MINOR);
+      if (versionGatePassed) {
+        try {
+          // 终审修复 C1（= 验收 D1）：handler 返回就是数组（此前声明 { mirrors } 包装，
+          // 读 .mirrors 得 undefined → TypeError 被 catch 吞成空——「运行在」候选恒空）
+          mirrors = await ipc.hub.mirrorRegistry({ workspaceName });
+        } catch {
+          // 登记表读不到：按无镜像 → 空候选
+        }
+        try {
+          // 组清单是 hub WS 往返：2 秒短超时，失败 / 超时按无候选（hub-snapshot 单源）
+          groups = await groupListWithTimeout();
+        } catch {
+          groups = null;
+        }
       }
       if (cancelled) return;
       setState({

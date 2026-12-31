@@ -12,7 +12,7 @@
 //     渲染——出现在 SessionLauncher.test.tsx，不在本文件（组件边界）
 import { describe, it, expect, vi } from 'vitest';
 import { useState, type ReactElement } from 'react';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, act } from '@testing-library/react';
 import { RunOnPicker, type RunOnPickerProps } from './RunOnPicker';
 import type { RunOnCandidate } from '../../lib/use-run-on-candidates';
 
@@ -266,5 +266,81 @@ describe('RunOnPicker · disabled', () => {
     expect(btn).toBeDisabled();
     fireEvent.click(btn);
     expect(screen.queryByTestId('launcher-run-on-menu')).not.toBeInTheDocument();
+  });
+});
+
+// ── 终审修复 C2 / C3（整分支终审修复波）──────────────────────────────────────
+describe('RunOnPicker · 终审修复 C2 / C3', () => {
+  // C2 的锁只能锁形态（jsdom 没有布局——裁不裁、坐标对不对量不了）：portal 存在、
+  // 菜单不在组件根子树里（fixed 定位的样式契约）、触发按钮与菜单项的名字 span 带
+  // 截断契约（C6 的类名锁同形——jsdom 量不了宽度，锁类名漏不漏）
+  it('C2 形态锁：菜单经 portal 挂 body（不在组件根子树里）、fixed 定位类名在', () => {
+    renderPicker();
+    fireEvent.click(button());
+    const m = menu();
+    // portal：菜单的父节点是 body，不是组件根 div（absolute 形态下它是根的子节点）
+    expect(m.parentElement).toBe(document.body);
+    // fixed 定位契约（portal 形态的样式锚——类名漏了在真机上会回到文档流错位）
+    expect(m).toHaveClass('fixed');
+    expect(m).toHaveClass('z-50');
+  });
+
+  it('C6 类名锁：触发按钮与菜单项的名字 span 带 min-w-0 truncate（长节点名截断）', () => {
+    renderPicker();
+    const btn = button();
+    // 触发按钮的名字 span（Monitor 图标与 ChevronDown 之外的那个）
+    const triggerName = btn.querySelector('span.truncate');
+    expect(triggerName).not.toBeNull();
+    expect(triggerName).toHaveClass('min-w-0');
+    fireEvent.click(btn);
+    const m = menu();
+    const candidateName = within(m).getByRole('menuitemradio', { name: '办公机' }).querySelector('span.truncate');
+    expect(candidateName).not.toBeNull();
+    expect(candidateName).toHaveClass('min-w-0');
+  });
+
+  it('C7：候选项包进 role="group"，aria-label 带工作空间名；「本机」在组外', () => {
+    renderPicker();
+    fireEvent.click(button());
+    const m = menu();
+    const groupEl = within(m).getByRole('group');
+    expect(groupEl).toHaveAttribute('aria-label', '子节点 · 已镜像「投标项目部」');
+    // 两个候选项在组内
+    expect(within(groupEl).getByRole('menuitemradio', { name: '办公机' })).toBeInTheDocument();
+    expect(within(groupEl).getByRole('menuitemradio', { name: '家里台式机' })).toBeInTheDocument();
+    // 「本机」在组外（菜单直属子项）
+    expect(within(groupEl).queryByRole('menuitemradio', { name: '本机' })).not.toBeInTheDocument();
+    expect(within(m).getByRole('menuitemradio', { name: '本机' })).toBeInTheDocument();
+  });
+
+  it('C3：焦点离开菜单即收起（activeElement 不在菜单 / 触发按钮内）——别处聚焦收起、菜单内聚焦不收', () => {
+    renderPicker();
+    fireEvent.click(button());
+    expect(menu()).toBeInTheDocument();
+    // 菜单内聚焦（键盘流首项）→ 保持开着（直调 .focus() 的状态更新包 act——
+    // document 级监听在 React 事件系统之外）
+    act(() => {
+      within(menu()).getByRole('menuitemradio', { name: '办公机' }).focus();
+    });
+    expect(menu()).toBeInTheDocument();
+    // 焦点到菜单外（模拟 Tab 走出 / 点别的输入框）→ 收起
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    act(() => {
+      outside.focus();
+    });
+    expect(screen.queryByTestId('launcher-run-on-menu')).not.toBeInTheDocument();
+    outside.remove();
+  });
+
+  it('C3 对照：焦点回到触发按钮（Esc 路径）不误收——收起后重开仍可用', () => {
+    renderPicker();
+    fireEvent.click(button());
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('launcher-run-on-menu')).not.toBeInTheDocument();
+    // Esc 收起把焦点还给触发按钮——focusin 在触发按钮内，不触发「焦点离开」误收逻辑
+    expect(button()).toHaveFocus();
+    fireEvent.click(button());
+    expect(menu()).toBeInTheDocument();
   });
 });

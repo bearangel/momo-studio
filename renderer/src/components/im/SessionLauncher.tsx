@@ -693,7 +693,8 @@ export function SessionLauncher({
             target,
             runOn.nodeId,
             runOn.groupId,
-            targetGroupId ?? undefined,
+            // 终审修复 C4：|| 归一——targetGroupId 为空串时按未归组发（?? 会把空串原样传）
+            targetGroupId || undefined,
           );
         } else if (targetGroupId) {
           ok = await createCollabSession(workspaceId, trimmedTitle, target, targetGroupId);

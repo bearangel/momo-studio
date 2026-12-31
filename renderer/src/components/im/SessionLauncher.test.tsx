@@ -1457,15 +1457,32 @@ describe('SessionLauncher — 12. 运行在（远端会话 · 步 3）', () => {
 
   it('版本门：clientProtoVer 1.15.0（自身 < 1.16）→ 候选为空、菜单只有「本机」（组与镜像齐全也不列）', async () => {
     hubStub.getStatus.mockResolvedValue({ ...RUN_ON_STATUS, clientProtoVer: '1.15.0' });
-    // 组清单与镜像登记都是齐全候选——只有版本门能拦住它，区分于上一条的「hub 无候选」
-    await renderAndSettleGroups(stubGroupsWithCandidates());
+    // 镜像与组清单都是齐全候选——只有版本门能拦住它，区分于上一条的「hub 无候选」。
+    // 终审修复 C10 后版本门不过即短路、groupList 不会发出——不走 renderAndSettleGroups
+    //（它等 groupList 被调，短路边等不到），直接开菜单等 loaded 落定
+    render(<SessionLauncher open onClose={() => {}} />);
 
     fireEvent.click(screen.getByTestId('launcher-run-on'));
     const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+    await waitFor(() => {
+      expect(within(m).queryAllByRole('menuitemradio')).toHaveLength(1);
+    });
     expect(within(m).getByRole('menuitemradio', { name: '本机' })).toBeInTheDocument();
     expect(within(m).queryByText(/已镜像/)).not.toBeInTheDocument();
     expect(within(m).queryByText('办公机')).not.toBeInTheDocument();
     expect(within(m).queryAllByRole('menuitemradio')).toHaveLength(1);
+  });
+
+  // 终审修复 C11：上一条只锁「不列」——没有正向对照的话，版本门用例可能因夹具
+  // 数据本身缺候选而空转（红不了）。本条同一夹具在版本达标时列出候选，证明数据是
+  // 真的、拦截真出自版本门。
+  it('C11 正向对照：版本达标（clientProtoVer / hubProtoVer = 1.16）→ 同一夹具列出候选', async () => {
+    await renderAndSettleGroups(stubGroupsWithCandidates());
+    fireEvent.click(screen.getByTestId('launcher-run-on'));
+    const m = await waitFor(() => screen.getByTestId('launcher-run-on-menu'));
+    expect(within(m).getByText(/已镜像/)).toBeInTheDocument();
+    expect(within(m).getByRole('menuitemradio', { name: '办公机' })).toBeInTheDocument();
+    expect(within(m).getAllByRole('menuitemradio').length).toBeGreaterThanOrEqual(2);
   });
 
   it('「运行在」菜单开着时发起器的全局键盘让位——Tab 不切分段、↑↓ 移菜单焦点；收起后恢复', async () => {
