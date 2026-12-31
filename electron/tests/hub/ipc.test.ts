@@ -139,6 +139,20 @@ describe('hub IPC 接线', () => {
     expect(manager.hubForget).toHaveBeenCalledTimes(1);
   });
 
+  // 终审修复 C1（= 验收 D1）：hub:mirrorRegistry 的返回就是数组——handler 原样透传
+  // hubListMirrorRegistry 的 MirrorRegistryRow[]（无 { mirrors } 包装）。preload 与
+  // renderer 类型镜像按数组声明（C1 的修复点），use-run-on-candidates 直读数组。
+  it('mirrorRegistry 返回数组（无 { mirrors } 包装——C1 契约锁）', async () => {
+    registerHubIpc();
+    const rows = [
+      { id: 1, groupId: 'g-1', targetNodeId: 'node-b', workspaceName: 'WS', snapshotId: 's1', mirroredAt: 1 },
+    ];
+    vi.mocked(manager.hubListMirrorRegistry).mockImplementationOnce(() => rows as never);
+    const res = (await handlers.get('hub:mirrorRegistry')!(null, { workspaceName: 'WS' })) as unknown;
+    expect(Array.isArray(res)).toBe(true);
+    expect(res).toEqual(rows);
+  });
+
   it('getStatus → 顺带重播在线节点种子（面板挂载晚于 hello 的补齐面）', async () => {
     registerHubIpc();
     await handlers.get('hub:getStatus')!();

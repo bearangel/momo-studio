@@ -977,9 +977,12 @@ const api: ApiSurface = {
       invoke<{ workspaces: HubViewWorkspaceSummary[] }>('hub:viewWorkspaces', input),
     viewFiles: (input: { targetNodeId: string; workspaceName: string; op: 'list' | 'read'; path?: string; groupId?: string }) =>
       invoke<HubViewFilesResult>('hub:viewFiles', input),
-    // 镜像登记表查询（M2.1 T6 / RM-M21-7）：workspaceName 可选过滤
+    // 镜像登记表查询（M2.1 T6 / RM-M21-7）：workspaceName 可选过滤。
+    // 终审修复 C1（= 验收 D1）：主进程 handler 返回的就是数组（hubListMirrorRegistry
+    // → MirrorRegistryRow[]），此前声明成 { mirrors } 包装——hook 读 .mirrors 得
+    // undefined、TypeError 被 .catch 吞成空，「运行在」候选在真实 hub 下恒空
     mirrorRegistry: (input?: { workspaceName?: string }) =>
-      invoke<{ mirrors: HubMirrorRegistryRow[] }>('hub:mirrorRegistry', input ?? {}),
+      invoke<HubMirrorRegistryRow[]>('hub:mirrorRegistry', input ?? {}),
     // 路由提交链两通道（M2.1 T8）：三模式统一落点 + 预检概要
     submitRoutedTask: (input: SubmitRoutedTaskInput) =>
       invoke<SubmitRoutedTaskResult>('hub:submitRoutedTask', input),

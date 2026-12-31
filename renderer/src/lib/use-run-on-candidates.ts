@@ -150,7 +150,9 @@ export function useRunOnCandidates(
         // 状态读不到：自身节点与协议版本未知 → 空候选
       }
       try {
-        mirrors = (await ipc.hub.mirrorRegistry({ workspaceName })).mirrors;
+        // 终审修复 C1（= 验收 D1）：handler 返回就是数组（此前声明 { mirrors } 包装，
+        // 读 .mirrors 得 undefined → TypeError 被 catch 吞成空——「运行在」候选恒空）
+        mirrors = await ipc.hub.mirrorRegistry({ workspaceName });
       } catch {
         // 登记表读不到：按无镜像 → 空候选
       }

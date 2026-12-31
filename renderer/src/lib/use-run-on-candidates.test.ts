@@ -215,9 +215,12 @@ describe('useRunOnCandidates', () => {
     mockApi.hub.groupList.mockReset();
     // 缺省全满足世界
     mockApi.hub.getStatus.mockResolvedValue(hubStatus('1.16.0'));
-    mockApi.hub.mirrorRegistry.mockResolvedValue({
-      mirrors: [mirror('node-b', '投标项目部', 1), mirror('node-c', '投标项目部', 2)],
-    });
+    // 终审修复 C1：handler 返回就是数组（真实形状；此前夹具给 { mirrors } 包装——
+    // 旧 hook 读 .mirrors 拿到它，新 hook 直读数组）
+    mockApi.hub.mirrorRegistry.mockResolvedValue([
+      mirror('node-b', '投标项目部', 1),
+      mirror('node-c', '投标项目部', 2),
+    ]);
     mockApi.hub.groupList.mockResolvedValue(groupsWithCandidates());
   });
 
@@ -239,6 +242,24 @@ describe('useRunOnCandidates', () => {
     expect(mockApi.hub.mirrorRegistry).toHaveBeenCalledWith({ workspaceName: '投标项目部' });
     expect(mockApi.hub.groupList).toHaveBeenCalledTimes(1);
     expect(result.current.candidates).toEqual([CANDIDATE_A, CANDIDATE_B]);
+  });
+
+  // ── 终审修复 C1（= 验收 D1）：hub:mirrorRegistry 的真实形状是数组 ──
+  // 上一条用例按真实形状造形（数组 → 候选可达）；本条反向用例证明 hook 读的是
+  // 顶层数组而不是 .mirrors——旧声明形状（{ mirrors } 包装）现在按「缺省空」收敛，
+  // 不再被读成候选。两条合起来双向判别：hook 改回读 .mirrors → 上一条红；
+  // hook 同时容两种形状 → 本条红。
+
+  it('C1 反向：旧声明形状（{ mirrors } 包装）不再被读成候选——按该份缺省收敛空', async () => {
+    mockApi.hub.mirrorRegistry.mockResolvedValue({
+      mirrors: [mirror('node-b', '投标项目部', 1), mirror('node-c', '投标项目部', 2)],
+    } as unknown as HubMirrorRegistryRow[]);
+    const { result } = renderHook(() => useRunOnCandidates('ws-1', '投标项目部'));
+
+    await waitFor(() => {
+      expect(result.current.loaded).toBe(true);
+    });
+    expect(result.current.candidates).toEqual([]);
   });
 
   it('workspaceName 变化 → 重拉（mirrorRegistry 带新名），旧结果被作废不写入', async () => {

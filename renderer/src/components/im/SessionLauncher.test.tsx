@@ -1271,13 +1271,14 @@ function stubGroupsWithCandidates(): { groups: Array<Record<string, unknown>> } 
   };
 }
 
-function stubMirrorsWithCandidates(): { mirrors: Array<Record<string, unknown>> } {
-  return {
-    mirrors: [
-      { id: 1, groupId: 'g-hub', targetNodeId: 'node-b', workspaceName: '测试工作空间', snapshotId: 'snap-1', mirroredAt: 1 },
-      { id: 2, groupId: 'g-hub', targetNodeId: 'node-c', workspaceName: '测试工作空间', snapshotId: 'snap-2', mirroredAt: 2 },
-    ],
-  };
+// 终审修复 C1：hub:mirrorRegistry 的真实返回形状就是数组（主进程 handler 原样回
+// MirrorRegistryRow[]；此前夹具按旧声明给 { mirrors } 包装——旧 hook 读 .mirrors
+// 拿到它，改准后 hook 直读数组，夹具随之改形）
+function stubMirrorsWithCandidates(): Array<Record<string, unknown>> {
+  return [
+    { id: 1, groupId: 'g-hub', targetNodeId: 'node-b', workspaceName: '测试工作空间', snapshotId: 'snap-1', mirroredAt: 1 },
+    { id: 2, groupId: 'g-hub', targetNodeId: 'node-c', workspaceName: '测试工作空间', snapshotId: 'snap-2', mirroredAt: 2 },
+  ];
 }
 
 /** 打开菜单并等到候选落地，点选一个候选（异步取数菜单：先等候选再断言） */

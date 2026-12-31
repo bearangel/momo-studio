@@ -4804,9 +4804,11 @@ export interface HubApiSurface {
   }): Promise<HubViewFilesResult>;
   /**
    * 镜像登记表查询（M2.1 T6）：workspaceName 可选过滤；行=组内 workspace.mirrored
-   * 广播累积登记（T3 徽标/T4 选择器/T7 调度/T8 守门四消费方同源数据）
+   * 广播累积登记（T3 徽标/T4 选择器/T7 调度/T8 守门四消费方同源数据）。
+   * 终审修复 C1（= 验收 D1）：返回就是数组（主进程 handler 原样回
+   * MirrorRegistryRow[]，无 { mirrors } 包装）。
    */
-  mirrorRegistry(input?: { workspaceName?: string }): Promise<{ mirrors: HubMirrorRegistryRow[] }>;
+  mirrorRegistry(input?: { workspaceName?: string }): Promise<HubMirrorRegistryRow[]>;
   /**
    * 路由提交链（M2.1 T8）：三模式统一落点——local 委托既有创建；group 走 least-busy
    * 调度+既有委派管道+delegation_id 回写（无候选/瞬断 → 行留待处理 dispatched=false）；
