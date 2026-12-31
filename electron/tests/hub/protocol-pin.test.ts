@@ -59,6 +59,11 @@
 //    三方法 + SESSION_RPC_REQUIRED_MINOR=15 门槛常量的镜像同步锁在
 //    tests/hub/session-wire-sync.test.ts（studio 本地镜像 session-wire.ts ↔ 协议包
 //    逐值核对，pin 升级后自动生效）；本文件只钉 pin 版本与 PROTOCOL_VERSION 对齐
+// ⑭ 1.16.0 面（远端会话步 2 / 步 3 pin bump v0.7.9）：session.open / intervene /
+//    interventions / answer 四方法 + 两事件 + 三上限；门槛 16 在 hub 侧登记为
+//    METHOD_REQUIRED_MINOR[RPC.session.*]（镜像常量 SESSION_INTERVENTIONS_REQUIRED_MINOR，
+//    逐值核对在 session-wire-sync.test.ts 的 1.16 面）；本文件钉 pin 版本、PROTOCOL_VERSION
+//    与四方法名
 // 版本 introspection 直读包内 package.json：单入口规则（protocol.ts）约束的是协议符号
 // import；此处是 pin 锁定断言，目的不同，不走协议面。
 import { readFileSync } from 'node:fs';
@@ -86,6 +91,7 @@ import {
   type TaskRecord,
   type ViewAppendedEvent,
 } from '../../src/main/hub/protocol';
+import { SESSION_INTERVENTIONS_REQUIRED_MINOR } from '../../src/main/hub/session-wire';
 
 const hubDirRequire = createRequire(`${__dirname}/../../src/main/hub/`);
 const pkg = JSON.parse(readFileSync(hubDirRequire.resolve('momo-hub-protocol/package.json'), 'utf8')) as {
@@ -139,7 +145,7 @@ function manifestSample(resources: unknown): unknown {
   };
 }
 
-describe('hub pin v0.7.8（1.15.0 远端会话通道）', () => {
+describe('hub pin v0.7.9（1.16.0 远端会话步 2 / 步 3）', () => {
   it('1.14.0 面：task.continue 方法 + task.continued 事件 + 门槛常量 + deliverable 可选字段', async () => {
     const proto = await import('../../src/main/hub/protocol');
     expect(proto.TASK_RPC.continue).toBe('task.continue');
@@ -162,8 +168,22 @@ describe('hub pin v0.7.8（1.15.0 远端会话通道）', () => {
     expect(SESSION_RPC_REQUIRED_MINOR).toBe(15);
   });
 
-  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.8（electron/package.json #v0.7.8）', () => {
-    expect(pkg.version).toBe('0.7.8');
+  it('1.16.0 面：SESSION_RPC 四个新方法 + 门槛常量（镜像同步锁在 session-wire-sync）', () => {
+    expect(SESSION_RPC.open).toBe('session.open');
+    expect(SESSION_RPC.intervene).toBe('session.intervene');
+    expect(SESSION_RPC.interventions).toBe('session.interventions');
+    expect(SESSION_RPC.answer).toBe('session.answer');
+    expect(SESSION_INTERVENTIONS_REQUIRED_MINOR).toBe(16);
+    // hub 侧的门槛表示：四个新方法都是 16（步 1 三方法仍 15）
+    expect(METHOD_REQUIRED_MINOR[SESSION_RPC.interventions]).toBe(16);
+    expect(METHOD_REQUIRED_MINOR[SESSION_RPC.open]).toBe(16);
+    expect(METHOD_REQUIRED_MINOR[SESSION_RPC.intervene]).toBe(16);
+    expect(METHOD_REQUIRED_MINOR[SESSION_RPC.answer]).toBe(16);
+    expect(SESSION_RPC_REQUIRED_MINOR).toBe(15);
+  });
+
+  it('pin 生效：实装 momo-hub-protocol 版本 = 0.7.9（electron/package.json #v0.7.9）', () => {
+    expect(pkg.version).toBe('0.7.9');
   });
 
   it('v0.1.5 语义目录样本过 validateHubCatalog（生产消费链同校验器）', () => {
@@ -366,8 +386,8 @@ describe('hub pin v0.7.8（1.15.0 远端会话通道）', () => {
   });
 
   describe('1.12.0：v2 HITL + steer——submitted 八态 / runNo 三时刻 / 干预族 / 双向结构化答复 / task.steer', () => {
-    it('协议版本对齐：PROTOCOL_VERSION = 1.15.0（远端会话通道）', () => {
-      expect(PROTOCOL_VERSION).toBe('1.15.0');
+    it('协议版本对齐：PROTOCOL_VERSION = 1.16.0（远端会话步 2 / 步 3）', () => {
+      expect(PROTOCOL_VERSION).toBe('1.16.0');
     });
 
     it('TASK_HITL_REQUIRED_MINOR = 11（v2 版本门单源——studio 派发闸与 hub 门禁共用，勿硬编码）', () => {

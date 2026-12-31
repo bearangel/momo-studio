@@ -184,8 +184,16 @@ describe.skipIf(face16Mode !== 'run')('session-wire 镜像与 momo-hub-protocol 
     expect(protocol.SESSION_OPEN_MEMBERS_MAX).toBe(SESSION_OPEN_MEMBERS_MAX);
   });
 
-  it('session.interventions 的门槛常量与协议包逐值一致（小修 D——mirror 16 = hub 侧）', () => {
-    expect(protocol.SESSION_INTERVENTIONS_REQUIRED_MINOR).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
+  it('四个新方法的门槛常量与协议包逐值一致（小修 D——hub 侧没有同名常量，门槛登记在 METHOD_REQUIRED_MINOR[RPC.session.*]）', () => {
+    // pin 升到 v0.7.9 后本面首次实跑：hub 协议包不导出 SESSION_INTERVENTIONS_REQUIRED_MINOR，
+    // 门槛的权威表示是 METHOD_REQUIRED_MINOR[RPC.session.<方法>]（src/methods.ts）——四个新方法都是 16
+    const methodMinor = asRecord(protocol.METHOD_REQUIRED_MINOR);
+    const rpc = asRecord(protocol.RPC);
+    const sessionRpc = asRecord(rpc?.session);
+    expect(methodMinor?.[String(sessionRpc?.interventions)]).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
+    expect(methodMinor?.[String(sessionRpc?.open)]).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
+    expect(methodMinor?.[String(sessionRpc?.intervene)]).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
+    expect(methodMinor?.[String(sessionRpc?.answer)]).toBe(SESSION_INTERVENTIONS_REQUIRED_MINOR);
   });
 
   it('两个事件名与协议包 EVT 逐值一致（键名照 hub 侧 EVT：sessionIntervention / sessionInterventionAnswered）', () => {
